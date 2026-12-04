@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="900" viewBox="0 0 1240 900" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#334155"/>
+    </marker>
+    <marker id="arrow2" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#0f766e"/>
+    </marker>
+  </defs>
+
+  <rect width="1240" height="900" fill="#f8fafc"/>
+
+  <text x="40" y="46" font-size="26" font-weight="bold" fill="#0f172a">ElfOnMac — arquitetura (Linux x86-64 ELF no macOS x86-64)</text>
+  <text x="40" y="74" font-size="14" fill="#475569">Sem VM e sem recompilação: ELF carregado com bias, syscalls traduzidas por JIT/trampolines.</text>
+
+  <!-- Host -->
+  <rect x="40" y="104" width="1160" height="150" rx="12" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/>
+  <text x="60" y="132" font-size="17" font-weight="bold" fill="#075985">PROCESSO HOST (Mach-O, clang/cmake)</text>
+
+  <rect x="60" y="148" width="250" height="86" rx="8" fill="white" stroke="#38bdf8"/>
+  <text x="75" y="174" font-size="14" font-weight="bold">Dispatcher (main.c)</text>
+  <text x="75" y="196" font-size="12">argv[1] é ELF?</text>
+  <text x="75" y="216" font-size="12">sim → carrega  |  não → execv</text>
+
+  <rect x="345" y="148" width="280" height="86" rx="8" fill="white" stroke="#38bdf8"/>
+  <text x="360" y="174" font-size="14" font-weight="bold">Loader ELF64</text>
+  <text x="360" y="196" font-size="12">PT_LOAD, BSS, PROT, bias</text>
+  <text x="360" y="216" font-size="12">relocs RELATIVE + stack inicial</text>
+
+  <rect x="660" y="148" width="260" height="86" rx="8" fill="white" stroke="#38bdf8"/>
+  <text x="675" y="174" font-size="14" font-weight="bold">Stack / auxv / envp</text>
+  <text x="675" y="196" font-size="12">argc argv envp AT_* AT_NULL</text>
+  <text x="675" y="216" font-size="12">SHELL HOME PATH PS1 ...</text>
+
+  <rect x="955" y="148" width="225" height="86" rx="8" fill="white" stroke="#38bdf8"/>
+  <text x="970" y="174" font-size="14" font-weight="bold">macOS dyld / libc</text>
+  <text x="970" y="196" font-size="12">write, openat, mmap, ioctl</text>
+  <text x="970" y="216" font-size="12">sysctl, getfsstat, threads</text>
+
+  <!-- Setas host -->
+  <line x1="310" y1="191" x2="345" y2="191" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="625" y1="191" x2="660" y2="191" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="940" y1="191" x2="955" y2="191" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- JIT -->
+  <rect x="40" y="288" width="560" height="250" rx="12" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+  <text x="60" y="316" font-size="17" font-weight="bold" fill="#92400e">CAMADA JIT — arch/amd64/syscall.c</text>
+
+  <rect x="60" y="334" width="240" height="80" rx="8" fill="white" stroke="#fbbf24"/>
+  <text x="75" y="360" font-size="14" font-weight="bold">Patch 1: E9 rel32</text>
+  <text x="75" y="382" font-size="12">syscall → trampoline</text>
+  <text x="75" y="402" font-size="12">cauda de 3 bytes copiada</text>
+
+  <rect x="325" y="334" width="250" height="80" rx="8" fill="white" stroke="#fbbf24"/>
+  <text x="340" y="360" font-size="14" font-weight="bold">Patch 2: CC 90 (int3)</text>
+  <text x="340" y="382" font-size="12">SIGTRAP → trampoline JIT</text>
+  <text x="340" y="402" font-size="12">sem sobrescrever instruções</text>
+
+  <rect x="60" y="436" width="515" height="80" rx="8" fill="white" stroke="#fbbf24"/>
+  <text x="75" y="462" font-size="14" font-weight="bold">Trampoline gerada em bytes (C, sem .s)</text>
+  <text x="75" y="484" font-size="12">salva 16 GPRs + RFLAGS → troca para stack macOS → chama hook</text>
+  <text x="75" y="504" font-size="12">→ restaura RAX (resultado) → volta para stack Linux</text>
+
+  <!-- Hooks -->
+  <rect x="640" y="288" width="560" height="250" rx="12" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+  <text x="660" y="316" font-size="17" font-weight="bold" fill="#166534">TRADUÇÃO — os.c + linuxfs.c</text>
+
+  <rect x="660" y="334" width="250" height="80" rx="8" fill="white" stroke="#4ade80"/>
+  <text x="675" y="360" font-size="14" font-weight="bold">hook_syscall_dispatch</text>
+  <text x="675" y="382" font-size="12">Linux nr → macOS libc</text>
+  <text x="675" y="402" font-size="12">read/write/open/mmap/exit...</text>
+
+  <rect x="935" y="334" width="245" height="80" rx="8" fill="white" stroke="#4ade80"/>
+  <text x="950" y="360" font-size="14" font-weight="bold">flags / errno / structs</text>
+  <text x="950" y="382" font-size="12">termios, statfs, dirent64</text>
+  <text x="950" y="402" font-size="12">AT_FDCWD, /dev, ioctls</text>
+
+  <rect x="660" y="436" width="520" height="80" rx="8" fill="white" stroke="#4ade80"/>
+  <text x="675" y="462" font-size="14" font-weight="bold">FS virtual Linux → macOS</text>
+  <text x="675" y="484" font-size="12">/proc (cpuinfo, meminfo, stat, mounts, &lt;pid&gt;/task)</text>
+  <text x="675" y="504" font-size="12">/sys/devices/system/cpu/online • /dev/sdX → /dev/diskN</text>
+
+  <!-- setas JIT <-> hooks -->
+  <line x1="600" y1="374" x2="660" y2="374" stroke="#0f766e" stroke-width="3" marker-end="url(#arrow2)"/>
+  <text x="606" y="366" font-size="11" fill="#0f766e">chama hook</text>
+  <line x1="660" y1="470" x2="600" y2="470" stroke="#0f766e" stroke-width="3" marker-end="url(#arrow2)"/>
+  <text x="606" y="462" font-size="11" fill="#0f766e">resultado em RAX</text>
+
+  <!-- Guest -->
+  <rect x="40" y="576" width="1160" height="230" rx="12" fill="#ede9fe" stroke="#7c3aed" stroke-width="2"/>
+  <text x="60" y="604" font-size="17" font-weight="bold" fill="#5b21b6">CONVIDADO — ELF Linux x86-64 (busybox)</text>
+
+  <rect x="60" y="620" width="320" height="120" rx="8" fill="white" stroke="#a78bfa"/>
+  <text x="75" y="648" font-size="14" font-weight="bold">Stack Linux (isolada)</text>
+  <text x="75" y="672" font-size="12">argc / argv / envp / auxv</text>
+  <text x="75" y="692" font-size="12">RSP alinhado 16B</text>
+  <text x="75" y="712" font-size="12">TLS via arch_prctl(ARCH_SET_FS)</text>
+
+  <rect x="405" y="620" width="360" height="120" rx="8" fill="white" stroke="#a78bfa"/>
+  <text x="420" y="648" font-size="14" font-weight="bold">Código carregado com bias</text>
+  <text x="420" y="672" font-size="12">PT_LOAD copiado + BSS zero</text>
+  <text x="420" y="692" font-size="12">imadiatos $imm32 → helper 64 bits</text>
+  <text x="420" y="712" font-size="12">syscall patchada → trampoline</text>
+
+  <rect x="790" y="620" width="390" height="120" rx="8" fill="white" stroke="#a78bfa"/>
+  <text x="805" y="648" font-size="14" font-weight="bold">Execução</text>
+  <text x="805" y="672" font-size="12">echo / pwd / ls / cat / df / ps</text>
+  <text x="805" y="692" font-size="12">top / sh / pipelines (fork+execve)</text>
+  <text x="805" y="712" font-size="12">401 applets verificados</text>
+
+  <line x1="320" y1="412" x2="320" y2="576" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="332" y="556" font-size="11" fill="#334155">executa / retoma</text>
+  <line x1="940" y1="538" x2="940" y2="576" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="952" y="562" font-size="11" fill="#334155">lê /proc /sys /dev</text>
+
+  <text x="40" y="850" font-size="13" fill="#475569">Fluxo: dispatcher → loader → JIT patch → guest syscall → trampoline → hook C → macOS kernel → retorno ao guest.</text>
+  <text x="40" y="874" font-size="13" fill="#475569">Arquivos: main.c · arch/amd64/syscall.c · os.c · linuxfs.c · elfonmac.h · PROCESS_STARTUP.md</text>
+</svg>

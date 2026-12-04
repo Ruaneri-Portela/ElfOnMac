@@ -1,3 +1,4 @@
+#include "elf.h"
 #include "elfonmac.h"
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
@@ -13,6 +14,7 @@
 // ============================================================
 static void *jit_region = NULL;
 static size_t jit_region_size = 0;
+void *jit_stack_top; /* usado tambem por hooks.s */
 
 static void init_jit_region(size_t size) {
   if (jit_region)
@@ -240,4 +242,49 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
 
     patch_to_b(p, trampoline);
   }
+}
+
+/* ============================================================
+ *  Interface comum (chamada por main.c)
+ * ============================================================ */
+int arch_machine(void) { return EM_AARCH64; }
+
+void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
+  (void)vmin; (void)vmax; (void)bias;
+}
+
+void arch_add_exec_range(uint64_t addr, size_t size) {
+  (void)addr; (void)size;
+}
+
+void arch_add_imm_addr(uint64_t vaddr) { (void)vaddr; }
+void arch_add_fs_addr(uint64_t vaddr) { (void)vaddr; }
+
+void arch_get_guest_args(const char ***argv, int *argc) {
+  if (argv) *argv = NULL;
+  if (argc) *argc = 0;
+}
+
+void arch_set_auxv(uint64_t phdr, uint64_t phent, uint64_t phnum,
+                   uint64_t entry) {
+  (void)phdr; (void)phent; (void)phnum; (void)entry;
+}
+
+void arch_patch_segment(void *seg, size_t size) {
+  if (!jit_stack_top) {
+    const size_t alt_size = 32ULL * 1024 * 1024;
+    void *base = mmap(NULL, alt_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) {
+      perror("mmap alt stack");
+      abort();
+    }
+    uint64_t sp = (uint64_t)base + alt_size - 256;
+    jit_stack_top = (void *)(sp & ~0xFULL);
+  }
+  scan_for_syscalls(seg, size, jit_stack_top);
+}
+
+void arch_enter(void *entry, int argc, const char **argv) {
+  run_linux_entry((void (*)(void))entry, argc, argv);
 }

@@ -2,3 +2,7 @@
 /.cache
 /.vscode
 /build
+/tests/linux_amd64/*.o
+/tests/linux_amd64/*.elf
+/tests/linux_amd64/busybox-linux-x64
+/typescript
