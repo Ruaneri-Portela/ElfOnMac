@@ -442,6 +442,7 @@ void *get_syscall_function(int nr) {
   case 210: return hook_shutdown;
   case 211: return hook_sendmsg;
   case 212: return hook_recvmsg;
+  case 269: return hook_sendmmsg;
 
   /* memory */
   case 222: return hook_mmap2;
@@ -578,7 +579,6 @@ void *get_syscall_function(int nr) {
   case 266: /* clock_adjtime */ return hook_syscall_enosys;
   case 267: /* syncfs */ return hook_syscall_enosys;
   case 268: /* setns */ return hook_syscall_enosys;
-  case 269: /* sendmmsg */ return hook_syscall_enosys;
   case 270: /* process_vm_readv */ return hook_syscall_enosys;
   case 271: /* process_vm_writev */ return hook_syscall_enosys;
   case 272: /* kcmp */ return hook_syscall_enosys;

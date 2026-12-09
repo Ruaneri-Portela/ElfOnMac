@@ -861,7 +861,13 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
   (void)sigmask; (void)sigsetsize;
   int ms = timeout ? (int)(timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000)
                    : -1;
-  return RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+  long r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+  if (elf_debug() && nfds > 0) {
+    struct pollfd *pf = (struct pollfd *)fds;
+    fprintf(stderr, "[DBG] ppoll(n=%u,fd=%d,ev=%x,to=%d) -> %ld rev=%x\n", nfds,
+            pf[0].fd, pf[0].events, ms, r, pf[0].revents);
+  }
+  return r;
 }
 long hook_rt_sigsuspend(const uint64_t *mask, size_t sz) {
   (void)sz;
@@ -946,13 +952,16 @@ long hook_clone(void) {
   else leave_host_tls(host_tp);
   return p == -1 ? RET(p) : (long)p;
 }
+/* O convidado fala Linux: AF_INET6 e 10; no Darwin e 30. */
+static int lin_domain_to_mac(int d) { return d == 10 ? AF_INET6 : d; }
+
 long hook_socket(int domain, int type, int protocol) {
   if (domain == 16 /* AF_NETLINK */) {
     int fd = nl_socket();
     if (elf_debug()) fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
     return fd < 0 ? fail(97) : fd;
   }
-  long r = RET(socket(domain, type & 0xf, protocol));
+  long r = RET(socket(lin_domain_to_mac(domain), type & 0xf, protocol));
   if (r >= 0) {
     /* Linux mete SOCK_CLOEXEC (0x80000) e SOCK_NONBLOCK (0x800) no type;
      * o Darwin nao os aceita ali. */
@@ -1000,7 +1009,7 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
     memcpy(&in->sin_addr, b + 4, 4);
     return sizeof(*in);
   }
-  if (fam == AF_INET6) {
+  if (fam == AF_INET6 || fam == 10) {
     struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)ss;
     in6->sin6_len = sizeof(*in6);
     in6->sin6_family = AF_INET6;
@@ -1034,7 +1043,7 @@ static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
   }
   if (sa->sa_family == AF_INET6 && outlen >= 28) {
     const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
-    *(uint16_t *)b = AF_INET6;
+    *(uint16_t *)b = 10; /* AF_INET6 do Linux */
     memcpy(b + 2, &in6->sin6_port, 2);
     memcpy(b + 4, &in6->sin6_flowinfo, 4);
     memcpy(b + 8, &in6->sin6_addr, 16);
@@ -1059,7 +1068,11 @@ static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
 long hook_connect(int fd, const void *sa, long salen) {
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
-  return RET(connect(fd, (struct sockaddr *)&ss, sl));
+  long r = RET(connect(fd, (struct sockaddr *)&ss, sl));
+  if (elf_debug())
+    fprintf(stderr, "[DBG] connect(fd=%d,fam=%d,salen=%ld) -> %ld\n", fd,
+            sl ? ((struct sockaddr *)&ss)->sa_family : -1, salen, r);
+  return r;
 }
 long hook_bind(int fd, const void *sa, long salen) {
   if (nl_is_fd(fd)) return 0;
@@ -1184,6 +1197,38 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
                                               *(int *)salenp);
   return r;
 }
+/* sendmmsg: msghdr do Linux (64-bit, layout 56 bytes) dentro de mmsghdr
+ * de 64 bytes. Traduzimos campo a campo e devolvemos msg_len. */
+long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
+  uintptr_t tp = enter_host_tls();
+  long sent = 0, last = -9;
+  for (unsigned i = 0; i < vlen; i++) {
+    unsigned char *p = (unsigned char *)vec + (size_t)i * 64;
+    uint64_t name = *(uint64_t *)(p + 0);
+    uint32_t namelen = *(uint32_t *)(p + 8);
+    uint64_t iov = *(uint64_t *)(p + 16);
+    uint64_t iovlen = *(uint64_t *)(p + 24);
+    struct sockaddr_storage ss;
+    socklen_t sl = 0;
+    if (name && namelen >= 2)
+      sl = lin_to_mac_sockaddr((void *)(uintptr_t)name, namelen, &ss);
+    struct msghdr dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.msg_iov = (struct iovec *)(uintptr_t)iov;
+    dm.msg_iovlen = (int)iovlen;
+    if (sl) {
+      dm.msg_name = &ss;
+      dm.msg_namelen = sl;
+    }
+    long r = RET(sendmsg(fd, &dm, flags));
+    if (r < 0) { last = r; break; }
+    *(uint32_t *)(p + 56) = (uint32_t)r;
+    sent++;
+  }
+  leave_host_tls(tp);
+  return sent ? sent : last;
+}
+
 long hook_sendmsg(int fd, const void *msg, int flags) {
   const struct msghdr *m = (const struct msghdr *)msg;
   if (nl_is_fd(fd)) {
@@ -1235,7 +1280,7 @@ long hook_recvmsg(int fd, void *msg, int flags) {
 long hook_socketpair(int domain, int type, int protocol, int *sv) {
   int extra = type & ~0xf;
   int base_type = type & 0xf;
-  long r = RET(socketpair(domain, base_type, protocol, sv));
+  long r = RET(socketpair(lin_domain_to_mac(domain), base_type, protocol, sv));
   if (r >= 0) {
     for (int i = 0; i < 2; i++) {
       if (extra & 0x800) fcntl(sv[i], F_SETFL, fcntl(sv[i], F_GETFL) | O_NONBLOCK);

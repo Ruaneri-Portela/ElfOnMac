@@ -217,6 +217,7 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
 long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
                    void *salenp);
 long hook_sendmsg(int fd, const void *msg, int flags);
+long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags);
 long hook_recvmsg(int fd, void *msg, int flags);
 long hook_socketpair(int domain, int type, int protocol, int *sv);
 long hook_setsockopt(int fd, int level, int opt, const void *val, long len);
