@@ -765,6 +765,7 @@ int main(int argc, const char **argv) {
                             -1, 0);
     guest_mmap_used = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(g_host_tp));
+    if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
     uintptr_t tls = (uintptr_t)guest_mmap_arena + GUEST_MMAP_ARENA_SIZE_LOCAL / 2;
     g_guest_tp = tls;
     /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */

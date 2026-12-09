@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "elfonmac.h"
+#include "linuxfs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -625,6 +626,8 @@ long hook_times(void *buf) { /* Linux struct tms is 4x long -- same as macOS */
  *  File system
  * ============================================================ */
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
+  int vfd = lfs_open(path, flags);
+  if (vfd >= 0) return vfd;
   /* /proc é suportado por um diretório temporário real: assim o
    * parser de mtab/proc do BusyBox usa stdio normal, sem código especial. */
   if (g_proc_root[0] &&
@@ -651,6 +654,7 @@ long hook_creat(const char *path, int mode) {
   return RET(creat(path, (mode_t)mode));
 }
 long hook_read_g(int fd, void *buf, size_t n) {
+  if (fd >= LFS_FD_BASE) return lfs_read(fd, buf, n);
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
     uintptr_t tp;
@@ -664,6 +668,7 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   return RET(write(fd, buf, n));
 }
 long hook_close_fd(int fd) {
+  if (fd >= LFS_FD_BASE) return lfs_close(fd);
   if (fd >= 0 && fd < MAX_DIRFDS && g_dirs[fd]) {
     closedir(g_dirs[fd]);
     g_dirs[fd] = NULL;
@@ -799,12 +804,14 @@ long hook_faccessat(int dirfd, const char *path, int mode, int flags) {
 long hook_chdir(const char *path) { return RET(chdir(path)); }
 long hook_fchdir(int fd) { return RET(fchdir(fd)); }
 long hook_lseek(int fd, long offset, int whence) {
+  if (fd >= LFS_FD_BASE) return lfs_lseek(fd, offset, whence);
   long r = RET(lseek(fd, offset, whence));
   if (elf_debug())
     fprintf(stderr, "[DBG] lseek(%d,%ld,%d) -> %ld\n", fd, offset, whence, r);
   return r;
 }
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
+  if (lfs_readlink(path, buf, bufsiz) >= 0) return 0;
   return RET(readlinkat(mac_dirfd(dirfd), path, buf, bufsiz));
 }
 long hook_getcwd(char *buf, size_t size) { return RET(getcwd(buf, size)); }
@@ -865,6 +872,7 @@ static void fill_statfs(struct linux_statfs *ls, const struct statfs *ms) {
   ls->f_frsize = ms->f_bsize;
 }
 long hook_statfs(const char *path, struct linux_statfs *buf) {
+  if (lfs_statfs(path, buf) == 0) return 0;
   struct statfs st;
   long r = RET(statfs(path, &st));
   if (r == -1) return r;
@@ -942,6 +950,7 @@ long hook_fstat(int fd, struct linux_stat *buf) {
 }
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
                      int flags) {
+  if (lfs_stat(path, (linux_stat_t *)buf) == 0) return 0;
   struct stat st;
   int mflags = (flags & LINUX_AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0;
   long r = RET(fstatat(mac_dirfd(dirfd), path, &st, mflags));
