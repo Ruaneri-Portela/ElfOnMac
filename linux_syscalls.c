@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -33,6 +35,16 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__aarch64__) || defined(__arm64__)
+#define EOM_READ_TP(v) __asm__ volatile("mrs %0, tpidr_el0" : "=r"(v))
+#define EOM_WRITE_TP(v) __asm__ volatile("msr tpidr_el0, %0" ::"r"(v) : "memory")
+#define EOM_READ_SP(v) __asm__ volatile("mov %0, sp" : "=r"(v))
+#else
+#define EOM_READ_TP(v) ((v) = 0)
+#define EOM_WRITE_TP(v) ((void)(v))
+#define EOM_READ_SP(v) ((v) = 0)
+#endif
 
 static char g_proc_root[128];
 
@@ -235,12 +247,12 @@ static inline void *guest_lr(void) {
 extern uintptr_t g_host_tp;
 static inline uintptr_t enter_host_tls(void) {
   uintptr_t tp;
-  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
-  __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_host_tp) : "memory");
+  EOM_READ_TP(tp);
+  EOM_WRITE_TP(g_host_tp);
   return tp;
 }
 static inline void leave_host_tls(uintptr_t tp) {
-  __asm__ volatile("msr tpidr_el0, %0" ::"r"(tp) : "memory");
+  EOM_WRITE_TP(tp);
 }
 
 /* ============================================================
@@ -368,7 +380,54 @@ long hook_get_robust_list(int tid, void **head, size_t *len) {
 }
 long hook_getpid(void) { return getpid(); }
 long hook_getppid(void) { return getppid(); }
-long hook_gettid(void) { return getpid(); }
+long hook_gettid(void) {
+  uint64_t tid = 0;
+  int e = pthread_threadid_np(NULL, &tid);
+  return e ? -to_linux_errno(e) : (long)tid;
+}
+/* Credentials are virtualized: the guest sees root, the Darwin process does
+ * not change its real credentials. This matches the x86-64 dispatcher. */
+long hook_setuid(unsigned uid) { (void)uid; return 0; }
+long hook_setgid(unsigned gid) { (void)gid; return 0; }
+long hook_setreuid(unsigned ruid, unsigned euid) {
+  (void)ruid; (void)euid; return 0;
+}
+long hook_setregid(unsigned rgid, unsigned egid) {
+  (void)rgid; (void)egid; return 0;
+}
+long hook_setresuid(unsigned ruid, unsigned euid, unsigned suid) {
+  (void)ruid; (void)euid; (void)suid; return 0;
+}
+long hook_getresuid(unsigned *ruid, unsigned *euid, unsigned *suid) {
+  if (!ruid || !euid || !suid) return fail(14);
+  *ruid = *euid = *suid = 0;
+  return 0;
+}
+long hook_setresgid(unsigned rgid, unsigned egid, unsigned sgid) {
+  (void)rgid; (void)egid; (void)sgid; return 0;
+}
+long hook_getresgid(unsigned *rgid, unsigned *egid, unsigned *sgid) {
+  if (!rgid || !egid || !sgid) return fail(14);
+  *rgid = *egid = *sgid = 0;
+  return 0;
+}
+long hook_setfsuid(unsigned uid) { (void)uid; return 0; }
+long hook_setfsgid(unsigned gid) { (void)gid; return 0; }
+long hook_setgroups(size_t size, const unsigned *groups) {
+  (void)size; (void)groups; return 0;
+}
+long hook_time(long *tloc) {
+  time_t now = time(NULL);
+  if (now == (time_t)-1) return -to_linux_errno(errno);
+  if (tloc) *tloc = (long)now;
+  return (long)now;
+}
+long hook_truncate(const char *path, int64_t length) {
+  return RET(truncate(path, (off_t)length));
+}
+long hook_ftruncate(int fd, int64_t length) {
+  return RET(ftruncate(fd, (off_t)length));
+}
 long hook_getuid(void) { return 0; }
 long hook_geteuid(void) { return 0; }
 long hook_getgid(void) { return 0; }
@@ -385,17 +444,45 @@ long hook_getpgid(int pid) { return RET(getpgid(pid)); }
 long hook_setpgid(int pid, int pgid) { return RET(setpgid(pid, pgid)); }
 long hook_umask(int mask) { return RET(umask(mask)); }
 long hook_sched_yield(void) { return RET(sched_yield()); }
-long hook_sched_getscheduler(int pid) { (void)pid; return 0; /* SCHED_OTHER */ }
-long hook_sched_setscheduler(int pid, int policy, void *param) {
-  (void)pid; (void)policy; (void)param; return 0;
-}
-long hook_sched_getparam(int pid, void *param) {
-  (void)pid;
-  if (param) *(int *)param = 0;
+static long sched_check_pid(int pid) {
+  if (pid < 0) return fail(22);
+  if (pid > 0 && kill(pid, 0) < 0) return -to_linux_errno(errno);
   return 0;
 }
-long hook_sched_get_priority_max(int policy) { (void)policy; return 0; }
-long hook_sched_get_priority_min(int policy) { (void)policy; return 0; }
+static long sched_check_policy(int policy) {
+  if (policy == 0) return 0;              /* Linux SCHED_OTHER */
+  if (policy == 1 || policy == 2 || policy == 3 || policy == 5)
+    return fail(38);                      /* valid Linux policy, no Darwin map */
+  return fail(22);
+}
+long hook_sched_getscheduler(int pid) {
+  long r = sched_check_pid(pid);
+  return r < 0 ? r : 0;                   /* guest processes use SCHED_OTHER */
+}
+long hook_sched_setscheduler(int pid, int policy, void *param) {
+  long r = sched_check_pid(pid);
+  if (r < 0) return r;
+  r = sched_check_policy(policy);
+  if (r < 0) return r;
+  if (!param) return fail(14);
+  if (*(int *)param != 0) return fail(22);
+  return 0;
+}
+long hook_sched_getparam(int pid, void *param) {
+  long r = sched_check_pid(pid);
+  if (r < 0) return r;
+  if (!param) return fail(14);
+  *(int *)param = 0;
+  return 0;
+}
+long hook_sched_get_priority_max(int policy) {
+  long r = sched_check_policy(policy);
+  return r < 0 ? r : 0;
+}
+long hook_sched_get_priority_min(int policy) {
+  long r = sched_check_policy(policy);
+  return r < 0 ? r : 0;
+}
 long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
   (void)pid;
   int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
@@ -489,10 +576,10 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   eom_sigslot_t s = g_sigslots[sig];
   if (!s.handler || s.handler == (void *)1) return;
   uintptr_t old_tp;
-  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(old_tp));
+  EOM_READ_TP(old_tp);
   uintptr_t gtp = g_guest_tp_good;
   if (gtp)
-    __asm__ volatile("msr tpidr_el0, %0" ::"r"(gtp) : "memory");
+    EOM_WRITE_TP(gtp);
   unsigned char fake[160];
   memset(fake, 0, sizeof(fake));
   int signo = info ? info->si_signo : sig;
@@ -506,7 +593,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     void (*fn)(int) = (void (*)(int))s.handler;
     fn(sig);
   }
-  __asm__ volatile("msr tpidr_el0, %0" ::"r"(old_tp) : "memory");
+  EOM_WRITE_TP(old_tp);
   g_sig_bridge_ran = 1;
 }
 
@@ -531,8 +618,8 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
   }
   if (getenv("ELFONMAC_VERBOSE")) {
     uintptr_t csp, ctp;
-    __asm__ volatile("mov %0, sp" : "=r"(csp));
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(ctp));
+    EOM_READ_SP(csp);
+    EOM_READ_TP(ctp);
     fprintf(stderr,
             "[SIG] enter sig=%d act=%p handler=%p old=%p sp=%#llx tp=%#llx\n",
             sig, (const void *)act, act ? act->handler : NULL, (void *)old,
@@ -573,7 +660,7 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
   case 0: mh = SIG_BLOCK; break;
   case 1: mh = SIG_UNBLOCK; break;
   case 2: mh = SIG_SETMASK; break;
-  default: return fail(22);
+  default: leave_host_tls(tp); return fail(22);
   }
   sigset_t ms, mold;
   if (set) {
@@ -583,7 +670,7 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
       if (bits & (1U << (s - 1))) sigaddset(&ms, s);
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
-  if (r == -1) return RET(r);
+  if (r == -1) { leave_host_tls(tp); return RET(r); }
   if (old) {
     uint32_t bits = 0;
     for (int s = 1; s <= 32; s++)
@@ -841,7 +928,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
 long hook_clone(void) {
   uintptr_t host_tp = enter_host_tls();
   pid_t p = fork();
-  if (p == 0) __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_guest_tp) : "memory");
+  if (p == 0) EOM_WRITE_TP(g_guest_tp);
   else leave_host_tls(host_tp);
   return p == -1 ? RET(p) : (long)p;
 }
@@ -1250,7 +1337,7 @@ long hook_read_g(int fd, void *buf, size_t n) {
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
     uintptr_t tp;
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    EOM_READ_TP(tp);
     fprintf(stderr, "[DBG] read(%d,%p,%zu) -> %ld tp=%#llx", fd, buf, n, _r,
             (unsigned long long)tp);
     if (_r > 0 && _r <= 8) {
@@ -1354,6 +1441,12 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
   if (elf_debug())
     fprintf(stderr, "[DBG] fcntl(%d,%d,%ld) -> %ld\n", fd, cmd, arg, out);
   return out;
+}
+long hook_flock(int fd, int operation) {
+  int op = operation & ~4; /* Linux LOCK_NB */
+  if (operation & ~15) return fail(22);
+  if (op != 1 && op != 2 && op != 8) return fail(22);
+  return RET(flock(fd, operation));
 }
 /* termios: Linux aarch64 tem c_line + 19 cc; macOS tem 20 cc sem c_line. */
 struct linux_termios {
@@ -2217,7 +2310,7 @@ long hook_setrlimit(int resource, const struct linux_rlimit *buf) {
 
 long hook_uname(void *buf) {
   uintptr_t dbg_tp;
-  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(dbg_tp));
+  EOM_READ_TP(dbg_tp);
   if (elf_debug())
     fprintf(stderr, "[DBG] uname tp=%#llx\n", (unsigned long long)dbg_tp);
   /* Linux struct utsname: 6 fields x 65 bytes */
@@ -2231,7 +2324,7 @@ long hook_uname(void *buf) {
     strncpy(p + i * 65, fields[i], 64);
     p[i * 65 + 64] = '\0';
   }
-  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(dbg_tp));
+  EOM_READ_TP(dbg_tp);
   if (elf_debug()) {
     fprintf(stderr, "[DBG] uname end tp=%#llx sys=%s node=%s rel=%s\n",
             (unsigned long long)dbg_tp, (char *)buf, (char *)buf + 65,

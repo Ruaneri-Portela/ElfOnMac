@@ -34,6 +34,7 @@ void arch_enter(void *entry, int argc, const char **argv);
 void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias);
 void arch_add_exec_range(uint64_t addr, size_t size);
 void arch_reset_exec_ranges(void);
+int arch_is_exec_addr(uint64_t vaddr);
 void arch_add_imm_addr(uint64_t vaddr);
 void arch_add_fs_addr(uint64_t vaddr);
 uint64_t guest_to_host(uint64_t a);
@@ -97,9 +98,10 @@ int hook_fcntl(int fd, int cmd, long arg);
 uint64_t hook_syscall_dispatch(uint64_t x0, uint64_t x1, uint64_t x2,
                                uint64_t x3, uint64_t x4, uint64_t x5,
                                uint64_t x8);
-long hook_syscall_enosys(void);
+#endif
 
 /* --- Linux -> macOS syscall translation layer --- */
+long hook_syscall_enosys(void);
 struct linux_stat;
 struct linux_sigaction;
 struct linux_rlimit;
@@ -114,6 +116,20 @@ long hook_get_robust_list(int tid, void **head, size_t *len);
 long hook_getpid(void);
 long hook_getppid(void);
 long hook_gettid(void);
+long hook_setuid(unsigned uid);
+long hook_setgid(unsigned gid);
+long hook_setreuid(unsigned ruid, unsigned euid);
+long hook_setregid(unsigned rgid, unsigned egid);
+long hook_setresuid(unsigned ruid, unsigned euid, unsigned suid);
+long hook_getresuid(unsigned *ruid, unsigned *euid, unsigned *suid);
+long hook_setresgid(unsigned rgid, unsigned egid, unsigned sgid);
+long hook_getresgid(unsigned *rgid, unsigned *egid, unsigned *sgid);
+long hook_setfsuid(unsigned uid);
+long hook_setfsgid(unsigned gid);
+long hook_setgroups(size_t size, const unsigned *groups);
+long hook_time(long *tloc);
+long hook_truncate(const char *path, int64_t length);
+long hook_ftruncate(int fd, int64_t length);
 long hook_getuid(void);
 long hook_geteuid(void);
 long hook_getgid(void);
@@ -223,6 +239,7 @@ long hook_dup(int fd);
 long hook_dup3(int oldfd, int newfd, int flags);
 long hook_dup2(int oldfd, int newfd);
 long hook_fcntl_cmd(int fd, int cmd, long arg);
+long hook_flock(int fd, int operation);
 long hook_ioctl(int fd, unsigned long req, unsigned long arg);
 long hook_lseek(int fd, long offset, int whence);
 long hook_faccessat(int dirfd, const char *path, int mode, int flags);
@@ -274,6 +291,14 @@ long hook_getrlimit(int resource, struct linux_rlimit *buf);
 long hook_setrlimit(int resource, const struct linux_rlimit *buf);
 long hook_uname(void *buf);
 
+/* These arenas are shared with linux_syscalls.c on both host architectures. */
+extern void *guest_heap_base;
+extern size_t guest_heap_size;
+extern void *guest_brk_cur;
+extern void *guest_mmap_arena;
+extern size_t guest_mmap_used;
+
+#ifdef __aarch64__
 void run_linux_entry(void (*entry)(void), int argc, const char **argv)
     __attribute__((noreturn));
 void scan_for_syscalls(void *seg, size_t size, void *stack);
@@ -297,12 +322,7 @@ extern uint8_t trampoline_undefined_syscall_patch_point[];
 extern uint8_t trampoline_undefined_syscall_end[];
 extern uint8_t run_linux_entry_end[];
 
-extern void *guest_heap_base;
-extern size_t guest_heap_size;
-extern void *guest_brk_cur;
 #define GUEST_MMAP_ARENA_SIZE (512ULL * 1024 * 1024)
-extern void *guest_mmap_arena;
-extern size_t guest_mmap_used;
 
 void *hook_brk_g(void *addr);
 long hook_mprotect_g(void *addr, size_t len, int prot);
