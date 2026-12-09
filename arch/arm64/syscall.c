@@ -215,7 +215,7 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
       .patch_retaddr = (uintptr_t)return_addr,
       .patch_stack = (uintptr_t)stack,
       .patch_stack_base = (uintptr_t)jit_stack_base,
-      .patch_host_tp = (uintptr_t)g_host_tp,
+      .patch_host_tp = (uintptr_t)&g_guest_tp_good,
       .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
       .patch_exit_tp = (uintptr_t)&g_guest_tp_good,
       .patch_offset_stack = trampoline_defined_syscall_patch_point_stack -
@@ -255,7 +255,7 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .patch_retaddr = (uintptr_t)return_addr,
       .patch_stack = (uintptr_t)stack,
       .patch_stack_base = (uintptr_t)jit_stack_base,
-      .patch_host_tp = (uintptr_t)g_host_tp,
+      .patch_host_tp = (uintptr_t)&g_guest_tp_good,
       .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
       .patch_exit_tp = (uintptr_t)&g_guest_tp_good,
       .patch_offset_stack = trampoline_undefined_syscall_patch_stack -

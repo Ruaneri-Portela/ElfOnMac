@@ -234,7 +234,8 @@ _trampoline_undefined_syscall_patch_host_tp:
     movk    x17, #0, lsl #16
     movk    x17, #0, lsl #32
     movk    x17, #0, lsl #48
-    msr     tpidr_el0, x17
+    ldr     x16, [x17]
+    msr     tpidr_el0, x16
 _trampoline_undefined_syscall_patch_function:
     movz    x16, #0
     movk    x16, #0, lsl #16
@@ -370,7 +371,8 @@ _trampoline_defined_syscall_patch_host_tp:
     movk    x17, #0, lsl #16
     movk    x17, #0, lsl #32
     movk    x17, #0, lsl #48
-    msr     tpidr_el0, x17
+    ldr     x16, [x17]
+    msr     tpidr_el0, x16
 _trampoline_defined_syscall_patch_point_handler:
     movz    x16, #0
     movk    x16, #0, lsl #16

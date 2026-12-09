@@ -83,11 +83,73 @@ const char *g_chroot_dir;
 const char *g_loader_abs;
 int g_prefer_low_mmap;
 
+/* Resolve um caminho absoluto do convidado dentro da raiz do chroot,
+ * seguindo symlinks como o kernel faria: um symlink ABSOLUTO aponta para
+ * dentro do chroot, nao para a raiz do host. */
+static int resolve_in_root(const char *path, char *out, size_t n) {
+  char pend[1024];
+  snprintf(pend, sizeof(pend), "%s", path);
+  char cur[1024];
+  snprintf(cur, sizeof(cur), "%s", g_chroot_dir);
+  int links = 0;
+  while (pend[0]) {
+    char *slash = strchr(pend, '/');
+    char comp[256];
+    char rest[1024];
+    if (slash) {
+      size_t cl = (size_t)(slash - pend);
+      if (cl >= sizeof(comp)) return -1;
+      memcpy(comp, pend, cl);
+      comp[cl] = 0;
+      snprintf(rest, sizeof(rest), "%s", slash + 1);
+    } else {
+      snprintf(comp, sizeof(comp), "%s", pend);
+      rest[0] = 0;
+    }
+    snprintf(pend, sizeof(pend), "%s", rest);
+    if (!comp[0] || !strcmp(comp, "."))
+      continue;
+    if (!strcmp(comp, "..")) {
+      char *q = strrchr(cur, '/');
+      if (q && (size_t)(q - cur) > strlen(g_chroot_dir))
+        *q = 0;
+      continue;
+    }
+    char cand[1200];
+    snprintf(cand, sizeof(cand), "%s/%s", cur, comp);
+    if (getenv("ELFONMAC_RESDBG"))
+      fprintf(stderr, "[RES] pend='%s' cur='%s' comp='%s'\n", pend, cur, comp);
+    struct stat st;
+    if (lstat(cand, &st) == 0 && S_ISLNK(st.st_mode)) {
+      if (++links > 40) return -1;
+      char tgt[1024];
+      ssize_t tl = readlink(cand, tgt, sizeof(tgt) - 1);
+      if (tl <= 0) return -1;
+      tgt[tl] = 0;
+      char novo[1024];
+      if (tgt[0] == '/') {
+        /* symlink absoluto: recomeca na raiz do chroot */
+        snprintf(cur, sizeof(cur), "%s", g_chroot_dir);
+        snprintf(novo, sizeof(novo), "%s%s%s", tgt + 1,
+                 pend[0] ? "/" : "", pend);
+      } else {
+        snprintf(novo, sizeof(novo), "%s%s%s", tgt,
+                 pend[0] ? "/" : "", pend);
+      }
+      snprintf(pend, sizeof(pend), "%s", novo);
+      continue;
+    }
+    snprintf(cur, sizeof(cur), "%s", cand);
+  }
+  snprintf(out, n, "%s", cur);
+  return 0;
+}
+
 /* Mapeia caminhos do convidado para o filesystem do host:
  *  - /proc vai para o diretorio temporario real (opendir/chdir/stat);
- *  - com chroot ativo, caminhos absolutos ganham o prefixo da raiz.
+ *  - com chroot ativo, caminhos absolutos resolvem dentro da raiz.
  * E preciso antes de qualquer lfs_* e de qualquer syscall de caminho. */
-static const char *map_guest_path(const char *path, char *tmp, size_t n) {
+const char *map_guest_path(const char *path, char *tmp, size_t n) {
   if (!path) return path;
   if (g_proc_root[0] &&
       (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0)) {
@@ -95,6 +157,8 @@ static const char *map_guest_path(const char *path, char *tmp, size_t n) {
     return tmp;
   }
   if (g_chroot_dir && g_chroot_dir[0] && path[0] == '/') {
+    if (resolve_in_root(path, tmp, n) == 0)
+      return tmp;
     snprintf(tmp, n, "%s%s", g_chroot_dir, path);
     return tmp;
   }
@@ -285,6 +349,22 @@ static inline void leave_host_tls(uintptr_t tp) {
   EOM_WRITE_TP(tp);
 }
 
+/* Guarda de TLS com cleanup: qualquer `return` restaura o TP. Substitui os
+ * pares enter/leave manuais, que vazavam o TP do host em caminhos de erro. */
+typedef struct {
+  uintptr_t tp;
+} tls_guard_t;
+static void tls_guard_restore(tls_guard_t *g) {
+  if (g->tp)
+    EOM_WRITE_TP(g->tp);
+}
+static tls_guard_t tls_guard_enter(void) {
+  tls_guard_t g;
+  EOM_READ_TP(g.tp);
+  EOM_WRITE_TP(g_host_tp);
+  return g;
+}
+
 /* ============================================================
  *  ERRNO: Linux numbers != macOS numbers
  * ============================================================ */
@@ -397,9 +477,8 @@ static int mac_to_linux_open_flags(int f) {
  *  Basic process syscalls
  * ============================================================ */
 long hook_exit_group(int code) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   exit(code);
-  leave_host_tls(tp);
   return code;
 }
 long hook_set_tid_address(void *tidptr) { (void)tidptr; return getpid(); }
@@ -710,7 +789,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
 
 long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
                        struct linux_sigaction *old, size_t sigsetsize) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   (void)sigsetsize;
   struct sigaction sa, oldsa;
   memset(&sa, 0, sizeof(sa));
@@ -720,6 +799,8 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     g_sigslots[sig].flags = act->flags;
     g_sigslots[sig].used = 1;
     if (!act->handler || act->handler == (void *)1) {
+      sa.sa_handler = (void (*)(int))act->handler;
+    } else if (getenv("EOM_NO_BRIDGE")) {
       sa.sa_handler = (void (*)(int))act->handler;
     } else {
       sa.sa_sigaction = eom_sig_bridge;
@@ -757,21 +838,20 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
   }
   if (getenv("ELFONMAC_VERBOSE"))
     fprintf(stderr, "[SIG] pre-leave sig=%d\n", sig);
-  leave_host_tls(tp);
   if (getenv("ELFONMAC_VERBOSE"))
     fprintf(stderr, "[SIG] leave sig=%d r=%d\n", sig, r);
   return RET(r);
 }
 long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
                          size_t sigsetsize) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   (void)sigsetsize;
   int mh;
   switch (how) {
   case 0: mh = SIG_BLOCK; break;
   case 1: mh = SIG_UNBLOCK; break;
   case 2: mh = SIG_SETMASK; break;
-  default: leave_host_tls(tp); return fail(22);
+  default: return fail(22);
   }
   sigset_t ms, mold;
   if (set) {
@@ -781,14 +861,13 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
       if (bits & (1U << (s - 1))) sigaddset(&ms, s);
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
-  if (r == -1) { leave_host_tls(tp); return RET(r); }
+  if (r == -1) { return RET(r); }
   if (old) {
     uint32_t bits = 0;
     for (int s = 1; s <= 32; s++)
       if (sigismember(&mold, s)) bits |= 1U << (s - 1);
     mac_sigset_to_linux(bits, old);
   }
-  leave_host_tls(tp);
   return 0;
 }
 long hook_rt_sigreturn(void) { return 0; }
@@ -825,15 +904,13 @@ long hook_nanosleep(const struct timespec *req, struct timespec *rem) {
 }
 long hook_setitimer(int which, const struct itimerval *nw,
                     struct itimerval *old) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = RET(setitimer(which, nw, old));
-  leave_host_tls(tp);
   return r;
 }
 long hook_getitimer(int which, struct itimerval *cur) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = RET(getitimer(which, cur));
-  leave_host_tls(tp);
   return r;
 }
 long hook_gettimeofday(struct timeval *tv, void *tz) {
@@ -841,9 +918,8 @@ long hook_gettimeofday(struct timeval *tv, void *tz) {
 }
 long hook_getrandom(void *buf, size_t len, unsigned int flags) {
   (void)flags;
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   arc4random_buf(buf, len);
-  leave_host_tls(tp);
   return (long)len;
 }
 /* Linux struct sysinfo (arch/generic) */
@@ -888,10 +964,9 @@ long hook_getrusage(int who, struct linux_rusage *buf) {
 }
 
 long hook_wait4(int pid, int *status, int options, void *rusage) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   int st = 0;
   pid_t r = wait4(pid, &st, options, NULL);
-  leave_host_tls(tp);
   if (r == -1) return RET(r);
   if (status) *status = st;
   if (rusage) memset(rusage, 0, sizeof(struct linux_rusage));
@@ -1297,7 +1372,7 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
 /* sendmmsg: msghdr do Linux (64-bit, layout 56 bytes) dentro de mmsghdr
  * de 64 bytes. Traduzimos campo a campo e devolvemos msg_len. */
 long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long sent = 0, last = -9;
   for (unsigned i = 0; i < vlen; i++) {
     unsigned char *p = (unsigned char *)vec + (size_t)i * 64;
@@ -1322,7 +1397,6 @@ long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
     *(uint32_t *)(p + 56) = (uint32_t)r;
     sent++;
   }
-  leave_host_tls(tp);
   return sent ? sent : last;
 }
 
@@ -1498,9 +1572,8 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
   return r;
 }
 long hook_openat(int dirfd, const char *path, int flags, int mode) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = impl_openat(dirfd, path, flags, mode);
-  leave_host_tls(tp);
   return r;
 }
 long hook_creat(const char *path, int mode) {
@@ -1563,9 +1636,8 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
     }
     return nl_sendto(fd, tmp, n);
   }
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = RET(writev(fd, iov, iovcnt));
-  leave_host_tls(tp);
   if (elf_debug() && g_writev_dbg++ < 12 && iovcnt > 0) {
     unsigned char c = iov[0].iov_len ? *(unsigned char *)iov[0].iov_base : 0;
     fprintf(stderr, "[DBG] writev fd=%d n=%d len=%zu len2=%zu first=%#x -> %ld [",
@@ -1608,7 +1680,7 @@ struct linux_flock {
 };
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
   int mcmd = cmd;
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   switch (cmd) {
   case 1030: mcmd = F_DUPFD_CLOEXEC; break; /* F_DUPFD_CLOEXEC */
   case 5: mcmd = F_GETLK; break;            /* Linux F_GETLK */
@@ -1645,7 +1717,6 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
     /* F_GETFL returns macOS flags; translate back to Linux flags */
     out = (cmd == 3 && r != -1) ? mac_to_linux_open_flags(r) : RET(r);
   }
-  leave_host_tls(tp);
   if (elf_debug())
     fprintf(stderr, "[DBG] fcntl(%d,%d,%ld) -> %ld\n", fd, cmd, arg, out);
   return out;
@@ -1851,7 +1922,7 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   unsigned long r;
   struct termios mt;
   struct linux_termios *lt = (struct linux_termios *)arg;
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long out;
   switch (req) {
   case 0x5413: r = TIOCGWINSZ; break;
@@ -1859,13 +1930,11 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   case 0x5401: /* TCGETS */
     out = ioctl(fd, TIOCGETA, &mt);
     if (out == 0) mac2lin_termios(&mt, lt);
-    leave_host_tls(tp);
-    return RET(out);
+      return RET(out);
   case 0x5402: /* TCSETS */
     lin2mac_termios(lt, &mt);
     out = ioctl(fd, TIOCSETA, &mt);
-    leave_host_tls(tp);
-    return RET(out);
+      return RET(out);
   case 0x540B: r = TIOCSETAF; break;
   case 0x540F: r = TIOCGPGRP; break; /* TCGETPGRP */
   case 0x8942: {                    /* SIOCGIFHWADDR (Linux) */
@@ -1891,8 +1960,7 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     unsigned char *out = (unsigned char *)arg;
     *(unsigned short *)(out + 16) = hwtype;
     memcpy(out + 18, mac, 6);
-    leave_host_tls(tp);
-    return 0;
+      return 0;
   }
   case 0x5410: r = TIOCSPGRP; break; /* TCSETPGRP */
   case 0x540E: r = TIOCSCTTY; break;  /* TIOCSCTTY */
@@ -1906,7 +1974,6 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     ws->ws_xpixel = ws->ws_ypixel = 0;
     out = 0;
   }
-  leave_host_tls(tp);
   if (elf_debug()) fprintf(stderr, "[DBG] ioctl(%d,%#lx) -> %ld\n", fd, req, out);
   return out;
 }
@@ -2216,9 +2283,8 @@ struct linux_dirent64 {
 static long impl_getdents64(int fd, void *buf, size_t count);
 
 long hook_getdents64(int fd, void *buf, size_t count) {
-  uintptr_t tp = enter_host_tls();
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = impl_getdents64(fd, buf, count);
-  leave_host_tls(tp);
   return r;
 }
 

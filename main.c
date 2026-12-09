@@ -12,6 +12,7 @@
 #include "elfonmac.h"
 #include "linuxfs.h"
 #include "elf/dynload.h"
+#include "nethelper.h"
 
 static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
   return v >= lo + (uint64_t)bias ? v - (uint64_t)bias : v;
@@ -87,12 +88,14 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         }
       }
     }
-    uintptr_t cur_tp = 0;
+    uintptr_t cur_tp = 0, cur_tpro = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur_tp));
-    fprintf(stderr, "[CRASH] tp=0x%llx good=0x%llx host=0x%llx\n",
-            (unsigned long long)cur_tp,
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(cur_tpro));
+    fprintf(stderr,
+            "[CRASH] tp=0x%llx tpro=0x%llx good=0x%llx host=0x%llx pid=%d\n",
+            (unsigned long long)cur_tp, (unsigned long long)cur_tpro,
             (unsigned long long)g_guest_tp_good,
-            (unsigned long long)g_host_tp);
+            (unsigned long long)g_host_tp, getpid());
     uintptr_t htp = g_host_tp;
     if (htp)
       __asm__ volatile("msr tpidr_el0, %0" ::"r"(htp) : "memory");
@@ -138,6 +141,21 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       if (dladdr((void *)(uintptr_t)lr, &di) && di.dli_sname)
         fprintf(stderr, "[CRASH] lr in %s (+0x%llx)\n", di.dli_sname,
                 (unsigned long long)(lr - (uint64_t)(uintptr_t)di.dli_saddr));
+    }
+    /* dump completo de registos com modulo+offset */
+    if (getenv("ELFONMAC_DEBUG")) {
+      for (int i = 0; i < 29; i++) {
+        uintptr_t v = (uintptr_t)uc->uc_mcontext->__ss.__x[i];
+        uintptr_t off = 0;
+        const char *mn = eom_module_name(v, &off);
+        if (mn)
+          fprintf(stderr, "[CRASH] x%d in %s+0x%llx\n", i, mn,
+                  (unsigned long long)off);
+      }
+      uintptr_t v = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+      uintptr_t off = 0;
+      const char *mn = eom_module_name(v, &off);
+      if (mn) fprintf(stderr, "[CRASH] sp in %s+0x%llx\n", mn, (unsigned long long)off);
     }
     /* varre a stack atras de enderecos de retorno dentro da imagem do
      * convidado, para reconstruir a cadeia de chamadas */
@@ -562,10 +580,10 @@ int main(int argc, const char **argv) {
   /* Com chroot, o ELF do convidado e um caminho dentro da raiz. */
   char elf_host_path[1024];
   const char *elf_path = g_guest_elf ? g_guest_elf : argv[1];
-  if (g_chroot_dir && g_chroot_dir[0] && elf_path[0] == '/') {
-    snprintf(elf_host_path, sizeof(elf_host_path), "%s%s", g_chroot_dir, elf_path);
-    elf_path = elf_host_path;
-  }
+  if (g_chroot_dir && g_chroot_dir[0] && elf_path[0] == '/')
+    elf_path = map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[DBG] elf_path='%s'\n", elf_path);
   int fd = open(elf_path, O_RDONLY);
   if (fd < 0)
     die("open");
@@ -1108,6 +1126,21 @@ int main(int argc, const char **argv) {
     fprintf(stderr, "[+] entering Linux entry with argc=%d\n", guest_argc);
     for (int k = 0; k < guest_argc; k++)
       fprintf(stderr, "[+] argv[%d]=%s\n", k, guest_argv[k]);
+  }
+
+  /* traceroute precisa de socket raw (so root no host): usa o traceroute
+   * nativo do macOS, como ja se fazia no dispatcher x86-64. */
+  if (eh.e_machine == EM_AARCH64 && guest_argc >= 2 &&
+      (!strcmp(guest_argv[1], "traceroute") ||
+       !strcmp(guest_argv[1], "traceroute6"))) {
+    const char *args[64];
+    int k = 0;
+    args[k++] = "/usr/sbin/traceroute";
+    for (int i = 2; i < guest_argc && k < 62; i++)
+      args[k++] = guest_argv[i];
+    args[k] = NULL;
+    elf_nethelper(1, args);
+    return 0;
   }
 
   /* sh sem -c: le comandos do stdin e executa via "sh -c" */
