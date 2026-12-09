@@ -149,8 +149,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         uintptr_t off = 0;
         const char *mn = eom_module_name(v, &off);
         if (mn)
-          fprintf(stderr, "[CRASH] x%d in %s+0x%llx\n", i, mn,
-                  (unsigned long long)off);
+          fprintf(stderr, "[CRASH] x%d=0x%llx in %s+0x%llx\n", i,
+                  (unsigned long long)v, mn, (unsigned long long)off);
+        else
+          fprintf(stderr, "[CRASH] x%d=0x%llx\n", i,
+                  (unsigned long long)v);
       }
       uintptr_t v = (uintptr_t)uc->uc_mcontext->__ss.__sp;
       uintptr_t off = 0;

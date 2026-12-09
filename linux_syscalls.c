@@ -280,7 +280,11 @@ void init_proc_fs(void) {
   /* exe/cwd/root precisam de caminhos absolutos reais */
   {
     char real_elf[1024];
-    if (g_guest_elf && realpath(g_guest_elf, real_elf)) {
+    char mapped[1024];
+    const char *hostp =
+        g_guest_elf ? map_guest_path(g_guest_elf, mapped, sizeof(mapped))
+                    : NULL;
+    if (hostp && realpath(hostp, real_elf)) {
       snprintf(path, sizeof(path), "%s/1/exe", g_proc_root);
       symlink(real_elf, path);
     } else if (g_guest_elf) {
@@ -2367,6 +2371,10 @@ void *hook_brk_g(void *addr) {
   uintptr_t b = (uintptr_t)guest_heap_base;
   if (p < b || p > b + guest_heap_size)
     return (void *)-12; /* -ENOMEM */
+  /* O kernel Linux da paginas zeradas quando o brk cresce (mesmo depois de
+   * ter encolhido). Sem isto o malloc do convidado ve lixo antigo. */
+  if (p > (uintptr_t)guest_brk_cur)
+    memset(guest_brk_cur, 0, p - (uintptr_t)guest_brk_cur);
   guest_brk_cur = (void *)p;
   return guest_brk_cur;
 }
