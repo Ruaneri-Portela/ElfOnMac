@@ -256,6 +256,7 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt);
 long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off);
 long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off);
 long hook_pipe2(int fds[2], int flags);
+long hook_eventfd2(unsigned int initval, int flags);
 long hook_dup(int fd);
 long hook_dup3(int oldfd, int newfd, int flags);
 long hook_dup2(int oldfd, int newfd);

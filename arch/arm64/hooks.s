@@ -52,6 +52,8 @@
 .extern _os_munmap
 .extern _os_brk
 .extern _os_fcntl
+.extern _eom_probe_thread_entry
+.extern _eom_probe_frame
 
 /* ============================================================================
  * Hooks simples

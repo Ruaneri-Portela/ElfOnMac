@@ -286,14 +286,19 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
   dinâmicos simples funcionam bem (ex.: `python3 -c 'print(1)'` do
   Alpine em ~19/20 execuções). Convidados multithread ainda são
   instáveis: threads `clone` do convidado executam e às vezes
-  completam (Python com threads em ~2/10 execuções), mas restam
+  completam (Python com threads em ~3-9/10 execuções), mas restam
   falhas intermitentes de ponteiro NULL em estruturas do alocador/
-  loader do convidado. Por isso nenhum compilador C dentro do chroot
-  conclui uma compilação ainda: o `cc1` do `gcc` (Debian/Alpine)
-  segfaulta, o `zig cc` inicia as threads trabalhadoras mas falha ao
-  criar/concluir a compilação, e o `apt-get update` não termina.
-  Compilar o kernel Linux dentro do emulador continua, portanto,
-  bloqueado pela estabilização de convidados multithread.
+  loader do convidado. O spawn de workers do `zig cc` agora funciona
+  (eventfd2, tradução de tkill e caps de argv do execve corrigidos),
+  mas a compilação ainda não conclui: o driver zig crasha
+  intermitentemente na inserção na lista de threads do
+  `pthread_create` ou trava com threads do pool girando/abortando
+  em caminhos `abort()` do musl (loops de falha com sinais
+  bloqueados). O `cc1` do `gcc` (Debian/Alpine) falha com ICE em
+  `gen_const_vector` mesmo em entradas triviais, e o
+  `apt-get update` não termina. Compilar o kernel Linux dentro do
+  emulador continua, portanto, bloqueado pela estabilização de
+  convidados multithread e da classe restante de corrupção de heap.
 - `bundle.sh` e os scripts `tests/linux_amd64/*.sh` fixam caminhos do
   MacPorts (`/opt/local`, localização do `zig`) da máquina de
   desenvolvimento.

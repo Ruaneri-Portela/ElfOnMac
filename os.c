@@ -447,6 +447,8 @@ long os_getpid(void) { return (long)getpid(); }
 
 extern __thread int g_in_guest_thread;
 extern __thread int *g_clear_child_tid;
+extern __thread int g_guest_tid;
+extern void eom_unregister_guest_tid(int tid);
 extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 void os_exit(int code) {
   if (g_in_guest_thread) {
@@ -457,6 +459,7 @@ void os_exit(int code) {
       __sync_synchronize();
       __ulock_wake(1 /* UL_COMPARE_AND_WAIT */, g_clear_child_tid, 0);
     }
+    eom_unregister_guest_tid(g_guest_tid);
     pthread_exit((void *)(long)code);
   }
   _exit(code);

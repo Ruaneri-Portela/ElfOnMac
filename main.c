@@ -74,11 +74,19 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     }
     /* Junk-TP fault recovery: TPIDR_EL0 occasionally contains small host
      * junk (0x2..0x2xxx) when guest code runs between syscalls, so a guest
-     * TLS access ([TP+off]) faults at a small address. If the fault is in
-     * guest code, EL0 is small, and we know this thread's guest TP, fix
-     * the base register in the ucontext (it holds the junk TP from the
-     * preceding `mrs`), restore EL0, and retry the instruction. */
-    if ((sig == SIGSEGV || sig == SIGBUS) && far < 0x10000 && pc) {
+     * TLS access ([TP+off]) faults at a small address. Recover only when
+     * the fault is very likely TP-derived:
+     *  (a) a backward scan finds `mrs xRt, tpidr_el0` feeding the faulting
+     *      base register within the previous 6 instructions (the usual
+     *      IE-TLS pattern: blr __tls_get_addr; mrs xB, TP; ldr [xB, xOff]);
+     *      the base register then holds raw junk TP -> set it to the good
+     *      guest TP of this thread.
+     *  (b) operand==0 (errno pattern TP-0xa4 already applied to the base
+     *      register): preserve the delta relative to EL0 at handler entry
+     *      when that still looks like the same junk TP.
+     * A per-PC streak cap prevents recovery loops on unrelated faults. */
+    if ((sig == SIGSEGV || sig == SIGBUS) && far < 0x10000 && far >= 0x100 &&
+        pc && !getenv("EOM_NO_TP_RECOVER")) {
       uint64_t cur = 0;
       __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur));
       uint64_t good = g_thread_guest_tp_good > 0x10000
@@ -86,44 +94,65 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                           : g_guest_tp_good > 0x10000 ? g_guest_tp_good
                                                       : g_guest_tp;
       uintptr_t moff = 0;
-      if (cur < 0x10000 && good > 0x10000 && eom_module_name(pc, &moff)) {
+      if (good > 0x10000 && eom_module_name(pc, &moff)) {
         static int tp_recoveries;
-        if (++tp_recoveries > 1000000)
-          goto tp_no_recover;
-        {
+        static uint64_t tp_last_pc;
+        static int tp_pc_streak;
+        if (pc == tp_last_pc)
+          tp_pc_streak++;
+        else {
+          tp_last_pc = pc;
+          tp_pc_streak = 1;
+        }
+        if (tp_recoveries <= 1000000 && tp_pc_streak <= 100) {
           uint64_t *regs = uc->uc_mcontext->__ss.__x;
-          int fixed = 0;
-          /* The faulting base register holds junkTP plus whatever delta
-           * guest code already applied (e.g. errno: TP-0xa4). Preserve
-           * that delta: corrected = good + (regs[i] - junkTP). Fix every
-           * register holding a TP-derived value near the fault. */
-          for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < 29; i++) {
-              int64_t delta = (int64_t)regs[i] - (int64_t)cur;
-              int64_t operand = (int64_t)far - (int64_t)regs[i];
-              if (pass == 0 && delta != 0)
-                continue; /* exact TP copies first */
-              if (delta < -0x1000 || delta > 0x1000)
-                continue;
-              if (operand < -0x1000 || operand > 0x1000)
-                continue;
-              if (getenv("ELFONMAC_DEBUG"))
-                fprintf(stderr, "[RECOVER-TP] far=%#llx x%d %#llx->%#llx\n",
-                        (unsigned long long)far, i,
-                        (unsigned long long)regs[i],
-                        (unsigned long long)(good + (uint64_t)delta));
-              regs[i] = good + (uint64_t)delta;
-              fixed++;
-            }
-            if (fixed)
-              break;
+          int fixed = -1;
+          uint64_t nv = 0;
+          /* (a) mrs-fed base register */
+          for (int k = 1; k <= 6 && fixed < 0; k++) {
+            uint32_t ins = 0;
+            memcpy(&ins, (void *)(uintptr_t)(pc - 4 * k), sizeof(ins));
+            if ((ins & 0xFFFFFFE0u) != 0xD53BD040u)
+              continue; /* not MRS Rt, TPIDR_EL0 */
+            unsigned rt = ins & 31;
+            if (rt >= 29 || regs[rt] >= 0x10000)
+              continue;
+            int64_t operand = (int64_t)far - (int64_t)regs[rt];
+            if (operand < -0x1000 || operand > 0x1000)
+              continue;
+            fixed = (int)rt;
+            nv = good;
           }
-          if (fixed) {
-            __asm__ volatile("msr tpidr_el0, %0" ::"r"(good) : "memory");
+          /* (b) operand==0: base already has the TLS delta applied
+           * (errno: TP-0xa4 musl / TP-104 glibc). Only recover on an
+           * exact known delta vs cur; a tag mismatch between the `mrs`
+           * junk value and handler EL0 would otherwise misplace the
+           * access by ~0x1000 and corrupt neighbouring TLS fields. */
+          if (fixed < 0 && cur < 0x10000) {
+            for (int i = 0; i < 29; i++) {
+              if (regs[i] >= 0x10000 || far != regs[i])
+                continue;
+              int64_t delta = (int64_t)regs[i] - (int64_t)cur;
+              if (delta != 0 && delta != -0xa4 && delta != -104)
+                continue;
+              fixed = i;
+              nv = good + (uint64_t)delta;
+              break;
+            }
+          }
+          if (fixed >= 0) {
+            tp_recoveries++;
+            if (getenv("ELFONMAC_DEBUG"))
+              fprintf(stderr, "[RECOVER-TP] far=%#llx x%d %#llx->%#llx\n",
+                      (unsigned long long)far, fixed,
+                      (unsigned long long)regs[fixed],
+                      (unsigned long long)nv);
+            regs[fixed] = nv;
+            if (cur < 0x10000)
+              __asm__ volatile("msr tpidr_el0, %0" ::"r"(good) : "memory");
             return;
           }
         }
-      tp_no_recover:;
       }
     }
     /* Recuperacao de ponteiros nao relocalizados: um ET_EXEC forcado a
@@ -1234,6 +1263,11 @@ int main(int argc, const char **argv) {
 
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
+  if (getenv("EOM_DEBUG_EXEC")) {
+    fprintf(stderr, "[EXECDBG] loader exec_mode guest_argc=%d\n", guest_argc);
+    for (int k = 0; k < guest_argc; k++)
+      fprintf(stderr, "[EXECDBG] argv[%d]=%s\n", k, guest_argv[k]);
+  }
   static const char *default_argv[] = {"busybox", NULL};
   if (guest_argc < 1) {
     guest_argv = default_argv;

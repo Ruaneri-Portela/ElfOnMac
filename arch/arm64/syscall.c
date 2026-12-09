@@ -29,12 +29,13 @@ extern uintptr_t g_guest_tp;
 __thread uintptr_t g_thread_guest_tp_good;
 static pthread_key_t eom_jit_key;
 static pthread_once_t eom_jit_once = PTHREAD_ONCE_INIT;
-static void eom_jit_slice_dtor(void *top) {
-  if (top)
-    munmap((char *)top - EOM_JIT_SLICE_SIZE, EOM_JIT_SLICE_SIZE);
-}
 static void eom_jit_make_key(void) {
-  pthread_key_create(&eom_jit_key, eom_jit_slice_dtor);
+  /* No destructor: the slice is the stack the thread is running on when
+   * pthread_exit unwinds it (guest thread exit via os_exit), so unmapping
+   * it from a key destructor would destroy the active stack. Slices leak
+   * 1 MiB of VM per host thread ever created (untouched pages stay lazy),
+   * which is bounded by the thread count of a single guest process. */
+  pthread_key_create(&eom_jit_key, NULL);
 }
 void *eom_jit_stack_top(void) {
   pthread_once(&eom_jit_once, eom_jit_make_key);
@@ -338,6 +339,8 @@ static void patch_to_b(void *from, void *to) {
 int g_runtime_syscalls = 0;
 
 void *get_syscall_function(int nr) {
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] dispatch nr=%d\n", nr);
   if (getenv("ELFONMAC_DEBUG")) {
     void *fr = eom_cur_frame();
     uint64_t cs = fr ? (uint64_t)*(void **)((char *)fr + 496) - 4 : 0;
@@ -523,7 +526,7 @@ void *get_syscall_function(int nr) {
   case 15: /* lremovexattr */ return hook_syscall_enosys;
   case 16: /* fremovexattr */ return hook_syscall_enosys;
   case 18: /* lookup_dcookie */ return hook_syscall_enosys;
-  case 19: /* eventfd2 */ return hook_syscall_enosys;
+  case 19: /* eventfd2 */ return hook_eventfd2;
   case 20: /* epoll_create1 */ return hook_syscall_enosys;
   case 21: /* epoll_ctl */ return hook_syscall_enosys;
   case 22: /* epoll_pwait */ return hook_syscall_enosys;

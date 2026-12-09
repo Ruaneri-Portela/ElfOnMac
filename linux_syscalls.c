@@ -677,9 +677,23 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
     return 0;
   return fail(38); /* ENOSYS para ops nao emuladas */
 }
-long hook_tgkill(int tgid, int tid, int sig) { return RET(kill(tid, sig)); }
+long hook_tgkill(int tgid, int tid, int sig) {
+  (void)tgid;
+  return hook_tkill(tid, sig);
+}
 long hook_kill(int pid, int sig) { return RET(kill(pid, sig)); }
-long hook_tkill(int tid, int sig) { return RET(kill(tid, sig)); }
+int eom_guest_tid_to_pthread(int tid, pthread_t *out);
+long hook_tkill(int tid, int sig) {
+  if (sig < 0 || sig >= 65)
+    return fail(22);
+  if (sig == 0)
+    return 0;
+  pthread_t th;
+  if (eom_guest_tid_to_pthread(tid, &th) < 0)
+    return fail(3); /* ESRCH */
+  int e = pthread_kill(th, sig);
+  return e ? fail(e == ESRCH ? 3 : 22) : 0;
+}
 long hook_prctl(int option, unsigned long a2, unsigned long a3,
                 unsigned long a4, unsigned long a5) {
   (void)a3; (void)a4; (void)a5;
@@ -1127,7 +1141,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     fprintf(stderr, "\n");
   }
   int n = 0;
-  if (argv) while (argv[n] && n < 60) n++;
+  if (argv) while (argv[n] && n < 4000) n++;
   const char *app = argv && argv[0] ? argv[0] : path;
   const char *slash = strrchr(app, '/');
   if (slash) app = slash + 1;
@@ -1159,11 +1173,11 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
               path, host, access(host, X_OK), getpid());
     if (access(host, X_OK) == 0) {
       int n = 0;
-      while (argv && argv[n] && n < 60) n++;
+      while (argv && argv[n] && n < 4000) n++;
       /* Stack array, no malloc: we may be in a fork() child of a
        * multithreaded guest process, where malloc locks can be held by
        * threads that do not exist in the child. */
-      char *av[72];
+      char *av[4016];
       int k = 0;
       av[k++] = (char *)(g_loader_abs ? g_loader_abs : g_loader_path);
       if (g_chroot_dir && g_chroot_dir[0]) {
@@ -1188,6 +1202,48 @@ __thread int *g_clear_child_tid;
 __thread int g_guest_tid; /* 0 on the main guest thread (tid == pid) */
 static int g_next_guest_tid;
 
+/* Guest tid -> host pthread registry (for tkill/tgkill translation). */
+#define EOM_MAX_GUEST_THREADS 1024
+static struct {
+  int tid;
+  pthread_t th;
+} g_guest_threads[EOM_MAX_GUEST_THREADS];
+static pthread_mutex_t g_guest_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+static void eom_register_guest_tid(int tid, pthread_t th) {
+  pthread_mutex_lock(&g_guest_threads_lock);
+  for (int i = 0; i < EOM_MAX_GUEST_THREADS; i++) {
+    if (!g_guest_threads[i].tid || g_guest_threads[i].tid == tid) {
+      g_guest_threads[i].tid = tid;
+      g_guest_threads[i].th = th;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_guest_threads_lock);
+}
+void eom_unregister_guest_tid(int tid) {
+  pthread_mutex_lock(&g_guest_threads_lock);
+  for (int i = 0; i < EOM_MAX_GUEST_THREADS; i++)
+    if (g_guest_threads[i].tid == tid)
+      g_guest_threads[i].tid = 0;
+  pthread_mutex_unlock(&g_guest_threads_lock);
+}
+int eom_guest_tid_to_pthread(int tid, pthread_t *out) {
+  if (tid == getpid()) {
+    *out = pthread_main_np();
+    return 0;
+  }
+  pthread_mutex_lock(&g_guest_threads_lock);
+  for (int i = 0; i < EOM_MAX_GUEST_THREADS; i++) {
+    if (g_guest_threads[i].tid == tid) {
+      *out = g_guest_threads[i].th;
+      pthread_mutex_unlock(&g_guest_threads_lock);
+      return 0;
+    }
+  }
+  pthread_mutex_unlock(&g_guest_threads_lock);
+  return -1;
+}
+
 typedef struct {
   void *stack;
   uint64_t tls;
@@ -1203,6 +1259,27 @@ typedef struct {
 #define EOM_CLONE_CHILD_CLEARTID 0x00200000UL
 #define EOM_CLONE_CHILD_SETTID  0x01000000UL
 
+void eom_probe_frame(void *fr) {
+  static __thread int n;
+  if (getenv("ELFONMAC_DEBUG") && ++n <= 4) {
+    uint64_t *f = (uint64_t *)fr;
+    fprintf(stderr,
+            "[THR] epilogue#%d frame=%p x28slot=%#llx tp=%#llx x30=%#llx top=%#llx\n",
+            n, fr, (unsigned long long)f[480 / 8],
+            (unsigned long long)f[512 / 8], (unsigned long long)f[496 / 8],
+            (unsigned long long)f[760 / 8]);
+  }
+}
+void eom_probe_thread_entry(void *sp) {
+  if (getenv("ELFONMAC_DEBUG")) {
+    uint64_t a = 0, b = 0;
+    memcpy(&a, sp, 8);
+    memcpy(&b, (char *)sp + 8, 8);
+    fprintf(stderr, "[THR] probe sp=%p pair=[%#llx,%#llx] tls=%#llx\n", sp,
+            (unsigned long long)a, (unsigned long long)b,
+            (unsigned long long)g_thread_guest_tp_good);
+  }
+}
 static void *thread_starter(void *arg) {
   thread_start_t t = *(thread_start_t *)arg;
   free(arg);
@@ -1223,13 +1300,23 @@ static void *thread_starter(void *arg) {
   if (t.tls > 0x10000)
     g_thread_guest_tp_good = t.tls;
   g_guest_tid = t.tid;
+  eom_register_guest_tid(t.tid, pthread_self());
   if ((t.flags & EOM_CLONE_CHILD_SETTID) && t.ctid)
     *t.ctid = t.tid;
   if (t.flags & EOM_CLONE_CHILD_CLEARTID)
     g_clear_child_tid = t.ctid;
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[THR] start stack=%p tls=%#llx entry=%#llx\n", t.stack,
-            (unsigned long long)t.tls, (unsigned long long)t.regs[30]);
+  if (getenv("ELFONMAC_DEBUG")) {
+    uint64_t pair0 = 0, pair1 = 0;
+    if (t.stack) {
+      memcpy(&pair0, t.stack, 8);
+      memcpy(&pair1, (char *)t.stack + 8, 8);
+    }
+    fprintf(stderr,
+            "[THR] start stack=%p tls=%#llx entry=%#llx x1=%#llx pair=[%#llx,%#llx]\n",
+            t.stack, (unsigned long long)t.tls,
+            (unsigned long long)t.regs[30], (unsigned long long)t.regs[0],
+            (unsigned long long)pair0, (unsigned long long)pair1);
+  }
   run_guest_thread(t.stack, t.tls, t.regs);
   return NULL; /* nao deve acontecer */
 }
@@ -1237,6 +1324,9 @@ static void *thread_starter(void *arg) {
 long hook_clone(unsigned long flags, void *stack, int *ptid,
                 unsigned long tls, int *ctid, unsigned long unused_x5,
                 unsigned long resume_pc, void *frame) {
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n",
+            flags, stack, (void *)ptid, tls, (void *)ctid);
   (void)unused_x5;
   /* Linux clone ABI: x0=flags x1=stack x2=ptid x3=tls x4=ctid.
    * The child resumes at resume_pc (svc+4 in the libc clone wrapper,
@@ -1769,9 +1859,43 @@ long hook_read_g(int fd, void *buf, size_t n) {
   }
   return _r;
 }
+/* eventfd2 emulated on a pipe pair: guest reads the read end (normal
+ * pipe reads return the 8-byte counters written), guest writes are
+ * redirected to the hidden write end. */
+#define EOM_EVENTFD_MAX 1024
+static int g_eventfd_wr[EOM_EVENTFD_MAX];
+static unsigned char g_eventfd_valid[EOM_EVENTFD_MAX];
+static int eom_eventfd_write_end(int fd) {
+  if (fd < 0 || fd >= EOM_EVENTFD_MAX || !g_eventfd_valid[fd])
+    return -1;
+  return g_eventfd_wr[fd];
+}
+long hook_eventfd2(unsigned int initval, int flags) {
+  int p[2];
+  if (pipe2(p, O_CLOEXEC) < 0)
+    return RET(-1);
+  int rfd = p[0];
+  if (rfd >= 0 && rfd < EOM_EVENTFD_MAX) {
+    g_eventfd_wr[rfd] = p[1];
+    g_eventfd_valid[rfd] = 1;
+    if (initval) {
+      uint64_t v = initval;
+      ssize_t wr = write(p[1], &v, sizeof(v));
+      (void)wr;
+    }
+    if (flags & LINUX_O_NONBLOCK)
+      fcntl(rfd, F_SETFL, fcntl(rfd, F_GETFL) | O_NONBLOCK);
+    return rfd;
+  }
+  close(p[0]);
+  close(p[1]);
+  return fail(24); /* EMFILE */
+}
 long hook_write_g(int fd, const void *buf, size_t n) {
   long r;
+  int wfd = eom_eventfd_write_end(fd);
   if (nl_is_fd(fd)) r = nl_sendto(fd, buf, n);
+  else if (wfd >= 0) r = RET(write(wfd, buf, n));
   else r = RET(write(fd, buf, n));
   if (elf_debug())
     fprintf(stderr, "[DBG] write(%d,%zu) -> %ld nl=%d\n", fd, n, r,
@@ -1779,6 +1903,11 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   return r;
 }
 long hook_close_fd(int fd) {
+  if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
+    close(g_eventfd_wr[fd]);
+    g_eventfd_wr[fd] = -1;
+    g_eventfd_valid[fd] = 0;
+  }
   if (nl_is_fd(fd)) return nl_close(fd);
   if (fd >= LFS_FD_BASE) return lfs_close(fd);
   if (fd >= 0 && fd < MAX_DIRFDS && g_dirs[fd]) {
@@ -1829,6 +1958,8 @@ long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off) {
   return RET(pwritev(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pipe2(int fds[2], int flags) {
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] pipe2 flags=%x\n", flags);
   int mflags = 0;
   if (flags & LINUX_O_NONBLOCK) mflags |= O_NONBLOCK;
   if (flags & LINUX_O_CLOEXEC) mflags |= O_CLOEXEC;
@@ -2689,8 +2820,21 @@ long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
   return (long)p;
 }
 long hook_madvise(void *addr, size_t len, int advice) {
-  (void)addr; (void)len; (void)advice;
-  return 0; /* Linux MADV_* values differ from macOS */
+  /* Linux MADV_DONTNEED(4): pages must read as zero afterwards. Darwin
+   * has no direct equivalent, so zero explicitly (musl mallocng and
+   * arena allocators rely on this when recycling spans/arenas).
+   * MADV_FREE and friends are safe as no-ops: contents stay valid. */
+  if (advice == 4 /* MADV_DONTNEED */) {
+    if (addr && len && !getenv("EOM_NO_MADVISE_MEMSET")) {
+      /* Linux discards whole pages: align out to host page bounds. */
+      uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+      char *a = (char *)((uintptr_t)addr & ~(page - 1));
+      char *e = (char *)(((uintptr_t)addr + len + page - 1) & ~(page - 1));
+      memset(a, 0, (size_t)(e - a));
+    }
+    return 0;
+  }
+  return 0;
 }
 long hook_msync(void *addr, size_t len, int flags) {
   return RET(msync(addr, len, flags));

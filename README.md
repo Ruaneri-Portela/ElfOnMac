@@ -277,13 +277,17 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
   ~1% intermittent crashes remain). Plain dynamic guests work well
   (e.g. Alpine `python3 -c 'print(1)'` ~19/20 runs). Multithreaded
   guests are still flaky: guest `clone` threads run and sometimes
-  complete (threaded Python ~2/10 runs), but intermittent NULL-pointer
-  faults in guest allocator/loader structures remain. Consequently
-  no in-chroot C compiler completes a build yet: Debian/Alpine `gcc`
-  `cc1` segfaults, `zig cc` starts its worker threads but fails to
-  spawn/complete compilation, and `apt-get update` does not finish.
-  Building the Linux kernel inside the emulator is therefore still
-  blocked on stabilizing multithreaded guests.
+  complete (threaded Python roughly 3-9/10 runs), but intermittent
+  NULL-pointer faults in guest allocator/loader structures remain.
+  `zig cc` worker spawning now works (eventfd2, tkill translation and
+  execve argv caps were fixed), but compilation still does not
+  complete: the zig driver intermittently crashes in `pthread_create`
+  thread-list insertion or hangs with pool threads spinning/aborting
+  in musl `abort()` paths (blocked-signal fault loops). Debian/Alpine
+  `gcc` `cc1` ICEs in `gen_const_vector` even on trivial inputs, and
+  `apt-get update` does not finish. Building the Linux kernel inside
+  the emulator is therefore still blocked on stabilizing
+  multithreaded guests and the remaining heap-corruption class.
 - `bundle.sh` and the `tests/linux_amd64/*.sh` scripts hard-code MacPorts
   paths (`/opt/local`, `zig` location) from the development machine.
 
