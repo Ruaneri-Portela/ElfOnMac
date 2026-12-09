@@ -723,15 +723,18 @@ int main(int argc, const char **argv) {
   }
   close(fd);
 
-  int guest_argc = argc - 2;
-  const char **guest_argv = argv + 2;
+  int guest_argc = argc - 1;
+  const char **guest_argv = argv + 1;
   static const char *default_argv[] = {"busybox", NULL};
   if (guest_argc < 1) {
     guest_argv = default_argv;
     guest_argc = 1;
   }
-  if (elfonmac_verbose)
+  if (elfonmac_verbose) {
     fprintf(stderr, "[+] entering Linux entry with argc=%d\n", guest_argc);
+    for (int k = 0; k < guest_argc; k++)
+      fprintf(stderr, "[+] argv[%d]=%s\n", k, guest_argv[k]);
+  }
 
   /* sh sem -c: le comandos do stdin e executa via "sh -c" */
   if (eh.e_machine == EM_AARCH64 && argc >= 2 &&
