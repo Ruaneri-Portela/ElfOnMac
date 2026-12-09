@@ -650,18 +650,39 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     *p++ = '\n';
     ssize_t wr = write(2, b, (size_t)(p - b));
     (void)wr;
-    uintptr_t off = 0;
-    const char *mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__pc, &off);
-    if (mn) {
+    /* dump de todos os registos, com modulo+offset quando conhecido */
+    for (int i = 0; i < 29; i++) {
+      uintptr_t v = (uintptr_t)uc->uc_mcontext->__ss.__x[i];
+      uintptr_t off = 0;
+      const char *mn = eom_module_name(v, &off);
+      if (!mn) continue;
       p = b;
-      memcpy(p, "BRIDGE pc in ", 13); p += 13;
-      size_t l = strlen(mn); if (l > 60) l = 60;
+      memcpy(p, "BRIDGE x", 9); p += 9;
+      if (i >= 10) *p++ = (char)('0' + i / 10);
+      *p++ = (char)('0' + i % 10);
+      memcpy(p, " in ", 4); p += 4;
+      size_t l = strlen(mn); if (l > 50) l = 50;
       memcpy(p, mn, l); p += l;
       memcpy(p, " + ", 3); p += 3;
       p = eom_hex(p, (uint64_t)off);
       *p++ = '\n';
-      wr = write(2, b, (size_t)(p - b));
+      ssize_t wr = write(2, b, (size_t)(p - b));
       (void)wr;
+    }
+    {
+      uintptr_t off = 0;
+      const char *mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__lr, &off);
+      if (mn) {
+        p = b;
+        memcpy(p, "BRIDGE lr in ", 13); p += 13;
+        size_t l = strlen(mn); if (l > 50) l = 50;
+        memcpy(p, mn, l); p += l;
+        memcpy(p, " + ", 3); p += 3;
+        p = eom_hex(p, (uint64_t)off);
+        *p++ = '\n';
+        ssize_t wr = write(2, b, (size_t)(p - b));
+        (void)wr;
+      }
     }
   }
   if (!s.handler || s.handler == (void *)1) return;
