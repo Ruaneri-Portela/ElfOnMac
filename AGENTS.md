@@ -200,6 +200,11 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf sh -c 'echo abc | tr a-z A-Z'
 | `ELFONMAC_LIB_PATH=<dir>` | diretório de shims `.so` do convidado (padrão `/tmp/elfonmac_lib`; veja `modules/build.sh`, `elf/README.pt-BR.md`) |
 | `EOM_NO_PTR_RECOVER=1` | desliga os fixups de recuperação de ponteiros do crash handler em `main.c` |
 | `EOM_NO_BRIDGE=1` | desliga a ponte de sinais do convidado em `linux_syscalls.c` |
+| `EOM_DEBUG_EXEC=1` | rastreia clone/execve/pipe2/dispatch |
+| `EOM_DEBUG_ABORT=1` | rastreia o caminho `abort()` do convidado |
+| `EOM_CRASH_KEEP_SEGV=1` | mantém o crash handler do ElfOnMac para SIGSEGV/SIGBUS/SIGILL (diagnóstico) |
+| `EOM_NO_TP_RECOVER=1` | desliga a recuperação de TP-lixo em `main.c` |
+| `EOM_NO_MADVISE_MEMSET=1` | torna `MADV_DONTNEED` um no-op em `hook_madvise` |
 
 Os logs ficam desligados por padrão; não adicione `printf`s incondicionais
 em caminhos quentes.

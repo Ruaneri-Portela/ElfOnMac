@@ -341,13 +341,13 @@ static inline void *guest_lr(void) {
   void *fr = eom_cur_frame();
   if (fr)
     return *(void **)((char *)fr + 496);
-  return *(void **)((char *)jit_stack_top - 0x300 + 496);
+  return *(void **)((char *)jit_stack_top - 0x500 + 496);
 }
 static inline uint64_t *cur_save_frame(void) {
   void *fr = eom_cur_frame();
   if (fr)
     return (uint64_t *)fr;
-  return (uint64_t *)((char *)jit_stack_top - 0x300);
+  return (uint64_t *)((char *)jit_stack_top - 0x500);
 }
 extern uintptr_t g_host_tp;
 static inline uintptr_t enter_host_tls(void) {
@@ -684,6 +684,28 @@ long hook_tgkill(int tgid, int tid, int sig) {
 long hook_kill(int pid, int sig) { return RET(kill(pid, sig)); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 long hook_tkill(int tid, int sig) {
+  if (sig == 6 && getenv("EOM_DEBUG_ABORT")) {
+    /* Walk the guest frame chain from the trampoline save frame. */
+    uint64_t *fr = cur_save_frame();
+    fprintf(stderr, "[ABORT] tkill tid=%d lr=%p fp=%#llx\n", tid,
+            guest_lr(), (unsigned long long)(fr ? fr[488 / 8] : 0));
+    uint64_t fp = fr ? fr[488 / 8] : 0;
+    for (int i = 0; i < 16 && fp > 0x10000; i++) {
+      /* x29 chain must live in writable stack/heap, not code: stop if the
+       * first frame already looks bogus (corrupted by the fault itself). */
+      uint64_t prev = 0, ret = 0;
+      memcpy(&prev, (void *)(uintptr_t)fp, 8);
+      memcpy(&ret, (void *)(uintptr_t)(fp + 8), 8);
+      uintptr_t off = 0;
+      const char *mn = eom_module_name((uintptr_t)ret, &off);
+      fprintf(stderr, "  fp=%#llx ret=%#llx %s+%#llx\n",
+              (unsigned long long)fp, (unsigned long long)ret,
+              mn ? mn : "?", (unsigned long long)off);
+      if (prev <= fp || prev > fp + 0x100000)
+        break;
+      fp = prev;
+    }
+  }
   if (sig < 0 || sig >= 65)
     return fail(22);
   if (sig == 0)
@@ -847,12 +869,44 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   int code = info ? info->si_code : 0;
   memcpy(fake, &signo, sizeof(int));
   memcpy(fake + 8, &code, sizeof(int));
-  if (s.flags & 0x4UL) {
-    void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
-    fn(sig, fake, NULL);
-  } else {
-    void (*fn)(int) = (void (*)(int))s.handler;
-    fn(sig);
+  /* Preserve guest FP state across the handler call: kernel signal
+   * delivery saves all q0-q31, but host C code (memset/fprintf here)
+   * freely clobbers FP caller-saved registers. */
+  {
+    uint64_t fpbuf[64] __attribute__((aligned(16)));
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile(
+        "stp q0, q1, [%0]; stp q2, q3, [%0, #32]; stp q4, q5, [%0, #64];"
+        "stp q6, q7, [%0, #96]; stp q8, q9, [%0, #128];"
+        "stp q10, q11, [%0, #160]; stp q12, q13, [%0, #192];"
+        "stp q14, q15, [%0, #224]; stp q16, q17, [%0, #256];"
+        "stp q18, q19, [%0, #288]; stp q20, q21, [%0, #320];"
+        "stp q22, q23, [%0, #352]; stp q24, q25, [%0, #384];"
+        "stp q26, q27, [%0, #416]; stp q28, q29, [%0, #448];"
+        "stp q30, q31, [%0, #480]"
+        ::"r"(fpbuf)
+        : "memory");
+#endif
+    if (s.flags & 0x4UL) {
+      void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
+      fn(sig, fake, NULL);
+    } else {
+      void (*fn)(int) = (void (*)(int))s.handler;
+      fn(sig);
+    }
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile(
+        "ldp q0, q1, [%0]; ldp q2, q3, [%0, #32]; ldp q4, q5, [%0, #64];"
+        "ldp q6, q7, [%0, #96]; ldp q8, q9, [%0, #128];"
+        "ldp q10, q11, [%0, #160]; ldp q12, q13, [%0, #192];"
+        "ldp q14, q15, [%0, #224]; ldp q16, q17, [%0, #256];"
+        "ldp q18, q19, [%0, #288]; ldp q20, q21, [%0, #320];"
+        "ldp q22, q23, [%0, #352]; ldp q24, q25, [%0, #384];"
+        "ldp q26, q27, [%0, #416]; ldp q28, q29, [%0, #448];"
+        "ldp q30, q31, [%0, #480]"
+        ::"r"(fpbuf)
+        : "memory");
+#endif
   }
   EOM_WRITE_TP(old_tp > 0x10000 ? old_tp : gtp);
   g_sig_bridge_ran = 1;
@@ -893,6 +947,9 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
             sig, (const void *)act, act ? act->handler : NULL, (void *)old,
             (unsigned long long)csp, (unsigned long long)ctp);
   }  int r = sigaction(sig, act ? &sa : NULL, old ? &oldsa : NULL);
+  if (getenv("EOM_DEBUG_ABORT") && sig == 6)
+    fprintf(stderr, "[ABORT] sigaction(6) handler=%p flags=%#lx -> %d\n",
+            act ? act->handler : NULL, act ? act->flags : 0, r);
   if (getenv("ELFONMAC_VERBOSE"))
     fprintf(stderr,
             "[SIG] rt_sigaction sig=%d handler=%p flags=%#lx -> %d "
@@ -937,6 +994,9 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
       if (bits & (1U << (s - 1))) sigaddset(&ms, s);
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
+  if (getenv("EOM_DEBUG_ABORT"))
+    fprintf(stderr, "[ABORT] sigprocmask how=%d set=%#llx -> %d\n", how,
+            set ? (unsigned long long)*set : 0, r);
   if (r == -1) { return RET(r); }
   if (old) {
     uint32_t bits = 0;
@@ -1264,27 +1324,6 @@ typedef struct {
 #define EOM_CLONE_CHILD_CLEARTID 0x00200000UL
 #define EOM_CLONE_CHILD_SETTID  0x01000000UL
 
-void eom_probe_frame(void *fr) {
-  static __thread int n;
-  if (getenv("ELFONMAC_DEBUG") && ++n <= 4) {
-    uint64_t *f = (uint64_t *)fr;
-    fprintf(stderr,
-            "[THR] epilogue#%d frame=%p x28slot=%#llx tp=%#llx x30=%#llx top=%#llx\n",
-            n, fr, (unsigned long long)f[480 / 8],
-            (unsigned long long)f[512 / 8], (unsigned long long)f[496 / 8],
-            (unsigned long long)f[760 / 8]);
-  }
-}
-void eom_probe_thread_entry(void *sp) {
-  if (getenv("ELFONMAC_DEBUG")) {
-    uint64_t a = 0, b = 0;
-    memcpy(&a, sp, 8);
-    memcpy(&b, (char *)sp + 8, 8);
-    fprintf(stderr, "[THR] probe sp=%p pair=[%#llx,%#llx] tls=%#llx\n", sp,
-            (unsigned long long)a, (unsigned long long)b,
-            (unsigned long long)g_thread_guest_tp_good);
-  }
-}
 static void *thread_starter(void *arg) {
   thread_start_t t = *(thread_start_t *)arg;
   free(arg);

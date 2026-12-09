@@ -52,7 +52,6 @@
 .extern _os_munmap
 .extern _os_brk
 .extern _os_fcntl
-.extern _eom_probe_thread_entry
 .extern _eom_probe_frame
 
 /* ============================================================================
@@ -128,8 +127,16 @@ _run_guest_thread:
     ldr     x3, [x17, #16]          // x3
     ldr     x10, [x17, #72]         // x10
     ldr     x17, [x17, #128]        // x17
-    mov     x0, xzr
-    br      x16
+    /* Dispatch the clone child ourselves (musl/glibc __clone child
+     * protocol): pair {func,arg} is on top of the child stack. This
+     * avoids executing the guest wrapper's pop/call sequence, whose
+     * stack pointer was observed corrupted on entry in zig workers. */
+    ldr     x1, [sp]            // func
+    ldr     x0, [sp, #8]        // arg
+    add     sp, sp, #16
+    mov     x29, xzr
+    add     x30, x16, #0x10     // wrapper exit stub: mov x8,#93; svc
+    br      x1
 
 _hook_mmap:
     stp x29, x30, [sp, #-16]!
@@ -215,7 +222,7 @@ _trampoline_undefined_syscall_patch_stack:
     mov     x16, sp
     and     x16, x16, #-16
     mov     sp, x16
-    sub     sp, sp, #0x300
+    sub     sp, sp, #0x500
     stp     q0, q1, [sp, #0]
     stp     q2, q3, [sp, #32]
     stp     q4, q5, [sp, #64]
@@ -248,6 +255,19 @@ _trampoline_undefined_syscall_patch_stack:
     str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
     mrs     x9, tpidr_el0                // guest TP at entry (before any host call)
     str     x9,  [sp, #528]
+    add     x16, sp, #768
+    stp     q8, q9, [x16, #0]
+    stp     q10, q11, [x16, #32]
+    stp     q12, q13, [x16, #64]
+    stp     q14, q15, [x16, #96]
+    stp     q16, q17, [x16, #128]
+    stp     q18, q19, [x16, #160]
+    stp     q20, q21, [x16, #192]
+    stp     q22, q23, [x16, #224]
+    stp     q24, q25, [x16, #256]
+    stp     q26, q27, [x16, #288]
+    stp     q28, q29, [x16, #320]
+    stp     q30, q31, [x16, #352]
 
     /* Switch to this host thread's JIT stack slice. The top comes from
      * pthread-specific storage via a C helper: __thread offsets relative
@@ -264,13 +284,13 @@ _trampoline_undefined_syscall_patch_jit_top_fn:
     cmp     x17, x11
     b.hs    5f
     sub     x17, x0, #16        // leaked cursor (sigreturn): reset
-5:  sub     x16, x17, #0x300    // frame base
+5:  sub     x16, x17, #0x500    // frame base
     str     x16, [x0, #-16]     // cursor = frame base
-    str     x0, [x16, #760]     // slice top in frame
-    str     x17, [x16, #752]    // frame top in frame
+    str     x0, [x16, #1248]    // slice top in frame
+    str     x17, [x16, #1240]   // frame top in frame
     mov     x12, x16            // frame base
     mov     x17, sp             // staged frame (guest stack)
-    mov     x10, #0x230
+    mov     x10, #0x480
 6:  ldr     x11, [x17], #8
     str     x11, [x16], #8
     subs    x10, x10, #8
@@ -319,11 +339,24 @@ _trampoline_undefined_syscall_patch_function:
     movk    x16, #0, lsl #48
     blr     x16                         // chama handler
 _trampoline_undefined_syscall_patch_exit_tp:
-    ldr     x16, [sp, #760]              // slice top
-    ldr     x9, [sp, #752]               // frame top
+    ldr     x16, [sp, #1248]             // slice top
+    ldr     x9, [sp, #1240]              // frame top
     str     x9, [x16, #-16]              // release frame (cursor)
     ldr     x16, [sp, #512]              // TP do convidado desta thread
     msr     tpidr_el0, x16
+    add     x16, sp, #768
+    ldp     q8, q9, [x16, #0]
+    ldp     q10, q11, [x16, #32]
+    ldp     q12, q13, [x16, #64]
+    ldp     q14, q15, [x16, #96]
+    ldp     q16, q17, [x16, #128]
+    ldp     q18, q19, [x16, #160]
+    ldp     q20, q21, [x16, #192]
+    ldp     q22, q23, [x16, #224]
+    ldp     q24, q25, [x16, #256]
+    ldp     q26, q27, [x16, #288]
+    ldp     q28, q29, [x16, #320]
+    ldp     q30, q31, [x16, #352]
 
     // restaura flags e registradores (exceto x0)
     ldr     x9, [sp, #504]
@@ -385,7 +418,7 @@ _trampoline_defined_syscall_patch_point_stack:
     mov     x16, sp
     and     x16, x16, #-16
     mov     sp, x16
-    sub     sp, sp, #0x300
+    sub     sp, sp, #0x500
     stp     q0, q1, [sp, #0]
     stp     q2, q3, [sp, #32]
     stp     q4, q5, [sp, #64]
@@ -418,6 +451,19 @@ _trampoline_defined_syscall_patch_point_stack:
     str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
     mrs     x9, tpidr_el0                // guest TP at entry (before any host call)
     str     x9,  [sp, #528]
+    add     x16, sp, #768
+    stp     q8, q9, [x16, #0]
+    stp     q10, q11, [x16, #32]
+    stp     q12, q13, [x16, #64]
+    stp     q14, q15, [x16, #96]
+    stp     q16, q17, [x16, #128]
+    stp     q18, q19, [x16, #160]
+    stp     q20, q21, [x16, #192]
+    stp     q22, q23, [x16, #224]
+    stp     q24, q25, [x16, #256]
+    stp     q26, q27, [x16, #288]
+    stp     q28, q29, [x16, #320]
+    stp     q30, q31, [x16, #352]
 
     /* Switch to this host thread's JIT stack slice. The top comes from
      * pthread-specific storage via a C helper: __thread offsets relative
@@ -434,13 +480,13 @@ _trampoline_defined_syscall_patch_jit_top_fn:
     cmp     x17, x11
     b.hs    5f
     sub     x17, x0, #16        // leaked cursor (sigreturn): reset
-5:  sub     x16, x17, #0x300    // frame base
+5:  sub     x16, x17, #0x500    // frame base
     str     x16, [x0, #-16]     // cursor = frame base
-    str     x0, [x16, #760]     // slice top in frame
-    str     x17, [x16, #752]    // frame top in frame
+    str     x0, [x16, #1248]    // slice top in frame
+    str     x17, [x16, #1240]   // frame top in frame
     mov     x12, x16            // frame base
     mov     x17, sp             // staged frame (guest stack)
-    mov     x10, #0x230
+    mov     x10, #0x480
 6:  ldr     x11, [x17], #8
     str     x11, [x16], #8
     subs    x10, x10, #8
@@ -489,11 +535,24 @@ _trampoline_defined_syscall_patch_point_handler:
     movk    x16, #0, lsl #48
     blr     x16
 _trampoline_defined_syscall_patch_exit_tp:
-    ldr     x16, [sp, #760]              // slice top
-    ldr     x9, [sp, #752]               // frame top
+    ldr     x16, [sp, #1248]             // slice top
+    ldr     x9, [sp, #1240]              // frame top
     str     x9, [x16, #-16]              // release frame (cursor)
     ldr     x16, [sp, #512]              // TP do convidado desta thread
     msr     tpidr_el0, x16
+    add     x16, sp, #768
+    ldp     q8, q9, [x16, #0]
+    ldp     q10, q11, [x16, #32]
+    ldp     q12, q13, [x16, #64]
+    ldp     q14, q15, [x16, #96]
+    ldp     q16, q17, [x16, #128]
+    ldp     q18, q19, [x16, #160]
+    ldp     q20, q21, [x16, #192]
+    ldp     q22, q23, [x16, #224]
+    ldp     q24, q25, [x16, #256]
+    ldp     q26, q27, [x16, #288]
+    ldp     q28, q29, [x16, #320]
+    ldp     q30, q31, [x16, #352]
 
     ldr     x9, [sp, #504]
     msr     nzcv, x9
