@@ -621,6 +621,12 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
   size_t bytes = ((size_t)n + 7) / 8;
   return (long)(bytes < cpusetsize ? bytes : cpusetsize);
 }
+/* Primitivas de espera/acordar do Darwin (libsystem_platform). */
+extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value,
+                        uint64_t timeout);
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+#define UL_COMPARE_AND_WAIT 1
+
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
                 int val3) {
   (void)uaddr2;
@@ -632,21 +638,30 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
     fprintf(stderr, "[DBG] futex(op=%x,val=%d,cur=%d)\n", op, val, cur);
   }
   if (cmd == 0 || cmd == 9 /* WAIT / WAIT_BITSET */) {
-    int cur = 0;
-    if (uaddr) memcpy(&cur, uaddr, sizeof(cur));
-    if (cur != val) return fail(11); /* EAGAIN, como o kernel */
-    /* valor igual: no Linux bloquearia. Sem outras threads do convidado,
-     * dormimos o timeout (ou 1s) e reportamos ETIMEDOUT/EINTR. */
-    struct timespec ts = {1, 0}, rem;
+    uint64_t tus = 0; /* 0 = sem timeout */
     if (timeout) {
-      ts = *(const struct timespec *)timeout;
-      if (ts.tv_sec < 0) ts.tv_sec = 0;
-      if (ts.tv_sec > 1) ts.tv_sec = 1;
+      const struct timespec *ts = (const struct timespec *)timeout;
+      if (cmd == 9 && !(op & 256 /* CLOCK_REALTIME */)) {
+        /* WAIT_BITSET usa tempo absoluto: aproxima com o relogio monotono */
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long d = (long long)(ts->tv_sec - now.tv_sec) * 1000000LL +
+                      (ts->tv_nsec - now.tv_nsec) / 1000;
+        tus = d > 0 ? (uint64_t)d : 1;
+      } else {
+        tus = (uint64_t)ts->tv_sec * 1000000ULL + (uint64_t)(ts->tv_nsec / 1000);
+      }
     }
-    nanosleep(&ts, &rem);
-    return timeout ? fail(110) /* ETIMEDOUT */ : fail(4) /* EINTR */;
+    int r = __ulock_wait(UL_COMPARE_AND_WAIT, uaddr, (uint32_t)val, tus);
+    if (r == 0) return 0;
+    errno = -r;
+    return -to_linux_errno(-r);
   }
-  if (cmd == 1 || cmd == 2 || cmd == 3 || cmd == 4 /* WAKE/FD/WAKE_BITSET/FS */)
+  if (cmd == 1 || cmd == 3 /* WAKE / WAKE_BITSET */) {
+    int n = __ulock_wake(UL_COMPARE_AND_WAIT, uaddr, 0);
+    return n < 0 ? 0 : n;
+  }
+  if (cmd == 2 || cmd == 4 /* FD / FS */)
     return 0;
   return fail(38); /* ENOSYS para ops nao emuladas */
 }

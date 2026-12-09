@@ -58,7 +58,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       uint32_t op = ins & 0xffffffe0u;
       if ((ins & 0xfff00000u) == 0xd5300000u) { /* MRS <Rt>, <sysreg> */
         unsigned rt = ins & 31;
-        uint64_t val = op == 0xd5380000u ? 0x610f0220ULL   /* MIDR_EL1 */
+        uint64_t val = op == 0xd5380000u ? 0x410fd034ULL   /* MIDR_EL1: Cortex-A53 */
                      : op == 0xd53b0020u ? 0x8444c004ULL  /* CTR_EL0 */
                      : op == 0xd53b00e0u ? 0x4ULL         /* DCZID_EL0 */
                                         : 0ULL;
