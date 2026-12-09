@@ -106,12 +106,14 @@ struct jit_code {
   uintptr_t patch_retaddr;
   uintptr_t patch_host_tp;
   uintptr_t patch_good_tp_addr;
+  uintptr_t patch_exit_tp;
   size_t patch_offset_stack;
   size_t patch_offset_stack_base;
   size_t patch_offset_handler;
   size_t patch_offset_retaddr;
   size_t patch_offset_host_tp;
   size_t patch_offset_good_tp_addr;
+  size_t patch_offset_exit_tp;
 };
 
 // Callback seguro: copia instruções + patch para o slot desta trampoline
@@ -157,6 +159,9 @@ static int jit_write_callback(void *context) {
   if (code->patch_offset_good_tp_addr)
     patch_load_imm64(dst + code->patch_offset_good_tp_addr, 17,
                      code->patch_good_tp_addr);
+  if (code->patch_offset_exit_tp)
+    patch_load_imm64(dst + code->patch_offset_exit_tp, 17,
+                     code->patch_exit_tp);
 
   pthread_jit_write_protect_np(1);
   return 0;
@@ -208,6 +213,7 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
       .patch_stack_base = (uintptr_t)jit_stack_base,
       .patch_host_tp = (uintptr_t)g_host_tp,
       .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
+      .patch_exit_tp = (uintptr_t)&g_guest_tp_good,
       .patch_offset_stack = trampoline_defined_syscall_patch_point_stack -
                             trampoline_defined_syscall,
       .patch_offset_stack_base =
@@ -221,7 +227,9 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
                               trampoline_defined_syscall,
       .patch_offset_good_tp_addr =
           trampoline_defined_syscall_patch_good_tp_addr -
-          trampoline_defined_syscall};
+          trampoline_defined_syscall,
+      .patch_offset_exit_tp = trampoline_defined_syscall_patch_exit_tp -
+                             trampoline_defined_syscall};
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   jit_write_callback(&code);
@@ -245,6 +253,7 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .patch_stack_base = (uintptr_t)jit_stack_base,
       .patch_host_tp = (uintptr_t)g_host_tp,
       .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
+      .patch_exit_tp = (uintptr_t)&g_guest_tp_good,
       .patch_offset_stack = trampoline_undefined_syscall_patch_stack -
                             trampoline_undefined_syscall,
       .patch_offset_stack_base =
@@ -258,7 +267,9 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
                               trampoline_undefined_syscall,
       .patch_offset_good_tp_addr =
           trampoline_undefined_syscall_patch_good_tp_addr -
-          trampoline_undefined_syscall};
+          trampoline_undefined_syscall,
+      .patch_offset_exit_tp = trampoline_undefined_syscall_patch_exit_tp -
+                              trampoline_undefined_syscall};
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   jit_write_callback(&code);

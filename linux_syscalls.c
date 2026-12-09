@@ -385,34 +385,48 @@ long hook_gettid(void) {
   int e = pthread_threadid_np(NULL, &tid);
   return e ? -to_linux_errno(e) : (long)tid;
 }
-/* Credentials are virtualized: the guest sees root, the Darwin process does
- * not change its real credentials. This matches the x86-64 dispatcher. */
-long hook_setuid(unsigned uid) { (void)uid; return 0; }
-long hook_setgid(unsigned gid) { (void)gid; return 0; }
+/* Credenciais virtualizadas e COM ESTADO: o processo Darwin nao muda de
+ * identidade, mas o convidado observa o resultado dos setuid/setgid que
+ * pediu (o apt baixa privilegios para _apt e verifica). */
+static unsigned g_uid, g_euid, g_gid, g_egid;
+long hook_setuid(unsigned uid) { g_uid = g_euid = uid; return 0; }
+long hook_setgid(unsigned gid) { g_gid = g_egid = gid; return 0; }
 long hook_setreuid(unsigned ruid, unsigned euid) {
-  (void)ruid; (void)euid; return 0;
+  if (ruid != (unsigned)-1) g_uid = ruid;
+  if (euid != (unsigned)-1) g_euid = euid;
+  return 0;
 }
 long hook_setregid(unsigned rgid, unsigned egid) {
-  (void)rgid; (void)egid; return 0;
+  if (rgid != (unsigned)-1) g_gid = rgid;
+  if (egid != (unsigned)-1) g_egid = egid;
+  return 0;
 }
 long hook_setresuid(unsigned ruid, unsigned euid, unsigned suid) {
-  (void)ruid; (void)euid; (void)suid; return 0;
+  (void)suid;
+  if (ruid != (unsigned)-1) g_uid = ruid;
+  if (euid != (unsigned)-1) g_euid = euid;
+  return 0;
 }
 long hook_getresuid(unsigned *ruid, unsigned *euid, unsigned *suid) {
-  if (!ruid || !euid || !suid) return fail(14);
-  *ruid = *euid = *suid = 0;
+  if (ruid) *ruid = g_uid;
+  if (euid) *euid = g_euid;
+  if (suid) *suid = g_euid;
   return 0;
 }
 long hook_setresgid(unsigned rgid, unsigned egid, unsigned sgid) {
-  (void)rgid; (void)egid; (void)sgid; return 0;
-}
-long hook_getresgid(unsigned *rgid, unsigned *egid, unsigned *sgid) {
-  if (!rgid || !egid || !sgid) return fail(14);
-  *rgid = *egid = *sgid = 0;
+  (void)sgid;
+  if (rgid != (unsigned)-1) g_gid = rgid;
+  if (egid != (unsigned)-1) g_egid = egid;
   return 0;
 }
-long hook_setfsuid(unsigned uid) { (void)uid; return 0; }
-long hook_setfsgid(unsigned gid) { (void)gid; return 0; }
+long hook_getresgid(unsigned *rgid, unsigned *egid, unsigned *sgid) {
+  if (rgid) *rgid = g_gid;
+  if (egid) *egid = g_egid;
+  if (sgid) *sgid = g_egid;
+  return 0;
+}
+long hook_setfsuid(unsigned uid) { (void)uid; return g_euid; }
+long hook_setfsgid(unsigned gid) { (void)gid; return g_egid; }
 long hook_setgroups(size_t size, const unsigned *groups) {
   (void)size; (void)groups; return 0;
 }
@@ -428,10 +442,10 @@ long hook_truncate(const char *path, int64_t length) {
 long hook_ftruncate(int fd, int64_t length) {
   return RET(ftruncate(fd, (off_t)length));
 }
-long hook_getuid(void) { return 0; }
-long hook_geteuid(void) { return 0; }
-long hook_getgid(void) { return 0; }
-long hook_getegid(void) { return 0; }
+long hook_getuid(void) { return g_uid; }
+long hook_geteuid(void) { return g_euid; }
+long hook_getgid(void) { return g_gid; }
+long hook_getegid(void) { return g_egid; }
 long hook_getsid(int pid) { return RET(getsid(pid)); }
 long hook_setsid(void) { return RET(setsid()); }
 long hook_getgroups(int size, int *list) {
@@ -938,7 +952,16 @@ long hook_socket(int domain, int type, int protocol) {
     if (elf_debug()) fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
     return fd < 0 ? fail(97) : fd;
   }
-  long r = RET(socket(domain, type, protocol));
+  long r = RET(socket(domain, type & 0xf, protocol));
+  if (r >= 0) {
+    /* Linux mete SOCK_CLOEXEC (0x80000) e SOCK_NONBLOCK (0x800) no type;
+     * o Darwin nao os aceita ali. */
+    int extra = type & ~0xf;
+    if (extra & 0x800)
+      fcntl((int)r, F_SETFL, fcntl((int)r, F_GETFL) | O_NONBLOCK);
+    if (extra & 0x80000)
+      fcntl((int)r, F_SETFD, FD_CLOEXEC);
+  }
   if (elf_debug())
     fprintf(stderr, "[DBG] socket(dom=%d,type=%x,proto=%d) -> %ld\n", domain,
             type, protocol, r);
@@ -1210,7 +1233,16 @@ long hook_recvmsg(int fd, void *msg, int flags) {
   return r;
 }
 long hook_socketpair(int domain, int type, int protocol, int *sv) {
-  return RET(socketpair(domain, type, protocol, sv));
+  int extra = type & ~0xf;
+  int base_type = type & 0xf;
+  long r = RET(socketpair(domain, base_type, protocol, sv));
+  if (r >= 0) {
+    for (int i = 0; i < 2; i++) {
+      if (extra & 0x800) fcntl(sv[i], F_SETFL, fcntl(sv[i], F_GETFL) | O_NONBLOCK);
+      if (extra & 0x80000) fcntl(sv[i], F_SETFD, FD_CLOEXEC);
+    }
+  }
+  return r;
 }
 /* IPPROTO_IP: numeros Linux -> Darwin */
 static int map_ip_opt(int opt) {
@@ -1423,8 +1455,18 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   return r;
 }
 long hook_dup2(int oldfd, int newfd) { return RET(dup2(oldfd, newfd)); }
+/* struct flock: Linux {type,whence,start,len,pid} vs Darwin
+ * {start,len,pid,type,whence} -- traduzimos nos comandos de lock. */
+struct linux_flock {
+  short l_type;
+  short l_whence;
+  int64_t l_start;
+  int64_t l_len;
+  int32_t l_pid;
+};
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
   int mcmd = cmd;
+  uintptr_t tp = enter_host_tls();
   switch (cmd) {
   case 1030: mcmd = F_DUPFD_CLOEXEC; break; /* F_DUPFD_CLOEXEC */
   case 5: mcmd = F_GETLK; break;            /* Linux F_GETLK */
@@ -1435,9 +1477,33 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
   default: break;
   }
   if (cmd == 4 /* F_SETFL */) arg = mac_to_linux_open_flags((int)arg);
-  int r = fcntl(fd, mcmd, arg);
-  /* F_GETFL returns macOS flags; translate back to Linux flags */
-  long out = (cmd == 3 && r != -1) ? mac_to_linux_open_flags(r) : RET(r);
+  long out;
+  if (cmd == 5 || cmd == 6 || cmd == 7) {
+    struct linux_flock *lf = (struct linux_flock *)arg;
+    struct flock mf;
+    memset(&mf, 0, sizeof(mf));
+    if (lf) {
+      mf.l_type = lf->l_type;
+      mf.l_whence = lf->l_whence;
+      mf.l_start = lf->l_start;
+      mf.l_len = lf->l_len;
+      mf.l_pid = lf->l_pid;
+    }
+    int r = fcntl(fd, mcmd, &mf);
+    if (lf && cmd == 5) {
+      lf->l_type = mf.l_type;
+      lf->l_whence = mf.l_whence;
+      lf->l_start = mf.l_start;
+      lf->l_len = mf.l_len;
+      lf->l_pid = mf.l_pid;
+    }
+    out = RET(r);
+  } else {
+    int r = fcntl(fd, mcmd, arg);
+    /* F_GETFL returns macOS flags; translate back to Linux flags */
+    out = (cmd == 3 && r != -1) ? mac_to_linux_open_flags(r) : RET(r);
+  }
+  leave_host_tls(tp);
   if (elf_debug())
     fprintf(stderr, "[DBG] fcntl(%d,%d,%ld) -> %ld\n", fd, cmd, arg, out);
   return out;
@@ -1448,12 +1514,13 @@ long hook_flock(int fd, int operation) {
   if (op != 1 && op != 2 && op != 8) return fail(22);
   return RET(flock(fd, operation));
 }
-/* termios: Linux aarch64 tem c_line + 19 cc; macOS tem 20 cc sem c_line. */
+/* struct termios do KERNEL Linux (asm-generic/termbits.h): exatamente
+ * 36 bytes -- sem c_ispeed/c_ospeed (isso e da libc). Escrever mais do
+ * que isso estoura o buffer de quem chamou o ioctl (stack smashing). */
 struct linux_termios {
   uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
   uint8_t c_line;
   uint8_t c_cc[19];
-  uint32_t c_ispeed, c_ospeed;
 };
 /* Traducao de termios Linux <-> Darwin. As flags tem valores diferentes
  * nas duas plataformas (e a ordem dos c_cc tambem), por isso mapeamos
@@ -1573,7 +1640,6 @@ static void lin2mac_termios(const struct linux_termios *l, struct termios *m) {
   };
   for (size_t i = 0; i < sizeof(cc) / sizeof(cc[0]); i++)
     m->c_cc[cc[i].mac] = l->c_cc[cc[i].lin];
-  m->c_ispeed = m->c_ospeed = 38400;
 }
 static void mac2lin_termios(const struct termios *m, struct linux_termios *l) {
   memset(l, 0, sizeof(*l));
@@ -1637,7 +1703,6 @@ static void mac2lin_termios(const struct termios *m, struct linux_termios *l) {
   };
   for (size_t i = 0; i < sizeof(cc) / sizeof(cc[0]); i++)
     l->c_cc[cc[i].lin] = m->c_cc[cc[i].mac];
-  l->c_ispeed = l->c_ospeed = LIN_B38400;
 }
 
 long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
@@ -1807,17 +1872,8 @@ long hook_fchown(int fd, int uid, int gid) {
   return 0;
 }
 long hook_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
-  char mapped[512];
-  path = map_guest_path(path, mapped, sizeof(mapped));
-  /* O convidado vê uid/gid 0; no macOS esses valores não são permitidos.
-   * Traduzimos 0 para o utilizador real e chamamos fchownat() de verdade. */
-  uid_t hu = uid == 0 ? getuid() : (uid_t)uid;
-  gid_t hg = gid == 0 ? getgid() : (gid_t)gid;
-  long r = RET(fchownat(mac_dirfd(dirfd), path, hu, hg, flags));
-  if (elf_debug())
-    fprintf(stderr, "[DBG] fchownat(dir=%d,'%s',%d,%d,%d) -> %ld\n", dirfd, path,
-            uid, gid, flags, r);
-  return r;
+  (void)dirfd; (void)path; (void)uid; (void)gid; (void)flags;
+  return 0; /* emulado: o convidado corre como root */
 }
 struct linux_statfs {
   unsigned long f_type, f_bsize;

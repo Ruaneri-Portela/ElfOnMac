@@ -19,6 +19,7 @@
 .global _trampoline_undefined_syscall_patch_function
 .global _trampoline_undefined_syscall_patch_good_tp_addr
 .global _trampoline_undefined_syscall_patch_host_tp
+.global _trampoline_undefined_syscall_patch_exit_tp
 .global _trampoline_undefined_syscall_patch_point
 .global _trampoline_undefined_syscall_end
 
@@ -27,6 +28,7 @@
 .global _trampoline_defined_syscall_patch_stack_base
 .global _trampoline_defined_syscall_patch_good_tp_addr
 .global _trampoline_defined_syscall_patch_host_tp
+.global _trampoline_defined_syscall_patch_exit_tp
 .global _trampoline_defined_syscall_patch_point_handler
 .global _trampoline_defined_syscall_patch_point_retaddr
 .global _trampoline_defined_syscall_end
@@ -239,7 +241,12 @@ _trampoline_undefined_syscall_patch_function:
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
     blr     x16                         // chama handler
-    ldr     x16, [sp, #512]
+_trampoline_undefined_syscall_patch_exit_tp:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    ldr     x16, [x17]                   // ultimo TP do convidado validado
     msr     tpidr_el0, x16
 
     // restaura flags e registradores (exceto x0)
@@ -370,7 +377,12 @@ _trampoline_defined_syscall_patch_point_handler:
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
     blr     x16
-    ldr     x16, [sp, #512]
+_trampoline_defined_syscall_patch_exit_tp:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    ldr     x16, [x17]                   // ultimo TP do convidado validado
     msr     tpidr_el0, x16
 
     ldr     x9, [sp, #504]
