@@ -6,6 +6,15 @@
 /* logs informativos apenas com ELFONMAC_VERBOSE=1 */
 extern int elfonmac_verbose;
 
+#define EOM_LOG(...)                                                          \
+  do {                                                                        \
+    if (getenv("ELFONMAC_VERBOSE")) printf(__VA_ARGS__);                      \
+  } while (0)
+
+#ifndef _ELF_ON_MAC
+#define _ELF_ON_MAC 1
+
+
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -81,6 +90,154 @@ uint64_t hook_syscall_dispatch(uint64_t x0, uint64_t x1, uint64_t x2,
                                uint64_t x3, uint64_t x4, uint64_t x5,
                                uint64_t x8);
 
+/* --- Linux -> macOS syscall translation layer --- */
+struct linux_stat;
+struct linux_sigaction;
+struct linux_rlimit;
+struct linux_dirent64;
+struct linux_rusage;
+struct linux_sysinfo;
+
+long hook_exit_group(int code);
+long hook_set_tid_address(void *tidptr);
+long hook_set_robust_list(void *head, size_t len);
+long hook_get_robust_list(int tid, void **head, size_t *len);
+long hook_getpid(void);
+long hook_getppid(void);
+long hook_gettid(void);
+long hook_getuid(void);
+long hook_geteuid(void);
+long hook_getgid(void);
+long hook_getegid(void);
+long hook_getsid(int pid);
+long hook_setsid(void);
+long hook_getgroups(int size, int *list);
+long hook_getpgid(int pid);
+long hook_setpgid(int pid, int pgid);
+long hook_umask(int mask);
+long hook_sched_yield(void);
+long hook_sched_getscheduler(int pid);
+long hook_sched_setscheduler(int pid, int policy, void *param);
+long hook_sched_getparam(int pid, void *param);
+long hook_sched_get_priority_max(int policy);
+long hook_sched_get_priority_min(int policy);
+long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask);
+long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
+                int val3);
+long hook_tgkill(int tgid, int tid, int sig);
+long hook_kill(int pid, int sig);
+long hook_tkill(int tid, int sig);
+long hook_prctl(int option, unsigned long a2, unsigned long a3,
+                unsigned long a4, unsigned long a5);
+long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
+                       struct linux_sigaction *old, size_t sigsetsize);
+long hook_rt_sigprocmask(int how, const unsigned long *set, unsigned long *old,
+                         size_t sigsetsize);
+long hook_rt_sigreturn(void);
+long hook_sigaltstack(const void *ss, void *old);
+long hook_clock_gettime(int id, struct timespec *tp);
+long hook_clock_getres(int id, struct timespec *tp);
+long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
+                          struct timespec *rem);
+long hook_nanosleep(const struct timespec *req, struct timespec *rem);
+long hook_gettimeofday(struct timeval *tv, void *tz);
+long hook_getrandom(void *buf, size_t len, unsigned int flags);
+long hook_times(void *buf);
+long hook_sysinfo(void *buf);
+long hook_sendfile(int out_fd, int in_fd, long *offset, size_t count);
+long hook_getrusage(int who, struct linux_rusage *buf);
+long hook_wait4(int pid, int *status, int options, void *rusage);
+long hook_capget(void *header, void *data);
+long hook_capset(void *header, void *data);
+long hook_getpriority(int which, int who);
+long hook_setpriority(int which, int who, int niceval);
+long hook_unshare(int flags);
+long hook_reboot(int magic1, int magic2, int cmd, void *arg);
+long hook_sethostname(const char *name, size_t len);
+long hook_getcpu(unsigned *cpu, unsigned *node, void *cache);
+long hook_fallocate(int fd, int mode, long off, long len);
+long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev);
+long hook_memfd_create(const char *name, unsigned flags);
+long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
+                   const struct timespec *timeout, const void *sigmask);
+long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
+                const void *sigmask, size_t sigsetsize);
+long hook_rt_sigsuspend(const unsigned long *mask, size_t sz);
+long hook_rt_sigpending(unsigned long *set, size_t sz);
+long hook_execve(const char *path, const char **argv, const char **envp);
+extern const char *g_loader_path;
+extern char *g_busybox_path;
+extern void *g_guest_entry;
+extern void **g_applet_main;
+extern const char *g_applet_names;
+extern uintptr_t g_guest_tp;
+long hook_clone(void);
+long hook_socket(int domain, int type, int protocol);
+long hook_socket_stub(void);
+long hook_shutdown(int fd, int how);
+long hook_openat(int dirfd, const char *path, int flags, int mode);
+long hook_creat(const char *path, int mode);
+long hook_close_fd(int fd);
+long hook_read_g(int fd, void *buf, size_t n);
+long hook_write_g(int fd, const void *buf, size_t n);
+struct iovec;
+long hook_pread64(int fd, void *buf, size_t count, long off);
+long hook_pwrite64(int fd, const void *buf, size_t count, long off);
+long hook_readv(int fd, const struct iovec *iov, int iovcnt);
+long hook_writev(int fd, const struct iovec *iov, int iovcnt);
+long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off);
+long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off);
+long hook_pipe2(int fds[2], int flags);
+long hook_dup(int fd);
+long hook_dup3(int oldfd, int newfd, int flags);
+long hook_dup2(int oldfd, int newfd);
+long hook_fcntl_cmd(int fd, int cmd, long arg);
+long hook_ioctl(int fd, unsigned long req, unsigned long arg);
+long hook_lseek(int fd, long offset, int whence);
+long hook_faccessat(int dirfd, const char *path, int mode, int flags);
+long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz);
+long hook_chdir(const char *path);
+long hook_fchdir(int fd);
+long hook_getcwd(char *buf, size_t size);
+long hook_mkdirat(int dirfd, const char *path, int mode);
+long hook_unlinkat(int dirfd, const char *path, int flags);
+long hook_renameat(int olddir, const char *oldpath, int newdir,
+                   const char *newpath);
+long hook_symlinkat(const char *target, int dirfd, const char *linkpath);
+long hook_linkat(int olddir, const char *oldpath, int newdir,
+                 const char *newpath, int flags);
+long hook_fchmod(int fd, int mode);
+long hook_fchmodat(int dirfd, const char *path, int mode, int flags);
+long hook_fchown(int fd, int uid, int gid);
+long hook_fchownat(int dirfd, const char *path, int uid, int gid, int flags);
+struct linux_statfs;
+long hook_statfs(const char *path, struct linux_statfs *buf);
+long hook_fstatfs(int fd, struct linux_statfs *buf);
+long hook_utimensat(int dirfd, const char *path, const struct timespec *ts,
+                    int flags);
+long hook_sync(void);
+long hook_fsync(int fd);
+long hook_fdatasync(int fd);
+long hook_fstat(int fd, struct linux_stat *buf);
+long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
+                     int flags);
+long hook_statx(int dirfd, const char *path, int flags, unsigned int mask,
+                void *buf);
+long hook_getdents64(int fd, void *buf, size_t count);
+void init_proc_fs(void);
+void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
+                 off_t off);
+long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
+                 void *newaddr);
+long hook_madvise(void *addr, size_t len, int advice);
+long hook_msync(void *addr, size_t len, int flags);
+long hook_mincore(void *addr, size_t len, unsigned char *vec);
+long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
+                    struct linux_rlimit *oldlim);
+long hook_getrlimit(int resource, struct linux_rlimit *buf);
+long hook_setrlimit(int resource, const struct linux_rlimit *buf);
+long hook_uname(void *buf);
+
 void run_linux_entry(void (*entry)(void), int argc, const char **argv)
     __attribute__((noreturn));
 void scan_for_syscalls(void *seg, size_t size, void *stack);
@@ -97,9 +254,22 @@ extern uint8_t trampoline_undefined_syscall_patch_function[];
 extern uint8_t trampoline_undefined_syscall_patch_point[];
 extern uint8_t trampoline_undefined_syscall_end[];
 extern uint8_t run_linux_entry_end[];
+
+extern void *guest_heap_base;
+extern size_t guest_heap_size;
+extern void *guest_brk_cur;
+#define GUEST_MMAP_ARENA_SIZE (512ULL * 1024 * 1024)
+extern void *guest_mmap_arena;
+extern size_t guest_mmap_used;
+
+void *hook_brk_g(void *addr);
+long hook_mprotect_g(void *addr, size_t len, int prot);
+long hook_munmap_g(void *addr, size_t len);
+#endif
 #endif
 
 #endif /* ELF_ON_MAC_H */
 
 /* Patch de syscalls em modulo compartilhado carregado. */
 void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size);
+

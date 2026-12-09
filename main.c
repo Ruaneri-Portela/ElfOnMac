@@ -202,8 +202,154 @@ static uint64_t page_size;
 const char *g_loader_path;
 const char *g_guest_elf;
 
+/* estado arm64 compartilhado com os hooks (linux_syscalls.c) */
+uintptr_t g_host_tp;
+uintptr_t g_guest_tp;
+void **g_applet_main;
+const char *g_applet_names;
+void *jit_stack_top;
+
+#define GUEST_HEAP_SIZE (64ULL * 1024 * 1024)
+#define GUEST_MMAP_ARENA_SIZE_LOCAL (512ULL * 1024 * 1024)
+void *guest_heap_base;
+size_t guest_heap_size;
+void *guest_brk_cur;
+void *guest_mmap_arena;
+size_t guest_mmap_used;
+void *jit_region_external;
+size_t jit_region_external_size;
+
 static uint64_t align_down(uint64_t x) { return x & ~(page_size - 1); }
 static uint64_t align_up(uint64_t x) { return (x + page_size - 1) & ~(page_size - 1); }
+
+/* Aplica relocações R_AARCH64_RELATIVE de binários static-PIE (ET_DYN). */
+static void apply_relocations(int fd, const Elf64_Ehdr *eh, void *base,
+                              Elf64_Addr min) {
+  for (int i = 0; i < eh->e_phnum; i++) {
+    Elf64_Phdr ph;
+    lseek(fd, eh->e_phoff + i * sizeof(ph), SEEK_SET);
+    if (read(fd, &ph, sizeof(ph)) < 0) return;
+    if (ph.p_type != PT_DYNAMIC) continue;
+
+    uint64_t rela = 0, relasz = 0, relaent = sizeof(Elf64_Rela);
+    size_t dynsz = ph.p_filesz;
+    Elf64_Dyn *dyn = malloc(dynsz);
+    if (!dyn) return;
+    lseek(fd, ph.p_offset, SEEK_SET);
+    if (read(fd, dyn, dynsz) < 0) { free(dyn); return; }
+    for (size_t k = 0; k < dynsz / sizeof(*dyn); k++) {
+      if (dyn[k].d_tag == DT_NULL) break;
+      if (dyn[k].d_tag == DT_RELA) rela = dyn[k].d_un.d_ptr;
+      if (dyn[k].d_tag == DT_RELASZ) relasz = dyn[k].d_un.d_val;
+      if (dyn[k].d_tag == DT_RELAENT) relaent = dyn[k].d_un.d_val;
+    }
+    free(dyn);
+    if (!rela || !relasz) return;
+
+    /* vaddr -> file offset através dos PT_LOAD */
+    size_t fileoff = 0;
+    for (int j = 0; j < eh->e_phnum; j++) {
+      Elf64_Phdr lp;
+      lseek(fd, eh->e_phoff + j * sizeof(lp), SEEK_SET);
+      read(fd, &lp, sizeof(lp));
+      if (lp.p_type == PT_LOAD && rela >= lp.p_vaddr &&
+          rela < lp.p_vaddr + lp.p_filesz) {
+        fileoff = lp.p_offset + (rela - lp.p_vaddr);
+        break;
+      }
+    }
+    Elf64_Rela *r = malloc(relasz);
+    if (!r) return;
+    lseek(fd, fileoff, SEEK_SET);
+    if (read(fd, r, relasz) < 0) { free(r); return; }
+    int n = 0;
+    for (size_t off = 0; off + relaent <= relasz; off += relaent) {
+      Elf64_Rela *rel = (Elf64_Rela *)((char *)r + off);
+      uint64_t type = rel->r_info & 0xffffffff;
+      if (type != 1027) continue; /* R_AARCH64_RELATIVE */
+      uint64_t where = rel->r_offset;
+      uint64_t value = (uint64_t)base + rel->r_addend;
+      uint8_t *p = (uint8_t *)base + (where - min);
+      memcpy(p, &value, sizeof(value));
+      n++;
+    }
+    EOM_LOG("[+] RELATIVE relocations applied: %d\n", n);
+    free(r);
+  }
+}
+
+/* ET_EXEC binaries carry absolute (link-time) addresses in .got.
+ * We load the image at an arbitrary address, so those pointers must be
+ * rebased by (base - min_vaddr). */
+static void relocate_got(int fd, const Elf64_Ehdr *eh, void *base,
+                         Elf64_Addr min, Elf64_Addr max) {
+  if (!eh->e_shoff || !eh->e_shnum)
+    return;
+
+  Elf64_Shdr *shdr = malloc((size_t)eh->e_shnum * sizeof(*shdr));
+  if (!shdr)
+    die("malloc shdr");
+  lseek(fd, eh->e_shoff, SEEK_SET);
+  if (read(fd, shdr, (size_t)eh->e_shnum * sizeof(*shdr)) < 0)
+    die("read shdr");
+
+  Elf64_Shdr *shstr = &shdr[eh->e_shstrndx];
+  char *names = malloc(shstr->sh_size);
+  if (!names)
+    die("malloc shstr");
+  lseek(fd, shstr->sh_offset, SEEK_SET);
+  if (read(fd, names, shstr->sh_size) < 0)
+    die("read shstr");
+
+  uint64_t delta = (uint64_t)base - min;
+  int relocated = 0;
+
+  for (int i = 0; i < eh->e_shnum; i++) {
+    Elf64_Shdr *s = &shdr[i];
+    const char *name = names + s->sh_name;
+    if (getenv("ELFONMAC_DEBUG"))
+      printf("[DBG] sec '%s' addr=%#llx size=%#llx\n", name,
+             (unsigned long long)s->sh_addr, (unsigned long long)s->sh_size);
+    /* Qualquer secção gravável pode conter ponteiros absolutos (tabelas
+     * internas do glibc como __libc_IO_vtables, __libc_atexit, etc.). */
+    int writable = (s->sh_flags & 0x1) != 0;
+    if (!writable || s->sh_addr < min ||
+        s->sh_addr + s->sh_size > max)
+      continue;
+
+    uint8_t *dst = (uint8_t *)base + (s->sh_addr - min);
+    for (size_t off = 0; off + 8 <= s->sh_size; off += 8) {
+      uint64_t v;
+      memcpy(&v, dst + off, sizeof(v));
+      if (getenv("ELFONMAC_DEBUG") && off < 0x40)
+        printf("[DBG] got[%#zx]=%#llx\n", off, (unsigned long long)v);
+      if (v >= min && v < max) {
+        v += delta;
+        memcpy(dst + off, &v, sizeof(v));
+        relocated++;
+      }
+    }
+  }
+
+  EOM_LOG("[+] GOT relocations applied: %d (delta=%#llx)\n", relocated,
+         (unsigned long long)delta);
+  free(names);
+  free(shdr);
+}
+
+#include <execinfo.h>
+#include <signal.h>
+static void eom_segv(int sig, siginfo_t *info, void *ctx) {
+  ucontext_t *uc = (ucontext_t *)ctx;
+  fprintf(stderr, "[SEGV] addr=%p pc=%llx lr=%llx far=%llx\n", info->si_addr,
+          (unsigned long long)uc->uc_mcontext->__ss.__pc,
+          (unsigned long long)uc->uc_mcontext->__ss.__lr,
+          (unsigned long long)uc->uc_mcontext->__es.__far);
+  void *bt[40];
+  int n = backtrace(bt, 40);
+  backtrace_symbols_fd(bt, n, 2);
+  _exit(128 + sig);
+}
 
 int main(int argc, const char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -284,8 +430,19 @@ int main(int argc, const char **argv) {
    * sem libc, que so usa enderecamento relativo ao RIP) funcionam assim.
    */
   void *desired = eh.e_type == ET_EXEC ? (void *)lo : NULL;
-  void *base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON, -1, 0);
+  void *base;
+  if (eh.e_machine == EM_AARCH64) {
+    /* arena reservada mantem imagem + trampolines a alcance de branch */
+    void *arena = mmap(NULL, 128ULL * 1024 * 1024, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (arena == MAP_FAILED) die("mmap arena");
+    desired = (uint8_t *)arena + 0x100000;
+    base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+  } else {
+    base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON, -1, 0);
+  }
   if (base == MAP_FAILED)
     die("mmap load image");
   int64_t bias = (int64_t)base - (int64_t)lo;
@@ -512,6 +669,30 @@ int main(int argc, const char **argv) {
   }
 
 
+  /* Trampolines perto da imagem (alcance de ±128 MB dos branches AArch64) */
+  if (eh.e_machine == EM_AARCH64) {
+    size_t span = (size_t)((vmax - vmin + page_size - 1) & ~(page_size - 1));
+    jit_region_external_size = 4ULL * 1024 * 1024;
+    for (int t = 0; t < 32 && !jit_region_external; t++) {
+      void *cand = (uint8_t *)base + span + page_size * (uintptr_t)(t + 1);
+      jit_region_external = mmap(cand, jit_region_external_size,
+                                 PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    }
+    if (!jit_region_external) {
+      void *hint = (uint8_t *)base + span + page_size;
+      jit_region_external = mmap(hint, jit_region_external_size,
+                                 PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+    }
+    if (!jit_region_external)
+      jit_region_external = mmap(NULL, jit_region_external_size,
+                                 PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (elfonmac_verbose)
+      fprintf(stderr, "[+] JIT trampolines @ %p\n", jit_region_external);
+  }
+
   /* JIT por ultimo: os bytes dos patches nao podem ser alterados depois */
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
@@ -521,6 +702,9 @@ int main(int argc, const char **argv) {
     void *seg = (uint8_t *)base + (ph.p_vaddr - lo);
     arch_patch_segment(seg, ph.p_memsz);
   }
+  if (jit_region_external)
+    mprotect(jit_region_external, jit_region_external_size,
+             PROT_READ | PROT_EXEC);
 
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
@@ -548,6 +732,50 @@ int main(int argc, const char **argv) {
   }
   if (elfonmac_verbose)
     fprintf(stderr, "[+] entering Linux entry with argc=%d\n", guest_argc);
+
+  /* sh sem -c: le comandos do stdin e executa via "sh -c" */
+  if (eh.e_machine == EM_AARCH64 && argc >= 2 &&
+      (!strcmp(argv[1], "sh") || !strcmp(argv[1], "ash")) &&
+      argc == 2) {
+    char line[4096];
+    int interactive = isatty(STDIN_FILENO);
+    while (1) {
+      if (interactive) { fputs("busybox$ ", stdout); fflush(stdout); }
+      if (!fgets(line, sizeof(line), stdin)) break;
+      size_t n = strlen(line);
+      while (n && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
+      if (!*line) continue;
+      if (!strcmp(line, "exit")) break;
+      char cmd[8192];
+      snprintf(cmd, sizeof(cmd), "'%s' '%s' sh -c '%s'",
+               g_loader_path, g_guest_elf ? g_guest_elf : argv[1], line);
+      system(cmd);
+    }
+    return 0;
+  }
+
+  /* Heap e TLS emulados para o convidado arm64 */
+  if (eh.e_machine == EM_AARCH64) {
+    guest_heap_base = mmap(NULL, GUEST_HEAP_SIZE, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0);
+    guest_heap_size = GUEST_HEAP_SIZE;
+    guest_brk_cur = guest_heap_base;
+    guest_mmap_arena = mmap(NULL, GUEST_MMAP_ARENA_SIZE_LOCAL,
+                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                            -1, 0);
+    guest_mmap_used = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(g_host_tp));
+    uintptr_t tls = (uintptr_t)guest_mmap_arena + GUEST_MMAP_ARENA_SIZE_LOCAL / 2;
+    g_guest_tp = tls;
+    /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */
+    if (eh.e_type == ET_EXEC && hi - lo >= 0x123000) {
+      g_applet_names = (const char *)((uint8_t *)base + (0x5035bc - lo));
+      g_applet_main = (void **)((uint8_t *)base + (0x51f498 - lo));
+    }
+  }
+
+  /* TLs do convidado: nenhuma chamada de libc depois disto */
+  __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_guest_tp) : "memory");
 
   lfs_set_context(argv[1], guest_argv, guest_argc, (uint64_t)base,
                   (uint64_t)(hi - lo));

@@ -153,77 +153,95 @@ _hook_syscall_dispatch:
  * ============================================================================
  */
 _trampoline_undefined_syscall:
+    str     x28, [sp, #-8]!               // guarda x28 do convidado
     mov     x28, sp                      // salva SP original
 
 _trampoline_undefined_syscall_patch_stack:
-    movz    x27, #0
-    movk    x27, #0, lsl #16
-    movk    x27, #0, lsl #32
-    movk    x27, #0, lsl #48
-    mov     sp, x27                     // troca para stack JIT
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    mov     sp, x16                     // troca para stack JIT
+    sub     sp, sp, #0x300             // espaço para regs FP + frame do handler
+    stp     q0, q1, [sp, #0]
+    stp     q2, q3, [sp, #32]
+    stp     q4, q5, [sp, #64]
+    stp     q6, q7, [sp, #96]
 
     //sub     sp, sp, (31*8 + 16)
 
     // NÃO salva x0
-    str     x1,  [sp, #0]
+    str     x1,  [sp, #256]
 
-    stp     x2,  x3,  [sp, #16]
-    stp     x4,  x5,  [sp, #32]
-    stp     x6,  x7,  [sp, #48]
-    stp     x8,  x9,  [sp, #64]
-    stp     x10, x11, [sp, #80]
-    stp     x12, x13, [sp, #96]
-    stp     x14, x15, [sp, #112]
-    stp     x16, x17, [sp, #128]
-    stp     x18, x19, [sp, #144]
-    stp     x20, x21, [sp, #160]
-    stp     x22, x23, [sp, #176]
-    stp     x24, x25, [sp, #192]
-    stp     x26, x27, [sp, #208]
-    stp     x28, x29, [sp, #224]
+    stp     x2,  x3,  [sp, #272]
+    stp     x4,  x5,  [sp, #288]
+    stp     x6,  x7,  [sp, #304]
+    stp     x8,  x9,  [sp, #320]
+    stp     x10, x11, [sp, #336]
+    stp     x12, x13, [sp, #352]
+    stp     x14, x15, [sp, #368]
+    stp     x16, x17, [sp, #384]
+    stp     x18, x19, [sp, #400]
+    stp     x20, x21, [sp, #416]
+    stp     x22, x23, [sp, #432]
+    stp     x24, x25, [sp, #448]
+    stp     x26, x27, [sp, #464]
+    str     x28, [sp, #480]
+    str     x29, [sp, #488]
 
-    str     x30, [sp, #240]
+    str     x30, [sp, #496]
     mrs     x9, nzcv
-    str     x9,  [sp, #248]
+    str     x9,  [sp, #504]
 
 _trampoline_undefined_syscall_patch_function:
-    movz    x27, #0
-    movk    x27, #0, lsl #16
-    movk    x27, #0, lsl #32
-    movk    x27, #0, lsl #48
-    blr     x27                         // chama handler
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16                         // chama handler
 
     // restaura flags e registradores (exceto x0)
-    ldr     x9, [sp, #248]
+    ldr     x9, [sp, #504]
     msr     nzcv, x9
-    ldr     x30, [sp, #240]
+    ldr     x30, [sp, #496]
 
-    ldp     x28, x29, [sp, #224]
-    ldp     x26, x27, [sp, #208]
-    ldp     x24, x25, [sp, #192]
-    ldp     x22, x23, [sp, #176]
-    ldp     x20, x21, [sp, #160]
-    ldp     x18, x19, [sp, #144]
-    ldp     x16, x17, [sp, #128]
-    ldp     x14, x15, [sp, #112]
-    ldp     x12, x13, [sp, #96]
-    ldp     x10, x11, [sp, #80]
-    ldp     x8,  x9,  [sp, #64]
-    ldp     x6,  x7,  [sp, #48]
-    ldp     x4,  x5,  [sp, #32]
-    ldp     x2,  x3,  [sp, #16]
-    ldr     x1,  [sp, #0]
+    ldr     x29, [sp, #488]
+    ldr     x28, [sp, #480]
+    ldp     x26, x27, [sp, #464]
+    ldp     x24, x25, [sp, #448]
+    ldp     x22, x23, [sp, #432]
+    ldp     x20, x21, [sp, #416]
+    ldp     x18, x19, [sp, #400]
+    ldp     x16, x17, [sp, #384]
+    ldp     x14, x15, [sp, #368]
+    ldp     x12, x13, [sp, #352]
+    ldp     x10, x11, [sp, #336]
+    ldp     x8,  x9,  [sp, #320]
+    ldp     x6,  x7,  [sp, #304]
+    ldp     x4,  x5,  [sp, #288]
+    ldp     x2,  x3,  [sp, #272]
+    ldr     x1,  [sp, #256]
+
+    ldp     q0, q1, [sp, #0]
+    ldp     q2, q3, [sp, #32]
+    ldp     q4, q5, [sp, #64]
+    ldp     q6, q7, [sp, #96]
 
     //add     sp, sp, #(31*8 + 16)
 
-    mov     sp, x28                    // restaura SP original
+    ldr     x28, [sp, #480]
+    mov     x16, x28
+    ldr     x16, [x16]
+    mov     sp, x28
+    add     sp, sp, #8
+    mov     x28, x16                    // restaura SP original
 
 _trampoline_undefined_syscall_patch_point:
-    movz    x27, #0
-    movk    x27, #0, lsl #16
-    movk    x27, #0, lsl #32
-    movk    x27, #0, lsl #48
-    br      x27
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    br      x16
 
 _trampoline_undefined_syscall_end:
 
@@ -234,76 +252,93 @@ _trampoline_undefined_syscall_end:
  */
 
 _trampoline_defined_syscall:
+    str     x28, [sp, #-8]!               // guarda x28 do convidado
     mov     x28, sp
 
 _trampoline_defined_syscall_patch_point_stack:
-    movz    x27, #0
-    movk    x27, #0, lsl #16
-    movk    x27, #0, lsl #32
-    movk    x27, #0, lsl #48
-    mov     sp, x27
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    mov     sp, x16
+    sub     sp, sp, #0x300             // espaço para salvar regs FP + frame do handler
+    stp     q0, q1, [sp, #0]
+    stp     q2, q3, [sp, #32]
+    stp     q4, q5, [sp, #64]
+    stp     q6, q7, [sp, #96]
 
     //sub     sp, sp, #(31*8 + 16)
 
     // NÃO salva x0
-    str     x1,  [sp, #0]
+    str     x1,  [sp, #256]
 
-    stp     x2,  x3,  [sp, #16]
-    stp     x4,  x5,  [sp, #32]
-    stp     x6,  x7,  [sp, #48]
-    stp     x8,  x9,  [sp, #64]
-    stp     x10, x11, [sp, #80]
-    stp     x12, x13, [sp, #96]
-    stp     x14, x15, [sp, #112]
-    stp     x16, x17, [sp, #128]
-    stp     x18, x19, [sp, #144]
-    stp     x20, x21, [sp, #160]
-    stp     x22, x23, [sp, #176]
-    stp     x24, x25, [sp, #192]
-    stp     x26, x27, [sp, #208]
-    stp     x28, x29, [sp, #224]
+    stp     x2,  x3,  [sp, #272]
+    stp     x4,  x5,  [sp, #288]
+    stp     x6,  x7,  [sp, #304]
+    stp     x8,  x9,  [sp, #320]
+    stp     x10, x11, [sp, #336]
+    stp     x12, x13, [sp, #352]
+    stp     x14, x15, [sp, #368]
+    stp     x16, x17, [sp, #384]
+    stp     x18, x19, [sp, #400]
+    stp     x20, x21, [sp, #416]
+    stp     x22, x23, [sp, #432]
+    stp     x24, x25, [sp, #448]
+    stp     x26, x27, [sp, #464]
+    str     x28, [sp, #480]
+    str     x29, [sp, #488]
 
-    str     x30, [sp, #240]
+    str     x30, [sp, #496]
     mrs     x9, nzcv
-    str     x9,  [sp, #248]
+    str     x9,  [sp, #504]
 
 _trampoline_defined_syscall_patch_point_handler:
-    movz    x27, #0
-    movk    x27, #0, lsl #16
-    movk    x27, #0, lsl #32
-    movk    x27, #0, lsl #48
-    blr     x27
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16
 
-    ldr     x9, [sp, #248]
+    ldr     x9, [sp, #504]
     msr     nzcv, x9
-    ldr     x30, [sp, #240]
+    ldr     x30, [sp, #496]
 
-    ldp     x28, x29, [sp, #224]
-    ldp     x26, x27, [sp, #208]
-    ldp     x24, x25, [sp, #192]
-    ldp     x22, x23, [sp, #176]
-    ldp     x20, x21, [sp, #160]
-    ldp     x18, x19, [sp, #144]
-    ldp     x16, x17, [sp, #128]
-    ldp     x14, x15, [sp, #112]
-    ldp     x12, x13, [sp, #96]
-    ldp     x10, x11, [sp, #80]
-    ldp     x8,  x9,  [sp, #64]
-    ldp     x6,  x7,  [sp, #48]
-    ldp     x4,  x5,  [sp, #32]
-    ldp     x2,  x3,  [sp, #16]
-    ldr     x1,  [sp, #0]
+    ldr     x29, [sp, #488]
+    ldr     x28, [sp, #480]
+    ldp     x26, x27, [sp, #464]
+    ldp     x24, x25, [sp, #448]
+    ldp     x22, x23, [sp, #432]
+    ldp     x20, x21, [sp, #416]
+    ldp     x18, x19, [sp, #400]
+    ldp     x16, x17, [sp, #384]
+    ldp     x14, x15, [sp, #368]
+    ldp     x12, x13, [sp, #352]
+    ldp     x10, x11, [sp, #336]
+    ldp     x8,  x9,  [sp, #320]
+    ldp     x6,  x7,  [sp, #304]
+    ldp     x4,  x5,  [sp, #288]
+    ldp     x2,  x3,  [sp, #272]
+    ldr     x1,  [sp, #256]
 
     //add     sp, sp, #(31*8 + 16)
 
+    ldp     q0, q1, [sp, #0]
+    ldp     q2, q3, [sp, #32]
+    ldp     q4, q5, [sp, #64]
+    ldp     q6, q7, [sp, #96]
+    ldr     x28, [sp, #480]
+    mov     x16, x28
+    ldr     x16, [x16]
     mov     sp, x28
+    add     sp, sp, #8
+    mov     x28, x16
 
 _trampoline_defined_syscall_patch_point_retaddr:
-    movz    x27, #0
-    movk    x27, #0, lsl #16
-    movk    x27, #0, lsl #32
-    movk    x27, #0, lsl #48
-    br      x27
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    br      x16
 
 _trampoline_defined_syscall_end:
 
@@ -313,38 +348,44 @@ _trampoline_defined_syscall_end:
  */
 
 _run_linux_entry:
-    // x0 = entry
-    // x1 = argc
-    // x2 = argv
-    mov x9, sp
-    bic x9, x9, #15    // alinhar stack a 16 bytes
-
+    // x0 = entry, x1 = argc, x2 = argv
     mov x19, x1        // x19 = argc
     mov x20, x2        // x20 = argv
 
-    // empilha argc
-    str x19, [x9, #-8]!
+    mov x9, sp
+    bic x9, x9, #15    // topo da stack alinhado a 16 bytes
 
-    // empilha argv[i]
+    // Layout inicial (ABI Linux AArch64):
+    //   argc, argv[0..argc-1], NULL, envp NULL, auxv{AT_PAGESZ,4096},{AT_NULL,0}
+    // Total de palavras = argc + 7. Reserva um múltiplo de 16 bytes para
+    // manter SP alinhado a 16 no _start do convidado.
+    add x10, x19, #7
+    lsl x10, x10, #3
+    add x10, x10, #15
+    bic x10, x10, #15
+    sub x9, x9, x10
+    mov sp, x9
+
+    str x19, [x9], #8             // argc  <-- SP do _start aponta para aqui
     mov x21, #0
 1:
     cmp x21, x19
     b.ge 2f
-    ldr x10, [x20, x21, lsl #3]  // pega argv[i]
-    str x10, [x9, #-8]!          // empilha
+    ldr x22, [x20, x21, lsl #3]   // argv[i]
+    str x22, [x9], #8
     add x21, x21, #1
     b 1b
-
 2:
-    // empilha null terminators
-    str xzr, [x9, #-8]!   // final de argv
-    str xzr, [x9, #-8]!   // final de envp
+    str xzr, [x9], #8             // argv[argc] = NULL
+    str xzr, [x9], #8             // envp[0] = NULL
 
-    // espaço reservado para brk info ou TLS se necessário
-    mov x10, #4096
-    mov x11, #6
-    stp x10, x11, [x9, #-16]!   // empilha dois valores
-    stp xzr, xzr, [x9, #-16]!   // empilha zeros adicionais
+    mov x22, #6                   // AT_PAGESZ
+    str x22, [x9], #8
+    mov x22, #4096
+    str x22, [x9], #8
+
+    str xzr, [x9], #8             // AT_NULL
+    str xzr, [x9], #8
 
     // chama entry
     br x0

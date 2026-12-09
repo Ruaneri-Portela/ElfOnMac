@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.10.0)
 project(ElfOnMac VERSION 0.2.0 LANGUAGES C)
 
-set(COMMON_SOURCES main.c os.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c)
+set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c)
 
 # Portabilidade: as dylibs ficam em build/lib junto do executavel.
 set(CMAKE_MACOSX_RPATH ON)
@@ -31,6 +31,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
   target_include_directories(ElfOnMac PRIVATE ${CAPSTONE_INCLUDE_DIR})
   target_link_libraries(ElfOnMac PRIVATE ${CAPSTONE_LIBRARY})
 endif()
+
 
 target_compile_options(ElfOnMac PRIVATE
   -Wall -Wextra -g

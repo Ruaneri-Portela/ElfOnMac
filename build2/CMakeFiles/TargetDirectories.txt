@@ -1,0 +1,3 @@
+/Users/nero/Codes/ElfOnMac/build2/CMakeFiles/ElfOnMac.dir
+/Users/nero/Codes/ElfOnMac/build2/CMakeFiles/edit_cache.dir
+/Users/nero/Codes/ElfOnMac/build2/CMakeFiles/rebuild_cache.dir
