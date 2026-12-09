@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.10.0)
 project(ElfOnMac VERSION 0.2.0 LANGUAGES C)
 
-set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c)
+set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c netlink.c)
 
 # Portabilidade: as dylibs ficam em build/lib junto do executavel.
 set(CMAKE_MACOSX_RPATH ON)

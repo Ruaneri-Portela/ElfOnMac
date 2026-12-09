@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "elfonmac.h"
+#include "elf.h"
 #include "linuxfs.h"
 
 #include <dirent.h>
@@ -17,6 +18,11 @@
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <sys/un.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/times.h>
@@ -29,6 +35,29 @@
 #include <unistd.h>
 
 static char g_proc_root[128];
+
+/* Raiz de chroot do convidado (caminho real no host), vazia se nao ha. */
+const char *g_chroot_dir;
+const char *g_loader_abs;
+int g_prefer_low_mmap;
+
+/* Mapeia caminhos do convidado para o filesystem do host:
+ *  - /proc vai para o diretorio temporario real (opendir/chdir/stat);
+ *  - com chroot ativo, caminhos absolutos ganham o prefixo da raiz.
+ * E preciso antes de qualquer lfs_* e de qualquer syscall de caminho. */
+static const char *map_guest_path(const char *path, char *tmp, size_t n) {
+  if (!path) return path;
+  if (g_proc_root[0] &&
+      (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0)) {
+    snprintf(tmp, n, "%s%s", g_proc_root, path + 5);
+    return tmp;
+  }
+  if (g_chroot_dir && g_chroot_dir[0] && path[0] == '/') {
+    snprintf(tmp, n, "%s%s", g_chroot_dir, path);
+    return tmp;
+  }
+  return path;
+}
 
 void init_proc_fs(void) {
   char tmpl[] = "/tmp/eom.proc.XXXXXX";
@@ -60,6 +89,31 @@ void init_proc_fs(void) {
   snprintf(path, sizeof(path), "%s/uptime", g_proc_root);
   f = fopen(path, "w");
   if (f) { fprintf(f, "0.00 0.00\n"); fclose(f); }
+  snprintf(path, sizeof(path), "%s/loadavg", g_proc_root);
+  f = fopen(path, "w");
+  if (f) { fprintf(f, "0.00 0.00 0.00 1/1 1\n"); fclose(f); }
+  snprintf(path, sizeof(path), "%s/version", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f, "Linux version 6.6.0 (elfonmac) #1 SMP aarch64\n");
+    fclose(f);
+  }
+  snprintf(path, sizeof(path), "%s/cpuinfo", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f,
+            "processor\t: 0\nmodel name\t: ElfOnMac aarch64\n"
+            "BogoMIPS\t: 100.00\nFeatures\t: fp asimd\n\n");
+    fclose(f);
+  }
+  snprintf(path, sizeof(path), "%s/stat", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f,
+            "cpu  0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 0\n"
+            "processes 1\nprocs_running 1\nprocs_blocked 0\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/1", g_proc_root);
   mkdir(path, 0755);
   snprintf(path, sizeof(path), "%s/1/stat", g_proc_root);
@@ -69,11 +123,101 @@ void init_proc_fs(void) {
             "1 (busybox) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
     fclose(f);
   }
+  snprintf(path, sizeof(path), "%s/1/statm", g_proc_root);
+  f = fopen(path, "w");
+  if (f) { fprintf(f, "1000 200 100 10 0 300 0\n"); fclose(f); }
+  snprintf(path, sizeof(path), "%s/1/status", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f,
+            "Name:\tbusybox\nState:\tS (sleeping)\nPid:\t1\nPPid:\t0\n"
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/1/cmdline", g_proc_root);
   f = fopen(path, "w");
   if (f) { fprintf(f, "busybox\0"); fclose(f); }
+  snprintf(path, sizeof(path), "%s/1/comm", g_proc_root);
+  f = fopen(path, "w");
+  if (f) { fprintf(f, "busybox\n"); fclose(f); }
+  snprintf(path, sizeof(path), "%s/1/environ", g_proc_root);
+  f = fopen(path, "w");
+  if (f) { fprintf(f, "PATH=/usr/bin:/bin\0TERM=dumb\0"); fclose(f); }
+  snprintf(path, sizeof(path), "%s/1/maps", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f,
+            "400000-524000 r-xp 00000000 00:00 0  /bin/busybox\n"
+            "100000000-101000000 rw-p 00000000 00:00 0  [heap]\n"
+            "16f000000-16f800000 rw-p 00000000 00:00 0  [stack]\n");
+    fclose(f);
+  }
+  snprintf(path, sizeof(path), "%s/1/task", g_proc_root);
+  mkdir(path, 0755);
+  snprintf(path, sizeof(path), "%s/1/task/1", g_proc_root);
+  mkdir(path, 0755);
+  snprintf(path, sizeof(path), "%s/1/task/1/stat", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f,
+            "1 (busybox) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    fclose(f);
+  }
+  snprintf(path, sizeof(path), "%s/1/fd", g_proc_root);
+  mkdir(path, 0755);
+  snprintf(path, sizeof(path), "%s/1/fd/0", g_proc_root);
+  symlink("/dev/null", path);
+  snprintf(path, sizeof(path), "%s/1/fd/1", g_proc_root);
+  symlink("/dev/stdout", path);
+  snprintf(path, sizeof(path), "%s/1/fd/2", g_proc_root);
+  symlink("/dev/stderr", path);
+  /* exe/cwd/root precisam de caminhos absolutos reais */
+  {
+    char real_elf[1024];
+    if (g_guest_elf && realpath(g_guest_elf, real_elf)) {
+      snprintf(path, sizeof(path), "%s/1/exe", g_proc_root);
+      symlink(real_elf, path);
+    } else if (g_guest_elf) {
+      snprintf(path, sizeof(path), "%s/1/exe", g_proc_root);
+      symlink(g_guest_elf, path);
+    }
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd))) {
+      snprintf(path, sizeof(path), "%s/1/cwd", g_proc_root);
+      symlink(cwd, path);
+    }
+    snprintf(path, sizeof(path), "%s/1/root", g_proc_root);
+    symlink("/", path);
+  }
   snprintf(path, sizeof(path), "%s/self", g_proc_root);
   symlink("1", path);
+  snprintf(path, sizeof(path), "%s/thread-self", g_proc_root);
+  symlink("1/task/1", path);
+  snprintf(path, sizeof(path), "%s/net", g_proc_root);
+  mkdir(path, 0755);
+  snprintf(path, sizeof(path), "%s/net/dev", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f,
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            "  en0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    fclose(f);
+  }
+  snprintf(path, sizeof(path), "%s/net/route", g_proc_root);
+  f = fopen(path, "w");
+  if (f) {
+    fprintf(f,
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n");
+    fclose(f);
+  }
+  snprintf(path, sizeof(path), "%s/osrelease", g_proc_root);
+  f = fopen(path, "w");
+  if (f) { fprintf(f, "6.6.0-elfonmac\n"); fclose(f); }
+  snprintf(path, sizeof(path), "%s/partitions", g_proc_root);
+  f = fopen(path, "w");
+  if (f) { fprintf(f, "major minor  #blocks  name\n"); fclose(f); }
 }
 
 static int elf_debug(void);
@@ -281,39 +425,84 @@ long hook_prctl(int option, unsigned long a2, unsigned long a3,
 /* ============================================================
  *  Signals
  * ============================================================ */
+/* Layout do kernel Linux (aarch64): sigset_t e um unico uint64_t.
+ * ATENCAO: este e o layout do syscall, nao o sigset_t de 128 bytes da
+ * libc do convidado -- usar 128 bytes aqui corrompe a stack do convidado. */
 struct linux_sigaction {
   void *handler;
   unsigned long flags;
   void *restorer;
-  unsigned long mask[16]; /* 128 bytes */
+  uint64_t mask; /* 8 bytes (64 sinais) */
 };
 
-static uint32_t linux_sigset_to_mac(const unsigned long *lmask) {
+static uint32_t linux_sigset_to_mac(const uint64_t *lmask) {
   uint32_t m = 0;
-  for (int sig = 1; sig <= 32; sig++) {
-    if (lmask[(sig - 1) / 64] & (1ULL << ((sig - 1) % 64)))
+  uint64_t bits = lmask ? *lmask : 0;
+  for (int sig = 1; sig <= 32; sig++)
+    if (bits & (1ULL << (sig - 1)))
       m |= (1U << (sig - 1));
-  }
   return m;
 }
 
-static void mac_sigset_to_linux(uint32_t m, unsigned long *lmask) {
-  memset(lmask, 0, 128);
+static void mac_sigset_to_linux(uint32_t m, uint64_t *lmask) {
+  if (!lmask) return;
+  uint64_t bits = 0;
   for (int sig = 1; sig <= 32; sig++)
     if (m & (1U << (sig - 1)))
-      lmask[(sig - 1) / 64] |= 1ULL << ((sig - 1) % 64);
+      bits |= 1ULL << (sig - 1);
+  *lmask = bits;
 }
 
 static int linux_sa_flags_to_mac(unsigned long f) {
   int m = 0;
   if (f & 0x00000001UL) m |= SA_NOCLDSTOP; /* Linux SA_NOCLDSTOP */
   if (f & 0x00000002UL) m |= SA_NOCLDWAIT; /* Linux SA_NOCLDWAIT */
-  if (f & 0x00000004UL) m |= SA_SIGINFO;   /* Linux SA_SIGINFO */
+  /* SA_SIGINFO e tratado pelo bridge (sempre chamamos a versao de 3 args) */
   if (f & 0x08000000UL) m |= SA_ONSTACK;   /* Linux SA_ONSTACK */
   if (f & 0x10000000UL) m |= SA_RESTART;   /* Linux SA_RESTART */
   if (f & 0x40000000UL) m |= SA_NODEFER;   /* Linux SA_NODEFER */
   if (f & 0x80000000UL) m |= SA_RESETHAND; /* Linux SA_RESETHAND */
   return m;
+}
+
+/* Bridge de sinais: o macOS entrega o sinal no thread atual, que pode estar
+ * dentro de um trampoline com o TP do host. Antes de chamar o handler do
+ * convidado, instalamos o TP do convidado; ao voltar, restauramos o TP. */
+extern uintptr_t g_guest_tp_good;
+typedef struct {
+  void *handler;
+  unsigned long flags;
+  int used;
+} eom_sigslot_t;
+static eom_sigslot_t g_sigslots[65];
+/* Setado pelo bridge quando um handler do convidado roda: permite que
+ * chamadas bloqueantes (poll/recvfrom) devolvam EINTR como no Linux. */
+static volatile int g_sig_bridge_ran;
+
+static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
+  if (sig < 0 || sig > 64) return;
+  eom_sigslot_t s = g_sigslots[sig];
+  if (!s.handler || s.handler == (void *)1) return;
+  uintptr_t old_tp;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(old_tp));
+  uintptr_t gtp = g_guest_tp_good;
+  if (gtp)
+    __asm__ volatile("msr tpidr_el0, %0" ::"r"(gtp) : "memory");
+  unsigned char fake[160];
+  memset(fake, 0, sizeof(fake));
+  int signo = info ? info->si_signo : sig;
+  int code = info ? info->si_code : 0;
+  memcpy(fake, &signo, sizeof(int));
+  memcpy(fake + 8, &code, sizeof(int));
+  if (s.flags & 0x4UL) {
+    void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
+    fn(sig, fake, NULL);
+  } else {
+    void (*fn)(int) = (void (*)(int))s.handler;
+    fn(sig);
+  }
+  __asm__ volatile("msr tpidr_el0, %0" ::"r"(old_tp) : "memory");
+  g_sig_bridge_ran = 1;
 }
 
 long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
@@ -324,22 +513,53 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
   memset(&sa, 0, sizeof(sa));
   memset(&oldsa, 0, sizeof(oldsa));
   if (act) {
-    if (act->handler && act->handler != (void *)1)
+    g_sigslots[sig].handler = act->handler;
+    g_sigslots[sig].flags = act->flags;
+    g_sigslots[sig].used = 1;
+    if (!act->handler || act->handler == (void *)1) {
       sa.sa_handler = (void (*)(int))act->handler;
-    sa.sa_mask = linux_sigset_to_mac(act->mask);
-    sa.sa_flags = linux_sa_flags_to_mac(act->flags);
+    } else {
+      sa.sa_sigaction = eom_sig_bridge;
+    }
+    sa.sa_mask = linux_sigset_to_mac(&act->mask);
+    sa.sa_flags = linux_sa_flags_to_mac(act->flags) | SA_SIGINFO;
   }
-  int r = sigaction(sig, act ? &sa : NULL, old ? &oldsa : NULL);
+  if (getenv("ELFONMAC_VERBOSE")) {
+    uintptr_t csp, ctp;
+    __asm__ volatile("mov %0, sp" : "=r"(csp));
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(ctp));
+    fprintf(stderr,
+            "[SIG] enter sig=%d act=%p handler=%p old=%p sp=%#llx tp=%#llx\n",
+            sig, (const void *)act, act ? act->handler : NULL, (void *)old,
+            (unsigned long long)csp, (unsigned long long)ctp);
+  }  int r = sigaction(sig, act ? &sa : NULL, old ? &oldsa : NULL);
+  if (getenv("ELFONMAC_VERBOSE"))
+    fprintf(stderr,
+            "[SIG] rt_sigaction sig=%d handler=%p flags=%#lx -> %d "
+            "(macflags=%#x)\n",
+            sig, act ? act->handler : NULL, act ? act->flags : 0, r,
+            sa.sa_flags);
   if (old) {
-    old->handler = (void *)oldsa.sa_handler;
-    old->flags = 0;
+    if (getenv("ELFONMAC_VERBOSE"))
+      fprintf(stderr, "[SIG] old-begin sig=%d old=%p\n", sig, (void *)old);
+    old->handler = g_sigslots[sig].used ? g_sigslots[sig].handler
+                                        : (void *)oldsa.sa_handler;
+    old->flags = g_sigslots[sig].used ? g_sigslots[sig].flags : 0;
     old->restorer = NULL;
-    mac_sigset_to_linux(oldsa.sa_mask, old->mask);
+    if (getenv("ELFONMAC_VERBOSE"))
+      fprintf(stderr, "[SIG] old-mask sig=%d\n", sig);
+    mac_sigset_to_linux(oldsa.sa_mask, &old->mask);
+    if (getenv("ELFONMAC_VERBOSE"))
+      fprintf(stderr, "[SIG] old-end sig=%d\n", sig);
   }
+  if (getenv("ELFONMAC_VERBOSE"))
+    fprintf(stderr, "[SIG] pre-leave sig=%d\n", sig);
   leave_host_tls(tp);
+  if (getenv("ELFONMAC_VERBOSE"))
+    fprintf(stderr, "[SIG] leave sig=%d r=%d\n", sig, r);
   return RET(r);
 }
-long hook_rt_sigprocmask(int how, const unsigned long *set, unsigned long *old,
+long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
                          size_t sigsetsize) {
   uintptr_t tp = enter_host_tls();
   (void)sigsetsize;
@@ -399,6 +619,19 @@ long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
 }
 long hook_nanosleep(const struct timespec *req, struct timespec *rem) {
   return RET(nanosleep(req, rem));
+}
+long hook_setitimer(int which, const struct itimerval *nw,
+                    struct itimerval *old) {
+  uintptr_t tp = enter_host_tls();
+  long r = RET(setitimer(which, nw, old));
+  leave_host_tls(tp);
+  return r;
+}
+long hook_getitimer(int which, struct itimerval *cur) {
+  uintptr_t tp = enter_host_tls();
+  long r = RET(getitimer(which, cur));
+  leave_host_tls(tp);
+  return r;
 }
 long hook_gettimeofday(struct timeval *tv, void *tz) {
   return RET(gettimeofday(tv, (struct timezone *)tz));
@@ -524,7 +757,7 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                    : -1;
   return RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
 }
-long hook_rt_sigsuspend(const unsigned long *mask, size_t sz) {
+long hook_rt_sigsuspend(const uint64_t *mask, size_t sz) {
   (void)sz;
   sigset_t s;
   sigemptyset(&s);
@@ -536,7 +769,7 @@ long hook_rt_sigsuspend(const unsigned long *mask, size_t sz) {
   sigsuspend(&s);
   return fail(4); /* EINTR */
 }
-long hook_rt_sigpending(unsigned long *set, size_t sz) {
+long hook_rt_sigpending(uint64_t *set, size_t sz) {
   sigset_t s;
   sigemptyset(&s);
   if (sigpending(&s) == -1) return RET(-1);
@@ -575,6 +808,29 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
       name += strlen(name) + 1;
     }
   }
+  /* Execve real (userland Debian): reentra no loader com o chroot.
+   * O filho ja vem de um fork do hook_clone. */
+  {
+    char mapped[1024];
+    const char *host = map_guest_path(path, mapped, sizeof(mapped));
+    if (access(host, X_OK) == 0) {
+      int n = 0;
+      while (argv && argv[n] && n < 60) n++;
+      char **av = calloc((size_t)n + 8, sizeof(char *));
+      int k = 0;
+      av[k++] = (char *)(g_loader_abs ? g_loader_abs : g_loader_path);
+      if (g_chroot_dir && g_chroot_dir[0]) {
+        av[k++] = "--root";
+        av[k++] = (char *)g_chroot_dir;
+      }
+      av[k++] = "--exec";
+      av[k++] = (char *)path;
+      for (int i = 0; i < n; i++) av[k++] = (char *)argv[i];
+      av[k] = NULL;
+      execv(av[0], av);
+      perror("execv loader");
+    }
+  }
   return fail(2);
 }
 long hook_clone(void) {
@@ -585,10 +841,344 @@ long hook_clone(void) {
   return p == -1 ? RET(p) : (long)p;
 }
 long hook_socket(int domain, int type, int protocol) {
-  return RET(socket(domain, type, protocol));
+  if (domain == 16 /* AF_NETLINK */) {
+    int fd = nl_socket();
+    if (elf_debug()) fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
+    return fd < 0 ? fail(97) : fd;
+  }
+  long r = RET(socket(domain, type, protocol));
+  if (elf_debug())
+    fprintf(stderr, "[DBG] socket(dom=%d,type=%x,proto=%d) -> %ld\n", domain,
+            type, protocol, r);
+  return r;
 }
 long hook_socket_stub(void) { return fail(97); /* EAFNOSUPPORT */ }
 long hook_shutdown(int fd, int how) { return RET(shutdown(fd, how)); }
+
+/* ------------------------------------------------------------------
+ * Traducao de sockaddr Linux <-> Darwin.
+ * Linux: sa_family (2 bytes) + dados. Darwin: sa_len (1) + sa_family (1)
+ * + dados. Os offsets de porta/endereco coincidem a partir do byte 2.
+ * ------------------------------------------------------------------ */
+static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
+                                     struct sockaddr_storage *ss) {
+  memset(ss, 0, sizeof(*ss));
+  if (!sa || salen < 2) return 0;
+  uint16_t fam = *(const uint16_t *)sa;
+  const uint8_t *b = (const uint8_t *)sa;
+  if (fam == AF_UNIX) {
+    struct sockaddr_un *u = (struct sockaddr_un *)ss;
+    u->sun_family = AF_UNIX;
+    size_t plen = (salen > 2) ? (size_t)salen - 2 : 0;
+    size_t max = sizeof(u->sun_path) - 1;
+    if (plen > max) plen = max;
+    memcpy(u->sun_path, b + 2, plen);
+    u->sun_path[plen] = 0;
+    u->sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + plen + 1);
+    return u->sun_len;
+  }
+  if (fam == AF_INET) {
+    struct sockaddr_in *in = (struct sockaddr_in *)ss;
+    in->sin_len = sizeof(*in);
+    in->sin_family = AF_INET;
+    memcpy(&in->sin_port, b + 2, 2);
+    memcpy(&in->sin_addr, b + 4, 4);
+    return sizeof(*in);
+  }
+  if (fam == AF_INET6) {
+    struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)ss;
+    in6->sin6_len = sizeof(*in6);
+    in6->sin6_family = AF_INET6;
+    if (salen >= 28) {
+      memcpy(&in6->sin6_port, b + 2, 2);
+      memcpy(&in6->sin6_flowinfo, b + 4, 4);
+      memcpy(&in6->sin6_addr, b + 8, 16);
+      memcpy(&in6->sin6_scope_id, b + 24, 4);
+    }
+    return sizeof(*in6);
+  }
+  size_t n = (size_t)salen;
+  if (n > sizeof(*ss)) n = sizeof(*ss);
+  memcpy(ss, sa, n);
+  ss->ss_family = (sa_family_t)fam;
+  ss->ss_len = (uint8_t)n;
+  return (socklen_t)n;
+}
+
+static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
+                                void *out, long outlen) {
+  if (!sa || !out || outlen < 2) return 0;
+  uint8_t *b = (uint8_t *)out;
+  memset(out, 0, (size_t)outlen);
+  if (sa->sa_family == AF_INET && outlen >= 16) {
+    const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
+    *(uint16_t *)b = AF_INET;
+    memcpy(b + 2, &in->sin_port, 2);
+    memcpy(b + 4, &in->sin_addr, 4);
+    return 16;
+  }
+  if (sa->sa_family == AF_INET6 && outlen >= 28) {
+    const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
+    *(uint16_t *)b = AF_INET6;
+    memcpy(b + 2, &in6->sin6_port, 2);
+    memcpy(b + 4, &in6->sin6_flowinfo, 4);
+    memcpy(b + 8, &in6->sin6_addr, 16);
+    memcpy(b + 24, &in6->sin6_scope_id, 4);
+    return 28;
+  }
+  if (sa->sa_family == AF_UNIX) {
+    const struct sockaddr_un *u = (const struct sockaddr_un *)sa;
+    size_t plen = salen > offsetof(struct sockaddr_un, sun_path)
+                      ? (size_t)salen - offsetof(struct sockaddr_un, sun_path)
+                      : 0;
+    if (plen > (size_t)outlen - 2) plen = (size_t)outlen - 2;
+    *(uint16_t *)b = AF_UNIX;
+    memcpy(b + 2, u->sun_path, plen);
+    return (long)(plen + 2);
+  }
+  size_t n = salen < outlen ? salen : (size_t)outlen;
+  memcpy(out, sa, n);
+  return (long)n;
+}
+
+long hook_connect(int fd, const void *sa, long salen) {
+  struct sockaddr_storage ss;
+  socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  return RET(connect(fd, (struct sockaddr *)&ss, sl));
+}
+long hook_bind(int fd, const void *sa, long salen) {
+  if (nl_is_fd(fd)) return 0;
+  struct sockaddr_storage ss;
+  socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  return RET(bind(fd, (struct sockaddr *)&ss, sl));
+}
+long hook_accept(int fd, void *sa, void *salenp) {
+  struct sockaddr_storage ss;
+  socklen_t sl = sizeof(ss);
+  long r = RET(accept(fd, (struct sockaddr *)&ss, &sl));
+  if (r >= 0 && salenp)
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
+                                              *(int *)salenp);
+  return r;
+}
+long hook_listen(int fd, int backlog) { return RET(listen(fd, backlog)); }
+long hook_getsockname(int fd, void *sa, void *salenp) {
+  if (nl_is_fd(fd))
+    return nl_getsockname(sa, salenp ? (int *)salenp : NULL);
+  struct sockaddr_storage ss;
+  socklen_t sl = sizeof(ss);
+  long r = RET(getsockname(fd, (struct sockaddr *)&ss, &sl));
+  if (r >= 0 && salenp)
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
+                                              *(int *)salenp);
+  return r;
+}
+long hook_getpeername(int fd, void *sa, void *salenp) {
+  struct sockaddr_storage ss;
+  socklen_t sl = sizeof(ss);
+  long r = RET(getpeername(fd, (struct sockaddr *)&ss, &sl));
+  if (r >= 0 && salenp)
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
+                                              *(int *)salenp);
+  return r;
+}
+static uint16_t g_icmp_id[1024];
+
+long hook_sendto(int fd, const void *buf, size_t len, int flags,
+                 const void *sa, long salen) {
+  if (nl_is_fd(fd)) return nl_sendto(fd, buf, len);
+  struct sockaddr_storage ss;
+  socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  long r;
+  /* ping: guarda o id ICMP enviado -- o kernel do macOS reescreve o id
+   * no wire; no Linux ele e restaurado na recepcao. */
+  if (len >= 8 && fd >= 0 && fd < 1024) {
+    const unsigned char *b = (const unsigned char *)buf;
+    if (b[0] == 8 && b[1] == 0)
+      g_icmp_id[fd] = (uint16_t)((b[4] << 8) | b[5]);
+  }
+  if (!sl)
+    r = RET(send(fd, buf, len, flags));
+  else
+    r = RET(sendto(fd, buf, len, flags, (struct sockaddr *)&ss, sl));
+  if (elf_debug()) {
+    const unsigned char *b = (const unsigned char *)buf;
+    fprintf(stderr,
+            "[DBG] sendto(fd=%d,len=%zu,sa=%p,salen=%ld) -> %ld hdr=%02x %02x"
+            " %02x%02x id=%02x%02x seq=%02x%02x\n", fd, len, sa, salen, r,
+            len > 0 ? b[0] : 0, len > 1 ? b[1] : 0, len > 2 ? b[2] : 0,
+            len > 3 ? b[3] : 0, len > 4 ? b[4] : 0, len > 5 ? b[5] : 0,
+            len > 6 ? b[6] : 0, len > 7 ? b[7] : 0);
+  }
+  return r;
+}
+long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
+                   void *salenp) {
+  struct sockaddr_storage ss;
+  socklen_t sl = sizeof(ss);
+  /* Sem timeout curto: no Linux um recvfrom bloqueante so sai por dados
+   * ou por sinal (EINTR). O handler do convidado roda no bridge; quando
+   * isso acontece devolvemos EINTR como o kernel Linux faria. */
+  struct pollfd pfd = {fd, POLLIN, 0};
+  int pr;
+  for (;;) {
+    if (g_sig_bridge_ran) {
+      g_sig_bridge_ran = 0;
+      return fail(4); /* EINTR */
+    }
+    pr = poll(&pfd, 1, 50);
+    if (pr > 0) break;
+    if (pr < 0 && errno == EINTR) continue;
+    if (pr < 0) return fail(4);
+  }
+  long r = RET(recvfrom(fd, buf, len, flags, (struct sockaddr *)&ss, &sl));
+  if (r >= 20) {
+    /* Sockets ICMP SOCK_DGRAM: o macOS entrega o header IPv4, o Linux
+     * nao. Confirmamos o tipo para nunca tocar em UDP/TCP. */
+    unsigned char *b = (unsigned char *)buf;
+    int st = 0;
+    socklen_t stl = sizeof(st);
+    if ((b[0] >> 4) == 4 && b[9] == 1 /* ICMP */ &&
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl) == 0 &&
+        st == SOCK_DGRAM) {
+      size_t ihl = (size_t)(b[0] & 0xf) * 4;
+      if (ihl >= 20 && (long)ihl < r) {
+        memmove(b, b + ihl, (size_t)(r - (long)ihl));
+        r -= (long)ihl;
+      }
+    }
+  }
+  if (elf_debug()) {
+    const unsigned char *b = (const unsigned char *)buf;
+    long ic = (r > 0 && (b[0] >> 4) == 4) ? (long)((b[0] & 0xf) * 4) : 0;
+    if (r > 0) {
+      fprintf(stderr, "[DBG] pkt:");
+      for (long i = 0; i < r && i < 96; i++) fprintf(stderr, " %02x", b[i]);
+      fprintf(stderr, "\n");
+    }
+    fprintf(stderr,
+            "[DBG] recvfrom(fd=%d) -> %ld ip_type=%02x icmp_type=%d id=%02x%02x"
+            " seq=%02x%02x saved_id=%04x\n", fd, r, r > 0 ? b[0] : -1,
+            ic + 1 < r ? b[ic] : -1, ic + 5 < r ? b[ic + 4] : 0,
+            ic + 5 < r ? b[ic + 5] : 0, ic + 7 < r ? b[ic + 6] : 0,
+            ic + 7 < r ? b[ic + 7] : 0,
+            fd >= 0 && fd < 1024 ? g_icmp_id[fd] : 0);
+  }
+  if (r >= 0 && salenp)
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
+                                              *(int *)salenp);
+  return r;
+}
+long hook_sendmsg(int fd, const void *msg, int flags) {
+  const struct msghdr *m = (const struct msghdr *)msg;
+  if (nl_is_fd(fd)) {
+    unsigned char tmp[16384];
+    size_t n = 0;
+    for (size_t i = 0; i < m->msg_iovlen && n < sizeof(tmp); i++) {
+      size_t c = m->msg_iov[i].iov_len;
+      if (n + c > sizeof(tmp)) c = sizeof(tmp) - n;
+      memcpy(tmp + n, m->msg_iov[i].iov_base, c);
+      n += c;
+    }
+    return nl_sendto(fd, tmp, n);
+  }
+  struct msghdr mm = *m;
+  struct sockaddr_storage ss;
+  if (m->msg_name && m->msg_namelen >= 2) {
+    mm.msg_namelen = lin_to_mac_sockaddr(m->msg_name, m->msg_namelen, &ss);
+    mm.msg_name = &ss;
+  }
+  return RET(sendmsg(fd, &mm, flags));
+}
+long hook_recvmsg(int fd, void *msg, int flags) {
+  struct msghdr *m = (struct msghdr *)msg;
+  struct sockaddr_storage ss;
+  struct msghdr mm = *m;
+  if (nl_is_fd(fd)) {
+    /* netlink emulado: o remetente e sempre o kernel (sockaddr_nl) */
+    if (m->msg_name && m->msg_namelen >= 12) {
+      unsigned char *p = m->msg_name;
+      memset(p, 0, 12);
+      *(uint16_t *)p = 16;
+      m->msg_namelen = 12;
+    }
+    mm.msg_name = NULL;
+    mm.msg_namelen = 0;
+    long r = RET(recvmsg(fd, &mm, flags));
+    if (elf_debug())
+      fprintf(stderr, "[DBG] nl recvmsg -> %ld\n", r);
+    return r;
+  }
+  mm.msg_name = &ss;
+  mm.msg_namelen = sizeof(ss);
+  long r = RET(recvmsg(fd, &mm, flags));
+  if (r >= 0 && m->msg_name)
+    m->msg_namelen = (socklen_t)mac_to_lin_sockaddr(
+        (struct sockaddr *)&ss, mm.msg_namelen, m->msg_name, m->msg_namelen);
+  return r;
+}
+long hook_socketpair(int domain, int type, int protocol, int *sv) {
+  return RET(socketpair(domain, type, protocol, sv));
+}
+/* IPPROTO_IP: numeros Linux -> Darwin */
+static int map_ip_opt(int opt) {
+  switch (opt) {
+  case 1: return 3;   /* IP_TOS */
+  case 2: return 4;   /* IP_TTL */
+  case 4: return 1;   /* IP_OPTIONS */
+  case 12: return 24; /* IP_RECVTTL */
+  case 32: return 9;  /* IP_MULTICAST_IF */
+  case 33: return 10; /* IP_MULTICAST_TTL */
+  case 34: return 11; /* IP_MULTICAST_LOOP */
+  case 35: return 12; /* IP_ADD_MEMBERSHIP */
+  case 36: return 13; /* IP_DROP_MEMBERSHIP */
+  default: return -1;
+  }
+}
+
+long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
+  if (level == 1) level = SOL_SOCKET;
+  if (level == 0) {
+    int m = map_ip_opt(opt);
+    if (opt == 8) return 0; /* IP_PKTINFO: inexistente no Darwin */
+    if (m > 0) opt = m;
+  }
+  if (level == SOL_SOCKET) {
+    switch (opt) {
+    case 7: opt = SO_SNDBUF; break;
+    case 8: opt = SO_RCVBUF; break;
+    case 20: opt = SO_RCVTIMEO; break;
+    case 21: opt = SO_SNDTIMEO; break;
+    case 32: opt = SO_SNDBUF; break;
+    case 33: opt = SO_RCVBUF; break;
+    }
+    if (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
+      struct timeval tv = {1, 0};
+      return RET(setsockopt(fd, level, opt, &tv, sizeof(tv)));
+    }
+  }
+  long r = RET(setsockopt(fd, level, opt, val, (socklen_t)len));
+  if (r < 0 && level == 0) return 0; /* opcao IP nao suportada: ignorar */
+  return r;
+}
+long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
+  if (level == 1) level = SOL_SOCKET;
+  if (level == 0) {
+    int m = map_ip_opt(opt);
+    if (m > 0) opt = m;
+  }
+  if (level == SOL_SOCKET) {
+    switch (opt) {
+    case 7: opt = SO_SNDBUF; break;
+    case 8: opt = SO_RCVBUF; break;
+    case 20: opt = SO_RCVTIMEO; break;
+    case 21: opt = SO_SNDTIMEO; break;
+    case 32: opt = SO_SNDBUF; break;
+    case 33: opt = SO_RCVBUF; break;
+    }
+  }
+  return RET(getsockopt(fd, level, opt, val, (socklen_t *)lenp));
+}
 
 long hook_sysinfo(void *buf) {
   struct linux_sysinfo *si = buf;
@@ -626,17 +1216,14 @@ long hook_times(void *buf) { /* Linux struct tms is 4x long -- same as macOS */
  *  File system
  * ============================================================ */
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
+  /* /proc é suportado por um diretório temporário real: assim o
+   * parser de mtab/proc do BusyBox usa stdio normal, sem código especial.
+   * O mapeamento vem antes do lfs para que opendir/chdir vejam o mesmo
+   * conjunto de arquivos. */
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   int vfd = lfs_open(path, flags);
   if (vfd >= 0) return vfd;
-  /* /proc é suportado por um diretório temporário real: assim o
-   * parser de mtab/proc do BusyBox usa stdio normal, sem código especial. */
-  if (g_proc_root[0] &&
-      (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0)) {
-    char real[512];
-    snprintf(real, sizeof(real), "%s%s", g_proc_root, path + 5);
-    if (elf_debug()) fprintf(stderr, "[DBG] /proc -> %s\n", real);
-    path = real;
-  }
   int mflags = linux_to_mac_open_flags(flags);
   long r = RET(openat(mac_dirfd(dirfd), path, mflags, (mode_t)mode));
   if (elf_debug())
@@ -659,15 +1246,28 @@ long hook_read_g(int fd, void *buf, size_t n) {
   if (elf_debug()) {
     uintptr_t tp;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
-    fprintf(stderr, "[DBG] read(%d,%p,%zu) -> %ld tp=%#llx\n", fd, buf, n, _r,
+    fprintf(stderr, "[DBG] read(%d,%p,%zu) -> %ld tp=%#llx", fd, buf, n, _r,
             (unsigned long long)tp);
+    if (_r > 0 && _r <= 8) {
+      fprintf(stderr, " bytes:");
+      for (long i = 0; i < _r; i++)
+        fprintf(stderr, " %02x", ((unsigned char *)buf)[i]);
+    }
+    fprintf(stderr, "\n");
   }
   return _r;
 }
 long hook_write_g(int fd, const void *buf, size_t n) {
-  return RET(write(fd, buf, n));
+  long r;
+  if (nl_is_fd(fd)) r = nl_sendto(fd, buf, n);
+  else r = RET(write(fd, buf, n));
+  if (elf_debug())
+    fprintf(stderr, "[DBG] write(%d,%zu) -> %ld nl=%d\n", fd, n, r,
+            nl_is_fd(fd));
+  return r;
 }
 long hook_close_fd(int fd) {
+  if (nl_is_fd(fd)) return nl_close(fd);
   if (fd >= LFS_FD_BASE) return lfs_close(fd);
   if (fd >= 0 && fd < MAX_DIRFDS && g_dirs[fd]) {
     closedir(g_dirs[fd]);
@@ -686,6 +1286,17 @@ long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
 }
 static int g_writev_dbg;
 long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
+  if (nl_is_fd(fd)) {
+    unsigned char tmp[16384];
+    size_t n = 0;
+    for (int i = 0; i < iovcnt && n < sizeof(tmp); i++) {
+      size_t c = iov[i].iov_len;
+      if (n + c > sizeof(tmp)) c = sizeof(tmp) - n;
+      memcpy(tmp + n, iov[i].iov_base, c);
+      n += c;
+    }
+    return nl_sendto(fd, tmp, n);
+  }
   uintptr_t tp = enter_host_tls();
   long r = RET(writev(fd, iov, iovcnt));
   leave_host_tls(tp);
@@ -746,19 +1357,189 @@ struct linux_termios {
   uint8_t c_cc[19];
   uint32_t c_ispeed, c_ospeed;
 };
+/* Traducao de termios Linux <-> Darwin. As flags tem valores diferentes
+ * nas duas plataformas (e a ordem dos c_cc tambem), por isso mapeamos
+ * cada uma pelo nome. */
+#define LIN_IGNBRK 0x1
+#define LIN_BRKINT 0x2
+#define LIN_IGNPAR 0x4
+#define LIN_PARMRK 0x8
+#define LIN_INPCK  0x10
+#define LIN_ISTRIP 0x20
+#define LIN_INLCR  0x40
+#define LIN_IGNCR  0x80
+#define LIN_ICRNL  0x100
+#define LIN_IXON   0x400
+#define LIN_IXANY  0x800
+#define LIN_IXOFF  0x1000
+#define LIN_IMAXBEL 0x2000
+#define LIN_IUTF8  0x4000
+#define LIN_OPOST  0x1
+#define LIN_OLCUC  0x2
+#define LIN_ONLCR  0x4
+#define LIN_OCRNL  0x8
+#define LIN_ONOCR  0x10
+#define LIN_ONLRET 0x20
+#define LIN_OFILL  0x40
+#define LIN_OFDEL  0x80
+#define LIN_CSIZE  0x30
+#define LIN_CS6    0x10
+#define LIN_CS7    0x20
+#define LIN_CSTOPB 0x40
+#define LIN_CREAD  0x80
+#define LIN_PARENB 0x100
+#define LIN_PARODD 0x200
+#define LIN_HUPCL  0x400
+#define LIN_CLOCAL 0x800
+#define LIN_ISIG   0x1
+#define LIN_ICANON 0x2
+#define LIN_XCASE  0x4
+#define LIN_ECHO   0x8
+#define LIN_ECHOE  0x10
+#define LIN_ECHOK  0x20
+#define LIN_ECHONL 0x40
+#define LIN_NOFLSH 0x80
+#define LIN_TOSTOP 0x100
+#define LIN_ECHOCTL 0x200
+#define LIN_ECHOPRT 0x400
+#define LIN_ECHOKE 0x800
+#define LIN_FLUSHO 0x1000
+#define LIN_PENDIN 0x4000
+#define LIN_IEXTEN 0x8000
+#define LIN_B38400 0xf
+
+#define MAP_BIT(l, d, LB, DB)                                                  \
+  do {                                                                        \
+    if ((l) & (LB)) (d) |= (DB);                                               \
+  } while (0)
+
 static void lin2mac_termios(const struct linux_termios *l, struct termios *m) {
   memset(m, 0, sizeof(*m));
-  m->c_iflag = l->c_iflag; m->c_oflag = l->c_oflag;
-  m->c_cflag = l->c_cflag; m->c_lflag = l->c_lflag;
-  for (int i = 0; i < 19; i++) m->c_cc[i] = l->c_cc[i];
-  m->c_ispeed = l->c_ispeed; m->c_ospeed = l->c_ospeed;
+  m->c_iflag = 0;
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IGNBRK, IGNBRK);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_BRKINT, BRKINT);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IGNPAR, IGNPAR);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_PARMRK, PARMRK);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_INPCK, INPCK);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_ISTRIP, ISTRIP);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_INLCR, INLCR);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IGNCR, IGNCR);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_ICRNL, ICRNL);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IXON, IXON);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IXANY, IXANY);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IXOFF, IXOFF);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IMAXBEL, IMAXBEL);
+  MAP_BIT(l->c_iflag, m->c_iflag, LIN_IUTF8, IUTF8);
+  m->c_oflag = 0;
+  MAP_BIT(l->c_oflag, m->c_oflag, LIN_OPOST, OPOST);
+  MAP_BIT(l->c_oflag, m->c_oflag, LIN_ONLCR, ONLCR);
+  MAP_BIT(l->c_oflag, m->c_oflag, LIN_OCRNL, OCRNL);
+  MAP_BIT(l->c_oflag, m->c_oflag, LIN_ONOCR, ONOCR);
+  MAP_BIT(l->c_oflag, m->c_oflag, LIN_ONLRET, ONLRET);
+  MAP_BIT(l->c_oflag, m->c_oflag, LIN_OFILL, OFILL);
+  MAP_BIT(l->c_oflag, m->c_oflag, LIN_OFDEL, OFDEL);
+  m->c_cflag = 0;
+  if ((l->c_cflag & LIN_CSIZE) == LIN_CS6) m->c_cflag |= CS6;
+  else if ((l->c_cflag & LIN_CSIZE) == LIN_CS7) m->c_cflag |= CS7;
+  else m->c_cflag |= CS8;
+  MAP_BIT(l->c_cflag, m->c_cflag, LIN_CSTOPB, CSTOPB);
+  MAP_BIT(l->c_cflag, m->c_cflag, LIN_CREAD, CREAD);
+  MAP_BIT(l->c_cflag, m->c_cflag, LIN_PARENB, PARENB);
+  MAP_BIT(l->c_cflag, m->c_cflag, LIN_PARODD, PARODD);
+  MAP_BIT(l->c_cflag, m->c_cflag, LIN_HUPCL, HUPCL);
+  MAP_BIT(l->c_cflag, m->c_cflag, LIN_CLOCAL, CLOCAL);
+  m->c_lflag = 0;
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ISIG, ISIG);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ICANON, ICANON);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ECHO, ECHO);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ECHOE, ECHOE);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ECHOK, ECHOK);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ECHONL, ECHONL);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_NOFLSH, NOFLSH);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_TOSTOP, TOSTOP);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ECHOCTL, ECHOCTL);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ECHOPRT, ECHOPRT);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_ECHOKE, ECHOKE);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_FLUSHO, FLUSHO);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_PENDIN, PENDIN);
+  MAP_BIT(l->c_lflag, m->c_lflag, LIN_IEXTEN, IEXTEN);
+  static const struct { int lin, mac; } cc[] = {
+      {0 /*VINTR*/, VINTR},       {1 /*VQUIT*/, VQUIT},
+      {2 /*VERASE*/, VERASE},     {3 /*VKILL*/, VKILL},
+      {4 /*VEOF*/, VEOF},         {5 /*VTIME*/, VTIME},
+      {6 /*VMIN*/, VMIN},         {8 /*VSTART*/, VSTART},
+      {9 /*VSTOP*/, VSTOP},       {10 /*VSUSP*/, VSUSP},
+      {11 /*VEOL*/, VEOL},        {12 /*VREPRINT*/, VREPRINT},
+      {13 /*VDISCARD*/, VDISCARD},{14 /*VWERASE*/, VWERASE},
+      {15 /*VLNEXT*/, VLNEXT},     {16 /*VEOL2*/, VEOL2},
+  };
+  for (size_t i = 0; i < sizeof(cc) / sizeof(cc[0]); i++)
+    m->c_cc[cc[i].mac] = l->c_cc[cc[i].lin];
+  m->c_ispeed = m->c_ospeed = 38400;
 }
 static void mac2lin_termios(const struct termios *m, struct linux_termios *l) {
   memset(l, 0, sizeof(*l));
-  l->c_iflag = m->c_iflag; l->c_oflag = m->c_oflag;
-  l->c_cflag = m->c_cflag; l->c_lflag = m->c_lflag;
-  for (int i = 0; i < 19; i++) l->c_cc[i] = m->c_cc[i];
-  l->c_ispeed = m->c_ispeed; l->c_ospeed = m->c_ospeed;
+  l->c_iflag = 0;
+  MAP_BIT(m->c_iflag, l->c_iflag, IGNBRK, LIN_IGNBRK);
+  MAP_BIT(m->c_iflag, l->c_iflag, BRKINT, LIN_BRKINT);
+  MAP_BIT(m->c_iflag, l->c_iflag, IGNPAR, LIN_IGNPAR);
+  MAP_BIT(m->c_iflag, l->c_iflag, PARMRK, LIN_PARMRK);
+  MAP_BIT(m->c_iflag, l->c_iflag, INPCK, LIN_INPCK);
+  MAP_BIT(m->c_iflag, l->c_iflag, ISTRIP, LIN_ISTRIP);
+  MAP_BIT(m->c_iflag, l->c_iflag, INLCR, LIN_INLCR);
+  MAP_BIT(m->c_iflag, l->c_iflag, IGNCR, LIN_IGNCR);
+  MAP_BIT(m->c_iflag, l->c_iflag, ICRNL, LIN_ICRNL);
+  MAP_BIT(m->c_iflag, l->c_iflag, IXON, LIN_IXON);
+  MAP_BIT(m->c_iflag, l->c_iflag, IXANY, LIN_IXANY);
+  MAP_BIT(m->c_iflag, l->c_iflag, IXOFF, LIN_IXOFF);
+  MAP_BIT(m->c_iflag, l->c_iflag, IMAXBEL, LIN_IMAXBEL);
+  MAP_BIT(m->c_iflag, l->c_iflag, IUTF8, LIN_IUTF8);
+  l->c_oflag = 0;
+  MAP_BIT(m->c_oflag, l->c_oflag, OPOST, LIN_OPOST);
+  MAP_BIT(m->c_oflag, l->c_oflag, ONLCR, LIN_ONLCR);
+  MAP_BIT(m->c_oflag, l->c_oflag, OCRNL, LIN_OCRNL);
+  MAP_BIT(m->c_oflag, l->c_oflag, ONOCR, LIN_ONOCR);
+  MAP_BIT(m->c_oflag, l->c_oflag, ONLRET, LIN_ONLRET);
+  MAP_BIT(m->c_oflag, l->c_oflag, OFILL, LIN_OFILL);
+  MAP_BIT(m->c_oflag, l->c_oflag, OFDEL, LIN_OFDEL);
+  l->c_cflag = LIN_B38400;
+  if ((m->c_cflag & CSIZE) == CS6) l->c_cflag |= LIN_CS6;
+  else if ((m->c_cflag & CSIZE) == CS7) l->c_cflag |= LIN_CS7;
+  else l->c_cflag |= LIN_CSIZE;
+  MAP_BIT(m->c_cflag, l->c_cflag, CSTOPB, LIN_CSTOPB);
+  MAP_BIT(m->c_cflag, l->c_cflag, CREAD, LIN_CREAD);
+  MAP_BIT(m->c_cflag, l->c_cflag, PARENB, LIN_PARENB);
+  MAP_BIT(m->c_cflag, l->c_cflag, PARODD, LIN_PARODD);
+  MAP_BIT(m->c_cflag, l->c_cflag, HUPCL, LIN_HUPCL);
+  MAP_BIT(m->c_cflag, l->c_cflag, CLOCAL, LIN_CLOCAL);
+  l->c_lflag = 0;
+  MAP_BIT(m->c_lflag, l->c_lflag, ISIG, LIN_ISIG);
+  MAP_BIT(m->c_lflag, l->c_lflag, ICANON, LIN_ICANON);
+  MAP_BIT(m->c_lflag, l->c_lflag, ECHO, LIN_ECHO);
+  MAP_BIT(m->c_lflag, l->c_lflag, ECHOE, LIN_ECHOE);
+  MAP_BIT(m->c_lflag, l->c_lflag, ECHOK, LIN_ECHOK);
+  MAP_BIT(m->c_lflag, l->c_lflag, ECHONL, LIN_ECHONL);
+  MAP_BIT(m->c_lflag, l->c_lflag, NOFLSH, LIN_NOFLSH);
+  MAP_BIT(m->c_lflag, l->c_lflag, TOSTOP, LIN_TOSTOP);
+  MAP_BIT(m->c_lflag, l->c_lflag, ECHOCTL, LIN_ECHOCTL);
+  MAP_BIT(m->c_lflag, l->c_lflag, ECHOPRT, LIN_ECHOPRT);
+  MAP_BIT(m->c_lflag, l->c_lflag, ECHOKE, LIN_ECHOKE);
+  MAP_BIT(m->c_lflag, l->c_lflag, FLUSHO, LIN_FLUSHO);
+  MAP_BIT(m->c_lflag, l->c_lflag, PENDIN, LIN_PENDIN);
+  MAP_BIT(m->c_lflag, l->c_lflag, IEXTEN, LIN_IEXTEN);
+  static const struct { int lin, mac; } cc[] = {
+      {0 /*VINTR*/, VINTR},       {1 /*VQUIT*/, VQUIT},
+      {2 /*VERASE*/, VERASE},     {3 /*VKILL*/, VKILL},
+      {4 /*VEOF*/, VEOF},         {5 /*VTIME*/, VTIME},
+      {6 /*VMIN*/, VMIN},         {8 /*VSTART*/, VSTART},
+      {9 /*VSTOP*/, VSTOP},       {10 /*VSUSP*/, VSUSP},
+      {11 /*VEOL*/, VEOL},        {12 /*VREPRINT*/, VREPRINT},
+      {13 /*VDISCARD*/, VDISCARD},{14 /*VWERASE*/, VWERASE},
+      {15 /*VLNEXT*/, VLNEXT},     {16 /*VEOL2*/, VEOL2},
+  };
+  for (size_t i = 0; i < sizeof(cc) / sizeof(cc[0]); i++)
+    l->c_cc[cc[i].lin] = m->c_cc[cc[i].mac];
+  l->c_ispeed = l->c_ospeed = LIN_B38400;
 }
 
 long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
@@ -781,6 +1562,35 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     leave_host_tls(tp);
     return RET(out);
   case 0x540B: r = TIOCSETAF; break;
+  case 0x540F: r = TIOCGPGRP; break; /* TCGETPGRP */
+  case 0x8942: {                    /* SIOCGIFHWADDR (Linux) */
+    struct ifaddrs *ifap = NULL;
+    char name[IFNAMSIZ + 1];
+    memcpy(name, (void *)arg, IFNAMSIZ);
+    name[IFNAMSIZ] = 0;
+    unsigned char mac[6] = {0};
+    unsigned short hwtype = 1; /* ARPHRD_ETHER */
+    if (getifaddrs(&ifap) == 0) {
+      for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
+        if (strcmp(i->ifa_name, name) || !i->ifa_addr ||
+            i->ifa_addr->sa_family != AF_LINK)
+          continue;
+        struct sockaddr_dl *dl = (struct sockaddr_dl *)i->ifa_addr;
+        if (dl->sdl_type == 6 /* IFT_LOOP */) hwtype = 772;
+        if (dl->sdl_alen >= 6)
+          memcpy(mac, LLADDR(dl), 6);
+        break;
+      }
+      freeifaddrs(ifap);
+    }
+    unsigned char *out = (unsigned char *)arg;
+    *(unsigned short *)(out + 16) = hwtype;
+    memcpy(out + 18, mac, 6);
+    leave_host_tls(tp);
+    return 0;
+  }
+  case 0x5410: r = TIOCSPGRP; break; /* TCSETPGRP */
+  case 0x540E: r = TIOCSCTTY; break;  /* TIOCSCTTY */
   case 0x541B: r = FIONREAD; break;
   default: r = req; break;
   }
@@ -797,11 +1607,29 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
 }
 long hook_faccessat(int dirfd, const char *path, int mode, int flags) {
   int mflags = 0;
+  char mapped[512];
   if (flags & LINUX_AT_SYMLINK_NOFOLLOW) mflags |= AT_SYMLINK_NOFOLLOW;
   if (flags & LINUX_AT_EACCESS) mflags |= AT_EACCESS;
+  path = map_guest_path(path, mapped, sizeof(mapped));
   return RET(faccessat(mac_dirfd(dirfd), path, mode, mflags));
 }
-long hook_chdir(const char *path) { return RET(chdir(path)); }
+long hook_chdir(const char *path) {
+  char mapped[512];
+  return RET(chdir(map_guest_path(path, mapped, sizeof(mapped))));
+}
+long hook_chroot(const char *path) {
+  char mapped[512];
+  char real[PATH_MAX];
+  const char *p = map_guest_path(path, mapped, sizeof(mapped));
+  if (!realpath(p, real)) return fail(2); /* ENOENT */
+  struct stat st;
+  if (stat(real, &st) < 0) return fail(2);
+  if (!S_ISDIR(st.st_mode)) return fail(20); /* ENOTDIR */
+  /* Emulacao: nao mudamos a raiz do processo host, so a traducao de
+   * caminhos do convidado. */
+  g_chroot_dir = strdup(real);
+  return 0;
+}
 long hook_fchdir(int fd) { return RET(fchdir(fd)); }
 long hook_lseek(int fd, long offset, int whence) {
   if (fd >= LFS_FD_BASE) return lfs_lseek(fd, offset, whence);
@@ -811,10 +1639,34 @@ long hook_lseek(int fd, long offset, int whence) {
   return r;
 }
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   if (lfs_readlink(path, buf, bufsiz) >= 0) return 0;
   return RET(readlinkat(mac_dirfd(dirfd), path, buf, bufsiz));
 }
-long hook_getcwd(char *buf, size_t size) { return RET(getcwd(buf, size)); }
+long hook_getcwd(char *buf, size_t size) {
+  long r = RET(getcwd(buf, size));
+  if (r < 0) return r;
+  if (g_chroot_dir && g_chroot_dir[0]) {
+    size_t n = strlen(g_chroot_dir);
+    if (!strncmp(buf, g_chroot_dir, n) &&
+        (buf[n] == 0 || buf[n] == '/')) {
+      char rest[512];
+      snprintf(rest, sizeof(rest), "%s", buf + n);
+      snprintf(buf, size, "/%s", rest[0] == '/' ? rest + 1 : rest);
+    }
+  }
+  if (g_proc_root[0]) {
+    size_t n = strlen(g_proc_root);
+    if (!strncmp(buf, g_proc_root, n) &&
+        (buf[n] == 0 || buf[n] == '/')) {
+      char rest[512];
+      snprintf(rest, sizeof(rest), "%s", buf + n);
+      snprintf(buf, size, "/proc%s", rest);
+    }
+  }
+  return r;
+}
 long hook_mkdirat(int dirfd, const char *path, int mode) {
   return RET(mkdirat(mac_dirfd(dirfd), path, (mode_t)mode));
 }
@@ -872,6 +1724,8 @@ static void fill_statfs(struct linux_statfs *ls, const struct statfs *ms) {
   ls->f_frsize = ms->f_bsize;
 }
 long hook_statfs(const char *path, struct linux_statfs *buf) {
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   if (lfs_statfs(path, buf) == 0) return 0;
   struct statfs st;
   long r = RET(statfs(path, &st));
@@ -950,10 +1804,18 @@ long hook_fstat(int fd, struct linux_stat *buf) {
 }
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
                      int flags) {
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   if (lfs_stat(path, (linux_stat_t *)buf) == 0) return 0;
   struct stat st;
   int mflags = (flags & LINUX_AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0;
-  long r = RET(fstatat(mac_dirfd(dirfd), path, &st, mflags));
+  long r;
+  if ((flags & 0x1000) && path && !path[0]) {
+    /* AT_EMPTY_PATH: stat do proprio fd (o Darwin nao tem esta flag) */
+    r = RET(fstat(dirfd, &st));
+  } else {
+    r = RET(fstatat(mac_dirfd(dirfd), path, &st, mflags));
+  }
   if (elf_debug()) {
     fprintf(stderr, "[DBG] fstatat('%s') r=%ld words:", path, r);
     uint64_t *w = (uint64_t *)buf;
@@ -961,10 +1823,11 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
       fprintf(stderr, " %llx", (unsigned long long)w[k]);
     fprintf(stderr, "\n");
   }
-  if (r < 0) {
+  if (r < 0 && r == -2 /* ENOENT */) {
     /* BusyBox cp compara st_ino mesmo quando o fstatat falha: damos um
      * inode sintético estável por caminho para não confundir ficheiros
-     * inexistentes com o mesmo ficheiro. */
+     * inexistentes com o mesmo ficheiro. Outros erros sao propagados:
+     * o ld.so usa fstat para detetar bibliotecas duplicadas. */
     memset(buf, 0, sizeof(struct linux_stat));
     uint64_t h = 1469598103934665603ULL;
     for (const char *c = path; *c; c++) {
@@ -974,6 +1837,7 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
     ((struct linux_stat *)buf)->st_ino = h & 0x7fffffffffffffffULL;
     return 0;
   }
+  if (r < 0) return r;
   fill_linux_stat(buf, &st);
   if (elf_debug()) {
     fprintf(stderr, "[DBG] filled st_size=%ld words:",
@@ -984,15 +1848,52 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
   }
   return 0;
 }
+/* struct statx do Linux (uapi/linux/stat.h) */
+struct linux_statx_ts {
+  int64_t tv_sec;
+  uint32_t tv_nsec;
+  int32_t pad;
+};
+struct linux_statx {
+  uint32_t mask, blksize;
+  uint64_t attributes;
+  uint32_t nlink, uid, gid;
+  uint16_t mode, spare0;
+  uint64_t ino, size, blocks, attributes_mask;
+  struct linux_statx_ts atime, btime, ctime, mtime;
+  uint32_t rdev_major, rdev_minor, dev_major, dev_minor;
+  uint64_t mnt_id;
+  uint32_t dio_mem_align, dio_offset_align;
+  uint64_t spare3[12];
+};
+#define STATX_BASIC_STATS 0x7ff
+
 long hook_statx(int dirfd, const char *path, int flags, unsigned int mask,
                 void *buf) {
   (void)mask;
   struct linux_stat ls;
   long r = hook_newfstatat(dirfd, path, &ls, flags);
-  if (r == -1) return r;
-  /* statx struct: mask(4) blksize(4) attributes(4) nlink(4) ... too complex;
-   * leave zeroed except basic fields for callers that only check success */
-  memset(buf, 0, 256);
+  if (r < 0) return r;
+  struct linux_statx *sx = (struct linux_statx *)buf;
+  memset(sx, 0, sizeof(*sx));
+  uint64_t dev = (uint64_t)ls.st_dev;
+  sx->mask = STATX_BASIC_STATS;
+  sx->blksize = (uint32_t)ls.st_blksize;
+  sx->nlink = (uint32_t)ls.st_nlink;
+  sx->uid = ls.st_uid;
+  sx->gid = ls.st_gid;
+  sx->mode = (uint16_t)ls.st_mode;
+  sx->ino = (uint64_t)ls.st_ino;
+  sx->size = (uint64_t)ls.st_size;
+  sx->blocks = (uint64_t)ls.st_blocks;
+  sx->atime.tv_sec = ls.atime;
+  sx->atime.tv_nsec = (uint32_t)ls.atime_nsec;
+  sx->mtime.tv_sec = ls.mtime;
+  sx->mtime.tv_nsec = (uint32_t)ls.mtime_nsec;
+  sx->ctime.tv_sec = ls.ctime;
+  sx->ctime.tv_nsec = (uint32_t)ls.ctime_nsec;
+  sx->dev_major = (uint32_t)((dev >> 8) & 0xfff);
+  sx->dev_minor = (uint32_t)((dev & 0xff) | ((dev >> 12) & 0xffffff00));
   return 0;
 }
 
@@ -1104,7 +2005,12 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
   if (flags & 0x02) mf |= MAP_PRIVATE;
   int fixed = (flags & 0x10) != 0;
   if (fixed) mf |= MAP_FIXED;
-  if (flags & 0x20) mf |= MAP_ANON;
+  /* MAP_ANONYMOUS do Linux e 0x20; no Darwin 0x20 e MAP_RENAME e o
+   * anonimo e MAP_ANON (0x1000). MAP_DENYWRITE(0x800) e
+   * MAP_EXECUTABLE(0x1000) do Linux colidem com MAP_JIT/MAP_ANON do
+   * Darwin: so traduzimos o que tem significado equivalente. */
+  int linux_anon = (flags & 0x20) != 0;
+  if (linux_anon) mf |= MAP_ANON;
   if (!(mf & (MAP_SHARED | MAP_PRIVATE))) mf |= MAP_PRIVATE;
 
   /* Linux ignora o endereço sugerido quando MAP_FIXED não foi pedido. */
@@ -1123,13 +2029,88 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
     return addr;
   }
 
+  /* macOS (arm64) recusa mapear ficheiros ELF do convidado como
+   * executaveis: nao tem assinatura de codigo Mach-O. Mapeamos anonimo
+   * RW, copiamos o conteudo e mudamos a protecao (permitido com a
+   * entitlement allow-unsigned-executable-memory). O codigo resultante
+   * e depois patcheado pelo JIT. */
+  if ((prot & PROT_EXEC) && fd >= 0 && !(mf & MAP_ANON)) {
+    int af = (mf & ~MAP_SHARED) | MAP_ANON;
+    void *r = mmap(addr, len, PROT_READ | PROT_WRITE, af, -1, 0);
+    if (r != MAP_FAILED) {
+      ssize_t got = pread(fd, r, len, off);
+      (void)got;
+      /* patch dos svc do modulo carregado (libc, ld.so, ...) enquanto
+       * a pagina ainda e gravavel */
+      Elf64_Ehdr ieh;
+      if (pread(fd, &ieh, sizeof(ieh), 0) == sizeof(ieh) &&
+          memcmp(ieh.e_ident, ELFMAG, SELFMAG) == 0) {
+        /* so codigo real: secoes SHF_EXECINSTR do modulo */
+        arch_reset_exec_ranges();
+        if (ieh.e_shoff && ieh.e_shentsize == sizeof(Elf64_Shdr)) {
+          for (int i = 0; i < ieh.e_shnum; i++) {
+            Elf64_Shdr ish;
+            if (pread(fd, &ish, sizeof(ish),
+                      ieh.e_shoff + (off_t)i * sizeof(ish)) != sizeof(ish))
+              break;
+            if (ish.sh_flags & SHF_EXECINSTR)
+              arch_add_exec_range(ish.sh_addr, ish.sh_size);
+          }
+        }
+        Elf64_Phdr iph;
+        for (int i = 0; i < ieh.e_phnum; i++) {
+          if (pread(fd, &iph, sizeof(iph),
+                    ieh.e_phoff + (off_t)i * sizeof(iph)) != sizeof(iph))
+            break;
+          if (iph.p_type != PT_LOAD || !(iph.p_flags & PF_X))
+            continue;
+          if ((iph.p_offset & ~0xfffULL) == (uint64_t)off) {
+            arch_patch_module(r, iph.p_vaddr & ~0xfffULL, len);
+            break;
+          }
+        }
+        arch_reset_exec_ranges();
+      }
+      mprotect(r, len, prot);
+      if (elf_debug())
+        fprintf(stderr, "[DBG] exec map copiado fd=%d off=%#llx -> %p\n", fd,
+                (unsigned long long)off, r);
+    }
+    return r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
+  }
+  /* Reserva de espaco de bibliotecas dinamicas (ld.so: PROT_NONE anon
+   * grande): entrega perto da imagem para os branches do JIT alcancarem.
+   * O hint do mmap nao e garantido: verificamos a distancia e tentamos
+   * varios candidatos. */
+  if (g_prefer_low_mmap && prot == PROT_NONE && !(mf & MAP_FIXED) &&
+      (mf & MAP_ANON) && len >= 0x10000 && jit_region_external) {
+    uintptr_t start = (uintptr_t)jit_region_external +
+                      jit_region_external_size + 0x1000000;
+    for (int t = 0; t < 24; t++) {
+      void *want = (void *)((start + (uintptr_t)t * 0x400000ULL) & ~0xfffffULL);
+      void *r = mmap(want, len, prot, mf & ~MAP_FIXED, -1, 0);
+      if (r == MAP_FAILED) continue;
+      int64_t d = (int64_t)(uintptr_t)r -
+                  (int64_t)(uintptr_t)jit_region_external;
+      if (d > -0x6000000 && d < 0x6000000) {
+        if (elf_debug())
+          fprintf(stderr, "[DBG] reserva lib %#zx -> %p (d=%#llx)\n", len, r,
+                  (unsigned long long)d);
+        return r;
+      }
+      munmap(r, len);
+    }
+  }
   void *r = mmap(addr, len, prot, mf, fd, off);
+  int saved_errno = errno;
   void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
   if (elf_debug() && len > (1ULL << 30))
     fprintf(stderr, "[DBG] HUGE mmap len=%#zx lr=%p\n", len, guest_lr());
   if (elf_debug())
-    fprintf(stderr, "[DBG] mmap(%p,%#zx,prot=%x,flags=%x,fd=%d) -> %p\n",
-            addr, len, prot, flags, fd, res);
+    fprintf(stderr,
+            "[DBG] mmap(%p,%#zx,prot=%x,flags=%x,fd=%d,off=%#llx) -> %p errno=%d\n",
+            addr, len, prot, flags, fd, (unsigned long long)off, res,
+            r == MAP_FAILED ? saved_errno : 0);
   return res;
 }
 long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,

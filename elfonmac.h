@@ -33,6 +33,7 @@ void arch_patch_segment(void *seg, size_t size);
 void arch_enter(void *entry, int argc, const char **argv);
 void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias);
 void arch_add_exec_range(uint64_t addr, size_t size);
+void arch_reset_exec_ranges(void);
 void arch_add_imm_addr(uint64_t vaddr);
 void arch_add_fs_addr(uint64_t vaddr);
 uint64_t guest_to_host(uint64_t a);
@@ -42,6 +43,13 @@ void arch_set_auxv(uint64_t phdr, uint64_t phent, uint64_t phnum,
 void arch_get_guest_args(const char ***argv, int *argc);
 uint64_t elfonmac_get_fsbase(void); /* TLS do convidado (por thread) */
 uint64_t elfonmac_get_hook_stack(void); /* stack de hook por thread */
+
+/* netlink emulado (netlink.c): sockets AF_NETLINK para ip/ifconfig */
+int nl_socket(void);
+int nl_is_fd(int fd);
+int nl_close(int fd);
+long nl_sendto(int fd, const void *buf, size_t len);
+long nl_getsockname(void *sa, int *salen);
 
 /* ------------------------------------------------------------------ */
 /*  Hooks de syscall — implementados em os.c (ABI C do macOS).         */
@@ -131,7 +139,7 @@ long hook_prctl(int option, unsigned long a2, unsigned long a3,
                 unsigned long a4, unsigned long a5);
 long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
                        struct linux_sigaction *old, size_t sigsetsize);
-long hook_rt_sigprocmask(int how, const unsigned long *set, unsigned long *old,
+long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
                          size_t sigsetsize);
 long hook_rt_sigreturn(void);
 long hook_sigaltstack(const void *ss, void *old);
@@ -140,6 +148,10 @@ long hook_clock_getres(int id, struct timespec *tp);
 long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
                           struct timespec *rem);
 long hook_nanosleep(const struct timespec *req, struct timespec *rem);
+struct itimerval;
+long hook_setitimer(int which, const struct itimerval *nw,
+                    struct itimerval *old);
+long hook_getitimer(int which, struct itimerval *cur);
 long hook_gettimeofday(struct timeval *tv, void *tz);
 long hook_getrandom(void *buf, size_t len, unsigned int flags);
 long hook_times(void *buf);
@@ -162,10 +174,12 @@ long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
                    const struct timespec *timeout, const void *sigmask);
 long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                 const void *sigmask, size_t sigsetsize);
-long hook_rt_sigsuspend(const unsigned long *mask, size_t sz);
-long hook_rt_sigpending(unsigned long *set, size_t sz);
+long hook_rt_sigsuspend(const uint64_t *mask, size_t sz);
+long hook_rt_sigpending(uint64_t *set, size_t sz);
 long hook_execve(const char *path, const char **argv, const char **envp);
 extern const char *g_loader_path;
+extern const char *g_loader_abs;
+extern const char *g_guest_elf;
 extern char *g_busybox_path;
 extern void *g_guest_entry;
 extern void **g_applet_main;
@@ -174,6 +188,22 @@ extern uintptr_t g_guest_tp;
 long hook_clone(void);
 long hook_socket(int domain, int type, int protocol);
 long hook_socket_stub(void);
+long hook_shutdown(int fd, int how);
+long hook_connect(int fd, const void *sa, long salen);
+long hook_bind(int fd, const void *sa, long salen);
+long hook_accept(int fd, void *sa, void *salenp);
+long hook_listen(int fd, int backlog);
+long hook_getsockname(int fd, void *sa, void *salenp);
+long hook_getpeername(int fd, void *sa, void *salenp);
+long hook_sendto(int fd, const void *buf, size_t len, int flags,
+                 const void *sa, long salen);
+long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
+                   void *salenp);
+long hook_sendmsg(int fd, const void *msg, int flags);
+long hook_recvmsg(int fd, void *msg, int flags);
+long hook_socketpair(int domain, int type, int protocol, int *sv);
+long hook_setsockopt(int fd, int level, int opt, const void *val, long len);
+long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp);
 long hook_shutdown(int fd, int how);
 long hook_openat(int dirfd, const char *path, int flags, int mode);
 long hook_creat(const char *path, int mode);
@@ -197,6 +227,11 @@ long hook_lseek(int fd, long offset, int whence);
 long hook_faccessat(int dirfd, const char *path, int mode, int flags);
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz);
 long hook_chdir(const char *path);
+long hook_chroot(const char *path);
+extern const char *g_chroot_dir;
+extern int g_prefer_low_mmap;
+extern void *jit_region_external;
+extern size_t jit_region_external_size;
 long hook_fchdir(int fd);
 long hook_getcwd(char *buf, size_t size);
 long hook_mkdirat(int dirfd, const char *path, int mode);
@@ -245,12 +280,18 @@ void scan_for_syscalls(void *seg, size_t size, void *stack);
 extern uint8_t trampoline_defined_syscall[];
 extern uint8_t trampoline_defined_syscall_patch_stack[];
 extern uint8_t trampoline_defined_syscall_patch_point_stack[];
+extern uint8_t trampoline_defined_syscall_patch_stack_base[];
 extern uint8_t trampoline_defined_syscall_patch_point_handler[];
+extern uint8_t trampoline_defined_syscall_patch_good_tp_addr[];
+extern uint8_t trampoline_defined_syscall_patch_host_tp[];
 extern uint8_t trampoline_defined_syscall_patch_point_retaddr[];
 extern uint8_t trampoline_defined_syscall_end[];
 extern uint8_t trampoline_undefined_syscall[];
 extern uint8_t trampoline_undefined_syscall_patch_stack[];
+extern uint8_t trampoline_undefined_syscall_patch_stack_base[];
 extern uint8_t trampoline_undefined_syscall_patch_function[];
+extern uint8_t trampoline_undefined_syscall_patch_good_tp_addr[];
+extern uint8_t trampoline_undefined_syscall_patch_host_tp[];
 extern uint8_t trampoline_undefined_syscall_patch_point[];
 extern uint8_t trampoline_undefined_syscall_end[];
 extern uint8_t run_linux_entry_end[];

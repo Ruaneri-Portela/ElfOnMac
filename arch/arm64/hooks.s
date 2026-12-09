@@ -15,12 +15,18 @@
 
 .global _trampoline_undefined_syscall
 .global _trampoline_undefined_syscall_patch_stack
+.global _trampoline_undefined_syscall_patch_stack_base
 .global _trampoline_undefined_syscall_patch_function
+.global _trampoline_undefined_syscall_patch_good_tp_addr
+.global _trampoline_undefined_syscall_patch_host_tp
 .global _trampoline_undefined_syscall_patch_point
 .global _trampoline_undefined_syscall_end
 
 .global _trampoline_defined_syscall
 .global _trampoline_defined_syscall_patch_point_stack
+.global _trampoline_defined_syscall_patch_stack_base
+.global _trampoline_defined_syscall_patch_good_tp_addr
+.global _trampoline_defined_syscall_patch_host_tp
 .global _trampoline_defined_syscall_patch_point_handler
 .global _trampoline_defined_syscall_patch_point_retaddr
 .global _trampoline_defined_syscall_end
@@ -28,8 +34,12 @@
 .global _run_linux_entry
 
 .extern _jit_stack_top
+.extern _g_guest_auxv
+.extern _g_guest_envp
+.extern _g_guest_envc
 
 .extern _get_syscall_function
+.extern _g_host_tp
 .extern _os_read
 .extern _os_write
 .extern _os_exit
@@ -161,6 +171,17 @@ _trampoline_undefined_syscall_patch_stack:
     movk    x16, #0, lsl #16
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
+_trampoline_undefined_syscall_patch_stack_base:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    cmp     sp, x17                     // sp ja dentro da stack JIT?
+    b.lo    2f
+    cmp     sp, x16
+    b.hi    2f
+    mov     x16, sp                     // sim: desce a partir do sp atual (aninhamento)
+2:  and     x16, x16, #-16            // stp q exige alinhamento de 16
     mov     sp, x16                     // troca para stack JIT
     sub     sp, sp, #0x300             // espaço para regs FP + frame do handler
     stp     q0, q1, [sp, #0]
@@ -193,12 +214,33 @@ _trampoline_undefined_syscall_patch_stack:
     mrs     x9, nzcv
     str     x9,  [sp, #504]
 
+_trampoline_undefined_syscall_patch_good_tp_addr:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    ldr     x9, [x17]
+    mrs     x16, tpidr_el0
+    lsr     x10, x16, #16
+    cbz     x10, 1f
+    mov     x9, x16
+1:
+    str     x9, [x17]
+    str     x9, [sp, #512]
+_trampoline_undefined_syscall_patch_host_tp:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    msr     tpidr_el0, x17
 _trampoline_undefined_syscall_patch_function:
     movz    x16, #0
     movk    x16, #0, lsl #16
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
     blr     x16                         // chama handler
+    ldr     x16, [sp, #512]
+    msr     tpidr_el0, x16
 
     // restaura flags e registradores (exceto x0)
     ldr     x9, [sp, #504]
@@ -260,6 +302,17 @@ _trampoline_defined_syscall_patch_point_stack:
     movk    x16, #0, lsl #16
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
+_trampoline_defined_syscall_patch_stack_base:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    cmp     sp, x17                     // sp ja dentro da stack JIT?
+    b.lo    2f
+    cmp     sp, x16
+    b.hi    2f
+    mov     x16, sp                     // sim: desce a partir do sp atual (aninhamento)
+2:  and     x16, x16, #-16            // stp q exige alinhamento de 16
     mov     sp, x16
     sub     sp, sp, #0x300             // espaço para salvar regs FP + frame do handler
     stp     q0, q1, [sp, #0]
@@ -292,12 +345,33 @@ _trampoline_defined_syscall_patch_point_stack:
     mrs     x9, nzcv
     str     x9,  [sp, #504]
 
+_trampoline_defined_syscall_patch_good_tp_addr:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    ldr     x9, [x17]
+    mrs     x16, tpidr_el0
+    lsr     x10, x16, #16
+    cbz     x10, 1f
+    mov     x9, x16
+1:
+    str     x9, [x17]
+    str     x9, [sp, #512]
+_trampoline_defined_syscall_patch_host_tp:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    msr     tpidr_el0, x17
 _trampoline_defined_syscall_patch_point_handler:
     movz    x16, #0
     movk    x16, #0, lsl #16
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
     blr     x16
+    ldr     x16, [sp, #512]
+    msr     tpidr_el0, x16
 
     ldr     x9, [sp, #504]
     msr     nzcv, x9
@@ -356,10 +430,12 @@ _run_linux_entry:
     bic x9, x9, #15    // topo da stack alinhado a 16 bytes
 
     // Layout inicial (ABI Linux AArch64):
-    //   argc, argv[0..argc-1], NULL, envp NULL, auxv{AT_PAGESZ,4096},{AT_NULL,0}
-    // Total de palavras = argc + 7. Reserva um múltiplo de 16 bytes para
-    // manter SP alinhado a 16 no _start do convidado.
-    add x10, x19, #7
+    //   argc, argv[0..argc-1], NULL, envp[0..envc-1], NULL, auxv[...]
+    // Reserva com folga para envp e auxv. Múltiplo de 16 mantém SP alinhado.
+    adrp x22, _g_guest_envc@PAGE
+    ldr x22, [x22, _g_guest_envc@PAGEOFF]
+    add x10, x22, x19
+    add x10, x10, #(2 + 2*32 + 2)
     lsl x10, x10, #3
     add x10, x10, #15
     bic x10, x10, #15
@@ -377,15 +453,32 @@ _run_linux_entry:
     b 1b
 2:
     str xzr, [x9], #8             // argv[argc] = NULL
-    str xzr, [x9], #8             // envp[0] = NULL
+    adrp x22, _g_guest_envp@PAGE
+    ldr x22, [x22, _g_guest_envp@PAGEOFF]
+    adrp x23, _g_guest_envc@PAGE
+    ldr x23, [x23, _g_guest_envc@PAGEOFF]
+    mov x21, #0
+5:
+    cmp x21, x23
+    b.ge 6f
+    ldr x24, [x22, x21, lsl #3]
+    str x24, [x9], #8
+    add x21, x21, #1
+    b 5b
+6:
+    str xzr, [x9], #8             // envp[envc] = NULL
 
-    mov x22, #6                   // AT_PAGESZ
-    str x22, [x9], #8
-    mov x22, #4096
-    str x22, [x9], #8
-
-    str xzr, [x9], #8             // AT_NULL
-    str xzr, [x9], #8
+    // copia pares (type,value) de _g_guest_auxv ate AT_NULL
+    adrp x22, _g_guest_auxv@PAGE
+    ldr x22, [x22, _g_guest_auxv@PAGEOFF]
+    cbz x22, 4f
+3:
+    ldr x23, [x22], #8            // type
+    str x23, [x9], #8
+    ldr x24, [x22], #8            // value
+    str x24, [x9], #8
+    cbnz x23, 3b                // para depois de AT_NULL (type 0)
+4:
 
     // chama entry
     br x0

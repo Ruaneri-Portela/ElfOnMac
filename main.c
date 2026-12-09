@@ -4,6 +4,9 @@
  * cada instrucao `syscall' e transporta o contexto para o macOS.
  */
 #define _XOPEN_SOURCE 700
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "elf.h"
 #include "elfonmac.h"
@@ -15,6 +18,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 }
 #include <ctype.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <termios.h>
 #include <ucontext.h>
@@ -25,6 +29,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #endif
 
 extern int main(int, const char **);
+extern uintptr_t g_host_tp;
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
 #if defined(__x86_64__)
@@ -32,9 +37,67 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           si->si_addr, (unsigned long long)uc->uc_mcontext->__ss.__rip,
           (unsigned long long)uc->uc_mcontext->__ss.__rsp);
 #elif defined(__aarch64__) || defined(__arm64__)
-  fprintf(stderr, "[CRASH] sig=%d addr=%p pc=0x%llx sp=0x%llx\n", sig,
-          si->si_addr, (unsigned long long)uc->uc_mcontext->__ss.__pc,
-          (unsigned long long)uc->uc_mcontext->__ss.__sp);
+  {
+    uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
+    uint64_t lr = (uint64_t)uc->uc_mcontext->__ss.__lr;
+    uint64_t sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
+    uint64_t far = (uint64_t)uc->uc_mcontext->__es.__far;
+    int64_t b = guest_bias();
+    uintptr_t htp = g_host_tp;
+    if (htp)
+      __asm__ volatile("msr tpidr_el0, %0" ::"r"(htp) : "memory");
+    fprintf(stderr,
+            "[CRASH] sig=%d addr=%p pc=0x%llx (guest=0x%llx) lr=0x%llx "
+            "(guest=0x%llx) sp=0x%llx far=0x%llx\n",
+            sig, si->si_addr, (unsigned long long)pc,
+            (unsigned long long)(pc - (uint64_t)b), (unsigned long long)lr,
+            (unsigned long long)(lr - (uint64_t)b), (unsigned long long)sp,
+            (unsigned long long)far);
+    fprintf(stderr, "[CRASH] x16=0x%llx x17=0x%llx x0=0x%llx x8=0x%llx\n",
+            (unsigned long long)uc->uc_mcontext->__ss.__x[16],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[17],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[0],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[8]);
+    fprintf(stderr,
+            "[CRASH] x19=0x%llx x20=0x%llx x21=0x%llx x29=0x%llx x30=0x%llx\n",
+            (unsigned long long)uc->uc_mcontext->__ss.__x[19],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[20],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[21],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[29],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[30]);
+    {
+      Dl_info di;
+      if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname)
+        fprintf(stderr, "[CRASH] pc in %s (+0x%llx)\n", di.dli_sname,
+                (unsigned long long)(pc - (uint64_t)(uintptr_t)di.dli_saddr));
+      if (dladdr((void *)(uintptr_t)lr, &di) && di.dli_sname)
+        fprintf(stderr, "[CRASH] lr in %s (+0x%llx)\n", di.dli_sname,
+                (unsigned long long)(lr - (uint64_t)(uintptr_t)di.dli_saddr));
+    }
+    /* varre a stack atras de enderecos de retorno dentro da imagem do
+     * convidado, para reconstruir a cadeia de chamadas */
+    {
+      uint64_t lo = (uint64_t)(b + 0x400000);
+      uint64_t hit = 0;
+      fprintf(stderr, "[CRASH] stack:");
+      for (int i = 0; i < 64 && hit < 12; i++) {
+        uint64_t v = 0;
+        uint64_t off = (uint64_t)sp + (uint64_t)i * 8;
+        if (off & 7) break;
+        memcpy(&v, (void *)(uintptr_t)off, 8);
+        if (v >= lo && v < lo + 0x200000) {
+          fprintf(stderr, " %llx", (unsigned long long)(v - (uint64_t)b));
+          hit++;
+        }
+      }
+      fprintf(stderr, "\n");
+    }
+    if (pc > 16) {
+      const uint32_t *ins = (const uint32_t *)(pc - 16);
+      fprintf(stderr, "[CRASH] ins: %08x %08x %08x %08x\n", ins[0], ins[1],
+              ins[2], ins[3]);
+    }
+  }
 #else
   fprintf(stderr, "[CRASH] sig=%d addr=%p\n", sig, si->si_addr);
 #endif
@@ -51,6 +114,7 @@ static void install_crash_handler(void) {
   sigaction(SIGILL, &sa, NULL);
   sigaction(SIGFPE, &sa, NULL);
   sigaction(SIGABRT, &sa, NULL);
+  sigaction(SIGTRAP, &sa, NULL);
 }
 
 /*
@@ -206,6 +270,11 @@ const char *g_guest_elf;
 /* estado arm64 compartilhado com os hooks (linux_syscalls.c) */
 uintptr_t g_host_tp;
 uintptr_t g_guest_tp;
+uintptr_t g_guest_tp_good;
+/* auxv inicial do convidado, copiado por _run_linux_entry (arm64) */
+const uint64_t *g_guest_auxv;
+const char **g_guest_envp;
+int g_guest_envc;
 void **g_applet_main;
 const char *g_applet_names;
 void *jit_stack_top;
@@ -340,6 +409,7 @@ static void relocate_got(int fd, const Elf64_Ehdr *eh, void *base,
 
 #include <execinfo.h>
 #include <signal.h>
+#include <dlfcn.h>
 static void eom_segv(int sig, siginfo_t *info, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
   fprintf(stderr, "[SEGV] addr=%p pc=%llx lr=%llx far=%llx\n", info->si_addr,
@@ -355,12 +425,52 @@ static void eom_segv(int sig, siginfo_t *info, void *ctx) {
 int main(int argc, const char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   install_crash_handler();
+  /* --root DIR: chroot emulado antes de carregar o convidado */
+  const char *loader_path_saved = argv[0];
+  {
+    char real[1024];
+    if (realpath(argv[0], real)) g_loader_abs = strdup(real);
+    else g_loader_abs = argv[0];
+  }
+  if (argc > 3 && !strcmp(argv[1], "--root")) {
+    char real[1024];
+    g_chroot_dir = strdup(realpath(argv[2], real) ? real : argv[2]);
+    argv += 2;
+    argc -= 2;
+  }
+  /* --exec ELF ARGV0...: entrada de um execve real (sem deslocar argv[0]) */
+  int exec_mode = 0;
+  if (argc > 3 && !strcmp(argv[1], "--exec")) {
+    exec_mode = 1;
+    g_guest_elf = argv[2];
+    argv += 2;
+    argc -= 2;
+  }
   /* Nao alterar o grupo de processo do terminal: isso faz o zsh suspender
    * o loader quando o shell convidado manipula o foreground. */
   elfonmac_verbose = getenv("ELFONMAC_VERBOSE") != NULL;
-  g_loader_path = argv[0];
-  if (argc > 1)
+  /* Captura o TP do host antes de construir trampolines: o valor e injetado
+   * como imediato absoluto em cada trampoline para trocar o TLS. */
+  {
+    pthread_key_t hk;
+    pthread_key_create(&hk, NULL);
+    pthread_setspecific(hk, (void *)1);
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(g_host_tp));
+  }
+  /* TLS emulado do convidado: precisa existir antes de construir os
+   * trampolines, que embutem o TP do host e o ultimo TP valido do convidado. */
+  {
+    void *tls = mmap(NULL, 1ULL << 20, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (tls == MAP_FAILED)
+      die("mmap guest tls");
+    g_guest_tp = (uintptr_t)tls + (1ULL << 19);
+    g_guest_tp_good = g_guest_tp;
+  }
+  g_loader_path = loader_path_saved;
+  if (argc > 1 && !exec_mode)
     g_guest_elf = argv[1];
+  init_proc_fs();
   /* Applets de dump de bytes: implementacao nativa no host (o caminho
    * readv/TLS do musl nao e suportado pelo Darwin). */
   if (argc > 2) {
@@ -380,7 +490,14 @@ int main(int argc, const char **argv) {
 
   page_size = (uint64_t)sysconf(_SC_PAGESIZE);
 
-  int fd = open(argv[1], O_RDONLY);
+  /* Com chroot, o ELF do convidado e um caminho dentro da raiz. */
+  char elf_host_path[1024];
+  const char *elf_path = g_guest_elf ? g_guest_elf : argv[1];
+  if (g_chroot_dir && g_chroot_dir[0] && elf_path[0] == '/') {
+    snprintf(elf_host_path, sizeof(elf_host_path), "%s%s", g_chroot_dir, elf_path);
+    elf_path = elf_host_path;
+  }
+  int fd = open(elf_path, O_RDONLY);
   if (fd < 0)
     die("open");
 
@@ -501,13 +618,138 @@ int main(int argc, const char **argv) {
 
   }
 
+  /* Trampolines perto da imagem (alcance de ±128 MB dos branches AArch64) */
+  if (eh.e_machine == EM_AARCH64) {
+    size_t span = (size_t)((vmax - vmin + page_size - 1) & ~(page_size - 1));
+    jit_region_external_size = 4ULL * 1024 * 1024;
+    /* MAP_JIT: unico mecanismo que o macOS aceita para memoria executavel
+     * gerada em runtime (W^X alternado com pthread_jit_write_protect_np). */
+    for (int t = 0; t < 32 && !jit_region_external; t++) {
+      void *cand = (uint8_t *)base + span + page_size * (uintptr_t)(t + 1);
+      void *m = mmap(cand, jit_region_external_size,
+                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
+      if (m != MAP_FAILED) jit_region_external = m;
+    }
+    if (!jit_region_external) {
+      void *hint = (uint8_t *)base + span + page_size;
+      void *m = mmap(hint, jit_region_external_size,
+                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+      if (m != MAP_FAILED) jit_region_external = m;
+    }
+    if (!jit_region_external) {
+      void *m = mmap(NULL, jit_region_external_size,
+                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+      if (m != MAP_FAILED) jit_region_external = m;
+    }
+    if (elfonmac_verbose)
+      fprintf(stderr, "[+] JIT trampolines @ %p\n", jit_region_external);
+  }
+
+  /* ------------------------------------------------------------------
+   * Interprete dinamico (PT_INTERP): ld-linux do rootfs.
+   * O kernel Linux mapeia o interprete e entra na entrada DELE, passando
+   * AT_PHDR/AT_BASE/AT_ENTRY do executavel principal via auxv.
+   * ------------------------------------------------------------------ */
+  const char *interp_path = NULL;
+  for (int i = 0; i < eh.e_phnum; i++) {
+    Elf64_Phdr ph;
+    pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
+    if (ph.p_type == PT_INTERP && ph.p_memsz > 1)
+      interp_path = (const char *)((uint8_t *)base + (ph.p_vaddr - lo));
+  }
+  int has_interp = 0;
+  void *interp_base = NULL;
+  int64_t interp_bias = 0;
+  uint64_t interp_entry = 0;
+  if (interp_path && eh.e_machine == EM_AARCH64) {
+    char ipath[1024];
+    const char *root = (g_chroot_dir && g_chroot_dir[0]) ? g_chroot_dir : "";
+    snprintf(ipath, sizeof(ipath), "%s%s", root, interp_path);
+    int ifd = open(ipath, O_RDONLY);
+    if (ifd < 0) {
+      perror(ipath);
+      return 1;
+    }
+    Elf64_Ehdr ieh;
+    if (pread(ifd, &ieh, sizeof(ieh), 0) != sizeof(ieh))
+      die("interp ehdr");
+    Elf64_Phdr *iph = malloc(ieh.e_phnum * sizeof(*iph));
+    pread(ifd, iph, ieh.e_phnum * sizeof(*iph), ieh.e_phoff);
+    uint64_t ivmin = UINT64_MAX, ivmax = 0;
+    for (int i = 0; i < ieh.e_phnum; i++)
+      if (iph[i].p_type == PT_LOAD && iph[i].p_memsz) {
+        if (iph[i].p_vaddr < ivmin) ivmin = iph[i].p_vaddr;
+        if (iph[i].p_vaddr + iph[i].p_memsz > ivmax)
+          ivmax = iph[i].p_vaddr + iph[i].p_memsz;
+      }
+    uint64_t ilo = align_down(ivmin);
+    uint64_t ispan = align_up(ivmax) - ilo;
+    /* perto da imagem principal: os branches do JIT alcancam */
+    void *iwant = (uint8_t *)base + 0x4000000;
+    void *ib = mmap(iwant, ispan, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (ib == MAP_FAILED)
+      die("mmap interp");
+    for (int i = 0; i < ieh.e_phnum; i++) {
+      if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)
+        continue;
+      uint8_t *seg = (uint8_t *)ib + (iph[i].p_vaddr - ilo);
+      if (pread(ifd, seg, iph[i].p_filesz, iph[i].p_offset) !=
+          (ssize_t)iph[i].p_filesz)
+        die("read interp segment");
+      if (iph[i].p_memsz > iph[i].p_filesz)
+        memset(seg + iph[i].p_filesz, 0, iph[i].p_memsz - iph[i].p_filesz);
+    }
+    /* so codigo real: secoes SHF_EXECINSTR do interprete */
+    arch_reset_exec_ranges();
+    if (ieh.e_shoff && ieh.e_shentsize == sizeof(Elf64_Shdr)) {
+      for (int i = 0; i < ieh.e_shnum; i++) {
+        Elf64_Shdr ish;
+        if (pread(ifd, &ish, sizeof(ish),
+                  ieh.e_shoff + (off_t)i * sizeof(ish)) != sizeof(ish))
+          break;
+        if (ish.sh_flags & SHF_EXECINSTR)
+          arch_add_exec_range(ish.sh_addr, ish.sh_size);
+      }
+    }
+    /* patch dos svc do interprete e protecoes por segmento */
+    for (int i = 0; i < ieh.e_phnum; i++) {
+      if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)
+        continue;
+      uint8_t *seg = (uint8_t *)ib + (iph[i].p_vaddr - ilo);
+      if (iph[i].p_flags & PF_X)
+        arch_patch_module(seg, iph[i].p_vaddr, iph[i].p_memsz);
+      int prot = 0;
+      if (iph[i].p_flags & PF_R) prot |= PROT_READ;
+      if (iph[i].p_flags & PF_W) prot |= PROT_WRITE;
+      if (iph[i].p_flags & PF_X) prot |= PROT_EXEC;
+      uint64_t ms = align_down((uint64_t)seg);
+      uint64_t me = align_up((uint64_t)seg + iph[i].p_memsz);
+      if (mprotect((void *)ms, me - ms, prot) < 0)
+        die("mprotect interp");
+    }
+    arch_reset_exec_ranges();
+    free(iph);
+    interp_base = ib;
+    interp_bias = (int64_t)ib - (int64_t)ilo;
+    interp_entry = (uint64_t)ib + (ieh.e_entry - ilo);
+    has_interp = 1;
+    g_prefer_low_mmap = 1; /* bibliotecas junto da imagem para o JIT */
+    if (elfonmac_verbose)
+      fprintf(stderr, "[+] interp %s @ %p entry=0x%llx\n", interp_path, ib,
+              (unsigned long long)interp_entry);
+  }
+
   /*
    * ET_EXEC nao tem relocacoes: ponteiros para dados/code ficam com os
    * enderecos virtuais originais. Aplicamos o bias a todo qword que aponta
    * para dentro da imagem (segmentos gravaveis).
    */
   size_t fixed_up = 0;
-  if (eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
+  if (!has_interp && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
     for (int i = 0; i < eh.e_shnum; i++) {
       Elf64_Shdr sh;
       if (pread(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != sizeof(sh))
@@ -538,7 +780,7 @@ int main(int argc, const char **argv) {
         }
       }
     }
-  } else {
+  } else if (!has_interp) {
     for (int i = 0; i < eh.e_phnum; i++) {
       Elf64_Phdr ph;
       pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
@@ -563,7 +805,7 @@ int main(int argc, const char **argv) {
    * Program headers carregam p_vaddr/p_paddr absolutos: o proprio glibc
    * le a sua tabela atraves de AT_PHDR, entao precisam do nosso bias.
    */
-  if (bias && eh.e_type == ET_EXEC) {
+  if (bias && eh.e_type == ET_EXEC && !has_interp) {
     uint64_t *e = (uint64_t *)base;
     e[3] += (uint64_t)bias; /* e_entry */
     Elf64_Phdr *ph = (Elf64_Phdr *)((uint8_t *)base + eh.e_phoff);
@@ -607,8 +849,9 @@ int main(int argc, const char **argv) {
     }
   }
 
-  /* Relocacoes R_X86_64_RELATIVE de binarios PIE/ET_DYN */
-  for (int i = 0; i < eh.e_phnum; i++) {
+  /* Relocacoes R_X86_64_RELATIVE de binarios PIE/ET_DYN.
+   * Com interprete, quem relocaliza e o ld.so do convidado. */
+  for (int i = 0; !has_interp && i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
     pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
     if (ph.p_type != PT_DYNAMIC)
@@ -670,30 +913,6 @@ int main(int argc, const char **argv) {
   }
 
 
-  /* Trampolines perto da imagem (alcance de ±128 MB dos branches AArch64) */
-  if (eh.e_machine == EM_AARCH64) {
-    size_t span = (size_t)((vmax - vmin + page_size - 1) & ~(page_size - 1));
-    jit_region_external_size = 4ULL * 1024 * 1024;
-    for (int t = 0; t < 32 && !jit_region_external; t++) {
-      void *cand = (uint8_t *)base + span + page_size * (uintptr_t)(t + 1);
-      jit_region_external = mmap(cand, jit_region_external_size,
-                                 PROT_READ | PROT_WRITE,
-                                 MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    }
-    if (!jit_region_external) {
-      void *hint = (uint8_t *)base + span + page_size;
-      jit_region_external = mmap(hint, jit_region_external_size,
-                                 PROT_READ | PROT_WRITE,
-                                 MAP_PRIVATE | MAP_ANON, -1, 0);
-    }
-    if (!jit_region_external)
-      jit_region_external = mmap(NULL, jit_region_external_size,
-                                 PROT_READ | PROT_WRITE,
-                                 MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (elfonmac_verbose)
-      fprintf(stderr, "[+] JIT trampolines @ %p\n", jit_region_external);
-  }
-
   /* JIT por ultimo: os bytes dos patches nao podem ser alterados depois */
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
@@ -704,8 +923,7 @@ int main(int argc, const char **argv) {
     arch_patch_segment(seg, ph.p_memsz);
   }
   if (jit_region_external)
-    mprotect(jit_region_external, jit_region_external_size,
-             PROT_READ | PROT_EXEC);
+    /* MAP_JIT: a protecao W^X e alternada por thread em jit_write_callback. */
 
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
@@ -768,14 +986,7 @@ int main(int argc, const char **argv) {
                             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
                             -1, 0);
     guest_mmap_used = 0;
-    /* Forcar inicializacao do TLS do host antes de o guardar */
-    pthread_key_t hk;
-    pthread_key_create(&hk, NULL);
-    pthread_setspecific(hk, (void *)1);
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(g_host_tp));
     if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
-    uintptr_t tls = (uintptr_t)guest_mmap_arena + GUEST_MMAP_ARENA_SIZE_LOCAL / 2;
-    g_guest_tp = tls;
     /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */
     if (eh.e_type == ET_EXEC && hi - lo >= 0x123000) {
       g_applet_names = (const char *)((uint8_t *)base + (0x5035bc - lo));
@@ -783,14 +994,59 @@ int main(int argc, const char **argv) {
     }
   }
 
-  /* TLs do convidado: nenhuma chamada de libc depois disto */
+  /* ambiente do convidado = ambiente do host */
+  {
+    extern char **environ;
+    int ne = 0;
+    while (environ && environ[ne]) ne++;
+    g_guest_envp = (const char **)environ;
+    g_guest_envc = ne;
+  }
+
+  /* auxv inicial (ABI Linux AArch64) */
+  static uint64_t auxv[80];
+  static unsigned char aux_random[16];
+  {
+    int nax = 0;
+#define AX(t, v)                                                              \
+  do {                                                                        \
+    auxv[nax++] = (uint64_t)(t);                                               \
+    auxv[nax++] = (uint64_t)(v);                                               \
+  } while (0)
+    if (!aux_random[0]) {
+      for (int i = 0; i < 16; i++) aux_random[i] = (unsigned char)(rand() >> 8);
+    }
+    AX(6, page_size);                /* AT_PAGESZ */
+    AX(16, 0);                       /* AT_HWCAP */
+    AX(17, 100);                     /* AT_CLKTCK */
+    AX(11, 0);                       /* AT_UID */
+    AX(12, 0);                       /* AT_EUID */
+    AX(13, 0);                       /* AT_GID */
+    AX(14, 0);                       /* AT_EGID */
+    AX(23, 0);                       /* AT_SECURE */
+    AX(25, aux_random);              /* AT_RANDOM */
+    AX(31, guest_argv[0]);           /* AT_EXECFN */
+    if (has_interp) {
+      AX(3, (uint64_t)base + (eh.e_phoff - lo)); /* AT_PHDR */
+      AX(4, eh.e_phentsize);                      /* AT_PHENT */
+      AX(5, eh.e_phnum);                          /* AT_PHNUM */
+      AX(7, interp_bias);                         /* AT_BASE */
+      AX(9, (uint64_t)base + (eh.e_entry - lo));  /* AT_ENTRY */
+    }
+    AX(0, 0); /* AT_NULL */
+#undef AX
+    g_guest_auxv = auxv;
+  }
+
+  /* TLS do convidado: nenhuma chamada de libc depois disto */
   __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_guest_tp) : "memory");
 
-  lfs_set_context(argv[1], guest_argv, guest_argc, (uint64_t)base,
+  lfs_set_context(g_guest_elf ? g_guest_elf : argv[1], guest_argv, guest_argc, (uint64_t)base,
                   (uint64_t)(hi - lo));
   arch_set_auxv((uint64_t)base + eh.e_phoff, eh.e_phentsize, eh.e_phnum,
                 (uint64_t)base + (eh.e_entry - lo));
-  arch_enter((void *)((uint8_t *)base + (eh.e_entry - lo)), guest_argc,
-             guest_argv);
+  void *entry = has_interp ? (void *)interp_entry
+                           : (void *)((uint8_t *)base + (eh.e_entry - lo));
+  arch_enter(entry, guest_argc, guest_argv);
   return 0;
 }
