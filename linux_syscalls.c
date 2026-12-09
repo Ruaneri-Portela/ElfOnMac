@@ -334,8 +334,10 @@ static uint64_t g_dir_off;
 static int g_proc_pos;
 
 extern void *jit_stack_top;
+extern __thread void *g_thread_jit_sp;
 static inline void *guest_lr(void) {
-  return *(void **)((char *)jit_stack_top - 0x300 + 496);
+  void *top = g_thread_jit_sp ? g_thread_jit_sp : jit_stack_top;
+  return *(void **)((char *)top - 0x300 + 496);
 }
 extern uintptr_t g_host_tp;
 static inline uintptr_t enter_host_tls(void) {
@@ -1171,6 +1173,9 @@ static void *thread_starter(void *arg) {
     *t.ctid = (int)(uintptr_t)pthread_self();
   if (t.flags & 0x100000UL) /* CLONE_CHILD_CLEARTID */
     g_clear_child_tid = t.ctid;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[THR] start stack=%p tls=%#llx entry=%#llx\n", t.stack,
+            (unsigned long long)t.tls, (unsigned long long)t.regs[30]);
   run_guest_thread(t.stack, t.tls, t.regs);
   return NULL; /* nao deve acontecer */
 }
@@ -1186,7 +1191,8 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, int *ctid,
     t->flags = flags;
     /* estado dos registos no svc: guardado pelo trampoline */
     {
-      uint64_t *sa = (uint64_t *)((char *)jit_stack_top - 0x300);
+      void *jit_sp = g_thread_jit_sp ? g_thread_jit_sp : jit_stack_top;
+      uint64_t *sa = (uint64_t *)((char *)jit_sp - 0x300);
       t->regs[0] = sa[256 / 8]; /* x1 */
       for (int i = 2; i <= 27; i++)
         t->regs[i - 1] = sa[(272 + (i - 2) * 8) / 8];
@@ -1197,6 +1203,9 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, int *ctid,
     }
     pthread_t th;
     int e = pthread_create(&th, NULL, thread_starter, t);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[THR] clone flags=%#lx stack=%p tid=%p ctid=%p tls=%#lx -> %d\n",
+              flags, stack, (void *)ptid, (void *)ctid, tls, e);
     if (e) { free(t); return fail(11); }
     if ((flags & 0x1000000UL) && ptid) *ptid = (int)(uintptr_t)th;
     return (long)(uintptr_t)th;
