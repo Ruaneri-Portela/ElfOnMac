@@ -15,6 +15,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 }
 #include <ctype.h>
 #include <signal.h>
+#include <pthread.h>
 #include <termios.h>
 #include <ucontext.h>
 #include <sys/stat.h>
@@ -767,6 +768,10 @@ int main(int argc, const char **argv) {
                             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
                             -1, 0);
     guest_mmap_used = 0;
+    /* Forcar inicializacao do TLS do host antes de o guardar */
+    pthread_key_t hk;
+    pthread_key_create(&hk, NULL);
+    pthread_setspecific(hk, (void *)1);
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(g_host_tp));
     if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
     uintptr_t tls = (uintptr_t)guest_mmap_arena + GUEST_MMAP_ARENA_SIZE_LOCAL / 2;
