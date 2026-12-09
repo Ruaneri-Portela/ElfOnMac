@@ -26,9 +26,17 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 extern int main(int, const char **);
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
+#if defined(__x86_64__)
   fprintf(stderr, "[CRASH] sig=%d addr=%p rip=0x%llx rsp=0x%llx\n", sig,
           si->si_addr, (unsigned long long)uc->uc_mcontext->__ss.__rip,
           (unsigned long long)uc->uc_mcontext->__ss.__rsp);
+#elif defined(__aarch64__) || defined(__arm64__)
+  fprintf(stderr, "[CRASH] sig=%d addr=%p pc=0x%llx sp=0x%llx\n", sig,
+          si->si_addr, (unsigned long long)uc->uc_mcontext->__ss.__pc,
+          (unsigned long long)uc->uc_mcontext->__ss.__sp);
+#else
+  fprintf(stderr, "[CRASH] sig=%d addr=%p\n", sig, si->si_addr);
+#endif
   _exit(128 + sig);
 }
 

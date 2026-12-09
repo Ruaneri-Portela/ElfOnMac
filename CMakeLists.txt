@@ -41,12 +41,21 @@ target_compile_options(ElfOnMac PRIVATE
 target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} /opt/local/include)
 
 # Modulo OpenGL: shim para o OpenGL.framework do macOS + X11 (XQuartz).
-find_library(X11_LIBRARY X11 PATHS /opt/local/lib)
+find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/X11/include)
+find_library(X11_LIBRARY X11 PATHS /opt/local/lib /opt/homebrew/lib /usr/X11/lib)
+if(X11_INCLUDE_DIR)
+  target_include_directories(ElfOnMac PRIVATE ${X11_INCLUDE_DIR})
+endif()
+# GLX (apenas header) precisa ser visível ao host, mas os headers X11
+# falsos de modules/ nao devem sombrear os reais do Homebrew.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/modules/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
+target_include_directories(ElfOnMac PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
+target_link_libraries(ElfOnMac PRIVATE "-framework OpenGL")
 if(X11_LIBRARY)
-  target_link_libraries(ElfOnMac PRIVATE ${X11_LIBRARY} "-framework OpenGL" /opt/local/lib/libGL.dylib)
+  target_link_libraries(ElfOnMac PRIVATE ${X11_LIBRARY})
 else()
-  message(WARNING "libX11 nao encontrada; modulo OpenGL sem apresentacao X")
-  target_link_libraries(ElfOnMac PRIVATE "-framework OpenGL" /opt/local/lib/libGL.dylib)
+  message(WARNING "libX11 nao encontrada; apresentacao X desativada")
 endif()
 
 # Apos linkar, reescreve install names para @loader_path/lib (portabilidade).

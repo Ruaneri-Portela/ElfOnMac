@@ -16,6 +16,21 @@ static void *jit_region = NULL;
 static size_t jit_region_size = 0;
 void *jit_stack_top; /* usado tambem por hooks.s */
 
+/* intervalo virtual do ELF e deslocamento de carga (usado por os.c/elf) */
+static uint64_t img_vmin, img_vmax;
+static int64_t img_bias;
+
+int64_t guest_bias(void) { return img_bias; }
+uint64_t guest_to_host(uint64_t a) {
+  if (!img_bias) return a;
+  uint64_t lo = img_vmin + (uint64_t)img_bias;
+  uint64_t hi = img_vmax + (uint64_t)img_bias + 0x10000;
+  if (a >= lo && a < hi) return a;
+  uint64_t b = a + (uint64_t)img_bias;
+  if (b >= lo && b < hi) return b;
+  return a;
+}
+
 static void init_jit_region(size_t size) {
   if (jit_region)
     return; // já inicializado
@@ -250,7 +265,21 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
 int arch_machine(void) { return EM_AARCH64; }
 
 void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
-  (void)vmin; (void)vmax; (void)bias;
+  img_vmin = vmin;
+  img_vmax = vmax;
+  img_bias = bias;
+}
+
+void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
+  uint64_t ovmin = img_vmin, ovmax = img_vmax;
+  int64_t obias = img_bias;
+  img_vmin = vaddr_lo;
+  img_vmax = vaddr_lo + size;
+  img_bias = (int64_t)(uintptr_t)base - (int64_t)vaddr_lo;
+  arch_patch_segment(base, size);
+  img_vmin = ovmin;
+  img_vmax = ovmax;
+  img_bias = obias;
 }
 
 void arch_add_exec_range(uint64_t addr, size_t size) {

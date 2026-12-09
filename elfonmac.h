@@ -92,6 +92,7 @@ extern uint8_t trampoline_defined_syscall_patch_point_handler[];
 extern uint8_t trampoline_defined_syscall_patch_point_retaddr[];
 extern uint8_t trampoline_defined_syscall_end[];
 extern uint8_t trampoline_undefined_syscall[];
+extern uint8_t trampoline_undefined_syscall_patch_stack[];
 extern uint8_t trampoline_undefined_syscall_patch_function[];
 extern uint8_t trampoline_undefined_syscall_patch_point[];
 extern uint8_t trampoline_undefined_syscall_end[];
