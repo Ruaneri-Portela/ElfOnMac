@@ -763,6 +763,35 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     void *trampoline;
     void *return_addr = p + 4;
 
+    /* B branches reach +-128MB: if this site is too far from the current
+     * JIT region (large modules), allocate a fresh region near the site
+     * instead of aborting in patch_to_b. Regions are never freed. */
+    if (jit_region) {
+      int64_t d = (int64_t)(uintptr_t)p - (int64_t)(uintptr_t)jit_region;
+      if (d > 0x6000000 || d < -0x6000000) {
+        void *near = NULL;
+        for (int t = 0; t < 32 && !near; t++) {
+          void *cand = (uint8_t *)p + 0x10000 + (int64_t)t * 0x400000;
+          void *m = mmap(cand, 4ULL * 1024 * 1024,
+                         PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+          if (m == MAP_FAILED)
+            continue;
+          int64_t dd = (int64_t)(uintptr_t)m - (int64_t)(uintptr_t)p;
+          if (dd > -0x6400000 && dd < 0x6400000)
+            near = m;
+          else
+            munmap(m, 4ULL * 1024 * 1024);
+        }
+        if (near) {
+          jit_region = near;
+          jit_region_size = 4ULL * 1024 * 1024;
+          jit_region_used = 0;
+          if (getenv("ELFONMAC_DEBUG"))
+            fprintf(stderr, "[JIT] near region @%p for site %p\n", near, p);
+        }
+      }
+    }
     if (getenv("ELFONMAC_DEBUG"))
       printf("[HOOK] syscall %d @ %p (dispatch dinâmico)\n", nr, p);
     trampoline = build_undefined_trampoline(return_addr, stack);

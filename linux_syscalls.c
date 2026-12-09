@@ -871,6 +871,11 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     g_sigslots[sig].used = 1;
     if (!act->handler || act->handler == (void *)1) {
       sa.sa_handler = (void (*)(int))act->handler;
+    } else if (getenv("EOM_CRASH_KEEP_SEGV") &&
+               (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)) {
+      /* diagnostic: keep ElfOnMac crash handler for fatal signals */
+      *old = *act;
+      return 0;
     } else if (getenv("EOM_NO_BRIDGE")) {
       sa.sa_handler = (void (*)(int))act->handler;
     } else {
