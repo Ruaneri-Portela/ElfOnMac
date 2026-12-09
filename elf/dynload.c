@@ -100,7 +100,7 @@ static void load_symbols(so_t *so) {
 int elf_dyn_load(const char *path) {
   if (nso >= MAX_SO) return -1;
   FILE *f = fopen(path, "rb");
-  if (!f) { fprintf(stderr, "[DYN] nao abre %s\n", path); return -1; }
+  if (!f) { if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] nao abre %s\n", path); return -1; }
   fseek(f, 0, SEEK_END); long fsz = ftell(f); fseek(f, 0, SEEK_SET);
   Elf64_Ehdr eh;
   if (fread(&eh, sizeof(eh), 1, f) != 1) { fclose(f); return -1; }
@@ -141,7 +141,7 @@ int elf_dyn_load(const char *path) {
   snprintf(so->name, sizeof(so->name), "%s", path);
   load_symbols(so);
   relocate(base, bias, so);
-  fprintf(stderr, "[DYN] carregado %s @ %p\n", path, base);
+  if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] carregado %s @ %p\n", path, base);
   return 0;
 }
 

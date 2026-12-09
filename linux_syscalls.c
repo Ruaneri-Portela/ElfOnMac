@@ -293,6 +293,11 @@ static int to_linux_errno(int e) {
   })
 
 static long fail(int linux_errno) { return -linux_errno; }
+/*
+ * Default destination for Linux syscalls that have no Darwin-backed
+ * implementation yet. Return a Linux ABI error value, not the host's -1.
+ */
+long hook_syscall_enosys(void) { return -38; /* -ENOSYS */ }
 
 /* ============================================================
  *  Flags / dirfd translation
@@ -1668,26 +1673,40 @@ long hook_getcwd(char *buf, size_t size) {
   return r;
 }
 long hook_mkdirat(int dirfd, const char *path, int mode) {
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   return RET(mkdirat(mac_dirfd(dirfd), path, (mode_t)mode));
 }
 long hook_unlinkat(int dirfd, const char *path, int flags) {
   int mflags = (flags & LINUX_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   return RET(unlinkat(mac_dirfd(dirfd), path, mflags));
 }
 long hook_renameat(int olddir, const char *oldpath, int newdir,
                    const char *newpath) {
+  char m1[512], m2[512];
+  oldpath = map_guest_path(oldpath, m1, sizeof(m1));
+  newpath = map_guest_path(newpath, m2, sizeof(m2));
   return RET(renameat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath));
 }
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
+  char mapped[512];
+  linkpath = map_guest_path(linkpath, mapped, sizeof(mapped));
   return RET(symlinkat(target, mac_dirfd(dirfd), linkpath));
 }
 long hook_linkat(int olddir, const char *oldpath, int newdir,
                  const char *newpath, int flags) {
+  char m1[512], m2[512];
+  oldpath = map_guest_path(oldpath, m1, sizeof(m1));
+  newpath = map_guest_path(newpath, m2, sizeof(m2));
   return RET(linkat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath,
                     flags));
 }
 long hook_fchmod(int fd, int mode) { return RET(fchmod(fd, (mode_t)mode)); }
 long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   return RET(fchmodat(mac_dirfd(dirfd), path, (mode_t)mode, flags));
 }
 long hook_fchown(int fd, int uid, int gid) {
@@ -1695,6 +1714,8 @@ long hook_fchown(int fd, int uid, int gid) {
   return 0;
 }
 long hook_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
+  char mapped[512];
+  path = map_guest_path(path, mapped, sizeof(mapped));
   /* O convidado vê uid/gid 0; no macOS esses valores não são permitidos.
    * Traduzimos 0 para o utilizador real e chamamos fchownat() de verdade. */
   uid_t hu = uid == 0 ? getuid() : (uid_t)uid;
@@ -1742,7 +1763,16 @@ long hook_fstatfs(int fd, struct linux_statfs *buf) {
 }
 long hook_utimensat(int dirfd, const char *path, const struct timespec *ts,
                     int flags) {
-  return RET(utimensat(mac_dirfd(dirfd), path, ts, flags));
+  char mapped[512];
+  const char *p = path ? map_guest_path(path, mapped, sizeof(mapped)) : NULL;
+  /* O Darwin nao aceita path NULL em utimensat: usa futimens. */
+  long r = p ? RET(utimensat(mac_dirfd(dirfd), p, ts, flags))
+             : RET(futimens(dirfd, ts));
+  if (elf_debug())
+    fprintf(stderr, "[DBG] utimensat(%d,'%s',%p%s%s, %d) -> %ld\n", dirfd, p,
+            (const void *)ts,
+            ts ? " [" : "", ts ? "times]" : "", flags, r);
+  return r;
 }
 long hook_sync(void) { sync(); return 0; }
 long hook_fsync(int fd) { return RET(fsync(fd)); }

@@ -97,6 +97,7 @@ int hook_fcntl(int fd, int cmd, long arg);
 uint64_t hook_syscall_dispatch(uint64_t x0, uint64_t x1, uint64_t x2,
                                uint64_t x3, uint64_t x4, uint64_t x5,
                                uint64_t x8);
+long hook_syscall_enosys(void);
 
 /* --- Linux -> macOS syscall translation layer --- */
 struct linux_stat;

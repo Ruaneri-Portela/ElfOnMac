@@ -711,7 +711,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   default:
     if (elfonmac_verbose)
       fprintf(stderr, "[!] syscall Linux %ld nao mapeada (ENOSYS)\n", nr);
-    return -38;
+    return hook_syscall_enosys();
   }
 }
 

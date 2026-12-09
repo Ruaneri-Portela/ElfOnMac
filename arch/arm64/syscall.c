@@ -443,8 +443,13 @@ void *get_syscall_function(int nr) {
   case 291: return hook_statx;
   default:
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[DBG] nosys %d\n", nr);
-    return NULL;
+      fprintf(stderr, "[DBG] syscall %d -> ENOSYS\n", nr);
+    /*
+     * Resolve newer/unimplemented Linux ABI calls explicitly to ENOSYS.
+     * The guest receives the same Linux error as it would on a kernel that
+     * does not implement the syscall, without relying on a null handler.
+     */
+    return hook_syscall_enosys;
   }
 }
 

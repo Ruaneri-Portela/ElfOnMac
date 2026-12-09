@@ -1027,7 +1027,18 @@ int main(int argc, const char **argv) {
     AX(25, aux_random);              /* AT_RANDOM */
     AX(31, guest_argv[0]);           /* AT_EXECFN */
     if (has_interp) {
-      AX(3, (uint64_t)base + (eh.e_phoff - lo)); /* AT_PHDR */
+      /* AT_PHDR = endereco do proprio phdr dentro da imagem; PT_PHDR
+       * da o vaddr exato (para ET_EXEC, e lo + e_phoff). */
+      uint64_t phdr_vaddr = lo + eh.e_phoff;
+      for (int i = 0; i < eh.e_phnum; i++) {
+        Elf64_Phdr ph;
+        pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
+        if (ph.p_type == PT_PHDR) {
+          phdr_vaddr = ph.p_vaddr;
+          break;
+        }
+      }
+      AX(3, (uint64_t)base + (phdr_vaddr - lo)); /* AT_PHDR */
       AX(4, eh.e_phentsize);                      /* AT_PHENT */
       AX(5, eh.e_phnum);                          /* AT_PHNUM */
       AX(7, interp_bias);                         /* AT_BASE */
