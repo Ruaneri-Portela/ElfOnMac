@@ -279,15 +279,10 @@ void init_proc_fs(void) {
   symlink("/dev/stderr", path);
   /* exe/cwd/root precisam de caminhos absolutos reais */
   {
-    char real_elf[1024];
-    char mapped[1024];
-    const char *hostp =
-        g_guest_elf ? map_guest_path(g_guest_elf, mapped, sizeof(mapped))
-                    : NULL;
-    if (hostp && realpath(hostp, real_elf)) {
-      snprintf(path, sizeof(path), "%s/1/exe", g_proc_root);
-      symlink(real_elf, path);
-    } else if (g_guest_elf) {
+    /* /proc/self/exe mostra o caminho do CONVIDADO (dentro do chroot):
+     * ferramentas como zig derivam o prefixo de instalacao dele. O open
+     * e tratado a parte em impl_openat. */
+    if (g_guest_elf) {
       snprintf(path, sizeof(path), "%s/1/exe", g_proc_root);
       symlink(g_guest_elf, path);
     }
@@ -1565,7 +1560,22 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
    * O mapeamento vem antes do lfs para que opendir/chdir vejam o mesmo
    * conjunto de arquivos. */
   char mapped[512];
+  int was_proc = path && (strcmp(path, "/proc") == 0 ||
+                          strncmp(path, "/proc/", 6) == 0);
   path = map_guest_path(path, mapped, sizeof(mapped));
+  /* /proc/self/exe e um "magic link" no Linux: abrir com O_NOFOLLOW
+   * funciona la; como aqui e um symlink normal, removemos o bit. */
+  if (was_proc) flags &= ~0x20000; /* O_NOFOLLOW */
+  /* /proc/self/exe (magic link): abre o ELF real no host. */
+  if (was_proc && g_guest_elf && path &&
+      (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/thread-self/exe") ||
+       (path[6] >= '0' && path[6] <= '9' && strstr(path, "/exe") &&
+        strstr(path, "/exe")[4] == 0))) {
+    char hostelf[1024];
+    const char *hp = map_guest_path(g_guest_elf, hostelf, sizeof(hostelf));
+    int mfl = linux_to_mac_open_flags(flags & ~0x20000);
+    return RET(openat(AT_FDCWD, hp, mfl, (mode_t)mode));
+  }
   int vfd = lfs_open(path, flags);
   if (vfd >= 0) return vfd;
   int mflags = linux_to_mac_open_flags(flags);

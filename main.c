@@ -1208,7 +1208,14 @@ int main(int argc, const char **argv) {
       for (int i = 0; i < 16; i++) aux_random[i] = (unsigned char)(rand() >> 8);
     }
     AX(6, page_size);                /* AT_PAGESZ */
-    AX(16, 0);                       /* AT_HWCAP */
+    /* HWCAP aarch64: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS,
+     * FPHP, ASIMDHP, CPUID, ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3,
+     * SM3, SM4, ASIMDDP, SHA512, ASIMDFHM, I8MM, BF16 (Apple Silicon) */
+    AX(16, (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) |
+           (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10) |
+           (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15) |
+           (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20) |
+           (1u << 21) | (1u << 23) | (1u << 25) | (1u << 26));
     AX(17, 100);                     /* AT_CLKTCK */
     AX(11, 0);                       /* AT_UID */
     AX(12, 0);                       /* AT_EUID */
