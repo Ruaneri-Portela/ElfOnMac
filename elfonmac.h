@@ -39,11 +39,25 @@ void arch_add_imm_addr(uint64_t vaddr);
 void arch_add_fs_addr(uint64_t vaddr);
 uint64_t guest_to_host(uint64_t a);
 int64_t guest_bias(void);
+void arch_image_range(uint64_t *lo, uint64_t *hi);
 void arch_set_auxv(uint64_t phdr, uint64_t phent, uint64_t phnum,
                    uint64_t entry);
 void arch_get_guest_args(const char ***argv, int *argc);
 uint64_t elfonmac_get_fsbase(void); /* TLS do convidado (por thread) */
 uint64_t elfonmac_get_hook_stack(void); /* stack de hook por thread */
+
+/* Registo de modulos carregados: usado pelo crash handler para dar
+ * nome+offset a enderecos do host no meio do convidado. */
+#define EOM_MODULE_MAX 160
+typedef struct {
+  uintptr_t base;
+  size_t size;
+  char name[128];
+} eom_module_t;
+extern eom_module_t g_eom_modules[EOM_MODULE_MAX];
+extern int g_eom_nmodules;
+void eom_add_module(uintptr_t base, size_t size, const char *name);
+const char *eom_module_name(uintptr_t addr, uintptr_t *offset);
 
 /* netlink emulado (netlink.c): sockets AF_NETLINK para ip/ifconfig */
 int nl_socket(void);

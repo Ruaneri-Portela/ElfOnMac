@@ -46,6 +46,36 @@
 #define EOM_READ_SP(v) ((v) = 0)
 #endif
 
+/* Registo de modulos (main.c, interp, bibliotecas mapeadas em runtime). */
+eom_module_t g_eom_modules[EOM_MODULE_MAX];
+int g_eom_nmodules;
+
+void eom_add_module(uintptr_t base, size_t size, const char *name) {
+  if (!base || !size || g_eom_nmodules >= EOM_MODULE_MAX)
+    return;
+  for (int i = 0; i < g_eom_nmodules; i++) {
+    eom_module_t *m = &g_eom_modules[i];
+    if (base >= m->base && base < m->base + m->size)
+      return; /* ja coberto */
+  }
+  eom_module_t *m = &g_eom_modules[g_eom_nmodules++];
+  m->base = base;
+  m->size = size;
+  snprintf(m->name, sizeof(m->name), "%s", name ? name : "?");
+}
+
+const char *eom_module_name(uintptr_t addr, uintptr_t *offset) {
+  for (int i = 0; i < g_eom_nmodules; i++) {
+    eom_module_t *m = &g_eom_modules[i];
+    if (addr >= m->base && addr < m->base + m->size) {
+      if (offset) *offset = addr - m->base;
+      return m->name;
+    }
+  }
+  if (offset) *offset = 0;
+  return NULL;
+}
+
 static char g_proc_root[128];
 
 /* Raiz de chroot do convidado (caminho real no host), vazia se nao ha. */
@@ -585,9 +615,55 @@ static eom_sigslot_t g_sigslots[65];
  * chamadas bloqueantes (poll/recvfrom) devolvam EINTR como no Linux. */
 static volatile int g_sig_bridge_ran;
 
+static char *eom_hex(char *p, uint64_t v) {
+  static const char d[] = "0123456789abcdef";
+  *p++ = '0'; *p++ = 'x';
+  int st = 0;
+  for (int i = 60; i >= 0; i -= 4) {
+    unsigned nib = (unsigned)((v >> i) & 0xf);
+    if (nib || st || i == 0) { *p++ = d[nib]; st = 1; }
+  }
+  return p;
+}
+
 static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (sig < 0 || sig > 64) return;
   eom_sigslot_t s = g_sigslots[sig];
+  if (getenv("ELFONMAC_DEBUG") && (sig == 11 || sig == 10 || sig == 4 ||
+                                  sig == 7 || sig == 8 || sig == 6)) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    char b[256], *p = b;
+    memcpy(p, "BRIDGE sig=", 11); p += 11;
+    p = eom_hex(p, (uint64_t)sig);
+    memcpy(p, " addr=", 6); p += 6;
+    p = eom_hex(p, (uint64_t)(uintptr_t)(info ? info->si_addr : 0));
+#if defined(__aarch64__) || defined(__arm64__)
+    memcpy(p, " pc=", 4); p += 4;
+    p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__pc);
+    memcpy(p, " lr=", 4); p += 4;
+    p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__lr);
+    memcpy(p, " sp=", 4); p += 4;
+    p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__sp);
+    memcpy(p, " x1=", 4); p += 4;
+    p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__x[1]);
+#endif
+    *p++ = '\n';
+    ssize_t wr = write(2, b, (size_t)(p - b));
+    (void)wr;
+    uintptr_t off = 0;
+    const char *mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__pc, &off);
+    if (mn) {
+      p = b;
+      memcpy(p, "BRIDGE pc in ", 13); p += 13;
+      size_t l = strlen(mn); if (l > 60) l = 60;
+      memcpy(p, mn, l); p += l;
+      memcpy(p, " + ", 3); p += 3;
+      p = eom_hex(p, (uint64_t)off);
+      *p++ = '\n';
+      wr = write(2, b, (size_t)(p - b));
+      (void)wr;
+    }
+  }
   if (!s.handler || s.handler == (void *)1) return;
   uintptr_t old_tp;
   EOM_READ_TP(old_tp);
@@ -2047,20 +2123,6 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
       fprintf(stderr, " %llx", (unsigned long long)w[k]);
     fprintf(stderr, "\n");
   }
-  if (r < 0 && r == -2 /* ENOENT */) {
-    /* BusyBox cp compara st_ino mesmo quando o fstatat falha: damos um
-     * inode sintético estável por caminho para não confundir ficheiros
-     * inexistentes com o mesmo ficheiro. Outros erros sao propagados:
-     * o ld.so usa fstat para detetar bibliotecas duplicadas. */
-    memset(buf, 0, sizeof(struct linux_stat));
-    uint64_t h = 1469598103934665603ULL;
-    for (const char *c = path; *c; c++) {
-      h ^= (unsigned char)*c;
-      h *= 1099511628211ULL;
-    }
-    ((struct linux_stat *)buf)->st_ino = h & 0x7fffffffffffffffULL;
-    return 0;
-  }
   if (r < 0) return r;
   fill_linux_stat(buf, &st);
   if (elf_debug()) {
@@ -2296,6 +2358,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
         arch_reset_exec_ranges();
       }
       mprotect(r, len, prot);
+      {
+        char mpath[1024];
+        if (fcntl(fd, F_GETPATH, mpath) < 0)
+          snprintf(mpath, sizeof(mpath), "lib@%p", r);
+        const char *nm = strrchr(mpath, '/');
+        eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
+      }
       if (elf_debug())
         fprintf(stderr, "[DBG] exec map copiado fd=%d off=%#llx -> %p\n", fd,
                 (unsigned long long)off, r);
@@ -2317,6 +2386,7 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
       int64_t d = (int64_t)(uintptr_t)r -
                   (int64_t)(uintptr_t)jit_region_external;
       if (d > -0x6000000 && d < 0x6000000) {
+        eom_add_module((uintptr_t)r, len, "lib-reserva");
         if (elf_debug())
           fprintf(stderr, "[DBG] reserva lib %#zx -> %p (d=%#llx)\n", len, r,
                   (unsigned long long)d);
@@ -2327,6 +2397,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
   }
   void *r = mmap(addr, len, prot, mf, fd, off);
   int saved_errno = errno;
+  if (r != MAP_FAILED && fd >= 0) {
+    char mpath[1024];
+    if (fcntl(fd, F_GETPATH, mpath) < 0)
+      snprintf(mpath, sizeof(mpath), "file@%p", r);
+    const char *nm = strrchr(mpath, '/');
+    eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
+  }
   void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
   if (elf_debug() && len > (1ULL << 30))
     fprintf(stderr, "[DBG] HUGE mmap len=%#zx lr=%p\n", len, guest_lr());

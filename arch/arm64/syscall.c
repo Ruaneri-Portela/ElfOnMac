@@ -22,6 +22,10 @@ static uint64_t img_vmin, img_vmax;
 static int64_t img_bias;
 
 int64_t guest_bias(void) { return img_bias; }
+void arch_image_range(uint64_t *lo, uint64_t *hi) {
+  if (lo) *lo = img_vmin;
+  if (hi) *hi = img_vmax;
+}
 uint64_t guest_to_host(uint64_t a) {
   if (!img_bias) return a;
   uint64_t lo = img_vmin + (uint64_t)img_bias;

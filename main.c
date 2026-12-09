@@ -45,6 +45,48 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     uint64_t sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
     uint64_t far = (uint64_t)uc->uc_mcontext->__es.__far;
     int64_t b = guest_bias();
+    /* Recuperacao de ponteiros nao relocalizados: um ET_EXEC forcado a
+     * carregar com bias (macOS nao permite mapear < 4 GB) pode conter
+     * ponteiros absolutos que ninguem relocalizou. Se o acesso falhou
+     * exatamente num endereco virtual do convidado, corrigimos o registo
+     * culpado no contexto guardado e retomamos a instrucao. */
+    if ((sig == SIGSEGV || sig == SIGBUS) && g_prefer_low_mmap &&
+        far >= 0x10000) {
+      uint64_t vlo = 0, vhi = 0;
+      arch_image_range(&vlo, &vhi);
+      if (vlo && far >= vlo && far < vhi) {
+        static int recoveries;
+        uint64_t *regs = uc->uc_mcontext->__ss.__x;
+        if (recoveries < 400) {
+          /* salto indireto para um vaddr cru: pc == far */
+          if (pc == far) {
+            for (int i = 0; i < 29; i++) {
+              if (regs[i] == far) {
+                regs[i] = (uint64_t)((int64_t)regs[i] + b);
+                uc->uc_mcontext->__ss.__pc = regs[i];
+                recoveries++;
+                fprintf(stderr, "[RECOVER] br far=%#llx x%d -> %#llx\n",
+                        (unsigned long long)far, i,
+                        (unsigned long long)regs[i]);
+                return;
+              }
+            }
+          }
+          for (int i = 0; i < 29; i++) {
+            if (regs[i] >= far - 0x1000 && regs[i] <= far + 0x1000) {
+              uint64_t old = regs[i];
+              regs[i] = (uint64_t)((int64_t)regs[i] + b);
+              recoveries++;
+              fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
+                      (unsigned long long)far, i,
+                      (unsigned long long)old,
+                      (unsigned long long)regs[i]);
+              return;
+            }
+          }
+        }
+      }
+    }
     uintptr_t cur_tp = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur_tp));
     fprintf(stderr, "[CRASH] tp=0x%llx good=0x%llx host=0x%llx\n",
@@ -54,6 +96,21 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     uintptr_t htp = g_host_tp;
     if (htp)
       __asm__ volatile("msr tpidr_el0, %0" ::"r"(htp) : "memory");
+    {
+      uintptr_t off = 0;
+      const char *mn;
+      mn = eom_module_name(pc, &off);
+      if (mn) fprintf(stderr, "[CRASH] pc in %s+0x%llx\n", mn,
+                      (unsigned long long)off);
+      mn = eom_module_name(lr, &off);
+      if (mn) fprintf(stderr, "[CRASH] lr in %s+0x%llx\n", mn,
+                      (unsigned long long)off);
+      mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__x[29], &off);
+      if (mn) fprintf(stderr, "[CRASH] fp in %s+0x%llx\n", mn,
+                      (unsigned long long)off);
+      if (!mn && getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[CRASH] %d modulos registados\\n", g_eom_nmodules);
+    }
     fprintf(stderr,
             "[CRASH] sig=%d addr=%p pc=0x%llx (guest=0x%llx) lr=0x%llx "
             "(guest=0x%llx) sp=0x%llx far=0x%llx\n",
@@ -588,6 +645,10 @@ int main(int argc, const char **argv) {
     die("mmap load image");
   int64_t bias = (int64_t)base - (int64_t)lo;
   arch_set_load_info(vmin, vmax, bias);
+  {
+    const char *nm = strrchr(elf_path, '/');
+    eom_add_module((uintptr_t)base, (size_t)(hi - lo), nm ? nm + 1 : elf_path);
+  }
 
   /* Lista opcional de enderecos de instrucoes (gerada com objdump). */
   const char *list_path = getenv("ELFONMAC_IMM_ADDRS");
@@ -762,6 +823,7 @@ int main(int argc, const char **argv) {
               (void *)gh, gh[0], gh[1], gh[2], gh[3], ib);
     }
     interp_base = ib;
+    eom_add_module((uintptr_t)ib, ispan, "ld-linux");
     interp_bias = (int64_t)ib - (int64_t)ilo;
     interp_entry = (uint64_t)ib + (ieh.e_entry - ilo);
     has_interp = 1;
@@ -826,12 +888,9 @@ int main(int argc, const char **argv) {
               eh.e_shoff + shstrndx * sizeof(strsh));
         pread(fd, name, sizeof(name) - 1, strsh.sh_offset + sh.sh_name);
       }
-      /* Com interprete, so secoes gravaveis: .rodata tem strings e
-       * tabelas que seriam corrompidas pela heuristica. */
-      int is_data = (sh.sh_flags & SHF_WRITE) ||
-                    (!has_interp &&
-                     (!strncmp(name, ".rodata", 7) ||
-                      !strncmp(name, ".data.rel.ro", 12)));
+      int writable = (sh.sh_flags & SHF_WRITE) != 0;
+      int is_data = writable || !strncmp(name, ".rodata", 7) ||
+                    !strncmp(name, ".data.rel.ro", 12);
       if (!is_data)
         continue;
       if (has_interp &&
@@ -888,6 +947,16 @@ int main(int argc, const char **argv) {
   }
   if (elfonmac_verbose && fixed_up)
     fprintf(stderr, "[+] fixed up %zu absolute pointer(s)\n", fixed_up);
+  {
+    const char *fa = getenv("ELFONMAC_FIXADDR");
+    if (fa) {
+      uint64_t a = strtoull(fa, NULL, 0);
+      uint64_t *slot = (uint64_t *)((uint8_t *)base + (a - lo));
+      fprintf(stderr, "[FIXADDR] slot %#llx = %#llx (base=%p lo=%#llx)\n",
+              (unsigned long long)a, (unsigned long long)*slot, base,
+              (unsigned long long)lo);
+    }
+  }
 
   /*
    * Program headers carregam p_vaddr/p_paddr absolutos: o proprio glibc
