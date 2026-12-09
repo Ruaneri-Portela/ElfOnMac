@@ -1152,10 +1152,19 @@ typedef struct {
   unsigned long flags;
 } thread_start_t;
 
+extern __thread void *g_thread_jit_sp;
+
 static void *thread_starter(void *arg) {
   thread_start_t t = *(thread_start_t *)arg;
   free(arg);
   g_in_guest_thread = 1;
+  /* cada thread tem a sua slice da stack JIT (os trampolines usam-na) */
+  {
+    static int slice;
+    int idx = __sync_add_and_fetch(&slice, 1);
+    if (idx > 24) idx = idx % 24 + 1;
+    g_thread_jit_sp = (char *)jit_stack_top - (size_t)idx * 0x100000;
+  }
   if ((t.flags & 0x1000000UL) && t.ctid) /* CLONE_PARENT_SETTID */
     *t.ctid = (int)(uintptr_t)pthread_self();
   if ((t.flags & 0x200000UL) && t.ctid) /* CLONE_CHILD_SETTID */

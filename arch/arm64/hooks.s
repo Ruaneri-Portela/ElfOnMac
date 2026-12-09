@@ -15,6 +15,7 @@
 
 .global _trampoline_undefined_syscall
 .global _trampoline_undefined_syscall_patch_stack
+.global _trampoline_undefined_syscall_patch_stack_tls
 .global _trampoline_undefined_syscall_patch_stack_base
 .global _trampoline_undefined_syscall_patch_function
 .global _trampoline_undefined_syscall_patch_good_tp_addr
@@ -25,6 +26,7 @@
 
 .global _trampoline_defined_syscall
 .global _trampoline_defined_syscall_patch_point_stack
+.global _trampoline_defined_syscall_patch_stack_tls
 .global _trampoline_defined_syscall_patch_stack_base
 .global _trampoline_defined_syscall_patch_good_tp_addr
 .global _trampoline_defined_syscall_patch_host_tp
@@ -206,10 +208,13 @@ _trampoline_undefined_syscall:
     mov     x28, sp                      // salva SP original
 
 _trampoline_undefined_syscall_patch_stack:
-    movz    x16, #0
-    movk    x16, #0, lsl #16
-    movk    x16, #0, lsl #32
-    movk    x16, #0, lsl #48
+    mrs     x16, tpidrro_el0            // thread pointer do host
+_trampoline_undefined_syscall_patch_stack_tls:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    ldr     x16, [x16, x17]             // save-area do JIT desta thread
 _trampoline_undefined_syscall_patch_stack_base:
     movz    x17, #0
     movk    x17, #0, lsl #16
@@ -339,10 +344,13 @@ _trampoline_defined_syscall:
     mov     x28, sp
 
 _trampoline_defined_syscall_patch_point_stack:
-    movz    x16, #0
-    movk    x16, #0, lsl #16
-    movk    x16, #0, lsl #32
-    movk    x16, #0, lsl #48
+    mrs     x16, tpidrro_el0            // thread pointer do host
+_trampoline_defined_syscall_patch_stack_tls:
+    movz    x17, #0
+    movk    x17, #0, lsl #16
+    movk    x17, #0, lsl #32
+    movk    x17, #0, lsl #48
+    ldr     x16, [x16, x17]             // save-area do JIT desta thread
 _trampoline_defined_syscall_patch_stack_base:
     movz    x17, #0
     movk    x17, #0, lsl #16

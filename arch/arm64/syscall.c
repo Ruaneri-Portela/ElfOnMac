@@ -10,6 +10,15 @@
 #include <unistd.h>
 extern void *jit_stack_top;
 static void *jit_stack_base;
+
+/* Save-area do JIT por thread: o trampoline le o topo da slice da thread
+ * atual via TLS do nosso proprio modulo (offset constante). */
+__thread void *g_thread_jit_sp;
+static uintptr_t jit_stack_tls_offset(void) {
+  uintptr_t tpro = 0;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tpro));
+  return (uintptr_t)&g_thread_jit_sp - tpro;
+}
 extern uintptr_t g_host_tp;
 extern uintptr_t g_guest_tp_good;
 
@@ -104,14 +113,14 @@ struct jit_code {
   void *instructions;
   size_t length;
   size_t offset; // slot独占 da trampolinae dentro da região JIT
-  uintptr_t patch_stack;
+  uintptr_t patch_stack_tls;
   uintptr_t patch_stack_base;
   uintptr_t patch_handler;
   uintptr_t patch_retaddr;
   uintptr_t patch_host_tp;
   uintptr_t patch_good_tp_addr;
   uintptr_t patch_exit_tp;
-  size_t patch_offset_stack;
+  size_t patch_offset_stack_tls;
   size_t patch_offset_stack_base;
   size_t patch_offset_handler;
   size_t patch_offset_retaddr;
@@ -139,9 +148,10 @@ static int jit_write_callback(void *context) {
   // Copia código para o slot JIT
   memcpy(dst, code->instructions, code->length);
 
-  // patch x27 = stack
-  if (code->patch_offset_stack)
-    patch_load_imm64(dst + code->patch_offset_stack, 16, code->patch_stack);
+  // patch x17 = offset TLS da save-area desta thread
+  if (code->patch_offset_stack_tls)
+    patch_load_imm64(dst + code->patch_offset_stack_tls, 17,
+                     code->patch_stack_tls);
   if (code->patch_offset_stack_base)
     patch_load_imm64(dst + code->patch_offset_stack_base, 17,
                      code->patch_stack_base);
@@ -213,13 +223,12 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
       .offset = alloc_jit_slot(tramp_size),
       .patch_handler = (uintptr_t)handler,
       .patch_retaddr = (uintptr_t)return_addr,
-      .patch_stack = (uintptr_t)stack,
+      .patch_stack_tls = (uintptr_t)jit_stack_tls_offset(),
       .patch_stack_base = (uintptr_t)jit_stack_base,
       .patch_host_tp = (uintptr_t)&g_guest_tp_good,
       .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
-      .patch_exit_tp = (uintptr_t)&g_guest_tp_good,
-      .patch_offset_stack = trampoline_defined_syscall_patch_point_stack -
-                            trampoline_defined_syscall,
+      .patch_offset_stack_tls =
+          trampoline_defined_syscall_patch_stack_tls - trampoline_defined_syscall,
       .patch_offset_stack_base =
           trampoline_defined_syscall_patch_stack_base -
           trampoline_defined_syscall,
@@ -252,13 +261,13 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .offset = alloc_jit_slot(tramp_size),
       .patch_handler = (uintptr_t)hook_syscall_dispatch,
       .patch_retaddr = (uintptr_t)return_addr,
-      .patch_stack = (uintptr_t)stack,
+      .patch_stack_tls = (uintptr_t)jit_stack_tls_offset(),
       .patch_stack_base = (uintptr_t)jit_stack_base,
       .patch_host_tp = (uintptr_t)&g_guest_tp_good,
       .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
-      .patch_exit_tp = (uintptr_t)&g_guest_tp_good,
-      .patch_offset_stack = trampoline_undefined_syscall_patch_stack -
-                            trampoline_undefined_syscall,
+      .patch_offset_stack_tls =
+          trampoline_undefined_syscall_patch_stack_tls -
+          trampoline_undefined_syscall,
       .patch_offset_stack_base =
           trampoline_undefined_syscall_patch_stack_base -
           trampoline_undefined_syscall,
@@ -815,6 +824,7 @@ void arch_patch_segment(void *seg, size_t size) {
     uint64_t sp = (uint64_t)base + alt_size - 256;
     jit_stack_top = (void *)(sp & ~0xFULL);
     jit_stack_base = base;
+    g_thread_jit_sp = jit_stack_top;
   }
   scan_for_syscalls(seg, size, jit_stack_top);
 }
