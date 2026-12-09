@@ -272,6 +272,18 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
   writing `tests/linux_arm64/hello.elf` faults in the loader recovery
   path — treat it as a known-broken fixture, not a regression signal;
   use `busybox.elf` for smoke tests.
+- ARM64 reliability (measured on Apple Silicon, `--help` sweep):
+  BusyBox passes ~300/305 applets (two applets legitimately exit 2,
+  ~1% intermittent crashes remain). Plain dynamic guests work well
+  (e.g. Alpine `python3 -c 'print(1)'` ~19/20 runs). Multithreaded
+  guests are still flaky: guest `clone` threads run and sometimes
+  complete (threaded Python ~2/10 runs), but intermittent NULL-pointer
+  faults in guest allocator/loader structures remain. Consequently
+  no in-chroot C compiler completes a build yet: Debian/Alpine `gcc`
+  `cc1` segfaults, `zig cc` starts its worker threads but fails to
+  spawn/complete compilation, and `apt-get update` does not finish.
+  Building the Linux kernel inside the emulator is therefore still
+  blocked on stabilizing multithreaded guests.
 - `bundle.sh` and the `tests/linux_amd64/*.sh` scripts hard-code MacPorts
   paths (`/opt/local`, `zig` location) from the development machine.
 

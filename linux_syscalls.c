@@ -1154,10 +1154,16 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   {
     char mapped[1024];
     const char *host = map_guest_path(path, mapped, sizeof(mapped));
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[EXECDBG] execve path=%s host=%s access=%d pid=%d\n",
+              path, host, access(host, X_OK), getpid());
     if (access(host, X_OK) == 0) {
       int n = 0;
       while (argv && argv[n] && n < 60) n++;
-      char **av = calloc((size_t)n + 8, sizeof(char *));
+      /* Stack array, no malloc: we may be in a fork() child of a
+       * multithreaded guest process, where malloc locks can be held by
+       * threads that do not exist in the child. */
+      char *av[72];
       int k = 0;
       av[k++] = (char *)(g_loader_abs ? g_loader_abs : g_loader_path);
       if (g_chroot_dir && g_chroot_dir[0]) {
@@ -1169,6 +1175,8 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
       for (int i = 0; i < n; i++) av[k++] = (char *)argv[i];
       av[k] = NULL;
       execv(av[0], av);
+      if (getenv("EOM_DEBUG_EXEC"))
+        fprintf(stderr, "[EXECDBG] execv(%s) failed errno=%d\n", av[0], errno);
       perror("execv loader");
     }
   }
@@ -1199,6 +1207,17 @@ static void *thread_starter(void *arg) {
   thread_start_t t = *(thread_start_t *)arg;
   free(arg);
   g_in_guest_thread = 1;
+  {
+    /* Host altstack for the crash handler (see install_crash_handler). */
+    void *alt = malloc(1 << 16);
+    if (alt) {
+      stack_t ss;
+      memset(&ss, 0, sizeof(ss));
+      ss.ss_sp = alt;
+      ss.ss_size = 1 << 16;
+      sigaltstack(&ss, NULL);
+    }
+  }
   /* The JIT stack slice is created lazily by eom_jit_stack_top() on the
    * first trampoline entry of this host thread. */
   if (t.tls > 0x10000)
@@ -1253,8 +1272,14 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
     return t->tid;
   }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] clone fork flags=%#lx stack=%p\n", flags, stack);
   pid_t p = fork();
-  if (p == 0) EOM_WRITE_TP(g_guest_tp);
+  if (p == 0) {
+    EOM_WRITE_TP(g_guest_tp);
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[EXECDBG] fork child pid=%d\n", getpid());
+  }
   return p == -1 ? RET(p) : (long)p;
 }
 /* O convidado fala Linux: AF_INET6 e 10; no Darwin e 30. */

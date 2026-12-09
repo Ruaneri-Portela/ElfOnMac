@@ -244,6 +244,8 @@ _trampoline_undefined_syscall_patch_stack:
     mrs     x9, nzcv
     str     x9,  [sp, #504]
     str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
+    mrs     x9, tpidr_el0                // guest TP at entry (before any host call)
+    str     x9,  [sp, #528]
 
     /* Switch to this host thread's JIT stack slice. The top comes from
      * pthread-specific storage via a C helper: __thread offsets relative
@@ -266,7 +268,7 @@ _trampoline_undefined_syscall_patch_jit_top_fn:
     str     x17, [x16, #752]    // frame top in frame
     mov     x12, x16            // frame base
     mov     x17, sp             // staged frame (guest stack)
-    mov     x10, #0x210
+    mov     x10, #0x230
 6:  ldr     x11, [x17], #8
     str     x11, [x16], #8
     subs    x10, x10, #8
@@ -274,10 +276,11 @@ _trampoline_undefined_syscall_patch_jit_top_fn:
     mov     sp, x12
     /* Guest TP of THIS thread (no shared global): if TPIDR_EL0 holds
      * host junk (small), fall back to this thread's last good guest TP. */
-    mrs     x16, tpidr_el0
+    ldr     x16, [sp, #528]              // entry TP (captured pre-helper)
     lsr     x10, x16, #16
     cbz     x10, 7f
     mov     x9, x16
+    msr     tpidr_el0, x9                // undo any helper clobber
     b       8f
 7:
 _trampoline_undefined_syscall_patch_fallback_fn:
@@ -411,6 +414,8 @@ _trampoline_defined_syscall_patch_point_stack:
     mrs     x9, nzcv
     str     x9,  [sp, #504]
     str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
+    mrs     x9, tpidr_el0                // guest TP at entry (before any host call)
+    str     x9,  [sp, #528]
 
     /* Switch to this host thread's JIT stack slice. The top comes from
      * pthread-specific storage via a C helper: __thread offsets relative
@@ -433,7 +438,7 @@ _trampoline_defined_syscall_patch_jit_top_fn:
     str     x17, [x16, #752]    // frame top in frame
     mov     x12, x16            // frame base
     mov     x17, sp             // staged frame (guest stack)
-    mov     x10, #0x210
+    mov     x10, #0x230
 6:  ldr     x11, [x17], #8
     str     x11, [x16], #8
     subs    x10, x10, #8
@@ -441,10 +446,11 @@ _trampoline_defined_syscall_patch_jit_top_fn:
     mov     sp, x12
     /* Guest TP of THIS thread (no shared global): if TPIDR_EL0 holds
      * host junk (small), fall back to this thread's last good guest TP. */
-    mrs     x16, tpidr_el0
+    ldr     x16, [sp, #528]              // entry TP (captured pre-helper)
     lsr     x10, x16, #16
     cbz     x10, 7f
     mov     x9, x16
+    msr     tpidr_el0, x9                // undo any helper clobber
     b       8f
 7:
 _trampoline_defined_syscall_patch_fallback_fn:

@@ -290,11 +290,22 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   _exit(128 + sig);
 }
 
+static char eom_altstack_main[1 << 16];
 static void install_crash_handler(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = crash_handler;
-  sa.sa_flags = SA_SIGINFO;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  /* Run the crash handler on a dedicated host altstack: guest thread
+   * stacks can be tiny (128 KiB), and a handler fault on an exhausted
+   * stack dies silently with no diagnostics. */
+  {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = eom_altstack_main;
+    ss.ss_size = sizeof(eom_altstack_main);
+    sigaltstack(&ss, NULL);
+  }
   sigaction(SIGSEGV, &sa, NULL);
   sigaction(SIGBUS, &sa, NULL);
   sigaction(SIGILL, &sa, NULL);
