@@ -10,17 +10,65 @@
 #include <unistd.h>
 extern void *jit_stack_top;
 static void *jit_stack_base;
-
-/* Save-area do JIT por thread: o trampoline le o topo da slice da thread
- * atual via TLS do nosso proprio modulo (offset constante). */
-__thread void *g_thread_jit_sp;
-static uintptr_t jit_stack_tls_offset(void) {
-  uintptr_t tpro = 0;
-  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tpro));
-  return (uintptr_t)&g_thread_jit_sp - tpro;
-}
 extern uintptr_t g_host_tp;
 extern uintptr_t g_guest_tp_good;
+extern uintptr_t g_guest_tp;
+
+/* Per-host-thread JIT stack slices.
+ *
+ * On Darwin, the offset of a __thread variable relative to TPIDRRO_EL0 is
+ * DIFFERENT on the main thread and on pthread_create threads (verified
+ * empirically), so a trampoline cannot locate per-thread state with a
+ * patched TLS offset computed on the main thread. Instead the trampoline
+ * calls eom_jit_stack_top(), which returns the calling host thread's slice
+ * from pthread-specific storage (libsystem uses TPIDRRO_EL0, which guest
+ * code never touches). Each slice is 1 MiB; the word at top-16 is a
+ * cursor (next free frame top) so nested trampoline entries descend
+ * instead of overwriting the outer save frame. */
+#define EOM_JIT_SLICE_SIZE (1ULL << 20)
+__thread uintptr_t g_thread_guest_tp_good;
+static pthread_key_t eom_jit_key;
+static pthread_once_t eom_jit_once = PTHREAD_ONCE_INIT;
+static void eom_jit_slice_dtor(void *top) {
+  if (top)
+    munmap((char *)top - EOM_JIT_SLICE_SIZE, EOM_JIT_SLICE_SIZE);
+}
+static void eom_jit_make_key(void) {
+  pthread_key_create(&eom_jit_key, eom_jit_slice_dtor);
+}
+void *eom_jit_stack_top(void) {
+  pthread_once(&eom_jit_once, eom_jit_make_key);
+  void *top = pthread_getspecific(eom_jit_key);
+  if (top)
+    return top;
+  void *base = mmap(NULL, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (base == MAP_FAILED)
+    abort();
+  top = (char *)base + EOM_JIT_SLICE_SIZE;
+  *(void **)((char *)top - 16) = (char *)top - 16; /* cursor = free top */
+  pthread_setspecific(eom_jit_key, top);
+  return top;
+}
+/* Base of the innermost live save frame on this host thread, or NULL when
+ * no trampoline frame is active. */
+void *eom_cur_frame(void) {
+  pthread_once(&eom_jit_once, eom_jit_make_key);
+  void *top = pthread_getspecific(eom_jit_key);
+  if (!top)
+    return NULL;
+  void *fr = *(void **)((char *)top - 16);
+  if (fr >= (char *)top - 16)
+    return NULL;
+  return fr;
+}
+uint64_t eom_guest_tp_fallback(void) {
+  if (g_thread_guest_tp_good > 0x10000)
+    return g_thread_guest_tp_good;
+  if (g_guest_tp_good > 0x10000)
+    return g_guest_tp_good;
+  return g_guest_tp;
+}
 
 // ============================================================
 //  JIT REGION GLOBAL (Hardened Runtime safe)
@@ -113,20 +161,16 @@ struct jit_code {
   void *instructions;
   size_t length;
   size_t offset; // slot独占 da trampolinae dentro da região JIT
-  uintptr_t patch_stack_tls;
-  uintptr_t patch_stack_base;
   uintptr_t patch_handler;
   uintptr_t patch_retaddr;
-  uintptr_t patch_host_tp;
-  uintptr_t patch_good_tp_addr;
-  uintptr_t patch_exit_tp;
-  size_t patch_offset_stack_tls;
-  size_t patch_offset_stack_base;
+  uintptr_t patch_jit_top_fn;
+  uintptr_t patch_fallback_fn;
+  uintptr_t patch_retaddr_arg;
   size_t patch_offset_handler;
   size_t patch_offset_retaddr;
-  size_t patch_offset_host_tp;
-  size_t patch_offset_good_tp_addr;
-  size_t patch_offset_exit_tp;
+  size_t patch_offset_jit_top_fn;
+  size_t patch_offset_fallback_fn;
+  size_t patch_offset_retaddr_arg;
 };
 
 // Callback seguro: copia instruções + patch para o slot desta trampoline
@@ -148,13 +192,16 @@ static int jit_write_callback(void *context) {
   // Copia código para o slot JIT
   memcpy(dst, code->instructions, code->length);
 
-  // patch x17 = offset TLS da save-area desta thread
-  if (code->patch_offset_stack_tls)
-    patch_load_imm64(dst + code->patch_offset_stack_tls, 17,
-                     code->patch_stack_tls);
-  if (code->patch_offset_stack_base)
-    patch_load_imm64(dst + code->patch_offset_stack_base, 17,
-                     code->patch_stack_base);
+  // patch x16 = eom_jit_stack_top / eom_guest_tp_fallback
+  if (code->patch_offset_jit_top_fn)
+    patch_load_imm64(dst + code->patch_offset_jit_top_fn, 16,
+                     code->patch_jit_top_fn);
+  if (code->patch_offset_fallback_fn)
+    patch_load_imm64(dst + code->patch_offset_fallback_fn, 16,
+                     code->patch_fallback_fn);
+  if (code->patch_offset_retaddr_arg)
+    patch_load_imm64(dst + code->patch_offset_retaddr_arg, 6,
+                     code->patch_retaddr_arg);
 
   // patch x27 = handler
   if (code->patch_offset_handler)
@@ -165,17 +212,6 @@ static int jit_write_callback(void *context) {
     patch_load_imm64(dst + code->patch_offset_retaddr, 16,
                      code->patch_retaddr);
 
-  // patch x17 = TP do host (usado no swap de TLS dos trampolines)
-  if (code->patch_offset_host_tp)
-    patch_load_imm64(dst + code->patch_offset_host_tp, 17,
-                     code->patch_host_tp);
-  // patch x17 = &g_guest_tp_good (validacao/restauro do TP do convidado)
-  if (code->patch_offset_good_tp_addr)
-    patch_load_imm64(dst + code->patch_offset_good_tp_addr, 17,
-                     code->patch_good_tp_addr);
-  if (code->patch_offset_exit_tp)
-    patch_load_imm64(dst + code->patch_offset_exit_tp, 17,
-                     code->patch_exit_tp);
 
   pthread_jit_write_protect_np(1);
   return 0;
@@ -223,24 +259,20 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
       .offset = alloc_jit_slot(tramp_size),
       .patch_handler = (uintptr_t)handler,
       .patch_retaddr = (uintptr_t)return_addr,
-      .patch_stack_tls = (uintptr_t)jit_stack_tls_offset(),
-      .patch_stack_base = (uintptr_t)jit_stack_base,
-      .patch_host_tp = (uintptr_t)&g_guest_tp_good,
-      .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
-      .patch_offset_stack_tls =
-          trampoline_defined_syscall_patch_stack_tls - trampoline_defined_syscall,
-      .patch_offset_stack_base =
-          trampoline_defined_syscall_patch_stack_base -
+      .patch_retaddr_arg = (uintptr_t)return_addr,
+      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
+      .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
+      .patch_offset_retaddr_arg =
+          trampoline_defined_syscall_patch_retaddr_arg -
           trampoline_defined_syscall,
+      .patch_offset_jit_top_fn =
+          trampoline_defined_syscall_patch_jit_top_fn - trampoline_defined_syscall,
+      .patch_offset_fallback_fn = trampoline_defined_syscall_patch_fallback_fn -
+                                  trampoline_defined_syscall,
       .patch_offset_handler = trampoline_defined_syscall_patch_point_handler -
                               trampoline_defined_syscall,
       .patch_offset_retaddr = trampoline_defined_syscall_patch_point_retaddr -
                               trampoline_defined_syscall,
-      .patch_offset_host_tp = trampoline_defined_syscall_patch_host_tp -
-                              trampoline_defined_syscall,
-      .patch_offset_good_tp_addr =
-          trampoline_defined_syscall_patch_good_tp_addr -
-          trampoline_defined_syscall,
       };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
@@ -261,25 +293,19 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .offset = alloc_jit_slot(tramp_size),
       .patch_handler = (uintptr_t)hook_syscall_dispatch,
       .patch_retaddr = (uintptr_t)return_addr,
-      .patch_stack_tls = (uintptr_t)jit_stack_tls_offset(),
-      .patch_stack_base = (uintptr_t)jit_stack_base,
-      .patch_host_tp = (uintptr_t)&g_guest_tp_good,
-      .patch_good_tp_addr = (uintptr_t)&g_guest_tp_good,
-      .patch_offset_stack_tls =
-          trampoline_undefined_syscall_patch_stack_tls -
-          trampoline_undefined_syscall,
-      .patch_offset_stack_base =
-          trampoline_undefined_syscall_patch_stack_base -
-          trampoline_undefined_syscall,
+      .patch_retaddr_arg = (uintptr_t)return_addr,
+      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
+      .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
+      .patch_offset_retaddr_arg = trampoline_undefined_syscall_patch_retaddr_arg -
+                                  trampoline_undefined_syscall,
+      .patch_offset_jit_top_fn = trampoline_undefined_syscall_patch_jit_top_fn -
+                                 trampoline_undefined_syscall,
+      .patch_offset_fallback_fn = trampoline_undefined_syscall_patch_fallback_fn -
+                                  trampoline_undefined_syscall,
       .patch_offset_handler = trampoline_undefined_syscall_patch_function -
                               trampoline_undefined_syscall,
       .patch_offset_retaddr = trampoline_undefined_syscall_patch_point -
                               trampoline_undefined_syscall,
-      .patch_offset_host_tp = trampoline_undefined_syscall_patch_host_tp -
-                              trampoline_undefined_syscall,
-      .patch_offset_good_tp_addr =
-          trampoline_undefined_syscall_patch_good_tp_addr -
-          trampoline_undefined_syscall,
       };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
@@ -313,7 +339,8 @@ int g_runtime_syscalls = 0;
 
 void *get_syscall_function(int nr) {
   if (getenv("ELFONMAC_DEBUG")) {
-    uint64_t cs = (uint64_t)*(void **)((char *)jit_stack_top - 0x300 + 496) - 4;
+    void *fr = eom_cur_frame();
+    uint64_t cs = fr ? (uint64_t)*(void **)((char *)fr + 496) - 4 : 0;
     fprintf(stderr, "[DBG] syscall %d @ %p gv=0x%llx\n", nr, (void *)cs,
             (unsigned long long)(cs - (uint64_t)guest_bias()));
   }
@@ -824,7 +851,6 @@ void arch_patch_segment(void *seg, size_t size) {
     uint64_t sp = (uint64_t)base + alt_size - 256;
     jit_stack_top = (void *)(sp & ~0xFULL);
     jit_stack_base = base;
-    g_thread_jit_sp = jit_stack_top;
   }
   scan_for_syscalls(seg, size, jit_stack_top);
 }

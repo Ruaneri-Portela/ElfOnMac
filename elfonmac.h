@@ -216,8 +216,12 @@ extern void *g_guest_entry;
 extern void **g_applet_main;
 extern const char *g_applet_names;
 extern uintptr_t g_guest_tp;
-long hook_clone(unsigned long flags, void *stack, int *ptid, int *ctid,
-                unsigned long tls);
+/* Linux clone ABI: clone(flags, stack, ptid, tls, ctid). The trampoline
+ * passes two extra args: resume_pc (svc+4, child's PC) in x6 and the
+ * save-frame base in x7. */
+long hook_clone(unsigned long flags, void *stack, int *ptid,
+                unsigned long tls, int *ctid, unsigned long unused_x5,
+                unsigned long resume_pc, void *frame);
 void run_guest_thread(void *stack_top, uint64_t tls, uint64_t *regs);
 long hook_socket(int domain, int type, int protocol);
 long hook_socket_stub(void);
@@ -324,25 +328,32 @@ void scan_for_syscalls(void *seg, size_t size, void *stack);
 extern uint8_t trampoline_defined_syscall[];
 extern uint8_t trampoline_defined_syscall_patch_stack[];
 extern uint8_t trampoline_defined_syscall_patch_point_stack[];
-extern uint8_t trampoline_defined_syscall_patch_stack_base[];
-extern uint8_t trampoline_defined_syscall_patch_stack_tls[];
 extern uint8_t trampoline_defined_syscall_patch_point_handler[];
-extern uint8_t trampoline_defined_syscall_patch_good_tp_addr[];
-extern uint8_t trampoline_defined_syscall_patch_host_tp[];
+extern uint8_t trampoline_defined_syscall_patch_jit_top_fn[];
+extern uint8_t trampoline_defined_syscall_patch_fallback_fn[];
+extern uint8_t trampoline_defined_syscall_patch_retaddr_arg[];
 extern uint8_t trampoline_defined_syscall_patch_exit_tp[];
 extern uint8_t trampoline_defined_syscall_patch_point_retaddr[];
 extern uint8_t trampoline_defined_syscall_end[];
 extern uint8_t trampoline_undefined_syscall[];
 extern uint8_t trampoline_undefined_syscall_patch_stack[];
-extern uint8_t trampoline_undefined_syscall_patch_stack_base[];
-extern uint8_t trampoline_undefined_syscall_patch_stack_tls[];
 extern uint8_t trampoline_undefined_syscall_patch_function[];
-extern uint8_t trampoline_undefined_syscall_patch_good_tp_addr[];
-extern uint8_t trampoline_undefined_syscall_patch_host_tp[];
+extern uint8_t trampoline_undefined_syscall_patch_jit_top_fn[];
+extern uint8_t trampoline_undefined_syscall_patch_fallback_fn[];
+extern uint8_t trampoline_undefined_syscall_patch_retaddr_arg[];
 extern uint8_t trampoline_undefined_syscall_patch_exit_tp[];
 extern uint8_t trampoline_undefined_syscall_patch_point[];
 extern uint8_t trampoline_undefined_syscall_end[];
 extern uint8_t run_linux_entry_end[];
+
+/* Per-host-thread JIT stack slices and save frames (arch/arm64/syscall.c).
+ * eom_jit_stack_top() returns the top of the calling host thread's slice
+ * (created lazily, stored in pthread-specific storage). The word at
+ * top-16 is a cursor: the base of the innermost live save frame. */
+void *eom_jit_stack_top(void);
+void *eom_cur_frame(void);
+uint64_t eom_guest_tp_fallback(void);
+extern __thread uintptr_t g_thread_guest_tp_good;
 
 #define GUEST_MMAP_ARENA_SIZE (512ULL * 1024 * 1024)
 

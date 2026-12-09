@@ -15,21 +15,19 @@
 
 .global _trampoline_undefined_syscall
 .global _trampoline_undefined_syscall_patch_stack
-.global _trampoline_undefined_syscall_patch_stack_tls
-.global _trampoline_undefined_syscall_patch_stack_base
 .global _trampoline_undefined_syscall_patch_function
-.global _trampoline_undefined_syscall_patch_good_tp_addr
-.global _trampoline_undefined_syscall_patch_host_tp
+.global _trampoline_undefined_syscall_patch_jit_top_fn
+.global _trampoline_undefined_syscall_patch_fallback_fn
+.global _trampoline_undefined_syscall_patch_retaddr_arg
 .global _trampoline_undefined_syscall_patch_exit_tp
 .global _trampoline_undefined_syscall_patch_point
 .global _trampoline_undefined_syscall_end
 
 .global _trampoline_defined_syscall
 .global _trampoline_defined_syscall_patch_point_stack
-.global _trampoline_defined_syscall_patch_stack_tls
-.global _trampoline_defined_syscall_patch_stack_base
-.global _trampoline_defined_syscall_patch_good_tp_addr
-.global _trampoline_defined_syscall_patch_host_tp
+.global _trampoline_defined_syscall_patch_jit_top_fn
+.global _trampoline_defined_syscall_patch_fallback_fn
+.global _trampoline_defined_syscall_patch_retaddr_arg
 .global _trampoline_defined_syscall_patch_exit_tp
 .global _trampoline_defined_syscall_patch_point_handler
 .global _trampoline_defined_syscall_patch_point_retaddr
@@ -178,12 +176,14 @@ _hook_syscall_dispatch:
     stp x0, x1, [sp, #-16]!
     stp x2, x3, [sp, #-16]!
     stp x4, x5, [sp, #-16]!
+    stp x6, x7, [sp, #-16]!
 
     mov x0, x8
     bl _get_syscall_function
     cbz x0, .Lnosys
     mov x8, x0
 
+    ldp x6, x7, [sp], #16
     ldp x4, x5, [sp], #16
     ldp x2, x3, [sp], #16
     ldp x0, x1, [sp], #16
@@ -192,7 +192,7 @@ _hook_syscall_dispatch:
     b .Lret
 
 .Lnosys:
-    add sp, sp, #48
+    add sp, sp, #64
     mov x0, #-38
 
 .Lret:
@@ -208,26 +208,12 @@ _trampoline_undefined_syscall:
     mov     x28, sp                      // salva SP original
 
 _trampoline_undefined_syscall_patch_stack:
-    mrs     x16, tpidrro_el0            // thread pointer do host
-_trampoline_undefined_syscall_patch_stack_tls:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x16, [x16, x17]             // save-area do JIT desta thread
-_trampoline_undefined_syscall_patch_stack_base:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    cmp     sp, x17                     // sp ja dentro da stack JIT?
-    b.lo    2f
-    cmp     sp, x16
-    b.hi    2f
-    mov     x16, sp                     // sim: desce a partir do sp atual (aninhamento)
-2:  and     x16, x16, #-16            // stp q exige alinhamento de 16
-    mov     sp, x16                     // troca para stack JIT
-    sub     sp, sp, #0x300             // espaço para regs FP + frame do handler
+    /* Stage the save frame on the guest stack itself: correct per guest
+     * thread by construction. Copied to the JIT slice below. */
+    mov     x16, sp
+    and     x16, x16, #-16
+    mov     sp, x16
+    sub     sp, sp, #0x300
     stp     q0, q1, [sp, #0]
     stp     q2, q3, [sp, #32]
     stp     q4, q5, [sp, #64]
@@ -257,27 +243,70 @@ _trampoline_undefined_syscall_patch_stack_base:
     str     x30, [sp, #496]
     mrs     x9, nzcv
     str     x9,  [sp, #504]
+    str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
 
-_trampoline_undefined_syscall_patch_good_tp_addr:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x9, [x17]
+    /* Switch to this host thread's JIT stack slice. The top comes from
+     * pthread-specific storage via a C helper: __thread offsets relative
+     * to TPIDRRO_EL0 differ per thread on Darwin, so patched TLS offsets
+     * computed on the main thread pointed at garbage in guest threads. */
+_trampoline_undefined_syscall_patch_jit_top_fn:
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16                 // x0 = slice top (frame staged on guest stack)
+    ldr     x17, [x0, #-16]     // cursor: next free frame top
+    sub     x11, x0, #0x10000
+    cmp     x17, x11
+    b.hs    5f
+    sub     x17, x0, #16        // leaked cursor (sigreturn): reset
+5:  sub     x16, x17, #0x300    // frame base
+    str     x16, [x0, #-16]     // cursor = frame base
+    str     x0, [x16, #760]     // slice top in frame
+    str     x17, [x16, #752]    // frame top in frame
+    mov     x12, x16            // frame base
+    mov     x17, sp             // staged frame (guest stack)
+    mov     x10, #0x210
+6:  ldr     x11, [x17], #8
+    str     x11, [x16], #8
+    subs    x10, x10, #8
+    b.ne    6b
+    mov     sp, x12
+    /* Guest TP of THIS thread (no shared global): if TPIDR_EL0 holds
+     * host junk (small), fall back to this thread's last good guest TP. */
     mrs     x16, tpidr_el0
     lsr     x10, x16, #16
-    cbz     x10, 1f
+    cbz     x10, 7f
     mov     x9, x16
-1:
-    str     x9, [x17]
-    str     x9, [sp, #512]
-_trampoline_undefined_syscall_patch_host_tp:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x16, [x17]
-    msr     tpidr_el0, x16
+    b       8f
+7:
+_trampoline_undefined_syscall_patch_fallback_fn:
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16                 // x0 = per-thread last good guest TP
+    mov     x9, x0
+    msr     tpidr_el0, x9
+8:  str     x9, [sp, #512]
+    /* O helper chamou codigo C e destruiu x0-x18: restaura os args
+     * da syscall a partir da frame antes do handler. */
+    ldr     x0, [sp, #520]
+    ldr     x1, [sp, #256]
+    ldp     x2, x3, [sp, #272]
+    ldp     x4, x5, [sp, #288]
+    ldp     x6, x7, [sp, #304]
+    ldp     x8, x9, [sp, #320]
+    ldp     x10, x11, [sp, #336]
+    ldp     x12, x13, [sp, #352]
+    ldp     x14, x15, [sp, #368]
+    ldp     x16, x17, [sp, #384]
+_trampoline_undefined_syscall_patch_retaddr_arg:
+    movz    x6, #0
+    movk    x6, #0, lsl #16
+    movk    x6, #0, lsl #32
+    movk    x6, #0, lsl #48     // x6 = resume PC (svc+4)
+    mov     x7, sp              // x7 = save frame base
 _trampoline_undefined_syscall_patch_function:
     movz    x16, #0
     movk    x16, #0, lsl #16
@@ -285,6 +314,9 @@ _trampoline_undefined_syscall_patch_function:
     movk    x16, #0, lsl #48
     blr     x16                         // chama handler
 _trampoline_undefined_syscall_patch_exit_tp:
+    ldr     x16, [sp, #760]              // slice top
+    ldr     x9, [sp, #752]               // frame top
+    str     x9, [x16, #-16]              // release frame (cursor)
     ldr     x16, [sp, #512]              // TP do convidado desta thread
     msr     tpidr_el0, x16
 
@@ -344,26 +376,11 @@ _trampoline_defined_syscall:
     mov     x28, sp
 
 _trampoline_defined_syscall_patch_point_stack:
-    mrs     x16, tpidrro_el0            // thread pointer do host
-_trampoline_defined_syscall_patch_stack_tls:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x16, [x16, x17]             // save-area do JIT desta thread
-_trampoline_defined_syscall_patch_stack_base:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    cmp     sp, x17                     // sp ja dentro da stack JIT?
-    b.lo    2f
-    cmp     sp, x16
-    b.hi    2f
-    mov     x16, sp                     // sim: desce a partir do sp atual (aninhamento)
-2:  and     x16, x16, #-16            // stp q exige alinhamento de 16
+    /* Stage save frame on guest stack (ver trampoline indefinida). */
+    mov     x16, sp
+    and     x16, x16, #-16
     mov     sp, x16
-    sub     sp, sp, #0x300             // espaço para salvar regs FP + frame do handler
+    sub     sp, sp, #0x300
     stp     q0, q1, [sp, #0]
     stp     q2, q3, [sp, #32]
     stp     q4, q5, [sp, #64]
@@ -393,27 +410,70 @@ _trampoline_defined_syscall_patch_stack_base:
     str     x30, [sp, #496]
     mrs     x9, nzcv
     str     x9,  [sp, #504]
+    str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
 
-_trampoline_defined_syscall_patch_good_tp_addr:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x9, [x17]
+    /* Switch to this host thread's JIT stack slice. The top comes from
+     * pthread-specific storage via a C helper: __thread offsets relative
+     * to TPIDRRO_EL0 differ per thread on Darwin, so patched TLS offsets
+     * computed on the main thread pointed at garbage in guest threads. */
+_trampoline_defined_syscall_patch_jit_top_fn:
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16                 // x0 = slice top (frame staged on guest stack)
+    ldr     x17, [x0, #-16]     // cursor: next free frame top
+    sub     x11, x0, #0x10000
+    cmp     x17, x11
+    b.hs    5f
+    sub     x17, x0, #16        // leaked cursor (sigreturn): reset
+5:  sub     x16, x17, #0x300    // frame base
+    str     x16, [x0, #-16]     // cursor = frame base
+    str     x0, [x16, #760]     // slice top in frame
+    str     x17, [x16, #752]    // frame top in frame
+    mov     x12, x16            // frame base
+    mov     x17, sp             // staged frame (guest stack)
+    mov     x10, #0x210
+6:  ldr     x11, [x17], #8
+    str     x11, [x16], #8
+    subs    x10, x10, #8
+    b.ne    6b
+    mov     sp, x12
+    /* Guest TP of THIS thread (no shared global): if TPIDR_EL0 holds
+     * host junk (small), fall back to this thread's last good guest TP. */
     mrs     x16, tpidr_el0
     lsr     x10, x16, #16
-    cbz     x10, 1f
+    cbz     x10, 7f
     mov     x9, x16
-1:
-    str     x9, [x17]
-    str     x9, [sp, #512]
-_trampoline_defined_syscall_patch_host_tp:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x16, [x17]
-    msr     tpidr_el0, x16
+    b       8f
+7:
+_trampoline_defined_syscall_patch_fallback_fn:
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16                 // x0 = per-thread last good guest TP
+    mov     x9, x0
+    msr     tpidr_el0, x9
+8:  str     x9, [sp, #512]
+    /* O helper chamou codigo C e destruiu x0-x18: restaura os args
+     * da syscall a partir da frame antes do handler. */
+    ldr     x0, [sp, #520]
+    ldr     x1, [sp, #256]
+    ldp     x2, x3, [sp, #272]
+    ldp     x4, x5, [sp, #288]
+    ldp     x6, x7, [sp, #304]
+    ldp     x8, x9, [sp, #320]
+    ldp     x10, x11, [sp, #336]
+    ldp     x12, x13, [sp, #352]
+    ldp     x14, x15, [sp, #368]
+    ldp     x16, x17, [sp, #384]
+_trampoline_defined_syscall_patch_retaddr_arg:
+    movz    x6, #0
+    movk    x6, #0, lsl #16
+    movk    x6, #0, lsl #32
+    movk    x6, #0, lsl #48     // x6 = resume PC (svc+4)
+    mov     x7, sp              // x7 = save frame base
 _trampoline_defined_syscall_patch_point_handler:
     movz    x16, #0
     movk    x16, #0, lsl #16
@@ -421,6 +481,9 @@ _trampoline_defined_syscall_patch_point_handler:
     movk    x16, #0, lsl #48
     blr     x16
 _trampoline_defined_syscall_patch_exit_tp:
+    ldr     x16, [sp, #760]              // slice top
+    ldr     x9, [sp, #752]               // frame top
+    str     x9, [x16, #-16]              // release frame (cursor)
     ldr     x16, [sp, #512]              // TP do convidado desta thread
     msr     tpidr_el0, x16
 

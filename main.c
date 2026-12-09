@@ -35,6 +35,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 extern int main(int, const char **);
 extern uintptr_t g_host_tp;
 extern uintptr_t g_guest_tp_good;
+extern __thread uintptr_t g_thread_guest_tp_good;
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
 #if defined(__x86_64__)
@@ -71,13 +72,67 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         return;
       }
     }
+    /* Junk-TP fault recovery: TPIDR_EL0 occasionally contains small host
+     * junk (0x2..0x2xxx) when guest code runs between syscalls, so a guest
+     * TLS access ([TP+off]) faults at a small address. If the fault is in
+     * guest code, EL0 is small, and we know this thread's guest TP, fix
+     * the base register in the ucontext (it holds the junk TP from the
+     * preceding `mrs`), restore EL0, and retry the instruction. */
+    if ((sig == SIGSEGV || sig == SIGBUS) && far < 0x10000 && pc) {
+      uint64_t cur = 0;
+      __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur));
+      uint64_t good = g_thread_guest_tp_good > 0x10000
+                          ? g_thread_guest_tp_good
+                          : g_guest_tp_good > 0x10000 ? g_guest_tp_good
+                                                      : g_guest_tp;
+      uintptr_t moff = 0;
+      if (cur < 0x10000 && good > 0x10000 && eom_module_name(pc, &moff)) {
+        static int tp_recoveries;
+        if (++tp_recoveries > 1000000)
+          goto tp_no_recover;
+        {
+          uint64_t *regs = uc->uc_mcontext->__ss.__x;
+          int fixed = 0;
+          /* The faulting base register holds junkTP plus whatever delta
+           * guest code already applied (e.g. errno: TP-0xa4). Preserve
+           * that delta: corrected = good + (regs[i] - junkTP). Fix every
+           * register holding a TP-derived value near the fault. */
+          for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < 29; i++) {
+              int64_t delta = (int64_t)regs[i] - (int64_t)cur;
+              int64_t operand = (int64_t)far - (int64_t)regs[i];
+              if (pass == 0 && delta != 0)
+                continue; /* exact TP copies first */
+              if (delta < -0x1000 || delta > 0x1000)
+                continue;
+              if (operand < -0x1000 || operand > 0x1000)
+                continue;
+              if (getenv("ELFONMAC_DEBUG"))
+                fprintf(stderr, "[RECOVER-TP] far=%#llx x%d %#llx->%#llx\n",
+                        (unsigned long long)far, i,
+                        (unsigned long long)regs[i],
+                        (unsigned long long)(good + (uint64_t)delta));
+              regs[i] = good + (uint64_t)delta;
+              fixed++;
+            }
+            if (fixed)
+              break;
+          }
+          if (fixed) {
+            __asm__ volatile("msr tpidr_el0, %0" ::"r"(good) : "memory");
+            return;
+          }
+        }
+      tp_no_recover:;
+      }
+    }
     /* Recuperacao de ponteiros nao relocalizados: um ET_EXEC forcado a
      * carregar com bias (macOS nao permite mapear < 4 GB) pode conter
      * ponteiros absolutos que ninguem relocalizou. Se o acesso falhou
      * exatamente num endereco virtual do convidado, corrigimos o registo
      * culpado no contexto guardado e retomamos a instrucao. */
     if ((sig == SIGSEGV || sig == SIGBUS) && g_prefer_low_mmap &&
-        far >= 0x10000) {
+        far >= 0x10000 && !getenv("EOM_NO_PTR_RECOVER")) {
       uint64_t vlo = 0, vhi = 0;
       arch_image_range(&vlo, &vhi);
       if (vlo && far >= vlo && far < vhi) {

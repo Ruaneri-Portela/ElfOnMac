@@ -447,12 +447,15 @@ long os_getpid(void) { return (long)getpid(); }
 
 extern __thread int g_in_guest_thread;
 extern __thread int *g_clear_child_tid;
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 void os_exit(int code) {
   if (g_in_guest_thread) {
-    /* saida de thread (syscall exit, nao exit_group) */
+    /* Thread exit (exit syscall, not exit_group): CLONE_CHILD_CLEARTID
+     * semantics -- clear the tid word and wake any futex waiter (join). */
     if (g_clear_child_tid) {
       *g_clear_child_tid = 0;
       __sync_synchronize();
+      __ulock_wake(1 /* UL_COMPARE_AND_WAIT */, g_clear_child_tid, 0);
     }
     pthread_exit((void *)(long)code);
   }

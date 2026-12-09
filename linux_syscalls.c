@@ -334,10 +334,20 @@ static uint64_t g_dir_off;
 static int g_proc_pos;
 
 extern void *jit_stack_top;
-extern __thread void *g_thread_jit_sp;
+extern __thread uintptr_t g_thread_guest_tp_good;
+/* Guest LR of the current syscall: x30 slot of the innermost save frame
+ * on this host thread's JIT slice. */
 static inline void *guest_lr(void) {
-  void *top = g_thread_jit_sp ? g_thread_jit_sp : jit_stack_top;
-  return *(void **)((char *)top - 0x300 + 496);
+  void *fr = eom_cur_frame();
+  if (fr)
+    return *(void **)((char *)fr + 496);
+  return *(void **)((char *)jit_stack_top - 0x300 + 496);
+}
+static inline uint64_t *cur_save_frame(void) {
+  void *fr = eom_cur_frame();
+  if (fr)
+    return (uint64_t *)fr;
+  return (uint64_t *)((char *)jit_stack_top - 0x300);
 }
 extern uintptr_t g_host_tp;
 static inline uintptr_t enter_host_tls(void) {
@@ -362,6 +372,9 @@ static void tls_guard_restore(tls_guard_t *g) {
 static tls_guard_t tls_guard_enter(void) {
   tls_guard_t g;
   EOM_READ_TP(g.tp);
+  if (g.tp > 0x10000)
+    g_thread_guest_tp_good = g.tp;
+
   EOM_WRITE_TP(g_host_tp);
   return g;
 }
@@ -490,10 +503,9 @@ long hook_get_robust_list(int tid, void **head, size_t *len) {
 }
 long hook_getpid(void) { return getpid(); }
 long hook_getppid(void) { return getppid(); }
+extern __thread int g_guest_tid;
 long hook_gettid(void) {
-  uint64_t tid = 0;
-  int e = pthread_threadid_np(NULL, &tid);
-  return e ? -to_linux_errno(e) : (long)tid;
+  return g_guest_tid ? g_guest_tid : getpid();
 }
 /* Credenciais virtualizadas e COM ESTADO: o processo Darwin nao muda de
  * identidade, mas o convidado observa o resultado dos setuid/setgid que
@@ -807,7 +819,12 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (!s.handler || s.handler == (void *)1) return;
   uintptr_t old_tp;
   EOM_READ_TP(old_tp);
-  uintptr_t gtp = g_guest_tp_good;
+  /* Prefer the interrupted guest TP; then this thread's last good guest
+   * TP; the process-wide main-thread value is only a last resort. */
+  uintptr_t gtp = old_tp > 0x10000           ? old_tp
+                  : g_thread_guest_tp_good > 0x10000
+                      ? g_thread_guest_tp_good
+                      : g_guest_tp_good;
   if (gtp)
     EOM_WRITE_TP(gtp);
   unsigned char fake[160];
@@ -823,7 +840,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     void (*fn)(int) = (void (*)(int))s.handler;
     fn(sig);
   }
-  EOM_WRITE_TP(old_tp);
+  EOM_WRITE_TP(old_tp > 0x10000 ? old_tp : gtp);
   g_sig_bridge_ran = 1;
 }
 
@@ -1160,6 +1177,8 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
 /* Estado por thread do CONVIDADO (as threads host sao pthreads reais). */
 __thread int g_in_guest_thread;
 __thread int *g_clear_child_tid;
+__thread int g_guest_tid; /* 0 on the main guest thread (tid == pid) */
+static int g_next_guest_tid;
 
 typedef struct {
   void *stack;
@@ -1167,26 +1186,27 @@ typedef struct {
   uint64_t regs[31]; /* x1..x30 + entry */
   int *ctid;
   unsigned long flags;
+  int tid;
 } thread_start_t;
 
-extern __thread void *g_thread_jit_sp;
+/* Linux clone flags (asm-generic): */
+#define EOM_CLONE_SETTLS        0x00080000UL
+#define EOM_CLONE_PARENT_SETTID 0x00100000UL
+#define EOM_CLONE_CHILD_CLEARTID 0x00200000UL
+#define EOM_CLONE_CHILD_SETTID  0x01000000UL
 
 static void *thread_starter(void *arg) {
   thread_start_t t = *(thread_start_t *)arg;
   free(arg);
   g_in_guest_thread = 1;
-  /* cada thread tem a sua slice da stack JIT (os trampolines usam-na) */
-  {
-    static int slice;
-    int idx = __sync_add_and_fetch(&slice, 1);
-    if (idx > 24) idx = idx % 24 + 1;
-    g_thread_jit_sp = (char *)jit_stack_top - (size_t)idx * 0x100000;
-  }
-  if ((t.flags & 0x1000000UL) && t.ctid) /* CLONE_PARENT_SETTID */
-    *t.ctid = (int)(uintptr_t)pthread_self();
-  if ((t.flags & 0x200000UL) && t.ctid) /* CLONE_CHILD_SETTID */
-    *t.ctid = (int)(uintptr_t)pthread_self();
-  if (t.flags & 0x100000UL) /* CLONE_CHILD_CLEARTID */
+  /* The JIT stack slice is created lazily by eom_jit_stack_top() on the
+   * first trampoline entry of this host thread. */
+  if (t.tls > 0x10000)
+    g_thread_guest_tp_good = t.tls;
+  g_guest_tid = t.tid;
+  if ((t.flags & EOM_CLONE_CHILD_SETTID) && t.ctid)
+    *t.ctid = t.tid;
+  if (t.flags & EOM_CLONE_CHILD_CLEARTID)
     g_clear_child_tid = t.ctid;
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[THR] start stack=%p tls=%#llx entry=%#llx\n", t.stack,
@@ -1195,35 +1215,42 @@ static void *thread_starter(void *arg) {
   return NULL; /* nao deve acontecer */
 }
 
-long hook_clone(unsigned long flags, void *stack, int *ptid, int *ctid,
-                unsigned long tls) {
+long hook_clone(unsigned long flags, void *stack, int *ptid,
+                unsigned long tls, int *ctid, unsigned long unused_x5,
+                unsigned long resume_pc, void *frame) {
+  (void)unused_x5;
+  /* Linux clone ABI: x0=flags x1=stack x2=ptid x3=tls x4=ctid.
+   * The child resumes at resume_pc (svc+4 in the libc clone wrapper,
+   * which pops func/arg from the child stack and calls the start
+   * routine) with x0=0 -- NOT at the saved x30 (parent continuation). */
   if ((flags & 0x100UL) && (flags & 0x10000UL)) {
-    /* CLONE_VM|CLONE_THREAD: thread real, com stack e TLS do convidado */
+    /* CLONE_VM|CLONE_THREAD: real guest thread on its own host pthread,
+     * with the guest stack, guest TLS and svc-time registers. */
     thread_start_t *t = calloc(1, sizeof(*t));
     t->stack = stack;
-    t->tls = (flags & 0x80000UL) ? tls : 0;
+    t->tls = (flags & EOM_CLONE_SETTLS) ? tls : 0;
     t->ctid = ctid;
     t->flags = flags;
-    /* estado dos registos no svc: guardado pelo trampoline */
+    t->tid = __sync_add_and_fetch(&g_next_guest_tid, 1) + 1000000;
+    /* register state at the svc: saved by the trampoline */
     {
-      void *jit_sp = g_thread_jit_sp ? g_thread_jit_sp : jit_stack_top;
-      uint64_t *sa = (uint64_t *)((char *)jit_sp - 0x300);
+      uint64_t *sa = frame ? (uint64_t *)frame : cur_save_frame();
       t->regs[0] = sa[256 / 8]; /* x1 */
       for (int i = 2; i <= 27; i++)
         t->regs[i - 1] = sa[(272 + (i - 2) * 8) / 8];
       t->regs[27] = sa[480 / 8]; /* x28 */
       t->regs[28] = sa[488 / 8]; /* x29 */
       t->regs[29] = sa[496 / 8]; /* x30 */
-      t->regs[30] = (uint64_t)guest_lr();
+      t->regs[30] = resume_pc;  /* child entry: svc+4 */
     }
     pthread_t th;
     int e = pthread_create(&th, NULL, thread_starter, t);
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[THR] clone flags=%#lx stack=%p tid=%p ctid=%p tls=%#lx -> %d\n",
-              flags, stack, (void *)ptid, (void *)ctid, tls, e);
+      fprintf(stderr, "[THR] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n",
+              flags, stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
     if (e) { free(t); return fail(11); }
-    if ((flags & 0x1000000UL) && ptid) *ptid = (int)(uintptr_t)th;
-    return (long)(uintptr_t)th;
+    if ((flags & EOM_CLONE_PARENT_SETTID) && ptid) *ptid = t->tid;
+    return t->tid;
   }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   pid_t p = fork();
