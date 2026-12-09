@@ -216,7 +216,9 @@ extern void *g_guest_entry;
 extern void **g_applet_main;
 extern const char *g_applet_names;
 extern uintptr_t g_guest_tp;
-long hook_clone(void);
+long hook_clone(unsigned long flags, void *stack, int *ptid, int *ctid,
+                unsigned long tls);
+void run_guest_thread(void *stack_top, uint64_t tls, uint64_t *regs);
 long hook_socket(int domain, int type, int protocol);
 long hook_socket_stub(void);
 long hook_shutdown(int fd, int how);

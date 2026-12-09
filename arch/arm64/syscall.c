@@ -232,8 +232,7 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
       .patch_offset_good_tp_addr =
           trampoline_defined_syscall_patch_good_tp_addr -
           trampoline_defined_syscall,
-      .patch_offset_exit_tp = trampoline_defined_syscall_patch_exit_tp -
-                             trampoline_defined_syscall};
+      };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   jit_write_callback(&code);
@@ -272,8 +271,7 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .patch_offset_good_tp_addr =
           trampoline_undefined_syscall_patch_good_tp_addr -
           trampoline_undefined_syscall,
-      .patch_offset_exit_tp = trampoline_undefined_syscall_patch_exit_tp -
-                              trampoline_undefined_syscall};
+      };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   jit_write_callback(&code);

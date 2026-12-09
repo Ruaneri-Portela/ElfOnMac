@@ -20,6 +20,9 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <ctype.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <mach/mach_vm.h>
+#include <mach/mach_port.h>
+#include <mach/mach_init.h>
 #include <pthread.h>
 #include <termios.h>
 #include <ucontext.h>
@@ -46,6 +49,28 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     uint64_t sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
     uint64_t far = (uint64_t)uc->uc_mcontext->__es.__far;
     int64_t b = guest_bias();
+    /* O kernel Linux emula a leitura de alguns registos de sistema a EL0
+     * (MIDR_EL1 com HWCAP_CPUID, CTR_EL0, ...); o macOS levanta SIGILL.
+     * Emulamos o MRS e avancamos o pc. */
+    if (sig == SIGILL && pc) {
+      uint32_t ins = 0;
+      memcpy(&ins, (void *)(uintptr_t)pc, sizeof(ins));
+      uint32_t op = ins & 0xffffffe0u;
+      if ((ins & 0xfff00000u) == 0xd5300000u) { /* MRS <Rt>, <sysreg> */
+        unsigned rt = ins & 31;
+        uint64_t val = op == 0xd5380000u ? 0x610f0220ULL   /* MIDR_EL1 */
+                     : op == 0xd53b0020u ? 0x8444c004ULL  /* CTR_EL0 */
+                     : op == 0xd53b00e0u ? 0x4ULL         /* DCZID_EL0 */
+                                        : 0ULL;
+        uint64_t *regs2 = uc->uc_mcontext->__ss.__x;
+        if (rt < 29) regs2[rt] = val;
+        uc->uc_mcontext->__ss.__pc = pc + 4;
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[RECOVER] mrs x%u (sysreg %#x) -> %#llx\n", rt, op,
+                  (unsigned long long)val);
+        return;
+      }
+    }
     /* Recuperacao de ponteiros nao relocalizados: um ET_EXEC forcado a
      * carregar com bias (macOS nao permite mapear < 4 GB) pode conter
      * ponteiros absolutos que ninguem relocalizou. Se o acesso falhou
@@ -66,9 +91,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                 regs[i] = (uint64_t)((int64_t)regs[i] + b);
                 uc->uc_mcontext->__ss.__pc = regs[i];
                 recoveries++;
-                fprintf(stderr, "[RECOVER] br far=%#llx x%d -> %#llx\n",
-                        (unsigned long long)far, i,
-                        (unsigned long long)regs[i]);
+                if (getenv("ELFONMAC_DEBUG"))
+                  fprintf(stderr, "[RECOVER] br far=%#llx x%d -> %#llx\n",
+                          (unsigned long long)far, i,
+                          (unsigned long long)regs[i]);
                 return;
               }
             }
@@ -78,10 +104,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               uint64_t old = regs[i];
               regs[i] = (uint64_t)((int64_t)regs[i] + b);
               recoveries++;
-              fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
-                      (unsigned long long)far, i,
-                      (unsigned long long)old,
-                      (unsigned long long)regs[i]);
+              if (getenv("ELFONMAC_DEBUG"))
+                fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
+                        (unsigned long long)far, i, (unsigned long long)old,
+                        (unsigned long long)regs[i]);
               return;
             }
           }
@@ -100,6 +126,25 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if (htp)
       __asm__ volatile("msr tpidr_el0, %0" ::"r"(htp) : "memory");
     {
+      /* regiao de memoria do endereco que falhou (via mach) */
+      mach_vm_address_t ra = far & ~0xfffULL;
+      mach_vm_size_t rsz = 0;
+      vm_region_basic_info_data_64_t ri;
+      mach_port_t robj = MACH_PORT_NULL;
+      mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
+      if (mach_vm_region(mach_task_self(), &ra, &rsz,
+                         VM_REGION_BASIC_INFO_64, (vm_region_info_t)&ri,
+                         &ric, &robj) == KERN_SUCCESS) {
+        fprintf(stderr,
+                "[CRASH] far %#llx: regiao %#llx-%#llx prot=%d max=%d\n",
+                (unsigned long long)far, (unsigned long long)ra,
+                (unsigned long long)(ra + rsz), ri.protection,
+                ri.max_protection);
+        mach_port_deallocate(mach_task_self(), robj);
+      } else {
+        fprintf(stderr, "[CRASH] far %#llx: sem regiao\n",
+                (unsigned long long)far);
+      }
       uintptr_t off = 0;
       const char *mn;
       mn = eom_module_name(pc, &off);
@@ -496,6 +541,9 @@ static void relocate_got(int fd, const Elf64_Ehdr *eh, void *base,
 #include <execinfo.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <mach/mach_vm.h>
+#include <mach/mach_port.h>
+#include <mach/mach_init.h>
 #if defined(__aarch64__) || defined(__arm64__)
 static void eom_segv(int sig, siginfo_t *info, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;

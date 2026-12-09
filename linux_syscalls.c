@@ -621,8 +621,32 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
 }
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
                 int val3) {
-  (void)uaddr; (void)op; (void)val; (void)timeout; (void)uaddr2; (void)val3;
-  return 0; /* single-threaded guest */
+  (void)uaddr2;
+  (void)val3;
+  int cmd = op & 0x7f;
+  if (elf_debug()) {
+    int cur = 0;
+    if (uaddr) memcpy(&cur, uaddr, sizeof(cur));
+    fprintf(stderr, "[DBG] futex(op=%x,val=%d,cur=%d)\n", op, val, cur);
+  }
+  if (cmd == 0 || cmd == 9 /* WAIT / WAIT_BITSET */) {
+    int cur = 0;
+    if (uaddr) memcpy(&cur, uaddr, sizeof(cur));
+    if (cur != val) return fail(11); /* EAGAIN, como o kernel */
+    /* valor igual: no Linux bloquearia. Sem outras threads do convidado,
+     * dormimos o timeout (ou 1s) e reportamos ETIMEDOUT/EINTR. */
+    struct timespec ts = {1, 0}, rem;
+    if (timeout) {
+      ts = *(const struct timespec *)timeout;
+      if (ts.tv_sec < 0) ts.tv_sec = 0;
+      if (ts.tv_sec > 1) ts.tv_sec = 1;
+    }
+    nanosleep(&ts, &rem);
+    return timeout ? fail(110) /* ETIMEDOUT */ : fail(4) /* EINTR */;
+  }
+  if (cmd == 1 || cmd == 2 || cmd == 3 || cmd == 4 /* WAKE/FD/WAKE_BITSET/FS */)
+    return 0;
+  return fail(38); /* ENOSYS para ops nao emuladas */
 }
 long hook_tgkill(int tgid, int tid, int sig) { return RET(kill(tid, sig)); }
 long hook_kill(int pid, int sig) { return RET(kill(pid, sig)); }
@@ -1116,11 +1140,61 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   }
   return fail(2);
 }
-long hook_clone(void) {
-  uintptr_t host_tp = enter_host_tls();
+/* Estado por thread do CONVIDADO (as threads host sao pthreads reais). */
+__thread int g_in_guest_thread;
+__thread int *g_clear_child_tid;
+
+typedef struct {
+  void *stack;
+  uint64_t tls;
+  uint64_t regs[31]; /* x1..x30 + entry */
+  int *ctid;
+  unsigned long flags;
+} thread_start_t;
+
+static void *thread_starter(void *arg) {
+  thread_start_t t = *(thread_start_t *)arg;
+  free(arg);
+  g_in_guest_thread = 1;
+  if ((t.flags & 0x1000000UL) && t.ctid) /* CLONE_PARENT_SETTID */
+    *t.ctid = (int)(uintptr_t)pthread_self();
+  if ((t.flags & 0x200000UL) && t.ctid) /* CLONE_CHILD_SETTID */
+    *t.ctid = (int)(uintptr_t)pthread_self();
+  if (t.flags & 0x100000UL) /* CLONE_CHILD_CLEARTID */
+    g_clear_child_tid = t.ctid;
+  run_guest_thread(t.stack, t.tls, t.regs);
+  return NULL; /* nao deve acontecer */
+}
+
+long hook_clone(unsigned long flags, void *stack, int *ptid, int *ctid,
+                unsigned long tls) {
+  if ((flags & 0x100UL) && (flags & 0x10000UL)) {
+    /* CLONE_VM|CLONE_THREAD: thread real, com stack e TLS do convidado */
+    thread_start_t *t = calloc(1, sizeof(*t));
+    t->stack = stack;
+    t->tls = (flags & 0x80000UL) ? tls : 0;
+    t->ctid = ctid;
+    t->flags = flags;
+    /* estado dos registos no svc: guardado pelo trampoline */
+    {
+      uint64_t *sa = (uint64_t *)((char *)jit_stack_top - 0x300);
+      t->regs[0] = sa[256 / 8]; /* x1 */
+      for (int i = 2; i <= 27; i++)
+        t->regs[i - 1] = sa[(272 + (i - 2) * 8) / 8];
+      t->regs[27] = sa[480 / 8]; /* x28 */
+      t->regs[28] = sa[488 / 8]; /* x29 */
+      t->regs[29] = sa[496 / 8]; /* x30 */
+      t->regs[30] = (uint64_t)guest_lr();
+    }
+    pthread_t th;
+    int e = pthread_create(&th, NULL, thread_starter, t);
+    if (e) { free(t); return fail(11); }
+    if ((flags & 0x1000000UL) && ptid) *ptid = (int)(uintptr_t)th;
+    return (long)(uintptr_t)th;
+  }
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   pid_t p = fork();
   if (p == 0) EOM_WRITE_TP(g_guest_tp);
-  else leave_host_tls(host_tp);
   return p == -1 ? RET(p) : (long)p;
 }
 /* O convidado fala Linux: AF_INET6 e 10; no Darwin e 30. */
@@ -2355,19 +2429,20 @@ long hook_munmap_g(void *addr, size_t len) {
 }
 
 long hook_mprotect_g(void *addr, size_t len, int prot) {
-  /* macOS não permite mprotect de sub-ranges de um mapeamento anónimo;
-   * toda a memória do convidado já é RW+X, então a operação é um no-op. */
-  (void)addr; (void)len; (void)prot;
-  return 0;
-#if 0
+  /* Semantica real do kernel: reservas PROT_NONE passam a acessiveis
+   * quando o convidado faz mprotect. Os bits de protecao do Linux
+   * (R=1,W=2,X=4) coincidem com os do Darwin. */
   uintptr_t a = (uintptr_t)addr;
-  size_t aligned_len = (len + (a & 0xfff) + 0xfff) & ~((size_t)0xfff);
-  void *aligned = (void *)(a & ~((uintptr_t)0xfff));
+  if (!len)
+    return 0;
+  uintptr_t al = a & ~0xfffULL;
+  uint64_t ae = (a + len + 0xfff) & ~0xfffULL;
+  if (ae <= al)
+    return fail(22);
+  int r = mprotect((void *)al, (size_t)(ae - al), prot);
   if (elf_debug())
-    fprintf(stderr, "[DBG] mprotect(%p,%#zx,%x) -> %p,%#zx\n", addr, len, prot,
-            aligned, aligned_len);
-  return RET(mprotect(aligned, aligned_len, prot));
-#endif
+    fprintf(stderr, "[DBG] mprotect(%p,%#zx,%x) -> %d\n", addr, len, prot, r);
+  return r == 0 ? 0 : RET(r);
 }
 
 void *hook_brk_g(void *addr) {

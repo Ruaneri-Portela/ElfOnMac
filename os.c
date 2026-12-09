@@ -8,6 +8,7 @@
 #define _DARWIN_C_SOURCE
 
 #include "elfonmac.h"
+#include <pthread.h>
 #include "linuxfs.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -444,7 +445,19 @@ int os_fcntl(long fd, long cmd, long arg) {
 
 long os_getpid(void) { return (long)getpid(); }
 
-void os_exit(int code) { _exit(code); }
+extern __thread int g_in_guest_thread;
+extern __thread int *g_clear_child_tid;
+void os_exit(int code) {
+  if (g_in_guest_thread) {
+    /* saida de thread (syscall exit, nao exit_group) */
+    if (g_clear_child_tid) {
+      *g_clear_child_tid = 0;
+      __sync_synchronize();
+    }
+    pthread_exit((void *)(long)code);
+  }
+  _exit(code);
+}
 
 int os_fstat(long fd, long buf) {
   struct stat st;

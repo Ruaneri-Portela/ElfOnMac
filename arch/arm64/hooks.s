@@ -92,6 +92,43 @@ _hook_exit:
     bl _os_exit
     udf #0
 
+/* Inicio de uma thread do convidado:
+ *   x0 = topo da stack do convidado, x1 = TLS (0 = manter),
+ *   x2 = array {x1..x30, entry} do estado no clone.
+ * x16/x17 sao scratch pela ABI: perdem-se na entrada da thread. */
+.global _run_guest_thread
+_run_guest_thread:
+    mov     sp, x0
+    cbz     x1, 1f
+    msr     tpidr_el0, x1
+1:
+    str     x2, [sp, #-16]!          // base do array na stack
+    mov     x17, x2
+    ldp     x1, x2, [x17], #16       // x1,x2
+    add     x17, x17, #8            // salta x3
+    ldp     x4, x5, [x17], #16
+    ldp     x6, x7, [x17], #16
+    ldp     x8, x9, [x17], #16
+    add     x17, x17, #8            // salta x10
+    ldp     x11, x12, [x17], #16
+    ldp     x13, x14, [x17], #16
+    ldr     x15, [x17], #8
+    add     x17, x17, #16           // salta x16,x17
+    ldp     x18, x19, [x17], #16
+    ldp     x20, x21, [x17], #16
+    ldp     x22, x23, [x17], #16
+    ldp     x24, x25, [x17], #16
+    ldp     x26, x27, [x17], #16
+    ldp     x28, x29, [x17], #16
+    ldr     x30, [x17], #8
+    ldr     x16, [x17]              // entry
+    ldr     x17, [sp], #16          // base
+    ldr     x3, [x17, #16]          // x3
+    ldr     x10, [x17, #72]         // x10
+    ldr     x17, [x17, #128]        // x17
+    mov     x0, xzr
+    br      x16
+
 _hook_mmap:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -243,11 +280,7 @@ _trampoline_undefined_syscall_patch_function:
     movk    x16, #0, lsl #48
     blr     x16                         // chama handler
 _trampoline_undefined_syscall_patch_exit_tp:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x16, [x17]                   // ultimo TP do convidado validado
+    ldr     x16, [sp, #512]              // TP do convidado desta thread
     msr     tpidr_el0, x16
 
     // restaura flags e registradores (exceto x0)
@@ -380,11 +413,7 @@ _trampoline_defined_syscall_patch_point_handler:
     movk    x16, #0, lsl #48
     blr     x16
 _trampoline_defined_syscall_patch_exit_tp:
-    movz    x17, #0
-    movk    x17, #0, lsl #16
-    movk    x17, #0, lsl #32
-    movk    x17, #0, lsl #48
-    ldr     x16, [x17]                   // ultimo TP do convidado validado
+    ldr     x16, [sp, #512]              // TP do convidado desta thread
     msr     tpidr_el0, x16
 
     ldr     x9, [sp, #504]
