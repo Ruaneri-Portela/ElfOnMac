@@ -1,0 +1,295 @@
+# ElfOnMac
+
+[English](README.md) · **Português (BR)**
+
+Carrega e executa **binários ELF64 Linux no macOS sem VM e sem recompilar o
+convidado**. O binário roda nativamente na CPU do host; apenas os pontos de
+`syscall`/`svc` são reescritos por uma pequena camada JIT que troca o
+contexto entre a ABI Linux do convidado e a ABI macOS do host, traduz a
+syscall e retorna ao convidado.
+
+Este documento é o espelho em português de `README.md`.
+
+| Host (macOS) | Convidado (ELF64 Linux) | Estado |
+|---|---|---|
+| Apple Silicon (`arm64`) | AArch64 / ARM64 | Desenvolvimento ativo; BusyBox verificado (abaixo) |
+| Intel (`x86_64`) | x86-64 | Verificado com BusyBox real e convidados X11/GL |
+
+Convidados de outra arquitetura **não** são suportados — não há emulação
+de CPU.
+
+```
+ ./ElfOnMac busybox.elf echo hello        ./ElfOnMac busybox-linux-x64 echo hello
+        │  (Mach-O arm64)                          │  (Mach-O x86-64)
+        ▼                                          ▼
+   dispatcher main.c ── não ELF ──► execv() /bin/... (dyld, macOS nativo)
+        │ ELF
+        ▼
+   loader ELF ── PT_LOAD, bias, relocações, stack/TLS do convidado
+        │
+        ▼
+   trampolines JIT ── cada svc #0 / syscall → trampoline por ponto
+        │              salva registradores, troca para stack+TLS do host,
+        │              chama o hook Linux→macOS, restaura e retoma
+        ▼
+   linux_syscalls.c / os.c ── tradução de syscalls, flags, errno, structs
+        ├─ linuxfs.c  /proc, /sys, /dev virtuais
+        ├─ threading  clone/futex/mutex/condvar sobre pthreads
+        └─ elf/dynload.c + modules/  shims .so (libX11, libGL) p/ convidados dinâmicos
+```
+
+Veja também: [Arquitetura](docs/ARQUITETURA.md) ·
+[Checklist de startup de processo](PROCESS_STARTUP.pt-BR.md) ·
+[Carregamento ELF (estático e dinâmico)](elf/README.pt-BR.md) ·
+[Guia para agentes e colaboradores](AGENTS.md)
+
+## Build
+
+Requisitos: macOS com as ferramentas de linha de comando do Xcode
+(`clang`, `cmake`).
+
+```sh
+cmake -S . -B build
+cmake --build build -j4
+```
+
+Requisitos por arquitetura:
+
+- **Headers/biblioteca X11 (os dois hosts):** na prática obrigatórios
+  para compilar `opengl.c` — instale `libx11` (Homebrew:
+  `brew install libx11`; MacPorts: `sudo port install xorg-libX11`).
+  Sem headers X11 reais o CMake para com erro explícito em vez de pegar
+  silenciosamente o stub do Tk.framework do SDK.
+- **Host arm64:** nada além do acima para o loader em si. O build também
+  linka o framework OpenGL do macOS.
+- **Host x86-64:** Capstone é obrigatório (já em `/opt/local` via
+  MacPorts):
+
+  ```sh
+  sudo port install capstone
+  ```
+
+  Sem ele o CMake para com `Capstone nao encontrado`.
+
+Após o link, `fixlibs.sh` reescreve os install names das dylibs do bundle
+para `@loader_path/lib`, então basta copiar a pasta `build/` para outro
+Mac da mesma arquitetura.
+
+### Bundle portátil (Macs Intel)
+
+```sh
+sh bundle.sh dist    # builda build/, copia ElfOnMac + todas as dylibs para dist/lib
+./dist/ElfOnMac ./busybox.elf echo OK
+```
+
+> O `bundle.sh` lista hoje os caminhos de dylibs do MacPorts usados no
+> Intel (`/opt/local/lib`, LLVM em `/opt/local/libexec`) e rebuilda em
+> `build/`; ajuste os caminhos em setups Apple Silicon/Homebrew.
+
+## Execução
+
+O `ElfOnMac` é um dispatcher: se `argv[1]` for um binário ELF, ele é
+carregado como convidado Linux; caso contrário a invocação é repassada ao
+loader do macOS (`execv`), podendo ser usado como lançador transparente.
+
+```sh
+# Convidado ARM64 (BusyBox AArch64 do Alpine, na raiz do repo)
+./build/ElfOnMac ./busybox.elf echo hello-from-busybox
+./build/ElfOnMac ./busybox.elf uname -a
+./build/ElfOnMac ./busybox.elf sh -c 'echo abc | tr a-z A-Z'   # ABC
+printf 'echo OI\nexit\n' | ./build/ElfOnMac ./busybox.elf sh   # shell (quase) interativo
+
+# Convidado x86-64 (builde primeiro, veja Testes abaixo)
+./build/ElfOnMac tests/linux_amd64/busybox-linux-x64 echo hello
+./build/ElfOnMac /bin/echo despachado-ao-dyld                  # Mach-O → macOS
+```
+
+Os logs informativos são **desligados por padrão**. Chaves úteis:
+
+| Variável | Efeito |
+|---|---|
+| `ELFONMAC_VERBOSE=1` | progresso do loader/JIT, syscalls não mapeadas |
+| `ELFONMAC_DEBUG=1` | rastros de depuração por syscall e subsistema |
+| `ELFONMAC_LIB_PATH=<dir>` | onde `elf/dynload.c` procura os shims `.so` do convidado (padrão `/tmp/elfonmac_lib`) |
+| `EOM_NO_PTR_RECOVER=1` | desliga os fixups de recuperação de ponteiros do crash handler em `main.c` |
+| `EOM_NO_BRIDGE=1` | desliga a ponte de sinais do convidado (`linux_syscalls.c`) |
+
+## Como funciona
+
+### Loader (`main.c`, `elf/dynload.c`)
+
+- Lê os headers ELF64, mapeia os segmentos `PT_LOAD` com um bias de
+  carga (o macOS não mapeia os endereços baixos fixos de convidados
+  `ET_EXEC` não-PIE, então a imagem é relocalizada e ponteiros absolutos
+  são recuperados quando possível), zera o BSS, aplica `PROT_*` a partir
+  de `p_flags` e aplica relocações `R_*_RELATIVE`, `IRELATIVE`,
+  `GLOB_DAT`/`JUMP_SLOT` e `R_*_64`.
+- Para convidados em linkagem dinâmica, `elf/dynload.c` carrega as
+  bibliotecas `DT_NEEDED` de `ELFONMAC_LIB_PATH`, resolve símbolos para
+  os módulos shim em `modules/` (`libX11.so.6`, `libGL.so.1`) e também
+  faz patch dos pontos de syscall deles. Userlands dinâmicos
+  (`ld.so`/glibc) e um `chroot` emulado são suportados no ARM64.
+- Monta a stack inicial do convidado (`argc`/`argv`/`envp`/`auxv`,
+  alinhada a 16 bytes) exatamente como a ABI Linux espera; veja
+  [PROCESS_STARTUP.pt-BR.md](PROCESS_STARTUP.pt-BR.md).
+- Instala um crash handler que despeja todos os registradores do
+  convidado com anotação módulo+offset e tenta recuperações (ponteiros
+  absolutos não relocalizados, falhas de TLS com TP-lixo) antes de desistir.
+
+### Trampolines JIT de syscall
+
+| | x86-64 (`arch/amd64/syscall.c`) | ARM64 (`arch/arm64/syscall.c`, `arch/arm64/hooks.s`) |
+|---|---|---|
+| Instrução do convidado | `syscall` (`0F 05`) | `svc #0` |
+| Patch | `E9 rel32 → trampoline` direto quando a cauda sobrescrita é segura; senão `CC 90` (`int3`) + redirecionamento via `SIGTRAP` | branch (`B`) para um slot por ponto numa região JIT (`MAP_JIT` + `pthread_jit_write_protect`) |
+| Trampoline | gerada como bytes em C; salva 16 GPRs + RFLAGS + RSP do convidado, troca para a stack de hook do host por thread, chama o hook C, restaura tudo exceto RAX e retoma na stack do convidado | assembly em `hooks.s`; monta a save frame na stack do convidado e a copia para a fatia de stack JIT (1 MiB) da thread host chamadora (storage específico de pthread via `eom_jit_stack_top()`; um cursor em `top-16` torna o aninhamento seguro), troca `TPIDR_EL0` host↔convidado, passa o PC de retorno (`svc+4`) e o ponteiro da frame ao `clone` |
+| TLS | `arch_prctl(ARCH_SET_FS)` → FS do convidado; fixups de imediatos absolutos para binários não-PIE (varredura de bytes validada com Capstone, cacheada em `/tmp/elfonmac_imm_*`) | `TPIDR_EL0` por thread convidada (`g_thread_guest_tp_good`), com caminho de recuperação no fault handler quando o código convidado observa TP com lixo do host |
+
+### Tradução de syscalls (`linux_syscalls.c`, `os.c`)
+
+Cerca de **147 syscalls AArch64** e **121 x86-64** são mapeadas para
+equivalentes do macOS (`get_syscall_function()` em cada
+`arch/*/syscall.c`), cobrindo arquivos, memória
+(`mmap`/`mprotect`/`munmap`/`brk` com tradução de flags Linux), processos,
+sinais, sockets (incluindo `sendmmsg` e tradução de família AF_INET6),
+`ioctl` (incluindo a neutralização de termios/job control para o shell
+convidado não roubar o foreground do terminal) e futexes sobre
+`__ulock_*` do Darwin no ARM64. Ponteiros, `errno`,
+`struct stat`/`statfs`/`dirent64`/`utsname`/`sigaction` e famílias de
+endereço de socket são traduzidos na fronteira; syscalls não mapeadas
+retornam `-ENOSYS` e são reportadas com `ELFONMAC_VERBOSE=1`.
+
+### Filesystem Linux virtual (`linuxfs.c`)
+
+Caminhos que não existem no macOS são respondidos sinteticamente:
+`/proc/cpuinfo`, `meminfo`, `version`, `osrelease`, `uptime`, `loadavg`,
+`stat`, `mounts`, `partitions`, `/proc/self/{cmdline,environ,status,stat,
+maps,exe,fd}`, `/proc/<pid>/…` e `/proc/<pid>/task/<tid>/…` (para o
+`ps`/`top` do BusyBox funcionar), `/sys/devices/system/cpu/online`,
+`/sys/kernel` e traduções de dispositivos (`/dev/pts/N → /dev/ttys000`,
+`sdX → diskN`, `loopN → diskN`, `console`).
+
+### Threads (`threading.c`, `linux_syscalls.c`)
+
+O `clone` com `CLONE_VM|CLONE_THREAD` cria um pthread host real que
+reentra no convidado com a stack, o TLS e o estado de registradores
+pedidos em `svc+4` (para wrappers de `clone`) com `rax/x0 = 0`; cada
+thread convidada tem tids virtuais (`gettid`) e semântica
+`CLONE_CHILD_CLEARTID` na saída. O `futex` (WAIT/WAKE/REQUEUE e variantes
+`_PRIVATE`/`_BITSET`) usa buckets de mutex/cond de pthread em
+`threading.c` no x86-64 e `__ulock_wait`/`__ulock_wake` reais do Darwin no
+ARM64; `exit` termina só a thread, `exit_group` termina o processo.
+
+### Shims gráficos (`modules/`, `opengl.c`, `glsw.c`)
+
+As `libX11.so.6`/`libGL.so.1` do convidado são fornecidas por
+`modules/x11shim.c` (Xlib mínima sobre o protocolo X11 cru) e
+`modules/glshim.c` (GL/GLX → módulo OpenGL do host). O lado host
+(`opengl.c`, framework OpenGL/CGL do macOS) é apresentado via XQuartz;
+como o XQuartz/Metal não cria um drawable GLX estável a partir de um
+segundo processo, `glsw.c` contém também um rasterizador de software
+dirigido diretamente pelas chamadas GL do convidado. Veja os scripts de
+glxgears em `tests/linux_amd64/`.
+
+## Comportamento verificado
+
+- **BusyBox ARM64** (`busybox.elf`, Alpine `busybox-static` 1.36.1):
+  `echo`, `printf`, `true`/`false`, `pwd`, `uname`, `date`, `cat`, `head`,
+  `sort`, `uniq`, `grep`, `sed`, `awk`, `wc`, `ls`, `mkdir`/`rmdir`,
+  `touch`, `cp`, `mv`, `rm`, `stat`, `readlink`, `du`, `chmod`, `ln`, `dd`,
+  `base64`, `md5sum`, `sha256sum`, `strings`, `sleep`, `sync`, `which`,
+  `free`, `whoami`, `id` (credenciais virtuais com estado), builtins do
+  `sh` e pipelines. Para rodar applets:
+  `./build/ElfOnMac ./busybox.elf --list` (305 applets).
+- **BusyBox x86-64** (`tests/linux_amd64/busybox-linux-x64`, musl, buildado
+  com `zig cc`): o sweep completo de applets passa —
+  `sh tests/linux_amd64/sweep.sh` reporta `OK=401 FAIL=0` (cada applet
+  executado com `--help`). Além disso, `ping -c 1` real (precisa `sudo`
+  para o raw socket; o Darwin entrega só o primeiro echo) e `traceroute`
+  (via o helper nativo do macOS em `nethelper.c`, pois o Darwin recusa os
+  raw sockets de TTL baixo do convidado).
+- **Convidados X11/GL** (x86-64): janela X11 em protocolo cru
+  (`tests/linux_amd64/x11_window.c`), widgets e `glxgears` renderizando
+  frames GL reais sob o XQuartz em `:0` (hashes de frames diferentes entre
+  capturas confirmam a animação).
+
+## Estrutura do repositório
+
+```
+main.c                 dispatcher + loader ELF64 + crash handler
+elfonmac.h             interface compartilhada loader/arch/linuxfs
+linux_syscalls.c       hooks de syscall Linux (o grosso da tradução)
+os.c                   implementações de syscall do lado host (ABI macOS)
+linuxfs.c/.h           filesystem virtual /proc, /sys, /dev
+threading.c/.h         futex/mutex/condvar sobre pthreads
+netlink.c nethelper.c dumphelper.c   netlink, helper ping/traceroute, helper hexdump
+opengl.c/.h glsw.c       OpenGL do host (CGL) + rasterizador de software
+elf/dynload.c/.h       loader dinâmico / conector de símbolos   (elf/README.pt-BR.md)
+modules/               shims libX11/libGL do convidado          (modules/build.sh)
+arch/amd64/syscall.c   JIT x86-64 (trampolines geradas em bytes, Capstone)
+arch/arm64/syscall.c   JIT AArch64 (slots por ponto)
+arch/arm64/hooks.s     assembly das trampolines AArch64
+tests/linux_amd64/     fontes de teste do convidado + scripts de cross-build/run
+tests/linux_arm64/     fontes de teste do convidado (test.c, hello.elf)
+tests/threading_test.c teste unitário de host para threading.c
+docs/ARQUITETURA.md    diagrama de arquitetura (PT-BR) · docs/ARCHITECTURE.md (EN)
+PROCESS_STARTUP.pt-BR.md  checklist de startup de processo
+bundle.sh fixlibs.sh   bundle portátil + reescrita de install names
+```
+
+## Testes
+
+```sh
+# teste unitário de threading do lado host (roda no macOS, exercita threading.c)
+clang -I. -o /tmp/threading_test tests/threading_test.c threading.c -lpthread && /tmp/threading_test
+
+# convidados x86-64 (precisa zig cc p/ x86_64-linux-musl; veja AGENTS.md)
+cd tests/linux_amd64 && sh build.sh                 # test_amd64.elf
+cd ../.. && ./build/ElfOnMac tests/linux_amd64/test_amd64.elf
+
+sh tests/linux_amd64/build_busybox.sh                # busybox-linux-x64
+sh tests/linux_amd64/run_busybox.sh echo hello-from-busybox
+sh tests/linux_amd64/sweep.sh                        # 401 applets (--help)
+
+# convidados de thread/futex
+clang -target x86_64-linux-musl -nostdlib -static -O2 -fno-sanitize=all \
+  -o /tmp/thread_sync tests/linux_amd64/thread_sync.c
+./build/ElfOnMac /tmp/thread_sync                    # THREAD-OK / SYNC-OK
+```
+
+Sempre envolva execuções do convidado em `timeout` durante o
+desenvolvimento — um convidado com falha pode girar no caminho de
+recuperação:
+
+```sh
+timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
+```
+
+## Limitações conhecidas
+
+- Apenas mesma arquitetura; sem emulação de CPU e sem convidados 32-bit.
+- O macOS ≥ 26 recusa `MAP_FIXED` nos endereços absolutos baixos de
+  binários `ET_EXEC` x86-64 não-PIE — prefira convidados PIE/`ET_DYN`
+  nessa arquitetura; convidados `ET_EXEC` ARM64 são carregados com bias
+  mais fixups de recuperação de ponteiros, o que é *best-effort*.
+- A região JIT do x86-64 é RWX; nenhuma das arquiteturas funciona sob o
+  hardened runtime como está.
+- ARM64: o parsing de `ps`/`df <mount>` do `/proc` virtual pode falhar
+  graciosamente em vez de crashar; binários externos não-BusyBox dependem
+  do suporte a loader dinâmico/chroot descrito acima. No momento da
+  escrita, `tests/linux_arm64/hello.elf` falha no caminho de recuperação
+  do loader — trate-o como fixture conhecida-quebrada, não como sinal de
+  regressão; use `busybox.elf` para smoke tests.
+- `bundle.sh` e os scripts `tests/linux_amd64/*.sh` fixam caminhos do
+  MacPorts (`/opt/local`, localização do `zig`) da máquina de
+  desenvolvimento.
+
+## Mapa da documentação
+
+| Documento | Conteúdo |
+|---|---|
+| [docs/ARQUITETURA.md](docs/ARQUITETURA.md) / [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | diagrama de arquitetura e camadas (PT-BR / EN) |
+| [PROCESS_STARTUP.pt-BR.md](PROCESS_STARTUP.pt-BR.md) / [PROCESS_STARTUP.md](PROCESS_STARTUP.md) | checklist de startup de processo |
+| [elf/README.pt-BR.md](elf/README.pt-BR.md) / [elf/README.md](elf/README.md) | carregamento ELF estático e dinâmico |
+| [README-ElfOnMac.md](README-ElfOnMac.md) | notas legadas só-ARM64 (incorporadas a este README) |
+| [AGENTS.md](AGENTS.md) | guia para agentes de IA e colaboradores |

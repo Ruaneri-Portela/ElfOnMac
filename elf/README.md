@@ -1,41 +1,55 @@
-# Carregamento ELF (estático e dinâmico)
+# ELF loading (static & dynamic)
 
-Esta pasta concentra o código relacionado a **abrir binários ELF**, sejam
-executáveis estáticos ou dinâmicos.
+[Português (BR)](README.pt-BR.md)
+
+This folder holds the code for **opening ELF binaries**, whether statically
+or dynamically linked. The main loader itself lives in `../main.c`; this
+folder contains the dynamic-loading pieces.
 
 ## `dynload.c` / `dynload.h`
 
-Loader dinâmico mínimo usado para carregar os **módulos shim** do ElfOnMac:
+A minimal dynamic loader used to load ElfOnMac's own **shim modules** into
+a guest:
 
-- lê `PT_DYNAMIC` e `DT_NEEDED` do convidado;
-- carrega cada `.so` da pasta apontada por `ELFONMAC_LIB_PATH`
-  (padrão: `/tmp/elfonmac_lib`);
-- mapeia `PT_LOAD` de `ET_DYN`, aplica relocações `R_X86_64_RELATIVE`,
-  `GLOB_DAT`, `JUMP_SLOT` e `R_X86_64_64`;
-- `elf_dyn_resolve()` é o **conector de linkagem**: quando o convidado pede um
-  símbolo (por exemplo `glClear` ou `XOpenDisplay`), ele é resolvido para a
-  implementação no módulo correspondente;
-- chama `arch_patch_module()` para transformar os `syscall` dos módulos em
-  trampolines JIT (os shims usam syscalls do Linux).
+- reads `PT_DYNAMIC` and `DT_NEEDED` from the guest;
+- loads each `.so` from the directory pointed to by `ELFONMAC_LIB_PATH`
+  (default: `/tmp/elfonmac_lib`);
+- maps `PT_LOAD` of `ET_DYN`, applies `R_X86_64_RELATIVE`, `GLOB_DAT`,
+  `JUMP_SLOT` and `R_X86_64_64` relocations;
+- `elf_dyn_resolve()` is the **linkage connector**: when the guest asks
+  for a symbol (e.g. `glClear` or `XOpenDisplay`), it is resolved to the
+  implementation in the corresponding module;
+- calls `arch_patch_module()` to turn the modules' `syscall` sites into
+  JIT trampolines (the shims themselves use Linux syscalls).
 
-### Módulos (`../modules/`)
+### Modules (`../modules/`)
 
-| Arquivo | Biblioteca | Função |
+| File | Library | Role |
 |---|---|---|
-| `modules/x11shim.c` | `libX11.so.6` | Xlib mínima sobre protocolo X11 cru |
-| `modules/glshim.c` | `libGL.so.1` | GL/GLX → módulo OpenGL do host (`opengl.c`) |
+| `modules/x11shim.c` | `libX11.so.6` | minimal Xlib over the raw X11 protocol |
+| `modules/glshim.c` | `libGL.so.1` | GL/GLX → host OpenGL module (`opengl.c`) |
 
-OOpenGL do host fica em `../opengl.c` e usa o OpenGL.framework do macOS
-(contexto CGL) com apresentação via `XPutImage` no XQuartz.
+The host OpenGL lives in `../opengl.c` and uses the macOS
+OpenGL.framework (CGL context) presented via `XPutImage` on XQuartz; see
+also the software rasterizer in `../glsw.c`.
 
-## Fluxo
+## Flow
 
 ```
-main.c  → lê ELF, mapeia PT_LOAD, aplica bias
-        → elf/dynload.c carrega libGL.so.1 e libX11.so.6 (DT_NEEDED)
-        → conector resolve símbolos GL/X para os shims
-        → syscall 0x1000 encaminha GL ao módulo OpenGL do host
-        → arch_enter() entra no entry point
+main.c  → reads the ELF, maps PT_LOAD, applies the bias
+        → elf/dynload.c loads libGL.so.1 and libX11.so.6 (DT_NEEDED)
+        → connector resolves GL/X symbols to the shims
+        → syscall 0x1000 forwards GL to the host OpenGL module
+        → arch_enter() jumps to the guest entry point
 ```
 
-Build dos módulos: `sh modules/build.sh`.
+Build the modules with: `sh modules/build.sh`
+(output goes to `${ELFONMAC_LIB_PATH:-/tmp/elfonmac_lib}`).
+
+## Static guests
+
+Statically linked guests (the common case today — e.g. the musl BusyBox
+binaries) skip `dynload.c` entirely: `main.c` maps their `PT_LOAD`
+segments, applies relocations, patches the syscall sites via
+`arch_patch_segment()`, and enters the guest. See
+[`../PROCESS_STARTUP.md`](../PROCESS_STARTUP.md) for the full checklist.

@@ -42,7 +42,18 @@ target_compile_options(ElfOnMac PRIVATE
 target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} /opt/local/include)
 
 # Modulo OpenGL: shim para o OpenGL.framework do macOS + X11 (XQuartz).
-find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/X11/include)
+# NO_DEFAULT_PATH primeiro: sem ele o find_path casa o stub X11/Xlib.h do
+# Tk.framework do SDK (sem XOpenDisplay) antes dos prefixes reais.
+find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /opt/X11/include /usr/X11/include NO_DEFAULT_PATH)
+if(NOT X11_INCLUDE_DIR)
+  find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/X11/include)
+endif()
+if(X11_INCLUDE_DIR)
+  file(STRINGS ${X11_INCLUDE_DIR}/X11/Xlib.h _elfonmac_xlib_content REGEX "XOpenDisplay")
+  if(NOT _elfonmac_xlib_content)
+    message(FATAL_ERROR "X11 headers invalidos em ${X11_INCLUDE_DIR} (Xlib.h sem XOpenDisplay; stub do Tk.framework?). Instale libX11: brew install libx11  ou  sudo port install xorg-libX11")
+  endif()
+endif()
 find_library(X11_LIBRARY X11 PATHS /opt/local/lib /opt/homebrew/lib /usr/X11/lib)
 if(X11_INCLUDE_DIR)
   target_include_directories(ElfOnMac PRIVATE ${X11_INCLUDE_DIR})
