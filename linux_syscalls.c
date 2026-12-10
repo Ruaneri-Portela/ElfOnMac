@@ -2764,8 +2764,16 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
     int af = (mf & ~MAP_SHARED) | MAP_ANON;
     void *r = mmap(addr, len, PROT_READ | PROT_WRITE, af, -1, 0);
     if (r != MAP_FAILED) {
-      ssize_t got = pread(fd, r, len, off);
-      (void)got;
+      /* Loop: a single pread may return short (signal/EOF tail), which
+       * would silently zero the tail of large segments (mode tables,
+       * list sentinels in .data/.rodata). */
+      size_t done = 0;
+      while (done < len) {
+        ssize_t n = pread(fd, (uint8_t *)r + done, len - done, off + done);
+        if (n <= 0)
+          break;
+        done += (size_t)n;
+      }
       /* patch dos svc do modulo carregado (libc, ld.so, ...) enquanto
        * a pagina ainda e gravavel */
       Elf64_Ehdr ieh;
