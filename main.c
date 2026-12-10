@@ -1445,7 +1445,11 @@ int main(int argc, const char **argv) {
                   sym_ptr = 1;
               }
             }
-            if (!ptr_section && !sym_ptr && !arch_is_exec_addr(v)) {
+            /* .data de ET_EXEC: qwords na faixa da imagem sao ponteiros
+             * absolutos inicializados pelo linker (tabelas de strings/
+             * keywords/funcoes); slots DT_RELA ja foram excluidos acima. */
+            int data_all = !strcmp(name, ".data") && !getenv("EOM_NO_SCAN_DATA_ALL");
+            if (!ptr_section && !sym_ptr && !data_all && !arch_is_exec_addr(v)) {
               /* Ponteiro em secao gravavel para objeto em .bss (variavel
                * global estatica nao exportada): biasar apenas alvos
                * NOBITS, nao qualquer valor na faixa da imagem. */
