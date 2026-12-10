@@ -109,7 +109,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           int fixed = -1;
           uint64_t nv = 0;
           /* (a) mrs-fed base register */
-          for (int k = 1; k <= 6 && fixed < 0; k++) {
+          for (int k = 1; k <= 64 && fixed < 0; k++) {
             uint32_t ins = 0;
             memcpy(&ins, (void *)(uintptr_t)(pc - 4 * k), sizeof(ins));
             if ((ins & 0xFFFFFFE0u) != 0xD53BD040u)
@@ -194,7 +194,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                * without re-faulting (this is the ET_EXEC-at-bias missing
                * relocation case the loader scan cannot cover safely). */
               int sticky = 0;
-              for (int k = 1; k <= 8 && !sticky; k++) {
+              for (int k = 1; k <= 12 && !sticky; k++) {
                 uint32_t ins = 0;
                 memcpy(&ins, (void *)(uintptr_t)(pc - 4 * k), sizeof(ins));
                 if ((ins & 0xFFC00000u) != 0xF9400000u)
