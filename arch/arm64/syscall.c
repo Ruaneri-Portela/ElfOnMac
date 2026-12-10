@@ -120,9 +120,28 @@ static void init_jit_region(size_t size) {
     size = JIT_REGION_SIZE;
   size = (size + pagesize - 1) & ~(pagesize - 1);
 
-  // MAP_JIT obrigatório para Hardened Runtime
-  jit_region = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  // MAP_JIT obrigatório para Hardened Runtime. Tenta ancorar logo apos o
+  // fim da imagem do convidado: os B dos patchpoints alcancam +-128MB, e um
+  // mmap(NULL) longe da imagem fazia patch_to_b abortar (delta > 128MB).
+  jit_region = MAP_FAILED;
+  if (img_vmax) {
+    uintptr_t img_end = (uintptr_t)(img_vmax + (uint64_t)img_bias);
+    for (int t = 0; t < 64 && jit_region == MAP_FAILED; t++) {
+      void *cand = (void *)(img_end + 0x10000 + (uintptr_t)t * 0x400000);
+      void *m = mmap(cand, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+      if (m == MAP_FAILED)
+        continue;
+      int64_t dd = (int64_t)(uintptr_t)m - (int64_t)img_end;
+      if (dd > -0x6400000 && dd < 0x6400000)
+        jit_region = m;
+      else
+        munmap(m, size);
+    }
+  }
+  if (jit_region == MAP_FAILED)
+    jit_region = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (jit_region == MAP_FAILED) {
     perror("mmap jit");
     abort();
@@ -770,20 +789,33 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       int64_t d = (int64_t)(uintptr_t)p - (int64_t)(uintptr_t)jit_region;
       if (d > 0x6000000 || d < -0x6000000) {
         void *near = NULL;
-        for (int t = 0; t < 64 && !near; t++) {
-          void *cand = (uint8_t *)p + 0x10000 + (int64_t)t * 0x400000;
-          if (t & 1)
-            cand = (uint8_t *)p - 0x410000 - (int64_t)(t / 2) * 0x400000;
-          void *m = mmap(cand, 4ULL * 1024 * 1024,
-                         PROT_READ | PROT_WRITE | PROT_EXEC,
-                         MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-          if (m == MAP_FAILED)
+        /* Ancora no fim da imagem (nao no site): logo apos a imagem ha o
+         * arena de 512MB do convidado, que frustra hints relativos ao site.
+         * Reserva-se primeiro uma janela PROT_NONE de 256MB perto da
+         * imagem (o kernel honra o hint de reserva) e mapeia-se a regiao
+         * JIT com MAP_FIXED dentro dela: hints diretos de MAP_JIT eram
+         * ignorados sempre que o endereco estava ocupado, e o patch_to_b
+         * abortava o loader (delta > 128MB). */
+        uintptr_t img_end = (uintptr_t)(img_vmax + (uint64_t)img_bias);
+        for (int t = 0; t < 16 && !near; t++) {
+          void *hint = (void *)(img_end + 0x10000 + (uintptr_t)t * 0x400000);
+          void *res = mmap(hint, 256ULL * 1024 * 1024, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0);
+          if (res == MAP_FAILED)
             continue;
-          int64_t dd = (int64_t)(uintptr_t)m - (int64_t)(uintptr_t)p;
-          if (dd > -0x6400000 && dd < 0x6400000)
-            near = m;
-          else
-            munmap(m, 4ULL * 1024 * 1024);
+          int64_t dr = (int64_t)(uintptr_t)res - (int64_t)img_end;
+          if (dr < -0x6000000 || dr > 0x6000000) {
+            munmap(res, 256ULL * 1024 * 1024);
+            continue;
+          }
+          void *m = mmap((uint8_t *)res + 0x10000, 4ULL * 1024 * 1024,
+                         PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
+          if (m == MAP_FAILED) {
+            munmap(res, 256ULL * 1024 * 1024);
+            continue;
+          }
+          near = m; /* reserva fica vazada de proposito, como as regioes */
         }
         if (near) {
           jit_region = near;
