@@ -1092,6 +1092,10 @@ int main(int argc, const char **argv) {
   size_t n_obj = 0;
   uint64_t nobits_va[64], nobits_sz[64];
   size_t n_nobits = 0;
+  uint64_t *sym_tab_val = NULL; /* per-index defined sym VA (0=undef) */
+  size_t n_sym_tab = 0;
+  uint64_t *reloc_slots = NULL; /* r_offsets cobertos por DT_RELA */
+  size_t n_reloc_slots = 0;
   if (has_interp && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
     for (int i = 0; i < eh.e_shnum; i++) {
       Elf64_Shdr sh;
@@ -1106,6 +1110,8 @@ int main(int argc, const char **argv) {
       obj_sz = malloc(cnt * sizeof(uint64_t));
       if (!sym_vas || !obj8_vas || !obj_va || !obj_sz)
         break;
+      sym_tab_val = calloc(cnt, sizeof(uint64_t));
+      n_sym_tab = cnt;
       for (size_t j = 0; j < cnt; j++) {
         Elf64_Sym sym;
         if (pread(fd, &sym, sizeof(sym), sh.sh_offset + j * sizeof(sym)) !=
@@ -1113,6 +1119,8 @@ int main(int argc, const char **argv) {
           continue;
         if (sym.st_shndx == SHN_UNDEF || !sym.st_value)
           continue;
+        if (sym_tab_val)
+          sym_tab_val[j] = sym.st_value;
         sym_vas[n_sym_vas++] = sym.st_value;
         unsigned char type = ELF64_ST_TYPE(sym.st_info);
         if (type == STT_OBJECT) {
@@ -1135,6 +1143,82 @@ int main(int argc, const char **argv) {
         nobits_va[n_nobits] = sh.sh_addr;
         nobits_sz[n_nobits] = sh.sh_size;
         n_nobits++;
+      }
+    }
+    /* Aplica as relocacoes do proprio binario (ABS64/RELATIVE definidos):
+     * o ld.so as refara depois por cima, mas registrar os r_offsets
+     * permite ao scan nao biasar duas vezes slots ja cobertos. */
+    {
+      uint64_t rela_va = 0, relasz = 0;
+      for (int i = 0; i < eh.e_phnum; i++) {
+        Elf64_Phdr ph;
+        if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
+          continue;
+        if (ph.p_type != PT_DYNAMIC)
+          continue;
+        for (uint64_t off = 0; off + 16 <= ph.p_filesz; off += 16) {
+          Elf64_Dyn dyn;
+          if (pread(fd, &dyn, sizeof(dyn), ph.p_offset + off) != sizeof(dyn))
+            break;
+          if (dyn.d_tag == DT_RELA) rela_va = dyn.d_un.d_ptr;
+          else if (dyn.d_tag == DT_RELASZ) relasz = dyn.d_un.d_val;
+          if (dyn.d_tag == DT_NULL) break;
+        }
+        break;
+      }
+      if (rela_va && relasz) {
+        /* VA -> offset no ficheiro via PT_LOAD */
+        int64_t rela_off = -1;
+        for (int i = 0; i < eh.e_phnum; i++) {
+          Elf64_Phdr ph;
+          if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
+            continue;
+          if (ph.p_type == PT_LOAD && rela_va >= ph.p_vaddr &&
+              rela_va < ph.p_vaddr + ph.p_filesz)
+            rela_off = (int64_t)(ph.p_offset + (rela_va - ph.p_vaddr));
+        }
+        if (rela_off >= 0) {
+          size_t nrel = relasz / sizeof(Elf64_Rela);
+          reloc_slots = malloc(nrel * sizeof(uint64_t));
+          if (reloc_slots) {
+            size_t applied = 0;
+            for (size_t j = 0; j < nrel; j++) {
+              Elf64_Rela rel;
+              if (pread(fd, &rel, sizeof(rel), rela_off + j * sizeof(rel)) !=
+                  sizeof(rel))
+                break;
+              reloc_slots[n_reloc_slots++] = rel.r_offset;
+              uint32_t type = (uint32_t)rel.r_info;
+              uint64_t *slot = (uint64_t *)((uint8_t *)base + (rel.r_offset - lo));
+              if (rel.r_offset < lo || rel.r_offset >= hi)
+                continue;
+              if (type == 1027) { /* R_AARCH64_RELATIVE */
+                *slot = (uint64_t)bias + (uint64_t)rel.r_addend;
+                applied++;
+              } else if (type == 1024) { /* R_AARCH64_ABS64 */
+                uint64_t si = rel.r_info >> 32;
+                if (si < n_sym_tab && sym_tab_val && sym_tab_val[si]) {
+                  *slot = (uint64_t)bias + sym_tab_val[si] +
+                          (uint64_t)rel.r_addend;
+                  applied++;
+                }
+              }
+            }
+            /* ordena para busca binaria no scan (insercao, n pequeno) */
+            for (size_t a = 1; a < n_reloc_slots; a++) {
+              uint64_t key = reloc_slots[a];
+              size_t b = a;
+              while (b > 0 && reloc_slots[b - 1] > key) {
+                reloc_slots[b] = reloc_slots[b - 1];
+                b--;
+              }
+              reloc_slots[b] = key;
+            }
+            if (getenv("ELFONMAC_FIXDBG"))
+              fprintf(stderr, "[FIX] DT_RELA applied=%zu slots=%zu\n", applied,
+                      n_reloc_slots);
+          }
+        }
       }
     }
     if (getenv("ELFONMAC_FIXDBG"))
@@ -1224,6 +1308,16 @@ int main(int argc, const char **argv) {
       for (size_t off = 0; off + 8 <= sh.sh_size; off += 8) {
         uint64_t v;
         memcpy(&v, seg + off, 8);
+        if (reloc_slots && n_reloc_slots) {
+          uint64_t sva = sh.sh_addr + off;
+          size_t lo_i = 0, hi_i = n_reloc_slots;
+          while (lo_i < hi_i) {
+            size_t mid = (lo_i + hi_i) / 2;
+            if (reloc_slots[mid] < sva) lo_i = mid + 1; else hi_i = mid;
+          }
+          if (lo_i < n_reloc_slots && reloc_slots[lo_i] == sva)
+            continue; /* ld.so (ou nos) ja tratou este slot */
+        }
         if (v >= vmin && v < vmax) {
           /* Com interprete, so corrige ponteiros para codigo em secoes
            * genericas: valores em .rodata que apenas parecem enderecos
