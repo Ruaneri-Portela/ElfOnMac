@@ -186,8 +186,56 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           for (int i = 0; i < 29; i++) {
             if (regs[i] >= far - 0x1000 && regs[i] <= far + 0x1000) {
               uint64_t old = regs[i];
-              regs[i] = (uint64_t)((int64_t)regs[i] + b);
-              recoveries++;
+              uint64_t biased = (uint64_t)((int64_t)regs[i] + b);
+              /* Sticky fix: if the faulting base register was just loaded
+               * from a GOT/.data slot (ldr xRt,[xRn,#imm] within the last
+               * 8 instructions) and that slot still holds the raw VA,
+               * write the biased value back so future loads are correct
+               * without re-faulting (this is the ET_EXEC-at-bias missing
+               * relocation case the loader scan cannot cover safely). */
+              int sticky = 0;
+              for (int k = 1; k <= 8 && !sticky; k++) {
+                uint32_t ins = 0;
+                memcpy(&ins, (void *)(uintptr_t)(pc - 4 * k), sizeof(ins));
+                if ((ins & 0xFFC00000u) != 0xF9400000u)
+                  continue; /* not LDR Xt,[Xn,#imm] */
+                unsigned rt = ins & 31;
+                unsigned rn = (ins >> 5) & 31;
+                if ((int)rt != i || (int)rn == i)
+                  continue;
+                uint64_t base = (rn == 31)
+                                    ? (uint64_t)uc->uc_mcontext->__ss.__sp
+                                    : regs[rn];
+                uint64_t slot = base + (uint64_t)((ins >> 10) & 0xFFF) * 8;
+                uint64_t cur = 0;
+                /* validate slot is writable-mapped before touching it */
+                mach_vm_address_t ra = slot & ~0xfffULL;
+                mach_vm_size_t rsz = 0;
+                vm_region_basic_info_data_64_t ri;
+                mach_port_t robj = MACH_PORT_NULL;
+                mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
+                if (mach_vm_region(mach_task_self(), &ra, &rsz,
+                                   VM_REGION_BASIC_INFO_64, &ri, &ric,
+                                   &robj) != KERN_SUCCESS)
+                  continue;
+                mach_port_deallocate(mach_task_self(), robj);
+                if (!(ri.protection & VM_PROT_WRITE))
+                  continue;
+                memcpy(&cur, (void *)(uintptr_t)slot, sizeof(cur));
+                if (cur != old)
+                  continue;
+                memcpy((void *)(uintptr_t)slot, &biased, sizeof(biased));
+                sticky = 1;
+                if (getenv("ELFONMAC_DEBUG"))
+                  fprintf(stderr,
+                          "[RECOVER-STICKY] slot=%#llx %#llx->%#llx\n",
+                          (unsigned long long)slot,
+                          (unsigned long long)old,
+                          (unsigned long long)biased);
+              }
+              regs[i] = biased;
+              if (!sticky)
+                recoveries++;
               if (getenv("ELFONMAC_DEBUG"))
                 fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
                         (unsigned long long)far, i, (unsigned long long)old,
