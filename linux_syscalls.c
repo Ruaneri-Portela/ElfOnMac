@@ -2768,11 +2768,18 @@ static int eom_range_occupied(void *addr, size_t len) {
 
 void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off) {
+  if (getenv("EOM_DEBUG_MMAP"))
+    fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
+            addr, len, prot, flags, fd, (unsigned long long)off);
   /* Linux MAP_FIXED_NOREPLACE (0x100000): Darwin kernel rejects the flag,
    * and plain MAP_FIXED would silently replace live mappings (segments
    * or JIT slots) where ld.so expects EEXIST and retries elsewhere. */
-  if ((flags & 0x100000) && addr && len && eom_range_occupied(addr, len))
+  if ((flags & 0x100000) && addr && len && eom_range_occupied(addr, len)) {
+    if (getenv("EOM_DEBUG_MMAP"))
+      fprintf(stderr, "[MMAP] NOREPLACE-EEXIST addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
+              addr, len, prot, flags, fd, (unsigned long long)off);
     return (void *)(long)-17; /* -EEXIST */
+  }
   int mf = 0;
   if (flags & 0x01) mf |= MAP_SHARED;
   if (flags & 0x02) mf |= MAP_PRIVATE;
@@ -2860,9 +2867,18 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
         const char *nm = strrchr(mpath, '/');
         eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
       }
-      if (elf_debug())
-        fprintf(stderr, "[DBG] exec map copiado fd=%d off=%#llx -> %p\n", fd,
-                (unsigned long long)off, r);
+      if (r == MAP_FAILED && getenv("EOM_DEBUG_MMAP")) {
+        char mp[1024] = "?";
+        fcntl(fd, F_GETPATH, mp, sizeof(mp));
+        fprintf(stderr, "[MMAP] exec-copy FAIL %s fd=%d addr=%p len=%#zx off=%#llx errno=%d\n",
+                mp, fd, addr, len, (unsigned long long)off, errno);
+      }
+      if (elf_debug() || getenv("EOM_DEBUG_MMAP")) {
+        char mp[1024] = "?";
+        fcntl(fd, F_GETPATH, mp, sizeof(mp));
+        fprintf(stderr, "[MMAP] exec-copy %s fd=%d addr=%p len=%#zx off=%#llx prot=%x flags=%x -> %p\n",
+                mp, fd, addr, len, (unsigned long long)off, prot, flags, r);
+      }
     }
     return r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
   }
@@ -2882,8 +2898,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                   (int64_t)(uintptr_t)jit_region_external;
       if (d > -0x6000000 && d < 0x6000000) {
         eom_add_module((uintptr_t)r, len, "lib-reserva");
-        if (elf_debug())
-          fprintf(stderr, "[DBG] reserva lib %#zx -> %p (d=%#llx)\n", len, r,
+        if (elf_debug() || getenv("EOM_DEBUG_MMAP"))
+          fprintf(stderr, "[MMAP] reserva len=%#zx want=%p -> %p (d=%#llx)\n", len, want, r,
                   (unsigned long long)d);
         return r;
       }
@@ -2891,6 +2907,15 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
     }
   }
   void *r = mmap(addr, len, prot, mf, fd, off);
+  if (getenv("EOM_DEBUG_MMAP") && r == MAP_FAILED)
+    fprintf(stderr, "[MMAP] FAIL addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx errno=%d\n",
+            addr, len, prot, flags, fd, (unsigned long long)off, errno);
+  if (getenv("EOM_DEBUG_MMAP") && fd >= 0) {
+    char mp[1024] = "?";
+    fcntl(fd, F_GETPATH, mp, sizeof(mp));
+    fprintf(stderr, "[MMAP] file %s fd=%d addr=%p len=%#zx off=%#llx prot=%x flags=%x -> %p\n",
+            mp, fd, addr, len, (unsigned long long)off, prot, flags, r);
+  }
   int saved_errno = errno;
   if (r != MAP_FAILED && fd >= 0) {
     char mpath[1024];

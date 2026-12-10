@@ -1110,8 +1110,12 @@ int main(int argc, const char **argv) {
    * enderecos altos), corrigimos os ponteiros absolutos. Secoes que o
    * proprio ld.so interpreta como vaddrs (.dynamic, tabelas dyn) ficam
    * intactas. Para ET_DYN com interprete, o ld.so faz tudo. */
-  int do_fixup = !has_interp ||
-                 (has_interp && eh.e_type == ET_EXEC &&
+  /* O scan so faz sentido para ET_EXEC: binarios ET_DYN sao relocados
+   * pelo proprio ld.so (inclusive quando ele e o programa principal,
+   * caso em que varrer .dynamic corromperia os d_tag). ET_EXEC nao tem
+   * relocacoes RELATIVE para os ponteiros absolutos, entao o scan e a
+   * unica correcao possivel (com ou sem interprete). */
+  int do_fixup = (eh.e_type == ET_EXEC &&
                   !getenv("EOM_NO_ETEXEC_FIXUP"));
   if (do_fixup && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
     /* intervalos executaveis (para nao tocar em dados que parecem
