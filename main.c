@@ -85,8 +85,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
      *      register): preserve the delta relative to EL0 at handler entry
      *      when that still looks like the same junk TP.
      * A per-PC streak cap prevents recovery loops on unrelated faults. */
-    if ((sig == SIGSEGV || sig == SIGBUS) && far < 0x10000 && far >= 0x100 &&
-        pc && !getenv("EOM_NO_TP_RECOVER")) {
+    if ((sig == SIGSEGV || sig == SIGBUS) && far < 0x10000 && pc &&
+        !getenv("EOM_NO_TP_RECOVER")) {
       uint64_t cur = 0;
       __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur));
       uint64_t good = g_thread_guest_tp_good > 0x10000
@@ -128,7 +128,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
            * exact known delta vs cur; a tag mismatch between the `mrs`
            * junk value and handler EL0 would otherwise misplace the
            * access by ~0x1000 and corrupt neighbouring TLS fields. */
-          if (fixed < 0 && cur < 0x10000) {
+          if (fixed < 0 && cur < 0x10000 && far >= 0x100) {
             for (int i = 0; i < 29; i++) {
               if (regs[i] >= 0x10000 || far != regs[i])
                 continue;
@@ -1056,6 +1056,43 @@ int main(int argc, const char **argv) {
             gh[2], gh[3]);
   }
   size_t fixed_up = 0;
+  /* Simbolos definidos do .dynsym (para o scan saber quais qwords em
+   * secoes gravaveis sao ponteiros de verdade, sem tocar em dados
+   * empacotados que apenas parecem enderecos). */
+  uint64_t *sym_vas = NULL;
+  size_t n_sym_vas = 0;
+  uint64_t *obj8_vas = NULL;
+  size_t n_obj8_vas = 0;
+  if (has_interp && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
+    for (int i = 0; i < eh.e_shnum; i++) {
+      Elf64_Shdr sh;
+      if (pread(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != sizeof(sh))
+        continue;
+      if (sh.sh_type != SHT_DYNSYM)
+        continue;
+      size_t cnt = sh.sh_size / sizeof(Elf64_Sym);
+      sym_vas = malloc(cnt * sizeof(uint64_t));
+      obj8_vas = malloc(cnt * sizeof(uint64_t));
+      if (!sym_vas || !obj8_vas)
+        break;
+      for (size_t j = 0; j < cnt; j++) {
+        Elf64_Sym sym;
+        if (pread(fd, &sym, sizeof(sym), sh.sh_offset + j * sizeof(sym)) !=
+            sizeof(sym))
+          continue;
+        if (sym.st_shndx == SHN_UNDEF || !sym.st_value)
+          continue;
+        sym_vas[n_sym_vas++] = sym.st_value;
+        unsigned char type = ELF64_ST_TYPE(sym.st_info);
+        if (type == STT_OBJECT && sym.st_size == 8)
+          obj8_vas[n_obj8_vas++] = sym.st_value;
+      }
+      break;
+    }
+    if (getenv("ELFONMAC_FIXDBG"))
+      fprintf(stderr, "[FIX] dynsym defined=%zu obj8=%zu\n", n_sym_vas,
+              n_obj8_vas);
+  }
   /* O patch do interprete esvaziou os intervalos executaveis (reset em
    * 982): recoloca os do executavel principal antes do scan, senao
    * arch_is_exec_addr() aceita qualquer valor e o scan corrompe qwords
@@ -1145,7 +1182,19 @@ int main(int argc, const char **argv) {
           if (has_interp) {
             int ptr_section =
                 !strncmp(name, ".data.rel.ro", 12) || !strncmp(name, ".got", 4);
-            if (!ptr_section && !arch_is_exec_addr(v))
+            /* Ponteiro exato para simbolo definido, ou valor inicial de
+             * um objeto global de 8 bytes (variavel ponteiro em .data):
+             * so nesses casos biasamos em secoes gravaveis genericas. */
+            int sym_ptr = 0;
+            if (writable && !ptr_section) {
+              uint64_t slot_va = sh.sh_addr + off;
+              for (size_t k = 0; k < n_sym_vas; k++)
+                if (v == sym_vas[k]) { sym_ptr = 1; break; }
+              if (!sym_ptr)
+                for (size_t k = 0; k < n_obj8_vas; k++)
+                  if (slot_va == obj8_vas[k]) { sym_ptr = 1; break; }
+            }
+            if (!ptr_section && !sym_ptr && !arch_is_exec_addr(v))
               continue;
           }
           v += (uint64_t)bias;
