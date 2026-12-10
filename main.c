@@ -1063,6 +1063,10 @@ int main(int argc, const char **argv) {
   size_t n_sym_vas = 0;
   uint64_t *obj8_vas = NULL;
   size_t n_obj8_vas = 0;
+  uint64_t *obj_va = NULL, *obj_sz = NULL;
+  size_t n_obj = 0;
+  uint64_t nobits_va[64], nobits_sz[64];
+  size_t n_nobits = 0;
   if (has_interp && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
     for (int i = 0; i < eh.e_shnum; i++) {
       Elf64_Shdr sh;
@@ -1073,7 +1077,9 @@ int main(int argc, const char **argv) {
       size_t cnt = sh.sh_size / sizeof(Elf64_Sym);
       sym_vas = malloc(cnt * sizeof(uint64_t));
       obj8_vas = malloc(cnt * sizeof(uint64_t));
-      if (!sym_vas || !obj8_vas)
+      obj_va = malloc(cnt * sizeof(uint64_t));
+      obj_sz = malloc(cnt * sizeof(uint64_t));
+      if (!sym_vas || !obj8_vas || !obj_va || !obj_sz)
         break;
       for (size_t j = 0; j < cnt; j++) {
         Elf64_Sym sym;
@@ -1084,14 +1090,31 @@ int main(int argc, const char **argv) {
           continue;
         sym_vas[n_sym_vas++] = sym.st_value;
         unsigned char type = ELF64_ST_TYPE(sym.st_info);
-        if (type == STT_OBJECT && sym.st_size == 8)
-          obj8_vas[n_obj8_vas++] = sym.st_value;
+        if (type == STT_OBJECT) {
+          if (sym.st_size == 8)
+            obj8_vas[n_obj8_vas++] = sym.st_value;
+          if (sym.st_size > 8) {
+            obj_va[n_obj] = sym.st_value;
+            obj_sz[n_obj] = sym.st_size;
+            n_obj++;
+          }
+        }
       }
       break;
     }
+    for (int i = 0; i < eh.e_shnum && n_nobits < 64; i++) {
+      Elf64_Shdr sh;
+      if (pread(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != sizeof(sh))
+        continue;
+      if (sh.sh_type == SHT_NOBITS && (sh.sh_flags & SHF_ALLOC) && sh.sh_size) {
+        nobits_va[n_nobits] = sh.sh_addr;
+        nobits_sz[n_nobits] = sh.sh_size;
+        n_nobits++;
+      }
+    }
     if (getenv("ELFONMAC_FIXDBG"))
-      fprintf(stderr, "[FIX] dynsym defined=%zu obj8=%zu\n", n_sym_vas,
-              n_obj8_vas);
+      fprintf(stderr, "[FIX] dynsym defined=%zu obj8=%zu objs=%zu nobits=%zu\n", n_sym_vas,
+              n_obj8_vas, n_obj, n_nobits);
   }
   /* O patch do interprete esvaziou os intervalos executaveis (reset em
    * 982): recoloca os do executavel principal antes do scan, senao
@@ -1197,6 +1220,23 @@ int main(int argc, const char **argv) {
               if (!sym_ptr)
                 for (size_t k = 0; k < n_obj8_vas; k++)
                   if (slot_va == obj8_vas[k]) { sym_ptr = 1; break; }
+              if (!sym_ptr) {
+                /* Campo ponteiro dentro de objeto global definido cujo
+                 * alvo cai em .bss: padrao de variaveis ponteiro para
+                 * objetos estaticos (ex.: contexto de diagnostico). */
+                int in_obj = 0, in_bss = 0;
+                for (size_t k = 0; k < n_obj; k++)
+                  if (slot_va >= obj_va[k] &&
+                      slot_va < obj_va[k] + obj_sz[k]) { in_obj = 1; break; }
+                if (in_obj)
+                  for (size_t k = 0; k < n_nobits; k++)
+                    if (v >= nobits_va[k] && v < nobits_va[k] + nobits_sz[k]) {
+                      in_bss = 1;
+                      break;
+                    }
+                if (in_obj && in_bss)
+                  sym_ptr = 1;
+              }
             }
             if (!ptr_section && !sym_ptr && !arch_is_exec_addr(v))
               continue;
