@@ -290,15 +290,16 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
   falhas intermitentes de ponteiro NULL em estruturas do alocador/
   loader do convidado. O spawn de workers do `zig cc` agora funciona
   (eventfd2, tradução de tkill e caps de argv do execve corrigidos),
-  mas a compilação ainda não conclui: o driver zig crasha
-  intermitentemente na inserção na lista de threads do
-  `pthread_create` ou trava com threads do pool girando/abortando
-  em caminhos `abort()` do musl (loops de falha com sinais
-  bloqueados). O `cc1` do `gcc` (Debian/Alpine) falha com ICE em
-  `gen_const_vector` mesmo em entradas triviais, e o
-  `apt-get update` não termina. Compilar o kernel Linux dentro do
-  emulador continua, portanto, bloqueado pela estabilização de
-  convidados multithread e da classe restante de corrupção de heap.
+  mas a compilação ainda não conclui: threads trabalhadoras abortam
+  intermitentemente dentro do mallocng do musl (detecção de corrupção
+  de heap). O `cc1` do `gcc` (Debian/Alpine) agora vai além (o scan de
+  fixup ET_EXEC+interp não corrompe mais dados que não são ponteiros
+  e agora cobre `.got`), mas ainda morre na inicialização de builtins
+  com um ponteiro NULL/não-biasado, e o `apt-get update` não termina.
+  Compilar o kernel Linux dentro do emulador continua, portanto,
+  bloqueado pela estabilização de convidados multithread e da classe
+  restante de corrupção de realocação/heap no carregamento
+  ET_EXEC+interp.
 - `bundle.sh` e os scripts `tests/linux_amd64/*.sh` fixam caminhos do
   MacPorts (`/opt/local`, localização do `zig`) da máquina de
   desenvolvimento.
