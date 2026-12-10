@@ -1088,11 +1088,16 @@ int main(int argc, const char **argv) {
         uint64_t v;
         memcpy(&v, seg + off, 8);
         if (v >= vmin && v < vmax) {
-          /* Com interprete, so corrige ponteiros para codigo: valores em
-           * .rodata que apenas parecem enderecos (strings, tabelas)
-           * ficariam corrompidos. */
+          /* Com interprete, so corrige ponteiros para codigo em secoes
+           * genericas: valores em .rodata que apenas parecem enderecos
+           * (strings, tabelas) ficariam corrompidos. Mas .data.rel.ro e
+           * .got sao tabelas de ponteiros por construcao: ai biasamos
+           * tambem ponteiros para dados (sem relocacao em ET_EXEC, o
+           * ld.so nao os corrige). */
           if (has_interp) {
-            if (!arch_is_exec_addr(v))
+            int ptr_section =
+                !strncmp(name, ".data.rel.ro", 12) || !strncmp(name, ".got", 4);
+            if (!ptr_section && !arch_is_exec_addr(v))
               continue;
           }
           v += (uint64_t)bias;
@@ -1112,13 +1117,8 @@ int main(int argc, const char **argv) {
         uint64_t v;
         memcpy(&v, seg + off, 8);
         if (v >= vmin && v < vmax) {
-          /* Com interprete, so corrige ponteiros para codigo: valores em
-           * .rodata que apenas parecem enderecos (strings, tabelas)
-           * ficariam corrompidos. */
-          if (has_interp) {
-            if (!arch_is_exec_addr(v))
-              continue;
-          }
+          if (has_interp && !arch_is_exec_addr(v))
+            continue;
           v += (uint64_t)bias;
           memcpy(seg + off, &v, 8);
           fixed_up++;
