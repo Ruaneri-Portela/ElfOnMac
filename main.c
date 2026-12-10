@@ -1008,12 +1008,26 @@ int main(int argc, const char **argv) {
             gh[2], gh[3]);
   }
   size_t fixed_up = 0;
+  /* O patch do interprete esvaziou os intervalos executaveis (reset em
+   * 982): recoloca os do executavel principal antes do scan, senao
+   * arch_is_exec_addr() aceita qualquer valor e o scan corrompe qwords
+   * de dados que apenas parecem enderecos de codigo. */
+  if (has_interp && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
+    for (int i = 0; i < eh.e_shnum; i++) {
+      Elf64_Shdr sh;
+      if (pread(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != sizeof(sh))
+        continue;
+      if (sh.sh_flags & SHF_EXECINSTR)
+        arch_add_exec_range(sh.sh_addr, sh.sh_size);
+    }
+  }
   /* ET_EXEC nao e relocalizavel pelo ld.so: com bias forcado (macOS exige
    * enderecos altos), corrigimos os ponteiros absolutos. Secoes que o
    * proprio ld.so interpreta como vaddrs (.dynamic, tabelas dyn) ficam
    * intactas. Para ET_DYN com interprete, o ld.so faz tudo. */
   int do_fixup = !has_interp ||
-                 (has_interp && eh.e_type == ET_EXEC);
+                 (has_interp && eh.e_type == ET_EXEC &&
+                  !getenv("EOM_NO_ETEXEC_FIXUP"));
   if (do_fixup && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
     /* intervalos executaveis (para nao tocar em dados que parecem
      * ponteiros quando ha interprete) */
@@ -1060,9 +1074,12 @@ int main(int argc, const char **argv) {
       if (has_interp &&
           (!strncmp(name, ".dynamic", 8) || !strncmp(name, ".dyn", 4) ||
            !strncmp(name, ".hash", 5) || !strncmp(name, ".gnu", 4) ||
-           !strncmp(name, ".rel", 4) || !strncmp(name, ".got", 4) ||
-           !strncmp(name, ".eh_frame", 9)))
+           !strncmp(name, ".rel", 4) || !strncmp(name, ".eh_frame", 9)))
         continue;
+      /* .got NAO e excluido: para ET_EXEC com bias forcado, slots GOT que
+       * apontam para dados do proprio binario (sem relocacao) contem VAs
+       * absolutos que so o nosso scan corrige; slots geridos pelo ld.so
+       * via relocacoes sao sobrescritos depois, sem dano. */
       uint8_t *seg = (uint8_t *)base + (sh.sh_addr - lo);
       if (getenv("ELFONMAC_FIXDBG"))
         fprintf(stderr, "[FIX] secao %s @%llx size=%llu\n", name,

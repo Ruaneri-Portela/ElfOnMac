@@ -689,6 +689,19 @@ long hook_tkill(int tid, int sig) {
     uint64_t *fr = cur_save_frame();
     fprintf(stderr, "[ABORT] tkill tid=%d lr=%p fp=%#llx\n", tid,
             guest_lr(), (unsigned long long)(fr ? fr[488 / 8] : 0));
+    if (fr) {
+      /* Stack scan for guest return addresses (x29 chain may be bogus). */
+      uint64_t sp0 = fr[480 / 8];
+      for (int i = 0; i < 160 && sp0; i++) {
+        uint64_t v = 0;
+        memcpy(&v, (void *)(uintptr_t)(sp0 + (uint64_t)i * 8), 8);
+        uintptr_t off = 0;
+        const char *mn = eom_module_name((uintptr_t)v, &off);
+        if (mn)
+          fprintf(stderr, "  stack+%d=%#llx in %s+%#llx\n", i * 8,
+                  (unsigned long long)v, mn, (unsigned long long)off);
+      }
+    }
     uint64_t fp = fr ? fr[488 / 8] : 0;
     for (int i = 0; i < 16 && fp > 0x10000; i++) {
       /* x29 chain must live in writable stack/heap, not code: stop if the

@@ -281,13 +281,15 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
   NULL-pointer faults in guest allocator/loader structures remain.
   `zig cc` worker spawning now works (eventfd2, tkill translation and
   execve argv caps were fixed), but compilation still does not
-  complete: the zig driver intermittently crashes in `pthread_create`
-  thread-list insertion or hangs with pool threads spinning/aborting
-  in musl `abort()` paths (blocked-signal fault loops). Debian/Alpine
-  `gcc` `cc1` ICEs in `gen_const_vector` even on trivial inputs, and
+  complete: worker threads intermittently abort inside musl mallocng
+  (heap-corruption detection). Debian/Alpine `gcc` `cc1` gets further
+  than before (the ET_EXEC+interp loader fixup scan no longer biases
+  non-pointer data and now covers `.got`), but still dies during
+  builtin initialization on an unbiased/NULL pointer, and
   `apt-get update` does not finish. Building the Linux kernel inside
   the emulator is therefore still blocked on stabilizing
-  multithreaded guests and the remaining heap-corruption class.
+  multithreaded guests and the remaining relocation/heap-corruption
+  class in ET_EXEC+interp loading.
 - `bundle.sh` and the `tests/linux_amd64/*.sh` scripts hard-code MacPorts
   paths (`/opt/local`, `zig` location) from the development machine.
 
