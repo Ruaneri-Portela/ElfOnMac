@@ -701,9 +701,34 @@ static void eom_segv(int sig, siginfo_t *info, void *ctx) {
 }
 #endif
 
+/* Wall-clock watchdog (EOM_WALLCLOCK_LIMIT=seconds): self-terminates
+ * this loader process after N seconds. Guest subprocesses spawned via
+ * execve (zig cc1 workers, gcc cc1) are separate loader processes that
+ * survive a timeout kill of the parent and can spin forever saturating
+ * every core (observed machine freezes with load >80). Each loader
+ * process arms its own watchdog from the inherited environment. */
+static void *eom_watchdog_thread(void *arg) {
+  long secs = (long)(intptr_t)arg;
+  sleep((unsigned int)secs);
+  _exit(124);
+  return NULL;
+}
+
 int main(int argc, const char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   install_crash_handler();
+  {
+    const char *wl = getenv("EOM_WALLCLOCK_LIMIT");
+    if (wl && *wl) {
+      long secs = strtol(wl, NULL, 10);
+      if (secs > 0) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, eom_watchdog_thread,
+                           (void *)(intptr_t)secs) == 0)
+          pthread_detach(th);
+      }
+    }
+  }
   /* --root DIR: chroot emulado antes de carregar o convidado */
   const char *loader_path_saved = argv[0];
   {
@@ -1238,8 +1263,20 @@ int main(int argc, const char **argv) {
                   sym_ptr = 1;
               }
             }
-            if (!ptr_section && !sym_ptr && !arch_is_exec_addr(v))
-              continue;
+            if (!ptr_section && !sym_ptr && !arch_is_exec_addr(v)) {
+              /* Ponteiro em secao gravavel para objeto em .bss (variavel
+               * global estatica nao exportada): biasar apenas alvos
+               * NOBITS, nao qualquer valor na faixa da imagem. */
+              int bss_ptr = 0;
+              if (writable)
+                for (size_t k = 0; k < n_nobits; k++)
+                  if (v >= nobits_va[k] && v < nobits_va[k] + nobits_sz[k]) {
+                    bss_ptr = 1;
+                    break;
+                  }
+              if (!bss_ptr)
+                continue;
+            }
           }
           v += (uint64_t)bias;
           memcpy(seg + off, &v, 8);
@@ -1523,10 +1560,10 @@ int main(int argc, const char **argv) {
            (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20) |
            (1u << 21) | (1u << 23) | (1u << 25) | (1u << 26));
     AX(17, 100);                     /* AT_CLKTCK */
-    AX(11, 0);                       /* AT_UID */
-    AX(12, 0);                       /* AT_EUID */
-    AX(13, 0);                       /* AT_GID */
-    AX(14, 0);                       /* AT_EGID */
+    AX(11, (uint64_t)getuid());      /* AT_UID */
+    AX(12, (uint64_t)geteuid());     /* AT_EUID */
+    AX(13, (uint64_t)getgid());      /* AT_GID */
+    AX(14, (uint64_t)getegid());     /* AT_EGID */
     AX(23, 0);                       /* AT_SECURE */
     AX(25, aux_random);              /* AT_RANDOM */
     AX(31, guest_argv[0]);           /* AT_EXECFN */
