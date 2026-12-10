@@ -12,6 +12,9 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <mach/mach_vm.h>
+#include <mach/mach.h>
+#include <mach/mach_port.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2737,8 +2740,39 @@ void *hook_brk_g(void *addr) {
   return guest_brk_cur;
 }
 
+/* Emulates Linux MAP_FIXED_NOREPLACE occupancy check: occupied if any
+ * non-PROT_NONE region overlaps [addr, addr+len). Reservations
+ * (PROT_NONE) do not count, matching ld.so's reserve-then-map flow. */
+static int eom_range_occupied(void *addr, size_t len) {
+  mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)addr;
+  mach_vm_address_t end = a + len;
+  while (a < end) {
+    mach_vm_address_t ra = a;
+    mach_vm_size_t rsz = 0;
+    vm_region_basic_info_data_64_t ri;
+    mach_port_t robj = MACH_PORT_NULL;
+    mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
+    if (mach_vm_region(mach_task_self(), &ra, &rsz, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t)&ri, &ric, &robj) != KERN_SUCCESS)
+      return 0; /* no more regions: rest is free */
+    mach_port_deallocate(mach_task_self(), robj);
+    if (ra >= end)
+      return 0;
+    mach_vm_address_t rend = ra + rsz;
+    if (rend > a && ri.protection != VM_PROT_NONE)
+      return 1;
+    a = rend;
+  }
+  return 0;
+}
+
 void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off) {
+  /* Linux MAP_FIXED_NOREPLACE (0x100000): Darwin kernel rejects the flag,
+   * and plain MAP_FIXED would silently replace live mappings (segments
+   * or JIT slots) where ld.so expects EEXIST and retries elsewhere. */
+  if ((flags & 0x100000) && addr && len && eom_range_occupied(addr, len))
+    return (void *)(long)-17; /* -EEXIST */
   int mf = 0;
   if (flags & 0x01) mf |= MAP_SHARED;
   if (flags & 0x02) mf |= MAP_PRIVATE;
