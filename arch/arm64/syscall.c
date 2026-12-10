@@ -770,8 +770,10 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       int64_t d = (int64_t)(uintptr_t)p - (int64_t)(uintptr_t)jit_region;
       if (d > 0x6000000 || d < -0x6000000) {
         void *near = NULL;
-        for (int t = 0; t < 32 && !near; t++) {
+        for (int t = 0; t < 64 && !near; t++) {
           void *cand = (uint8_t *)p + 0x10000 + (int64_t)t * 0x400000;
+          if (t & 1)
+            cand = (uint8_t *)p - 0x410000 - (int64_t)(t / 2) * 0x400000;
           void *m = mmap(cand, 4ULL * 1024 * 1024,
                          PROT_READ | PROT_WRITE | PROT_EXEC,
                          MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
