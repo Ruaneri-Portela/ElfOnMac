@@ -701,6 +701,11 @@ static void eom_segv(int sig, siginfo_t *info, void *ctx) {
 }
 #endif
 
+static int eom_cmp_u64(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+
 /* Wall-clock watchdog (EOM_WALLCLOCK_LIMIT=seconds): self-terminates
  * this loader process after N seconds. Guest subprocesses spawned via
  * execve (zig cc1 workers, gcc cc1) are separate loader processes that
@@ -1238,6 +1243,80 @@ int main(int argc, const char **argv) {
         arch_add_exec_range(sh.sh_addr, sh.sh_size);
     }
   }
+  /* Slots referenciados pelo codigo (adrp+ldr e adrp+add+ldr nas secoes
+   * executaveis): evidencia de uso real como ponteiro, sem depender de
+   * heuristicas de valor. */
+  uint64_t *ref_slots = NULL;
+  size_t n_ref_slots = 0, cap_ref_slots = 0;
+  if (has_interp && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
+    for (int i = 0; i < eh.e_shnum; i++) {
+      Elf64_Shdr sh;
+      if (pread(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != sizeof(sh))
+        continue;
+      if (!(sh.sh_flags & SHF_EXECINSTR) || sh.sh_size < 8)
+        continue;
+      const uint32_t *code =
+          (const uint32_t *)((uint8_t *)base + (sh.sh_addr - lo));
+      size_t nins = sh.sh_size / 4;
+      for (size_t k = 0; k + 1 < nins; k++) {
+        uint32_t ins = code[k];
+        if ((ins & 0x9F000000u) != 0x90000000u)
+          continue; /* nao ADRP */
+        uint64_t va = sh.sh_addr + k * 4;
+        int64_t imm21 = (int64_t)(((ins >> 5) & 0x7FFFFu) << 2) |
+                        ((ins >> 29) & 3u);
+        if (imm21 & (1 << 20))
+          imm21 -= (1 << 21);
+        uint64_t page = (va & ~0xfffULL) + (uint64_t)(imm21 * 4096);
+        unsigned rd = ins & 31;
+        for (size_t j = k + 1; j < nins && j <= k + 6; j++) {
+          uint32_t n2 = code[j];
+          uint64_t slot = 0;
+          int have = 0;
+          if ((n2 & 0xFFC00000u) == 0xF9400000u && ((n2 >> 5) & 31) == rd) {
+            slot = page + (uint64_t)((n2 >> 10) & 0xFFF) * 8; /* ldr direto */
+            have = 1;
+          } else if ((n2 & 0xFF800000u) == 0x91000000u &&
+                     ((n2 >> 5) & 31) == rd) {
+            unsigned rd2 = n2 & 31;
+            uint64_t imm12 = (n2 >> 10) & 0xFFF;
+            if ((n2 >> 22) & 1)
+              imm12 <<= 12;
+            uint64_t tgt = page + imm12;
+            for (size_t m = j + 1; m < nins && m <= j + 6; m++) {
+              uint32_t n3 = code[m];
+              if ((n3 & 0xFFC00000u) == 0xF9400000u &&
+                  ((n3 >> 5) & 31) == rd2) {
+                slot = tgt + (uint64_t)((n3 >> 10) & 0xFFF) * 8;
+                have = 1;
+                break;
+              }
+            }
+            if (!have) {
+              slot = tgt;
+              have = 1; /* base de objeto referenciada */
+            }
+          }
+          if (!have)
+            continue;
+          if (slot < vmin || slot >= vmax)
+            continue;
+          if (n_ref_slots == cap_ref_slots) {
+            cap_ref_slots = cap_ref_slots ? cap_ref_slots * 2 : 4096;
+            ref_slots = realloc(ref_slots, cap_ref_slots * sizeof(uint64_t));
+            if (!ref_slots)
+              break;
+          }
+          ref_slots[n_ref_slots++] = slot;
+          break;
+        }
+      }
+    }
+    if (ref_slots && n_ref_slots > 1)
+      qsort(ref_slots, n_ref_slots, sizeof(uint64_t), eom_cmp_u64);
+    if (getenv("ELFONMAC_FIXDBG"))
+      fprintf(stderr, "[FIX] referenced slots=%zu\n", n_ref_slots);
+  }
   /* ET_EXEC nao e relocalizavel pelo ld.so: com bias forcado (macOS exige
    * enderecos altos), corrigimos os ponteiros absolutos. Secoes que o
    * proprio ld.so interpreta como vaddrs (.dynamic, tabelas dyn) ficam
@@ -1339,6 +1418,15 @@ int main(int argc, const char **argv) {
               if (!sym_ptr)
                 for (size_t k = 0; k < n_obj8_vas; k++)
                   if (slot_va == obj8_vas[k]) { sym_ptr = 1; break; }
+              if (!sym_ptr && ref_slots && n_ref_slots) {
+                size_t lo_i = 0, hi_i = n_ref_slots;
+                while (lo_i < hi_i) {
+                  size_t mid = (lo_i + hi_i) / 2;
+                  if (ref_slots[mid] < slot_va) lo_i = mid + 1; else hi_i = mid;
+                }
+                if (lo_i < n_ref_slots && ref_slots[lo_i] == slot_va)
+                  sym_ptr = 1;
+              }
               if (!sym_ptr) {
                 /* Campo ponteiro dentro de objeto global definido cujo
                  * alvo cai em .bss: padrao de variaveis ponteiro para
