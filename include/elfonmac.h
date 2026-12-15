@@ -277,6 +277,8 @@ extern int g_prefer_low_mmap;
 /* Faixa de vaddrs da imagem principal em runtime (para recuperacao de
  * ponteiros absolutos nao rebaseados de ET_EXEC). */
 extern uint64_t g_main_image_vmin, g_main_image_vmax;
+/* Contadores de progresso (EOM_PROGRESS_REPORT). */
+extern unsigned long g_eom_syscalls, g_eom_ro_repairs, g_eom_slot_repairs;
 /* Slots de .rodata da imagem principal cujo valor aponta para dentro dela:
  * candidatos a ponteiro absoluto nao rebaseado de ET_EXEC. */
 typedef struct { uint64_t value; uintptr_t slot; } eom_ro_ptr_t;

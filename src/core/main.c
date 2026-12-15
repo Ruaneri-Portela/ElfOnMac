@@ -28,6 +28,8 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <mach/mach_vm.h>
 #include <mach/mach_port.h>
 #include <mach/mach_init.h>
+#include <mach/thread_act.h>
+#include <mach/task.h>
 #include <pthread.h>
 #include <termios.h>
 #include <ucontext.h>
@@ -852,6 +854,54 @@ static int eom_cmp_u64(const void *a, const void *b) {
  * survive a timeout kill of the parent and can spin forever saturating
  * every core (observed machine freezes with load >80). Each loader
  * process arms its own watchdog from the inherited environment. */
+/* Amostra o PC das threads do proprio processo (sem attach externo). */
+static void eom_sample_threads(void) {
+  thread_act_array_t threads = NULL;
+  mach_msg_type_number_t n = 0;
+  if (task_threads(mach_task_self(), &threads, &n) != KERN_SUCCESS)
+    return;
+  for (mach_msg_type_number_t i = 0; i < n; i++) {
+    arm_thread_state64_t st;
+    mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(threads[i], ARM_THREAD_STATE64,
+                         (thread_state_t)&st, &c) == KERN_SUCCESS) {
+      uint64_t pc = arm_thread_state64_get_pc(st);
+      uint64_t lr = arm_thread_state64_get_lr(st);
+      uintptr_t off = 0, loff = 0;
+      const char *mn = eom_module_name((uintptr_t)pc, &off);
+      const char *lm = eom_module_name((uintptr_t)lr, &loff);
+      fprintf(stderr,
+              "[SAMPLE] pc=%s+%#llx (%#llx) lr=%s+%#llx (%#llx) "
+              "x1=%#llx x20=%#llx\n",
+              mn ? mn : "?", (unsigned long long)off,
+              (unsigned long long)pc, lm ? lm : "?",
+              (unsigned long long)loff, (unsigned long long)lr,
+              (unsigned long long)st.__x[1],
+              (unsigned long long)st.__x[20]);
+    }
+    mach_port_deallocate(mach_task_self(), threads[i]);
+  }
+  mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)threads,
+                     n * sizeof(thread_t));
+}
+
+static void *eom_progress_thread(void *arg) {
+  long secs = (long)(intptr_t)arg;
+  unsigned long last_sys = 0, last_ro = 0, last_slot = 0;
+  for (;;) {
+    sleep((unsigned)secs);
+    fprintf(stderr, "[PROGRESS] syscalls=%lu ro=%lu slot=%lu\n",
+            g_eom_syscalls, g_eom_ro_repairs, g_eom_slot_repairs);
+    if (g_eom_syscalls == last_sys && g_eom_ro_repairs == last_ro &&
+        g_eom_slot_repairs == last_slot)
+      eom_sample_threads();
+    last_sys = g_eom_syscalls;
+    last_ro = g_eom_ro_repairs;
+    last_slot = g_eom_slot_repairs;
+  }
+  return NULL;
+}
+
 static void *eom_watchdog_thread(void *arg) {
   long secs = (long)(intptr_t)arg;
   sleep((unsigned int)secs);
@@ -863,6 +913,16 @@ int main(int argc, const char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   install_crash_handler();
   {
+    const char *pr = getenv("EOM_PROGRESS_REPORT");
+    if (pr && *pr) {
+      long secs = strtol(pr, NULL, 10);
+      if (secs > 0) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, eom_progress_thread,
+                           (void *)(intptr_t)secs) == 0)
+          pthread_detach(th);
+      }
+    }
     const char *wl = getenv("EOM_WALLCLOCK_LIMIT");
     if (wl && *wl) {
       char *end = NULL;

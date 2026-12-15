@@ -143,6 +143,7 @@ static void eom_resume_guest(void *uctx) {
 }
 int g_prefer_low_mmap;
 uint64_t g_main_image_vmin, g_main_image_vmax;
+unsigned long g_eom_syscalls, g_eom_ro_repairs, g_eom_slot_repairs;
 eom_ro_ptr_t *g_ro_ptrs;
 size_t g_ro_ptr_count;
 
@@ -1407,10 +1408,14 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
               source_slot - source_base < 0x100000) {
             if (eom_repair_slot(source_slot, raw_base, fixed_base, 0) &&
                 getenv("ELFONMAC_DEBUG"))
-              fprintf(stderr, "[RECOVER-SLOT] %#llx %#llx->%#llx\n",
-                      (unsigned long long)source_slot,
-                      (unsigned long long)raw_base,
-                      (unsigned long long)fixed_base);
+            {
+              g_eom_slot_repairs++;
+              if (getenv("ELFONMAC_DEBUG"))
+                fprintf(stderr, "[RECOVER-SLOT] %#llx %#llx->%#llx\n",
+                        (unsigned long long)source_slot,
+                        (unsigned long long)raw_base,
+                        (unsigned long long)fixed_base);
+            }
           }
         }
         break;
@@ -1431,8 +1436,10 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
       if (matches == 1) {
         int ro_ok =
             eom_repair_slot(g_ro_ptrs[first].slot, raw_base, fixed_base, 1);
-        if (ro_ok)
+        if (ro_ok) {
           g_ro_ptrs[first].value = fixed_base;
+          g_eom_ro_repairs++;
+        }
         if (getenv("ELFONMAC_DEBUG"))
           fprintf(stderr, "[RECOVER-RO] %#llx %#llx->%#llx ok=%d\n",
                   (unsigned long long)g_ro_ptrs[first].slot,

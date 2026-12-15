@@ -490,6 +490,7 @@ static void patch_to_b(void *from, void *to) {
 int g_runtime_syscalls = 0;
 
 void *get_syscall_function(int nr) {
+  g_eom_syscalls++;
   eom_libc_fn libc = eom_libc_hook(nr);
   if (libc) return (void *)libc;
   if (getenv("EOM_DEBUG_EXEC"))
