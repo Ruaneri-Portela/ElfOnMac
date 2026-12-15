@@ -68,7 +68,7 @@ static void fixture(int bad,int modern) {
      .st_shndx = 1, .st_value = VA + DATA, .st_size = 8},
   };
   memcpy(bytes + SYM, symbols, sizeof(symbols));
-  memcpy(bytes + STR, "\0slot\0data\0plt\0", 15);
+  memcpy(bytes+STR,modern?"\0next\0more\0plt\0":"\0slot\0data\0plt\0",15);
   uint32_t hash[] = {1, 3, 1, 0, 2, 0};
   if(modern){
     uint32_t gnu[]={1,1,1,5,0,0,1,0x100,0x101};
@@ -126,6 +126,10 @@ int main(void) {
   fd=mkstemp(modern);assert(fd>=0);
   fixture(0,1);assert(write(fd,bytes,sizeof(bytes))==sizeof(bytes));close(fd);
   assert(elf_dyn_load(modern)==0);
+  uint64_t next=elf_dyn_resolve("next"),more=elf_dyn_resolve("more");
+  assert(next&&more);
+  memcpy(&actual,(void *)(uintptr_t)next,8);assert(actual==more);
+  memcpy(&actual,(void *)(uintptr_t)(more+0x10),8);assert(actual==more);
   unlink(modern);
   puts("shim loader regression tests passed");
   return 0;
