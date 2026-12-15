@@ -279,6 +279,7 @@ extern int g_prefer_low_mmap;
 extern uint64_t g_main_image_vmin, g_main_image_vmax;
 /* Contadores de progresso (EOM_PROGRESS_REPORT). */
 extern unsigned long g_eom_syscalls, g_eom_ro_repairs, g_eom_slot_repairs;
+void eom_fault_summary(void);
 /* Slots de .rodata da imagem principal cujo valor aponta para dentro dela:
  * candidatos a ponteiro absoluto nao rebaseado de ET_EXEC. */
 typedef struct { uint64_t value; uintptr_t slot; } eom_ro_ptr_t;

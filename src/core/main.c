@@ -917,6 +917,7 @@ static void *eom_progress_thread(void *arg) {
     sleep((unsigned)secs);
     fprintf(stderr, "[PROGRESS] syscalls=%lu ro=%lu slot=%lu\n",
             g_eom_syscalls, g_eom_ro_repairs, g_eom_slot_repairs);
+    eom_fault_summary();
     if (g_eom_syscalls == last_sys && g_eom_ro_repairs == last_ro &&
         g_eom_slot_repairs == last_slot)
       eom_sample_threads();

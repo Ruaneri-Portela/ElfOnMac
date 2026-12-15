@@ -87,6 +87,35 @@ const char *eom_module_name(uintptr_t addr, uintptr_t *offset) {
   return NULL;
 }
 
+/* Resumo leve dos PCs que mais entregam sinal na ponte (sem locks: a
+ * contagem e aproximada e serve so para diagnostico). */
+static struct { uint64_t pc; unsigned long count; } fault_top[8];
+static void eom_note_fault(uint64_t pc) {
+  for (int i = 0; i < 8; i++)
+    if (fault_top[i].count && fault_top[i].pc == pc) {
+      fault_top[i].count++;
+      return;
+    }
+  for (int i = 0; i < 8; i++)
+    if (!fault_top[i].count) {
+      fault_top[i].pc = pc;
+      fault_top[i].count = 1;
+      return;
+    }
+  static unsigned rr;
+  fault_top[rr++ & 7] = (typeof(fault_top[0])){pc, 1};
+}
+void eom_fault_summary(void) {
+  for (int i = 0; i < 8; i++) {
+    if (!fault_top[i].count)
+      continue;
+    uintptr_t off = 0;
+    const char *mn = eom_module_name((uintptr_t)fault_top[i].pc, &off);
+    fprintf(stderr, "[FAULTS] %s+%#llx x%lu\n", mn ? mn : "?",
+            (unsigned long long)off, fault_top[i].count);
+  }
+}
+
 static char g_proc_root[128];
 static char g_sys_root[128];
 
@@ -1633,6 +1662,7 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
 
 static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (sig < 0 || sig > 64) return;
+  eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc);
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
