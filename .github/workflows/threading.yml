@@ -40,3 +40,7 @@ jobs:
           /tmp/elfonmac-guest-limits-test
       - name: Syntax check the libc fallback linker
         run: clang -std=gnu11 -Werror=implicit-function-declaration -I. -fsyntax-only elf/libc_stub_link.c
+      - name: Test libc heap budget (64-byte test ceiling)
+        run: |
+          clang -std=gnu11 -Wall -Wextra -pthread -I. tests/stub_alloc_test.c elf/stub_alloc.c -o /tmp/elfonmac-stub-alloc-test
+          /tmp/elfonmac-stub-alloc-test

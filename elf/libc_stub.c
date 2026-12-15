@@ -2,6 +2,7 @@
  * names or pass Linux FILE/pthread/stat/va_list structures to Darwin. */
 #define _DARWIN_C_SOURCE
 #include "libc_stub.h"
+#include "stub_alloc.h"
 #include "elfonmac.h"
 #include "elf.h"
 #include <errno.h>
@@ -32,7 +33,7 @@ static long result(long r) {
   return r;
 }
 static long alloc_result(void *p, size_t n) {
-  if (!p && n) guest_errno = 12; /* ENOMEM */
+  if (!p && n) guest_errno = errno == EINVAL ? 22 : 12;
   return (long)(uintptr_t)p;
 }
 static long output(const char *s, size_t n) {
@@ -106,10 +107,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return result(hook_getcwd((char *)a,(size_t)b)) < 0 ? 0 : a;
   case EOM_LC_unlink: return result(hook_unlinkat(-100,(const char *)a,0));
   case EOM_LC_mkdir: return result(hook_mkdirat(-100,(const char *)a,(int)b));
-  case EOM_LC_malloc: return alloc_result(malloc((size_t)a),(size_t)a);
-  case EOM_LC_calloc: return alloc_result(calloc((size_t)a,(size_t)b),a && b);
-  case EOM_LC_realloc: return alloc_result(realloc((void *)a,(size_t)b),(size_t)b);
-  case EOM_LC_free: free((void *)a); return 0;
+  case EOM_LC_malloc: return alloc_result(eom_stub_malloc((size_t)a),(size_t)a);
+  case EOM_LC_calloc: return alloc_result(eom_stub_calloc((size_t)a,(size_t)b),a && b);
+  case EOM_LC_realloc: return alloc_result(eom_stub_realloc((void *)a,(size_t)b),(size_t)b);
+  case EOM_LC_free: if(eom_stub_free((void *)a)) {guest_errno=22;return -1;} return 0;
   case EOM_LC_memcpy: return (long)memcpy((void *)a,(const void *)b,(size_t)c);
   case EOM_LC_memmove: return (long)memmove((void *)a,(const void *)b,(size_t)c);
   case EOM_LC_memset: return (long)memset((void *)a,(int)b,(size_t)c);
@@ -122,7 +123,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_strncpy: return (long)strncpy((char *)a,(const char *)b,(size_t)c);
   case EOM_LC_strchr: return (long)strchr((const char *)a,(int)b);
   case EOM_LC_strrchr: return (long)strrchr((const char *)a,(int)b);
-  case EOM_LC_strdup: return alloc_result(strdup((const char *)a),1);
+  case EOM_LC_strdup: return alloc_result(eom_stub_strdup((const char *)a),1);
   case EOM_LC_strtol: { errno=0; long v=strtol((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return v; }
   case EOM_LC_strtoul: { errno=0; unsigned long v=strtoul((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return (long)v; }
   case EOM_LC_atoi: return atoi((const char *)a);
