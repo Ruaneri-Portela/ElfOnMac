@@ -53,3 +53,9 @@ binaries) skip `dynload.c` entirely: `main.c` maps their `PT_LOAD`
 segments, applies relocations, patches the syscall sites via
 `arch_patch_segment()`, and enters the guest. See
 [`../PROCESS_STARTUP.md`](../PROCESS_STARTUP.md) for the full checklist.
+
+The shim loader now validates ELF headers, segment ranges, symbol strings and
+relocation tables, resolves both regular and PLT RELA entries, rejects unsupported
+relocations, and restores segment page permissions after patching. It supports
+x86-64 shims only; an ARM64 guest's own dynamic interpreter handles its dependencies.
+Sectionless GNU-hash-only shims are not supported by this minimal loader.

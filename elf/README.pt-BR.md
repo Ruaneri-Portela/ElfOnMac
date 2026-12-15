@@ -53,3 +53,10 @@ BusyBox musl) não passam pelo `dynload.c`: `main.c` mapeia seus segmentos
 `PT_LOAD`, aplica relocações, faz patch dos pontos de syscall via
 `arch_patch_segment()` e entra no convidado. Veja o checklist completo em
 [`../PROCESS_STARTUP.pt-BR.md`](../PROCESS_STARTUP.pt-BR.md).
+
+O loader dos shims valida cabeçalhos ELF, limites dos segmentos, strings de
+símbolos e tabelas de relocação, resolve entradas RELA regulares e PLT, rejeita
+relocações não suportadas e restaura permissões de página após o patch.
+Suporta apenas shims x86-64; o interpretador dinâmico do convidado ARM64 cuida
+das próprias dependências. Shims sem seções e apenas com GNU hash não são
+suportados por este loader mínimo.

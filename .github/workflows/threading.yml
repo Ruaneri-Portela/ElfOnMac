@@ -1,4 +1,4 @@
-name: Threading regression tests
+name: Portable host regression tests
 on:
   push:
   pull_request:
@@ -18,3 +18,7 @@ jobs:
         run: |
           clang -std=gnu11 -Wall -Wextra -Werror -pthread -I. tests/threading_test.c threading.c -o /tmp/elfonmac-threading-test
           /tmp/elfonmac-threading-test
+      - name: Build and test ELF shim loader with synthetic fixtures
+        run: |
+          clang -std=gnu11 -Wall -Wextra -I. tests/dynload_test.c elf/dynload.c -o /tmp/elfonmac-dynload-test
+          /tmp/elfonmac-dynload-test

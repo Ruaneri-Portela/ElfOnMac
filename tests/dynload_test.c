@@ -1,0 +1,119 @@
+/* Synthetic ELF fixture for the shim loader. No guest code is executed. */
+#include "elf.h"
+#include "elf/dynload.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define VA UINT64_C(0x10000)
+enum { DYN = 0x200, SYM = 0x400, STR = 0x450, HASH = 0x480,
+       RELA = 0x500, JMP = 0x540, SLOT = 0x600, DATA = 0x608, PLT = 0x610 };
+static unsigned char bytes[2048];
+
+int arch_machine(void) { return EM_X86_64; }
+void arch_patch_module(void *base, uint64_t lo, size_t size) {
+  (void)base; (void)lo; (void)size;
+  assert(!"data-only test fixture must not be patched");
+}
+
+static void fixture(int bad) {
+  memset(bytes, 0, sizeof(bytes));
+  Elf64_Ehdr eh = {0};
+  memcpy(eh.e_ident, ELFMAG, SELFMAG);
+  eh.e_ident[EI_CLASS] = ELFCLASS64;
+  eh.e_ident[EI_DATA] = ELFDATA2LSB;
+  eh.e_ident[EI_VERSION] = EV_CURRENT;
+  eh.e_version = EV_CURRENT;
+  eh.e_type = ET_DYN;
+  eh.e_machine = bad == 1 ? EM_AARCH64 : EM_X86_64;
+  eh.e_ehsize = sizeof(eh);
+  eh.e_phoff = sizeof(eh);
+  eh.e_phentsize = sizeof(Elf64_Phdr);
+  eh.e_phnum = 2;
+  memcpy(bytes, &eh, sizeof(eh));
+  Elf64_Dyn dyn[] = {
+    {.d_tag = DT_SYMTAB, .d_un.d_ptr = VA + SYM},
+    {.d_tag = DT_STRTAB, .d_un.d_ptr = VA + STR},
+    {.d_tag = DT_STRSZ, .d_un.d_val = 15},
+    {.d_tag = DT_SYMENT, .d_un.d_val = sizeof(Elf64_Sym)},
+    {.d_tag = DT_HASH, .d_un.d_ptr = VA + HASH},
+    {.d_tag = DT_RELA, .d_un.d_ptr = VA + RELA},
+    {.d_tag = DT_RELASZ, .d_un.d_val = sizeof(Elf64_Rela)},
+    {.d_tag = DT_RELAENT, .d_un.d_val = bad == 2 ? 0 : sizeof(Elf64_Rela)},
+    {.d_tag = DT_JMPREL, .d_un.d_ptr = VA + JMP},
+    {.d_tag = DT_PLTRELSZ, .d_un.d_val = sizeof(Elf64_Rela)},
+    {.d_tag = DT_PLTREL, .d_un.d_val = DT_RELA},
+    {.d_tag = bad == 3 ? DT_DEBUG : DT_NULL},
+  };
+  Elf64_Phdr ph[] = {
+    {.p_type = PT_LOAD, .p_flags = PF_R | PF_W, .p_vaddr = VA,
+     .p_filesz = sizeof(bytes), .p_memsz = bad == 4 ? 1 : sizeof(bytes)},
+    {.p_type = PT_DYNAMIC, .p_flags = PF_R | PF_W,
+     .p_offset = DYN, .p_vaddr = VA + DYN,
+     .p_filesz = sizeof(dyn), .p_memsz = sizeof(dyn)},
+  };
+  memcpy(bytes + eh.e_phoff, ph, sizeof(ph));
+  memcpy(bytes + DYN, dyn, sizeof(dyn));
+  Elf64_Sym symbols[] = {
+    {0},
+    {.st_name = bad == 5 ? 999 : 1, .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+     .st_shndx = 1, .st_value = VA + SLOT, .st_size = 8},
+    {.st_name = 6, .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+     .st_shndx = 1, .st_value = VA + DATA, .st_size = 8},
+  };
+  memcpy(bytes + SYM, symbols, sizeof(symbols));
+  memcpy(bytes + STR, "\0slot\0data\0plt\0", 15);
+  uint32_t hash[] = {1, 3, 1, 0, 2, 0};
+  memcpy(bytes + HASH, hash, sizeof(hash));
+  Elf64_Rela relative = {
+    .r_offset = bad == 6 ? VA + 0x100000 : VA + SLOT,
+    .r_info = ELF64_R_INFO(0, R_X86_64_RELATIVE),
+    .r_addend = VA + DATA,
+  };
+  Elf64_Rela jump = {
+    .r_offset = VA + PLT,
+    .r_info = ELF64_R_INFO(bad == 7 ? 99 : 2, R_X86_64_JUMP_SLOT),
+  };
+  memcpy(bytes + RELA, &relative, sizeof(relative));
+  memcpy(bytes + JMP, &jump, sizeof(jump));
+  uint64_t data = 0x12345678;
+  memcpy(bytes + DATA, &data, sizeof(data));
+}
+
+int main(void) {
+  char path[] = "/tmp/elfonmac-shim-test-XXXXXX";
+  int fd = mkstemp(path);
+  assert(fd >= 0);
+  FILE *f = fdopen(fd, "wb");
+  assert(f);
+  for (int bad = 1; bad <= 7; bad++) {
+    fixture(bad);
+    rewind(f);
+    assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
+    assert(fflush(f) == 0);
+    assert(elf_dyn_load(path) == -1);
+  }
+  fixture(0);
+  rewind(f);
+  assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
+  assert(fclose(f) == 0);
+  assert(elf_dyn_load(path) == 0);
+  uint64_t slot = elf_dyn_resolve("slot"), data = elf_dyn_resolve("data");
+  assert(slot && data);
+  uint64_t actual;
+  memcpy(&actual, (void *)(uintptr_t)slot, sizeof(actual));
+  assert(actual == data);
+  memcpy(&actual, (void *)(uintptr_t)data, sizeof(actual));
+  assert(actual == 0x12345678);
+  memcpy(&actual, (void *)(uintptr_t)(data + (PLT - DATA)), sizeof(actual));
+  assert(actual == data);
+  assert(elf_dyn_load(path) == 0);
+  assert(elf_dyn_resolve("slot") == slot);
+  assert(elf_dyn_resolve("missing") == 0);
+  unlink(path);
+  puts("shim loader regression tests passed");
+  return 0;
+}
