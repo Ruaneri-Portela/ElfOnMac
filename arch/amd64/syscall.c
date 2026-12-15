@@ -281,20 +281,35 @@ int arch_machine(void) { return EM_X86_64; }
 typedef struct {
   amd64_regs_t regs;
   uint64_t stack, tls;
-  int set_tls;
+  int set_tls,tid;
+  int *ctid;
+  unsigned long flags;
+  pthread_mutex_t gate;
 } clone_ctx_t;
+extern __thread int g_in_guest_thread,g_guest_tid;
+extern __thread int *g_clear_child_tid;
+extern void eom_register_guest_tid(int tid,pthread_t th);
 
 static void *clone_child(void *arg) {
-  clone_ctx_t saved = *(clone_ctx_t *)arg;
-  free(arg);
-  clone_ctx_t *c = &saved;
+  clone_ctx_t *start=arg;
+  pthread_mutex_lock(&start->gate);
+  pthread_mutex_unlock(&start->gate);
+  clone_ctx_t saved={.regs=start->regs,.stack=start->stack,.tls=start->tls,
+                     .set_tls=start->set_tls,.tid=start->tid,.ctid=start->ctid,
+                     .flags=start->flags};
+  pthread_mutex_destroy(&start->gate);free(start);
+  clone_ctx_t *c=&saved;
+  g_in_guest_thread=1;g_guest_tid=c->tid;
+  if(c->flags&0x00200000UL)g_clear_child_tid=c->ctid;
+  if((c->flags&0x01000000UL)&&c->ctid)
+    __atomic_store_n(c->ctid,c->tid,__ATOMIC_RELEASE);
   if (c->set_tls)
     guest_fs_base = guest_to_host(c->tls);
   /* cada thread convidada tem a sua propria hook stack */
   void *hs = mmap(NULL, 64 * 1024, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (hs != MAP_FAILED)
-    tls_hook_stack = (uint64_t)hs + 64 * 1024 - 256;
+  if(hs==MAP_FAILED)os_exit(127);
+  tls_hook_stack = (uint64_t)hs + 64 * 1024 - 256;
   uint64_t stack = guest_to_host(c->stack);
   uint64_t *sp = (uint64_t *)(uintptr_t)(stack & ~0xFULL);
   *--sp = c->regs.rip; /* `ret` apos os pops */
@@ -314,24 +329,38 @@ static void *clone_child(void *arg) {
   __builtin_unreachable();
 }
 
-static long do_clone(amd64_regs_t *r, long flags, long stack, long tls) {
+static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,long tls) {
   if (!(flags & 0x10000)) return hook_fork_safe();
+  /* The current JIT still has shared per-site spill slots and a shared FS
+   * base. Concurrent guest threads can corrupt registers and TLS. */
+  if(!getenv("EOM_EXPERIMENTAL_INTEL_THREADS"))return -38;
   if (!stack) return -22;
+  if((flags&0x00100000UL)&&!ptid)return -14;
+  if((flags&0x01200000UL)&&!ctid)return -14;
   if (eom_thread_reserve()) return -11;
   clone_ctx_t *c = calloc(1, sizeof(*c));
   if (!c) { eom_thread_refund(); return -12; }
   c->regs = *r;
   c->stack = (uint64_t)stack;
   c->set_tls = (flags & 0x80000) != 0; /* CLONE_SETTLS */
-  c->tls = (uint64_t)tls;
-  pthread_t tid;
-  if (pthread_create(&tid, NULL, clone_child, c) != 0) {
-    free(c);
-    eom_thread_refund();
-    return -11;
+  c->tls=(uint64_t)tls;c->flags=(unsigned long)flags;
+  c->ctid=(int *)(uintptr_t)guest_to_host((uint64_t)ctid);
+  int guest_tid=eom_allocate_guest_tid();c->tid=guest_tid;
+  if(pthread_mutex_init(&c->gate,NULL)){
+    free(c);eom_thread_refund();return -11;
   }
+  pthread_mutex_lock(&c->gate);
+  pthread_t tid;
+  if(pthread_create(&tid,NULL,clone_child,c)){
+    pthread_mutex_unlock(&c->gate);pthread_mutex_destroy(&c->gate);
+    free(c);eom_thread_refund();return -11;
+  }
+  eom_register_guest_tid(guest_tid,tid);
+  if(flags&0x00100000UL)
+    __atomic_store_n((int *)(uintptr_t)guest_to_host((uint64_t)ptid),guest_tid,__ATOMIC_RELEASE);
   pthread_detach(tid);
-  return (long)(uintptr_t)tid;
+  pthread_mutex_unlock(&c->gate);
+  return guest_tid;
 }
 
 /* ------------------------------------------------------------------ */
@@ -727,7 +756,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
       *(uint8_t *)a2 = 1; /* CPU 0 */
     }
     return 1; /* numero de CPUs */
-  case 56: return do_clone(r, a0, a1, a4);            /* clone */
+  case 56: return do_clone(r,a0,a1,a2,a3,a4);            /* clone */
   case 202: return elf_futex((uint32_t *)a0, (int)a1, (uint32_t)a2,
                              (const struct timespec *)a3, (uintptr_t)a4,
                              (int)a5); /* futex */

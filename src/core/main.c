@@ -1064,6 +1064,7 @@ int main(int argc, const char **argv) {
   }
 
   if (eom_session_init()) die("guest session limits");
+  eom_guest_threads_init();
   page_size = (uint64_t)sysconf(_SC_PAGESIZE);
   g_guest_page_size = page_size;
   {

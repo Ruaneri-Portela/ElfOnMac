@@ -1876,6 +1876,15 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   int host_sig=lin_to_mac_sig(sig);
   if(sigsetsize!=8 || host_sig<=0 || (act && (sig==9 || sig==19)))return fail(22);
+#if defined(__x86_64__)
+  /* SIGTRAP belongs to the JIT's int3 dispatcher. Never replace it with
+   * a guest handler. Full guest trap delivery needs explicit chaining. */
+  if(sig==5){
+    if(act)return fail(38);
+    if(old)memset(old,0,sizeof(*old));
+    return 0;
+  }
+#endif
   eom_sigslot_t prior=g_sigslots[sig];
   struct sigaction sa, oldsa;
   memset(&sa, 0, sizeof(sa));
@@ -2273,6 +2282,23 @@ static struct {
   pthread_t th;
 } g_guest_threads[EOM_MAX_GUEST_THREADS];
 static pthread_mutex_t g_guest_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_guest_main_thread;
+static pthread_once_t thread_registry_once=PTHREAD_ONCE_INIT;
+static void registry_prepare(void){pthread_mutex_lock(&g_guest_threads_lock);}
+static void registry_parent(void){pthread_mutex_unlock(&g_guest_threads_lock);}
+static void registry_child(void){
+  memset(g_guest_threads,0,sizeof(g_guest_threads));
+  g_guest_main_thread=pthread_self();
+  g_guest_tid=0;
+  g_in_guest_thread=0;
+  g_clear_child_tid=NULL;
+  pthread_mutex_unlock(&g_guest_threads_lock);
+}
+static void registry_setup(void){
+  g_guest_main_thread=pthread_self();
+  pthread_atfork(registry_prepare,registry_parent,registry_child);
+}
+void eom_guest_threads_init(void){pthread_once(&thread_registry_once,registry_setup);}
 void eom_register_guest_tid(int tid, pthread_t th) {
   pthread_mutex_lock(&g_guest_threads_lock);
   for (int i = 0; i < EOM_MAX_GUEST_THREADS; i++) {
@@ -2293,7 +2319,7 @@ void eom_unregister_guest_tid(int tid) {
 }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out) {
   if (tid == getpid()) {
-    *out = pthread_main_np();
+    *out = g_guest_main_thread;
     return 0;
   }
   pthread_mutex_lock(&g_guest_threads_lock);
@@ -2310,6 +2336,7 @@ int eom_guest_tid_to_pthread(int tid, pthread_t *out) {
 
 #if defined(__aarch64__) || defined(__arm64__)
 typedef struct {
+  pthread_mutex_t gate;
   void *stack;
   uint64_t tls;
   uint64_t regs[31]; /* x1..x30 + entry */
@@ -2325,8 +2352,15 @@ typedef struct {
 #define EOM_CLONE_CHILD_SETTID  0x01000000UL
 
 static void *thread_starter(void *arg) {
-  thread_start_t t = *(thread_start_t *)arg;
-  free(arg);
+  thread_start_t *start=arg;
+  pthread_mutex_lock(&start->gate);
+  pthread_mutex_unlock(&start->gate);
+  /* Do not copy the pthread mutex object; copy only guest fields. */
+  thread_start_t t={.stack=start->stack,.tls=start->tls,.ctid=start->ctid,
+                    .flags=start->flags,.tid=start->tid};
+  memcpy(t.regs,start->regs,sizeof(t.regs));
+  pthread_mutex_destroy(&start->gate);
+  free(start);
   g_in_guest_thread = 1;
   {
     /* Host altstack for the crash handler (see install_crash_handler). */
@@ -2344,7 +2378,6 @@ static void *thread_starter(void *arg) {
   if (t.tls > 0x10000)
     g_thread_guest_tp_good = t.tls;
   g_guest_tid = t.tid;
-  eom_register_guest_tid(t.tid, pthread_self());
   if ((t.flags & EOM_CLONE_CHILD_SETTID) && t.ctid)
     __atomic_store_n(t.ctid,t.tid,__ATOMIC_RELEASE);
   if (t.flags & EOM_CLONE_CHILD_CLEARTID)
@@ -2403,15 +2436,24 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       t->regs[30] = resume_pc;  /* child entry: svc+4 */
     }
     int child_tid = t->tid;
+    if(pthread_mutex_init(&t->gate,NULL)){
+      free(t);eom_thread_refund();return fail(11);
+    }
+    pthread_mutex_lock(&t->gate);
     pthread_t th;
     int e = pthread_create(&th, NULL, thread_starter, t);
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[THR] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n",
               flags, stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
-    if (e) { free(t); eom_thread_refund(); return fail(11); }
+    if(e){
+      pthread_mutex_unlock(&t->gate);pthread_mutex_destroy(&t->gate);
+      free(t);eom_thread_refund();return fail(11);
+    }
+    eom_register_guest_tid(child_tid,th);
     pthread_detach(th);
     if ((flags & EOM_CLONE_PARENT_SETTID) && ptid)
       __atomic_store_n(ptid,child_tid,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&t->gate);
     return child_tid;
   }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
