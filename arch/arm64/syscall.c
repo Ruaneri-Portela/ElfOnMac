@@ -771,10 +771,12 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       continue;
 
     int nr = -1;
-    uint32_t prev;
-    memcpy(&prev, p - 4, 4);
-    if ((prev & 0xFFC00000) == 0xD2800000 && (prev & 0x1F) == 8)
-      nr = (prev >> 5) & 0xFFFF;
+    if (p != (uint8_t *)seg) {
+      uint32_t prev;
+      memcpy(&prev, p - 4, 4);
+      if ((prev & 0xFFC00000) == 0xD2800000 && (prev & 0x1F) == 8)
+        nr = (prev >> 5) & 0xFFFF;
+    }
 
     /* A detecção estática do nr (olhando a instrução anterior) é falível:
      * um MOVZ x8 anterior pode pertencer a outro caminho. Usamos sempre
@@ -815,7 +817,12 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
             munmap(res, 256ULL * 1024 * 1024);
             continue;
           }
-          near = m; /* reserva fica vazada de proposito, como as regioes */
+          /* The trampoline mapping persists; release unused guard space
+           * from this temporary placement reservation. */
+          munmap(res, 0x10000);
+          munmap((uint8_t *)m + 4ULL * 1024 * 1024,
+                 256ULL * 1024 * 1024 - 0x10000 - 4ULL * 1024 * 1024);
+          near = m;
         }
         if (near) {
           jit_region = near;

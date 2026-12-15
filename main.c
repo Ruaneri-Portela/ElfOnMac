@@ -882,14 +882,21 @@ int main(int argc, const char **argv) {
    */
   void *desired = eh.e_type == ET_EXEC ? (void *)lo : NULL;
   void *base = MAP_FAILED;
+  void *arm_arena = MAP_FAILED;
+  const size_t arm_arena_size = 128ULL * 1024 * 1024;
   if (eh.e_machine == EM_AARCH64 && eh.e_type == ET_EXEC) {
     /* ET_EXEC nao tem relocacoes: os ponteiros absolutos do binario
      * apontam para os enderecos de link, por isso a imagem tem de ser
      * carregada exatamente onde o kernel Linux a colocaria. */
+    /* Never replace an unknown host mapping just to obtain a guest VA. */
     base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+                MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base != MAP_FAILED && base != desired) {
+      munmap(base, hi - lo);
+      base = MAP_FAILED;
+    }
     if (base == MAP_FAILED && elfonmac_verbose)
-      fprintf(stderr, "[!] mmap fixo em %p falhou, usando arena\n", desired);
+      fprintf(stderr, "[!] preferred mapping at %p unavailable; using arena\n", desired);
   }
   if (base == MAP_FAILED) {
     if (eh.e_machine == EM_AARCH64) {
@@ -899,12 +906,13 @@ int main(int argc, const char **argv) {
         close(fd);
         return 1;
       }
-      void *arena = mmap(NULL, 128ULL * 1024 * 1024, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANON, -1, 0);
-      if (arena == MAP_FAILED) die("mmap arena");
-      desired = (uint8_t *)arena + 0x100000;
-      base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
-                  MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+      arm_arena = mmap(NULL, arm_arena_size, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+      if (arm_arena == MAP_FAILED) die("mmap arena");
+      desired = (uint8_t *)arm_arena + 0x100000;
+      if (mprotect(desired, hi - lo, PROT_READ | PROT_WRITE) != 0)
+        die("mprotect load image");
+      base = desired;
     } else {
       base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -972,31 +980,40 @@ int main(int argc, const char **argv) {
 
   }
 
-  /* Trampolines perto da imagem (alcance de ±128 MB dos branches AArch64) */
+  /* Reserve JIT pages without replacing arbitrary host mappings. MAP_FIXED
+   * is used only inside the PROT_NONE arena owned by this loader. */
   if (eh.e_machine == EM_AARCH64) {
-    size_t span = (size_t)((vmax - vmin + page_size - 1) & ~(page_size - 1));
+    size_t span = (size_t)(hi - lo);
     jit_region_external_size = 4ULL * 1024 * 1024;
-    /* MAP_JIT: unico mecanismo que o macOS aceita para memoria executavel
-     * gerada em runtime (W^X alternado com pthread_jit_write_protect_np). */
+    uintptr_t image_end = (uintptr_t)base + span;
+    if (arm_arena != MAP_FAILED) {
+      uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
+      if (image_end <= arena_end &&
+          jit_region_external_size <= arena_end - image_end) {
+        void *j = mmap((void *)image_end, jit_region_external_size,
+                       PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
+        if (j != MAP_FAILED)
+          jit_region_external = j;
+      }
+    }
     for (int t = 0; t < 32 && !jit_region_external; t++) {
-      void *cand = (uint8_t *)base + span + page_size * (uintptr_t)(t + 1);
-      void *m = mmap(cand, jit_region_external_size,
-                     PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
-      if (m != MAP_FAILED) jit_region_external = m;
-    }
-    if (!jit_region_external) {
-      void *hint = (uint8_t *)base + span + page_size;
-      void *m = mmap(hint, jit_region_external_size,
+      uintptr_t hint = image_end + page_size + (uintptr_t)t * 0x400000;
+      void *j = mmap((void *)hint, jit_region_external_size,
                      PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-      if (m != MAP_FAILED) jit_region_external = m;
+      if (j == MAP_FAILED)
+        continue;
+      uintptr_t addr = (uintptr_t)j;
+      uintptr_t dist = addr > image_end ? addr - image_end : image_end - addr;
+      if (dist < 0x6000000)
+        jit_region_external = j;
+      else
+        munmap(j, jit_region_external_size);
     }
     if (!jit_region_external) {
-      void *m = mmap(NULL, jit_region_external_size,
-                     PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-      if (m != MAP_FAILED) jit_region_external = m;
+      fprintf(stderr, "[-] cannot allocate ARM64 JIT pages near ELF image\n");
+      return 1;
     }
     if (elfonmac_verbose)
       fprintf(stderr, "[+] JIT trampolines @ %p\n", jit_region_external);
@@ -1084,10 +1101,26 @@ int main(int argc, const char **argv) {
     }
     uint64_t ilo = align_down(ivmin);
     uint64_t ispan = align_up(ivmax) - ilo;
-    /* perto da imagem principal: os branches do JIT alcancam */
-    void *iwant = (uint8_t *)base + 0x4000000;
-    void *ib = mmap(iwant, ispan, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    /* The old fixed 64 MiB offset could overwrite the image or JIT.
+     * Prefer unused pages in our arena; otherwise request a non-fixed hint. */
+    uintptr_t iwant = (uintptr_t)base + 0x4000000;
+    uintptr_t image_end = (uintptr_t)base + (hi - lo);
+    uintptr_t jit_start = (uintptr_t)jit_region_external;
+    uintptr_t jit_end = jit_start + jit_region_external_size;
+    if (iwant < image_end) iwant = image_end;
+    void *ib = MAP_FAILED;
+    if (arm_arena != MAP_FAILED) {
+      uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
+      if (jit_start >= (uintptr_t)arm_arena && jit_start < arena_end &&
+          iwant < jit_end)
+        iwant = jit_end;
+      if (iwant <= arena_end && ispan <= arena_end - iwant &&
+          mprotect((void *)iwant, ispan, PROT_READ | PROT_WRITE) == 0)
+        ib = (void *)iwant;
+    }
+    if (ib == MAP_FAILED)
+      ib = mmap((void *)iwant, ispan, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON, -1, 0);
     if (ib == MAP_FAILED)
       die("mmap interp");
     for (int i = 0; i < ieh.e_phnum; i++) {
