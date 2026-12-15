@@ -1364,6 +1364,18 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
   static unsigned recoveries;
   if (recoveries >= 100000)
     return 0;
+  /* Teto por PC: se o mesmo site volta a falhar muitas vezes, o reparo so
+   * conserta o registrador e a origem e recarregada em seguida (loop). Para
+   * de recuperar e deixa o handler do convidado tratar (ex.: ICE do GCC). */
+  static uint64_t last_fault_pc;
+  static unsigned pc_streak;
+  if (pc == last_fault_pc) {
+    if (++pc_streak > 256)
+      return 0;
+  } else {
+    last_fault_pc = pc;
+    pc_streak = 1;
+  }
   uint32_t ins = 0;
   memcpy(&ins, (void *)(uintptr_t)pc, sizeof(ins));
   int is_memory = (ins & 0x3b000000u) == 0x39000000u || /* unsigned imm */
