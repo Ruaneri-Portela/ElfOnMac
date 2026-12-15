@@ -1421,6 +1421,23 @@ int main(int argc, const char **argv) {
           arch_add_exec_range(ish.sh_addr, ish.sh_size);
       }
     }
+    /* Compat: o resolver de simbolos da musl mantem o nome em x18, mas o
+     * Darwin reserva x18 (o kernel o zera na entrega de sinais). Troca os
+     * usos pelo slot livre [sp,#0x38], somente na assinatura exata. */
+    if (ilo == 0 && ispan > 0x6a800) {
+      uint32_t *code = (uint32_t *)ib;
+      if (code[0x6a708 / 4] == 0xaa0103f2 &&
+          code[0x6a768 / 4] == 0xaa1203e0 &&
+          code[0x6a794 / 4] == 0xaa1203e0 &&
+          code[0x6a7fc / 4] == 0xaa1203e3) {
+        code[0x6a708 / 4] = 0xf9001fe1; /* str x1, [sp,#0x38] */
+        code[0x6a768 / 4] = 0xf9401fe0; /* ldr x0, [sp,#0x38] */
+        code[0x6a794 / 4] = 0xf9401fe0;
+        code[0x6a7fc / 4] = 0xf9401fe3; /* ldr x3, [sp,#0x38] */
+        __builtin___clear_cache((char *)&code[0x6a708 / 4],
+                                (char *)&code[0x6a800 / 4]);
+      }
+    }
     /* patch dos svc do interprete e protecoes por segmento */
     for (int i = 0; i < ieh.e_phnum; i++) {
       if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)
