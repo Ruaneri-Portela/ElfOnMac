@@ -677,7 +677,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 74: return hook_fsync((int)a0);
   case 75: return hook_fdatasync((int)a0);
   case 73: return hook_flock((int)a0, (int)a1);
-  case 76: return truncate((const char *)a0, (off_t)a1);
+  case 76: return hook_truncate((const char *)a0, a1);
   case 77: return ftruncate((int)a0, (off_t)a1);
   case 81: return hook_fchdir((int)a0);
   case 96: return hook_gettimeofday((struct timeval *)a0, (void *)a1);

@@ -106,7 +106,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
      *      register): preserve the delta relative to EL0 at handler entry
      *      when that still looks like the same junk TP.
      * A per-PC streak cap prevents recovery loops on unrelated faults. */
-    if ((sig == SIGSEGV || sig == SIGBUS) && far < 0x10000 && pc &&
+    /* A negative TLS displacement may underflow when the saved TP is zero
+     * (musl errno is TP-0xa4). Restrict recovery to the known offsets. */
+    int negative_tls = far == (uint64_t)-0xa4 || far == (uint64_t)-104;
+    if ((sig == SIGSEGV || sig == SIGBUS) && (far < 0x10000 || negative_tls) && pc &&
         !getenv("EOM_NO_TP_RECOVER")) {
       uint64_t cur = 0;
       __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur));
@@ -130,7 +133,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           int fixed = -1;
           uint64_t nv = 0;
           /* (a) mrs-fed base register */
-          for (int k = 1; k <= 6 && fixed < 0; k++) {
+          for (int k = 1; !negative_tls && k <= 6 && fixed < 0; k++) {
             uint32_t ins = 0;
             if (pc < (uint64_t)4 * k ||
                 !crash_read(pc - (uint64_t)4 * k, &ins, sizeof(ins)))
@@ -151,11 +154,12 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
            * exact known delta vs cur; a tag mismatch between the `mrs`
            * junk value and handler EL0 would otherwise misplace the
            * access by ~0x1000 and corrupt neighbouring TLS fields. */
-          if (fixed < 0 && cur < 0x10000 && far >= 0x100) {
+          if (fixed < 0 && cur < 0x10000 && (far >= 0x100 || negative_tls)) {
             for (int i = 0; i < 29; i++) {
-              if (regs[i] >= 0x10000 || far != regs[i])
+              if ((!negative_tls && regs[i] >= 0x10000) || far != regs[i])
                 continue;
-              int64_t delta = (int64_t)regs[i] - (int64_t)cur;
+              int64_t delta = negative_tls ? (int64_t)far :
+                                             (int64_t)regs[i] - (int64_t)cur;
               if (delta != 0 && delta != -0xa4 && delta != -104)
                 continue;
               fixed = i;

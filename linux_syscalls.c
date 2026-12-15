@@ -267,6 +267,7 @@ static uint64_t g_dir_off;
 static int g_proc_pos;
 
 extern void *jit_stack_top;
+#if defined(__aarch64__) || defined(__arm64__)
 extern __thread uintptr_t g_thread_guest_tp_good;
 /* Guest LR of the current syscall: x30 slot of the innermost save frame
  * on this host thread's JIT slice. */
@@ -274,14 +275,20 @@ static inline void *guest_lr(void) {
   void *fr = eom_cur_frame();
   if (fr)
     return *(void **)((char *)fr + 496);
-  return *(void **)((char *)jit_stack_top - 0x500 + 496);
+  return jit_stack_top ? *(void **)((char *)jit_stack_top - 0x500 + 496) : NULL;
 }
 static inline uint64_t *cur_save_frame(void) {
   void *fr = eom_cur_frame();
   if (fr)
     return (uint64_t *)fr;
-  return (uint64_t *)((char *)jit_stack_top - 0x500);
+  return jit_stack_top ? (uint64_t *)((char *)jit_stack_top - 0x500) : NULL;
 }
+#else
+/* x86-64 has its own register save frame and clone implementation. */
+__thread uintptr_t g_thread_guest_tp_good;
+static inline void *guest_lr(void) { return NULL; }
+static inline uint64_t *cur_save_frame(void) { return NULL; }
+#endif
 extern uintptr_t g_host_tp;
 static inline uintptr_t enter_host_tls(void) {
   uintptr_t tp;
@@ -492,7 +499,9 @@ long hook_time(long *tloc) {
   return (long)now;
 }
 long hook_truncate(const char *path, int64_t length) {
-  return RET(truncate(path, (off_t)length));
+  char mapped[EOM_PATH_CAP];
+  const char *host = map_guest_path(path, mapped, sizeof(mapped));
+  return host ? RET(truncate(host, (off_t)length)) : RET(-1);
 }
 long hook_ftruncate(int fd, int64_t length) {
   return RET(ftruncate(fd, (off_t)length));
@@ -764,6 +773,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     ssize_t wr = write(2, b, (size_t)(p - b));
     (void)wr;
     /* dump de todos os registos, com modulo+offset quando conhecido */
+#if defined(__aarch64__) || defined(__arm64__)
     for (int i = 0; i < 29; i++) {
       uintptr_t v = (uintptr_t)uc->uc_mcontext->__ss.__x[i];
       uintptr_t off = 0;
@@ -797,6 +807,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         (void)wr;
       }
     }
+#endif
   }
   if (!s.handler || s.handler == (void *)1) return;
   uintptr_t old_tp;
@@ -1093,6 +1104,9 @@ long hook_fallocate(int fd, int mode, long off, long len) {
   return RET(ftruncate(fd, (off_t)(off + len)));
 }
 long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev) {
+  char mapped[EOM_PATH_CAP];
+  path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   return RET(mknodat(mac_dirfd(dirfd), path, (mode_t)mode, (dev_t)dev));
 }
 long hook_memfd_create(const char *name, unsigned flags) {
@@ -1261,6 +1275,7 @@ int eom_guest_tid_to_pthread(int tid, pthread_t *out) {
   return -1;
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
 typedef struct {
   void *stack;
   uint64_t tls;
@@ -1368,6 +1383,15 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
   }
   return p == -1 ? RET(p) : (long)p;
 }
+#else
+long hook_clone(unsigned long flags, void *stack, int *ptid,
+                unsigned long tls, int *ctid, unsigned long unused_x5,
+                unsigned long resume_pc, void *frame) {
+  (void)flags; (void)stack; (void)ptid; (void)tls; (void)ctid;
+  (void)unused_x5; (void)resume_pc; (void)frame;
+  return -38; /* x86-64 uses do_clone in its architecture dispatcher. */
+}
+#endif
 /* O convidado fala Linux: AF_INET6 e 10; no Darwin e 30. */
 static int lin_domain_to_mac(int d) { return d == 10 ? AF_INET6 : d; }
 
