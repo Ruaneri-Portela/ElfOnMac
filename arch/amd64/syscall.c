@@ -21,6 +21,7 @@
 #include "elfonmac.h"
 #include "guest_limits.h"
 #include "guest_stack.h"
+#include "guest_x86_emit.h"
 #include "elf/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
@@ -84,39 +85,19 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   (void)si;
   ucontext_t *uc = (ucontext_t *)ctx;
   x86_thread_state64_t *sc = &uc->uc_mcontext->__ss;
-  amd64_regs_t r = {
-      .rax = sc->__rax, .rbx = sc->__rbx, .rcx = sc->__rcx,
-      .rdx = sc->__rdx, .rsi = sc->__rsi, .rdi = sc->__rdi,
-      .rbp = sc->__rbp, .rsp = sc->__rsp, .r8 = sc->__r8,
-      .r9 = sc->__r9,  .r10 = sc->__r10, .r11 = sc->__r11,
-      .r12 = sc->__r12, .r13 = sc->__r13, .r14 = sc->__r14,
-      .r15 = sc->__r15, .rflags = sc->__rflags,
-  };
-  /* so tratamos SIGTRAP gerado pelo nosso propriocodigo CC; outros
-   * SIGTRAPs (ex.: notificacao de fork no filho) nao sao syscalls. */
-  r.rip = (uint64_t)sc->__rip + 1;
-  uint8_t *pc = (uint8_t *)(uintptr_t)sc->__rip;
-  if (pc < (uint8_t *)0x1000 || (pc[-1] != 0xCC && pc[-2] != 0xCC)) {
-    sc->__rip += 1; /* trap estranho: avanca para nao repetir */
-    return;
-  }
-  /* int3: RIP apos o trap e site+2. Redireciona para a trampoline JIT
-   * gerada para este syscall; ela salva/restaura regs e retorna a site+2. */
-  uint64_t site = (uint64_t)sc->__rip - 1;
-  for (int i = 0; i < n_trap_sites; i++) {
-    if (trap_sites[i] == site) {
-      if (getenv("ELFONMAC_TRAPDBG")) {
-        uint8_t *t=(uint8_t*)trap_tramps[i];
-        fprintf(stderr, "[TR] site=%llx tramp=%p tail=",
-                (unsigned long long)trap_sites[i],(void*)t);
-        for(int q=340;q<360;q++) fprintf(stderr,"%02x",t[q]);
-        fprintf(stderr,"\n");
-      }
-      sc->__rip = (uint64_t)trap_tramps[i];
-      return;
+  uint64_t site=(uint64_t)sc->__rip-1;
+  int n=__atomic_load_n(&n_trap_sites,__ATOMIC_ACQUIRE);
+  for(int i=0;i<n;i++){
+    if(trap_sites[i]==site){
+      sc->__rip=(uint64_t)trap_tramps[i];return;
     }
   }
-  sc->__rax = (uint64_t)hook_syscall_dispatch(&r);
+  /* Unknown traps must not become guest syscalls or skip instructions. */
+  struct sigaction sa={0};
+  sa.sa_handler=SIG_DFL;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGTRAP,&sa,NULL);
+  kill(getpid(),SIGTRAP);
 }
 
 static void install_trap_handler(void *stack_top) {
@@ -131,8 +112,8 @@ static void install_trap_handler(void *stack_top) {
 /* ------------------------------------------------------------------ */
 /*  JIT                                                                */
 /* ------------------------------------------------------------------ */
-#define JIT_SIZE (4 * 1024 * 1024)
-#define TRAMP_SIZE 320 /* trampoline gerada tem ~283 bytes */
+#define JIT_SIZE (16 * 1024 * 1024)
+#define TRAMP_SIZE EOM_X86_TRAMP_CAP
 
 static void die(const char *msg) {
   perror(msg);
@@ -151,7 +132,7 @@ static int n_direct_patches;
 uint8_t *jit_base; /* visivel para o handler de crash (debug) */
 static uint8_t *jit_cur;
 /* TLS do convidado e por thread do host (clone cria uma thread nova). */
-uint64_t guest_fs_base;
+static __thread uint64_t guest_fs_base;
 
 uint64_t elfonmac_get_fsbase(void) { return guest_fs_base; }
 static __thread uint64_t tls_hook_stack;
@@ -303,8 +284,7 @@ static void *clone_child(void *arg) {
   if(c->flags&0x00200000UL)g_clear_child_tid=c->ctid;
   if((c->flags&0x01000000UL)&&c->ctid)
     __atomic_store_n(c->ctid,c->tid,__ATOMIC_RELEASE);
-  if (c->set_tls)
-    guest_fs_base = guest_to_host(c->tls);
+  guest_fs_base=c->tls;
   /* cada thread convidada tem a sua propria hook stack */
   void *hs = mmap(NULL, 64 * 1024, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -331,8 +311,8 @@ static void *clone_child(void *arg) {
 
 static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,long tls) {
   if (!(flags & 0x10000)) return hook_fork_safe();
-  /* The current JIT still has shared per-site spill slots and a shared FS
-   * base. Concurrent guest threads can corrupt registers and TLS. */
+  /* The new per-thread trampoline/FS paths need native Darwin testing.
+   * Keep experimental opt-in until nested signals, TLS and joins pass. */
   if(!getenv("EOM_EXPERIMENTAL_INTEL_THREADS"))return -38;
   if (!stack) return -22;
   if((flags&0x00100000UL)&&!ptid)return -14;
@@ -343,7 +323,8 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
   c->regs = *r;
   c->stack = (uint64_t)stack;
   c->set_tls = (flags & 0x80000) != 0; /* CLONE_SETTLS */
-  c->tls=(uint64_t)tls;c->flags=(unsigned long)flags;
+  c->tls=c->set_tls?guest_to_host((uint64_t)tls):guest_fs_base;
+  c->flags=(unsigned long)flags;
   c->ctid=(int *)(uintptr_t)guest_to_host((uint64_t)ctid);
   int guest_tid=eom_allocate_guest_tid();c->tid=guest_tid;
   if(pthread_mutex_init(&c->gate,NULL)){
@@ -767,9 +748,11 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 158: /* ARCH_SET_FS */
     if (a0 == 0x1002) {
       guest_fs_base = guest_to_host((uint64_t)a1);
-      /* musl x86-64: %fs:0 e o self-pointer para o proprio TCB */
-      if (guest_fs_base)
-        *(uint64_t *)(uintptr_t)guest_fs_base = guest_fs_base;
+      return 0;
+    }
+    if(a0==0x1003){
+      if(!a1)return -14;
+      *(uint64_t *)(uintptr_t)guest_to_host((uint64_t)a1)=guest_fs_base;
       return 0;
     }
     return -22;
@@ -1042,155 +1025,21 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
 /* ------------------------------------------------------------------ */
 /*  Geracao do trampoline                                              */
 /* ------------------------------------------------------------------ */
-static uint8_t *build_trampoline(uint64_t hook_stack, uint64_t ret,
-                                 const uint8_t *tail, size_t tail_len) {
-  emitter e;
-  memset(&e, 0, sizeof(e));
-  e.base = e.p = jit_cur;
-
-  /* slot_rax <- RAX original */
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x05);
-  e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 0; e32(&e, 0); e.nref++;
-
-  /* slot_rsp <- RSP do convidado */
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x25);
-  e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 1; e32(&e, 0); e.nref++;
-
-  /* Descobre a hook stack da thread corrente sem perder nenhum registrador:
-   * empilha todos os GPRs na stack do convidado, chama o getter com RSP
-   * alinhado, restaura os GPRs e so entao troca de stack. */
-  {
-    static const uint8_t pushes[] = {
-        0x50, 0x53, 0x51, 0x52, 0x56, 0x57, 0x55,
-        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
-        0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
-    static const uint8_t pops[] = {
-        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,
-        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58,
-        0x5D, 0x5F, 0x5E, 0x5A, 0x59, 0x53, 0x50};
-    for (size_t i = 0; i < sizeof(pushes); i++)
-      e8(&e, pushes[i]);
-    e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x25);
-    e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 2; e32(&e, 0); e.nref++;
-    e8(&e, 0x48); e8(&e, 0x83); e8(&e, 0xE4); e8(&e, 0xF0); /* and $-16,%rsp */
-    e8(&e, 0x48); e8(&e, 0xB8);
-    uint64_t getter = (uint64_t)(uintptr_t)elfonmac_get_hook_stack;
-    e64(&e, getter);
-    e8(&e, 0xFF); e8(&e, 0xD0);                     /* call *%rax */
-    e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x05);
-    e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 3; e32(&e, 0); e.nref++;
-    e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x25);
-    e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 2; e32(&e, 0); e.nref++;
-    for (size_t i = 0; i < sizeof(pops); i++)
-      e8(&e, pops[i]);
-    e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x25);
-    e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 3; e32(&e, 0); e.nref++;
-  }
-  e8(&e, 0x48); e8(&e, 0x81); e8(&e, 0xEC);
-  e32(&e, 0x100); /* sub $256, %rsp */
+static long dispatch_frame(amd64_regs_t *r,uint64_t unused){
+  (void)unused;return hook_syscall_dispatch(r);
+}
+static uint8_t *build_trampoline(uint64_t hook_stack,uint64_t ret,
+                                 const uint8_t *tail,size_t tail_len){
   (void)hook_stack;
-
-  /* regs.rax = slot_rax; regs.rsp = slot_rsp */
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x05);
-  e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 0; e32(&e, 0); e.nref++;
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x44); e8(&e, 0x24); e8(&e, 0x00);
-
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x05);
-  e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 1; e32(&e, 0); e.nref++;
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x44); e8(&e, 0x24); e8(&e, 0x38);
-
-  /* RBX RCX RDX RSI RDI RBP -> 0x08 .. 0x30 */
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x5C); e8(&e, 0x24); e8(&e, 0x08);
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x4C); e8(&e, 0x24); e8(&e, 0x10);
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x54); e8(&e, 0x24); e8(&e, 0x18);
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x74); e8(&e, 0x24); e8(&e, 0x20);
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x7C); e8(&e, 0x24); e8(&e, 0x28);
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x6C); e8(&e, 0x24); e8(&e, 0x30);
-
-  /* R8..R15 -> 0x40 .. 0x78 */
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x44); e8(&e, 0x24); e8(&e, 0x40);
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x4C); e8(&e, 0x24); e8(&e, 0x48);
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x54); e8(&e, 0x24); e8(&e, 0x50);
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x5C); e8(&e, 0x24); e8(&e, 0x58);
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x64); e8(&e, 0x24); e8(&e, 0x60);
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x6C); e8(&e, 0x24); e8(&e, 0x68);
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x74); e8(&e, 0x24); e8(&e, 0x70);
-  e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x7C); e8(&e, 0x24); e8(&e, 0x78);
-
-  /* RFLAGS -> regs.rflags (pushfq; pop rax; mov rax,0x80(%rsp)) */
-  /* offset 0x80 nao cabe em disp8 (seria -128): usar disp32 */
-  e8(&e, 0x9C); e8(&e, 0x58);
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x84); e8(&e, 0x24);
-  e32(&e, 0x80);
-
-  { size_t off = offsetof(amd64_regs_t, rip);
-    e8(&e, 0x49); e8(&e, 0xBB); e64(&e, ret);
-    e8(&e, 0x4C); e8(&e, 0x89); e8(&e, 0x9C); e8(&e, 0x24);
-    e32(&e, (uint32_t)off); }
-  /* chama o hook: RDI = &regs */
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0xE7);       /* mov %rsp,%rdi */
-  e8(&e, 0x48); e8(&e, 0xB8); e64(&e, (uint64_t)hook_syscall_dispatch);
-  e8(&e, 0xFF); e8(&e, 0xD0);                     /* call *%rax */
-
-  /* resultado em slot_rax */
-  e8(&e, 0x48); e8(&e, 0x89); e8(&e, 0x05);
-  e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 0; e32(&e, 0); e.nref++;
-
-  /* restaura RFLAGS (usa RAX como temporario) */
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x84); e8(&e, 0x24);
-  e32(&e, 0x80);
-  e8(&e, 0x50); e8(&e, 0x9D);
-
-  /* restaura RBX..R15 */
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x5C); e8(&e, 0x24); e8(&e, 0x08);
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x4C); e8(&e, 0x24); e8(&e, 0x10);
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x54); e8(&e, 0x24); e8(&e, 0x18);
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x74); e8(&e, 0x24); e8(&e, 0x20);
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x7C); e8(&e, 0x24); e8(&e, 0x28);
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x6C); e8(&e, 0x24); e8(&e, 0x30);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x44); e8(&e, 0x24); e8(&e, 0x40);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x4C); e8(&e, 0x24); e8(&e, 0x48);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x54); e8(&e, 0x24); e8(&e, 0x50);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x5C); e8(&e, 0x24); e8(&e, 0x58);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x64); e8(&e, 0x24); e8(&e, 0x60);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x6C); e8(&e, 0x24); e8(&e, 0x68);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x74); e8(&e, 0x24); e8(&e, 0x70);
-  e8(&e, 0x4C); e8(&e, 0x8B); e8(&e, 0x7C); e8(&e, 0x24); e8(&e, 0x78);
-
-  /* RAX = resultado */
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x05);
-  e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 0; e32(&e, 0); e.nref++;
-
-  /* RSP <- slot_rsp (volta para a stack Linux) */
-  e8(&e, 0x48); e8(&e, 0x8B); e8(&e, 0x25);
-  e.ref[e.nref] = e.p; e.ref_slot[e.nref] = 1; e32(&e, 0); e.nref++;
-
-  /* bytes que foram sobrescritos pelo salto de 5 bytes */
-  g_last_tail_addr = (uint64_t)e.p;
-  for (size_t i = 0; i < tail_len; i++)
-    e8(&e, tail[i]);
-
-  /* retorno ao ponto logo apos o patch */
-  e8(&e, 0x49); e8(&e, 0xBB); e64(&e, ret);   /* movabs $ret,%r11 */
-  e8(&e, 0x41); e8(&e, 0xFF); e8(&e, 0xE3);   /* jmp *%r11 */
-
-  uint8_t *slot_rax = e.p;
-  e64(&e, 0);
-  uint8_t *slot_rsp = e.p;
-  e64(&e, 0);
-  uint8_t *slot_saved_rsp = e.p;
-  e64(&e, 0);
-  uint8_t *slot_hook = e.p;
-  e64(&e, 0);
-
-  uint8_t *slots[4] = {slot_rax, slot_rsp, slot_saved_rsp, slot_hook};
-  for (int i = 0; i < e.nref; i++) {
-    int64_t d = (int64_t)slots[e.ref_slot[i]] - ((int64_t)e.ref[i] + 4);
-    memcpy(e.ref[i], &d, 4);
-  }
-
-  jit_cur = e.p;
-  return e.base;
+  _Static_assert(sizeof(amd64_regs_t)==144,"x86 register frame");
+  _Static_assert(offsetof(amd64_regs_t,rip)==136,"x86 resume PC");
+  uint8_t *start=jit_cur;
+  uintptr_t tail_pc;
+  size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
+                        (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)dispatch_frame,
+                        0,0,ret,tail,tail_len,&tail_pc);
+  if(!n)die("x86 trampoline capacity");
+  jit_cur+=n;g_last_tail_addr=tail_pc;return start;
 }
 
 /*
@@ -1351,7 +1200,11 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
       if (x->op_count == 2 && x->operands[0].type == X86_OP_REG &&
           x->operands[1].type == X86_OP_MEM) {
         int r = reg_index(h, x->operands[0].reg);
-        if (r >= 0) {
+        if (r >= 0 && r!=4 && ins[0].size>=5 &&
+            x->operands[0].size==8 && x->operands[1].size==8 &&
+            x->operands[1].mem.segment==X86_REG_FS &&
+            x->operands[1].mem.base==X86_REG_INVALID &&
+            x->operands[1].mem.index==X86_REG_INVALID) {
           fsout[*nfs].off = (size_t)(va - (uint64_t)seg);
           fsout[*nfs].len = ins[0].size;
           fsout[*nfs].reg = r;
@@ -1407,32 +1260,21 @@ static void *emit_arith_helper(uint64_t addr, int reg, int op, uint64_t ret) {
 }
 
 /* Helper para `mov %fs:0x0,%reg': le o TLS guardado pelo arch_prctl. */
-static void *emit_fs_helper(int reg, int64_t disp, uint64_t ret) {
-  uint32_t disp32 = (uint32_t)disp;
-  if ((jit_cur - jit_base) + 64 > JIT_SIZE)
-    die("JIT region exhausted (fs helper)");
-  uint8_t *p = jit_cur;
-  uint8_t *start = p;
-  uint64_t slot = (uint64_t)&guest_fs_base;
-  *p++ = (uint8_t)(0x48 | (reg >= 8 ? 1 : 0)); /* movabs $slot,%reg */
-  *p++ = (uint8_t)(0xB8 + (reg & 7));
-  memcpy(p, &slot, 8); p += 8;
-  *p++ = (uint8_t)(0x48 | (reg >= 8 ? 5 : 0)); /* REX.W(+R+B) */
-  *p++ = 0x8B;                                 /* mov (%reg),%reg */
-  *p++ = (uint8_t)((reg & 7) << 3 | 4);        /* modrm: rm=SIB */
-  *p++ = (uint8_t)(0x20 | (reg & 7));          /* SIB: base=reg */
-  if (disp) {
-    *p++ = 0x48 | (reg >= 8 ? 1 : 0);          /* REX.W */
-    *p++ = 0x81;                               /* add $imm32,%reg */
-    *p++ = (uint8_t)(0xC0 | (reg & 7));
-    memcpy(p, &disp32, 4); p += 4;
-  }
-  *p++ = 0xFF; *p++ = 0x25;                    /* jmp *slot(%rip) */
-  uint32_t zero = 0;
-  memcpy(p, &zero, 4); p += 4;
-  memcpy(p, &ret, 8); p += 8;
-  jit_cur = p;
-  return start;
+static uint64_t read_guest_fs(amd64_regs_t *r,uint64_t displacement){
+  (void)r;
+  uint64_t value;
+  memcpy(&value,(void *)(uintptr_t)(guest_fs_base+displacement),sizeof(value));
+  return value;
+}
+static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret){
+  static const unsigned slot[16]={0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
+  if(reg<0||reg>=16||reg==4)die("unsupported FS destination");
+  uint8_t *start=jit_cur;
+  size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
+                        (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)read_guest_fs,
+                        (uint64_t)disp,slot[reg],ret,NULL,0,NULL);
+  if(!n)die("FS trampoline capacity");
+  jit_cur+=n;return start;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1466,7 +1308,10 @@ static void consider_insn(csh h, cs_insn *in, uint8_t *seg,
       x->operands[1].type == X86_OP_MEM && nfs && fsout &&
       *nfs < fsmax) {
     int r = reg_index(h, x->operands[0].reg);
-    if (r >= 0) {
+    if (r >= 0 && r!=4 && x->operands[0].size==8 &&
+        x->operands[1].size==8 && x->operands[1].mem.segment==X86_REG_FS &&
+        x->operands[1].mem.base==X86_REG_INVALID &&
+        x->operands[1].mem.index==X86_REG_INVALID) {
       fsout[*nfs].off = (size_t)(in->address - (uint64_t)seg);
       fsout[*nfs].len = in->size;
       fsout[*nfs].reg = r;
@@ -1598,7 +1443,8 @@ void arch_patch_segment(void *seg, size_t size) {
         die("JIT trap capacity exhausted");
       trap_tramps[n_trap_sites] = build_trampoline(
           hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-      trap_sites[n_trap_sites++] = (uint64_t)p;
+      trap_sites[n_trap_sites]=(uint64_t)p;
+      __atomic_add_fetch(&n_trap_sites,1,__ATOMIC_RELEASE);
       p[0] = 0xCC;
       p[1] = 0x90; /* RIP apos int3 deve ser p+2 */
       traps_here++;
@@ -1629,7 +1475,9 @@ void arch_patch_segment(void *seg, size_t size) {
     void *h = m->op == 0 ? emit_imm_helper(m->addr, m->reg, ret)
                          : emit_arith_helper(m->addr, m->reg, m->op, ret);
     /* o E9 tem 5 bytes: RIP apos ele e site+5 (nao site+len) */
-    int32_t rel = (int32_t)((int64_t)h - ((int64_t)site + 5));
+    int64_t delta=(int64_t)h-((int64_t)site+5);
+    if(delta<INT32_MIN||delta>INT32_MAX)die("x86 immediate helper out of range");
+    int32_t rel=(int32_t)delta;
     site[0] = 0xE9;
     memcpy(site + 1, &rel, 4);
     for (size_t k = 5; k < m->len; k++)
@@ -1640,7 +1488,9 @@ void arch_patch_segment(void *seg, size_t size) {
     uint8_t *site = (uint8_t *)seg + m->off;
     uint64_t ret = (uint64_t)(site + m->len);
     void *h = emit_fs_helper(m->reg, m->disp, ret);
-    int32_t rel = (int32_t)((int64_t)h - ((int64_t)site + 5));
+    int64_t delta=(int64_t)h-((int64_t)site+5);
+    if(delta<INT32_MIN||delta>INT32_MAX)die("x86 FS helper out of range");
+    int32_t rel=(int32_t)delta;
     site[0] = 0xE9;
     memcpy(site + 1, &rel, 4);
     for (size_t k = 5; k < m->len; k++)

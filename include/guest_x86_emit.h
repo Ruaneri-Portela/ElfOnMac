@@ -1,0 +1,11 @@
+#ifndef EOM_GUEST_X86_EMIT_H
+#define EOM_GUEST_X86_EMIT_H
+#include <stddef.h>
+#include <stdint.h>
+#define EOM_X86_TRAMP_CAP 512
+/* Frame matches the x86 syscall dispatcher ABI. Result slot is a frame
+ * register index (0 for rax); slot 7 (rsp) is not supported. */
+size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                    uint64_t context,unsigned result_slot,uintptr_t ret,
+                    const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc);
+#endif
