@@ -30,3 +30,17 @@ jobs:
         run: |
           clang -std=gnu11 -Wall -Wextra -I. tests/guest_paths_test.c guest_paths.c -o /tmp/elfonmac-guest-paths-test
           /tmp/elfonmac-guest-paths-test
+      - name: Test VM ownership and limits (small mappings only)
+        run: |
+          clang -std=gnu11 -Wall -Wextra -pthread -I. tests/guest_vm_test.c guest_vm.c -o /tmp/elfonmac-guest-vm-test
+          /tmp/elfonmac-guest-vm-test
+      - name: Test session launch budget (one child only)
+        run: |
+          clang -std=gnu11 -Wall -Wextra -pthread -I. tests/guest_limits_test.c guest_limits.c -o /tmp/elfonmac-guest-limits-test
+          /tmp/elfonmac-guest-limits-test
+      - name: Syntax check the libc fallback linker
+        run: clang -std=gnu11 -Werror=implicit-function-declaration -I. -fsyntax-only elf/libc_stub_link.c
+      - name: Test libc heap budget (64-byte test ceiling)
+        run: |
+          clang -std=gnu11 -Wall -Wextra -pthread -I. tests/stub_alloc_test.c elf/stub_alloc.c -o /tmp/elfonmac-stub-alloc-test
+          /tmp/elfonmac-stub-alloc-test

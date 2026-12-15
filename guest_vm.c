@@ -1,0 +1,193 @@
+#define _DARWIN_C_SOURCE
+#define _GNU_SOURCE
+#include "guest_vm.h"
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define MAX_REGIONS 4096
+typedef struct { uintptr_t lo,hi; int image,prot,anonymous; } region;
+static region regions[MAX_REGIONS];
+static size_t count,used,page,budget=1024ULL*1024*1024,single=512ULL*1024*1024;
+static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t once=PTHREAD_ONCE_INIT;
+static void prepare_fork(void){pthread_mutex_lock(&lock);}
+static void after_fork(void){pthread_mutex_unlock(&lock);}
+static void init_once(void){
+  long n=sysconf(_SC_PAGESIZE);
+  page=n>0?(size_t)n:4096;
+  pthread_atfork(prepare_fork,after_fork,after_fork);
+}
+static int err(int e){errno=e;return -1;}
+static int bounds(void *addr,size_t len,uintptr_t *lo,uintptr_t *hi){
+  uintptr_t a=(uintptr_t)addr;
+  if(!len || (a&(page-1)) || len>SIZE_MAX-(page-1))return err(EINVAL);
+  size_t n=(len+page-1)&~(page-1);
+  if(n>UINTPTR_MAX-a)return err(EINVAL);
+  *lo=a;*hi=a+n;return 0;
+}
+static int overlap(uintptr_t lo,uintptr_t hi){
+  for(size_t i=0;i<count;i++)if(lo<regions[i].hi&&regions[i].lo<hi)return 1;
+  return 0;
+}
+static int covered(uintptr_t lo,uintptr_t hi,int dynamic,int require,int anonymous){
+  uintptr_t cur=lo;
+  for(size_t i=0;i<count&&cur<hi;i++){
+    region *r=&regions[i];
+    if(r->hi<=cur)continue;
+    if(r->lo>cur||(dynamic&&r->image)||(anonymous&&!r->anonymous)||
+       (require&&(r->prot&require)!=require))return 0;
+    cur=r->hi;
+  }
+  return cur>=hi;
+}
+static void insert(region r){
+  size_t i=0;while(i<count&&regions[i].lo<r.lo)i++;
+  memmove(regions+i+1,regions+i,(count-i)*sizeof(region));
+  regions[i]=r;count++;
+}
+static void split(uintptr_t pos){
+  for(size_t i=0;i<count;i++){
+    region r=regions[i];
+    if(r.lo<pos&&pos<r.hi){
+      regions[i].hi=pos;r.lo=pos;insert(r);return;
+    }
+  }
+}
+static void erase(uintptr_t lo,uintptr_t hi){
+  split(lo);split(hi);
+  for(size_t i=0;i<count;){
+    region r=regions[i];
+    if(r.lo>=lo&&r.hi<=hi){
+      if(!r.image)used-=r.hi-r.lo;
+      memmove(regions+i,regions+i+1,(count-i-1)*sizeof(region));count--;
+    }else i++;
+  }
+}
+static void coalesce(void){
+  for(size_t i=1;i<count;){
+    region *a=&regions[i-1],*b=&regions[i];
+    if(a->hi==b->lo&&a->image==b->image&&a->prot==b->prot&&a->anonymous==b->anonymous){
+      a->hi=b->hi;memmove(b,b+1,(count-i-1)*sizeof(region));count--;
+    }else i++;
+  }
+}
+int eom_vm_init(size_t max,size_t one){
+  pthread_once(&once,init_once);
+  if(!max||!one||one>max)return err(EINVAL);
+  pthread_mutex_lock(&lock);
+  if(count){pthread_mutex_unlock(&lock);return err(EBUSY);}
+  budget=max;single=one;pthread_mutex_unlock(&lock);return 0;
+}
+int eom_vm_register_image(void *addr,size_t len){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
+  pthread_mutex_lock(&lock);
+  int rc=0;
+  if(count>=MAX_REGIONS||overlap(lo,hi))rc=err(EINVAL);
+  else insert((region){lo,hi,1,0,0});
+  pthread_mutex_unlock(&lock);return rc;
+}
+void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;
+  int fixed=!!(flags&MAP_FIXED);
+  if(bounds((fixed||noreplace)?addr:NULL,len,&lo,&hi))return MAP_FAILED;
+  size_t n=hi-lo;
+  if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC)){errno=EINVAL;return MAP_FAILED;}
+  pthread_mutex_lock(&lock);
+  void *p=MAP_FAILED;
+  if(n>single||count>MAX_REGIONS-3){errno=ENOMEM;goto done;}
+  if(noreplace){
+    if(!addr||overlap(lo,hi)){errno=EEXIST;goto done;}
+    /* Never use destructive MAP_FIXED for a new address. */
+    flags&=~MAP_FIXED;fixed=0;
+  }else if(fixed){
+    if(!covered(lo,hi,1,0,0)){errno=EPERM;goto done;}
+  }
+  if(!fixed&&n>budget-used){errno=ENOMEM;goto done;}
+  p=mmap(addr,n,prot,flags,fd,off);
+  if(p==MAP_FAILED)goto done;
+  if(noreplace&&p!=addr){munmap(p,n);p=MAP_FAILED;errno=EEXIST;goto done;}
+  lo=(uintptr_t)p;hi=lo+n;
+  if(fixed)erase(lo,hi);
+  insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE)});
+  used+=n;coalesce();
+done:
+  {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
+  return p;
+}
+int eom_vm_unmap(void *addr,size_t len){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
+  pthread_mutex_lock(&lock);int rc;
+  if(!covered(lo,hi,1,0,0))rc=err(EPERM);
+  else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
+  else if(!(rc=munmap(addr,hi-lo)))erase(lo,hi);
+  int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
+}
+int eom_vm_protect(void *addr,size_t len,int prot){
+  pthread_once(&once,init_once);
+  if(!len)return 0;
+  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
+  if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC))return err(EINVAL);
+  pthread_mutex_lock(&lock);int rc;
+  if(!covered(lo,hi,0,0,0))rc=err(EPERM);
+  else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
+  else if(!(rc=mprotect(addr,hi-lo,prot))){
+    split(lo);split(hi);
+    for(size_t i=0;i<count;i++)if(regions[i].lo>=lo&&regions[i].hi<=hi)regions[i].prot=prot;
+    coalesce();
+  }
+  int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
+}
+int eom_vm_advise(void *addr,size_t len,int advice){
+  pthread_once(&once,init_once);
+  if(!len)return 0;
+  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
+  pthread_mutex_lock(&lock);int rc=0;
+  if(!covered(lo,hi,1,0,0))rc=err(EPERM);
+  else if(advice==4 && covered(lo,hi,1,0,1)){
+    /* Discard anonymous pages without touching every byte. Preserve the
+     * individual protection intervals; unlike memset this works on NONE/RO. */
+    for(size_t i=0;i<count;i++){
+      region r=regions[i];uintptr_t a=r.lo>lo?r.lo:lo,b=r.hi<hi?r.hi:hi;
+      if(a>=b)continue;
+      if(mmap((void *)a,b-a,r.prot,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0)==MAP_FAILED){rc=-1;break;}
+    }
+  }else if(advice==4)rc=err(ENOTSUP); /* file-backed discard not emulated */
+  else if(advice==0||advice==1||advice==2||advice==3)
+    rc=madvise(addr,hi-lo,advice==0?MADV_NORMAL:advice==1?MADV_RANDOM:advice==2?MADV_SEQUENTIAL:MADV_WILLNEED);
+  else if(advice==8)rc=0; /* MADV_FREE: lazy no-op */
+  else rc=err(EINVAL);
+  int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
+}
+int eom_vm_sync(void *addr,size_t len,int flags){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
+  if(flags&~7 || (flags&1&&flags&4))return err(EINVAL);
+  int mf=(flags&1?MS_ASYNC:0)|(flags&2?MS_INVALIDATE:0)|(flags&4?MS_SYNC:0);
+  pthread_mutex_lock(&lock);
+  int rc=covered(lo,hi,1,0,0)?msync(addr,hi-lo,mf):err(EPERM);
+  int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
+}
+int eom_vm_mincore(void *addr,size_t len,unsigned char *vec){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;if(!vec)return err(EFAULT);
+  if(bounds(addr,len,&lo,&hi))return -1;
+  pthread_mutex_lock(&lock);
+  int rc=covered(lo,hi,0,0,0)?mincore(addr,hi-lo,(void *)vec):err(EPERM);
+  int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
+}
+int eom_vm_can_read(void *addr,size_t len){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return 0;
+  pthread_mutex_lock(&lock);int yes=covered(lo,hi,1,PROT_READ,0);
+  pthread_mutex_unlock(&lock);return yes;
+}
+size_t eom_vm_bytes(void){
+  pthread_mutex_lock(&lock);size_t n=used;pthread_mutex_unlock(&lock);return n;
+}

@@ -4,6 +4,8 @@
 #include "linuxfs.h"
 #include "host_compat.h"
 #include "guest_paths.h"
+#include "guest_vm.h"
+#include "guest_limits.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -894,6 +896,7 @@ long hook_truncate(const char *path, int64_t length) {
   return host ? RET(truncate(host, (off_t)length)) : RET(-1);
 }
 long hook_ftruncate(int fd, int64_t length) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(ftruncate(fd, (off_t)length));
 }
 static void eom_seed_ids(void) {
@@ -1030,12 +1033,11 @@ static int lin_to_mac_sig(int sig);
 static int mac_to_lin_sig(int sig);
 
 long hook_tgkill(int tgid, int tid, int sig) {
-  (void)tgid;
+  if (tgid != getpid()) return fail(1);
   return hook_tkill(tid, sig);
 }
-long hook_kill(int pid, int sig) {
-  return RET(kill(pid, sig > 0 ? lin_to_mac_sig(sig) : sig));
-}
+long hook_kill(int pid, int sig) { return RET(eom_guest_kill(pid, sig)); }
+long hook_fork_safe(void) { return RET(eom_guest_fork()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 long hook_tkill(int tid, int sig) {
   if (sig == 6 && getenv("EOM_DEBUG_ABORT")) {
@@ -1799,6 +1801,7 @@ long hook_wait4(int pid, int *status, int options, void *rusage) {
   int st = 0;
   pid_t r = wait4(pid, &st, options, NULL);
   if (r == -1) return RET(r);
+  if (r > 0 && (WIFEXITED(st) || WIFSIGNALED(st))) eom_guest_reaped(r);
   if (status) *status = st;
   if (rusage) memset(rusage, 0, sizeof(struct linux_rusage));
   return r;
@@ -1831,15 +1834,18 @@ long hook_capset(void *header, void *data) {
   return fail(1); /* EPERM */
 }
 long hook_getpriority(int which, int who) {
-  int r = getpriority(which == 1 ? PRIO_PROCESS : which == 2 ? PRIO_PGRP
-                                                             : PRIO_USER,
-                      who);
-  return RET(r);
+  if (which != 0 || (who != 0 && who != getpid())) return fail(1);
+  errno = 0;
+  int r = getpriority(PRIO_PROCESS, 0);
+  return errno ? -to_linux_errno(errno) : 20 - r;
 }
 long hook_setpriority(int which, int who, int niceval) {
-  return RET(setpriority(which == 1 ? PRIO_PROCESS
-                                    : which == 2 ? PRIO_PGRP : PRIO_USER,
-                         who, niceval));
+  if (which != 0 || (who != 0 && who != getpid())) return fail(1);
+  errno = 0;
+  int current = getpriority(PRIO_PROCESS, 0);
+  if (errno) return RET(-1);
+  if (niceval < current) return fail(1);
+  return RET(setpriority(PRIO_PROCESS, 0, niceval));
 }
 long hook_unshare(int flags) { (void)flags; return 0; }
 long hook_reboot(int magic1, int magic2, int cmd, void *arg) {
@@ -1856,6 +1862,7 @@ long hook_getcpu(unsigned *cpu, unsigned *node, void *cache) {
   return 0;
 }
 long hook_fallocate(int fd, int mode, long off, long len) {
+  if (fd == eom_session_fd()) return fail(9);
   (void)mode;
   return RET(ftruncate(fd, (off_t)(off + len)));
 }
@@ -2153,7 +2160,10 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
   if ((flags & 0x100UL) && (flags & 0x10000UL)) {
     /* CLONE_VM|CLONE_THREAD: real guest thread on its own host pthread,
      * with the guest stack, guest TLS and svc-time registers. */
+    if (!stack || !(frame || cur_save_frame())) return fail(22);
+    if (eom_thread_reserve()) return RET(-1);
     thread_start_t *t = calloc(1, sizeof(*t));
+    if (!t) { eom_thread_refund(); return fail(12); }
     t->stack = stack;
     t->tls = (flags & EOM_CLONE_SETTLS) ? tls : 0;
     t->ctid = ctid;
@@ -2170,19 +2180,21 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       t->regs[29] = sa[496 / 8]; /* x30 */
       t->regs[30] = resume_pc;  /* child entry: svc+4 */
     }
+    int child_tid = t->tid;
     pthread_t th;
     int e = pthread_create(&th, NULL, thread_starter, t);
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[THR] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n",
               flags, stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
-    if (e) { free(t); return fail(11); }
-    if ((flags & EOM_CLONE_PARENT_SETTID) && ptid) *ptid = t->tid;
-    return t->tid;
+    if (e) { free(t); eom_thread_refund(); return fail(11); }
+    pthread_detach(th);
+    if ((flags & EOM_CLONE_PARENT_SETTID) && ptid) *ptid = child_tid;
+    return child_tid;
   }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] clone fork flags=%#lx stack=%p\n", flags, stack);
-  pid_t p = fork();
+  pid_t p = eom_guest_fork();
   if (p == 0) {
     EOM_WRITE_TP(g_guest_tp);
     /* Linux clone installs the requested child stack before returning to
@@ -2795,6 +2807,7 @@ long hook_creat(const char *path, int mode) {
   return hook_openat(-100, path, LINUX_O_CREAT | LINUX_O_TRUNC | 1, mode);
 }
 long hook_read_g(int fd, void *buf, size_t n) {
+  if (fd == eom_session_fd()) return fail(9);
   if (fd >= LFS_FD_BASE) return lfs_read(fd, buf, n);
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
@@ -2845,6 +2858,7 @@ long hook_eventfd2(unsigned int initval, int flags) {
 }
 long hook_write_g(int fd, const void *buf, size_t n) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (fd == eom_session_fd()) return fail(9);
   if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
   long r;
   int wfd = eom_eventfd_write_end(fd);
@@ -2857,6 +2871,7 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   return r;
 }
 long hook_close_fd(int fd) {
+  if (fd == eom_session_fd()) return fail(9);
   if (eom_is_full_fd(fd)) g_eom_full_fds[fd] = 0;
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
@@ -2872,17 +2887,21 @@ long hook_close_fd(int fd) {
   return RET(close(fd));
 }
 long hook_pread64(int fd, void *buf, size_t count, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(pread(fd, buf, count, (off_t)off));
 }
 long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(pwrite(fd, buf, count, (off_t)off));
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(readv(fd, iov, iovcnt));
 }
 static int g_writev_dbg;
 long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (fd == eom_session_fd()) return fail(9);
   if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
@@ -2908,9 +2927,11 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   return r;
 }
 long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(preadv(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(pwritev(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pipe2(int fds[2], int flags) {
@@ -2925,11 +2946,14 @@ long hook_pipe2(int fds[2], int flags) {
   return RET(eom_host_pipe2(fds, mflags));
 }
 long hook_dup(int fd) {
+  if (fd == eom_session_fd()) return fail(9);
   long r = RET(dup(fd));
   if (r >= 0 && r < 1024 && eom_is_full_fd(fd)) g_eom_full_fds[r] = 1;
   return r;
 }
 long hook_dup3(int oldfd, int newfd, int flags) {
+  if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
+  if (oldfd == newfd || flags & ~LINUX_O_CLOEXEC) return fail(22);
   int was_full = eom_is_full_fd(oldfd);
   int r = dup2(oldfd, newfd);
   if (r == -1) return RET(r);
@@ -2938,6 +2962,7 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   return r;
 }
 long hook_dup2(int oldfd, int newfd) {
+  if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
   int was_full = eom_is_full_fd(oldfd);
   long r = RET(dup2(oldfd, newfd));
   if (r >= 0 && newfd >= 0 && newfd < 1024)
@@ -2954,6 +2979,7 @@ struct linux_flock {
   int32_t l_pid;
 };
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
+  if (fd == eom_session_fd()) return fail(9);
   int mcmd = cmd;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   switch (cmd) {
@@ -3697,37 +3723,12 @@ static int elf_debug(void) {
   return v;
 }
 
-/* Não desmapear é seguro para um convidado de curta duração e evita
- * problemas com as regras de mprotect/munmap do macOS. */
+/* Destructive VM operations may touch only registered guest memory. */
 long hook_munmap_g(void *addr, size_t len) {
-  (void)addr; (void)len;
-  return 0;
+  return RET(eom_vm_unmap(addr, len));
 }
-
 long hook_mprotect_g(void *addr, size_t len, int prot) {
-  /* Semantica real do kernel: reservas PROT_NONE passam a acessiveis
-   * quando o convidado faz mprotect. Os bits de protecao do Linux
-   * (R=1,W=2,X=4) coincidem com os do Darwin. Guest ranges are rounded to
-   * the host VM page because Darwin requires host-page-aligned mprotect. */
-  uintptr_t a = (uintptr_t)addr;
-  if (!len)
-    return 0;
-  uintptr_t host_page = (uintptr_t)vm_page_size;
-  if (!host_page || (host_page & (host_page - 1)))
-    host_page = (uintptr_t)sysconf(_SC_PAGESIZE);
-  if (!host_page || len > UINTPTR_MAX - a)
-    return fail(22);
-  uintptr_t al = a & ~(host_page - 1);
-  uintptr_t end = a + len;
-  if (end > UINTPTR_MAX - (host_page - 1))
-    return fail(22);
-  uintptr_t ae = (end + host_page - 1) & ~(host_page - 1);
-  if (ae <= al)
-    return fail(22);
-  int r = mprotect((void *)al, (size_t)(ae - al), prot);
-  if (elf_debug())
-    fprintf(stderr, "[DBG] mprotect(%p,%#zx,%x) -> %d\n", addr, len, prot, r);
-  return r == 0 ? 0 : RET(r);
+  return RET(eom_vm_protect(addr, len, prot));
 }
 
 void *hook_brk_g(void *addr) {
@@ -3739,40 +3740,14 @@ void *hook_brk_g(void *addr) {
     return guest_brk_cur;
   uintptr_t p = (uintptr_t)addr;
   uintptr_t b = (uintptr_t)guest_heap_base;
-  if (p < b || p > b + guest_heap_size)
-    return (void *)-12; /* -ENOMEM */
+  if (!b || p < b || p - b > guest_heap_size)
+    return guest_brk_cur; /* Linux returns the previous break on failure */
   /* O kernel Linux da paginas zeradas quando o brk cresce (mesmo depois de
    * ter encolhido). Sem isto o malloc do convidado ve lixo antigo. */
   if (p > (uintptr_t)guest_brk_cur)
     memset(guest_brk_cur, 0, p - (uintptr_t)guest_brk_cur);
   guest_brk_cur = (void *)p;
   return guest_brk_cur;
-}
-
-/* Emulates Linux MAP_FIXED_NOREPLACE occupancy check: occupied if any
- * non-PROT_NONE region overlaps [addr, addr+len). Reservations
- * (PROT_NONE) do not count, matching ld.so's reserve-then-map flow. */
-static int eom_range_occupied(void *addr, size_t len) {
-  mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)addr;
-  mach_vm_address_t end = a + len;
-  while (a < end) {
-    mach_vm_address_t ra = a;
-    mach_vm_size_t rsz = 0;
-    vm_region_basic_info_data_64_t ri;
-    mach_port_t robj = MACH_PORT_NULL;
-    mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
-    if (mach_vm_region(mach_task_self(), &ra, &rsz, VM_REGION_BASIC_INFO_64,
-                       (vm_region_info_t)&ri, &ric, &robj) != KERN_SUCCESS)
-      return 0; /* no more regions: rest is free */
-    mach_port_deallocate(mach_task_self(), robj);
-    if (ra >= end)
-      return 0;
-    mach_vm_address_t rend = ra + rsz;
-    if (rend > a && ri.protection != VM_PROT_NONE)
-      return 1;
-    a = rend;
-  }
-  return 0;
 }
 
 #define EOM_GUEST_MAP_MAX 2048
@@ -3933,20 +3908,19 @@ static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len,
   }
 }
 
+
 void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off) {
   if (getenv("EOM_DEBUG_MMAP"))
     fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
             addr, len, prot, flags, fd, (unsigned long long)off);
-  /* Linux MAP_FIXED_NOREPLACE (0x100000): Darwin kernel rejects the flag,
-   * and plain MAP_FIXED would silently replace live mappings (segments
-   * or JIT slots) where ld.so expects EEXIST and retries elsewhere. */
-  if ((flags & 0x100000) && addr && len && eom_range_occupied(addr, len)) {
-    if (getenv("EOM_DEBUG_MMAP"))
-      fprintf(stderr, "[MMAP] NOREPLACE-EEXIST addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
-              addr, len, prot, flags, fd, (unsigned long long)off);
-    return (void *)(long)-17; /* -EEXIST */
-  }
+  int noreplace = !!(flags & 0x100000);
+  if (fd >= 0 && fd == eom_session_fd()) return (void *)(long)-9;
+  if (!len || off < 0 || (uint64_t)off > INT64_MAX - len ||
+      len > EOM_VM_MAX_IMAGE * 2)
+    return (void *)(long)-22;
+  if ((flags & 3) != 1 && (flags & 3) != 2)
+    return (void *)(long)-22;
   int mf = 0;
   if (flags & 0x01) mf |= MAP_SHARED;
   if (flags & 0x02) mf |= MAP_PRIVATE;
@@ -3961,19 +3935,16 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
   if (!(mf & (MAP_SHARED | MAP_PRIVATE))) mf |= MAP_PRIVATE;
 
   /* Linux ignora o endereço sugerido quando MAP_FIXED não foi pedido. */
-  if (!fixed) addr = NULL;
+  if (!fixed && !noreplace) addr = NULL;
 
-  /* musl cria páginas de guarda com mmap(PROT_NONE, MAP_FIXED|MAP_ANON)
-   * sobre o heap. No macOS isso destrói o mapeamento à volta; no Linux
-   * apenas muda a proteção. Emulamos com mprotect quando o endereço já
-   * pertence ao nosso heap. */
-  if (fixed && fd == -1 && prot == PROT_NONE && addr &&
-      (uintptr_t)addr >= (uintptr_t)guest_heap_base &&
-      (uintptr_t)addr < (uintptr_t)guest_heap_base + guest_heap_size) {
-    /* No macOS, mudar a proteção de uma página de um mapeamento anónimo
-     * torna as páginas vizinhas inacessíveis; o convidado só usa esta
-     * página como guarda, então apenas devolvemos o endereço. */
-    return addr;
+  /* The brk image cannot be replaced by guest MAP_FIXED. A legitimate
+   * anonymous guard request may only change permissions inside that image. */
+  if (fixed && !noreplace && linux_anon && prot == PROT_NONE && addr &&
+      guest_heap_base && (uintptr_t)addr >= (uintptr_t)guest_heap_base &&
+      (uintptr_t)addr - (uintptr_t)guest_heap_base < guest_heap_size &&
+      len <= guest_heap_size - ((uintptr_t)addr - (uintptr_t)guest_heap_base)) {
+    return eom_vm_protect(addr, len, PROT_NONE) == 0 ? addr :
+           (void *)(long)-to_linux_errno(errno);
   }
   if (fixed && addr && eom_fixed_overlaps_host(addr, len)) {
     if (getenv("EOM_DEBUG_MMAP"))
@@ -3990,8 +3961,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
    * entitlement allow-unsigned-executable-memory). O codigo resultante
    * e depois patcheado pelo JIT. */
   if ((prot & PROT_EXEC) && fd >= 0 && !(mf & MAP_ANON)) {
-    int af = (mf & ~MAP_SHARED) | MAP_ANON;
-    void *r = mmap(addr, len, PROT_READ | PROT_WRITE, af, -1, 0);
+    int af = (mf & ~MAP_SHARED) | MAP_PRIVATE | MAP_ANON;
+    void *r = eom_vm_map(addr, len, PROT_READ | PROT_WRITE, af, -1, 0, noreplace);
     if (r != MAP_FAILED) {
       /* Loop: a single pread may return short (signal/EOF tail), which
        * would silently zero the tail of large segments (mode tables,
@@ -3999,8 +3970,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
       size_t done = 0;
       while (done < len) {
         ssize_t n = pread(fd, (uint8_t *)r + done, len - done, off + done);
-        if (n <= 0)
-          break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+          int saved = errno;
+          eom_vm_unmap(r, len);
+          return (void *)(long)-to_linux_errno(saved);
+        }
+        if (!n) break;
         done += (size_t)n;
       }
       eom_record_guest_map(r, len);
@@ -4035,7 +4011,11 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
         }
         arch_reset_exec_ranges();
       }
-      mprotect(r, len, prot);
+      if (eom_vm_protect(r, len, prot)) {
+        int saved = errno;
+        eom_vm_unmap(r, len);
+        return (void *)(long)-to_linux_errno(saved);
+      }
       {
         char mpath[1024];
         if (fcntl(fd, F_GETPATH, mpath) < 0)
@@ -4062,13 +4042,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
    * grande): entrega perto da imagem para os branches do JIT alcancarem.
    * O hint do mmap nao e garantido: verificamos a distancia e tentamos
    * varios candidatos. */
-  if (g_prefer_low_mmap && prot == PROT_NONE && !(mf & MAP_FIXED) &&
+  if (g_prefer_low_mmap && prot == PROT_NONE && !noreplace && !(mf & MAP_FIXED) &&
       (mf & MAP_ANON) && len >= 0x10000 && jit_region_external) {
     uintptr_t start = (uintptr_t)jit_region_external +
                       jit_region_external_size + 0x1000000;
     for (int t = 0; t < 24; t++) {
       void *want = (void *)((start + (uintptr_t)t * 0x400000ULL) & ~0xfffffULL);
-      void *r = mmap(want, len, prot, mf & ~MAP_FIXED, -1, 0);
+      void *r = eom_vm_map(want, len, prot, mf & ~MAP_FIXED, -1, 0, 0);
       if (r == MAP_FAILED) continue;
       int64_t d = (int64_t)(uintptr_t)r -
                   (int64_t)(uintptr_t)jit_region_external;
@@ -4080,12 +4060,10 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                   (unsigned long long)d);
         return r;
       }
-      munmap(r, len);
+      eom_vm_unmap(r, len);
     }
   }
-  void *r = mmap(addr, len, prot, mf, fd, off);
-  if (r != MAP_FAILED)
-    eom_record_guest_map(r, len);
+  void *r = eom_vm_map(addr, len, prot, mf, linux_anon ? -1 : fd, off, noreplace);
   if (getenv("EOM_DEBUG_MMAP") && r == MAP_FAILED)
     fprintf(stderr, "[MMAP] FAIL addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx errno=%d\n",
             addr, len, prot, flags, fd, (unsigned long long)off, errno);
@@ -4104,7 +4082,7 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
     const char *nm = strrchr(mpath, '/');
     eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
   }
-  void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
+  void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(saved_errno) : r;
   if (elf_debug() && len > (1ULL << 30))
     fprintf(stderr, "[DBG] HUGE mmap len=%#zx lr=%p\n", len, guest_lr());
   if (elf_debug())
@@ -4116,40 +4094,36 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
 }
 long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
                  void *newaddr) {
-  (void)flags; (void)newaddr;
-  void *p = malloc(newsize);
-  if (!p) return fail(12);
-  memcpy(p, oldaddr, oldsize < newsize ? oldsize : newsize);
-  munmap(oldaddr, oldsize);
-  return (long)p;
+  (void)newaddr;
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  if (!oldsize || !newsize || flags & ~1 ||
+      oldsize > SIZE_MAX - (page-1) || newsize > SIZE_MAX - (page-1))
+    return fail(22);
+  size_t old = (oldsize + page-1) & ~(page-1);
+  size_t new = (newsize + page-1) & ~(page-1);
+  if (!eom_vm_can_read(oldaddr, old)) return fail(14);
+  if (new == old) return (long)oldaddr;
+  if (new < old) {
+    long rc = RET(eom_vm_unmap((char *)oldaddr + new, old-new));
+    return rc < 0 ? rc : (long)oldaddr;
+  }
+  /* Do not copy arbitrary guest pointers to host malloc memory. Growing
+   * or moving a mapping requires a complete transactional remap. */
+  return fail(38);
 }
 long hook_madvise(void *addr, size_t len, int advice) {
-  /* Linux MADV_DONTNEED(4): pages must read as zero afterwards. Darwin
-   * has no direct equivalent, so zero explicitly (musl mallocng and
-   * arena allocators rely on this when recycling spans/arenas).
-   * MADV_FREE and friends are safe as no-ops: contents stay valid. */
-  if (advice == 4 /* MADV_DONTNEED */) {
-    if (addr && len && !getenv("EOM_NO_MADVISE_MEMSET")) {
-      /* Linux discards whole pages: align out to host page bounds. */
-      uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-      char *a = (char *)((uintptr_t)addr & ~(page - 1));
-      char *e = (char *)(((uintptr_t)addr + len + page - 1) & ~(page - 1));
-      memset(a, 0, (size_t)(e - a));
-    }
-    return 0;
-  }
-  return 0;
+  return RET(eom_vm_advise(addr, len, advice));
 }
 long hook_msync(void *addr, size_t len, int flags) {
-  return RET(msync(addr, len, flags));
+  return RET(eom_vm_sync(addr, len, flags));
 }
 long hook_mincore(void *addr, size_t len, unsigned char *vec) {
-  (void)addr; (void)len; (void)vec;
-  return 0;
+  return RET(eom_vm_mincore(addr, len, vec));
 }
 
 static int linux_resource(int r) {
   switch (r) {
+  case 0: return RLIMIT_CPU;
   case 3: return RLIMIT_STACK;
   case 4: return RLIMIT_CORE;
   case 5: return RLIMIT_RSS;
@@ -4165,6 +4139,8 @@ struct linux_rlimit { uint64_t rlim_cur, rlim_max; };
 
 long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
                     struct linux_rlimit *oldlim) {
+  if (pid != 0 && pid != getpid()) return fail(1);
+
   if (resource == 3 && getenv("EOM_DEBUG_CC1SLOT")) {
     /* glibc uses prlimit64 for getrlimit. Capture the guest arguments and
      * frame chain here; hook_getrlimit is not reached on that path. */
@@ -4198,6 +4174,9 @@ long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
   if (res < 0) return fail(22);
   struct rlimit rl;
   if (newlim) {
+    struct rlimit current;
+    if (getrlimit(res, &current)) return RET(-1);
+    if (newlim->rlim_max > current.rlim_max) return fail(1);
     rl.rlim_cur = newlim->rlim_cur;
     rl.rlim_max = newlim->rlim_max;
     long r = RET(setrlimit(res, &rl));
@@ -4236,6 +4215,10 @@ long hook_getrlimit(int resource, struct linux_rlimit *buf) {
 long hook_setrlimit(int resource, const struct linux_rlimit *buf) {
   int res = linux_resource(resource);
   if (res < 0) return fail(22);
+  if (!buf) return fail(14);
+  struct rlimit current;
+  if (getrlimit(res, &current)) return RET(-1);
+  if (buf->rlim_max > current.rlim_max) return fail(1);
   struct rlimit rl = {buf->rlim_cur, buf->rlim_max};
   return RET(setrlimit(res, &rl));
 }

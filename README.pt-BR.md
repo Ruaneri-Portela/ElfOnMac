@@ -366,3 +366,38 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf echo OK
   instale o runtime Linux real para compatibilidade mais ampla.
 
 Testes de integração nativos: `tests/libc_stub_regression.py`.
+
+## Proteções de estabilidade do host
+
+O ElfOnMac executa instruções nativas dentro de seu processo macOS;
+**não é sandbox de segurança nem máquina virtual**. Use somente ELFs
+confiáveis. Os limites padrão reduzem esgotamento acidental de recursos:
+
+| Recurso | Padrão |
+| --- | --- |
+| Mapeamentos dinâmicos por processo | 1 GiB no total, 512 MiB por mapa |
+| Imagem ELF principal/interpretador/shim | máximo de 256 MiB (arena principal ARM64 menor) |
+| Heap da libc stub por processo | 256 MiB total, 128 MiB por alocação |
+| Regiões JIT ARM64 | 64 MiB cumulativos por processo |
+| Forks por sessão, inclusive após exec | 32 cumulativos |
+| Threads iniciadas por sessão | 64 cumulativas |
+| Tempo de CPU por processo | 120 segundos |
+| Niceness do host | 5 |
+
+Configure `EOM_MAX_FORKS`, `EOM_MAX_THREADS`, `EOM_CPU_SECONDS` ou
+`EOM_NICE` antes de iniciar uma sessão. Os dois primeiros aceitam de 0
+(nenhum novo fork/thread) a 256 e 1024. CPU aceita 0 (mantém o limite do
+host) a 86400 segundos; niceness de 0 a 19. O `EOM_WALLCLOCK_LIMIT`
+opcional se aplica a cada entrada no loader, não à árvore inteira de fork.
+Os limites de CPU e memória são por processo, não globais da máquina.
+
+As operações mmap/munmap/mprotect/madvise só alteram regiões registradas.
+Exige-se alinhamento à página do host, podendo rejeitar layouts Linux
+de 4 KiB em Darwin de 16 KiB. Crescimento/movimentação via mremap ainda
+não são implementados. Sinais ficam restritos ao próprio processo e
+filhos diretos; sinais de grupo/broadcast são recusados. São escolhas
+conservadoras de compatibilidade. Não garantem ausência de kernel panic
+ou de esgotamento total de recursos.
+
+Os testes portáveis usam limites pequenos simulados, poucos mapas e
+apenas um filho, sem criar cargas destinadas a travar o macOS.

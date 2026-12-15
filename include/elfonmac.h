@@ -168,6 +168,7 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
                 int val3);
 long hook_tgkill(int tgid, int tid, int sig);
 long hook_kill(int pid, int sig);
+long hook_fork_safe(void);
 long hook_tkill(int tid, int sig);
 long hook_prctl(int option, unsigned long a2, unsigned long a3,
                 unsigned long a4, unsigned long a5);
@@ -312,6 +313,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off);
 long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
                  void *newaddr);
+long hook_munmap_g(void *addr, size_t len);
+long hook_mprotect_g(void *addr, size_t len, int prot);
 long hook_madvise(void *addr, size_t len, int advice);
 long hook_msync(void *addr, size_t len, int flags);
 long hook_mincore(void *addr, size_t len, unsigned char *vec);

@@ -84,7 +84,7 @@ static int expand_search_dir(const char *input,const char *elf_path,
   const char *slash=elf_path?strrchr(elf_path,'/'):NULL;
   const char *origin=slash?elf_path:".";
   size_t origin_len=slash?(size_t)(slash-elf_path):1;
-  if (slash==elf_path)origin_len=1;
+  if(slash && slash==elf_path)origin_len=1;
   size_t n=0;
   for(const char *p=input;*p;){
     size_t token=0;
@@ -94,17 +94,13 @@ static int expand_search_dir(const char *input,const char *elf_path,
       if(origin_len>=cap-n)return -1;
       memcpy(out+n,origin,origin_len);n+=origin_len;p+=token;
     }else{
-      if(*p=='$' || n+1>=cap)return -1;
+      if(*p==36 || n+1>=cap)return -1; /* unsupported $ token */
       out[n++]=*p++;
     }
   }
   if(!n){if(cap<2)return -1;out[n++]='.';}
   out[n]=0;return 0;
 }
-
-/* Prefer the real Linux runtime when a matching ELF is found. Search
- * standard paths, LD_LIBRARY_PATH and RPATH/RUNPATH with ORIGIN expansion.
- * Unsupported tokens are left to native ld.so instead of guessing. */
 static int search_list(const char *list,const char *name,const char *elf_path,
                        uint16_t machine,int *unknown) {
   if(!list)return 0;
@@ -124,36 +120,30 @@ static int search_list(const char *list,const char *name,const char *elf_path,
   free(copy);return 0;
 }
 static int library_exists(const char *name,const char *interp,const char *elf_path,
-                           uint16_t machine,const char *search,int *unknown) {
+                          uint16_t machine,const char *search,int *unknown) {
   char path[EOM_PATH_CAP];
-  if (name[0]=='/') return file_exists(name);
-  if (search && search_list(search,name,elf_path,machine,unknown)) return 1;
+  if(strchr(name,'/'))return library_elf_exists(name,machine);
+  if(search_list(getenv("LD_LIBRARY_PATH"),name,elf_path,machine,unknown) ||
+     search_list(search,name,elf_path,machine,unknown))return 1;
   const char *dirs[]={"/lib","/lib64","/usr/lib","/usr/lib64","/usr/local/lib",
     machine==EM_AARCH64?"/lib/aarch64-linux-gnu":"/lib/x86_64-linux-gnu",
     machine==EM_AARCH64?"/usr/lib/aarch64-linux-gnu":"/usr/lib/x86_64-linux-gnu",NULL};
   for(unsigned i=0;dirs[i];i++)
-    if(snprintf(path,sizeof(path),"%s/%s",dirs[i],name)<(int)sizeof(path)&&library_elf_exists(path,machine))return 1;
-  const char *origins[]={interp,elf_path,NULL};
+    if(snprintf(path,sizeof(path),"%s/%s",dirs[i],name)<(int)sizeof(path)&&
+       library_elf_exists(path,machine))return 1;
+  const char *origins[]={interp,elf_path};
   for(unsigned i=0;i<2;i++){
-    const char *p=origins[i]; if(!p)continue;
-    const char *slash=strrchr(p,'/'); if(!slash)continue;
-    if(snprintf(path,sizeof(path),"%.*s/%s",(int)(slash-p),p,name)<(int)sizeof(path)&&library_elf_exists(path,machine))return 1;
-  }
-  const char *env=getenv("LD_LIBRARY_PATH");
-  if(env){
-    char *copy=strdup(env); if(!copy)return 0;
-    char *save=NULL;
-    for(char *p=strtok_r(copy,":",&save);p;p=strtok_r(NULL,":",&save)){
-      if(snprintf(path,sizeof(path),"%s/%s",p,name)<(int)sizeof(path)&&file_exists(path)){free(copy);return 1;}
-    }
-    free(copy);
+    const char *p=origins[i];if(!p)continue;
+    const char *slash=strrchr(p,'/');if(!slash)continue;
+    if(snprintf(path,sizeof(path),"%.*s/%s",(int)(slash-p),p,name)<(int)sizeof(path)&&
+       library_elf_exists(path,machine))return 1;
   }
   return 0;
 }
 
-/* Return 1 for an explicitly forced stub or a missing loader/libc; 0 for
- * static or native dynamic guests. RPATH/RUNPATH are deliberately left
- * to native ld.so when present (avoid overriding its search policy). */
+/* Prefer the real Linux runtime when a matching ELF is found. Search
+ * standard paths, LD_LIBRARY_PATH and RPATH/RUNPATH with ORIGIN expansion.
+ * Unsupported tokens are left to native ld.so instead of guessing. */
 int eom_libc_missing(int fd,const void *header,const char *interp,const char *elf_path){
   const Elf64_Ehdr *eh=header;
   const char *mode=getenv("ELFONMAC_LIBC_STUB");

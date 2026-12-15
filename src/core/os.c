@@ -8,6 +8,8 @@
 #define _DARWIN_C_SOURCE
 
 #include "elfonmac.h"
+#include "guest_vm.h"
+#include "guest_limits.h"
 #include <pthread.h>
 #include "linuxfs.h"
 #include <errno.h>
@@ -85,6 +87,7 @@ static int xlate_mmap_flags(int f) {
 /*  Syscalls                                                           */
 /* ------------------------------------------------------------------ */
 ssize_t os_read(long fd, long buf, long len) {
+  if (fd == eom_session_fd()) return -9;
   if (fd >= LFS_FD_BASE)
     return lfs_read((int)fd, (void *)buf, (size_t)len);
   ssize_t r = read((int)fd, (void *)buf, (size_t)len);
@@ -92,6 +95,7 @@ ssize_t os_read(long fd, long buf, long len) {
 }
 
 ssize_t os_write(long fd, long buf, long len) {
+  if (fd == eom_session_fd()) return -9;
   if (fd == 2 && len == 4 && !memcmp((const void *)buf, "sh: ", 4))
     return len; /* prefixo do aviso de job control (omitido) */
   /* O ash avisa que nao tem job control porque o ElfOnMac nao e lider
@@ -157,6 +161,7 @@ int os_open(long dirfd, long path, long flags, long mode) {
 }
 
 int os_close(long fd) {
+  if (fd == eom_session_fd()) return -9;
   if (fd >= LFS_FD_BASE)
     return lfs_close((int)fd);
   int r = close((int)fd);
@@ -409,19 +414,16 @@ off_t os_lseek(long fd, long off, long whence) {
 }
 
 void *os_mmap(long addr, long len, long prot, long flags, long fd, long off) {
-  void *r = mmap((void *)addr, (size_t)len, (int)prot,
-                 xlate_mmap_flags((int)flags), (int)fd, (off_t)off);
-  return r == MAP_FAILED ? (void *)fail() : r;
+  return hook_mmap2((void *)addr, (size_t)len, (int)prot,
+                    (int)flags, (int)fd, (off_t)off);
 }
 
 int os_mprotect(long addr, long len, long prot) {
-  int r = mprotect((void *)addr, (size_t)len, (int)prot);
-  return r < 0 ? (int)fail() : r;
+  return (int)hook_mprotect_g((void *)addr, (size_t)len, (int)prot);
 }
 
 int os_munmap(long addr, long len) {
-  int r = munmap((void *)addr, (size_t)len);
-  return r < 0 ? (int)fail() : r;
+  return (int)hook_munmap_g((void *)addr, (size_t)len);
 }
 
 /*
@@ -435,6 +437,11 @@ void *os_brk(long addr) {
                 MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base == MAP_FAILED)
       return (void *)-1;
+    if (eom_vm_register_image(base, 1 << 20)) {
+      munmap(base, 1 << 20);
+      base = NULL;
+      return (void *)-12;
+    }
     cur = base;
     end = base + (1 << 20);
   }
@@ -448,6 +455,7 @@ void *os_brk(long addr) {
 }
 
 int os_fcntl(long fd, long cmd, long arg) {
+  if (fd == eom_session_fd()) return -9;
   /* F_GETFL/F_SETFL tem os mesmos numeros (3/4) */
   if (cmd == 1030) cmd = 67; /* Linux F_DUPFD_CLOEXEC == macOS F_DUPFD_CLOEXEC */
   if (cmd == 4 && (arg & L_O_NONBLOCK))

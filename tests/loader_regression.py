@@ -51,6 +51,8 @@ def malformed(executable):
             make_header(machine) + segment(2, 1) + b"AB", "load segment"),
         "out-of-file segment": (
             make_header(machine) + segment(1, 1, offset=8192), "load segment"),
+        "oversized sparse image": (
+            make_header(machine) + segment(0, 1024**3), "image span"),
         "overflowing address": (
             make_header(machine) + segment(0, 4096, vaddr=(1 << 64) - 16),
             "load segment"),

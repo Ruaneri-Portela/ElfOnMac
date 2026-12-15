@@ -254,7 +254,8 @@ int elf_dyn_load(const char *path) {
   if (lo == UINT64_MAX) goto done;
   lo &= ~mask;
   hi = (hi + mask) & ~mask;
-  if (hi <= lo || hi - lo > SIZE_MAX) goto done;
+  /* Reject sparse/corrupt ELF spans before committing host memory. */
+  if (hi <= lo || hi - lo > 256ULL * 1024 * 1024) goto done;
   so.lo = lo;
   so.size = hi - lo;
   so.base = mmap(NULL, so.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
