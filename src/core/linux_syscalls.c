@@ -1453,6 +1453,53 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
   return 0;
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
+/* Layout ABI do ucontext_t do Linux AArch64 (musl/glibc): campos do
+ * sigcontext expostos ao handler do convidado. O handler pode alterar
+ * registradores/pc/sp; aplicamos as alteracoes no retorno, como o
+ * sigreturn do Linux faria. */
+struct eom_linux_sigcontext {
+  uint64_t fault_address;
+  uint64_t regs[31];
+  uint64_t sp;
+  uint64_t pc;
+  uint64_t pstate;
+  uint8_t __reserved[4096] __attribute__((aligned(16)));
+};
+typedef struct {
+  uint64_t uc_flags;
+  uint64_t uc_link;
+  struct { uint64_t ss_sp; int32_t ss_flags; int32_t __pad; uint64_t ss_size; } uc_stack;
+  uint64_t uc_sigmask[16];
+  struct eom_linux_sigcontext uc_mcontext;
+} eom_linux_ucontext_t;
+
+static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc,
+                                    siginfo_t *info) {
+  memset(lu, 0, sizeof(*lu));
+  struct eom_linux_sigcontext *mc = &lu->uc_mcontext;
+  mc->fault_address = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+  for (int i = 0; i < 29; i++)
+    mc->regs[i] = uc->uc_mcontext->__ss.__x[i];
+  mc->regs[29] = uc->uc_mcontext->__ss.__fp;
+  mc->regs[30] = uc->uc_mcontext->__ss.__lr;
+  mc->sp = uc->uc_mcontext->__ss.__sp;
+  mc->pc = uc->uc_mcontext->__ss.__pc;
+  mc->pstate = uc->uc_mcontext->__ss.__cpsr;
+}
+
+static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
+  struct eom_linux_sigcontext *mc = &lu->uc_mcontext;
+  for (int i = 0; i < 29; i++)
+    uc->uc_mcontext->__ss.__x[i] = mc->regs[i];
+  uc->uc_mcontext->__ss.__fp = mc->regs[29];
+  uc->uc_mcontext->__ss.__lr = mc->regs[30];
+  uc->uc_mcontext->__ss.__sp = mc->sp;
+  uc->uc_mcontext->__ss.__pc = mc->pc;
+  uc->uc_mcontext->__ss.__cpsr = (uint32_t)mc->pstate;
+}
+#endif
+
 static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (sig < 0 || sig > 64) return;
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
@@ -1583,6 +1630,10 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   int code = info ? info->si_code : 0;
   memcpy(fake, &signo, sizeof(int));
   memcpy(fake + 8, &code, sizeof(int));
+  {
+    uint64_t addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+    memcpy(fake + 16, &addr, sizeof(addr)); /* si_addr na ABI Linux */
+  }
   /* Preserve guest FP state across the handler call: kernel signal
    * delivery saves all q0-q31, but host C code (memset/fprintf here)
    * freely clobbers FP caller-saved registers. */
@@ -1603,7 +1654,14 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
 #endif
     if (s.flags & 0x4UL) {
       void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
+#if defined(__aarch64__) || defined(__arm64__)
+      eom_linux_ucontext_t lu;
+      eom_fill_linux_ucontext(&lu, (ucontext_t *)uctx, info);
+      fn(lsig, fake, &lu);
+      eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
+#else
       fn(lsig, fake, NULL);
+#endif
     } else {
       void (*fn)(int) = (void (*)(int))s.handler;
       fn(lsig);
