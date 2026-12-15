@@ -6,7 +6,7 @@ Checklist do que o kernel Linux + libc fazem no startup de um processo e
 onde o ElfOnMac faz a tradução equivalente. Vale para os dois convidados;
 linhas específicas de arquitetura são marcadas `x86-64` / `AArch64`.
 
-## 1. Carregamento ELF (`main.c`)
+## 1. Carregamento ELF (`src/core/main.c`)
 
 - [x] magic / classe / máquina (`EM_X86_64` ou `EM_AARCH64`)
 - [x] dispatcher: `argv[1]` não-ELF → `execv` ao loader do macOS (dyld)
@@ -62,7 +62,7 @@ macOS C: args `RDI RSI RDX RCX R8 R9` (x86-64) / `x0..x7` (ARM64).
         fatia de stack JIT (1 MiB) da thread host chamadora
         (`eom_jit_stack_top()`, storage específico de pthread; cursor em
         `top-16` para entradas aninhadas descerem sem sobrescrever)
-- [x] tradução de flags / errno / structs (`linux_syscalls.c`, `os.c`)
+- [x] tradução de flags / errno / structs (`src/core/linux_syscalls.c`, `src/core/os.c`)
 - [x] TLS do convidado: x86-64 `arch_prctl(ARCH_SET_FS)` → FS do convidado;
       AArch64 `TPIDR_EL0` por thread convidada, trocado com o TP do host
       (`g_host_tp`) em torno de cada hook; último TP bom do convidado por
@@ -87,16 +87,16 @@ macOS C: args `RDI RSI RDX RCX R8 R9` (x86-64) / `x0..x7` (ARM64).
       (`gettid`), `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` /
       `CLONE_CHILD_CLEARTID`
 - [x] `futex` WAIT/WAKE/REQUEUE (+ `_PRIVATE`/`_BITSET`): buckets de
-      mutex/cond de pthread (`threading.c`) no x86-64, `__ulock_wait`/
+      mutex/cond de pthread (`src/threads/threading.c`) no x86-64, `__ulock_wait`/
       `__ulock_wake` reais do Darwin no AArch64
 - [x] `rt_sigaction`, `rt_sigprocmask`, `kill`, `nanosleep`; handlers do
-      convidado rodam pela ponte em `linux_syscalls.c` com o TP do
+      convidado rodam pela ponte em `src/core/linux_syscalls.c` com o TP do
       convidado interrompido restaurado depois
 - [x] `exit` termina só a thread convidada atual (`pthread_exit`, após o
       clear + wake de `CLONE_CHILD_CLEARTID`); `exit_group` termina o processo
 - [x] `SIGTRAP` só é usado nos pontos `int3` do JIT x86-64
 
-## 6. FS virtual (`linuxfs.c`)
+## 6. FS virtual (`src/fs/linuxfs.c`)
 
 - [x] `/proc`: `cpuinfo`, `meminfo`, `stat`, `mounts`, `partitions`,
       `uptime`, `loadavg`, `version`, `osrelease`, `self/*` (incl.

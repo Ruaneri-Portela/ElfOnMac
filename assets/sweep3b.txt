@@ -1,0 +1,36 @@
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:85: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('free', expect='MemTotal\|Mem:')
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:87: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('df', expect='Filesystem\|overlay\|apfs\|/dev/')
+ok rc=0 sum args=['in.txt']: out='58210     1 \n' err=''
+ok rc=1 swapoff args=[]: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: swapoff [-a] [DEVICE]\n\nStop swa'
+ok rc=1 swapon args=[]: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: swapon [-a] [-e] [-d[POL]] [-p '
+ok rc=1 switch_root args=['.', '/bin/true']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: switch_root [-c CONSOLE_DEV] NE'
+ok rc=0 sync args=[]: out='' err=''
+ok rc=1 sysctl args=['kernel.hostname']: out='' err="sysctl: can't change directory to '/proc/sys': No such file or directory\n"
+ok rc=1 syslogd args=[]: out='' err="syslogd: error in '/etc/syslog.conf' at line 3\n"
+ok rc=0 tac args=['in.txt']: out='HELLO\nfoo bar baz\nhello world\n' err=''
+FAIL rc=0 tail args=['-c', '5', 'in.txt']: out='ELLO\n' err=''
+ok rc=1 tar args=['-tf', 'in.txt']: out='' err='tar: invalid tar magic\n'
+ok rc=0 tee args=['teeout.txt']: out='tee-data\n' err=''
+ok rc=0 test args=['!', '-e', 'no_such_file']: out='' err=''
+ok rc=0 time args=['true']: out='' err='real\t0m 0.01s\nuser\t0m 0.00s\nsys\t0m 0.00s\n'
+FAIL rc=-15 timeout args=['0.5', 'sleep', '5']: out='' err=''
+ok rc=0 top args=['-n', '1', '-b']: out='Mem: 18874368K used, 6291456K free, 786432K shrd, 3145728K buff, 1572864K cached\nCPU:   1% usr   7% ' err=''
+ok rc=0 touch args=['touched.txt']: out='' err=''
+ok rc=0 tr args=['a', 'b']: out='bbb\n' err=''
+ok rc=0 traceroute args=['-n', '-w', '1', '-q', '1', '127.0.0.1']: out='traceroute to 127.0.0.1 (127.0.0.1), 64 hops max, 40 byte packets\n 1  127.0.0.1  0.186 ms\n' err=''
+ok rc=0 traceroute6 args=['-n', '-w', '1', '-q', '1', '::1']: out='traceroute: unknown host ::1\n' err=''
+ok rc=0 tree args=['dir1']: out='dir1\n├── a.txt\n└── sub\n    └── b.txt\n\n1 directories, 2 files\n' err=''
+ok rc=0 true args=[]: out='' err=''
+ok rc=0 truncate args=['-s', '5', 'trunc.txt']: out='' err=''
+ok rc=1 tty args=[]: out='not a tty\n' err=''
+ok rc=0 ttysize args=[]: out='80 24\n' err=''
+ok rc=0 tunctl args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: tunctl [-f DEVICE] [-t NAME | -'
+ok rc=1 udhcpc args=['-n', '-q', '-t', '1', '-T', '1']: out='' err='udhcpc: socket(AF_INET,3,255): Operation not permitted\n'
+FAIL rc=124 udhcpc6 args=['-n', '-q', '-t', '1', '-T', '1']: out='' err='[CRASH] tp=0x120025f38 tpro=0x1ffa453e0 good=0x11d958000 host=0x1005 pid=1792\n[CRASH] far 0: regiao '
+ok rc=1 umount args=['mnt']: out='' err="umount: can't unmount mnt: Function not implemented\n"
+ok rc=0 uname args=['-m']: out='aarch64\n' err=''
+FAIL rc=134 unexpand args=['in.txt']: out='' err='[-] branch out of range: 0x122494d20 -> 0x12a604000 (delta=135721696)\n[CRASH] tp=0x2008 tpro=0x1ffa4'
+
+=== FAIL 4/30

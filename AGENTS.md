@@ -25,25 +25,25 @@ in `README.md` → Repository layout.
 
 ```sh
 cmake -S . -B build && cmake --build build -j4   # canonical build dir: build/
-timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK        # ARM64 smoke test
-timeout -k 1 10 ./build/ElfOnMac ./busybox.elf uname -a
-timeout -k 1 10 ./build/ElfOnMac ./busybox.elf sh -c 'echo abc | tr a-z A-Z'
+timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf echo OK        # ARM64 smoke test
+timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf uname -a
+timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
 ```
 
 - Existing local build dirs (`build2/` etc.) are git-ignored scratch;
-  the canonical directory is `build/`. `bundle.sh` rebuilds into `build/`.
+  the canonical directory is `build/`. `scripts/bundle.sh` rebuilds into `build/`.
 - **Always wrap guest runs in `timeout`.** A faulting guest can spin
-  forever in the crash-handler recovery path in `main.c`
+  forever in the crash-handler recovery path in `src/core/main.c`
   (pointer-recovery / junk-TP fixups). A bare `./build/ElfOnMac ...`
   with no timeout can hang the session.
 - `tests/linux_arm64/hello.elf` currently faults/hangs in the loader
   recovery path — known-broken fixture, **not** a smoke test. Use
-  `busybox.elf`. `tests/linux_arm64/test.elf` expects a dynamic loader
+  `assets/busybox.elf`. `tests/linux_arm64/test.elf` expects a dynamic loader
   (`/lib/ld-linux-aarch64.so.1`) and fails without the chroot setup.
 - x86-64 host prerequisite: Capstone via MacPorts
   (`sudo port install capstone`, paths `/opt/local/...` are hard-coded in
   `CMakeLists.txt` and in `tests/linux_amd64/*.sh`). Both hosts need real
-  X11 headers to compile `opengl.c` (`brew install libx11` on Apple
+  X11 headers to compile `src/graphics/opengl.c` (`brew install libx11` on Apple
   Silicon, `xorg-libX11` on MacPorts); `CMakeLists.txt` now rejects the
   Tk.framework SDK stub that declares no `XOpenDisplay`.
 
@@ -54,8 +54,8 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf sh -c 'echo abc | tr a-z A-Z'
 | `ELFONMAC_VERBOSE=1` | loader/JIT progress, unmapped syscalls |
 | `ELFONMAC_DEBUG=1` | per-syscall + subsystem traces (`[DBG]`, `[THR]`, `[RECOVER-TP]`…) |
 | `ELFONMAC_LIB_PATH=<dir>` | guest `.so` shim lookup dir (default `/tmp/elfonmac_lib`; see `modules/build.sh`, `elf/README.md`) |
-| `EOM_NO_PTR_RECOVER=1` | disable pointer-recovery fixups in the `main.c` crash handler |
-| `EOM_NO_BRIDGE=1` | disable the guest signal bridge in `linux_syscalls.c` |
+| `EOM_NO_PTR_RECOVER=1` | disable pointer-recovery fixups in the `src/core/main.c` crash handler |
+| `EOM_NO_BRIDGE=1` | disable the guest signal bridge in `src/core/linux_syscalls.c` |
 
 Logs are off by default; do not add unconditional `printf`s to hot paths.
 
@@ -63,14 +63,14 @@ Logs are off by default; do not add unconditional `printf`s to hot paths.
 
 | Concern | Files |
 |---|---|
-| Dispatcher, ELF loading, relocations, initial stack handoff, crash handler | `main.c`, `elfonmac.h` |
-| Syscall hooks (guest ABI → host) | `linux_syscalls.c` (large; shared), `os.c` (host-side implementations) |
-| Virtual `/proc` `/sys` `/dev` | `linuxfs.c` / `linuxfs.h` |
-| Threads/futex/mutex/condvar | `threading.c/.h` (x86-64 path), `arch/arm64/syscall.c` + `linux_syscalls.c:hook_clone/hook_futex` (ARM64: real `__ulock_wait/__ulock_wake`, per-thread JIT slices) |
+| Dispatcher, ELF loading, relocations, initial stack handoff, crash handler | `src/core/main.c`, `include/elfonmac.h` |
+| Syscall hooks (guest ABI → host) | `src/core/linux_syscalls.c` (large; shared), `src/core/os.c` (host-side implementations) |
+| Virtual `/proc` `/sys` `/dev` | `src/fs/linuxfs.c` / `include/linuxfs.h` |
+| Threads/futex/mutex/condvar | `src/threads/threading.c + threading.h` (x86-64 path), `arch/arm64/syscall.c` + `src/core/linux_syscalls.c:hook_clone/hook_futex` (ARM64: real `__ulock_wait/__ulock_wake`, per-thread JIT slices) |
 | JIT x86-64 | `arch/amd64/syscall.c` — byte-generated trampolines, direct `E9 rel32` patch or `int3`+`SIGTRAP`, Capstone-validated immediate fixups with a single optional objdump pass |
 | JIT ARM64 | `arch/arm64/hooks.s` (assembly trampolines) + `arch/arm64/syscall.c` (slot allocation, patch points). Save frame is staged on the guest stack, copied into a per-host-thread 1 MiB slice from `eom_jit_stack_top()` (pthread-specific storage; cursor at `top-16`). **Do not** reintroduce patched `__thread` TLS offsets (e.g. the removed `g_thread_jit_sp` scheme): on Darwin the `__thread` offset vs `TPIDRRO_EL0` differs between main and pthread-created threads. |
-| Dynamic guests / shims | `elf/dynload.c/.h` (`DT_NEEDED`, symbol connector), `modules/x11shim.c`, `modules/glshim.c`, host `opengl.c` + `glsw.c` (software rasterizer) |
-| Networking helpers | `netlink.c`, `nethelper.c` (native `/usr/sbin/traceroute` fallback), `dumphelper.c` (`hexdump`/`xxd`/`od` native path) |
+| Dynamic guests / shims | `elf/dynload.c/.h` (`DT_NEEDED`, symbol connector), `modules/x11shim.c`, `modules/glshim.c`, host `src/graphics/opengl.c` + `src/graphics/glsw.c` (software rasterizer) |
+| Networking helpers | `src/net/netlink.c`, `src/net/nethelper.c` (native `/usr/sbin/traceroute` fallback), `src/helpers/dumphelper.c` (`hexdump`/`xxd`/`od` native path) |
 
 Key invariants:
 
@@ -84,15 +84,15 @@ Key invariants:
   with two extra trampoline args (resume PC, save-frame pointer).
   `CLONE_CHILD_SETTID` writes the child's virtual tid; `gettid` returns
   `g_guest_tid`. Children resume at `svc+4`, **not** at saved `x30`.
-- Signals: guest handlers run through the bridge in `linux_syscalls.c`
+- Signals: guest handlers run through the bridge in `src/core/linux_syscalls.c`
   with the interrupted guest TP; `SIGTRAP` is only for the x86-64 JIT
   `int3` path (validate the `0xCC` byte).
 
 ## Tests
 
 ```sh
-# host unit test (threading.c only)
-clang -I. -o /tmp/threading_test tests/threading_test.c threading.c -lpthread && /tmp/threading_test
+# host unit test (src/threads/threading.c only)
+clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/threads/threading.c -lpthread && /tmp/threading_test
 
 # x86-64 guests (needs zig cc -target x86_64-linux-musl; see tests/linux_amd64/*.sh)
 cd tests/linux_amd64 && sh build.sh && cd ../..
@@ -120,7 +120,7 @@ the manual commands above. Say so in commit messages/PRs when you could not run 
 - Do not commit build outputs (`build/`, `build2/`, `dist/`), guest
   binaries built during tests, or `/tmp/elfonmac_*` caches; `.gitignore`
   covers the usual suspects — check `git status` before committing anyway.
-- Keep CMake's `@loader_path` rpath scheme (`fixlibs.sh` POST_BUILD step)
+- Keep CMake's `@loader_path` rpath scheme (`scripts/fixlibs.sh` POST_BUILD step)
   intact; the portable-bundle story depends on it.
 
 ## Git
@@ -170,25 +170,25 @@ gráficos) está em `README.md` → Repository layout.
 
 ```sh
 cmake -S . -B build && cmake --build build -j4   # diretório canônico: build/
-timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK        # smoke test ARM64
-timeout -k 1 10 ./build/ElfOnMac ./busybox.elf uname -a
-timeout -k 1 10 ./build/ElfOnMac ./busybox.elf sh -c 'echo abc | tr a-z A-Z'
+timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf echo OK        # smoke test ARM64
+timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf uname -a
+timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
 ```
 
 - Diretórios de build locais (`build2/` etc.) são rascunho ignorado pelo
-  git; o canônico é `build/`. O `bundle.sh` rebuilda em `build/`.
+  git; o canônico é `build/`. O `scripts/bundle.sh` rebuilda em `build/`.
 - **Sempre envolva execuções do convidado em `timeout`.** Um convidado
   com falha pode girar para sempre no caminho de recuperação do crash
-  handler em `main.c` (recuperação de ponteiros / TP-lixo). Uma chamada
+  handler em `src/core/main.c` (recuperação de ponteiros / TP-lixo). Uma chamada
   sem `timeout` pode travar a sessão.
 - `tests/linux_arm64/hello.elf` atualmente falha/trava no caminho de
   recuperação do loader — fixture conhecida-quebrada, **não** é smoke
-  test. Use `busybox.elf`. `tests/linux_arm64/test.elf` espera um loader
+  test. Use `assets/busybox.elf`. `tests/linux_arm64/test.elf` espera um loader
   dinâmico (`/lib/ld-linux-aarch64.so.1`) e falha sem o setup de chroot.
 - Pré-requisito no host x86-64: Capstone via MacPorts
   (`sudo port install capstone`; os caminhos `/opt/local/...` estão
   fixos em `CMakeLists.txt` e em `tests/linux_amd64/*.sh`). Os dois hosts
-  precisam de headers X11 reais para compilar `opengl.c`
+  precisam de headers X11 reais para compilar `src/graphics/opengl.c`
   (`brew install libx11` no Apple Silicon, `xorg-libX11` no MacPorts);
   o `CMakeLists.txt` agora rejeita o stub do Tk.framework do SDK, que
   não declara `XOpenDisplay`.
@@ -200,12 +200,12 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf sh -c 'echo abc | tr a-z A-Z'
 | `ELFONMAC_VERBOSE=1` | progresso do loader/JIT, syscalls não mapeadas |
 | `ELFONMAC_DEBUG=1` | rastros por syscall + subsistemas (`[DBG]`, `[THR]`, `[RECOVER-TP]`…) |
 | `ELFONMAC_LIB_PATH=<dir>` | diretório de shims `.so` do convidado (padrão `/tmp/elfonmac_lib`; veja `modules/build.sh`, `elf/README.pt-BR.md`) |
-| `EOM_NO_PTR_RECOVER=1` | desliga os fixups de recuperação de ponteiros do crash handler em `main.c` |
-| `EOM_NO_BRIDGE=1` | desliga a ponte de sinais do convidado em `linux_syscalls.c` |
+| `EOM_NO_PTR_RECOVER=1` | desliga os fixups de recuperação de ponteiros do crash handler em `src/core/main.c` |
+| `EOM_NO_BRIDGE=1` | desliga a ponte de sinais do convidado em `src/core/linux_syscalls.c` |
 | `EOM_DEBUG_EXEC=1` | rastreia clone/execve/pipe2/dispatch |
 | `EOM_DEBUG_ABORT=1` | rastreia o caminho `abort()` do convidado |
 | `EOM_CRASH_KEEP_SEGV=1` | mantém o crash handler do ElfOnMac para SIGSEGV/SIGBUS/SIGILL (diagnóstico) |
-| `EOM_NO_TP_RECOVER=1` | desliga a recuperação de TP-lixo em `main.c` |
+| `EOM_NO_TP_RECOVER=1` | desliga a recuperação de TP-lixo em `src/core/main.c` |
 | `EOM_NO_MADVISE_MEMSET=1` | torna `MADV_DONTNEED` um no-op em `hook_madvise` |
 
 Os logs ficam desligados por padrão; não adicione `printf`s incondicionais
@@ -215,14 +215,14 @@ em caminhos quentes.
 
 | Assunto | Arquivos |
 |---|---|
-| Dispatcher, carregamento ELF, relocações, entrega da stack inicial, crash handler | `main.c`, `elfonmac.h` |
-| Hooks de syscall (ABI convidado → host) | `linux_syscalls.c` (grande; compartilhado), `os.c` (implementações do lado host) |
-| `/proc` `/sys` `/dev` virtuais | `linuxfs.c` / `linuxfs.h` |
-| Threads/futex/mutex/condvar | `threading.c/.h` (caminho x86-64), `arch/arm64/syscall.c` + `linux_syscalls.c:hook_clone/hook_futex` (ARM64: `__ulock_wait/__ulock_wake` reais, fatias JIT por thread) |
+| Dispatcher, carregamento ELF, relocações, entrega da stack inicial, crash handler | `src/core/main.c`, `include/elfonmac.h` |
+| Hooks de syscall (ABI convidado → host) | `src/core/linux_syscalls.c` (grande; compartilhado), `src/core/os.c` (implementações do lado host) |
+| `/proc` `/sys` `/dev` virtuais | `src/fs/linuxfs.c` / `include/linuxfs.h` |
+| Threads/futex/mutex/condvar | `src/threads/threading.c + threading.h` (caminho x86-64), `arch/arm64/syscall.c` + `src/core/linux_syscalls.c:hook_clone/hook_futex` (ARM64: `__ulock_wait/__ulock_wake` reais, fatias JIT por thread) |
 | JIT x86-64 | `arch/amd64/syscall.c` — trampolines em bytes, patch direto `E9 rel32` ou `int3`+`SIGTRAP`, fixups de imediatos validados com Capstone com uma passagem opcional do objdump |
 | JIT ARM64 | `arch/arm64/hooks.s` (assembly) + `arch/arm64/syscall.c` (slots, patch points). A save frame é montada na stack do convidado e copiada para a fatia de 1 MiB da thread host via `eom_jit_stack_top()` (storage de pthread; cursor em `top-16`). **Não** reintroduza offsets TLS de `__thread` patcheados (o esquema removido `g_thread_jit_sp`): no Darwin o offset de `__thread` vs `TPIDRRO_EL0` difere entre a thread principal e threads criadas via pthread. |
-| Convidados dinâmicos / shims | `elf/dynload.c/.h` (`DT_NEEDED`, conector de símbolos), `modules/x11shim.c`, `modules/glshim.c`, host `opengl.c` + `glsw.c` (rasterizador de software) |
-| Helpers de rede | `netlink.c`, `nethelper.c` (fallback nativo `/usr/sbin/traceroute`), `dumphelper.c` (caminho nativo de `hexdump`/`xxd`/`od`) |
+| Convidados dinâmicos / shims | `elf/dynload.c/.h` (`DT_NEEDED`, conector de símbolos), `modules/x11shim.c`, `modules/glshim.c`, host `src/graphics/opengl.c` + `src/graphics/glsw.c` (rasterizador de software) |
+| Helpers de rede | `src/net/netlink.c`, `src/net/nethelper.c` (fallback nativo `/usr/sbin/traceroute`), `src/helpers/dumphelper.c` (caminho nativo de `hexdump`/`xxd`/`od`) |
 
 Invariantes fundamentais:
 
@@ -238,15 +238,15 @@ Invariantes fundamentais:
   save frame). `CLONE_CHILD_SETTID` escreve o tid virtual do filho;
   `gettid` devolve `g_guest_tid`. Filhos retomam em `svc+4`, **não** no
   `x30` salvo.
-- Sinais: handlers do convidado rodam pela ponte em `linux_syscalls.c`
+- Sinais: handlers do convidado rodam pela ponte em `src/core/linux_syscalls.c`
   com o TP do convidado interrompido; `SIGTRAP` é só para o caminho
   `int3` do JIT x86-64 (valide o byte `0xCC`).
 
 ### Testes
 
 ```sh
-# teste unitário de host (apenas threading.c)
-clang -I. -o /tmp/threading_test tests/threading_test.c threading.c -lpthread && /tmp/threading_test
+# teste unitário de host (apenas src/threads/threading.c)
+clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/threads/threading.c -lpthread && /tmp/threading_test
 
 # convidados x86-64 (precisa zig cc -target x86_64-linux-musl; veja tests/linux_amd64/*.sh)
 cd tests/linux_amd64 && sh build.sh && cd ../..
@@ -276,7 +276,7 @@ continua manual. Informe quando não puder executá-los.
   `.gitignore` cobre os casos óbvios — confira `git status` antes de
   commitar mesmo assim.
 - Mantenha o esquema de rpath `@loader_path` do CMake (passo POST_BUILD
-  com `fixlibs.sh`); a história do bundle portátil depende dele.
+  com `scripts/fixlibs.sh`); a história do bundle portátil depende dele.
 
 ### Git
 

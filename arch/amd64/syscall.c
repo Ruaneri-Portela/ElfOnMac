@@ -810,7 +810,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 129: /* rt_sigqueueinfo */ return hook_syscall_enosys();
   case 132: /* utime */ return hook_syscall_enosys();
   case 134: /* uselib */ return hook_syscall_enosys();
-  case 135: /* personality */ return hook_syscall_enosys();
+  case 135: /* personality */
+    return hook_personality((unsigned long)a0);
   case 136: /* ustat */ return hook_syscall_enosys();
   case 139: /* sysfs */ return hook_syscall_enosys();
   case 142: { /* sched_setparam(pid, sched_param*) */
@@ -853,7 +854,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 184: /* tuxcall */ return hook_syscall_enosys();
   case 185: /* security */ return hook_syscall_enosys();
   case 186: return hook_gettid();
-  case 187: /* readahead */ return hook_syscall_enosys();
+  case 187: /* readahead */
+    return hook_readahead((int)a0, (int64_t)a1, (size_t)a2);
   case 188: /* setxattr */ return hook_syscall_enosys();
   case 189: /* lsetxattr */ return hook_syscall_enosys();
   case 190: /* fsetxattr */ return hook_syscall_enosys();
@@ -911,8 +913,10 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 248: /* add_key */ return hook_syscall_enosys();
   case 249: /* request_key */ return hook_syscall_enosys();
   case 250: /* keyctl */ return hook_syscall_enosys();
-  case 251: /* ioprio_set */ return hook_syscall_enosys();
-  case 252: /* ioprio_get */ return hook_syscall_enosys();
+  case 251: /* ioprio_set */
+    return hook_ioprio_set((int)a0, (int)a1, (int)a2);
+  case 252: /* ioprio_get */
+    return hook_ioprio_get((int)a0, (int)a1);
   case 253: /* inotify_init */ return hook_syscall_enosys();
   case 254: /* inotify_add_watch */ return hook_syscall_enosys();
   case 255: /* inotify_rm_watch */ return hook_syscall_enosys();

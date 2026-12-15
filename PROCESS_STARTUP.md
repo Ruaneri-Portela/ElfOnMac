@@ -6,7 +6,7 @@ Checklist of what the Linux kernel + libc do at process start, and where
 ElfOnMac performs the equivalent translation. Applies to both guests;
 architecture-specific rows are marked `x86-64` / `AArch64`.
 
-## 1. ELF loading (`main.c`)
+## 1. ELF loading (`src/core/main.c`)
 
 - [x] magic / class / machine (`EM_X86_64` or `EM_AARCH64`)
 - [x] dispatcher: non-ELF `argv[1]` → `execv` to the macOS loader (dyld)
@@ -59,7 +59,7 @@ macOS C: args `RDI RSI RDX RCX R8 R9` (x86-64) / `x0..x7` (ARM64).
         host thread's own 1 MiB JIT-stack slice
         (`eom_jit_stack_top()`, pthread-specific storage; cursor at
         `top-16` so nested entries descend instead of overwriting)
-- [x] flag / errno / struct translation (`linux_syscalls.c`, `os.c`)
+- [x] flag / errno / struct translation (`src/core/linux_syscalls.c`, `src/core/os.c`)
 - [x] guest TLS: x86-64 `arch_prctl(ARCH_SET_FS)` → guest FS;
       AArch64 `TPIDR_EL0` per guest thread, swapped with the host TP
       (`g_host_tp`) around every hook; per-thread last-good guest TP
@@ -83,17 +83,17 @@ macOS C: args `RDI RSI RDX RCX R8 R9` (x86-64) / `x0..x7` (ARM64).
       (`gettid`), `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` /
       `CLONE_CHILD_CLEARTID`
 - [x] `futex` WAIT/WAKE/REQUEUE (+ `_PRIVATE`/`_BITSET`): pthread
-      mutex/cond buckets (`threading.c`) on x86-64, real Darwin
+      mutex/cond buckets (`src/threads/threading.c`) on x86-64, real Darwin
       `__ulock_wait`/`__ulock_wake` on AArch64
 - [x] `rt_sigaction`, `rt_sigprocmask`, `kill`, `nanosleep`; guest signal
-      handlers run through the bridge in `linux_syscalls.c` with the
+      handlers run through the bridge in `src/core/linux_syscalls.c` with the
       interrupted guest TP restored afterwards
 - [x] `exit` ends only the current guest thread (`pthread_exit`, after
       `CLONE_CHILD_CLEARTID` clearing + wake); `exit_group` ends the
       process
 - [x] `SIGTRAP` is used only for the x86-64 JIT `int3` sites
 
-## 6. Virtual FS (`linuxfs.c`)
+## 6. Virtual FS (`src/fs/linuxfs.c`)
 
 - [x] `/proc`: `cpuinfo`, `meminfo`, `stat`, `mounts`, `partitions`,
       `uptime`, `loadavg`, `version`, `osrelease`, `self/*` (incl.

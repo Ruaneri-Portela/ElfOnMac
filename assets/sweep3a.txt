@@ -1,0 +1,36 @@
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:85: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('free', expect='MemTotal\|Mem:')
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:87: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('df', expect='Filesystem\|overlay\|apfs\|/dev/')
+ok rc=0 rmmod args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: rmmod [-wfa] [MODULE]...\n\nUnloa'
+ok rc=0 route args=[]: out='Kernel IP routing table\nDestination     Gateway         Genmask         Flags Metric Ref    Use Ifac' err=''
+ok rc=0 run-parts args=['dir1']: out='' err=''
+ok rc=0 sed args=['-n', '2p', 'in.txt']: out='foo bar baz\n' err=''
+ok rc=1 sendmail args=['-t']: out='' err="sendmail: can't connect to remote host (127.0.0.1): Connection refused\n"
+FAIL rc=0 seq args=['1', '2', '10']: out='1\n3\n5\n7\n9\n' err=''
+ok rc=0 setconsole args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: setconsole [-r] [DEVICE]\n\nMake '
+ok rc=0 setfont args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: setfont [-m MAPFILE] [-C TTY] F'
+ok rc=0 setkeycodes args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: setkeycodes { SCANCODE KEYCODE '
+ok rc=0 setlogcons args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: setlogcons [N]\n\nPin kernel outp'
+ok rc=0 setpriv args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: setpriv [OPTIONS] PROG ARGS\n\nRu'
+ok rc=1 setserial args=[]: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: setserial [-abGvz] { DEVICE [PA'
+ok rc=0 setsid args=['sh', '-c', 'echo setsid-ok']: out='setsid-ok\n' err=''
+ok rc=0 sh args=['-c', 'echo $HOSTNAME-$((6*7))']: out='MBP-de-Nero.lan-42\n' err=''
+ok rc=0 sha1sum args=['in.txt']: out='78e5e5dc9c5149735b1515e4b4f3961a2d295d2a  in.txt\n' err=''
+ok rc=0 sha256sum args=['in.txt']: out='c6a3b676c3be1d630d9920a87a3405e283f793f85cd00d66dd3487804ce87917  in.txt\n' err=''
+ok rc=0 sha3sum args=['in.txt']: out='ec93090872f39f02c2cd5157897a54dd08e08672018026855d4bdc05  in.txt\n' err=''
+ok rc=0 sha512sum args=[]: out='cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b9' err=''
+ok rc=1 showkey args=[]: out='' err="showkey: can't tcsetattr for stdin: Not a tty\nshowkey: ioctl 0x4b44 failed: Not a tty\n"
+ok rc=0 shred args=['-n', '1', 'shredme']: out='' err=''
+ok rc=0 shuf args=['in.txt']: out='HELLO\nhello world\nfoo bar baz\n' err=''
+ok rc=0 slattach args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: slattach [-ehmLF] [-c SCRIPT] ['
+ok rc=0 sleep args=['0.01']: out='' err=''
+ok rc=0 sort args=[]: out='a\nb\n' err=''
+ok rc=0 split args=['in.txt', 'sp2_']: out='' err=''
+ok rc=1 ssl_client args=['-host', '127.0.0.1', '-port', '18099']: out='' err='ssl_client: unrecognized option: h\nBusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsa'
+ok rc=0 stat args=['-c', '%s', 'in.txt']: out='30\n' err=''
+ok rc=0 strings args=['/dev/null']: out='' err=''
+ok rc=1 stty args=[]: out='' err='stty: standard input: Not a tty\n'
+ok rc=1 su args=['-c', 'echo su-ok']: out='' err='su: must be suid to work properly\n'
+
+=== FAIL 1/30

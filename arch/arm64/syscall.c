@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 extern void *jit_stack_top;
+extern void *g_guest_stack_top;
 static void *jit_stack_base;
 extern uintptr_t g_host_tp;
 extern uintptr_t g_guest_tp_good;
@@ -237,6 +238,25 @@ static int jit_write_callback(void *context) {
   return 0;
 }
 
+struct jit_relay_write {
+  uint8_t *destination;
+  uint64_t target;
+};
+
+static int jit_relay_write_callback(void *context) {
+  struct jit_relay_write *write = context;
+  if (!write || !write->destination)
+    return -1;
+  uint32_t ldr_x16 = 0x58000050; /* LDR x16, [pc+8] */
+  uint32_t br_x16 = 0xD61F0200;  /* BR x16 */
+  memcpy(write->destination, &ldr_x16, sizeof(ldr_x16));
+  memcpy(write->destination + 4, &br_x16, sizeof(br_x16));
+  memcpy(write->destination + 8, &write->target, sizeof(write->target));
+  __builtin___clear_cache((char *)write->destination,
+                          (char *)write->destination + 16);
+  return 0;
+}
+
 // Reserva um slot alinhado na região JIT. Cada SVC recebe o seu próprio slot:
 // assim o endereço de retorno (patchado) não é partilhado entre chamadas.
 static size_t alloc_jit_slot(size_t length) {
@@ -251,7 +271,8 @@ static size_t alloc_jit_slot(size_t length) {
 }
 
 // Adiciona callback à allowlist Hardened Runtime
-PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(jit_write_callback);
+PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(jit_write_callback,
+                                     jit_relay_write_callback);
 
 // ============================================================
 //  CLONE TRAMPOLINE TEMPORÁRIO
@@ -338,12 +359,82 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
 // ============================================================
 //  PATCH B (simples branch ARM64)
 // ============================================================
+// Quando o trampoline esta a >128MB do site (mmap do Darwin ignora hints
+// de endereco com frequencia), escreve-se um relay de 16 bytes numa pagina
+// "ilha" alocada perto do site: LDR x16,=alvo; BR x16. Alcance ilimitado.
+static uint8_t *g_island;
+static size_t g_island_used;
+static void *alloc_relay(void *site, void *target) {
+  if (!g_island || g_island_used + 16 > 4096) {
+    g_island = NULL;
+    uintptr_t base = (uintptr_t)site;
+    for (int64_t off = 0x10000; off < 0x7000000 && !g_island; off += 0x1000) {
+      void *cand = (void *)(base + (uintptr_t)off);
+      void *m = mmap(cand, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+      if (m == MAP_FAILED)
+        continue;
+      int64_t dd = (int64_t)(uintptr_t)m - (int64_t)base;
+      if (dd > -0x7f00000 && dd < 0x7f00000)
+        g_island = m;
+      else
+        munmap(m, 4096);
+      if (!g_island && off > 0x400000)
+        break; /* hints ignorados nao melhoram com distancia */
+    }
+    if (!g_island) {
+      /* ultima tentativa: paginas abaixo do site */
+      for (int64_t off = -0x11000; off > -0x7000000 && !g_island; off -= 0x1000) {
+        void *cand = (void *)(base + (uintptr_t)off);
+        void *m = mmap(cand, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (m == MAP_FAILED)
+          continue;
+        int64_t dd = (int64_t)(uintptr_t)m - (int64_t)base;
+        if (dd > -0x7f00000 && dd < 0x7f00000)
+          g_island = m;
+        else
+          munmap(m, 4096);
+        if (!g_island && off < -0x401000)
+          break;
+      }
+    }
+    if (!g_island) {
+      fprintf(stderr, "[-] relay island alloc failed near %p\n", site);
+      abort();
+    }
+    g_island_used = 0;
+  } else {
+    /* ilha atual pode estar longe deste site: verifica alcance antes */
+    int64_t dd = (int64_t)(uintptr_t)g_island - (int64_t)(uintptr_t)site;
+    if (dd < -0x7f00000 || dd > 0x7f00000) {
+      g_island = NULL;
+      return alloc_relay(site, target);
+    }
+  }
+  uint8_t *slot = g_island + g_island_used;
+  g_island_used += 16;
+  struct jit_relay_write write = {
+      .destination = slot,
+      .target = (uint64_t)(uintptr_t)target,
+  };
+  if (pthread_jit_write_with_callback_np(jit_relay_write_callback, &write) != 0) {
+    fprintf(stderr, "[-] relay JIT write failed at %p\n", (void *)slot);
+    abort();
+  }
+  return slot;
+}
+
 static void patch_to_b(void *from, void *to) {
   uint64_t pc = (uint64_t)from;
   int64_t delta = (int64_t)to - pc;
+  void *dst = to;
+  if (delta > 0x7ffffff || delta < -0x8000000)
+    dst = alloc_relay(from, to);
+  delta = (int64_t)(uintptr_t)dst - (int64_t)pc;
   if (delta > 0x7ffffff || delta < -0x8000000) {
     fprintf(stderr, "[-] branch out of range: %p -> %p (delta=%lld)\n",
-            from, to, (long long)delta);
+            from, dst, (long long)delta);
     abort();
   }
   int32_t imm26 = (int32_t)((delta >> 2) & 0x03FFFFFF);
@@ -359,7 +450,7 @@ int g_runtime_syscalls = 0;
 
 void *get_syscall_function(int nr) {
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] dispatch nr=%d\n", nr);
+    fprintf(stderr, "[EXECDBG] dispatch pid=%d nr=%d\n", getpid(), nr);
   if (getenv("ELFONMAC_DEBUG")) {
     void *fr = eom_cur_frame();
     uint64_t cs = fr ? (uint64_t)*(void **)((char *)fr + 496) - 4 : 0;
@@ -552,8 +643,8 @@ void *get_syscall_function(int nr) {
   case 26: /* inotify_init1 */ return hook_syscall_enosys;
   case 27: /* inotify_add_watch */ return hook_syscall_enosys;
   case 28: /* inotify_rm_watch */ return hook_syscall_enosys;
-  case 30: /* ioprio_set */ return hook_syscall_enosys;
-  case 31: /* ioprio_get */ return hook_syscall_enosys;
+  case 30: /* ioprio_set */ return hook_ioprio_set;
+  case 31: /* ioprio_get */ return hook_ioprio_get;
   case 39: /* umount2 */ return hook_syscall_enosys;
   case 40: /* mount */ return hook_syscall_enosys;
   case 41: /* pivot_root */ return hook_syscall_enosys;
@@ -571,7 +662,7 @@ void *get_syscall_function(int nr) {
   case 86: /* timerfd_settime */ return hook_syscall_enosys;
   case 87: /* timerfd_gettime */ return hook_syscall_enosys;
   case 89: /* acct */ return hook_syscall_enosys;
-  case 92: /* personality */ return hook_syscall_enosys;
+  case 92: /* personality */ return hook_personality;
   case 95: /* waitid */ return hook_syscall_enosys;
   case 104: /* kexec_load */ return hook_syscall_enosys;
   case 105: /* init_module */ return hook_syscall_enosys;
@@ -611,7 +702,7 @@ void *get_syscall_function(int nr) {
   case 195: /* shmctl */ return hook_syscall_enosys;
   case 196: /* shmat */ return hook_syscall_enosys;
   case 197: /* shmdt */ return hook_syscall_enosys;
-  case 213: /* readahead */ return hook_syscall_enosys;
+  case 213: /* readahead */ return hook_readahead;
   case 217: /* add_key */ return hook_syscall_enosys;
   case 218: /* request_key */ return hook_syscall_enosys;
   case 219: /* keyctl */ return hook_syscall_enosys;
@@ -929,5 +1020,5 @@ void arch_patch_segment(void *seg, size_t size) {
 }
 
 void arch_enter(void *entry, int argc, const char **argv) {
-  run_linux_entry((void (*)(void))entry, argc, argv);
+  run_linux_entry((void (*)(void))entry, argc, argv, g_guest_stack_top);
 }

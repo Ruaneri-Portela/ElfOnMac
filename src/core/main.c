@@ -18,6 +18,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
   return v >= lo + (uint64_t)bias ? v - (uint64_t)bias : v;
 }
 #include <ctype.h>
+#include <execinfo.h>
 #include <signal.h>
 #include <dlfcn.h>
 #include <mach/mach_vm.h>
@@ -54,6 +55,12 @@ static int crash_read(uint64_t address, void *out, size_t size) {
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
+#if defined(__aarch64__) || defined(__arm64__)
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[CRASH-HANDLER] pid=%d sig=%d addr=%p pc=%#llx\n",
+            getpid(), sig, si->si_addr,
+            (unsigned long long)uc->uc_mcontext->__ss.__pc);
+#endif
 #if defined(__x86_64__)
   fprintf(stderr, "[CRASH] sig=%d addr=%p rip=0x%llx rsp=0x%llx\n", sig,
           si->si_addr,
@@ -126,7 +133,35 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         if (tp_recoveries <= 1000000 && tp_pc_streak <= 100) {
           uint64_t *regs = uc->uc_mcontext->__ss.__x;
           int fixed = -1;
+          int derived = -1;
           uint64_t nv = 0;
+          uint64_t derived_nv = 0;
+          /* The faulting instruction can use a TP value loaded earlier
+           * through a stack record, so a nearby MRS scan alone may select
+           * an unrelated register. Prefer the actual memory base when it
+           * still equals the junk TP (or a known errno-adjusted TP). */
+          uint32_t fault_ins = 0;
+          if (cur < 0x10000 && crash_read(pc, &fault_ins, sizeof(fault_ins))) {
+            unsigned rn = (fault_ins >> 5) & 31;
+            uint64_t base = rn == 31 ? sp : rn < 29 ? regs[rn] : UINT64_MAX;
+            int64_t delta = (int64_t)base - (int64_t)cur;
+            uint64_t distance = far > base ? far - base : base - far;
+            int memory_ins =
+                (fault_ins & 0x3b000000u) == 0x39000000u ||
+                (fault_ins & 0x3b200c00u) == 0x38000000u ||
+                (fault_ins & 0x3b200c00u) == 0x38000400u ||
+                (fault_ins & 0x3b200c00u) == 0x38000c00u ||
+                (fault_ins & 0x3b200c00u) == 0x38200800u ||
+                (fault_ins & 0x3a000000u) == 0x28000000u ||
+                (fault_ins & 0x0f000000u) == 0x0c000000u;
+            if (rn < 29 && base < 0x10000 &&
+                memory_ins &&
+                (delta == 0 || delta == -0xa4 || delta == -104) &&
+                distance <= 0x1000) {
+              fixed = (int)rn;
+              nv = (uint64_t)((int64_t)good + delta);
+            }
+          }
           /* (a) mrs-fed base register */
           for (int k = 1; k <= 6 && fixed < 0; k++) {
             uint32_t ins = 0;
@@ -143,6 +178,20 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               continue;
             fixed = (int)rt;
             nv = good;
+            uint32_t fault_ins = 0;
+            if (crash_read(pc, &fault_ins, sizeof(fault_ins))) {
+              unsigned rn = (fault_ins >> 5) & 31;
+              if (rn < 29 && rn != rt && regs[rn] < 0x10000) {
+                int64_t base_delta =
+                    (int64_t)regs[rn] - (int64_t)regs[rt];
+                if (base_delta >= -0x1000 && base_delta <= 0x1000 &&
+                    (base_delta >= 0 ||
+                     good >= (uint64_t)(-base_delta))) {
+                  derived = (int)rn;
+                  derived_nv = (uint64_t)((int64_t)good + base_delta);
+                }
+              }
+            }
           }
           /* (b) operand==0: base already has the TLS delta applied
            * (errno: TP-0xa4 musl / TP-104 glibc). Only recover on an
@@ -164,11 +213,17 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           if (fixed >= 0) {
             tp_recoveries++;
             if (getenv("ELFONMAC_DEBUG"))
-              fprintf(stderr, "[RECOVER-TP] far=%#llx x%d %#llx->%#llx\n",
+              fprintf(stderr,
+                      "[RECOVER-TP] far=%#llx x%d %#llx->%#llx derived=%d "
+                      "%#llx->%#llx\n",
                       (unsigned long long)far, fixed,
                       (unsigned long long)regs[fixed],
-                      (unsigned long long)nv);
+                      (unsigned long long)nv, derived,
+                      (unsigned long long)(derived >= 0 ? regs[derived] : 0),
+                      (unsigned long long)derived_nv);
             regs[fixed] = nv;
+            if (derived >= 0)
+              regs[derived] = derived_nv;
             if (cur < 0x10000)
               __asm__ volatile("msr tpidr_el0, %0" ::"r"(good) : "memory");
             return;
@@ -188,7 +243,9 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       if (b && vlo && far >= vlo && far < vhi) {
         static int recoveries;
         uint64_t *regs = uc->uc_mcontext->__ss.__x;
-        if (recoveries < 400) {
+        if (recoveries < 100000) {
+          int fallback_reg = -1;
+          uint64_t fallback_old = 0, fallback_new = 0;
           /* salto indireto para um vaddr cru: pc == far */
           if (pc == far) {
             for (int i = 0; i < 29; i++) {
@@ -215,10 +272,12 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                * without re-faulting (this is the ET_EXEC-at-bias missing
                * relocation case the loader scan cannot cover safely). */
               int sticky = 0;
+              uintptr_t lr_off = 0;
+              uint64_t scan_pc = eom_module_name(lr, &lr_off) ? lr : pc;
               for (int k = 1; k <= 12 && !sticky; k++) {
                 uint32_t ins = 0;
-                if (pc < (uint64_t)4 * k ||
-                    !crash_read(pc - (uint64_t)4 * k, &ins, sizeof(ins)))
+                if (scan_pc < (uint64_t)4 * k ||
+                    !crash_read(scan_pc - (uint64_t)4 * k, &ins, sizeof(ins)))
                   break;
                 if ((ins & 0xFFC00000u) != 0xF9400000u)
                   continue; /* not LDR Xt,[Xn,#imm] */
@@ -261,15 +320,32 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                           (unsigned long long)old,
                           (unsigned long long)biased);
               }
-              regs[i] = biased;
-              /* Sticky fixups also consume the recovery budget. */
-              recoveries++;
-              if (getenv("ELFONMAC_DEBUG"))
-                fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
-                        (unsigned long long)far, i, (unsigned long long)old,
-                        (unsigned long long)regs[i]);
-              return;
+              if (sticky) {
+                regs[i] = biased;
+                recoveries++;
+                if (getenv("ELFONMAC_DEBUG"))
+                  fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
+                          (unsigned long long)far, i,
+                          (unsigned long long)old,
+                          (unsigned long long)regs[i]);
+                return;
+              }
+              if (fallback_reg < 0) {
+                fallback_reg = i;
+                fallback_old = old;
+                fallback_new = biased;
+              }
             }
+          }
+          if (fallback_reg >= 0) {
+            regs[fallback_reg] = fallback_new;
+            recoveries++;
+            if (getenv("ELFONMAC_DEBUG"))
+              fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
+                      (unsigned long long)far, fallback_reg,
+                      (unsigned long long)fallback_old,
+                      (unsigned long long)fallback_new);
+            return;
           }
         }
       }
@@ -346,6 +422,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       if (dladdr((void *)(uintptr_t)lr, &di) && di.dli_sname)
         fprintf(stderr, "[CRASH] lr in %s (+0x%llx)\n", di.dli_sname,
                 (unsigned long long)(lr - (uint64_t)(uintptr_t)di.dli_saddr));
+      uintptr_t guest_off = 0;
+      if (!eom_module_name(pc, &guest_off)) {
+        void *host_bt[24];
+        int host_n = backtrace(host_bt, 24);
+        fprintf(stderr, "[CRASH] native host backtrace:\n");
+        backtrace_symbols_fd(host_bt, host_n, STDERR_FILENO);
+      }
     }
     /* dump completo de registos com modulo+offset */
     if (getenv("ELFONMAC_DEBUG")) {
@@ -365,22 +448,25 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       const char *mn = eom_module_name(v, &off);
       if (mn) fprintf(stderr, "[CRASH] sp in %s+0x%llx\n", mn, (unsigned long long)off);
     }
-    /* varre a stack atras de enderecos de retorno dentro da imagem do
-     * convidado, para reconstruir a cadeia de chamadas */
+    /* Scan the guest stack for return addresses in any loaded guest module.
+     * Large tools such as cc1 exceed the main image's first 2 MiB. */
     {
-      uint64_t lo = (uint64_t)(b + 0x400000);
       uint64_t hit = 0;
-      fprintf(stderr, "[CRASH] stack:");
-      for (int i = 0; i < 64 && hit < 12; i++) {
+      fprintf(stderr, "[CRASH] guest stack return candidates:");
+      for (int i = 0; i < 1024 && hit < 24; i++) {
         uint64_t v = 0;
         uint64_t off = (uint64_t)sp + (uint64_t)i * 8;
         if ((off & 7) || off < sp || !crash_read(off, &v, sizeof(v)))
           break;
-        if (v >= lo && v < lo + 0x200000) {
-          fprintf(stderr, " %llx", (unsigned long long)(v - (uint64_t)b));
+        uintptr_t module_off = 0;
+        const char *module = eom_module_name((uintptr_t)v, &module_off);
+        if (module) {
+          fprintf(stderr, " %s+0x%llx", module,
+                  (unsigned long long)module_off);
           hit++;
         }
       }
+      if (!hit) fprintf(stderr, " none");
       fprintf(stderr, "\n");
     }
     uint32_t ins[4];
@@ -506,6 +592,7 @@ static void die(const char *msg) {
 
 int elfonmac_verbose;
 static uint64_t page_size;
+uint64_t g_guest_page_size = 4096;
 
 /* usados pelo hook de execve: reexecuta o loader com outro applet */
 const char *g_loader_path;
@@ -532,6 +619,7 @@ void *guest_mmap_arena;
 size_t guest_mmap_used;
 void *jit_region_external;
 size_t jit_region_external_size;
+void *g_guest_stack_top;
 
 static uint64_t align_down(uint64_t x) { return x & ~(page_size - 1); }
 static uint64_t align_up(uint64_t x) { return (x + page_size - 1) & ~(page_size - 1); }
@@ -688,12 +776,6 @@ static void relocate_got(int fd, const Elf64_Ehdr *eh, void *base,
   free(shdr);
 }
 
-#include <execinfo.h>
-#include <signal.h>
-#include <dlfcn.h>
-#include <mach/mach_vm.h>
-#include <mach/mach_port.h>
-#include <mach/mach_init.h>
 #if defined(__aarch64__) || defined(__arm64__)
 static void eom_segv(int sig, siginfo_t *info, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
@@ -788,6 +870,11 @@ int main(int argc, const char **argv) {
   g_loader_path = loader_path_saved;
   if (argc > 1 && !exec_mode)
     g_guest_elf = argv[1];
+  if (g_guest_elf && !(g_chroot_dir && g_chroot_dir[0])) {
+    char guest_real[1024];
+    if (realpath(g_guest_elf, guest_real))
+      g_guest_elf = strdup(guest_real);
+  }
   init_proc_fs();
   /* Applets de dump de bytes: implementacao nativa no host (o caminho
    * readv/TLS do musl nao e suportado pelo Darwin). */
@@ -807,17 +894,40 @@ int main(int argc, const char **argv) {
   }
 
   page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+  g_guest_page_size = page_size;
+  {
+    const char *guest_ps = getenv("ELFONMAC_GUEST_PAGE_SIZE");
+    if (guest_ps && *guest_ps) {
+      char *end = NULL;
+      unsigned long long requested = strtoull(guest_ps, &end, 0);
+      if (end && !*end && requested >= 4096 && requested <= 65536 &&
+          (requested & (requested - 1)) == 0)
+        g_guest_page_size = (uint64_t)requested;
+    }
+  }
 
-  /* Com chroot, o ELF do convidado e um caminho dentro da raiz. */
+  /* Com chroot, um caminho absoluto do convidado normalmente e relativo a
+   * raiz; se so existir no host, mantem o caminho como veio (o argumento
+   * costuma ser o caminho do binario no host). */
   char elf_host_path[1024];
   const char *elf_path = g_guest_elf ? g_guest_elf : argv[1];
-  if (g_chroot_dir && g_chroot_dir[0] && elf_path[0] == '/')
-    elf_path = map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
+  if (g_chroot_dir && g_chroot_dir[0] && elf_path[0] == '/') {
+    const char *mapped =
+        map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
+    struct stat st;
+    if (stat(mapped, &st) == 0 || stat(elf_path, &st) != 0)
+      elf_path = mapped;
+  }
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[DBG] elf_path='%s'\n", elf_path);
   int fd = open(elf_path, O_RDONLY);
-  if (fd < 0)
-    die("open");
+  if (fd < 0) {
+    fprintf(stderr, "[-] cannot open guest ELF '%s'%s%s\n", elf_path,
+            g_chroot_dir && g_chroot_dir[0] ? " under root " : "",
+            g_chroot_dir && g_chroot_dir[0] ? g_chroot_dir : "");
+    perror(elf_path);
+    return 1;
+  }
 
   /* Dispatcher: ELF Linux -> ElfOnMac; qualquer outro -> loader do macOS */
   unsigned char magic[4];
@@ -907,7 +1017,7 @@ int main(int argc, const char **argv) {
         return 1;
       }
       arm_arena = mmap(NULL, arm_arena_size, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANON, -1, 0);
+                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
       if (arm_arena == MAP_FAILED) die("mmap arena");
       desired = (uint8_t *)arm_arena + 0x100000;
       if (mprotect(desired, hi - lo, PROT_READ | PROT_WRITE) != 0)
@@ -995,6 +1105,9 @@ int main(int argc, const char **argv) {
                        MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
         if (j != MAP_FAILED)
           jit_region_external = j;
+        else if (mprotect((void *)image_end, jit_region_external_size,
+                          PROT_READ | PROT_WRITE | PROT_EXEC) == 0)
+          jit_region_external = (void *)image_end;
       }
     }
     for (int t = 0; t < 32 && !jit_region_external; t++) {
@@ -1056,7 +1169,61 @@ int main(int argc, const char **argv) {
     }
     int ifd = open(ipath, O_RDONLY);
     if (ifd < 0) {
-      perror(ipath);
+      /* Mesmo loader em outro diretorio padrao (multiarch, /usr/lib, ou o
+       * diretorio de shims do convidado). Nunca troca glibc por musl. */
+      static const char *loader_dirs[] = {
+          "/lib", "/lib64", "/usr/lib", "/usr/lib64",
+          "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+          "/lib64/aarch64-linux-gnu"};
+      const char *want = strrchr(interp_path, '/');
+      want = want ? want + 1 : interp_path;
+      const char *libdir = getenv("ELFONMAC_LIB_PATH");
+      char cand[1024];
+      for (size_t d = 0;
+           ifd < 0 && d < sizeof(loader_dirs) / sizeof(loader_dirs[0]); d++) {
+        if (snprintf(cand, sizeof(cand), "%s%s/%s", root, loader_dirs[d],
+                     want) >= (int)sizeof(cand))
+          continue;
+        ifd = open(cand, O_RDONLY);
+        if (ifd >= 0) {
+          snprintf(ipath, sizeof(ipath), "%s", cand);
+          if (elfonmac_verbose)
+            fprintf(stderr, "[+] interp fallback %s -> %s\n", interp_path,
+                    ipath);
+        }
+      }
+      if (ifd < 0 && libdir && *libdir) {
+        if (snprintf(cand, sizeof(cand), "%s/%s", libdir, want) <
+            (int)sizeof(cand)) {
+          ifd = open(cand, O_RDONLY);
+          if (ifd >= 0) {
+            snprintf(ipath, sizeof(ipath), "%s", cand);
+            if (elfonmac_verbose)
+              fprintf(stderr, "[+] interp fallback %s -> %s\n", interp_path,
+                      ipath);
+          }
+        }
+      }
+    }
+    if (ifd < 0) {
+      int err = errno;
+      fprintf(stderr, "[-] ELF interpreter '%s' not found (looked for %s)\n",
+              interp_path, ipath);
+      if (root[0] && strstr(interp_path, "ld-linux")) {
+        char alt[1024];
+        if (snprintf(alt, sizeof(alt), "%s/lib/ld-musl-aarch64.so.1", root) <
+                (int)sizeof(alt) &&
+            access(alt, R_OK) == 0)
+          fprintf(stderr,
+                  "[-] rootfs has the musl loader /lib/ld-musl-aarch64.so.1: "
+                  "this binary is glibc-linked; use a glibc rootfs (or a "
+                  "musl build of the program)\n");
+      }
+      if (!root[0])
+        fprintf(stderr,
+                "[-] no rootfs configured: pass --root <linux rootfs> or put "
+                "the loader in ELFONMAC_LIB_PATH\n");
+      fprintf(stderr, "[-] %s: %s\n", ipath, strerror(err));
       return 1;
     }
     Elf64_Ehdr ieh;
@@ -1485,6 +1652,53 @@ int main(int argc, const char **argv) {
        * absolutos que so o nosso scan corrige; slots geridos pelo ld.so
        * via relocacoes sao sobrescritos depois, sem dano. */
       uint8_t *seg = (uint8_t *)base + (sh.sh_addr - lo);
+      size_t data_slots = sh.sh_size / sizeof(uint64_t);
+      uint8_t *array_ptr_slots = NULL;
+      if (has_interp && writable && !strcmp(name, ".data") &&
+          ref_slots && n_ref_slots) {
+        array_ptr_slots = calloc(data_slots, 1);
+        if (array_ptr_slots) {
+          /* Stripped ET_EXEC files can keep pointer tables in .data without
+           * relocations or local symbols. Recognize repeated pointer fields
+           * only when code references their table base and at least five
+           * entries at a regular stride contain in-image addresses. */
+          for (size_t start = 0; start < data_slots; start++) {
+            uint64_t first = 0;
+            memcpy(&first, seg + start * sizeof(uint64_t), sizeof(first));
+            if (first < vmin || first >= vmax)
+              continue;
+            uint64_t slot_va = sh.sh_addr + start * sizeof(uint64_t);
+            size_t lo_i = 0, hi_i = n_ref_slots;
+            while (lo_i < hi_i) {
+              size_t mid = (lo_i + hi_i) / 2;
+              if (ref_slots[mid] + 0x20 < slot_va)
+                lo_i = mid + 1;
+              else
+                hi_i = mid;
+            }
+            if (lo_i >= n_ref_slots || ref_slots[lo_i] > slot_va + 0x20)
+              continue;
+            for (size_t stride = 8; stride <= 0x100; stride += 8) {
+              size_t count = 0;
+              for (size_t j = start; j < data_slots; j += stride / 8) {
+                uint64_t value = 0;
+                memcpy(&value, seg + j * sizeof(uint64_t), sizeof(value));
+                if (value < vmin || value >= vmax)
+                  break;
+                count++;
+              }
+              if (count >= 5)
+                for (size_t j = start; j < data_slots; j += stride / 8) {
+                  uint64_t value = 0;
+                  memcpy(&value, seg + j * sizeof(uint64_t), sizeof(value));
+                  if (value < vmin || value >= vmax)
+                    break;
+                  array_ptr_slots[j] = 1;
+                }
+              }
+          }
+        }
+      }
       if (getenv("ELFONMAC_FIXDBG"))
         fprintf(stderr, "[FIX] secao %s @%llx size=%llu\n", name,
                 (unsigned long long)sh.sh_addr, (unsigned long long)sh.sh_size);
@@ -1514,7 +1728,8 @@ int main(int argc, const char **argv) {
             /* Ponteiro exato para simbolo definido, ou valor inicial de
              * um objeto global de 8 bytes (variavel ponteiro em .data):
              * so nesses casos biasamos em secoes gravaveis genericas. */
-            int sym_ptr = 0;
+            int sym_ptr = array_ptr_slots && off / sizeof(uint64_t) < data_slots &&
+                          array_ptr_slots[off / sizeof(uint64_t)];
             if (writable && !ptr_section) {
               uint64_t slot_va = sh.sh_addr + off;
               for (size_t k = 0; k < n_sym_vas; k++)
@@ -1522,15 +1737,6 @@ int main(int argc, const char **argv) {
               if (!sym_ptr)
                 for (size_t k = 0; k < n_obj8_vas; k++)
                   if (slot_va == obj8_vas[k]) { sym_ptr = 1; break; }
-              if (!sym_ptr && ref_slots && n_ref_slots) {
-                size_t lo_i = 0, hi_i = n_ref_slots;
-                while (lo_i < hi_i) {
-                  size_t mid = (lo_i + hi_i) / 2;
-                  if (ref_slots[mid] < slot_va) lo_i = mid + 1; else hi_i = mid;
-                }
-                if (lo_i < n_ref_slots && ref_slots[lo_i] == slot_va)
-                  sym_ptr = 1;
-              }
               if (!sym_ptr) {
                 /* Campo ponteiro dentro de objeto global definido cujo
                  * alvo cai em .bss: padrao de variaveis ponteiro para
@@ -1549,11 +1755,28 @@ int main(int argc, const char **argv) {
                   sym_ptr = 1;
               }
             }
-            /* .data de ET_EXEC: qwords na faixa da imagem sao ponteiros
-             * absolutos inicializados pelo linker (tabelas de strings/
-             * keywords/funcoes); slots DT_RELA ja foram excluidos acima. */
-            int data_all = !strcmp(name, ".data") && !getenv("EOM_NO_SCAN_DATA_ALL");
-            if (!ptr_section && !sym_ptr && !data_all && !arch_is_exec_addr(v)) {
+            /* A code reference identifies pointer slots in read-only tables
+             * too (e.g. .rodata pointer arrays); use it for data and text
+             * targets without scanning unrelated aligned constants. */
+            if (!sym_ptr && ref_slots && n_ref_slots) {
+              uint64_t slot_va = sh.sh_addr + off;
+              size_t lo_i = 0, hi_i = n_ref_slots;
+              while (lo_i < hi_i) {
+                size_t mid = (lo_i + hi_i) / 2;
+                if (ref_slots[mid] < slot_va) lo_i = mid + 1;
+                else hi_i = mid;
+              }
+              if (lo_i < n_ref_slots && ref_slots[lo_i] == slot_va)
+                sym_ptr = 1;
+            }
+            /* Legacy fallback: bias every in-image qword in .data. This can
+             * corrupt integer state that merely resembles an image VA, so
+             * keep it opt-in; symbol and instruction-referenced slots above
+             * remain the default targeted fixups. */
+            int data_all = !strcmp(name, ".data") &&
+                           getenv("EOM_SCAN_DATA_ALL") != NULL;
+            if (!ptr_section && !sym_ptr && !data_all &&
+                !arch_is_exec_addr(v)) {
               /* Ponteiro em secao gravavel para objeto em .bss (variavel
                * global estatica nao exportada): biasar apenas alvos
                * NOBITS, nao qualquer valor na faixa da imagem. */
@@ -1573,6 +1796,7 @@ int main(int argc, const char **argv) {
           fixed_up++;
         }
       }
+      free(array_ptr_slots);
     }
   } else if (do_fixup) {
     for (int i = 0; i < eh.e_phnum; i++) {
@@ -1744,8 +1968,6 @@ int main(int argc, const char **argv) {
     if (mprotect((void *)s, e - s, prot) < 0)
       die("mprotect segment");
   }
-  close(fd);
-
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
   if (getenv("EOM_DEBUG_EXEC")) {
@@ -1818,6 +2040,11 @@ int main(int argc, const char **argv) {
     }
   }
 
+  /* Lazy AArch64 PLT resolution can escape the guest link map on Darwin.
+   * glibc's eager JUMP_SLOT resolution stays within guest mappings. */
+  if (has_interp && !getenv("LD_BIND_NOW"))
+    setenv("LD_BIND_NOW", "1", 1);
+
   /* ambiente do convidado = ambiente do host */
   {
     extern char **environ;
@@ -1840,7 +2067,7 @@ int main(int argc, const char **argv) {
     if (!aux_random[0]) {
       for (int i = 0; i < 16; i++) aux_random[i] = (unsigned char)(rand() >> 8);
     }
-    AX(6, page_size);                /* AT_PAGESZ */
+    AX(6, g_guest_page_size);        /* AT_PAGESZ: Linux ABI, not host VM */
     /* HWCAP aarch64: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS,
      * FPHP, ASIMDHP, CPUID, ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3,
      * SM3, SM4, ASIMDDP, SHA512, ASIMDFHM, I8MM, BF16 (Apple Silicon) */
@@ -1879,6 +2106,19 @@ int main(int argc, const char **argv) {
 #undef AX
     g_guest_auxv = auxv;
   }
+  close(fd);
+
+  /* Give the guest an independent stack; never reuse the host C stack. */
+#if defined(__aarch64__) || defined(__arm64__)
+  {
+    const size_t guest_stack_size = 16ULL * 1024 * 1024;
+    void *guest_stack = mmap(NULL, guest_stack_size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (guest_stack == MAP_FAILED)
+      die("mmap guest stack");
+    g_guest_stack_top = (uint8_t *)guest_stack + guest_stack_size;
+  }
+#endif
 
   /* TLS do convidado: nenhuma chamada de libc depois disto */
 #if defined(__aarch64__) || defined(__arm64__)

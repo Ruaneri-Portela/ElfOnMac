@@ -60,6 +60,8 @@ int nl_close(int fd) {
 #define RTM_GETROUTE 26
 #define RTM_NEWNEIGH 28
 #define RTM_GETNEIGH 30
+#define RTM_NEWRULE 32
+#define RTM_GETRULE 34
 
 #define NLM_F_REQUEST 0x01
 #define NLM_F_MULTI 0x02
@@ -85,6 +87,8 @@ int nl_close(int fd) {
 #define RTA_DST 1
 #define RTA_GATEWAY 5
 #define RTA_OIF 4
+#define FRA_PRIORITY 6
+#define FRA_TABLE 15
 
 #define IFF_UP 0x1
 #define IFF_BROADCAST 0x2
@@ -120,6 +124,11 @@ struct rtmsg {
   uint8_t rtm_family, rtm_dst_len, rtm_src_len, rtm_tos;
   uint8_t rtm_table, rtm_protocol, rtm_scope, rtm_type;
   uint32_t rtm_flags;
+};
+struct fib_rule_hdr {
+  uint8_t family, dst_len, src_len, tos;
+  uint8_t table, res1, res2, action;
+  uint32_t flags;
 };
 struct rtattr {
   uint16_t rta_len, rta_type;
@@ -401,6 +410,25 @@ static void gen_routes(nlbuf *o, uint32_t seq, uint32_t pid) {
   free(buf);
 }
 
+static void gen_rules(nlbuf *o, uint32_t seq, uint32_t pid) {
+  static const struct {
+    uint32_t priority;
+    uint8_t table;
+  } rules[] = {{0, 255}, {32766, 254}, {32767, 253}};
+  for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+    struct fib_rule_hdr frh;
+    memset(&frh, 0, sizeof(frh));
+    frh.family = AF_INET;
+    frh.table = rules[i].table;
+    frh.action = 1; /* FR_ACT_TO_TBL */
+    size_t at = nl_put_hdr(o, RTM_NEWRULE, NLM_F_MULTI, seq, pid);
+    put_raw(o, &frh, sizeof(frh));
+    put_u32_attr(o, FRA_PRIORITY, rules[i].priority);
+    put_u32_attr(o, FRA_TABLE, rules[i].table);
+    nl_finish(o, at);
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /*  Processamento do pedido                                            */
 /* ------------------------------------------------------------------ */
@@ -425,6 +453,13 @@ long nl_sendto(int fd, const void *buf, size_t len) {
     done = 1;
   } else if (h->nlmsg_type == RTM_GETROUTE) {
     gen_routes(&o, h->nlmsg_seq, pid);
+    done = 1;
+  } else if (h->nlmsg_type == RTM_GETNEIGH) {
+    /* Guest neighbor cache starts empty; do not expose or mutate the host's
+     * ARP/NDP cache through this synthetic NETLINK_ROUTE socket. */
+    done = 1;
+  } else if (h->nlmsg_type == RTM_GETRULE) {
+    gen_rules(&o, h->nlmsg_seq, pid);
     done = 1;
   }
   if (!done) {

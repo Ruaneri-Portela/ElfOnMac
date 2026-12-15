@@ -4,7 +4,7 @@
 
 Esta pasta concentra o código relacionado a **abrir binários ELF**, sejam
 executáveis estáticos ou dinâmicos. O loader principal fica em
-`../main.c`; esta pasta contém as peças de carregamento dinâmico.
+`../src/core/main.c`; esta pasta contém as peças de carregamento dinâmico.
 
 ## `dynload.c` / `dynload.h`
 
@@ -27,16 +27,16 @@ ElfOnMac dentro de um convidado:
 | Arquivo | Biblioteca | Função |
 |---|---|---|
 | `modules/x11shim.c` | `libX11.so.6` | Xlib mínima sobre protocolo X11 cru |
-| `modules/glshim.c` | `libGL.so.1` | GL/GLX → módulo OpenGL do host (`opengl.c`) |
+| `modules/glshim.c` | `libGL.so.1` | GL/GLX → módulo OpenGL do host (`src/graphics/opengl.c`) |
 
-O OpenGL do host fica em `../opengl.c` e usa o OpenGL.framework do macOS
+O OpenGL do host fica em `../src/graphics/opengl.c` e usa o OpenGL.framework do macOS
 (contexto CGL) com apresentação via `XPutImage` no XQuartz; veja também o
-rasterizador de software em `../glsw.c`.
+rasterizador de software em `../src/graphics/glsw.c`.
 
 ## Fluxo
 
 ```
-main.c  → lê o ELF, mapeia PT_LOAD, aplica o bias
+src/core/main.c  → lê o ELF, mapeia PT_LOAD, aplica o bias
         → elf/dynload.c carrega libGL.so.1 e libX11.so.6 (DT_NEEDED)
         → o conector resolve símbolos GL/X para os shims
         → a syscall 0x1000 encaminha GL ao módulo OpenGL do host
@@ -49,7 +49,7 @@ Build dos módulos: `sh modules/build.sh`
 ## Convidados estáticos
 
 Convidados estaticamente linkados (o caso comum hoje — p. ex. os binários
-BusyBox musl) não passam pelo `dynload.c`: `main.c` mapeia seus segmentos
+BusyBox musl) não passam pelo `dynload.c`: `src/core/main.c` mapeia seus segmentos
 `PT_LOAD`, aplica relocações, faz patch dos pontos de syscall via
 `arch_patch_segment()` e entra no convidado. Veja o checklist completo em
 [`../PROCESS_STARTUP.pt-BR.md`](../PROCESS_STARTUP.pt-BR.md).

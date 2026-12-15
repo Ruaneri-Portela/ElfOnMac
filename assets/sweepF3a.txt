@@ -1,0 +1,4 @@
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:85: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('free', expect='MemTotal\|Mem:')
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:87: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('df', expect='Filesystem\|overlay\|apfs\|/dev/')

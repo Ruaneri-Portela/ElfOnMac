@@ -230,11 +230,12 @@ int os_ioctl(long fd, long cmd, long arg) {
     /* Preenche diretamente com os dados das interfaces do host. */
     struct ifaddrs *ifap = NULL;
     if (getifaddrs(&ifap) != 0) return -1;
-    char *base = (char *)(uintptr_t)guest_to_host((uint64_t)*(uint64_t *)(arg + 4));
+    /* struct ifconf: int len (off 0) + padding (off 4) + ponteiro (off 8) */
+    char *base = (char *)(uintptr_t)guest_to_host((uint64_t)*(uint64_t *)(arg + 8));
     int cap = *(int *)arg;
     if (getenv("LFS_DEBUG")) {
       fprintf(stderr, "[IFCONF-RAW] cap=%d rawbuf=%016llx bias=%lld\n",
-              cap, (unsigned long long)*(uint64_t *)(arg + 4),
+              cap, (unsigned long long)*(uint64_t *)(arg + 8),
               (long long)guest_bias());
     }
     if (getenv("LFS_DEBUG"))

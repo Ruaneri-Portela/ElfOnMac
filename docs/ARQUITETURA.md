@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart TB
-    A["App: ElfOnMac (Mach-O)<br/>main.c — dispatcher"] --> B{"argv[1] é ELF?"}
+    A["App: ElfOnMac (Mach-O)<br/>src/core/main.c — dispatcher"] --> B{"argv[1] é ELF?"}
     B -- não --> D["execv → loader do macOS (dyld)"]
     B -- sim --> L["Loader ELF64<br/>PT_LOAD · bias · BSS · PROT_*<br/>relocações · stack/TLS do convidado"]
 
@@ -12,9 +12,9 @@ flowchart TB
     J -->|"x86-64: E9 rel32 (cauda segura)<br/>ou CC 90 + SIGTRAP"| T1["Trampoline gerada em bytes<br/>salva 16 GPRs + RFLAGS<br/>stack de hook do host · FS do host<br/>chama hook · restaura RAX"]
     J -->|"ARM64: B para slot por ponto<br/>na região MAP_JIT"| T2["Trampoline em assembly (hooks.s)<br/>save frame → fatia JIT da thread<br/>troca TPIDR_EL0 host↔convidado<br/>passa PC de retorno + frame"]
 
-    T1 --> H["hook_syscall_dispatch<br/>linux_syscalls.c / os.c<br/>nr Linux → macOS · flags/errno/structs traduzidos"]
+    T1 --> H["hook_syscall_dispatch<br/>src/core/linux_syscalls.c / src/core/os.c<br/>nr Linux → macOS · flags/errno/structs traduzidos"]
     T2 --> H
-    H --> FS["FS virtual — linuxfs.c<br/>/proc · /sys · /dev · statfs · dirent64"]
+    H --> FS["FS virtual — src/fs/linuxfs.c<br/>/proc · /sys · /dev · statfs · dirent64"]
     H --> K["kernel / libc do macOS"]
     H -. "shims DT_NEEDED" .-> G2["modules/: libX11.so.6 · libGL.so.1<br/>conector de símbolos elf/dynload.c"]
 
@@ -49,7 +49,7 @@ convidado executam exatamente como compiladas.
 ## Fluxo
 
 ```
-argv[1] --ELF?--> main.c (loader) --> arch_patch_segment (scan JIT)
+argv[1] --ELF?--> src/core/main.c (loader) --> arch_patch_segment (scan JIT)
                                         |  x86-64: E9 rel32 (cauda segura) / CC 90 + SIGTRAP
                                         |  ARM64:  B → slot MAP_JIT por ponto
                                         v
@@ -57,7 +57,7 @@ argv[1] --ELF?--> main.c (loader) --> arch_patch_segment (scan JIT)
                                         |
                        salva regs/flags -> stack + TLS do host -> hook
                                         |
-                       linux_syscalls.c / os.c / linuxfs.c -> kernel macOS
+                       src/core/linux_syscalls.c / src/core/os.c / src/fs/linuxfs.c -> kernel macOS
                                         |
                        restaura (reg. de retorno do hook) -> stack/TLS do convidado -> retoma
 ```
@@ -66,22 +66,22 @@ argv[1] --ELF?--> main.c (loader) --> arch_patch_segment (scan JIT)
 
 | Camada | Arquivo | Papel |
 |---|---|---|
-| Dispatcher | `main.c` | ELF → ElfOnMac; outro formato → `execv` ao dyld |
-| Loader ELF | `main.c` | `PT_LOAD`, BSS, `PROT_*`, bias, relocações, stack inicial do convidado, crash handler |
+| Dispatcher | `src/core/main.c` | ELF → ElfOnMac; outro formato → `execv` ao dyld |
+| Loader ELF | `src/core/main.c` | `PT_LOAD`, BSS, `PROT_*`, bias, relocações, stack inicial do convidado, crash handler |
 | Carregamento dinâmico | `elf/dynload.c` | shims `DT_NEEDED`, conector de símbolos para `modules/` |
 | JIT / trampolines | `arch/amd64/syscall.c` | patching x86-64, trampolines em bytes, fixups de imediatos (Capstone) |
 | JIT / trampolines | `arch/arm64/syscall.c` + `arch/arm64/hooks.s` | slots por ponto AArch64, trampolines em assembly, fatias de stack JIT por thread (`eom_jit_stack_top()`) |
-| Hooks de syscall | `linux_syscalls.c`, `os.c` | tradução Linux→macOS de números, flags, errno e structs |
-| FS virtual | `linuxfs.c` | `/proc`, `/sys`, `/dev`, `stat`, `getdents64` |
-| Threads | `threading.c`, `linux_syscalls.c` | `clone`→pthreads host, futex/mutex/condvar (`__ulock_*` no ARM64) |
-| Gráficos | `modules/x11shim.c`, `modules/glshim.c`, `opengl.c`, `glsw.c` | `libX11`/`libGL` do convidado, CGL do host + rasterizador de software |
-| ABI comum | `elfonmac.h` | interface entre loader, backends de arquitetura e linuxfs |
+| Hooks de syscall | `src/core/linux_syscalls.c`, `src/core/os.c` | tradução Linux→macOS de números, flags, errno e structs |
+| FS virtual | `src/fs/linuxfs.c` | `/proc`, `/sys`, `/dev`, `stat`, `getdents64` |
+| Threads | `src/threads/threading.c`, `src/core/linux_syscalls.c` | `clone`→pthreads host, futex/mutex/condvar (`__ulock_*` no ARM64) |
+| Gráficos | `modules/x11shim.c`, `modules/glshim.c`, `src/graphics/opengl.c`, `src/graphics/glsw.c` | `libX11`/`libGL` do convidado, CGL do host + rasterizador de software |
+| ABI comum | `include/elfonmac.h` | interface entre loader, backends de arquitetura e linuxfs |
 
 ## Resultados observados
 
 ```
-$ ElfOnMac ./busybox.elf echo OK                    -> OK            (ARM64)
-$ ElfOnMac ./busybox.elf sh -c 'echo abc | tr a-z A-Z' -> ABC       (ARM64)
+$ ElfOnMac ./assets/busybox.elf echo OK                    -> OK            (ARM64)
+$ ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z' -> ABC       (ARM64)
 $ ElfOnMac busybox-linux-x64 df                     -> arquivos macOS em formato Linux
 $ ElfOnMac busybox-linux-x64 top -b -n 1            -> processos macOS com VSZ/RSS/CPU%
 $ ElfOnMac busybox-linux-x64 sh -c 'echo $SHELL'    -> /opt/local/bin/zsh

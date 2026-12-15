@@ -1,0 +1,37 @@
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:85: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('free', expect='MemTotal\|Mem:')
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:87: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('df', expect='Filesystem\|overlay\|apfs\|/dev/')
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:113: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('ping', ['-c', '1', '-W', '2', '127.0.0.1'], to=8, expect='1 received\|1 packets')
+ok rc=0 modinfo args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: modinfo [-adlpn0] [-F keyword] '
+ok rc=0 modprobe args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: modprobe [-alrqvsDb] MODULE [SY'
+ok rc=0 more args=['in.txt']: out='hello world\nfoo bar baz\nHELLO\n' err=''
+ok rc=111 mount args=['-t', 'tmpfs', 'none', 'mnt']: out='' err='mount: mounting none on mnt failed: Function not implemented\n'
+ok rc=1 mountpoint args=['.']: out='. is not a mountpoint\n' err=''
+ok rc=0 mpstat args=[]: out='Linux 6.6.0 (MBP-de-Nero.lan)\t12/10/26\t_aarch64_\t(12 CPU)\n\n13:14:44     CPU    %usr   %nice    %sys ' err=''
+ok rc=0 mv args=['in.txt', 'moved.txt']: out='' err=''
+ok rc=0 nameif args=[]: out='' err='nameif: /etc/mactab: No such file or directory\n'
+ok rc=1 nanddump args=[]: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: nanddump [-no] [--bb padbad|ski'
+ok rc=1 nandwrite args=[]: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: nandwrite [-np] [-s ADDR] MTD_D'
+ok rc=0 nbd-client args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: nbd-client { [-b BLKSIZE] [-N N'
+ok rc=0 nc args=['-w', '2', '127.0.0.1', '18099']: out="HTTP/1.0 400 Bad request syntax ('hi')\r\nServer: BaseHTTP Python/3.15.2\r\nDate: Thu, 10 Dec 2026 13:14" err=''
+ok rc=0 netstat args=[]: out='Active Internet connections (w/o servers)\nProto Recv-Q Send-Q Local Address           Foreign Addres' err='netstat: /proc/net/tcp: No such file or directory\nnetstat: /proc/net/tcp6: No such file or directory'
+ok rc=0 nice args=['echo', 'hi']: out='hi\n' err=''
+ok rc=0 nl args=['-ba', 'in.txt']: out='     1\thello world\n     2\tfoo bar baz\n     3\tHELLO\n' err=''
+FAIL rc=124 nmeter args=['%t']: out='13:14:45\n13:14:46\n13:14:47\n' err=''
+ok rc=0 nohup args=['echo', 'hi']: out='hi\n' err=''
+ok rc=-9 nologin args=[]: out='This account is not available\n' err=''
+ok rc=0 nproc args=[]: out='12\n' err=''
+ok rc=0 nsenter args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: nsenter [OPTIONS] [PROG ARGS]\n\n'
+ok rc=1 nslookup args=['localhost']: out=';; connection timed out; no servers could be reached\n\n' err='nslookup: read: Connection refused\nnslookup: read: Connection refused\n'
+ok rc=0 ntpd args=[]: out='' err=''
+ok rc=0 od args=['-An', '-tx1', 'in.txt']: out='0000000 68 65 6c 6c 6f 20 77 6f 72 6c 64 0a 66 6f 6f 20\n0000020 62 61 72 20 62 61 7a 0a 48 45 4c 4c ' err=''
+ok rc=0 openvt args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: openvt [-c N] [-sw] [PROG ARGS]'
+ok rc=0 partprobe args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: partprobe DEVICE...\n\nAsk kernel'
+ok rc=1 passwd args=[]: out='' err='passwd: must be suid to work properly\n'
+ok rc=0 paste args=[]: out='' err=''
+ok rc=1 pgrep args=['busybox']: out='' err=''
+ok rc=1 pidof args=['busybox']: out='' err=''
+
+=== FAIL 1/29

@@ -3,7 +3,7 @@
 [Português (BR)](README.pt-BR.md)
 
 This folder holds the code for **opening ELF binaries**, whether statically
-or dynamically linked. The main loader itself lives in `../main.c`; this
+or dynamically linked. The main loader itself lives in `../src/core/main.c`; this
 folder contains the dynamic-loading pieces.
 
 ## `dynload.c` / `dynload.h`
@@ -27,16 +27,16 @@ a guest:
 | File | Library | Role |
 |---|---|---|
 | `modules/x11shim.c` | `libX11.so.6` | minimal Xlib over the raw X11 protocol |
-| `modules/glshim.c` | `libGL.so.1` | GL/GLX → host OpenGL module (`opengl.c`) |
+| `modules/glshim.c` | `libGL.so.1` | GL/GLX → host OpenGL module (`src/graphics/opengl.c`) |
 
-The host OpenGL lives in `../opengl.c` and uses the macOS
+The host OpenGL lives in `../src/graphics/opengl.c` and uses the macOS
 OpenGL.framework (CGL context) presented via `XPutImage` on XQuartz; see
-also the software rasterizer in `../glsw.c`.
+also the software rasterizer in `../src/graphics/glsw.c`.
 
 ## Flow
 
 ```
-main.c  → reads the ELF, maps PT_LOAD, applies the bias
+src/core/main.c  → reads the ELF, maps PT_LOAD, applies the bias
         → elf/dynload.c loads libGL.so.1 and libX11.so.6 (DT_NEEDED)
         → connector resolves GL/X symbols to the shims
         → syscall 0x1000 forwards GL to the host OpenGL module
@@ -49,7 +49,7 @@ Build the modules with: `sh modules/build.sh`
 ## Static guests
 
 Statically linked guests (the common case today — e.g. the musl BusyBox
-binaries) skip `dynload.c` entirely: `main.c` maps their `PT_LOAD`
+binaries) skip `dynload.c` entirely: `src/core/main.c` maps their `PT_LOAD`
 segments, applies relocations, patches the syscall sites via
 `arch_patch_segment()`, and enters the guest. See
 [`../PROCESS_STARTUP.md`](../PROCESS_STARTUP.md) for the full checklist.

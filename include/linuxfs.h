@@ -4,7 +4,21 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-/* struct stat do Linux x86_64 (usada por stat/fstatat/newfstatat) */
+/* struct stat do Linux (usada por stat/fstatat/newfstatat).
+ * x86_64 e arm64 (asm-generic) tem layouts DIFERENTES: mode@24 vs mode@16.
+ * O host e sempre da mesma arch do convidado neste projeto. */
+#if defined(__aarch64__) || defined(__arm64__)
+typedef struct {
+  uint64_t dev, ino;
+  uint32_t mode, nlink, uid, gid;
+  uint64_t rdev, pad0;
+  int64_t size;
+  int32_t blksize, pad1;
+  int64_t blocks;
+  int64_t atim[2], mtim[2], ctim[2];
+  int32_t unused[2];
+} linux_stat_t;
+#else
 typedef struct {
   uint64_t dev, ino, nlink;
   uint32_t mode, uid, gid, pad0;
@@ -13,6 +27,7 @@ typedef struct {
   int64_t atim[2], mtim[2], ctim[2];
   int64_t unused[3];
 } linux_stat_t;
+#endif
 
 /* Base dos descritores virtuais (/proc e /sys). Nao colide com fds reais. */
 #define LFS_FD_BASE 0x40000000
@@ -26,6 +41,12 @@ int lfs_stat(const char *path, linux_stat_t *st);
 int lfs_statfs(const char *path, void *buf);
 int lfs_readlink(const char *path, char *buf, size_t bufsiz);
 long lfs_getdents(int fd, void *buf, long count);
+
+/* Gera conteudo dinamico de um caminho virtual (0=ok, -1=nao suportado).
+ * Usado tambem para renovar os arquivos da arvore /proc temporaria. */
+int lfs_guest_is_applet(const char *name);
+int lfs_generate(const char *path, char **out, size_t *len, int *is_dir);
+int lfs_fstat(int fd, linux_stat_t *st);
 
 /* Configuracao vinda do loader */
 void lfs_set_context(const char *elf_path, const char **argv, int argc,

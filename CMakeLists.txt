@@ -15,7 +15,20 @@ if(CMAKE_OSX_ARCHITECTURES)
   set(EOM_ARCH "${CMAKE_OSX_ARCHITECTURES}")
 endif()
 
-set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c netlink.c host_compat.c)
+set(COMMON_SOURCES
+  src/core/main.c
+  src/core/os.c
+  src/core/linux_syscalls.c
+  src/fs/linuxfs.c
+  src/threads/threading.c
+  src/graphics/opengl.c
+  elf/dynload.c
+  src/graphics/glsw.c
+  src/net/nethelper.c
+  src/helpers/dumphelper.c
+  src/net/netlink.c
+  src/helpers/host_compat.c
+)
 
 # Portabilidade: as dylibs ficam em build/lib junto do executavel.
 set(CMAKE_MACOSX_RPATH ON)
@@ -59,7 +72,7 @@ target_compile_options(ElfOnMac PRIVATE
   -Wno-int-conversion
 )
 
-target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} /opt/local/include)
+target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include /opt/local/include)
 
 # Modulo OpenGL: shim para o OpenGL.framework do macOS + X11 (XQuartz).
 # NO_DEFAULT_PATH primeiro: sem ele o find_path casa o stub X11/Xlib.h do
@@ -95,7 +108,7 @@ target_link_libraries(ElfOnMac PRIVATE ${X11_LIBRARY})
 # Apos linkar, reescreve install names para @loader_path/lib (portabilidade).
 add_custom_command(TARGET ElfOnMac POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ElfOnMac>/lib
-  COMMAND sh ${CMAKE_SOURCE_DIR}/fixlibs.sh $<TARGET_FILE_DIR:ElfOnMac>
+  COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:ElfOnMac>
   COMMENT "Ajustando dylibs para @loader_path"
   VERBATIM)
 
@@ -103,17 +116,18 @@ add_custom_command(TARGET ElfOnMac POST_BUILD
 include(CTest)
 if(BUILD_TESTING)
   find_package(Threads REQUIRED)
-  add_executable(threading_test tests/threading_test.c threading.c)
-  target_include_directories(threading_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_executable(threading_test tests/threading_test.c src/threads/threading.c)
+  target_include_directories(threading_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(threading_test PRIVATE -UNDEBUG)
   target_link_libraries(threading_test PRIVATE Threads::Threads)
-  add_executable(host_compat_test tests/host_compat_test.c host_compat.c)
-  target_include_directories(host_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_executable(host_compat_test tests/host_compat_test.c
+    src/helpers/host_compat.c)
+  target_include_directories(host_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(host_compat_test PRIVATE -UNDEBUG)
   add_test(NAME host_compat_regression COMMAND host_compat_test)
   set_tests_properties(host_compat_regression PROPERTIES TIMEOUT 30)
   add_executable(dynload_test tests/dynload_test.c elf/dynload.c)
-  target_include_directories(dynload_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(dynload_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(dynload_test PRIVATE -UNDEBUG)
   add_test(NAME dynload_regression COMMAND dynload_test)
   set_tests_properties(dynload_regression PROPERTIES TIMEOUT 30)

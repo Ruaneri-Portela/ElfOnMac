@@ -603,11 +603,12 @@ _trampoline_defined_syscall_end:
  */
 
 _run_linux_entry:
-    // x0 = entry, x1 = argc, x2 = argv
+    // x0 = entry, x1 = argc, x2 = argv, x3 = guest stack top
+    mov x25, x0
     mov x19, x1        // x19 = argc
     mov x20, x2        // x20 = argv
 
-    mov x9, sp
+    mov x9, x3
     bic x9, x9, #15    // topo da stack alinhado a 16 bytes
 
     // Layout inicial (ABI Linux AArch64):
@@ -662,4 +663,4 @@ _run_linux_entry:
 4:
 
     // chama entry
-    br x0
+    br x25

@@ -33,4 +33,4 @@ jobs:
           python3 tests/loader_regression.py build/ElfOnMac
       - name: Run ARM64 BusyBox smoke tests
         if: matrix.arch == 'arm64'
-        run: python3 tests/loader_regression.py build/ElfOnMac --busybox busybox.elf
+        run: python3 tests/loader_regression.py build/ElfOnMac --busybox assets/busybox.elf

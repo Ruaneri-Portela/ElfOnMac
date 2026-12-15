@@ -9,3 +9,5 @@
 /build2
 
 /dist/
+__pycache__/
+*.pyc

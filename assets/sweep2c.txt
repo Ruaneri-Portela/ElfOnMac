@@ -1,0 +1,38 @@
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:85: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('free', expect='MemTotal\|Mem:')
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:87: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('df', expect='Filesystem\|overlay\|apfs\|/dev/')
+/Users/nero/Codes/ElfOnMac/tests/bb_functional.py:113: SyntaxWarning: "\|" is an invalid escape sequence. Such sequences will not work in the future. Did you mean "\\|"? A raw string is also an option.
+  case('ping', ['-c', '1', '-W', '2', '127.0.0.1'], to=8, expect='1 received\|1 packets')
+FAIL rc=0 ping args=['-c', '1', '-W', '2', '127.0.0.1']: out='PING 127.0.0.1 (127.0.0.1): 56 data bytes\n64 bytes from 127.0.0.1: seq=0 ttl=42 time=0.088 ms\n\n--- 1' err=''
+ok rc=0 ping6 args=['-c', '1', '-W', '2', '::1']: out='PING ::1 (::1): 56 data bytes\n64 bytes from ::1: seq=0 ttl=-1 time=0.083 ms\n\n--- ::1 ping statistics' err=''
+FAIL rc=0 pipe_progress args=['cat', 'in.txt']: out='' err='\n'
+ok rc=1 pivot_root args=['.', '.']: out='' err='pivot_root: Function not implemented\n'
+ok rc=1 pkill args=['nonexistent_xyz_proc']: out='' err=''
+ok rc=42 pmap args=['1']: out='1: launchd\n' err=''
+ok rc=1 poweroff args=[]: out='' err='poweroff: Operation not permitted\n'
+ok rc=0 printenv args=['PATH']: out='/Users/nero/.dotnetup:/Users/nero/Library/Application Support/dotnetup/dotnet:/opt/homebrew/bin:/opt' err=''
+ok rc=0 printf args=['%d', '0x10']: out='16' err=''
+ok rc=0 ps args=[]: out='PID   USER     TIME  COMMAND\n 1069 nero      0:00 StartupDiskWidg\n  763 nero      0:00 ManagedSettin' err=''
+ok rc=0 pscan args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: pscan [-cb] [-p MIN_PORT] [-P M'
+ok rc=0 pstree args=['1']: out='launchd-+-AMPDeviceDiscov\n        |-AMPLibraryAgent\n        |-AOSHeartbeat\n        |-APFSUserAgent\n ' err=''
+ok rc=0 pwd args=[]: out='/private/tmp/eom_bb_sb\n' err=''
+ok rc=0 pwdx args=['1']: out='1: /private/tmp/eom_bb_sb\n' err=''
+ok rc=1 raidautorun args=[]: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: raidautorun DEVICE\n\nTell the ke'
+ok rc=1 rdate args=['127.0.0.1']: out='' err="rdate: can't connect to remote host (127.0.0.1): Connection refused\n"
+ok rc=1 rdev args=['in.txt']: out='' err=''
+ok rc=1 readahead args=['in.txt']: out='' err=''
+ok rc=1 readlink args=['in.txt']: out='' err=''
+ok rc=0 realpath args=['.']: out='/private/tmp/eom_bb_sb\n' err=''
+ok rc=1 reboot args=[]: out='' err='reboot: Operation not permitted\n'
+ok rc=0 reformime args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: reformime [OPTIONS]\n\nParse MIME'
+ok rc=0 remove-shell args=['--help']: out='' err='BusyBox v1.36.1 (2025-11-23 14:32:18 UTC) multi-call binary.\n\nUsage: remove-shell SHELL...\n\nRemove S'
+ok rc=1 renice args=['-n', '0', '1']: out='' err='renice: getpriority: No such process\n'
+ok rc=0 reset args=[]: out='' err=''
+ok rc=255 resize args=[]: out='COLUMNS=0;LINES=0;export COLUMNS LINES;\n' err='\x1b7\x1b[r\x1b[999;999H\x1b[6n\x1b8'
+ok rc=0 rev args=[]: out='' err=''
+ok rc=1 rfkill args=['list']: out='' err='rfkill: /dev/rfkill: No such file or directory\n'
+ok rc=0 rm args=['-f', 'gone.txt']: out='' err=''
+ok rc=1 rmdir args=['dir1/sub']: out='' err="rmdir: 'dir1/sub': Directory not empty\n"
+
+=== FAIL 2/30

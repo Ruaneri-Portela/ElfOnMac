@@ -22,9 +22,9 @@ What remains true from those notes:
 - Quick start:
 
   ```sh
-  ./build/ElfOnMac ./busybox.elf --list      # 305 applets
-  ./build/ElfOnMac ./busybox.elf echo ola
-  printf 'echo OLA\nexit\n' | ./build/ElfOnMac ./busybox.elf sh
+  ./build/ElfOnMac ./assets/busybox.elf --list      # 305 applets
+  ./build/ElfOnMac ./assets/busybox.elf echo ola
+  printf 'echo OLA\nexit\n' | ./build/ElfOnMac ./assets/busybox.elf sh
   ```
 
 - Logs are silent by default: `ELFONMAC_VERBOSE=1` for loader logs,
@@ -58,9 +58,9 @@ O que continua válido daquelas notas:
 - Uso rápido:
 
   ```sh
-  ./build/ElfOnMac ./busybox.elf --list      # 305 applets
-  ./build/ElfOnMac ./busybox.elf echo ola
-  printf 'echo OLA\nexit\n' | ./build/ElfOnMac ./busybox.elf sh
+  ./build/ElfOnMac ./assets/busybox.elf --list      # 305 applets
+  ./build/ElfOnMac ./assets/busybox.elf echo ola
+  printf 'echo OLA\nexit\n' | ./build/ElfOnMac ./assets/busybox.elf sh
   ```
 
 - Os logs `[+]` são silenciosos por padrão: `ELFONMAC_VERBOSE=1` para

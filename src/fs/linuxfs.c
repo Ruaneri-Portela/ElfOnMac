@@ -1,0 +1,1312 @@
+/*
+ * linuxfs.c — servico de traducao /proc e /sys.
+ *
+ * O convidado Linux espera encontrar /proc e /sys; o macOS nao os fornece.
+ * Esta camada intercepta aberturas desses caminhos e devolve "arquivos"
+ * virtuais em memoria, no formato que o Linux usaria.
+ */
+#include "linuxfs.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/sysctl.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/user.h>
+#include <time.h>
+#include <unistd.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/route.h>
+#include <sys/proc_info.h>
+#include <mach/mach_host.h>
+#include <mach/vm_map.h>
+#include <mach/mach_init.h>
+#include <mach/host_info.h>
+#include <mach/vm_statistics.h>
+
+#ifndef S_IFREG
+#define S_IFREG 0100000
+#define S_IFDIR 0040000
+#define S_IFLNK 0120000
+#endif
+
+typedef struct {
+  char path[256];
+  char *data;
+  size_t len, pos;
+  int is_dir;
+} vfile_t;
+
+static vfile_t files[64];
+static int nfiles;
+
+static const char *g_elf_path = "";
+static const char **g_argv = NULL;
+static int g_argc = 0;
+static uint64_t g_img_base, g_img_size;
+static unsigned long g_tick; /* simula avanco de tempo entre amostras */
+
+/* 1 se o applet do convidado (argv[0] ou argv[1] no multicall) e `name`. */
+int lfs_guest_is_applet(const char *name) {
+  for (int i = 0; i < g_argc && i < 3; i++) {
+    const char *a = g_argv[i];
+    const char *bn = strrchr(a, '/');
+    bn = bn ? bn + 1 : a;
+    if (!strcmp(bn, name))
+      return 1;
+  }
+  return 0;
+}
+
+void lfs_set_context(const char *elf_path, const char **argv, int argc,
+                     uint64_t image_base, uint64_t image_size) {
+  g_elf_path = elf_path ? elf_path : "";
+  g_argv = argv;
+  g_argc = argc;
+  g_img_base = image_base;
+  g_img_size = image_size;
+}
+
+static char *xasprintf(const char *fmt, ...) {
+  char *out = NULL;
+  va_list ap;
+  va_start(ap, fmt);
+  vasprintf(&out, fmt, ap);
+  va_end(ap);
+  return out ? out : strdup("");
+}
+
+static int sysctl_int(const char *name, int def) {
+  int v = def;
+  size_t n = sizeof(v);
+  sysctlbyname(name, &v, &n, NULL, 0);
+  return v;
+}
+
+static uint64_t sysctl_u64(const char *name, uint64_t def) {
+  uint64_t v = def;
+  size_t n = sizeof(v);
+  sysctlbyname(name, &v, &n, NULL, 0);
+  return v;
+}
+
+static char *read_sysctl_str(const char *name, const char *def) {
+  size_t n = 0;
+  if (sysctlbyname(name, NULL, &n, NULL, 0) < 0 || n == 0)
+    return strdup(def);
+  char *b = malloc(n + 1);
+  if (!b)
+    return strdup(def);
+  sysctlbyname(name, b, &n, NULL, 0);
+  b[n] = 0;
+  return b;
+}
+
+/* Processos reais do macOS (usado em /proc/<pid>). */
+static struct kinfo_proc *proc_list(int *count) {
+  size_t n = 0;
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+  if (sysctl(mib, 4, NULL, &n, NULL, 0) < 0 || n == 0)
+    return NULL;
+  int max = (int)(n / sizeof(struct kinfo_proc)) + 8;
+  struct kinfo_proc *k = calloc(max, sizeof(*k));
+  if (!k)
+    return NULL;
+  size_t got = n;
+  if (sysctl(mib, 4, k, &got, NULL, 0) < 0) {
+    free(k);
+    return NULL;
+  }
+  *count = (int)(got / sizeof(*k));
+  return k;
+}
+
+static struct kinfo_proc *find_proc(pid_t pid) {
+  int count = 0;
+  struct kinfo_proc *k = proc_list(&count);
+  for (int i = 0; k && i < count; i++)
+    if (k[i].kp_proc.p_pid == pid)
+      return k + i;
+  free(k);
+  return NULL;
+}
+
+static const char *host_proc_comm(int pid, char *buf, size_t n) {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+  struct kinfo_proc k;
+  size_t len = sizeof(k);
+  if (sysctl(mib, 4, &k, &len, NULL, 0) == 0 && len > 0)
+    snprintf(buf, n, "%.15s", k.kp_proc.p_comm);
+  else
+    snprintf(buf, n, "proc%d", pid);
+  return buf;
+}
+
+extern char **environ;
+
+static long long boottime_sec(void) {
+  struct timeval tv;
+  size_t n = sizeof(tv);
+  if (sysctlbyname("kern.boottime", &tv, &n, NULL, 0) == 0)
+    return (long long)tv.tv_sec;
+  return 0;
+}
+
+/* Contadores/MTU/flags por interface via NET_RT_IFLIST. */
+static int iflist_info(const char *name, uint64_t *ibytes, uint64_t *ipackets,
+                       uint64_t *obytes, uint64_t *opackets, int *mtu,
+                       int *flags) {
+  int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0};
+  size_t need = 0;
+  if (sysctl(mib, 6, NULL, &need, NULL, 0) < 0 || !need)
+    return -1;
+  char *buf = malloc(need);
+  if (!buf)
+    return -1;
+  if (sysctl(mib, 6, buf, &need, NULL, 0) < 0) {
+    free(buf);
+    return -1;
+  }
+  int found = -1;
+  for (size_t off = 0; off + sizeof(struct if_msghdr) <= need;) {
+    struct if_msghdr *m = (struct if_msghdr *)(buf + off);
+    if (m->ifm_msglen < sizeof(*m))
+      break;
+    char iname[IFNAMSIZ] = {0};
+    if_indextoname(m->ifm_index, iname);
+    if (name && !strcmp(iname, name)) {
+      if (ibytes) *ibytes = m->ifm_data.ifi_ibytes;
+      if (ipackets) *ipackets = m->ifm_data.ifi_ipackets;
+      if (obytes) *obytes = m->ifm_data.ifi_obytes;
+      if (opackets) *opackets = m->ifm_data.ifi_opackets;
+      if (mtu) *mtu = m->ifm_data.ifi_mtu;
+      if (flags) *flags = m->ifm_flags;
+      found = 0;
+      break;
+    }
+    off += m->ifm_msglen;
+  }
+  free(buf);
+  return found;
+}
+
+/* Gera /proc/<pid>/stat real via rusage do host (ticks de 10ms / USER_HZ). */
+static int pid_stat_string(int pid, char *buf, size_t n) {
+  struct rusage_info_v4 ri;
+  memset(&ri, 0, sizeof(ri));
+  int have_ru = proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0;
+  int ppid = 1, pgrp = pid;
+  char name[32];
+  host_proc_comm(pid, name, sizeof(name));
+  long long start_ticks = 0;
+  {
+    struct proc_bsdinfo bi;
+    memset(&bi, 0, sizeof(bi));
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == sizeof(bi)) {
+      ppid = (int)bi.pbi_ppid;
+      pgrp = (int)bi.pbi_pgid;
+      long long st = (long long)bi.pbi_start_tvsec - boottime_sec();
+      start_ticks = st * 100 + bi.pbi_start_tvusec / 10000;
+    }
+  }
+  unsigned long ut = have_ru ? (unsigned long)(ri.ri_user_time / 10000000ULL) : 0;
+  unsigned long st = have_ru ? (unsigned long)(ri.ri_system_time / 10000000ULL) : 0;
+  unsigned long vs = have_ru ? (unsigned long)ri.ri_resident_size : 0;
+  unsigned long rs = have_ru ? (unsigned long)(ri.ri_resident_size / 4096) : 0;
+  {
+    struct proc_taskinfo ti;
+    memset(&ti, 0, sizeof(ti));
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) ==
+        (int)sizeof(ti)) {
+      vs = (unsigned long)ti.pti_virtual_size;
+      rs = (unsigned long)(ti.pti_resident_size / 4096);
+    }
+  }
+  int used = snprintf(buf, n,
+                      "%d (%s) R %d %d 0 -1 0 0 0 0 0 0 0 %lu %lu 0 0 20 "
+                      "0 1 0 %lld %lu %lu",
+                      pid, name, ppid, pgrp, ut, st, start_ticks, vs, rs);
+  if (used < 0 || (size_t)used >= n)
+    return used;
+  /* Linux exposes /proc/<pid>/stat fields through exit_code (field 52).
+   * Consumers such as BusyBox pgrep skip beyond rss; keep the full ABI shape. */
+  for (int field = 25; field <= 52 && (size_t)used < n - 3; field++)
+    used += snprintf(buf + used, n - (size_t)used, " 0");
+  if ((size_t)used < n - 1)
+    used += snprintf(buf + used, n - (size_t)used, "\n");
+  return used;
+}
+
+/* Gera o conteudo de um arquivo virtual. */
+static int generate(const char *p, char **out, size_t *len, int *is_dir) {
+  *is_dir = 0;
+  char buf[4096];
+  int ncpu = sysctl_int("hw.ncpu", 1);
+  uint64_t mem = sysctl_u64("hw.memsize", 512ULL * 1024 * 1024);
+
+  if (!strcmp(p, "/proc") || !strcmp(p, "/proc/self") ||
+      !strcmp(p, "/proc/sys") || !strcmp(p, "/proc/sys/kernel") ||
+      !strcmp(p, "/sys") || !strcmp(p, "/sys/bus") ||
+      !strcmp(p, "/sys/bus/usb") || !strcmp(p, "/sys/firmware") ||
+      !strcmp(p, "/sys/firmware/devicetree") ||
+      !strcmp(p, "/sys/firmware/devicetree/base") ||
+      !strcmp(p, "/sys/devices/system/cpu")) {
+    *is_dir = 1;
+    if (!strcmp(p, "/proc")) {
+      char *names = strdup("1\n");
+      int count = 0;
+      struct kinfo_proc *k = proc_list(&count);
+      size_t cap = strlen(names) + count * 16 + 1;
+      char *full = malloc(cap);
+      snprintf(full, cap, "%s", names);
+      free(names);
+      for (int i = 0; k && i < count; i++) {
+        char line[32];
+        snprintf(line, sizeof(line), "%d\n", (int)k[i].kp_proc.p_pid);
+        strlcat(full, line, cap);
+      }
+      free(k);
+      *out = full;
+      *len = strlen(*out);
+      return 0;
+    }
+    const char *names;
+    if (!strcmp(p, "/proc/self"))
+      names = "cmdline\nenviron\nstatus\nstat\nmaps\nexe\nfd\n";
+    else if (!strcmp(p, "/proc/sys"))
+      names = "kernel\n";
+    else if (!strcmp(p, "/proc/sys/kernel"))
+      names = "hostname\nosrelease\nostype\ndomainname\n";
+    else if (!strcmp(p, "/sys"))
+      names = "devices\nkernel\nclass\ndev\nbus\nfirmware\n";
+    else if (!strcmp(p, "/sys/bus"))
+      names = "usb\n";
+    else if (!strcmp(p, "/sys/bus/usb"))
+      names = "devices\n";
+    else if (!strcmp(p, "/sys/firmware"))
+      names = "devicetree\n";
+    else if (!strcmp(p, "/sys/firmware/devicetree"))
+      names = "base\n";
+    else if (!strcmp(p, "/sys/firmware/devicetree/base"))
+      names = "compatible\n";
+    else
+      names = "online\noffline\npresent\ncpu0\n";
+    *out = strdup(names);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/sys/kernel/hostname")) {
+    if (gethostname(buf, sizeof(buf) - 2) < 0)
+      snprintf(buf, sizeof(buf), "localhost");
+    size_t n = strlen(buf);
+    buf[n++] = '\n';
+    buf[n] = 0;
+    *out = strdup(buf);
+    *len = n;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/sys/kernel/osrelease")) {
+    *out = strdup("6.1.0-elfonmac\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/sys/kernel/ostype")) {
+    *out = strdup("Linux\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/sys/kernel/domainname")) {
+    *out = strdup("(none)\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/firmware/devicetree/base/compatible")) {
+    /* Lista de strings NUL-separadas, como o DT do Linux: consumidores
+     * (fastfetch, lscpu) identificam o SoC pelo par vendor,model. */
+    char *brand = read_sysctl_str("machdep.cpu.brand_string", "Apple Silicon");
+    char dt[256];
+    size_t n = 0;
+    n += (size_t)snprintf(dt + n, sizeof(dt) - n, "apple,%s", brand);
+    dt[n++] = '\0';
+    n += (size_t)snprintf(dt + n, sizeof(dt) - n, "apple,arm-platform");
+    dt[n++] = '\0';
+    free(brand);
+    *out = malloc(n);
+    if (!*out)
+      return -1;
+    memcpy(*out, dt, n);
+    *len = n;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/partitions")) {
+    struct statfs *mnt = NULL;
+    int n = getmntinfo(&mnt, MNT_NOWAIT);
+    char *data = calloc(1, 8192);
+    size_t k = snprintf(data, 8192, "major minor  #blocks  name\n");
+    for (int i = 0; n > 0 && i < n && k < 7000; i++) {
+      const char *d = mnt[i].f_mntfromname;
+      if (strncmp(d, "/dev/disk", 9))
+        continue;
+      k += snprintf(data + k, 8192 - k, "%8d %2d %12llu %s\n", 1, i,
+                    (unsigned long long)(mnt[i].f_blocks / 2), d + 5);
+    }
+    *out = data;
+    *len = strlen(data);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/mounts") || !strcmp(p, "/proc/self/mounts")) {
+    struct statfs *mnt = NULL;
+    int n = getmntinfo(&mnt, MNT_NOWAIT);
+    char *data = calloc(1, 8192);
+    size_t k = 0;
+    for (int i = 0; n > 0 && i < n; i++) {
+      const char *fs = mnt[i].f_fstypename;
+      if (!strcmp(fs, "msdos")) fs = "vfat";
+      k += snprintf(data + k, 8192 - k, "%s %s %s rw,relatime 0 0\n",
+                    mnt[i].f_mntfromname[0] ? mnt[i].f_mntfromname : "none",
+                    mnt[i].f_mntonname, fs);
+      if (k > 7000)
+        break;
+    }
+    *out = data;
+    *len = strlen(data);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/self/cmdline")) {
+    size_t k = 0;
+    for (int i = 0; i < g_argc; i++) {
+      size_t l = strlen(g_argv[i]) + 1;
+      if (k + l < sizeof(buf)) {
+        memcpy(buf + k, g_argv[i], l);
+        k += l;
+      }
+    }
+    *out = malloc(k ? k : 1);
+    memcpy(*out, buf, k);
+    *len = k;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/self/environ")) {
+    size_t total = 0;
+    for (int i = 0; environ && environ[i]; i++)
+      total += strlen(environ[i]) + 1;
+    *out = calloc(1, total + 1);
+    size_t k = 0;
+    for (int i = 0; environ && environ[i]; i++) {
+      size_t l = strlen(environ[i]) + 1;
+      memcpy(*out + k, environ[i], l);
+      k += l;
+    }
+    *len = k;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/cmdline")) {
+    *out = strdup("");
+    *len = 0;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/self/status")) {
+    const char *bn = strrchr(g_elf_path, '/');
+    bn = bn ? bn + 1 : g_elf_path;
+    char comm[16];
+    snprintf(comm, sizeof(comm), "%s", bn && *bn ? bn : "busybox");
+    /* tira sufixo ".elf" comum no nome do ELF convidado */
+    char *dot = strstr(comm, ".elf");
+    if (dot) *dot = 0;
+    snprintf(buf, sizeof(buf),
+             "Name:\t%s\nState:\tS (sleeping)\nPid:\t%d\nPPid:\t%d\n"
+             "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nThreads:\t1\n",
+             comm, getpid(), getppid(), getuid(), getuid(), getuid(), getuid(),
+             getgid(), getgid(), getgid(), getgid());
+    *out = strdup(buf);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/stat")) {
+    /* Tempos de CPU reais do host (host_processor_info, ticks ~10ms). */
+    processor_info_array_t pi = NULL;
+    mach_msg_type_number_t pcnt = 0;
+    natural_t ncpu_t = 0;
+    unsigned long long tot[4] = {0, 0, 0, 0}; /* user nice system idle */
+    char *data = calloc(1, 8192);
+    size_t k = 0;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu_t,
+                            &pi, &pcnt) == KERN_SUCCESS && pi) {
+      for (natural_t c = 0; c < ncpu_t && c < 64; c++) {
+        integer_t *t = pi + c * CPU_STATE_MAX;
+        /* ordem Darwin: USER, SYSTEM, IDLE, NICE -> Linux: user nice sys idle */
+        k += (size_t)snprintf(data + k, 8192 - k, "cpu%u %d %d %d %d 0 0 0 0 0 0\n",
+                              c, t[CPU_STATE_USER], t[CPU_STATE_NICE],
+                              t[CPU_STATE_SYSTEM], t[CPU_STATE_IDLE]);
+        tot[0] += (unsigned)t[CPU_STATE_USER];
+        tot[1] += (unsigned)t[CPU_STATE_NICE];
+        tot[2] += (unsigned)t[CPU_STATE_SYSTEM];
+        tot[3] += (unsigned)t[CPU_STATE_IDLE];
+      }
+      vm_deallocate(mach_task_self(), (vm_address_t)pi, pcnt * sizeof(integer_t));
+    } else {
+      k += (size_t)snprintf(data + k, 8192 - k, "cpu0 0 0 0 0 0 0 0 0 0 0\n");
+    }
+    char *agg = calloc(1, 8192);
+    snprintf(agg, 8192, "cpu  %llu %llu %llu %llu 0 0 0 0 0 0\n%s",
+             tot[0], tot[1], tot[2], tot[3], data);
+    free(data);
+    int nproc_cnt = 0;
+    struct kinfo_proc *kp = proc_list(&nproc_cnt);
+    free(kp);
+    double la[3] = {0, 0, 0};
+    getloadavg(la, 3);
+    (void)la;
+    k = strlen(agg);
+    k += (size_t)snprintf(agg + k, 8192 - k,
+                          "intr %llu\nctxt %llu\nbtime %lld\n"
+                          "processes %d\nprocs_running 1\nprocs_blocked 0\n",
+                          tot[0] + tot[2], tot[0] + tot[2], boottime_sec(),
+                          nproc_cnt);
+    *out = agg;
+    *len = k;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/self/stat")) {
+    snprintf(buf, sizeof(buf), "%d (busybox) S %d %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+             getpid(), getppid(), getpgrp());
+    *out = strdup(buf);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/self/maps")) {
+    *out = xasprintf("%llx-%llx rw-p 00000000 00:00 0  [elfonmac-image]\n",
+                     (unsigned long long)g_img_base,
+                     (unsigned long long)(g_img_base + g_img_size));
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/self/exe")) {
+    *out = strdup(g_elf_path);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/cpuinfo")) {
+    /* Campos no formato do Linux ARM64: fastfetch/lscpu identificam o SoC
+     * por CPU implementer + CPU part e pelo Hardware. */
+    char *brand = read_sysctl_str("machdep.cpu.brand_string", "Apple CPU");
+    size_t cap = 256 + (size_t)ncpu * 420;
+    char *ci = malloc(cap);
+    if (!ci) {
+      free(brand);
+      return -1;
+    }
+    size_t k = 0;
+    for (int i = 0; i < ncpu; i++)
+      k += (size_t)snprintf(ci + k, cap - k,
+                           "processor\t: %d\n"
+                           "BogoMIPS\t: 100.00\n"
+                           "Features\t: fp asimd evtstrm aes pmull sha1 sha2 "
+                           "crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc "
+                           "dcpop asimddp\n"
+                           "CPU implementer\t: 0x61\n"
+                           "CPU architecture: 8\n"
+                           "CPU variant\t: 0x0\n"
+                           "CPU part\t: 0x022\n"
+                           "CPU revision\t: 0\n"
+                           "Hardware\t: %s\n"
+                           "model name\t: %s\n"
+                           "cpu cores\t: %d\n\n",
+                           i, brand, brand, ncpu);
+    free(brand);
+    *out = ci;
+    *len = k;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/meminfo")) {
+    /* Valores do host: hw.memsize para o total e as estatisticas de VM do
+     * kernel para livre/disponivel (o que o fastfetch/free mostram). */
+    uint64_t freeb = mem / 4, cached = 0, active = 0, inactive = 0;
+    uint64_t anon = 0, wired = 0;
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t vc = HOST_VM_INFO64_COUNT;
+    uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                          (host_info64_t)&vs, &vc) == KERN_SUCCESS) {
+      freeb = (uint64_t)vs.free_count * page;
+      cached = ((uint64_t)vs.inactive_count + vs.purgeable_count) * page;
+      active = (uint64_t)vs.active_count * page;
+      inactive = (uint64_t)vs.inactive_count * page;
+      anon = (uint64_t)vs.internal_page_count * page;
+      wired = (uint64_t)vs.wire_count * page;
+    }
+    uint64_t avail = freeb + cached + (uint64_t)0;
+    if (avail > mem)
+      avail = mem;
+    snprintf(buf, sizeof(buf),
+             "MemTotal:       %llu kB\nMemFree:        %llu kB\n"
+             "MemAvailable:   %llu kB\nBuffers:         %llu kB\n"
+             "Cached:         %llu kB\nSwapCached:     %llu kB\n"
+             "Active:         %llu kB\nInactive:       %llu kB\n"
+             "SwapTotal:      %llu kB\nSwapFree:       %llu kB\n"
+             "Dirty:          %llu kB\nWriteback:      %llu kB\n"
+             "AnonPages:      %llu kB\nMapped:         %llu kB\n"
+             "Shmem:          %llu kB\nSlab:           %llu kB\n"
+             "SReclaimable:   %llu kB\nSUnreclaim:     %llu kB\n"
+             "PageTables:     %llu kB\nCommitLimit:    %llu kB\n"
+             "Committed_AS:   %llu kB\n",
+             (unsigned long long)(mem / 1024),
+             (unsigned long long)(freeb / 1024),
+             (unsigned long long)(avail / 1024),
+             (unsigned long long)0,
+             (unsigned long long)(cached / 1024),
+             (unsigned long long)0,
+             (unsigned long long)(active / 1024),
+             (unsigned long long)(inactive / 1024),
+             (unsigned long long)0,
+             (unsigned long long)0,
+             (unsigned long long)0,
+             (unsigned long long)0,
+             (unsigned long long)(anon / 1024),
+             (unsigned long long)0,
+             (unsigned long long)0,
+             (unsigned long long)0,
+             (unsigned long long)0,
+             (unsigned long long)(wired / 1024),
+             (unsigned long long)0,
+             (unsigned long long)(mem / 1024),
+             (unsigned long long)((mem - avail) / 1024));
+    *out = strdup(buf);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/version")) {
+    *out = strdup("Linux version 6.1.0-elfonmac (ElfOnMac) #1 SMP\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/osrelease")) {
+    *out = strdup("6.1.0-elfonmac\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/uptime")) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    snprintf(buf, sizeof(buf), "%llu.%02llu 0.00\n",
+             (unsigned long long)ts.tv_sec,
+             (unsigned long long)(ts.tv_nsec / 10000000));
+    *out = strdup(buf);
+    *len = strlen(*out);
+    return 0;
+  }
+  /* /proc/net/dev: usado por ifconfig para listar interfaces */
+  if (!strcmp(p, "/proc/net/dev")) {
+    static const char hdr[] =
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n";
+    char *data = calloc(1, 8192);
+    size_t n = (size_t)snprintf(data, 8192, "%s", hdr);
+    struct ifaddrs *ifap = NULL;
+    char seen[32][16];
+    int nseen = 0;
+    if (getifaddrs(&ifap) == 0) {
+      for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
+        if (!i->ifa_addr) continue;
+        int dup = 0;
+        for (int k = 0; k < nseen; k++)
+          if (!strcmp(seen[k], i->ifa_name)) dup = 1;
+        if (dup) continue;
+        if (nseen >= 32) break;
+        snprintf(seen[nseen++], 16, "%s", i->ifa_name);
+        uint64_t ib = 0, ip = 0, ob = 0, op = 0;
+        iflist_info(i->ifa_name, &ib, &ip, &ob, &op, NULL, NULL);
+        n += (size_t)snprintf(data + n, 8192 - n,
+                              "  %s: %llu %llu 0 0 0 0 0 0 %llu %llu 0 0 0 0 0 0\n",
+                              i->ifa_name, (unsigned long long)ib,
+                              (unsigned long long)ip, (unsigned long long)ob,
+                              (unsigned long long)op);
+      }
+      freeifaddrs(ifap);
+    }
+    if (nseen == 0)
+      n += (size_t)snprintf(data + n, 8192 - n, "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    *out = data;
+    *len = n;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/net/route")) {
+    char *data = calloc(1, 8192);
+    size_t n = (size_t)snprintf(data, 8192,
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n");
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_DUMP, 0};
+    size_t need = 0;
+    if (sysctl(mib, 6, NULL, &need, NULL, 0) == 0 && need) {
+      char *buf = malloc(need);
+      if (buf && sysctl(mib, 6, buf, &need, NULL, 0) == 0) {
+        char *endbuf = buf + need;
+        for (char *q = buf; q + sizeof(struct rt_msghdr) <= endbuf;) {
+          struct rt_msghdr *rtm = (struct rt_msghdr *)q;
+          if (rtm->rtm_msglen < sizeof(*rtm) || q + rtm->rtm_msglen > endbuf)
+            break;
+          struct sockaddr *dst = NULL, *gw = NULL, *mask = NULL;
+          char *s = (char *)(rtm + 1);
+          for (int bit = 0; bit < 8; bit++) {
+            if (!(rtm->rtm_addrs & (1 << bit))) continue;
+            struct sockaddr *cur = (struct sockaddr *)s;
+            if (cur->sa_len == 0) break;
+            if (bit == RTAX_DST) dst = cur;
+            else if (bit == RTAX_GATEWAY) gw = cur;
+            else if (bit == RTAX_NETMASK) mask = cur;
+            s += (cur->sa_len + 3) & ~3u;
+            if (s > q + rtm->rtm_msglen) break;
+          }
+          q += rtm->rtm_msglen;
+          if (!dst || dst->sa_family != AF_INET)
+            continue;
+          char ifname[IFNAMSIZ] = {0};
+          if_indextoname(rtm->rtm_index, ifname);
+          uint32_t d = 0, g = 0, mk = 0xffffffffu;
+          memcpy(&d, &((struct sockaddr_in *)dst)->sin_addr, 4);
+          if (gw && gw->sa_family == AF_INET)
+            memcpy(&g, &((struct sockaddr_in *)gw)->sin_addr, 4);
+          if (mask && mask->sa_family == AF_INET)
+            memcpy(&mk, &((struct sockaddr_in *)mask)->sin_addr, 4);
+          int flags = (rtm->rtm_flags & RTF_UP ? 1 : 0) |
+                      (rtm->rtm_flags & RTF_GATEWAY ? 2 : 0) |
+                      (rtm->rtm_flags & RTF_HOST ? 4 : 0);
+          n += (size_t)snprintf(data + n, 8192 - n,
+                                "%s\t%08X\t%08X\t%04X\t0\t0\t0\t%08X\t0\t0\t0\n",
+                                ifname, d, g, flags, mk);
+          if (n > 7000)
+            break;
+        }
+      }
+      free(buf);
+    }
+    *out = data;
+    *len = n;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/loadavg")) {
+    double l[3] = {0, 0, 0};
+    if (getloadavg(l, 3) != 3)
+      memset(l, 0, sizeof(l));
+    snprintf(buf, sizeof(buf), "%.2f %.2f %.2f 1/%d %d\n", l[0], l[1], l[2],
+             ncpu, getpid());
+    *out = strdup(buf);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strncmp(p, "/proc/", 6)) {
+    char rest[64];
+    snprintf(rest, sizeof(rest), "%s", p + 6);
+    char *slash = strchr(rest, '/');
+    if (slash) {
+      int pid = atoi(rest);
+      const char *what = slash + 1;
+      while (*what == '/') what++;
+      if (pid > 0) {
+        char name[32];
+        host_proc_comm(pid, name, sizeof(name));
+        if (!strcmp(what, "status")) {
+          int ppid = 1, uid = 501, gid = 20;
+          struct proc_bsdinfo bi;
+          memset(&bi, 0, sizeof(bi));
+          if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) ==
+              sizeof(bi)) {
+            ppid = (int)bi.pbi_ppid;
+            uid = (int)bi.pbi_uid;
+            gid = (int)bi.pbi_gid;
+          }
+          snprintf(buf, sizeof(buf),
+                   "Name:\t%s\nState:\tS (sleeping)\nPid:\t%d\n"
+                   "PPid:\t%d\nUid:\t%d\t%d\t%d\t%d\n"
+                   "Gid:\t%d\t%d\t%d\t%d\nThreads:\t1\n",
+                   name, pid, ppid, uid, uid, uid, uid, gid, gid, gid, gid);
+          *out = strdup(buf); *len = strlen(*out); return 0;
+        }
+        if (!strcmp(what, "stat")) {
+          pid_stat_string(pid, buf, sizeof(buf));
+          *out = strdup(buf); *len = strlen(*out); return 0;
+        }
+        if (!strcmp(what, "statm")) {
+          struct rusage_info_v4 ri;
+          memset(&ri, 0, sizeof(ri));
+          unsigned long rs = 0;
+          if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0)
+            rs = (unsigned long)(ri.ri_resident_size / 4096);
+          snprintf(buf, sizeof(buf), "%lu %lu 0 0 0 %lu 0\n", rs, rs, rs);
+          *out = strdup(buf); *len = strlen(*out); return 0;
+        }
+        if (!strcmp(what, "environ")) {
+          if (pid == getpid()) {
+            size_t total = 0;
+            for (int i = 0; environ && environ[i]; i++)
+              total += strlen(environ[i]) + 1;
+            *out = calloc(1, total + 1);
+            size_t kk = 0;
+            for (int i = 0; environ && environ[i]; i++) {
+              size_t l = strlen(environ[i]) + 1;
+              memcpy(*out + kk, environ[i], l);
+              kk += l;
+            }
+            *len = kk;
+          } else {
+            *out = calloc(1, 1);
+            *len = 0;
+          }
+          return 0;
+        }
+        if (!strcmp(what, "maps") || !strcmp(what, "smaps")) {
+          int want_smaps = !strcmp(what, "smaps");
+          const char *pid1_maps =
+              "400000-524000 r-xp 00000000 00:00 0  /bin/busybox\n"
+              "100000000-101000000 rw-p 00000000 00:00 0  [heap]\n"
+              "16f000000-16f800000 rw-p 00000000 00:00 0  [stack]\n";
+          if (pid == 1) {
+            if (want_smaps) {
+              const char *stats =
+                  "Size:                1168 kB\n"
+                  "KernelPageSize:        4 kB\n"
+                  "MMUPageSize:           4 kB\n"
+                  "Rss:                  1168 kB\n"
+                  "Pss:                  1168 kB\n"
+                  "Shared_Clean:            0 kB\n"
+                  "Shared_Dirty:            0 kB\n"
+                  "Private_Clean:           0 kB\n"
+                  "Private_Dirty:        1168 kB\n"
+                  "Referenced:           1168 kB\n"
+                  "Anonymous:            1168 kB\n"
+                  "Swap:                    0 kB\n"
+                  "VmFlags: rd wr mr mw me\n";
+              size_t cap = strlen(pid1_maps) + 3 * strlen(stats) + 1;
+              *out = calloc(1, cap);
+              for (int i = 0; i < 3; i++) {
+                strcat(*out, pid1_maps);
+                strcat(*out, stats);
+              }
+            } else {
+              *out = strdup(pid1_maps);
+            }
+            *len = strlen(*out);
+          } else if (pid == getpid()) {
+            char *m;
+            if (want_smaps) {
+              m = xasprintf(
+                  "%llx-%llx rw-p 00000000 00:00 0  [elfonmac-image]\n"
+                  "Size:                %llu kB\n"
+                  "KernelPageSize:        4 kB\n"
+                  "MMUPageSize:           4 kB\n"
+                  "Rss:                    0 kB\n"
+                  "Pss:                    0 kB\n"
+                  "Shared_Clean:            0 kB\n"
+                  "Shared_Dirty:            0 kB\n"
+                  "Private_Clean:           0 kB\n"
+                  "Private_Dirty:           0 kB\n"
+                  "Referenced:              0 kB\n"
+                  "Anonymous:               0 kB\n"
+                  "Swap:                    0 kB\n"
+                  "VmFlags: rd wr mr mw me\n",
+                  (unsigned long long)g_img_base,
+                  (unsigned long long)(g_img_base + g_img_size),
+                  (unsigned long long)(g_img_size / 1024));
+            } else {
+              m = xasprintf("%llx-%llx rw-p 00000000 00:00 0  [elfonmac-image]\n",
+                            (unsigned long long)g_img_base,
+                            (unsigned long long)(g_img_base + g_img_size));
+            }
+            *out = m;
+            *len = strlen(m);
+          } else {
+            *out = strdup("");
+            *len = 0;
+          }
+          return 0;
+        }
+        if (!strcmp(what, "task")) {
+          *is_dir = 1;
+          *out = xasprintf("%d\n", pid);
+          *len = strlen(*out);
+          return 0;
+        }
+        if (!strncmp(what, "task/", 5)) {
+          const char *sub = what + 5;
+          if (!*sub || !strcmp(sub, "/")) {
+            *is_dir = 1;
+            *out = xasprintf("%d\n", pid);
+            *len = strlen(*out);
+            return 0;
+          }
+          /* /proc/<pid>/task/<tid>/stat | status */
+          const char *file = strrchr(sub, '/');
+          file = file ? file + 1 : sub;
+          if (!strcmp(file, "stat")) {
+            g_tick++;
+          unsigned long ut = (unsigned long)((pid * 7 + g_tick * 11) % 1200);
+            unsigned long st = (unsigned long)((pid * 3) % 600);
+            unsigned long vs = 20UL * 1024 * 1024 + (unsigned long)(pid % 4096) * 1024;
+            unsigned long rs = 800 + (unsigned long)(pid % 600);
+            snprintf(buf, sizeof(buf),
+                     "%d (%s) S 1 1 1 0 -1 0 0 0 0 0 %lu %lu 0 0 20 0 0 0 "
+                     "%lu %lu %lu\n",
+                     pid, name, ut, st, (unsigned long)(pid % 1000), vs, rs);
+            *out = strdup(buf); *len = strlen(*out); return 0;
+          }
+          if (!strcmp(file, "status")) {
+            snprintf(buf, sizeof(buf),
+                     "Name:\tproc%d\nState:\tS (sleeping)\nPid:\t%d\n"
+                     "PPid:\t1\nUid:\t501\t501\t501\t501\n"
+                     "Gid:\t20\t20\t20\t20\nThreads:\t1\n", pid, pid);
+            *out = strdup(buf); *len = strlen(*out); return 0;
+          }
+          *is_dir = 1;
+          *out = strdup(""); *len = 0;
+          return 0;
+        }
+        if (!strcmp(what, "cmdline")) {
+          size_t n = strlen(name);
+          *out = malloc(n + 1);
+          if (!*out)
+            return -1;
+          memcpy(*out, name, n);
+          (*out)[n] = '\0'; /* Linux cmdline is a NUL-separated byte stream. */
+          *len = n + 1;
+          return 0;
+        }
+        if (!strcmp(what, "comm")) {
+          *out = xasprintf("%s\n", name);
+          *len = strlen(*out);
+          return 0;
+        }
+        return -1;
+      }
+    }
+  }
+
+  if (!strcmp(p, "/sys/devices/system/cpu/online") ||
+      !strcmp(p, "/sys/devices/system/cpu/present")) {
+    if (ncpu <= 1)
+      *out = strdup("0\n");
+    else
+      *out = xasprintf("0-%d\n", ncpu - 1);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/devices/system/cpu/offline")) {
+    *out = strdup("\n");
+    *len = 1;
+    return 0;
+  }
+  if (!strcmp(p, "/sys/devices/system/cpu/cpu0") ||
+      !strcmp(p, "/sys/devices/system/cpu/cpu0/online")) {
+    if (!strcmp(p, "/sys/devices/system/cpu/cpu0")) {
+      *is_dir = 1;
+      *out = strdup("online\n");
+    } else {
+      *out = strdup("1\n");
+    }
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/bus/usb/devices") ||
+      !strcmp(p, "/sys/kernel") || !strcmp(p, "/sys/devices") ||
+      !strcmp(p, "/sys/devices/system") || !strcmp(p, "/sys/class") ||
+      !strcmp(p, "/sys/dev") || !strcmp(p, "/sys/dev/block") ||
+      !strcmp(p, "/sys/dev/char")) {
+    *is_dir = 1;
+    const char *names = !strcmp(p, "/sys/kernel")
+                            ? "ostype\nosrelease\nhostname\n"
+                            : !strcmp(p, "/sys/devices")
+                                  ? "system\n"
+                                  : !strcmp(p, "/sys/devices/system")
+                                        ? "cpu\n"
+                                        : !strcmp(p, "/sys/class")
+                                              ? "net\n"
+                                              : !strcmp(p, "/sys/dev")
+                                                    ? "block\nchar\n"
+                                                    : "";
+    *out = strdup(names);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/kernel/ostype")) {
+    *out = strdup("Linux\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/kernel/osrelease")) {
+    *out = strdup("6.1.0-elfonmac\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/kernel/hostname")) {
+    char hn[256] = {0};
+    gethostname(hn, sizeof(hn) - 1);
+    *out = xasprintf("%s\n", hn);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/class/net")) {
+    *is_dir = 1;
+    char *data = calloc(1, 4096);
+    size_t n = 0;
+    char seen[32][16];
+    int nseen = 0;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) == 0) {
+      for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
+        int dup = 0;
+        for (int k = 0; k < nseen; k++)
+          if (!strcmp(seen[k], i->ifa_name)) dup = 1;
+        if (dup || nseen >= 32) continue;
+        snprintf(seen[nseen++], 16, "%s", i->ifa_name);
+        n += (size_t)snprintf(data + n, 4096 - n, "%s\n", i->ifa_name);
+      }
+      freeifaddrs(ifap);
+    }
+    *out = data;
+    *len = n;
+    return 0;
+  }
+  if (!strncmp(p, "/sys/class/net/", 15)) {
+    const char *ifname = p + 15;
+    if (!*ifname || strchr(ifname, '/') == ifname + strlen(ifname) - 1 &&
+        ifname[strlen(ifname) - 1] == '/')
+      return -1;
+    const char *slash = strchr(ifname, '/');
+    char name[IFNAMSIZ];
+    if (slash) {
+      size_t nl = (size_t)(slash - ifname);
+      if (nl >= sizeof(name))
+        return -1;
+      memcpy(name, ifname, nl);
+      name[nl] = 0;
+    } else {
+      snprintf(name, sizeof(name), "%s", ifname);
+    }
+    unsigned idx = if_nametoindex(name);
+    if (!idx)
+      return -1;
+    if (!slash) {
+      *is_dir = 1;
+      *out = strdup("address\nbroadcast\nmtu\nflags\noperstate\ntype\n");
+      *len = strlen(*out);
+      return 0;
+    }
+    const char *attr = slash + 1;
+    unsigned char mac[6] = {0};
+    int alen = 0, sdl_type = 1;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) == 0) {
+      for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
+        if (!strcmp(i->ifa_name, name) && i->ifa_addr &&
+            i->ifa_addr->sa_family == AF_LINK) {
+          struct sockaddr_dl *dl = (struct sockaddr_dl *)i->ifa_addr;
+          sdl_type = dl->sdl_type;
+          alen = dl->sdl_alen >= 6 ? 6 : dl->sdl_alen;
+          if (alen > 0)
+            memcpy(mac, LLADDR(dl), alen);
+          break;
+        }
+      }
+      freeifaddrs(ifap);
+    }
+    if (!strcmp(attr, "address") || !strcmp(attr, "broadcast")) {
+      *out = xasprintf("%02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1],
+                       mac[2], mac[3], mac[4], mac[5]);
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(attr, "mtu")) {
+      int mtu = 1500;
+      iflist_info(name, NULL, NULL, NULL, NULL, &mtu, NULL);
+      *out = xasprintf("%d\n", mtu);
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(attr, "flags")) {
+      int fl = 0;
+      iflist_info(name, NULL, NULL, NULL, NULL, NULL, &fl);
+      *out = xasprintf("0x%x\n", fl);
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(attr, "operstate")) {
+      unsigned fl = 0;
+      struct ifaddrs *ia = NULL;
+      if (getifaddrs(&ia) == 0) {
+        for (struct ifaddrs *i = ia; i; i = i->ifa_next)
+          if (!strcmp(i->ifa_name, name)) { fl = i->ifa_flags; break; }
+        freeifaddrs(ia);
+      }
+      *out = strdup((fl & IFF_UP) && (fl & IFF_RUNNING) ? "up\n" : "down\n");
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(attr, "type")) {
+      *out = xasprintf("%d\n", sdl_type == 24 /* IFT_LOOP */ ? 772 : 1);
+      *len = strlen(*out);
+      return 0;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+static int is_virtual_path(const char *p) {
+  return !strncmp(p, "/proc", 5) || !strncmp(p, "/sys", 4);
+}
+
+/* normaliza barra final: "/proc/" == "/proc" */
+static char g_cwd[256] = "/";
+
+void lfs_setcwd(const char *path) {
+  if (path && path[0] == '/' && is_virtual_path(path)) {
+    snprintf(g_cwd, sizeof(g_cwd), "%s", path);
+    size_t n = strlen(g_cwd);
+    while (n > 1 && g_cwd[n - 1] == '/')
+      g_cwd[--n] = 0;
+  }
+}
+
+/* Resolve caminhos relativos usando o cwd virtual (/proc/...). */
+static const char *resolve_path(const char *p) {
+  static char buf[512];
+  if (!p)
+    return p;
+  if (p[0] == '/' || !is_virtual_path(g_cwd))
+    return p;
+  if (!strcmp(p, "."))
+    return g_cwd;
+  if (!strcmp(p, "stat") && !strncmp(g_cwd, "/proc/", 6))
+    return "/proc/stat"; /* do_stats() do top quer estatisticas globais */
+  snprintf(buf, sizeof(buf), "%s/%s", g_cwd, p);
+  return buf;
+}
+
+static const char *normalize_path(const char *p) {
+  static char buf[256];
+  if (!p)
+    return p;
+  snprintf(buf, sizeof(buf), "%s", p);
+  size_t n = strlen(buf);
+  while (n > 1 && buf[n - 1] == '/')
+    buf[--n] = 0;
+  return buf;
+}
+
+int lfs_open(const char *path, int flags) {
+  (void)flags;
+  if (getenv("LFS_DEBUG"))
+    fprintf(stderr, "[LFS] openat %s\n", path ? path : "(null)");
+  extern int elfonmac_verbose;
+  if (elfonmac_verbose)
+    fprintf(stderr, "[LFS] open %s\n", path);
+  path = resolve_path(path);
+  if (!path || !is_virtual_path(path))
+    return -1;
+  int i = 0;
+  while (i < nfiles && files[i].data)
+    i++;
+  if (i >= 64)
+    return -1;
+  if (i == nfiles)
+    nfiles++;
+  char *data = NULL;
+  size_t len = 0;
+  int dir = 0;
+  if (generate(normalize_path(resolve_path(path)), &data, &len, &dir) < 0)
+    return -1;
+  strncpy(files[i].path, path, sizeof(files[i].path) - 1);
+  files[i].data = data;
+  files[i].len = len;
+  files[i].pos = 0;
+  files[i].is_dir = dir;
+  if (getenv("LFS_DEBUG"))
+    fprintf(stderr, "[LFS] open %s len=%zu dir=%d\n", path, len, dir);
+  return LFS_FD_BASE + i;
+}
+
+int lfs_generate(const char *path, char **out, size_t *len, int *is_dir) {
+  return generate(path, out, len, is_dir);
+}
+
+static vfile_t *get_file(int fd) {
+  if (fd < LFS_FD_BASE || fd >= LFS_FD_BASE + nfiles)
+    return NULL;
+  return &files[fd - LFS_FD_BASE];
+}
+
+int lfs_fstat(int fd, linux_stat_t *st) {
+  vfile_t *f = get_file(fd);
+  if (!f || !f->data)
+    return -1;
+  return lfs_stat(f->path, st);
+}
+
+ssize_t lfs_read(int fd, void *buf, size_t count) {
+  vfile_t *f = get_file(fd);
+  if (getenv("LFS_DEBUG"))
+    fprintf(stderr, "[LFS] read fd=%x count=%zu f=%p data=%p\n", fd, count,
+            (void *)f, f ? (void *)f->data : NULL);
+  if (!f || !f->data)
+    return -1;
+  if (f->pos >= f->len)
+    return 0;
+  size_t n = f->len - f->pos;
+  if (n > count)
+    n = count;
+  memcpy(buf, f->data + f->pos, n);
+  f->pos += n;
+  return (ssize_t)n;
+}
+
+off_t lfs_lseek(int fd, off_t off, int whence) {
+  vfile_t *f = get_file(fd);
+  if (!f)
+    return -1;
+  off_t base = whence == 1 ? (off_t)f->pos
+               : whence == 2 ? (off_t)f->len : 0;
+  if (base + off < 0 || base + off > (off_t)f->len)
+    return -1;
+  f->pos = (size_t)(base + off);
+  return (off_t)f->pos;
+}
+
+int lfs_close(int fd) {
+  vfile_t *f = get_file(fd);
+  if (!f)
+    return -1;
+  free(f->data);
+  f->data = NULL;
+  f->len = f->pos = 0;
+  return 0;
+}
+
+int lfs_stat(const char *path, linux_stat_t *st) {
+  if (getenv("LFS_DEBUG"))
+    fprintf(stderr, "[LFS] stat %s\n", path ? path : "(null)");
+  path = resolve_path(path);
+  if (!path || !is_virtual_path(path))
+    return -1;
+  /* diretorios /proc/<pid> */
+  if (!strncmp(path, "/proc/", 6)) {
+    const char *q = path + 6;
+    int digits = 0;
+    while (*q >= '0' && *q <= '9') { q++; digits++; }
+    while (*q == '/') q++;
+    if (digits > 0 && *q == 0) {
+      memset(st, 0, sizeof(*st));
+      st->mode = (uint32_t)(S_IFDIR | 0555);
+      st->nlink = 1;
+      st->uid = 501;
+      st->gid = 20;
+      return 0;
+    }
+  }
+  char *data = NULL;
+  size_t len = 0;
+  int dir = 0;
+  if (generate(normalize_path(resolve_path(path)), &data, &len, &dir) < 0)
+    return -1;
+  free(data);
+  memset(st, 0, sizeof(*st));
+  st->mode = (uint32_t)(dir ? S_IFDIR | 0555 : S_IFREG | 0444);
+  st->nlink = 1;
+  st->size = (int64_t)len;
+  st->blksize = 4096;
+  st->blocks = (len + 511) / 512;
+  return 0;
+}
+
+typedef struct {
+  long f_type, f_bsize;
+  uint64_t f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+  int f_fsid[2];
+  long f_namelen, f_frsize, f_flags, f_spare[4];
+} linux_statfs_t;
+
+int lfs_statfs(const char *path, void *buf) {
+  struct statfs st;
+  if (statfs(path, &st) < 0)
+    return -1;
+  linux_statfs_t *ls = buf;
+  memset(ls, 0, sizeof(*ls));
+  ls->f_type = 0xEF53;
+  ls->f_bsize = (long)st.f_bsize;
+  ls->f_blocks = st.f_blocks;
+  ls->f_bfree = st.f_bfree;
+  ls->f_bavail = st.f_bavail;
+  ls->f_files = st.f_files;
+  ls->f_ffree = st.f_ffree;
+  ls->f_namelen = 255;
+  ls->f_frsize = (long)st.f_bsize;
+  return 0;
+}
+
+int lfs_readlink(const char *path, char *buf, size_t bufsiz) {
+  if (!path || strcmp(path, "/proc/self/exe"))
+    return -1;
+  size_t n = strlen(g_elf_path);
+  if (n > bufsiz)
+    n = bufsiz;
+  memcpy(buf, g_elf_path, n);
+  return (int)n;
+}
+
+long lfs_getdents(int fd, void *buf, long count) {
+  vfile_t *f = get_file(fd);
+  if (!f || !f->is_dir || !f->data)
+    return -1;
+  uint8_t *out = buf;
+  long used = 0;
+  const char *p = f->data + f->pos;
+  while (*p && f->pos < f->len) {
+    const char *e = strchr(p, '\n');
+    size_t nl = e ? (size_t)(e - p) : strlen(p);
+    size_t reclen = (19 + nl + 1 + 7) & ~7ULL;
+    if (used + (long)reclen > count)
+      break;
+    uint64_t ino = (uint64_t)(f->pos + 1);
+    uint64_t off = (uint64_t)f->pos;
+    memset(out + used, 0, reclen);
+    memcpy(out + used, &ino, 8);
+    memcpy(out + used + 8, &off, 8);
+    uint16_t rl = (uint16_t)reclen;
+    memcpy(out + used + 16, &rl, 2);
+    int isdir = !strncmp(p, "self", nl) ||
+                (nl > 0 && p[0] >= '0' && p[0] <= '9');
+    if (!isdir) {
+      static const char *dirnames[] = {"devices", "kernel", "class", "dev",
+                                       "system", "cpu",  "cpu0",  "net",
+                                       "block",   "char", "task",  "fd"};
+      for (size_t dn = 0; dn < sizeof(dirnames) / sizeof(dirnames[0]); dn++)
+        if (strlen(dirnames[dn]) == nl && !strncmp(p, dirnames[dn], nl))
+          isdir = 1;
+    }
+    out[used + 18] = isdir ? 4 : 0; /* DT_DIR / DT_UNKNOWN */
+    memcpy(out + used + 19, p, nl);
+    if (getenv("LFS_DEBUG") && nl <= 12)
+      fprintf(stderr, "[LFS] entry '%.*s' type=%d\n", (int)nl, p,
+              out[used + 18]);
+      f->pos += nl + 1;
+    used += reclen;
+    if (!e)
+      break;
+    p = e + 1;
+  }
+  if (getenv("LFS_DEBUG")) {
+    fprintf(stderr, "[LFS] getdents count=%ld used=%ld pos=%zu len=%zu\n",
+            count, used, f->pos, f->len);
+    fprintf(stderr, "[LFS] bytes:");
+    for (long k = 0; k < 96 && k < used; k++)
+      fprintf(stderr, "%02x", ((unsigned char *)buf)[k]);
+    fprintf(stderr, "\n");
+  }
+  return used;
+}

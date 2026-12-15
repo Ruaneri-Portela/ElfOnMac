@@ -116,6 +116,9 @@ uint64_t hook_syscall_dispatch(uint64_t x0, uint64_t x1, uint64_t x2,
 
 /* --- Linux -> macOS syscall translation layer --- */
 long hook_syscall_enosys(void);
+long hook_personality(unsigned long persona);
+long hook_ioprio_get(int which, int who);
+long hook_ioprio_set(int which, int who, int priority);
 struct linux_stat;
 struct linux_sigaction;
 struct linux_rlimit;
@@ -273,6 +276,7 @@ extern int g_prefer_low_mmap;
 const char *map_guest_path(const char *path, char *tmp, size_t n);
 extern void *jit_region_external;
 extern size_t jit_region_external_size;
+extern uint64_t g_guest_page_size;
 long hook_fchdir(int fd);
 long hook_getcwd(char *buf, size_t size);
 long hook_mkdirat(int dirfd, const char *path, int mode);
@@ -293,6 +297,7 @@ long hook_utimensat(int dirfd, const char *path, const struct timespec *ts,
                     int flags);
 long hook_sync(void);
 long hook_fsync(int fd);
+long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);
 long hook_fstat(int fd, struct linux_stat *buf);
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
@@ -322,7 +327,8 @@ extern void *guest_mmap_arena;
 extern size_t guest_mmap_used;
 
 #ifdef __aarch64__
-void run_linux_entry(void (*entry)(void), int argc, const char **argv)
+void run_linux_entry(void (*entry)(void), int argc, const char **argv,
+                     void *stack_top)
     __attribute__((noreturn));
 void scan_for_syscalls(void *seg, size_t size, void *stack);
 

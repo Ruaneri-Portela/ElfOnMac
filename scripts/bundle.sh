@@ -3,7 +3,7 @@
 # transitivas fora de /opt/local/lib, ex.: libLLVM) em <out>/lib, com
 # install names reescritos para @loader_path.
 set +e
-ROOT=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/dist}
 mkdir -p "$OUT/lib"
 
