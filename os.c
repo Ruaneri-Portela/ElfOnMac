@@ -8,6 +8,7 @@
 #define _DARWIN_C_SOURCE
 
 #include "elfonmac.h"
+#include "guest_vm.h"
 #include <pthread.h>
 #include "linuxfs.h"
 #include <errno.h>
@@ -408,19 +409,16 @@ off_t os_lseek(long fd, long off, long whence) {
 }
 
 void *os_mmap(long addr, long len, long prot, long flags, long fd, long off) {
-  void *r = mmap((void *)addr, (size_t)len, (int)prot,
-                 xlate_mmap_flags((int)flags), (int)fd, (off_t)off);
-  return r == MAP_FAILED ? (void *)fail() : r;
+  return hook_mmap2((void *)addr, (size_t)len, (int)prot,
+                    (int)flags, (int)fd, (off_t)off);
 }
 
 int os_mprotect(long addr, long len, long prot) {
-  int r = mprotect((void *)addr, (size_t)len, (int)prot);
-  return r < 0 ? (int)fail() : r;
+  return (int)hook_mprotect_g((void *)addr, (size_t)len, (int)prot);
 }
 
 int os_munmap(long addr, long len) {
-  int r = munmap((void *)addr, (size_t)len);
-  return r < 0 ? (int)fail() : r;
+  return (int)hook_munmap_g((void *)addr, (size_t)len);
 }
 
 /*
@@ -434,6 +432,11 @@ void *os_brk(long addr) {
                 MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base == MAP_FAILED)
       return (void *)-1;
+    if (eom_vm_register_image(base, 1 << 20)) {
+      munmap(base, 1 << 20);
+      base = NULL;
+      return (void *)-12;
+    }
     cur = base;
     end = base + (1 << 20);
   }

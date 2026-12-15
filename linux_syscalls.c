@@ -4,6 +4,7 @@
 #include "linuxfs.h"
 #include "host_compat.h"
 #include "guest_paths.h"
+#include "guest_vm.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -2691,28 +2692,12 @@ static int elf_debug(void) {
   return v;
 }
 
-/* Não desmapear é seguro para um convidado de curta duração e evita
- * problemas com as regras de mprotect/munmap do macOS. */
+/* Destructive VM operations may touch only registered guest memory. */
 long hook_munmap_g(void *addr, size_t len) {
-  (void)addr; (void)len;
-  return 0;
+  return RET(eom_vm_unmap(addr, len));
 }
-
 long hook_mprotect_g(void *addr, size_t len, int prot) {
-  /* Semantica real do kernel: reservas PROT_NONE passam a acessiveis
-   * quando o convidado faz mprotect. Os bits de protecao do Linux
-   * (R=1,W=2,X=4) coincidem com os do Darwin. */
-  uintptr_t a = (uintptr_t)addr;
-  if (!len)
-    return 0;
-  uintptr_t al = a & ~0xfffULL;
-  uint64_t ae = (a + len + 0xfff) & ~0xfffULL;
-  if (ae <= al)
-    return fail(22);
-  int r = mprotect((void *)al, (size_t)(ae - al), prot);
-  if (elf_debug())
-    fprintf(stderr, "[DBG] mprotect(%p,%#zx,%x) -> %d\n", addr, len, prot, r);
-  return r == 0 ? 0 : RET(r);
+  return RET(eom_vm_protect(addr, len, prot));
 }
 
 void *hook_brk_g(void *addr) {
@@ -2724,8 +2709,8 @@ void *hook_brk_g(void *addr) {
     return guest_brk_cur;
   uintptr_t p = (uintptr_t)addr;
   uintptr_t b = (uintptr_t)guest_heap_base;
-  if (p < b || p > b + guest_heap_size)
-    return (void *)-12; /* -ENOMEM */
+  if (!b || p < b || p - b > guest_heap_size)
+    return guest_brk_cur; /* Linux returns the previous break on failure */
   /* O kernel Linux da paginas zeradas quando o brk cresce (mesmo depois de
    * ter encolhido). Sem isto o malloc do convidado ve lixo antigo. */
   if (p > (uintptr_t)guest_brk_cur)
@@ -2734,46 +2719,17 @@ void *hook_brk_g(void *addr) {
   return guest_brk_cur;
 }
 
-/* Emulates Linux MAP_FIXED_NOREPLACE occupancy check: occupied if any
- * non-PROT_NONE region overlaps [addr, addr+len). Reservations
- * (PROT_NONE) do not count, matching ld.so's reserve-then-map flow. */
-static int eom_range_occupied(void *addr, size_t len) {
-  mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)addr;
-  mach_vm_address_t end = a + len;
-  while (a < end) {
-    mach_vm_address_t ra = a;
-    mach_vm_size_t rsz = 0;
-    vm_region_basic_info_data_64_t ri;
-    mach_port_t robj = MACH_PORT_NULL;
-    mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
-    if (mach_vm_region(mach_task_self(), &ra, &rsz, VM_REGION_BASIC_INFO_64,
-                       (vm_region_info_t)&ri, &ric, &robj) != KERN_SUCCESS)
-      return 0; /* no more regions: rest is free */
-    mach_port_deallocate(mach_task_self(), robj);
-    if (ra >= end)
-      return 0;
-    mach_vm_address_t rend = ra + rsz;
-    if (rend > a && ri.protection != VM_PROT_NONE)
-      return 1;
-    a = rend;
-  }
-  return 0;
-}
-
 void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off) {
   if (getenv("EOM_DEBUG_MMAP"))
     fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
             addr, len, prot, flags, fd, (unsigned long long)off);
-  /* Linux MAP_FIXED_NOREPLACE (0x100000): Darwin kernel rejects the flag,
-   * and plain MAP_FIXED would silently replace live mappings (segments
-   * or JIT slots) where ld.so expects EEXIST and retries elsewhere. */
-  if ((flags & 0x100000) && addr && len && eom_range_occupied(addr, len)) {
-    if (getenv("EOM_DEBUG_MMAP"))
-      fprintf(stderr, "[MMAP] NOREPLACE-EEXIST addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
-              addr, len, prot, flags, fd, (unsigned long long)off);
-    return (void *)(long)-17; /* -EEXIST */
-  }
+  int noreplace = !!(flags & 0x100000);
+  if (!len || off < 0 || (uint64_t)off > INT64_MAX - len ||
+      len > EOM_VM_MAX_IMAGE * 2)
+    return (void *)(long)-22;
+  if ((flags & 3) != 1 && (flags & 3) != 2)
+    return (void *)(long)-22;
   int mf = 0;
   if (flags & 0x01) mf |= MAP_SHARED;
   if (flags & 0x02) mf |= MAP_PRIVATE;
@@ -2788,19 +2744,16 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
   if (!(mf & (MAP_SHARED | MAP_PRIVATE))) mf |= MAP_PRIVATE;
 
   /* Linux ignora o endereço sugerido quando MAP_FIXED não foi pedido. */
-  if (!fixed) addr = NULL;
+  if (!fixed && !noreplace) addr = NULL;
 
-  /* musl cria páginas de guarda com mmap(PROT_NONE, MAP_FIXED|MAP_ANON)
-   * sobre o heap. No macOS isso destrói o mapeamento à volta; no Linux
-   * apenas muda a proteção. Emulamos com mprotect quando o endereço já
-   * pertence ao nosso heap. */
-  if (fixed && fd == -1 && prot == PROT_NONE && addr &&
-      (uintptr_t)addr >= (uintptr_t)guest_heap_base &&
-      (uintptr_t)addr < (uintptr_t)guest_heap_base + guest_heap_size) {
-    /* No macOS, mudar a proteção de uma página de um mapeamento anónimo
-     * torna as páginas vizinhas inacessíveis; o convidado só usa esta
-     * página como guarda, então apenas devolvemos o endereço. */
-    return addr;
+  /* The brk image cannot be replaced by guest MAP_FIXED. A legitimate
+   * anonymous guard request may only change permissions inside that image. */
+  if (fixed && !noreplace && linux_anon && prot == PROT_NONE && addr &&
+      guest_heap_base && (uintptr_t)addr >= (uintptr_t)guest_heap_base &&
+      (uintptr_t)addr - (uintptr_t)guest_heap_base < guest_heap_size &&
+      len <= guest_heap_size - ((uintptr_t)addr - (uintptr_t)guest_heap_base)) {
+    return eom_vm_protect(addr, len, PROT_NONE) == 0 ? addr :
+           (void *)(long)-to_linux_errno(errno);
   }
 
   /* macOS (arm64) recusa mapear ficheiros ELF do convidado como
@@ -2809,8 +2762,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
    * entitlement allow-unsigned-executable-memory). O codigo resultante
    * e depois patcheado pelo JIT. */
   if ((prot & PROT_EXEC) && fd >= 0 && !(mf & MAP_ANON)) {
-    int af = (mf & ~MAP_SHARED) | MAP_ANON;
-    void *r = mmap(addr, len, PROT_READ | PROT_WRITE, af, -1, 0);
+    int af = (mf & ~MAP_SHARED) | MAP_PRIVATE | MAP_ANON;
+    void *r = eom_vm_map(addr, len, PROT_READ | PROT_WRITE, af, -1, 0, noreplace);
     if (r != MAP_FAILED) {
       /* Loop: a single pread may return short (signal/EOF tail), which
        * would silently zero the tail of large segments (mode tables,
@@ -2818,8 +2771,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
       size_t done = 0;
       while (done < len) {
         ssize_t n = pread(fd, (uint8_t *)r + done, len - done, off + done);
-        if (n <= 0)
-          break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+          int saved = errno;
+          eom_vm_unmap(r, len);
+          return (void *)(long)-to_linux_errno(saved);
+        }
+        if (!n) break;
         done += (size_t)n;
       }
       /* patch dos svc do modulo carregado (libc, ld.so, ...) enquanto
@@ -2853,7 +2811,11 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
         }
         arch_reset_exec_ranges();
       }
-      mprotect(r, len, prot);
+      if (eom_vm_protect(r, len, prot)) {
+        int saved = errno;
+        eom_vm_unmap(r, len);
+        return (void *)(long)-to_linux_errno(saved);
+      }
       {
         char mpath[1024];
         if (fcntl(fd, F_GETPATH, mpath) < 0)
@@ -2880,13 +2842,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
    * grande): entrega perto da imagem para os branches do JIT alcancarem.
    * O hint do mmap nao e garantido: verificamos a distancia e tentamos
    * varios candidatos. */
-  if (g_prefer_low_mmap && prot == PROT_NONE && !(mf & MAP_FIXED) &&
+  if (g_prefer_low_mmap && prot == PROT_NONE && !noreplace && !(mf & MAP_FIXED) &&
       (mf & MAP_ANON) && len >= 0x10000 && jit_region_external) {
     uintptr_t start = (uintptr_t)jit_region_external +
                       jit_region_external_size + 0x1000000;
     for (int t = 0; t < 24; t++) {
       void *want = (void *)((start + (uintptr_t)t * 0x400000ULL) & ~0xfffffULL);
-      void *r = mmap(want, len, prot, mf & ~MAP_FIXED, -1, 0);
+      void *r = eom_vm_map(want, len, prot, mf & ~MAP_FIXED, -1, 0, 0);
       if (r == MAP_FAILED) continue;
       int64_t d = (int64_t)(uintptr_t)r -
                   (int64_t)(uintptr_t)jit_region_external;
@@ -2897,10 +2859,10 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                   (unsigned long long)d);
         return r;
       }
-      munmap(r, len);
+      eom_vm_unmap(r, len);
     }
   }
-  void *r = mmap(addr, len, prot, mf, fd, off);
+  void *r = eom_vm_map(addr, len, prot, mf, linux_anon ? -1 : fd, off, noreplace);
   if (getenv("EOM_DEBUG_MMAP") && r == MAP_FAILED)
     fprintf(stderr, "[MMAP] FAIL addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx errno=%d\n",
             addr, len, prot, flags, fd, (unsigned long long)off, errno);
@@ -2918,7 +2880,7 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
     const char *nm = strrchr(mpath, '/');
     eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
   }
-  void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
+  void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(saved_errno) : r;
   if (elf_debug() && len > (1ULL << 30))
     fprintf(stderr, "[DBG] HUGE mmap len=%#zx lr=%p\n", len, guest_lr());
   if (elf_debug())
@@ -2930,36 +2892,31 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
 }
 long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
                  void *newaddr) {
-  (void)flags; (void)newaddr;
-  void *p = malloc(newsize);
-  if (!p) return fail(12);
-  memcpy(p, oldaddr, oldsize < newsize ? oldsize : newsize);
-  munmap(oldaddr, oldsize);
-  return (long)p;
+  (void)newaddr;
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  if (!oldsize || !newsize || flags & ~1 ||
+      oldsize > SIZE_MAX - (page-1) || newsize > SIZE_MAX - (page-1))
+    return fail(22);
+  size_t old = (oldsize + page-1) & ~(page-1);
+  size_t new = (newsize + page-1) & ~(page-1);
+  if (!eom_vm_can_read(oldaddr, old)) return fail(14);
+  if (new == old) return (long)oldaddr;
+  if (new < old) {
+    long rc = RET(eom_vm_unmap((char *)oldaddr + new, old-new));
+    return rc < 0 ? rc : (long)oldaddr;
+  }
+  /* Do not copy arbitrary guest pointers to host malloc memory. Growing
+   * or moving a mapping requires a complete transactional remap. */
+  return fail(38);
 }
 long hook_madvise(void *addr, size_t len, int advice) {
-  /* Linux MADV_DONTNEED(4): pages must read as zero afterwards. Darwin
-   * has no direct equivalent, so zero explicitly (musl mallocng and
-   * arena allocators rely on this when recycling spans/arenas).
-   * MADV_FREE and friends are safe as no-ops: contents stay valid. */
-  if (advice == 4 /* MADV_DONTNEED */) {
-    if (addr && len && !getenv("EOM_NO_MADVISE_MEMSET")) {
-      /* Linux discards whole pages: align out to host page bounds. */
-      uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-      char *a = (char *)((uintptr_t)addr & ~(page - 1));
-      char *e = (char *)(((uintptr_t)addr + len + page - 1) & ~(page - 1));
-      memset(a, 0, (size_t)(e - a));
-    }
-    return 0;
-  }
-  return 0;
+  return RET(eom_vm_advise(addr, len, advice));
 }
 long hook_msync(void *addr, size_t len, int flags) {
-  return RET(msync(addr, len, flags));
+  return RET(eom_vm_sync(addr, len, flags));
 }
 long hook_mincore(void *addr, size_t len, unsigned char *vec) {
-  (void)addr; (void)len; (void)vec;
-  return 0;
+  return RET(eom_vm_mincore(addr, len, vec));
 }
 
 static int linux_resource(int r) {

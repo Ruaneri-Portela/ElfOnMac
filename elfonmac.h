@@ -307,6 +307,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off);
 long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
                  void *newaddr);
+long hook_munmap_g(void *addr, size_t len);
+long hook_mprotect_g(void *addr, size_t len, int prot);
 long hook_madvise(void *addr, size_t len, int advice);
 long hook_msync(void *addr, size_t len, int flags);
 long hook_mincore(void *addr, size_t len, unsigned char *vec);

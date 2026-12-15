@@ -15,6 +15,7 @@
 #include "elf/libc_stub.h"
 #include "nethelper.h"
 #include "guest_paths.h"
+#include "guest_vm.h"
 
 static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
   return v >= lo + (uint64_t)bias ? v - (uint64_t)bias : v;
@@ -907,7 +908,7 @@ int main(int argc, const char **argv) {
     die("no PT_LOAD segments");
 
   uint64_t lo = align_down(vmin), hi = align_up(vmax);
-  if (hi <= lo || hi - lo > SIZE_MAX) {
+  if (hi <= lo || hi - lo > EOM_VM_MAX_IMAGE) {
     fprintf(stderr, "[-] invalid ELF image span\n");
     close(fd);
     return 1;
@@ -958,6 +959,7 @@ int main(int argc, const char **argv) {
   }
   if (base == MAP_FAILED)
     die("mmap load image");
+  if (eom_vm_register_image(base, hi - lo)) die("register guest image");
   int64_t bias = (int64_t)base - (int64_t)lo;
   arch_set_load_info(vmin, vmax, bias);
   {
@@ -1867,11 +1869,14 @@ int main(int argc, const char **argv) {
   if (eh.e_machine == EM_AARCH64) {
     guest_heap_base = mmap(NULL, GUEST_HEAP_SIZE, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (guest_heap_base == MAP_FAILED) die("guest heap");
     guest_heap_size = GUEST_HEAP_SIZE;
+    if (eom_vm_register_image(guest_heap_base, guest_heap_size)) die("register guest heap");
     guest_brk_cur = guest_heap_base;
     guest_mmap_arena = mmap(NULL, GUEST_MMAP_ARENA_SIZE_LOCAL,
                             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
                             -1, 0);
+    if (guest_mmap_arena == MAP_FAILED) die("guest mmap arena");
     guest_mmap_used = 0;
     if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
     /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */
