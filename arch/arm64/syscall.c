@@ -927,7 +927,9 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       int plain;
       void *near = allocate_near_jit(site, JIT_REGION_SIZE, &plain);
       if (!near) {
-        fprintf(stderr, "[-] cannot allocate ARM64 JIT near syscall site %p\n", p);
+        fprintf(stderr,
+                "[-] cannot allocate ARM64 JIT near syscall site %p "
+                "(total=%zu errno=%d)\n", p, jit_total_bytes, errno);
         abort();
       }
       jit_region = near;
