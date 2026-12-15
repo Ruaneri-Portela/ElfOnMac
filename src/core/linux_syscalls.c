@@ -8,6 +8,7 @@
 #include "guest_limits.h"
 #include "guest_exec.h"
 #include "guest_process.h"
+#include "guest_cred.h"
 #include "threading.h"
 
 #include <dirent.h>
@@ -963,53 +964,58 @@ extern __thread int g_guest_tid;
 long hook_gettid(void) {
   return g_guest_tid ? g_guest_tid : getpid();
 }
-/* Credenciais virtualizadas e COM ESTADO: o processo Darwin nao muda de
- * identidade, mas o convidado observa o resultado dos setuid/setgid que
- * pediu (o apt baixa privilegios para _apt e verifica). */
-static unsigned g_uid, g_euid, g_gid, g_egid;
-static void eom_seed_ids(void);
-long hook_setuid(unsigned uid) { g_uid = g_euid = uid; return 0; }
-long hook_setgid(unsigned gid) { g_gid = g_egid = gid; return 0; }
-long hook_setreuid(unsigned ruid, unsigned euid) {
-  if (ruid != (unsigned)-1) g_uid = ruid;
-  if (euid != (unsigned)-1) g_euid = euid;
+/* Virtual credentials are intentionally separate from Darwin credentials.
+ * They describe the Linux userland; host filesystem permissions still apply. */
+static eom_cred guest_cred;
+static pthread_once_t cred_once=PTHREAD_ONCE_INIT;
+static pthread_mutex_t cred_lock=PTHREAD_MUTEX_INITIALIZER;
+static void cred_prepare(void){pthread_mutex_lock(&cred_lock);}
+static void cred_release(void){pthread_mutex_unlock(&cred_lock);}
+static void cred_init(void){
+  eom_ids_init(&guest_cred.uid,getuid(),geteuid());
+  eom_ids_init(&guest_cred.gid,getgid(),getegid());
+  gid_t native[EOM_GROUP_MAX];
+  int n=getgroups(EOM_GROUP_MAX,native);
+  if(n>=0){
+    guest_cred.ngroups=(size_t)n;
+    for(int i=0;i<n;i++)guest_cred.groups[i]=native[i];
+  }
+  pthread_atfork(cred_prepare,cred_release,cred_release);
+}
+static void cred_enter(void){
+  pthread_once(&cred_once,cred_init);
+  pthread_mutex_lock(&cred_lock);
+}
+#define CRED_CHANGE(action) do {cred_enter();action;cred_release();return 0;}while(0)
+long hook_setuid(unsigned id){
+  if(id==EOM_ID_KEEP)return fail(22);
+  CRED_CHANGE(eom_ids_set(&guest_cred.uid,id));
+}
+long hook_setgid(unsigned id){
+  if(id==EOM_ID_KEEP)return fail(22);
+  CRED_CHANGE(eom_ids_set(&guest_cred.gid,id));
+}
+long hook_setreuid(unsigned r,unsigned e){CRED_CHANGE(eom_ids_setre(&guest_cred.uid,r,e));}
+long hook_setregid(unsigned r,unsigned e){CRED_CHANGE(eom_ids_setre(&guest_cred.gid,r,e));}
+long hook_setresuid(unsigned r,unsigned e,unsigned v){CRED_CHANGE(eom_ids_setres(&guest_cred.uid,r,e,v));}
+long hook_setresgid(unsigned r,unsigned e,unsigned v){CRED_CHANGE(eom_ids_setres(&guest_cred.gid,r,e,v));}
+#undef CRED_CHANGE
+static long cred_getres(eom_ids *id,unsigned *r,unsigned *e,unsigned *v){
+  if(!r||!e||!v)return fail(14);
+  cred_enter();*r=id->real;*e=id->effective;*v=id->saved;cred_release();
   return 0;
 }
-long hook_setregid(unsigned rgid, unsigned egid) {
-  if (rgid != (unsigned)-1) g_gid = rgid;
-  if (egid != (unsigned)-1) g_egid = egid;
-  return 0;
+long hook_getresuid(unsigned *r,unsigned *e,unsigned *v){return cred_getres(&guest_cred.uid,r,e,v);}
+long hook_getresgid(unsigned *r,unsigned *e,unsigned *v){return cred_getres(&guest_cred.gid,r,e,v);}
+long hook_setfsuid(unsigned id){
+  cred_enter();long old=eom_ids_setfs(&guest_cred.uid,id);cred_release();return old;
 }
-long hook_setresuid(unsigned ruid, unsigned euid, unsigned suid) {
-  (void)suid;
-  if (ruid != (unsigned)-1) g_uid = ruid;
-  if (euid != (unsigned)-1) g_euid = euid;
-  return 0;
+long hook_setfsgid(unsigned id){
+  cred_enter();long old=eom_ids_setfs(&guest_cred.gid,id);cred_release();return old;
 }
-long hook_getresuid(unsigned *ruid, unsigned *euid, unsigned *suid) {
-  eom_seed_ids();
-  if (ruid) *ruid = g_uid;
-  if (euid) *euid = g_euid;
-  if (suid) *suid = g_euid;
-  return 0;
-}
-long hook_setresgid(unsigned rgid, unsigned egid, unsigned sgid) {
-  (void)sgid;
-  if (rgid != (unsigned)-1) g_gid = rgid;
-  if (egid != (unsigned)-1) g_egid = egid;
-  return 0;
-}
-long hook_getresgid(unsigned *rgid, unsigned *egid, unsigned *sgid) {
-  eom_seed_ids();
-  if (rgid) *rgid = g_gid;
-  if (egid) *egid = g_egid;
-  if (sgid) *sgid = g_egid;
-  return 0;
-}
-long hook_setfsuid(unsigned uid) { (void)uid; return g_euid; }
-long hook_setfsgid(unsigned gid) { (void)gid; return g_egid; }
-long hook_setgroups(size_t size, const unsigned *groups) {
-  (void)size; (void)groups; return 0;
+long hook_setgroups(size_t size,const unsigned *groups){
+  cred_enter();int rc=eom_groups_set(&guest_cred,size,groups);
+  int saved=errno;cred_release();errno=saved;return RET(rc);
 }
 long hook_time(long *tloc) {
   time_t now = time(NULL);
@@ -1026,33 +1032,18 @@ long hook_ftruncate(int fd, int64_t length) {
   if (fd == eom_session_fd()) return fail(9);
   return RET(ftruncate(fd, (off_t)length));
 }
-static void eom_seed_ids(void) {
-  static int seeded;
-  if (!seeded) {
-    g_uid = (unsigned)getuid();
-    g_euid = (unsigned)geteuid();
-    g_gid = (unsigned)getgid();
-    g_egid = (unsigned)getegid();
-    seeded = 1;
-  }
+static long cred_read(uint32_t *value){
+  cred_enter();long out=*value;cred_release();return out;
 }
-long hook_getuid(void) { eom_seed_ids(); return g_uid; }
-long hook_geteuid(void) { eom_seed_ids(); return g_euid; }
-long hook_getgid(void) { eom_seed_ids(); return g_gid; }
-long hook_getegid(void) { eom_seed_ids(); return g_egid; }
+long hook_getuid(void){return cred_read(&guest_cred.uid.real);}
+long hook_geteuid(void){return cred_read(&guest_cred.uid.effective);}
+long hook_getgid(void){return cred_read(&guest_cred.gid.real);}
+long hook_getegid(void){return cred_read(&guest_cred.gid.effective);}
 long hook_getsid(int pid) { return RET(getsid(pid)); }
 long hook_setsid(void) { return RET(setsid()); }
-long hook_getgroups(int size, int *list) {
-  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  gid_t hostlist[64];
-  int n = getgroups(64, hostlist);
-  if (n < 0) return RET(n);
-  if (size == 0) return n;
-  if (size < n) return fail(22); /* EINVAL */
-  if (list)
-    for (int i = 0; i < n; i++)
-      list[i] = (int)hostlist[i];
-  return n;
+long hook_getgroups(int size,int *list){
+  cred_enter();int rc=eom_groups_get(&guest_cred,size,(uint32_t *)list);
+  int saved=errno;cred_release();errno=saved;return RET(rc);
 }
 long hook_getpgid(int pid) { return RET(getpgid(pid)); }
 long hook_setpgid(int pid, int pgid) { return RET(setpgid(pid, pgid)); }

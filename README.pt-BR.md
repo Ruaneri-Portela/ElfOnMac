@@ -409,3 +409,5 @@ apenas um filho, sem criar cargas destinadas a travar o macOS.
 Estados de processos e sinais são traduzidos entre Linux e Darwin, incluindo flags de wait4, estado de saída/parada e máscaras pendentes. Sinais Linux de tempo real não suportados são recusados, não redirecionados a sinais Darwin sem relação.
 
 As duas arquiteturas agora usam a mesma fila futex intraprocesso (WAIT/WAKE, bitset e requeue). Fork limpa os waiters herdados no filho. `set_tid_address` registra o endereço de 32 bits a zerar na saída, e `exit_group` encerra o processo. Futex compartilhado entre processos e interrupção completa por sinais ainda não foram implementados; o isolamento TLS/trampolines do Intel continua incompleto.
+
+O estado virtual de UID/GID agora mantém IDs reais, efetivos, salvos e de filesystem, além de até 256 grupos suplementares. ARM64, Intel, auxv e libc stub usam consultas consistentes. O estado é copiado no fork; a reentrada atual do loader via exec ainda reinicializa a partir do host. Essas operações virtuais não elevam nem reduzem permissões Darwin.

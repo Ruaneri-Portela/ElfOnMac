@@ -136,10 +136,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC___errno_location: return (long)&guest_errno;
   case EOM_LC_getpid: return getpid();
-  case EOM_LC_getuid: return getuid();
-  case EOM_LC_getgid: return getgid();
-  case EOM_LC_geteuid: return geteuid();
-  case EOM_LC_getegid: return getegid();
+  case EOM_LC_getuid: return hook_getuid();
+  case EOM_LC_getgid: return hook_getgid();
+  case EOM_LC_geteuid: return hook_geteuid();
+  case EOM_LC_getegid: return hook_getegid();
   case EOM_LC_exit: case EOM_LC__exit: case EOM_LC__Exit: _exit((int)a);
   case EOM_LC_abort: case EOM_LC___stack_chk_fail: _exit(134);
   default: guest_errno = 38; return -1;

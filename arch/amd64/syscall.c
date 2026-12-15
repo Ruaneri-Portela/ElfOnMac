@@ -682,24 +682,24 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 257: return os_open(a0, a1, a2, a3);            /* openat */
   case 262: return os_fstatat(a0, a1, a2, a3);         /* newfstatat */
   case 228: return os_clock_gettime(a0, a1);           /* clock_gettime */
-  case 105: return 0;                                  /* setuid */
-  case 106: return 0;                                  /* setgid */
-  case 102: return getuid();                           /* getuid */
-  case 104: return getgid();                           /* getgid */
-  case 107: return geteuid();                          /* geteuid */
-  case 108: return getegid();                          /* getegid */
+  case 105: return hook_setuid((unsigned)a0);
+  case 106: return hook_setgid((unsigned)a0);
+  case 102: return hook_getuid();
+  case 104: return hook_getgid();
+  case 107: return hook_geteuid();
+  case 108: return hook_getegid();
   case 110: return getppid();                          /* getppid */
   case 111: return hook_getpgid(0);                    /* getpgrp */
   case 112: return hook_setsid();                      /* setsid */
-  case 113: case 114: case 117: case 119:
-  case 122: case 123: case 116:
-    return 0; /* virtual uid/gid changes; guest identity remains root */
-  case 118: /* getresuid: virtual identity is root */
-    *(unsigned *)a0 = 0; *(unsigned *)a1 = 0; *(unsigned *)a2 = 0;
-    return 0;
-  case 120: /* getresgid */
-    *(unsigned *)a0 = 0; *(unsigned *)a1 = 0; *(unsigned *)a2 = 0;
-    return 0;
+  case 113: return hook_setreuid((unsigned)a0,(unsigned)a1);
+  case 114: return hook_setregid((unsigned)a0,(unsigned)a1);
+  case 116: return hook_setgroups((size_t)a0,(const unsigned *)a1);
+  case 117: return hook_setresuid((unsigned)a0,(unsigned)a1,(unsigned)a2);
+  case 118: return hook_getresuid((unsigned *)a0,(unsigned *)a1,(unsigned *)a2);
+  case 119: return hook_setresgid((unsigned)a0,(unsigned)a1,(unsigned)a2);
+  case 120: return hook_getresgid((unsigned *)a0,(unsigned *)a1,(unsigned *)a2);
+  case 122: return hook_setfsuid((unsigned)a0);
+  case 123: return hook_setfsgid((unsigned)a0);
   case 115: return hook_getgroups((int)a0, (int *)a1);
   case 121: return hook_getpgid((int)a0);
   case 124: return hook_getsid((int)a0);

@@ -2373,10 +2373,10 @@ int main(int argc, const char **argv) {
            (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20) |
            (1u << 21) | (1u << 23) | (1u << 25) | (1u << 26));
     AX(17, 100);                     /* AT_CLKTCK */
-    AX(11, (uint64_t)getuid());      /* AT_UID */
-    AX(12, (uint64_t)geteuid());     /* AT_EUID */
-    AX(13, (uint64_t)getgid());      /* AT_GID */
-    AX(14, (uint64_t)getegid());     /* AT_EGID */
+    AX(11, (uint64_t)hook_getuid());      /* AT_UID */
+    AX(12, (uint64_t)hook_geteuid());     /* AT_EUID */
+    AX(13, (uint64_t)hook_getgid());      /* AT_GID */
+    AX(14, (uint64_t)hook_getegid());     /* AT_EGID */
     AX(23, 0);                       /* AT_SECURE */
     AX(25, aux_random);              /* AT_RANDOM */
     AX(31, guest_argv[0]);           /* AT_EXECFN */
