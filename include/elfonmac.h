@@ -133,6 +133,7 @@ long hook_get_robust_list(int tid, void **head, size_t *len);
 long hook_getpid(void);
 long hook_getppid(void);
 long hook_gettid(void);
+int eom_allocate_guest_tid(void);
 long hook_setuid(unsigned uid);
 long hook_setgid(unsigned gid);
 long hook_setreuid(unsigned ruid, unsigned euid);

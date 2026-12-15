@@ -631,8 +631,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     ssize_t r = writev((int)a0, (const struct iovec *)a1, (int)a2);
     return r < 0 ? -5 : r;
   }
-  case 13: return 0;                                  /* rt_sigprocmask */
-  case 14: return 0;                                  /* rt_sigaction */
+  case 13: return hook_rt_sigaction((int)a0,(const struct linux_sigaction *)a1,(struct linux_sigaction *)a2,(size_t)a3);
+  case 14: return hook_rt_sigprocmask((int)a0,(const uint64_t *)a1,(uint64_t *)a2,(size_t)a3);
   case 35:
     return nanosleep((const struct timespec *)a0,
                             (struct timespec *)a1);    /* nanosleep */
@@ -646,11 +646,11 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 75: return hook_fdatasync((int)a0);
   case 73: return hook_flock((int)a0, (int)a1);
   case 76: return hook_truncate((const char *)a0, a1);
-  case 77: return ftruncate((int)a0, (off_t)a1);
+  case 77: return hook_ftruncate((int)a0,(int64_t)a1);
   case 81: return hook_fchdir((int)a0);
   case 96: return hook_gettimeofday((struct timeval *)a0, (void *)a1);
   case 97: return hook_getrlimit((int)a0, (struct linux_rlimit *)a1);
-  case 98: return hook_getuid();                       /* Linux x86-64 ABI */
+  case 98: return hook_getrusage((int)a0,(struct linux_rusage *)a1);
   case 99: return hook_sysinfo((void *)a0);
   case 100: return hook_times((void *)a0);
   case 79: return hook_getcwd((char *)a0, (size_t)a1); /* getcwd */
@@ -730,9 +730,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 202: return elf_futex((uint32_t *)a0, (int)a1, (uint32_t)a2,
                              (const struct timespec *)a3, (uintptr_t)a4,
                              (int)a5); /* futex */
-  case 218:
-    *(long *)(uintptr_t)guest_to_host((uint64_t)a0) = 1;
-    return 1;
+  case 218: return hook_set_tid_address((void *)(uintptr_t)guest_to_host((uint64_t)a0));
   case 273: return hook_set_robust_list((void *)a0, (size_t)a1);
   case 274: return hook_get_robust_list((int)a0, (void **)a1,
                                          (size_t *)a2);
@@ -745,9 +743,9 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
       return 0;
     }
     return -22;
-  case 60: pthread_exit((void *)(uintptr_t)a0);        /* exit desta thread */
-  case 231: os_exit((int)a0);                          /* exit_group */
-  case 72: return os_fcntl(a0, a1, a2);                /* fcntl */
+  case 60: os_exit((int)a0);                           /* exit */
+  case 231: return hook_exit_group((int)a0);            /* exit_group */
+  case 72: return hook_fcntl_cmd((int)a0,(int)a1,a2);                /* fcntl */
 
   /* Linux ABI calls without a safe Darwin equivalent: deliberate ENOSYS. */
   case 15: /* rt_sigreturn */ return hook_syscall_enosys();
@@ -828,7 +826,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 197: /* removexattr */ return hook_syscall_enosys();
   case 198: /* lremovexattr */ return hook_syscall_enosys();
   case 199: /* fremovexattr */ return hook_syscall_enosys();
-  case 200: /* tkill */ return hook_syscall_enosys();
+  case 200: return hook_tkill((int)a0,(int)a1);
   case 201: return hook_time((long *)a0);
   case 203: /* sched_setaffinity */ return hook_syscall_enosys();
   case 205: /* set_thread_area */ return hook_syscall_enosys();
@@ -856,7 +854,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 230: /* clock_nanosleep */ return hook_syscall_enosys();
   case 232: /* epoll_wait */ return hook_syscall_enosys();
   case 233: /* epoll_ctl */ return hook_syscall_enosys();
-  case 234: /* tgkill */ return hook_syscall_enosys();
+  case 234: return hook_tgkill((int)a0,(int)a1,(int)a2);
   case 235: /* utimes */ return hook_syscall_enosys();
   case 236: /* vserver */ return hook_syscall_enosys();
   case 237: /* mbind */ return hook_syscall_enosys();

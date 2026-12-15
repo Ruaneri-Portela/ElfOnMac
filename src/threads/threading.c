@@ -19,9 +19,16 @@ typedef struct waiter {
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static waiter_t *waiters;
 
-void elf_threading_init(void) {
-  /* Static initialization is thread-safe and needs no reset. */
+static pthread_once_t queue_once=PTHREAD_ONCE_INIT;
+static void queue_prepare(void){pthread_mutex_lock(&queue_lock);}
+static void queue_parent(void){pthread_mutex_unlock(&queue_lock);}
+static void queue_child(void){
+  /* Only the forking thread survives. Never traverse parent waiters. */
+  waiters=NULL;
+  pthread_mutex_unlock(&queue_lock);
 }
+static void queue_setup(void){pthread_atfork(queue_prepare,queue_parent,queue_child);}
+void elf_threading_init(void){pthread_once(&queue_once,queue_setup);}
 
 static int valid_time(const struct timespec *t) {
   return t->tv_sec >= 0 && t->tv_nsec >= 0 && t->tv_nsec < 1000000000L;
@@ -113,6 +120,7 @@ static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
 
 int elf_futex(uint32_t *uaddr, int op, uint32_t val,
               const struct timespec *timeout, uintptr_t val2, int bitset) {
+  elf_threading_init();
   if (!uaddr)
     return -14;
   if ((uintptr_t)uaddr & 3)

@@ -396,3 +396,5 @@ to hang a host.
 `execve` resolves Linux ELF targets and bounded `#!` interpreter chains in the guest namespace, preserves root/binds and passes the requested argument/environment vectors. Host loader controls (`EOM_*`, `ELFONMAC_*`, `DYLD_*`) are inherited from the host instead of accepting guest overrides. Unsupported native targets return ENOEXEC. Legacy native dump/traceroute helpers at initial launch are opt-in with `EOM_NATIVE_HELPERS=1` outside a root/bind setup. Standalone BusyBox applet fallback is limited to missing paths.
 
 Process status and signals are translated between Linux and Darwin, including wait4 flags, exit/stop status and pending signal masks. Unsupported Linux real-time signals are rejected, not aliased to unrelated Darwin signals.
+
+Both guest architectures now use the same in-process futex queue (WAIT/WAKE, bitset and requeue). Fork resets the child's inherited waiters. `set_tid_address` records a 32-bit clear-on-exit address, and `exit_group` terminates the process. Process-shared futexes across different processes and full signal interruption are not implemented; Intel's JIT TLS/trampoline isolation is still incomplete.

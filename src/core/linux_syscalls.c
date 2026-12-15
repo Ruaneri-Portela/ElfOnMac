@@ -8,6 +8,7 @@
 #include "guest_limits.h"
 #include "guest_exec.h"
 #include "guest_process.h"
+#include "threading.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -944,10 +945,13 @@ static int mac_to_linux_open_flags(int f) {
  * ============================================================ */
 long hook_exit_group(int code) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  exit(code);
-  return code;
+  _exit(code); /* exit_group terminates all host threads, not just caller */
 }
-long hook_set_tid_address(void *tidptr) { (void)tidptr; return getpid(); }
+extern __thread int *g_clear_child_tid;
+long hook_set_tid_address(void *tidptr) {
+  g_clear_child_tid=tidptr;
+  return hook_gettid();
+}
 long hook_set_robust_list(void *head, size_t len) { (void)head; (void)len; return 0; }
 long hook_get_robust_list(int tid, void **head, size_t *len) {
   (void)tid; (void)head; (void)len;
@@ -1107,49 +1111,12 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
   size_t bytes = ((size_t)n + 7) / 8;
   return (long)(bytes < cpusetsize ? bytes : cpusetsize);
 }
-/* Primitivas de espera/acordar do Darwin (libsystem_platform). */
-extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value,
-                        uint64_t timeout);
-extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
-#define UL_COMPARE_AND_WAIT 1
-
-long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
-                int val3) {
-  (void)uaddr2;
-  (void)val3;
-  int cmd = op & 0x7f;
-  if (elf_debug()) {
-    int cur = 0;
-    if (uaddr) memcpy(&cur, uaddr, sizeof(cur));
-    fprintf(stderr, "[DBG] futex(op=%x,val=%d,cur=%d)\n", op, val, cur);
-  }
-  if (cmd == 0 || cmd == 9 /* WAIT / WAIT_BITSET */) {
-    uint64_t tus = 0; /* 0 = sem timeout */
-    if (timeout) {
-      const struct timespec *ts = (const struct timespec *)timeout;
-      if (cmd == 9 && !(op & 256 /* CLOCK_REALTIME */)) {
-        /* WAIT_BITSET usa tempo absoluto: aproxima com o relogio monotono */
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long d = (long long)(ts->tv_sec - now.tv_sec) * 1000000LL +
-                      (ts->tv_nsec - now.tv_nsec) / 1000;
-        tus = d > 0 ? (uint64_t)d : 1;
-      } else {
-        tus = (uint64_t)ts->tv_sec * 1000000ULL + (uint64_t)(ts->tv_nsec / 1000);
-      }
-    }
-    int r = __ulock_wait(UL_COMPARE_AND_WAIT, uaddr, (uint32_t)val, tus);
-    if (r == 0) return 0;
-    errno = -r;
-    return -to_linux_errno(-r);
-  }
-  if (cmd == 1 || cmd == 3 /* WAKE / WAKE_BITSET */) {
-    int n = __ulock_wake(UL_COMPARE_AND_WAIT, uaddr, 0);
-    return n < 0 ? 0 : n;
-  }
-  if (cmd == 2 || cmd == 4 /* FD / FS */)
-    return 0;
-  return fail(38); /* ENOSYS para ops nao emuladas */
+/* Use one futex backend for both guest ISAs and CHILD_CLEARTID. The
+ * backend supports wait/wake, bitsets and requeue within this process.
+ * Cross-process shared futexes are not implemented. */
+long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  return elf_futex(uaddr,op,(uint32_t)val,timeout,(uintptr_t)uaddr2,val3);
 }
 /* Traducao de numeros de sinal Linux<->macOS (definida junto ao bridge). */
 static int lin_to_mac_sig(int sig);
@@ -1650,12 +1617,17 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
 
 static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (sig < 0 || sig > 64) return;
+#if defined(__aarch64__) || defined(__arm64__)
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc);
+#else
+  eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rip);
+#endif
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
   if(lsig<=0 || lsig>=65)return;
   eom_sigslot_t s = g_sigslots[lsig];
+#if defined(__aarch64__) || defined(__arm64__)
   if (getenv("EOM_DEBUG_X18")) {
     static int seen;
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -1729,6 +1701,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
                 (unsigned long long)uc->uc_mcontext->__ss.__lr);
     }
   }
+#endif
   if (eom_recover_junk_tp_fault(sig, info, (ucontext_t *)uctx)) {
     eom_resume_guest(uctx);
     return;
@@ -1765,8 +1738,11 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     (void)wr;
     {
       uintptr_t pc_off = 0;
-      const char *pc_module =
-          eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__pc, &pc_off);
+#if defined(__aarch64__) || defined(__arm64__)
+      const char *pc_module=eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__pc,&pc_off);
+#else
+      const char *pc_module=eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__rip,&pc_off);
+#endif
       if (pc_module) {
         p = b;
         memcpy(p, "BRIDGE pc in ", 13); p += 13;
@@ -2294,6 +2270,9 @@ __thread int g_in_guest_thread;
 __thread int *g_clear_child_tid;
 __thread int g_guest_tid; /* 0 on the main guest thread (tid == pid) */
 static int g_next_guest_tid;
+int eom_allocate_guest_tid(void) {
+  return __sync_add_and_fetch(&g_next_guest_tid,1)+1000000;
+}
 
 /* Guest tid -> host pthread registry (for tkill/tgkill translation). */
 #define EOM_MAX_GUEST_THREADS 1024
@@ -2302,7 +2281,7 @@ static struct {
   pthread_t th;
 } g_guest_threads[EOM_MAX_GUEST_THREADS];
 static pthread_mutex_t g_guest_threads_lock = PTHREAD_MUTEX_INITIALIZER;
-static void eom_register_guest_tid(int tid, pthread_t th) {
+void eom_register_guest_tid(int tid, pthread_t th) {
   pthread_mutex_lock(&g_guest_threads_lock);
   for (int i = 0; i < EOM_MAX_GUEST_THREADS; i++) {
     if (!g_guest_threads[i].tid || g_guest_threads[i].tid == tid) {
@@ -2375,7 +2354,7 @@ static void *thread_starter(void *arg) {
   g_guest_tid = t.tid;
   eom_register_guest_tid(t.tid, pthread_self());
   if ((t.flags & EOM_CLONE_CHILD_SETTID) && t.ctid)
-    *t.ctid = t.tid;
+    __atomic_store_n(t.ctid,t.tid,__ATOMIC_RELEASE);
   if (t.flags & EOM_CLONE_CHILD_CLEARTID)
     g_clear_child_tid = t.ctid;
   if (getenv("ELFONMAC_DEBUG")) {
@@ -2409,6 +2388,9 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
     /* CLONE_VM|CLONE_THREAD: real guest thread on its own host pthread,
      * with the guest stack, guest TLS and svc-time registers. */
     if (!stack || !(frame || cur_save_frame())) return fail(22);
+    if ((flags & EOM_CLONE_PARENT_SETTID) && !ptid) return fail(14);
+    if ((flags & (EOM_CLONE_CHILD_SETTID|EOM_CLONE_CHILD_CLEARTID)) && !ctid)
+      return fail(14);
     if (eom_thread_reserve()) return RET(-1);
     thread_start_t *t = calloc(1, sizeof(*t));
     if (!t) { eom_thread_refund(); return fail(12); }
@@ -2416,7 +2398,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
     t->tls = (flags & EOM_CLONE_SETTLS) ? tls : 0;
     t->ctid = ctid;
     t->flags = flags;
-    t->tid = __sync_add_and_fetch(&g_next_guest_tid, 1) + 1000000;
+    t->tid = eom_allocate_guest_tid();
     /* register state at the svc: saved by the trampoline */
     {
       uint64_t *sa = frame ? (uint64_t *)frame : cur_save_frame();
@@ -2436,7 +2418,8 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
               flags, stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
     if (e) { free(t); eom_thread_refund(); return fail(11); }
     pthread_detach(th);
-    if ((flags & EOM_CLONE_PARENT_SETTID) && ptid) *ptid = child_tid;
+    if ((flags & EOM_CLONE_PARENT_SETTID) && ptid)
+      __atomic_store_n(ptid,child_tid,__ATOMIC_RELEASE);
     return child_tid;
   }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();

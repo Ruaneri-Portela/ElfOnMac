@@ -10,6 +10,7 @@
 #include "elfonmac.h"
 #include "guest_vm.h"
 #include "guest_limits.h"
+#include "threading.h"
 #include <pthread.h>
 #include "linuxfs.h"
 #include <errno.h>
@@ -470,15 +471,14 @@ extern __thread int g_in_guest_thread;
 extern __thread int *g_clear_child_tid;
 extern __thread int g_guest_tid;
 extern void eom_unregister_guest_tid(int tid);
-extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 void os_exit(int code) {
   if (g_in_guest_thread) {
     /* Thread exit (exit syscall, not exit_group): CLONE_CHILD_CLEARTID
      * semantics -- clear the tid word and wake any futex waiter (join). */
     if (g_clear_child_tid) {
-      *g_clear_child_tid = 0;
-      __sync_synchronize();
-      __ulock_wake(1 /* UL_COMPARE_AND_WAIT */, g_clear_child_tid, 0);
+      __atomic_store_n(g_clear_child_tid,0,__ATOMIC_RELEASE);
+      elf_futex((uint32_t *)g_clear_child_tid,FUTEX_WAKE,1,NULL,0,0);
+      g_clear_child_tid=NULL;
     }
     eom_unregister_guest_tid(g_guest_tid);
     pthread_exit((void *)(long)code);

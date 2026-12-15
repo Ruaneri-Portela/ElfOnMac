@@ -5,6 +5,8 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static uint32_t mux, cond;
 static int shared;
@@ -92,6 +94,25 @@ int main(void) {
                    1, NULL, 0, 0) == -22);
   assert(elf_futex(words + 1, FUTEX_WAKE_PRIVATE, 1, NULL, 0, 0) == 1);
   assert(pthread_join(threads[0], NULL) == 0);
+  /* Fork while a waiter exists; child queue must be empty, parent intact. */
+  assert(pthread_create(&threads[0],NULL,futex_waiter,words)==0);
+  moved=0;
+  for(int i=0;i<2000&&!moved;i++){
+    moved=elf_futex(words,FUTEX_CMP_REQUEUE|FUTEX_WAIT_PRIVATE,0,
+                    (const struct timespec *)(uintptr_t)1,(uintptr_t)(words+1),0);
+    if(!moved)pause_briefly();
+  }
+  assert(moved==1);
+  pid_t child=fork();
+  assert(child>=0);
+  if(!child){
+    alarm(3);
+    _exit(elf_futex(words+1,FUTEX_WAKE_PRIVATE,1,NULL,0,0)==0?0:1);
+  }
+  int status;
+  assert(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+  assert(elf_futex(words+1,FUTEX_WAKE_PRIVATE,1,NULL,0,0)==1);
+  assert(!pthread_join(threads[0],NULL));
   puts("threading regression tests passed");
   return 0;
 }
