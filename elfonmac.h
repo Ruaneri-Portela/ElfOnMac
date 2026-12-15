@@ -271,6 +271,7 @@ long hook_chroot(const char *path);
 extern const char *g_chroot_dir;
 extern int g_prefer_low_mmap;
 const char *map_guest_path(const char *path, char *tmp, size_t n);
+const char *map_guest_path_at(int dirfd, const char *path, int follow_final, char *tmp, size_t n);
 extern void *jit_region_external;
 extern size_t jit_region_external_size;
 long hook_fchdir(int fd);

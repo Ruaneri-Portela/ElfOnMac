@@ -508,7 +508,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 3:  return os_close(a0);                        /* close */
   case 4:  return os_stat(a0, a1);                     /* stat */
   case 5:  return os_fstat(a0, a1);                    /* fstat */
-  case 6:  return os_stat(a0, a1);                     /* lstat (aprox.) */
+  case 6:  return os_fstatat(-100, a0, a1, 0x100);     /* lstat */
   case 8:  return os_lseek(a0, a1, a2);                /* lseek */
   case 9:  return (long)os_mmap(a0, a1, a2, a3, a4, a5); /* mmap */
   case 10: return os_mprotect(a0, a1, a2);             /* mprotect */
@@ -664,18 +664,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
         os_exit(0);
       }
     }
-    if (!g_loader_path || !g_guest_elf)
-      return -38;
-    char *nargv[128];
-    int n = 0;
-    nargv[n++] = (char *)g_loader_path;
-    nargv[n++] = (char *)g_guest_elf;
-    char **ga = (char **)a1;
-    for (int i = 0; i < 120 && ga[i]; i++)
-      nargv[n++] = ga[i];
-    nargv[n] = NULL;
-    execv(g_loader_path, nargv);
-    return -2;
+    return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
   }
   case 62: /* kill: ignorar sinais de job control do convidado */
     if ((int)a1 == 20 || (int)a1 == 21 || (int)a1 == 22)
@@ -707,8 +696,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                               (const char *)a1, 0);
   case 87: return hook_unlinkat(-100, (const char *)a0, 0);
   case 88: return hook_symlinkat((const char *)a0, -100, (const char *)a1);
-  case 89: return lfs_readlink((const char *)a0, (char *)a1,
-                                (size_t)a2); /* readlink */
+  case 89: return hook_readlinkat(-100, (const char *)a0, (char *)a1,
+                                   (size_t)a2);
   case 90: return hook_fchmodat(-100, (const char *)a0, (int)a1, 0);
   case 91: return hook_fchmod((int)a0, (int)a1);
   case 92: return hook_fchownat(-100, (const char *)a0, (int)a1,
@@ -924,9 +913,9 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 264: /* renameat */ return hook_syscall_enosys();
   case 265: /* linkat */ return hook_syscall_enosys();
   case 266: /* symlinkat */ return hook_syscall_enosys();
-  case 267: /* readlinkat */ return hook_syscall_enosys();
+  case 267: return hook_readlinkat((int)a0, (const char *)a1, (char *)a2, (size_t)a3);
   case 268: /* fchmodat */ return hook_syscall_enosys();
-  case 269: /* faccessat */ return hook_syscall_enosys();
+  case 269: return hook_faccessat((int)a0, (const char *)a1, (int)a2, 0);
   case 270: /* pselect6 */ return hook_syscall_enosys();
   case 271: /* ppoll */ return hook_syscall_enosys();
   case 272: /* unshare */ return hook_syscall_enosys();

@@ -13,6 +13,7 @@
 #include "linuxfs.h"
 #include "elf/dynload.h"
 #include "nethelper.h"
+#include "guest_paths.h"
 
 static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
   return v >= lo + (uint64_t)bias ? v - (uint64_t)bias : v;
@@ -748,20 +749,47 @@ int main(int argc, const char **argv) {
     if (realpath(argv[0], real)) g_loader_abs = strdup(real);
     else g_loader_abs = argv[0];
   }
-  if (argc > 3 && !strcmp(argv[1], "--root")) {
-    char real[1024];
-    g_chroot_dir = strdup(realpath(argv[2], real) ? real : argv[2]);
-    argv += 2;
-    argc -= 2;
-  }
-  /* --exec ELF ARGV0...: entrada de um execve real (sem deslocar argv[0]) */
+  /* Parse repeatable root and bind options before the guest arguments. */
   int exec_mode = 0;
-  if (argc > 3 && !strcmp(argv[1], "--exec")) {
-    exec_mode = 1;
-    g_guest_elf = argv[2];
-    argv += 2;
-    argc -= 2;
+  while (argc > 1) {
+    const char *opt = argv[1];
+    if (!strcmp(opt, "--")) { argv++; argc--; break; }
+    if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot")) {
+      if (argc < 3 || g_chroot_dir) {
+        fprintf(stderr, "[-] --root requires one directory\n");
+        return 1;
+      }
+      char *real = realpath(argv[2], NULL);
+      struct stat st;
+      if (!real || stat(real, &st) || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "[-] invalid root directory: %s\n", argv[2]);
+        free(real);
+        return 1;
+      }
+      g_chroot_dir = real;
+      argv += 2; argc -= 2;
+    } else if (!strcmp(opt, "--bind") || !strncmp(opt, "--bind=", 7)) {
+      int inline_spec = opt[6] == '=';
+      if ((!inline_spec && argc < 3) ||
+          eom_bind_add(inline_spec ? opt + 7 : argv[2])) {
+        perror("--bind HOST:GUEST");
+        return 1;
+      }
+      int count = inline_spec ? 1 : 2;
+      argv += count; argc -= count;
+    } else if (!strcmp(opt, "--exec")) {
+      if (argc < 4) return 1;
+      exec_mode = 1;
+      g_guest_elf = argv[2];
+      argv += 2; argc -= 2;
+      break;
+    } else if (opt[0] == '-') {
+      fprintf(stderr, "[-] unknown loader option: %s\n", opt);
+      return 1;
+    } else break;
   }
+  if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
+    die("chdir root");
   /* Nao alterar o grupo de processo do terminal: isso faz o zsh suspender
    * o loader quando o shell convidado manipula o foreground. */
   elfonmac_verbose = getenv("ELFONMAC_VERBOSE") != NULL;
@@ -802,17 +830,18 @@ int main(int argc, const char **argv) {
     }
   }
   if (argc < 2) {
-    fprintf(stderr, "usage: %s <linux.elf> [args...]\n", argv[0]);
+    fprintf(stderr, "usage: %s [--root DIR] [--bind HOST:GUEST] <linux.elf> [args...]\n", loader_path_saved);
     return 1;
   }
 
   page_size = (uint64_t)sysconf(_SC_PAGESIZE);
 
   /* Com chroot, o ELF do convidado e um caminho dentro da raiz. */
-  char elf_host_path[1024];
+  char elf_host_path[EOM_PATH_CAP];
   const char *elf_path = g_guest_elf ? g_guest_elf : argv[1];
-  if (g_chroot_dir && g_chroot_dir[0] && elf_path[0] == '/')
+  if (g_chroot_dir || eom_bind_count())
     elf_path = map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
+  if (!elf_path) die("resolve ELF path");
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[DBG] elf_path='%s'\n", elf_path);
   int fd = open(elf_path, O_RDONLY);
@@ -823,7 +852,7 @@ int main(int argc, const char **argv) {
   unsigned char magic[4];
   if (pread(fd, magic, 4, 0) != 4 || memcmp(magic, ELFMAG, SELFMAG) != 0) {
     close(fd);
-    execv(argv[1], (char *const *)&argv[1]);
+    execv(elf_path, (char *const *)&argv[1]);
     perror("execv");
     return 127;
   }
@@ -1047,14 +1076,9 @@ int main(int argc, const char **argv) {
   int64_t interp_bias = 0;
   uint64_t interp_entry = 0;
   if (interp_path && eh.e_machine == EM_AARCH64) {
-    char ipath[1024];
-    const char *root = (g_chroot_dir && g_chroot_dir[0]) ? g_chroot_dir : "";
-    if (snprintf(ipath, sizeof(ipath), "%s%s", root, interp_path) >=
-        (int)sizeof(ipath)) {
-      fprintf(stderr, "[-] ELF interpreter path too long\n");
-      return 1;
-    }
-    int ifd = open(ipath, O_RDONLY);
+    char ipath[EOM_PATH_CAP];
+    const char *interp_host = map_guest_path(interp_path, ipath, sizeof(ipath));
+    int ifd = interp_host ? open(interp_host, O_RDONLY) : -1;
     if (ifd < 0) {
       perror(ipath);
       return 1;

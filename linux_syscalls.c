@@ -3,6 +3,7 @@
 #include "elf.h"
 #include "linuxfs.h"
 #include "host_compat.h"
+#include "guest_paths.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -87,86 +88,14 @@ const char *g_chroot_dir;
 const char *g_loader_abs;
 int g_prefer_low_mmap;
 
-/* Resolve um caminho absoluto do convidado dentro da raiz do chroot,
- * seguindo symlinks como o kernel faria: um symlink ABSOLUTO aponta para
- * dentro do chroot, nao para a raiz do host. */
-static int resolve_in_root(const char *path, char *out, size_t n) {
-  char pend[1024];
-  snprintf(pend, sizeof(pend), "%s", path);
-  char cur[1024];
-  snprintf(cur, sizeof(cur), "%s", g_chroot_dir);
-  int links = 0;
-  while (pend[0]) {
-    char *slash = strchr(pend, '/');
-    char comp[256];
-    char rest[1024];
-    if (slash) {
-      size_t cl = (size_t)(slash - pend);
-      if (cl >= sizeof(comp)) return -1;
-      memcpy(comp, pend, cl);
-      comp[cl] = 0;
-      snprintf(rest, sizeof(rest), "%s", slash + 1);
-    } else {
-      snprintf(comp, sizeof(comp), "%s", pend);
-      rest[0] = 0;
-    }
-    snprintf(pend, sizeof(pend), "%s", rest);
-    if (!comp[0] || !strcmp(comp, "."))
-      continue;
-    if (!strcmp(comp, "..")) {
-      char *q = strrchr(cur, '/');
-      if (q && (size_t)(q - cur) > strlen(g_chroot_dir))
-        *q = 0;
-      continue;
-    }
-    char cand[1200];
-    snprintf(cand, sizeof(cand), "%s/%s", cur, comp);
-    if (getenv("ELFONMAC_RESDBG"))
-      fprintf(stderr, "[RES] pend='%s' cur='%s' comp='%s'\n", pend, cur, comp);
-    struct stat st;
-    if (lstat(cand, &st) == 0 && S_ISLNK(st.st_mode)) {
-      if (++links > 40) return -1;
-      char tgt[1024];
-      ssize_t tl = readlink(cand, tgt, sizeof(tgt) - 1);
-      if (tl <= 0) return -1;
-      tgt[tl] = 0;
-      char novo[1024];
-      if (tgt[0] == '/') {
-        /* symlink absoluto: recomeca na raiz do chroot */
-        snprintf(cur, sizeof(cur), "%s", g_chroot_dir);
-        snprintf(novo, sizeof(novo), "%s%s%s", tgt + 1,
-                 pend[0] ? "/" : "", pend);
-      } else {
-        snprintf(novo, sizeof(novo), "%s%s%s", tgt,
-                 pend[0] ? "/" : "", pend);
-      }
-      snprintf(pend, sizeof(pend), "%s", novo);
-      continue;
-    }
-    snprintf(cur, sizeof(cur), "%s", cand);
-  }
-  snprintf(out, n, "%s", cur);
-  return 0;
+const char *map_guest_path_at(int dirfd, const char *path, int follow_final,
+                              char *tmp, size_t n) {
+  if (eom_path_map(g_chroot_dir, g_proc_root, dirfd, path, follow_final, tmp, n))
+    return NULL;
+  return tmp;
 }
-
-/* Mapeia caminhos do convidado para o filesystem do host:
- *  - /proc vai para o diretorio temporario real (opendir/chdir/stat);
- *  - com chroot ativo, caminhos absolutos resolvem dentro da raiz.
- * E preciso antes de qualquer lfs_* e de qualquer syscall de caminho. */
 const char *map_guest_path(const char *path, char *tmp, size_t n) {
-  if (!path) return path;
-  if (g_proc_root[0] &&
-      (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0)) {
-    snprintf(tmp, n, "%s%s", g_proc_root, path + 5);
-    return tmp;
-  }
-  if (g_chroot_dir && g_chroot_dir[0] && path[0] == '/') {
-    if (resolve_in_root(path, tmp, n) == 0)
-      return tmp;
-    snprintf(tmp, n, "%s%s", g_chroot_dir, path);
-    return tmp;
-  }
-  return path;
+  return map_guest_path_at(-100, path, 1, tmp, n);
 }
 
 void init_proc_fs(void) {
@@ -1250,6 +1179,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   {
     char mapped[1024];
     const char *host = map_guest_path(path, mapped, sizeof(mapped));
+    if (!host) return RET(-1);
     if (getenv("EOM_DEBUG_EXEC"))
       fprintf(stderr, "[EXECDBG] execve path=%s host=%s access=%d pid=%d\n",
               path, host, access(host, X_OK), getpid());
@@ -1259,15 +1189,20 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
       /* Stack array, no malloc: we may be in a fork() child of a
        * multithreaded guest process, where malloc locks can be held by
        * threads that do not exist in the child. */
-      char *av[4016];
+      char *av[4016 + 2 * EOM_MAX_BINDS];
       int k = 0;
       av[k++] = (char *)(g_loader_abs ? g_loader_abs : g_loader_path);
       if (g_chroot_dir && g_chroot_dir[0]) {
         av[k++] = "--root";
         av[k++] = (char *)g_chroot_dir;
       }
+      for (size_t i = 0; i < eom_bind_count(); i++) {
+        av[k++] = "--bind";
+        av[k++] = (char *)eom_bind_spec(i);
+      }
       av[k++] = "--exec";
       av[k++] = (char *)path;
+      if (!n) av[k++] = (char *)path;
       for (int i = 0; i < n; i++) av[k++] = (char *)argv[i];
       av[k] = NULL;
       execv(av[0], av);
@@ -1869,25 +1804,33 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
    * parser de mtab/proc do BusyBox usa stdio normal, sem código especial.
    * O mapeamento vem antes do lfs para que opendir/chdir vejam o mesmo
    * conjunto de arquivos. */
-  char mapped[512];
+  char mapped[EOM_PATH_CAP];
+  if (!path) return fail(14);
   int was_proc = path && (strcmp(path, "/proc") == 0 ||
                           strncmp(path, "/proc/", 6) == 0);
-  path = map_guest_path(path, mapped, sizeof(mapped));
+  /* Virtual files see the original guest name. */
+  if (!was_proc) {
+    int vfd = lfs_open(path, flags);
+    if (vfd >= 0) return vfd;
+  }
+  const char *original = path;
+  path = map_guest_path_at(dirfd, path, !(flags & LINUX_O_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   /* /proc/self/exe e um "magic link" no Linux: abrir com O_NOFOLLOW
    * funciona la; como aqui e um symlink normal, removemos o bit. */
   if (was_proc) flags &= ~0x20000; /* O_NOFOLLOW */
   /* /proc/self/exe (magic link): abre o ELF real no host. */
   if (was_proc && g_guest_elf && path &&
-      (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/thread-self/exe") ||
-       (path[6] >= '0' && path[6] <= '9' && strstr(path, "/exe") &&
-        strstr(path, "/exe")[4] == 0))) {
+      (!strcmp(original, "/proc/self/exe") || !strcmp(original, "/proc/thread-self/exe") ||
+       (!strncmp(original, "/proc/", 6) && original[6] >= '0' &&
+        original[6] <= '9' && strstr(original, "/exe") &&
+        strstr(original, "/exe")[4] == 0))) {
     char hostelf[1024];
     const char *hp = map_guest_path(g_guest_elf, hostelf, sizeof(hostelf));
+    if (!hp) return RET(-1);
     int mfl = linux_to_mac_open_flags(flags & ~0x20000);
     return RET(openat(AT_FDCWD, hp, mfl, (mode_t)mode));
   }
-  int vfd = lfs_open(path, flags);
-  if (vfd >= 0) return vfd;
   int mflags = linux_to_mac_open_flags(flags);
   long r = RET(openat(mac_dirfd(dirfd), path, mflags, (mode_t)mode));
   if (elf_debug())
@@ -1901,7 +1844,7 @@ long hook_openat(int dirfd, const char *path, int flags, int mode) {
   return r;
 }
 long hook_creat(const char *path, int mode) {
-  return RET(creat(path, (mode_t)mode));
+  return hook_openat(-100, path, LINUX_O_CREAT | LINUX_O_TRUNC | 1, mode);
 }
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd >= LFS_FD_BASE) return lfs_read(fd, buf, n);
@@ -2347,20 +2290,24 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
 }
 long hook_faccessat(int dirfd, const char *path, int mode, int flags) {
   int mflags = 0;
-  char mapped[512];
+  char mapped[EOM_PATH_CAP];
   if (flags & LINUX_AT_SYMLINK_NOFOLLOW) mflags |= AT_SYMLINK_NOFOLLOW;
   if (flags & LINUX_AT_EACCESS) mflags |= AT_EACCESS;
-  path = map_guest_path(path, mapped, sizeof(mapped));
+  path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   return RET(faccessat(mac_dirfd(dirfd), path, mode, mflags));
 }
 long hook_chdir(const char *path) {
-  char mapped[512];
-  return RET(chdir(map_guest_path(path, mapped, sizeof(mapped))));
+  char mapped[EOM_PATH_CAP];
+  const char *host = map_guest_path(path, mapped, sizeof(mapped));
+  return host ? RET(chdir(host)) : RET(-1);
 }
 long hook_chroot(const char *path) {
-  char mapped[512];
+  char mapped[EOM_PATH_CAP];
   char real[PATH_MAX];
+  if (eom_bind_count()) return fail(16); /* do not silently remap existing binds */
   const char *p = map_guest_path(path, mapped, sizeof(mapped));
+  if (!p) return RET(-1);
   if (!realpath(p, real)) return fail(2); /* ENOENT */
   struct stat st;
   if (stat(real, &st) < 0) return fail(2);
@@ -2379,69 +2326,64 @@ long hook_lseek(int fd, long offset, int whence) {
   return r;
 }
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
-  char mapped[512];
-  path = map_guest_path(path, mapped, sizeof(mapped));
-  if (lfs_readlink(path, buf, bufsiz) >= 0) return 0;
+  char mapped[EOM_PATH_CAP];
+  if (!path) return fail(14);
+  long v = lfs_readlink(path, buf, bufsiz);
+  if (v >= 0) return v;
+  path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   return RET(readlinkat(mac_dirfd(dirfd), path, buf, bufsiz));
 }
 long hook_getcwd(char *buf, size_t size) {
-  long r = RET(getcwd(buf, size));
-  if (r < 0) return r;
-  if (g_chroot_dir && g_chroot_dir[0]) {
-    size_t n = strlen(g_chroot_dir);
-    if (!strncmp(buf, g_chroot_dir, n) &&
-        (buf[n] == 0 || buf[n] == '/')) {
-      char rest[512];
-      snprintf(rest, sizeof(rest), "%s", buf + n);
-      snprintf(buf, size, "/%s", rest[0] == '/' ? rest + 1 : rest);
-    }
-  }
-  if (g_proc_root[0]) {
-    size_t n = strlen(g_proc_root);
-    if (!strncmp(buf, g_proc_root, n) &&
-        (buf[n] == 0 || buf[n] == '/')) {
-      char rest[512];
-      snprintf(rest, sizeof(rest), "%s", buf + n);
-      snprintf(buf, size, "/proc%s", rest);
-    }
-  }
-  return r;
+  if (!buf) return fail(14);
+  char host[EOM_PATH_CAP];
+  if (!getcwd(host, sizeof(host))) return RET(-1);
+  if (eom_path_reverse(g_chroot_dir, g_proc_root, host, buf, size)) return RET(-1);
+  return strlen(buf) + 1;
 }
 long hook_mkdirat(int dirfd, const char *path, int mode) {
-  char mapped[512];
-  path = map_guest_path(path, mapped, sizeof(mapped));
+  char mapped[EOM_PATH_CAP];
+  path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   return RET(mkdirat(mac_dirfd(dirfd), path, (mode_t)mode));
 }
 long hook_unlinkat(int dirfd, const char *path, int flags) {
   int mflags = (flags & LINUX_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
-  char mapped[512];
-  path = map_guest_path(path, mapped, sizeof(mapped));
+  char mapped[EOM_PATH_CAP];
+  path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   return RET(unlinkat(mac_dirfd(dirfd), path, mflags));
 }
 long hook_renameat(int olddir, const char *oldpath, int newdir,
                    const char *newpath) {
-  char m1[512], m2[512];
-  oldpath = map_guest_path(oldpath, m1, sizeof(m1));
-  newpath = map_guest_path(newpath, m2, sizeof(m2));
+  char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
+  oldpath = map_guest_path_at(olddir, oldpath, 0, m1, sizeof(m1));
+  if (!oldpath) return RET(-1);
+  newpath = map_guest_path_at(newdir, newpath, 0, m2, sizeof(m2));
+  if (!newpath) return RET(-1);
   return RET(renameat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath));
 }
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
-  char mapped[512];
-  linkpath = map_guest_path(linkpath, mapped, sizeof(mapped));
+  char mapped[EOM_PATH_CAP];
+  linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));
+  if (!linkpath) return RET(-1);
   return RET(symlinkat(target, mac_dirfd(dirfd), linkpath));
 }
 long hook_linkat(int olddir, const char *oldpath, int newdir,
                  const char *newpath, int flags) {
-  char m1[512], m2[512];
-  oldpath = map_guest_path(oldpath, m1, sizeof(m1));
-  newpath = map_guest_path(newpath, m2, sizeof(m2));
+  char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
+  oldpath = map_guest_path_at(olddir, oldpath, !!(flags & 0x400), m1, sizeof(m1));
+  if (!oldpath) return RET(-1);
+  newpath = map_guest_path_at(newdir, newpath, 0, m2, sizeof(m2));
+  if (!newpath) return RET(-1);
   return RET(linkat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath,
                     flags));
 }
 long hook_fchmod(int fd, int mode) { return RET(fchmod(fd, (mode_t)mode)); }
 long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
-  char mapped[512];
-  path = map_guest_path(path, mapped, sizeof(mapped));
+  char mapped[EOM_PATH_CAP];
+  path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   return RET(fchmodat(mac_dirfd(dirfd), path, (mode_t)mode, flags));
 }
 long hook_fchown(int fd, int uid, int gid) {
@@ -2471,9 +2413,11 @@ static void fill_statfs(struct linux_statfs *ls, const struct statfs *ms) {
   ls->f_frsize = ms->f_bsize;
 }
 long hook_statfs(const char *path, struct linux_statfs *buf) {
-  char mapped[512];
-  path = map_guest_path(path, mapped, sizeof(mapped));
+  char mapped[EOM_PATH_CAP];
+  if (!path) return fail(14);
   if (lfs_statfs(path, buf) == 0) return 0;
+  path = map_guest_path(path, mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   struct statfs st;
   long r = RET(statfs(path, &st));
   if (r == -1) return r;
@@ -2489,8 +2433,9 @@ long hook_fstatfs(int fd, struct linux_statfs *buf) {
 }
 long hook_utimensat(int dirfd, const char *path, const struct timespec *ts,
                     int flags) {
-  char mapped[512];
-  const char *p = path ? map_guest_path(path, mapped, sizeof(mapped)) : NULL;
+  char mapped[EOM_PATH_CAP];
+  const char *p = path ? map_guest_path_at(dirfd, path, !(flags & 0x100), mapped, sizeof(mapped)) : NULL;
+  if (path && !p) return RET(-1);
   /* O Darwin nao aceita path NULL em utimensat: usa futimens. */
   long r = p ? RET(utimensat(mac_dirfd(dirfd), p, ts, flags))
              : RET(futimens(dirfd, ts));
@@ -2560,9 +2505,11 @@ long hook_fstat(int fd, struct linux_stat *buf) {
 }
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
                      int flags) {
-  char mapped[512];
-  path = map_guest_path(path, mapped, sizeof(mapped));
+  char mapped[EOM_PATH_CAP];
+  if (!path) return fail(14);
   if (lfs_stat(path, (linux_stat_t *)buf) == 0) return 0;
+  path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   struct stat st;
   int mflags = (flags & LINUX_AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0;
   long r;
