@@ -18,6 +18,7 @@
 
 #include "elf.h"
 #include "elfonmac.h"
+#include "elf/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
 #include "opengl.h"
@@ -373,6 +374,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   long a0 = (long)r->rdi, a1 = (long)r->rsi, a2 = (long)r->rdx;
   long a3 = (long)r->r10, a4 = (long)r->r8, a5 = (long)r->r9;
   long nr = (long)r->rax;
+  eom_libc_fn libc = eom_libc_hook(nr);
+  if (libc) return libc(a0,a1,a2,a3,a4,a5);
   if (getenv("ELFONMAC_ALLDBG"))
     fprintf(stderr, "[NR] %ld a0=%ld a1=%ld a2=%ld a3=%ld a4=%ld a5=%ld rip=%llx\n",
             nr, a0, a1, a2, a3, a4, a5, (unsigned long long)r->rip);

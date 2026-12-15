@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10.0)
-project(ElfOnMac VERSION 0.2.0 LANGUAGES C)
+project(ElfOnMac VERSION 0.2.0 LANGUAGES C ASM)
 
 if(NOT APPLE)
   message(FATAL_ERROR "ElfOnMac requires a macOS target")
@@ -15,7 +15,7 @@ if(CMAKE_OSX_ARCHITECTURES)
   set(EOM_ARCH "${CMAKE_OSX_ARCHITECTURES}")
 endif()
 
-set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c netlink.c host_compat.c guest_paths.c)
+set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c netlink.c host_compat.c guest_paths.c elf/libc_stub.c elf/libc_stub_start.S elf/libc_stub_link.c)
 
 # Portabilidade: as dylibs ficam em build/lib junto do executavel.
 set(CMAKE_MACOSX_RPATH ON)

@@ -12,6 +12,7 @@
 #include "elfonmac.h"
 #include "linuxfs.h"
 #include "elf/dynload.h"
+#include "elf/libc_stub.h"
 #include "nethelper.h"
 #include "guest_paths.h"
 
@@ -777,6 +778,9 @@ int main(int argc, const char **argv) {
       }
       int count = inline_spec ? 1 : 2;
       argv += count; argc -= count;
+    } else if (!strcmp(opt, "--libc-stub") || !strcmp(opt, "--no-libc-stub")) {
+      setenv("ELFONMAC_LIBC_STUB", !strcmp(opt, "--libc-stub") ? "1" : "0", 1);
+      argv++; argc--;
     } else if (!strcmp(opt, "--exec")) {
       if (argc < 4) return 1;
       exec_mode = 1;
@@ -1075,16 +1079,17 @@ int main(int argc, const char **argv) {
     }
     interp_path = interp_name;
   }
+  int use_libc_stub = eom_libc_missing(fd, &eh, interp_path, g_guest_elf ? g_guest_elf : elf_path);
   int has_interp = 0;
   void *interp_base = NULL;
   int64_t interp_bias = 0;
   uint64_t interp_entry = 0;
-  if (interp_path && eh.e_machine == EM_AARCH64) {
+  if (interp_path && !use_libc_stub && eh.e_machine == EM_AARCH64) {
     char ipath[EOM_PATH_CAP];
     const char *interp_host = map_guest_path(interp_path, ipath, sizeof(ipath));
     int ifd = interp_host ? open(interp_host, O_RDONLY) : -1;
     if (ifd < 0) {
-      perror(ipath);
+      perror(interp_path);
       return 1;
     }
     Elf64_Ehdr ieh;
@@ -1639,7 +1644,7 @@ int main(int argc, const char **argv) {
    * Program headers carregam p_vaddr/p_paddr absolutos: o proprio glibc
    * le a sua tabela atraves de AT_PHDR, entao precisam do nosso bias.
    */
-  if (bias && eh.e_type == ET_EXEC && !has_interp) {
+  if (bias && eh.e_type == ET_EXEC && !has_interp && !use_libc_stub) {
     uint64_t *e = (uint64_t *)base;
     e[3] += (uint64_t)bias; /* e_entry */
     Elf64_Phdr *ph = (Elf64_Phdr *)((uint8_t *)base + eh.e_phoff);
@@ -1649,8 +1654,25 @@ int main(int argc, const char **argv) {
     }
   }
 
+  if (use_libc_stub) {
+    void *storage = MAP_FAILED;
+    if (arm_arena != MAP_FAILED &&
+        mprotect(arm_arena, EOM_LIBC_CODE_SIZE, PROT_READ | PROT_WRITE) == 0)
+      storage = arm_arena;
+    if (storage == MAP_FAILED)
+      storage = mmap(NULL, EOM_LIBC_CODE_SIZE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (storage == MAP_FAILED || eom_libc_prepare(storage, EOM_LIBC_CODE_SIZE) ||
+        eom_libc_relocate(fd, &eh, base, lo, hi)) {
+      fprintf(stderr, "[-] libc stub fallback failed\n");
+      return 1;
+    }
+    if (elfonmac_verbose)
+      fprintf(stderr, "[+] using built-in Linux ABI -> Darwin libc stub\n");
+  }
+
   /* Native guest ld.so owns its dependencies; these shims are x86-64 only. */
-  if (!has_interp && eh.e_machine == EM_X86_64) {
+  if (!use_libc_stub && !has_interp && eh.e_machine == EM_X86_64) {
     const char *libdir = getenv("ELFONMAC_LIB_PATH");
     if (!libdir) libdir = "/tmp/elfonmac_lib";
     for (int i = 0; i < eh.e_phnum; i++) {
@@ -1685,7 +1707,7 @@ int main(int argc, const char **argv) {
 
   /* Relocacoes R_X86_64_RELATIVE de binarios PIE/ET_DYN.
    * Com interprete, quem relocaliza e o ld.so do convidado. */
-  for (int i = 0; !has_interp && i < eh.e_phnum; i++) {
+  for (int i = 0; !use_libc_stub && !has_interp && i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
     pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
     if (ph.p_type != PT_DYNAMIC)
@@ -1840,7 +1862,8 @@ int main(int argc, const char **argv) {
     guest_mmap_used = 0;
     if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
     /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */
-    if (eh.e_type == ET_EXEC && hi - lo >= 0x123000) {
+    if (!use_libc_stub && eh.e_type == ET_EXEC && hi - lo >= 0x123000 &&
+        lo <= 0x5035bc && hi > 0x51f498 + sizeof(void *)) {
       g_applet_names = (const char *)((uint8_t *)base + (0x5035bc - lo));
       g_applet_main = (void **)((uint8_t *)base + (0x51f498 - lo));
     }
