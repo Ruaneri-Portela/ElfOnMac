@@ -151,8 +151,13 @@ size_t g_ro_ptr_count;
  * protecao temporariamente quando necessario. Retorna 1 se escreveu. */
 static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
                            int trusted_data_slot) {
+  int dbg = getenv("EOM_DEBUG_REPAIR") && expected == 0x2103788;
   uint64_t stored = 0;
   memcpy(&stored, (void *)(uintptr_t)slot, sizeof(stored));
+  if (dbg)
+    fprintf(stderr, "[REPAIR] slot=%#llx expected=%#llx stored=%#llx\n",
+            (unsigned long long)slot, (unsigned long long)expected,
+            (unsigned long long)stored);
   if (stored != expected)
     return 0;
   mach_vm_address_t region = (mach_vm_address_t)slot;
@@ -165,6 +170,12 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
       (vm_region_info_t)&region_info, &region_info_count, &region_object);
   if (region_object != MACH_PORT_NULL)
     mach_port_deallocate(mach_task_self(), region_object);
+  if (dbg)
+    fprintf(stderr,
+            "[REPAIR] kr=%d region=%#llx size=%#llx prot=%d trusted=%d\n",
+            (int)kr, (unsigned long long)region,
+            (unsigned long long)region_size, (int)region_info.protection,
+            trusted_data_slot);
   if (kr != KERN_SUCCESS || region > slot ||
       slot + sizeof(stored) > region + region_size ||
       ((region_info.protection & VM_PROT_EXECUTE) && !trusted_data_slot))
@@ -1389,8 +1400,10 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
    * de recuperar e deixa o handler do convidado tratar (ex.: ICE do GCC). */
   static uint64_t last_fault_pc;
   static unsigned pc_streak;
+  const char *capenv = getenv("EOM_PC_STREAK_CAP");
+  unsigned pc_cap = capenv ? (unsigned)strtoul(capenv, NULL, 10) : 256;
   if (pc == last_fault_pc) {
-    if (++pc_streak > 256)
+    if (pc_cap && ++pc_streak > pc_cap)
       return 0;
   } else {
     last_fault_pc = pc;
@@ -1457,6 +1470,17 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
      * sem bias. O valor chegou aqui porque o convidado o desreferenciou
      * como ponteiro, entao todas as copias estaticas dele sao candidatas
      * legitimas (tabelas repetem o mesmo ponteiro para varias entradas). */
+    if (getenv("EOM_DEBUG_REPAIR")) {
+      static int cnt_dbg;
+      if (cnt_dbg < 5 && raw_base >= 0x2000000 && raw_base < 0x2200000) {
+        size_t mm = 0;
+        for (size_t q = 0; q < g_ro_ptr_count; q++)
+          if (g_ro_ptrs[q].value == raw_base) mm++;
+        fprintf(stderr, "[RO-COUNT] raw=%#llx matches=%zu n=%zu\n",
+                (unsigned long long)raw_base, mm, g_ro_ptr_count);
+        cnt_dbg++;
+      }
+    }
     for (size_t ri = 0; ri < g_ro_ptr_count; ri++) {
       if (g_ro_ptrs[ri].value != raw_base)
         continue;
