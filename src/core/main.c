@@ -882,6 +882,18 @@ static void eom_sample_threads(void) {
           if (tv == 0x2103788 + bias) fixed++;
         }
         fprintf(stderr, "[SAMPLE-TBL] crus=%d reparados=%d\n", raw, fixed);
+        mach_vm_address_t ra = 0x2103788;
+        mach_vm_size_t rs = 0;
+        vm_region_basic_info_data_64_t ri;
+        mach_port_t ro = MACH_PORT_NULL;
+        mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
+        kern_return_t rk = mach_vm_region(mach_task_self(), &ra, &rs,
+                                         VM_REGION_BASIC_INFO_64,
+                                         (vm_region_info_t)&ri, &ric, &ro);
+        if (ro != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), ro);
+        fprintf(stderr, "[SAMPLE-REG] 0x2103788 kr=%d reg=%#llx size=%#llx prot=%d\n",
+                (int)rk, (unsigned long long)ra,
+                (unsigned long long)rs, rk == KERN_SUCCESS ? (int)ri.protection : -1);
       }
       fprintf(stderr,
               "[SAMPLE] pc=%s+%#llx (%#llx) lr=%s+%#llx (%#llx) "

@@ -1380,6 +1380,50 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
     arch_image_range(&lo, &hi);
   uint64_t far = (uint64_t)(uintptr_t)info->si_addr;
   uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
+  if (getenv("EOM_DEBUG_REPAIR")) {
+    uintptr_t poff = 0;
+    const char *pm = eom_module_name((uintptr_t)pc, &poff);
+    static int strlen_dbg;
+    if (pm && !strcmp(pm, "ld-linux") && poff >= 0x5ef80 && poff <= 0x5f000 && strlen_dbg < 2) {
+      strlen_dbg++;
+      uint64_t want = (uint64_t)uc->uc_mcontext->__ss.__x[1];
+      fprintf(stderr,
+              "[STRLEN-FAULT] pc_off=%#llx x1=%#llx far=%#llx lr=%#llx x20=%#llx\n",
+              (unsigned long long)poff, (unsigned long long)want,
+              (unsigned long long)far,
+              (unsigned long long)uc->uc_mcontext->__ss.__lr,
+              (unsigned long long)uc->uc_mcontext->__ss.__x[20]);
+      int found = 0;
+      for (int mi = 0; mi < g_eom_nmodules && found < 6; mi++) {
+        eom_module_t *m = &g_eom_modules[mi];
+        uint8_t chunk[4096];
+        for (uint64_t a = m->base; a < m->base + m->size && found < 6;
+             a += sizeof(chunk)) {
+          size_t wantn = m->base + m->size - a < sizeof(chunk)
+                             ? (size_t)(m->base + m->size - a)
+                             : sizeof(chunk);
+          mach_vm_size_t got = 0;
+          if (mach_vm_read_overwrite(mach_task_self(), a, wantn,
+                                     (mach_vm_address_t)(uintptr_t)chunk,
+                                     &got) != KERN_SUCCESS ||
+              got != wantn)
+            continue;
+          for (size_t o = 0; o + 8 <= wantn; o += 8) {
+            uint64_t w;
+            memcpy(&w, chunk + o, 8);
+            if (w == want) {
+              fprintf(stderr, "[STRLEN-SRC] slot=%s+%#llx\n", m->name,
+                      (unsigned long long)(a + o - m->base));
+              found++;
+            }
+          }
+        }
+      }
+      if (!found)
+        fprintf(stderr, "[STRLEN-SRC] nenhum slot com %#llx\n",
+                (unsigned long long)want);
+    }
+  }
   uintptr_t module_off = 0;
   if (!lo || hi <= lo || far < lo || far >= hi ||
       !eom_module_name((uintptr_t)pc, &module_off))
