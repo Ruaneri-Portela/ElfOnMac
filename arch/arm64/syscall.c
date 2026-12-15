@@ -5,6 +5,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,12 +107,18 @@ extern void *jit_region_external;
 extern size_t jit_region_external_size;
 
 #define JIT_REGION_SIZE (4ULL * 1024 * 1024)
+#define EOM_JIT_MAX_BYTES (64ULL * 1024 * 1024)
+static size_t jit_total_bytes;
 
 
 /* MAP_JIT placement hints may be ignored by Darwin. In a non-hardened
  * executable, allocate an unused virtual range without overwrite and
  * switch ordinary pages RW -> RX. Never write to a live guest JIT page. */
 static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
+  if (size > EOM_JIT_MAX_BYTES - jit_total_bytes) {
+    errno = ENOMEM;
+    return NULL;
+  }
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
   uintptr_t origin = anchor & ~(uintptr_t)(page - 1);
   for (unsigned t = 1; t <= 25; t++) {
@@ -125,7 +132,9 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       if (p != MAP_FAILED) {
         uintptr_t addr = (uintptr_t)p;
         uintptr_t dist = addr > anchor ? addr - anchor : anchor - addr;
-        if (dist < 0x6400000) { *plain = 0; return p; }
+        if (dist < 0x6400000) {
+          *plain = 0; jit_total_bytes += size; return p;
+        }
         munmap(p, size);
       }
       mach_vm_address_t addr = hint;
@@ -135,6 +144,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       p = (void *)(uintptr_t)addr;
       if (mprotect(p, page, PROT_READ | PROT_EXEC) == 0) {
         *plain = 1;
+        jit_total_bytes += size;
         return p;
       }
       mach_vm_deallocate(mach_task_self(), addr, size);
@@ -149,6 +159,7 @@ static void init_jit_region(size_t size) {
     jit_region = jit_region_external;
     jit_region_size = jit_region_external_size;
     jit_region_plain = jit_region_external_plain;
+    jit_total_bytes += jit_region_size;
   } else {
     if (size < JIT_REGION_SIZE) size = JIT_REGION_SIZE;
     jit_region = allocate_near_jit((uintptr_t)(img_vmin + (uint64_t)img_bias),

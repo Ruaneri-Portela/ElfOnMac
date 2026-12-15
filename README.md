@@ -344,3 +344,41 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
   with a diagnostic; install the actual Linux runtime for broader support.
 
 For native integration tests, see `tests/libc_stub_regression.py`.
+
+## Host stability guardrails
+
+ElfOnMac executes native guest instructions in its own macOS process; it
+is **not a security sandbox** or a VM. Use only trusted ELFs. The following
+defaults reduce accidental host resource exhaustion and loader corruption:
+
+| Resource | Default |
+| --- | --- |
+| Dynamic guest mappings per process | 1 GiB aggregate, 512 MiB per mapping |
+| Main/interpreter/shim ELF image | 256 MiB maximum (ARM64 main arena is smaller) |
+| Built-in libc heap per process | 256 MiB aggregate, 128 MiB per allocation |
+| ARM64 JIT regions | 64 MiB cumulative per process |
+| Forks per session (lifetime, inherited by exec) | 32 |
+| Guest threads started per session (lifetime) | 64 |
+| CPU time per process | 120 seconds |
+| Host scheduling niceness | 5 |
+
+Set `EOM_MAX_FORKS`, `EOM_MAX_THREADS`, `EOM_CPU_SECONDS` or `EOM_NICE`
+before starting a new loader session if needed. The first two accept 0
+(no new forks/threads) up to 256 and 1024 respectively. CPU seconds may
+be 0 to preserve the host's existing limit, up to 86400; niceness is 0–19.
+An optional `EOM_WALLCLOCK_LIMIT` applies to each loader entry, not a whole
+fork tree. CPU time and memory caps are per-process, not machine-wide.
+The counters are cumulative to bound leaked JIT/thread resources, so
+even sequential launches consume the session budget.
+
+Guest mmap/munmap/mprotect/madvise operations are checked against tracked
+memory ranges, and unknown host pages cannot be overwritten via these
+hooks. Host page alignment is required; some Linux 4 KiB layouts on 16 KiB
+Darwin may be rejected. Moving/growing mremap is not implemented. Signals
+are limited to self and direct children; process-group/broadcast signals
+are rejected. These compatibility trade-offs are deliberate. A kernel
+panic or total host resource exhaustion cannot be ruled out by these checks.
+
+Portable tests use tiny simulated resource budgets, small mappings and
+one child process, never a real fork bomb or a stress workload designed
+to hang a host.

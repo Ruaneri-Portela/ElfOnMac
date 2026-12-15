@@ -741,8 +741,10 @@ int main(int argc, const char **argv) {
   {
     const char *wl = getenv("EOM_WALLCLOCK_LIMIT");
     if (wl && *wl) {
-      long secs = strtol(wl, NULL, 10);
-      if (secs > 0) {
+      char *end = NULL;
+      errno = 0;
+      long secs = strtol(wl, &end, 10);
+      if (!errno && end && !*end && secs > 0 && secs <= 86400) {
         pthread_t th;
         if (pthread_create(&th, NULL, eom_watchdog_thread,
                            (void *)(intptr_t)secs) == 0)
