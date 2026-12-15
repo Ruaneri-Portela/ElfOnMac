@@ -525,6 +525,7 @@ long hook_truncate(const char *path, int64_t length) {
   return host ? RET(truncate(host, (off_t)length)) : RET(-1);
 }
 long hook_ftruncate(int fd, int64_t length) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(ftruncate(fd, (off_t)length));
 }
 long hook_getuid(void) { return g_uid; }
@@ -1126,6 +1127,7 @@ long hook_getcpu(unsigned *cpu, unsigned *node, void *cache) {
   return 0;
 }
 long hook_fallocate(int fd, int mode, long off, long len) {
+  if (fd == eom_session_fd()) return fail(9);
   (void)mode;
   return RET(ftruncate(fd, (off_t)(off + len)));
 }
@@ -1902,6 +1904,7 @@ long hook_creat(const char *path, int mode) {
   return hook_openat(-100, path, LINUX_O_CREAT | LINUX_O_TRUNC | 1, mode);
 }
 long hook_read_g(int fd, void *buf, size_t n) {
+  if (fd == eom_session_fd()) return fail(9);
   if (fd >= LFS_FD_BASE) return lfs_read(fd, buf, n);
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
@@ -1951,6 +1954,7 @@ long hook_eventfd2(unsigned int initval, int flags) {
   return fail(24); /* EMFILE */
 }
 long hook_write_g(int fd, const void *buf, size_t n) {
+  if (fd == eom_session_fd()) return fail(9);
   long r;
   int wfd = eom_eventfd_write_end(fd);
   if (nl_is_fd(fd)) r = nl_sendto(fd, buf, n);
@@ -1977,16 +1981,20 @@ long hook_close_fd(int fd) {
   return RET(close(fd));
 }
 long hook_pread64(int fd, void *buf, size_t count, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(pread(fd, buf, count, (off_t)off));
 }
 long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(pwrite(fd, buf, count, (off_t)off));
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(readv(fd, iov, iovcnt));
 }
 static int g_writev_dbg;
 long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
+  if (fd == eom_session_fd()) return fail(9);
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
     size_t n = 0;
@@ -2012,9 +2020,11 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   return r;
 }
 long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(preadv(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off) {
+  if (fd == eom_session_fd()) return fail(9);
   return RET(pwritev(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pipe2(int fds[2], int flags) {

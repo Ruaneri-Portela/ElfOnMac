@@ -84,7 +84,7 @@ static int expand_search_dir(const char *input,const char *elf_path,
   const char *slash=elf_path?strrchr(elf_path,'/'):NULL;
   const char *origin=slash?elf_path:".";
   size_t origin_len=slash?(size_t)(slash-elf_path):1;
-  if (slash==elf_path)origin_len=1;
+  if(slash && slash==elf_path)origin_len=1;
   size_t n=0;
   for(const char *p=input;*p;){
     size_t token=0;
@@ -94,21 +94,49 @@ static int expand_search_dir(const char *input,const char *elf_path,
       if(origin_len>=cap-n)return -1;
       memcpy(out+n,origin,origin_len);n+=origin_len;p+=token;
     }else{
-      if(*p=='
+      if(*p==36 || n+1>=cap)return -1; /* unsupported $ token */
+      out[n++]=*p++;
+    }
+  }
+  if(!n){if(cap<2)return -1;out[n++]='.';}
+  out[n]=0;return 0;
+}
+static int search_list(const char *list,const char *name,const char *elf_path,
+                       uint16_t machine,int *unknown) {
+  if(!list)return 0;
+  char *copy=strdup(list);
+  if(!copy){*unknown=1;return 0;}
+  char *p=copy;
+  for(;;){
+    char *colon=strchr(p,':');
+    if(colon)*colon=0;
+    char dir[EOM_PATH_CAP],path[EOM_PATH_CAP];
+    if(expand_search_dir(p,elf_path,dir,sizeof(dir))) *unknown=1;
+    else if(snprintf(path,sizeof(path),"%s/%s",dir,name)<(int)sizeof(path) &&
+            library_elf_exists(path,machine)){free(copy);return 1;}
+    if(!colon)break;
+    p=colon+1;
+  }
+  free(copy);return 0;
+}
+static int library_exists(const char *name,const char *interp,const char *elf_path,
+                          uint16_t machine,const char *search,int *unknown) {
   char path[EOM_PATH_CAP];
-  if (strchr(name,'/')) return library_elf_exists(name,machine);
+  if(strchr(name,'/'))return library_elf_exists(name,machine);
   if(search_list(getenv("LD_LIBRARY_PATH"),name,elf_path,machine,unknown) ||
      search_list(search,name,elf_path,machine,unknown))return 1;
   const char *dirs[]={"/lib","/lib64","/usr/lib","/usr/lib64","/usr/local/lib",
     machine==EM_AARCH64?"/lib/aarch64-linux-gnu":"/lib/x86_64-linux-gnu",
     machine==EM_AARCH64?"/usr/lib/aarch64-linux-gnu":"/usr/lib/x86_64-linux-gnu",NULL};
   for(unsigned i=0;dirs[i];i++)
-    if(snprintf(path,sizeof(path),"%s/%s",dirs[i],name)<(int)sizeof(path)&&library_elf_exists(path,machine))return 1;
-  const char *origins[]={interp,elf_path,NULL};
+    if(snprintf(path,sizeof(path),"%s/%s",dirs[i],name)<(int)sizeof(path)&&
+       library_elf_exists(path,machine))return 1;
+  const char *origins[]={interp,elf_path};
   for(unsigned i=0;i<2;i++){
-    const char *p=origins[i]; if(!p)continue;
-    const char *slash=strrchr(p,'/'); if(!slash)continue;
-    if(snprintf(path,sizeof(path),"%.*s/%s",(int)(slash-p),p,name)<(int)sizeof(path)&&library_elf_exists(path,machine))return 1;
+    const char *p=origins[i];if(!p)continue;
+    const char *slash=strrchr(p,'/');if(!slash)continue;
+    if(snprintf(path,sizeof(path),"%.*s/%s",(int)(slash-p),p,name)<(int)sizeof(path)&&
+       library_elf_exists(path,machine))return 1;
   }
   return 0;
 }

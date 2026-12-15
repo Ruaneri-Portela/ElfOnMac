@@ -38,3 +38,5 @@ jobs:
         run: |
           clang -std=gnu11 -Wall -Wextra -pthread -I. tests/guest_limits_test.c guest_limits.c -o /tmp/elfonmac-guest-limits-test
           /tmp/elfonmac-guest-limits-test
+      - name: Syntax check the libc fallback linker
+        run: clang -std=gnu11 -Werror=implicit-function-declaration -I. -fsyntax-only elf/libc_stub_link.c
