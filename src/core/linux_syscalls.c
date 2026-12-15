@@ -6,6 +6,7 @@
 #include "guest_paths.h"
 #include "guest_vm.h"
 #include "guest_limits.h"
+#include "guest_exec.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -2225,126 +2226,59 @@ long hook_rt_sigpending(uint64_t *set, size_t sz) {
   if (set) mac_sigset_to_linux(0, set);
   return 0;
 }
+/* Reenter the loader with the Linux argv/envp and all namespace options.
+ * Scratch is a bounded anonymous mapping rather than the small Intel
+ * hook stack or a host malloc arena inherited by a fork child. */
 long hook_execve(const char *path, const char **argv, const char **envp) {
-  (void)envp;
-  if (elf_debug()) {
-    fprintf(stderr, "[DBG] execve('%s') args:", path);
-    if (argv) for (int i = 0; argv[i] && i < 8; i++)
-      fprintf(stderr, " [%s]", argv[i]);
-    fprintf(stderr, "\n");
-  }
-  int n = 0;
-  if (argv) while (argv[n] && n < 4000) n++;
-  const char *app = argv && argv[0] ? argv[0] : path;
-  const char *slash = strrchr(app, '/');
-  if (slash) app = slash + 1;
-
-  /* Applet do BusyBox: reexecuta o loader com o ELF do convidado e
-   * argv[0]=applet, em vez de chamar a main do applet diretamente na
-   * stack/TLS do host (o convidado corrompia argv e crashava, ex. ls). */
-  if (g_applet_names && g_guest_elf) {
-    const char *name = g_applet_names;
-    for (int i = 0; i < 400; i++) {
-      if (!strcmp(name, app)) {
-        char *av[4016];
-        int k = 0;
-        av[k++] = (char *)(g_loader_abs ? g_loader_abs : g_loader_path);
-        if (g_chroot_dir && g_chroot_dir[0]) {
-          av[k++] = "--root";
-          av[k++] = (char *)g_chroot_dir;
-        }
-        av[k++] = "--exec";
-        av[k++] = (char *)g_guest_elf;
-        av[k++] = (char *)app;
-        for (int j = 1; j < n; j++) av[k++] = (char *)argv[j];
-        av[k] = NULL;
-        execv(av[0], av);
-        if (getenv("EOM_DEBUG_EXEC"))
-          fprintf(stderr, "[EXECDBG] execv applet %s failed errno=%d\n", app,
-                  errno);
+  extern char **environ;
+  typedef struct {
+    eom_exec_plan plan;
+    char *args[EOM_EXEC_MAX_ARGS + 2 * EOM_MAX_BINDS + 8];
+    char *env[EOM_EXEC_MAX_ENV + 1];
+  } exec_scratch;
+  exec_scratch *scratch=mmap(NULL,sizeof(*scratch),PROT_READ|PROT_WRITE,
+                             MAP_PRIVATE|MAP_ANON,-1,0);
+  if(scratch==MAP_FAILED)return RET(-1);
+  int rc=eom_exec_prepare(&scratch->plan,path,argv,arch_machine(),map_guest_path);
+  if(rc<0 && errno==ENOENT && path && g_applet_names && g_guest_elf &&
+     !g_chroot_dir && !eom_bind_count()){
+    /* Preserve standalone BusyBox applets only when the named ELF does
+     * not exist; never override a real executable in a Linux rootfs. */
+    const char *app=strrchr(path,'/'); app=app?app+1:path;
+    const char *name=g_applet_names;
+    for(int k=0;k<400 && name<g_applet_names_end;k++){
+      const char *end=memchr(name,0,(size_t)(g_applet_names_end-name));
+      if(!end)break;
+      if(!strcmp(name,app)){
+        rc=eom_exec_prepare(&scratch->plan,g_guest_elf,argv,arch_machine(),map_guest_path);
+        if(!rc)scratch->plan.argv[0]=app;
         break;
       }
-      name += strlen(name) + 1;
+      name=end+1;
     }
   }
-  /* Execve real (userland Debian): reentra no loader com o chroot.
-   * O filho ja vem de um fork do hook_clone. */
-  {
-    char mapped[1024];
-    const char *host = map_guest_path(path, mapped, sizeof(mapped));
-    if (!host) return RET(-1);
-    if (getenv("EOM_DEBUG_EXEC"))
-      fprintf(stderr, "[EXECDBG] execve path=%s host=%s access=%d pid=%d\n",
-              path, host, access(host, X_OK), getpid());
-    if (access(host, X_OK) == 0) {
-      /* Alvo nao-ELF (Mach-O do host encontrado via PATH do convidado):
-       * ENOEXEC, como um execve Linux. Nunca reentrar no loader com ele:
-       * o parser lia lixo e crashava o processo inteiro. */
-      int n = 0;
-      while (argv && argv[n] && n < 4000) n++;
-      int mfd = open(host, O_RDONLY);
-      unsigned char prefix[128] = {0};
-      ssize_t mrd = mfd >= 0 ? read(mfd, prefix, sizeof(prefix) - 1) : -1;
-      if (mfd >= 0)
-        close(mfd);
-      int is_elf = mrd >= 4 && prefix[0] == 0x7f && prefix[1] == 'E' &&
-                   prefix[2] == 'L' && prefix[3] == 'F';
-      int script_shell = 0;
-      if (mrd >= 9 && !strncmp((char *)prefix, "#!/bin/sh", 9) &&
-          (prefix[9] == 0 || prefix[9] == '\n' || prefix[9] == ' ' ||
-           prefix[9] == '\t'))
-        script_shell = 1;
-      else if (mrd >= 10 && !strncmp((char *)prefix, "#!/bin/ash", 10) &&
-               (prefix[10] == 0 || prefix[10] == '\n' || prefix[10] == ' ' ||
-                prefix[10] == '\t'))
-        script_shell = 2;
-      /* Stack array, no malloc: we may be in a fork() child of a
-       * multithreaded guest process, where malloc locks can be held by
-       * threads that do not exist in the child. */
-      char *av[4016 + 2 * EOM_MAX_BINDS];
-      int k = 0;
-      if (script_shell && g_guest_elf) {
-        av[k++] = (char *)(g_loader_abs ? g_loader_abs : g_loader_path);
-        if (g_chroot_dir && g_chroot_dir[0]) {
-          av[k++] = "--root";
-          av[k++] = (char *)g_chroot_dir;
-        }
-        av[k++] = "--exec";
-        av[k++] = (char *)g_guest_elf;
-        av[k++] = script_shell == 2 ? "ash" : "sh";
-        av[k++] = (char *)path;
-        for (int i = 1; i < n; i++)
-          av[k++] = (char *)argv[i];
-        av[k] = NULL;
-        execv(av[0], av);
-        if (getenv("EOM_DEBUG_EXEC"))
-          fprintf(stderr, "[EXECDBG] execv shell script %s failed errno=%d\n",
-                  path, errno);
-        return fail(2);
-      }
-      if (mfd >= 0 && !is_elf)
-        return fail(8); /* ENOEXEC for unsupported non-ELF, non-shell scripts */
-      av[k++] = (char *)(g_loader_abs ? g_loader_abs : g_loader_path);
-      if (g_chroot_dir && g_chroot_dir[0]) {
-        av[k++] = "--root";
-        av[k++] = (char *)g_chroot_dir;
-      }
-      for (size_t i = 0; i < eom_bind_count(); i++) {
-        av[k++] = "--bind";
-        av[k++] = (char *)eom_bind_spec(i);
-      }
-      av[k++] = "--exec";
-      av[k++] = (char *)path;
-      if (!n) av[k++] = (char *)path;
-      for (int i = 0; i < n; i++) av[k++] = (char *)argv[i];
-      av[k] = NULL;
-      execv(av[0], av);
-      if (getenv("EOM_DEBUG_EXEC"))
-        fprintf(stderr, "[EXECDBG] execv(%s) failed errno=%d\n", av[0], errno);
-      perror("execv loader");
-    }
+  if(rc<0)goto done;
+  if(eom_exec_env(envp,(const char *const *)environ,scratch->env,
+                  EOM_EXEC_MAX_ENV+1))goto done;
+  size_t k=0;
+  const char *loader=g_loader_abs?g_loader_abs:g_loader_path;
+  if(!loader){errno=ENOENT;goto done;}
+  scratch->args[k++]=(char *)loader;
+  if(g_chroot_dir && *g_chroot_dir){
+    scratch->args[k++]="--root";scratch->args[k++]=(char *)g_chroot_dir;
   }
-  return fail(2);
+  for(size_t b=0;b<eom_bind_count();b++){
+    scratch->args[k++]="--bind";scratch->args[k++]=(char *)eom_bind_spec(b);
+  }
+  scratch->args[k++]="--exec";
+  scratch->args[k++]=(char *)scratch->plan.target;
+  for(size_t a=0;a<scratch->plan.argc;a++)
+    scratch->args[k++]=(char *)scratch->plan.argv[a];
+  scratch->args[k]=NULL;
+  execve(loader,scratch->args,scratch->env);
+done:
+  {int saved=errno;munmap(scratch,sizeof(*scratch));errno=saved;}
+  return RET(-1);
 }
 /* Estado por thread do CONVIDADO (as threads host sao pthreads reais). */
 __thread int g_in_guest_thread;

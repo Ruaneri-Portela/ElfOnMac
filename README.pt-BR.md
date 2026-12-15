@@ -401,3 +401,7 @@ ou de esgotamento total de recursos.
 
 Os testes portáveis usam limites pequenos simulados, poucos mapas e
 apenas um filho, sem criar cargas destinadas a travar o macOS.
+
+### Execução de processos convidados
+
+`execve` resolve ELFs Linux e cadeias limitadas de interpretadores `#!` no namespace convidado, preserva root/binds e passa os vetores de argumentos/ambiente solicitados. Controles do loader (`EOM_*`, `ELFONMAC_*`, `DYLD_*`) são herdados do host, sem sobrescrita pelo convidado. Alvos nativos não suportados retornam ENOEXEC. Helpers nativos legados de dump/traceroute na entrada são opt-in com `EOM_NATIVE_HELPERS=1` fora de root/binds. O fallback de applets BusyBox independente só vale para caminhos ausentes.

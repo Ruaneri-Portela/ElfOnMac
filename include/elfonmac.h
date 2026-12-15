@@ -219,6 +219,7 @@ extern char *g_busybox_path;
 extern void *g_guest_entry;
 extern void **g_applet_main;
 extern const char *g_applet_names;
+extern const char *g_applet_names_end;
 extern uintptr_t g_guest_tp;
 /* Linux clone ABI: clone(flags, stack, ptid, tls, ctid). The trampoline
  * passes two extra args: resume_pc (svc+4, child's PC) in x6 and the

@@ -33,6 +33,7 @@ set(COMMON_SOURCES
   elf/libc_stub_start.S
   guest_vm.c
   guest_limits.c
+  src/core/guest_exec.c
   elf/stub_alloc.c
   elf/libc_stub_link.c
 )
@@ -141,6 +142,11 @@ if(BUILD_TESTING)
   target_link_libraries(stub_alloc_test PRIVATE Threads::Threads)
   add_test(NAME stub_alloc_regression COMMAND stub_alloc_test)
   set_tests_properties(stub_alloc_regression PROPERTIES TIMEOUT 30)
+  add_executable(guest_exec_test tests/guest_exec_test.c src/core/guest_exec.c)
+  target_include_directories(guest_exec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(guest_exec_test PRIVATE -UNDEBUG)
+  add_test(NAME guest_exec_regression COMMAND guest_exec_test)
+  set_tests_properties(guest_exec_regression PROPERTIES TIMEOUT 30)
   add_executable(guest_limits_test tests/guest_limits_test.c guest_limits.c)
   target_include_directories(guest_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_options(guest_limits_test PRIVATE -UNDEBUG)

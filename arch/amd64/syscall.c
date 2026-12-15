@@ -639,52 +639,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 39: return os_getpid();                         /* getpid */
   case 109: return 0;                                  /* setpgid: nao muda o grupo */
   case 58: return hook_fork_safe();                              /* vfork (aprox.) */
-  case 59: { /* execve: reexecuta o loader com o applet pedido */
-    extern const char *g_loader_path, *g_guest_elf;
-    /* traceroute: o macOS recusa raw sockets TTL baixos do convidado;
-     * delegamos ao traceroute nativo (mesma saida, mesmo destino). */
-    char **ga0 = (char **)a1;
-    if ((int)r->rdi == 0) ga0 = (char **)a0;
-    if (ga0 && ga0[0]) {
-      const char *prog = ga0[0];
-      const char *base = strrchr(prog, '/');
-      base = base ? base + 1 : prog;
-      if (!strcmp(base, "traceroute") || !strcmp(base, "busybox")) {
-        /* procura o destino (ultimo argumento sem '-') */
-        const char *dest = NULL;
-        for (int i = 1; i < 32 && ga0[i]; i++)
-          if (ga0[i][0] != '-') dest = ga0[i];
-        if (dest && ga0[0] && strstr(ga0[0], "traceroute")) {
-          const char *av[8];
-          int an = 0;
-          av[an++] = "/usr/sbin/traceroute";
-          av[an++] = "-n";
-          av[an++] = "-q"; av[an++] = "1";
-          av[an++] = dest;
-          av[an] = NULL;
-          elf_nethelper(1, av);
-          os_exit(0);
-        }
-      }
-    }
-    if (ga0 && ga0[0]) {
-      const char *prog = ga0[0];
-      const char *base = strrchr(prog, '/');
-      base = base ? base + 1 : prog;
-      if (!strcmp(base, "hexdump") || !strcmp(base, "xxd") ||
-          !strcmp(base, "od")) {
-        char *dargs[128];
-        int dn = 0;
-        for (int k = 0; k < 120 && ga0[k]; k++) {
-          dargs[dn++] = (char *)(uintptr_t)guest_to_host((uint64_t)(uintptr_t)ga0[k]);
-        }
-        dargs[dn] = NULL;
-        dumphelper(base, dn, dargs);
-        os_exit(0);
-      }
-    }
-    return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
-  }
+  case 59: return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
   case 62: /* kill: ignorar sinais de job control do convidado */
     if ((int)a1 == 20 || (int)a1 == 21 || (int)a1 == 22)
       return 0;

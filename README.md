@@ -390,3 +390,7 @@ panic or total host resource exhaustion cannot be ruled out by these checks.
 Portable tests use tiny simulated resource budgets, small mappings and
 one child process, never a real fork bomb or a stress workload designed
 to hang a host.
+
+### Guest process execution
+
+`execve` resolves Linux ELF targets and bounded `#!` interpreter chains in the guest namespace, preserves root/binds and passes the requested argument/environment vectors. Host loader controls (`EOM_*`, `ELFONMAC_*`, `DYLD_*`) are inherited from the host instead of accepting guest overrides. Unsupported native targets return ENOEXEC. Legacy native dump/traceroute helpers at initial launch are opt-in with `EOM_NATIVE_HELPERS=1` outside a root/bind setup. Standalone BusyBox applet fallback is limited to missing paths.

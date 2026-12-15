@@ -622,6 +622,7 @@ const char **g_guest_envp;
 int g_guest_envc;
 void **g_applet_main;
 const char *g_applet_names;
+const char *g_applet_names_end;
 void *jit_stack_top;
 
 #define GUEST_HEAP_SIZE (64ULL * 1024 * 1024)
@@ -1047,7 +1048,7 @@ int main(int argc, const char **argv) {
   init_proc_fs();
   /* Applets de dump de bytes: implementacao nativa no host (o caminho
    * readv/TLS do musl nao e suportado pelo Darwin). */
-  if (argc > 2) {
+  if (argc > 2 && getenv("EOM_NATIVE_HELPERS") && !g_chroot_dir && !eom_bind_count()) {
     extern int dumphelper(const char *, int, char **);
     const char *base = strrchr(argv[2], '/');
     base = base ? base + 1 : argv[2];
@@ -1085,7 +1086,10 @@ int main(int argc, const char **argv) {
     const char *mapped =
         map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
     struct stat st;
-    if (mapped && (stat(mapped, &st) == 0 || stat(elf_path, &st) != 0))
+    if (exec_mode) {
+      if (!mapped) die("resolve guest exec path");
+      elf_path = mapped;
+    } else if (mapped && (stat(mapped, &st) == 0 || stat(elf_path, &st) != 0))
       elf_path = mapped;
   }
   if (!elf_path) die("resolve ELF path");
@@ -1104,6 +1108,9 @@ int main(int argc, const char **argv) {
   unsigned char magic[4];
   if (pread(fd, magic, 4, 0) != 4 || memcmp(magic, ELFMAG, SELFMAG) != 0) {
     close(fd);
+    if (exec_mode || g_chroot_dir || eom_bind_count()) {
+      fprintf(stderr,"[-] guest exec target is not ELF64\n");return 126;
+    }
     execv(elf_path, (char *const *)&argv[1]);
     perror("execv");
     return 127;
@@ -2285,7 +2292,8 @@ int main(int argc, const char **argv) {
 
   /* traceroute precisa de socket raw (so root no host): usa o traceroute
    * nativo do macOS, como ja se fazia no dispatcher x86-64. */
-  if (eh.e_machine == EM_AARCH64 && guest_argc >= 2 &&
+  if (getenv("EOM_NATIVE_HELPERS") && !g_chroot_dir && !eom_bind_count() &&
+      eh.e_machine == EM_AARCH64 && guest_argc >= 2 &&
       (!strcmp(guest_argv[1], "traceroute") ||
        !strcmp(guest_argv[1], "traceroute6"))) {
     const char *args[64];
@@ -2315,9 +2323,15 @@ int main(int argc, const char **argv) {
     guest_mmap_used = 0;
     if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
     /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */
-    if (!use_libc_stub && eh.e_type == ET_EXEC && hi - lo >= 0x123000 &&
+    const char *elf_basename = strrchr(elf_path, '/');
+    elf_basename = elf_basename ? elf_basename + 1 : elf_path;
+    if ((!strcmp(elf_basename, "busybox") || !strcmp(elf_basename, "busybox.elf")) &&
+        !use_libc_stub && eh.e_type == ET_EXEC && hi - lo >= 0x123000 &&
         lo <= 0x5035bc && hi > 0x51f498 + sizeof(void *)) {
       g_applet_names = (const char *)((uint8_t *)base + (0x5035bc - lo));
+      g_applet_names_end = g_applet_names + 4096;
+      if (g_applet_names_end > (const char *)base + (hi-lo))
+        g_applet_names_end = (const char *)base + (hi-lo);
       g_applet_main = (void **)((uint8_t *)base + (0x51f498 - lo));
     }
   }
