@@ -135,6 +135,7 @@ long hook_getppid(void);
 long hook_gettid(void);
 int eom_allocate_guest_tid(void);
 void eom_guest_threads_init(void);
+void eom_guest_cred_init(void);
 long hook_setuid(unsigned uid);
 long hook_setgid(unsigned gid);
 long hook_setreuid(unsigned ruid, unsigned euid);

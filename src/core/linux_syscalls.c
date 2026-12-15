@@ -9,6 +9,7 @@
 #include "guest_exec.h"
 #include "guest_process.h"
 #include "guest_cred.h"
+#include "guest_cred_wire.h"
 #include "guest_fcntl.h"
 #include "threading.h"
 
@@ -981,8 +982,17 @@ static void cred_init(void){
     guest_cred.ngroups=(size_t)n;
     for(int i=0;i<n;i++)guest_cred.groups[i]=native[i];
   }
+  const char *wire=getenv(EOM_CRED_KEY);
+  if(wire){
+    if(eom_cred_decode(wire,&guest_cred)){
+      static const char msg[]="[-] invalid virtual credential state\n";
+      (void)write(2,msg,sizeof(msg)-1);_exit(126);
+    }
+    unsetenv(EOM_CRED_KEY);
+  }
   pthread_atfork(cred_prepare,cred_release,cred_release);
 }
+void eom_guest_cred_init(void){pthread_once(&cred_once,cred_init);}
 static void cred_enter(void){
   pthread_once(&cred_once,cred_init);
   pthread_mutex_lock(&cred_lock);
@@ -2220,7 +2230,8 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   typedef struct {
     eom_exec_plan plan;
     char *args[EOM_EXEC_MAX_ARGS + 2 * EOM_MAX_BINDS + 8];
-    char *env[EOM_EXEC_MAX_ENV + 1];
+    char *env[EOM_EXEC_MAX_ENV + 2];
+    char cred[sizeof(EOM_CRED_KEY)+EOM_CRED_WIRE_CAP];
   } exec_scratch;
   exec_scratch *scratch=mmap(NULL,sizeof(*scratch),PROT_READ|PROT_WRITE,
                              MAP_PRIVATE|MAP_ANON,-1,0);
@@ -2246,6 +2257,14 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   if(rc<0)goto done;
   if(eom_exec_env(envp,(const char *const *)environ,scratch->env,
                   EOM_EXEC_MAX_ENV+1))goto done;
+  memcpy(scratch->cred,EOM_CRED_KEY "=",sizeof(EOM_CRED_KEY));
+  cred_enter();
+  int cr=eom_cred_encode(&guest_cred,scratch->cred+sizeof(EOM_CRED_KEY),
+                         EOM_CRED_WIRE_CAP);
+  int ce=errno;cred_release();errno=ce;
+  if(cr<0)goto done;
+  size_t ne=0;while(scratch->env[ne])ne++;
+  scratch->env[ne++]=scratch->cred;scratch->env[ne]=NULL;
   size_t k=0;
   const char *loader=g_loader_abs?g_loader_abs:g_loader_path;
   if(!loader){errno=ENOENT;goto done;}

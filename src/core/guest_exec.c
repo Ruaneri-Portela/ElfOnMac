@@ -23,7 +23,7 @@ int eom_exec_env(const char *const *guest,const char *const *host,
   }
   for(size_t i=0;host&&host[i];i++){
     if(i>=EOM_EXEC_MAX_ENV)return fail(E2BIG);
-    if(!reserved(host[i]))continue;
+    if(!reserved(host[i])||!strncmp(host[i],"EOM_CRED_STATE=",15))continue;
     if(n>=cap-1)return fail(E2BIG);
     out[n++]=(char *)host[i];
   }
