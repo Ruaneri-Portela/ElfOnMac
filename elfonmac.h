@@ -274,6 +274,7 @@ const char *map_guest_path(const char *path, char *tmp, size_t n);
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final, char *tmp, size_t n);
 extern void *jit_region_external;
 extern size_t jit_region_external_size;
+extern int jit_region_external_plain;
 long hook_fchdir(int fd);
 long hook_getcwd(char *buf, size_t size);
 long hook_mkdirat(int dirfd, const char *path, int mode);

@@ -534,6 +534,7 @@ void *guest_mmap_arena;
 size_t guest_mmap_used;
 void *jit_region_external;
 size_t jit_region_external_size;
+int jit_region_external_plain;
 
 static uint64_t align_down(uint64_t x) { return x & ~(page_size - 1); }
 static uint64_t align_up(uint64_t x) { return (x + page_size - 1) & ~(page_size - 1); }
@@ -1029,8 +1030,11 @@ int main(int argc, const char **argv) {
         if (j != MAP_FAILED)
           jit_region_external = j;
         else if (mprotect((void *)image_end, jit_region_external_size,
-                          PROT_READ | PROT_WRITE | PROT_EXEC) == 0)
+                          PROT_READ | PROT_WRITE) == 0 &&
+                 mprotect((void *)image_end, page_size, PROT_READ | PROT_EXEC) == 0) {
           jit_region_external = (void *)image_end;
+          jit_region_external_plain = 1;
+        }
       }
     }
     for (int t = 0; t < 32 && !jit_region_external; t++) {
@@ -1038,16 +1042,23 @@ int main(int argc, const char **argv) {
       void *j = mmap((void *)hint, jit_region_external_size,
                      PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-      if (j == MAP_FAILED)
+      int plain = 0;
+      if (j == MAP_FAILED) {
         j = mmap((void *)hint, jit_region_external_size,
-                 PROT_READ | PROT_WRITE | PROT_EXEC,
-                 MAP_PRIVATE | MAP_ANON, -1, 0);
+                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (j != MAP_FAILED && mprotect(j, page_size, PROT_READ | PROT_EXEC)) {
+          munmap(j, jit_region_external_size);
+          j = MAP_FAILED;
+        }
+        plain = 1;
+      }
       if (j == MAP_FAILED) continue;
       uintptr_t addr = (uintptr_t)j;
       uintptr_t dist = addr > image_end ? addr - image_end : image_end - addr;
-      if (dist < 0x6000000)
+      if (dist < 0x6000000) {
         jit_region_external = j;
-      else
+        jit_region_external_plain = plain;
+      } else
         munmap(j, jit_region_external_size);
     }
     if (!jit_region_external && elfonmac_verbose)
