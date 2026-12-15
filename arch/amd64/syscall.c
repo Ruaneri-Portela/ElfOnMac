@@ -648,7 +648,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     return nanosleep((const struct timespec *)a0,
                             (struct timespec *)a1);    /* nanosleep */
   case 39: return os_getpid();                         /* getpid */
-  case 109: return 0;                                  /* setpgid: nao muda o grupo */
+  case 109: return hook_setpgid((int)a0,(int)a1);
   case 58: return hook_fork_safe();                              /* vfork (aprox.) */
   case 59: return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
   case 62: return hook_kill((int)a0, (int)a1);

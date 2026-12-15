@@ -931,7 +931,8 @@ static void *eom_progress_thread(void *arg) {
 
 static void *eom_watchdog_thread(void *arg) {
   long secs = (long)(intptr_t)arg;
-  sleep((unsigned int)secs);
+  struct timespec remaining={.tv_sec=secs,.tv_nsec=0};
+  while(nanosleep(&remaining,&remaining)<0&&errno==EINTR){}
   _exit(124);
   return NULL;
 }

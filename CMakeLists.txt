@@ -137,6 +137,11 @@ add_custom_command(TARGET ElfOnMac POST_BUILD
 # Host-only regression tests; the guest integration suite remains manual.
 include(CTest)
 if(BUILD_TESTING)
+  find_program(EOM_PYTHON3 python3)
+  if(EOM_PYTHON3)
+    add_test(NAME guest_supervisor_regression COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/supervisor_test.py")
+    set_tests_properties(guest_supervisor_regression PROPERTIES TIMEOUT 30)
+  endif()
   if(EOM_ARCH MATCHES "^(x86_64|AMD64)$")
     add_executable(guest_x86_emit_test tests/guest_x86_emit_test.c src/core/guest_x86_emit.c)
     target_include_directories(guest_x86_emit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -1052,13 +1052,22 @@ long hook_geteuid(void){return cred_read(&guest_cred.uid.effective);}
 long hook_getgid(void){return cred_read(&guest_cred.gid.real);}
 long hook_getegid(void){return cred_read(&guest_cred.gid.effective);}
 long hook_getsid(int pid) { return RET(getsid(pid)); }
-long hook_setsid(void) { return RET(setsid()); }
+long hook_setsid(void) {
+  if(getenv("EOM_SUPERVISED"))return fail(1);
+  return RET(setsid());
+}
 long hook_getgroups(int size,int *list){
   cred_enter();int rc=eom_groups_get(&guest_cred,size,(uint32_t *)list);
   int saved=errno;cred_release();errno=saved;return RET(rc);
 }
 long hook_getpgid(int pid) { return RET(getpgid(pid)); }
-long hook_setpgid(int pid, int pgid) { return RET(setpgid(pid, pgid)); }
+long hook_setpgid(int pid,int pgid){
+  if(getenv("EOM_SUPERVISED")){
+    if(pgid!=getpgrp())return fail(1);
+    if(pid!=0&&pid!=getpid()&&eom_guest_kill(pid,0)<0)return RET(-1);
+  }
+  return RET(setpgid(pid,pgid));
+}
 long hook_umask(int mask) { return RET(umask(mask)); }
 long hook_sched_yield(void) { return RET(sched_yield()); }
 static long sched_check_pid(int pid) {
