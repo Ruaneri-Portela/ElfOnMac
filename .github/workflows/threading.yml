@@ -30,3 +30,7 @@ jobs:
         run: |
           clang -std=gnu11 -Wall -Wextra -I. tests/guest_paths_test.c guest_paths.c -o /tmp/elfonmac-guest-paths-test
           /tmp/elfonmac-guest-paths-test
+      - name: Test VM ownership and limits (small mappings only)
+        run: |
+          clang -std=gnu11 -Wall -Wextra -pthread -I. tests/guest_vm_test.c guest_vm.c -o /tmp/elfonmac-guest-vm-test
+          /tmp/elfonmac-guest-vm-test

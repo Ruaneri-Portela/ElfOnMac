@@ -1,0 +1,20 @@
+#ifndef EOM_GUEST_VM_H
+#define EOM_GUEST_VM_H
+#include <stddef.h>
+#include <sys/types.h>
+#define EOM_VM_MAX_IMAGE (256ULL * 1024 * 1024)
+/* All dynamic guest mappings must enter this registry. Loader/JIT/host
+ * allocations must not. This prevents accidental destructive syscalls,
+ * not arbitrary native guest instructions (ElfOnMac is not a sandbox). */
+int eom_vm_init(size_t budget, size_t single);
+int eom_vm_register_image(void *addr, size_t len);
+void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,
+                 int noreplace);
+int eom_vm_unmap(void *addr,size_t len);
+int eom_vm_protect(void *addr,size_t len,int prot);
+int eom_vm_advise(void *addr,size_t len,int advice);
+int eom_vm_sync(void *addr,size_t len,int flags);
+int eom_vm_mincore(void *addr,size_t len,unsigned char *vec);
+int eom_vm_can_read(void *addr,size_t len);
+size_t eom_vm_bytes(void);
+#endif
