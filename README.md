@@ -394,3 +394,5 @@ to hang a host.
 ### Guest process execution
 
 `execve` resolves Linux ELF targets and bounded `#!` interpreter chains in the guest namespace, preserves root/binds and passes the requested argument/environment vectors. Host loader controls (`EOM_*`, `ELFONMAC_*`, `DYLD_*`) are inherited from the host instead of accepting guest overrides. Unsupported native targets return ENOEXEC. Legacy native dump/traceroute helpers at initial launch are opt-in with `EOM_NATIVE_HELPERS=1` outside a root/bind setup. Standalone BusyBox applet fallback is limited to missing paths.
+
+Process status and signals are translated between Linux and Darwin, including wait4 flags, exit/stop status and pending signal masks. Unsupported Linux real-time signals are rejected, not aliased to unrelated Darwin signals.

@@ -640,10 +640,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 109: return 0;                                  /* setpgid: nao muda o grupo */
   case 58: return hook_fork_safe();                              /* vfork (aprox.) */
   case 59: return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
-  case 62: /* kill: ignorar sinais de job control do convidado */
-    if ((int)a1 == 20 || (int)a1 == 21 || (int)a1 == 22)
-      return 0;
-    return hook_kill((int)a0, (int)a1);
+  case 62: return hook_kill((int)a0, (int)a1);
   case 63: return os_uname(a0);                        /* uname */
   case 74: return hook_fsync((int)a0);
   case 75: return hook_fdatasync((int)a0);

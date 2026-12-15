@@ -7,6 +7,7 @@
 #include "guest_vm.h"
 #include "guest_limits.h"
 #include "guest_exec.h"
+#include "guest_process.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1158,7 +1159,11 @@ long hook_tgkill(int tgid, int tid, int sig) {
   if (tgid != getpid()) return fail(1);
   return hook_tkill(tid, sig);
 }
-long hook_kill(int pid, int sig) { return RET(eom_guest_kill(pid, sig)); }
+long hook_kill(int pid, int sig) {
+  int host=eom_signal_to_host(sig);
+  if(host<0)return fail(22);
+  return RET(eom_guest_kill(pid,host));
+}
 long hook_fork_safe(void) { return RET(eom_guest_fork()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 long hook_tkill(int tid, int sig) {
@@ -1197,14 +1202,12 @@ long hook_tkill(int tid, int sig) {
       fp = prev;
     }
   }
-  if (sig < 0 || sig >= 65)
-    return fail(22);
-  if (sig == 0)
-    return 0;
+  int host=eom_signal_to_host(sig);
+  if(host<0)return fail(22);
   pthread_t th;
   if (eom_guest_tid_to_pthread(tid, &th) < 0)
     return fail(3); /* ESRCH */
-  int e = pthread_kill(th, sig > 0 ? lin_to_mac_sig(sig) : sig);
+  int e = pthread_kill(th,host);
   return e ? fail(e == ESRCH ? 3 : 22) : 0;
 }
 long hook_prctl(int option, unsigned long a2, unsigned long a3,
@@ -1239,24 +1242,8 @@ struct linux_sigaction {
   uint64_t mask; /* 8 bytes (64 sinais) */
 };
 
-/* Numeracao de sinais Linux (generic) -> macOS. Divergencias: BUS 7->10,
- * USR1 10->30, USR2 12->31, CHLD 17->20, CONT 18->19, STOP 19->17,
- * TSTP 20->18, URG 23->16, IO 29->23, PWR 30->29(INFO), SYS 31->12. */
-static const unsigned char lin2mac_sig[32] = {
-    0, 1, 2, 3, 4, 5, 6, 10, 8, 9, 30, 11, 31, 13, 14, 15, 16,
-    20, 19, 17, 18, 21, 22, 16, 24, 25, 26, 27, 28, 23, 29, 12};
-static int lin_to_mac_sig(int sig) {
-  if (sig < 0 || sig > 64) return sig;
-  if (sig >= 32) return sig;
-  return lin2mac_sig[sig] ? lin2mac_sig[sig] : sig;
-}
-static int mac_to_lin_sig(int sig) {
-  if (sig < 0 || sig > 64) return sig;
-  for (int l = 1; l < 32; l++)
-    if (lin2mac_sig[l] == sig)
-      return l;
-  return sig;
-}
+static int lin_to_mac_sig(int sig) { return eom_signal_to_host(sig); }
+static int mac_to_lin_sig(int sig) { return eom_signal_from_host(sig); }
 
 static uint32_t linux_sigset_to_mac(const uint64_t *lmask) {
   uint32_t m = 0;
@@ -1667,6 +1654,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
+  if(lsig<=0 || lsig>=65)return;
   eom_sigslot_t s = g_sigslots[lsig];
   if (getenv("EOM_DEBUG_X18")) {
     static int seen;
@@ -1918,7 +1906,9 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
 long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
                        struct linux_sigaction *old, size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  (void)sigsetsize;
+  int host_sig=lin_to_mac_sig(sig);
+  if(sigsetsize!=8 || host_sig<=0 || (act && (sig==9 || sig==19)))return fail(22);
+  eom_sigslot_t prior=g_sigslots[sig];
   struct sigaction sa, oldsa;
   memset(&sa, 0, sizeof(sa));
   memset(&oldsa, 0, sizeof(oldsa));
@@ -1931,7 +1921,11 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     } else if (getenv("EOM_CRASH_KEEP_SEGV") &&
                (sig == 11 || sig == 7 || sig == 4)) { /* Linux SEGV/BUS/ILL */
       /* diagnostic: keep ElfOnMac crash handler for fatal signals */
-      *old = *act;
+      g_sigslots[sig]=prior;
+      if(old){
+        memset(old,0,sizeof(*old));
+        old->handler=prior.handler;old->flags=prior.flags;
+      }
       return 0;
     } else if (getenv("EOM_NO_BRIDGE")) {
       sa.sa_handler = (void (*)(int))act->handler;
@@ -1949,7 +1943,9 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
             "[SIG] enter sig=%d act=%p handler=%p old=%p sp=%#llx tp=%#llx\n",
             sig, (const void *)act, act ? act->handler : NULL, (void *)old,
             (unsigned long long)csp, (unsigned long long)ctp);
-  }  int r = sigaction(lin_to_mac_sig(sig), act ? &sa : NULL, old ? &oldsa : NULL);
+  }
+  int r = sigaction(host_sig, act ? &sa : NULL, old ? &oldsa : NULL);
+  if(r<0){g_sigslots[sig]=prior;return RET(-1);}
   if (getenv("EOM_DEBUG_ABORT") && sig == 6)
     fprintf(stderr, "[ABORT] sigaction(6) handler=%p flags=%#lx -> %d\n",
             act ? act->handler : NULL, act ? act->flags : 0, r);
@@ -1962,9 +1958,9 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
   if (old) {
     if (getenv("ELFONMAC_VERBOSE"))
       fprintf(stderr, "[SIG] old-begin sig=%d old=%p\n", sig, (void *)old);
-    old->handler = g_sigslots[sig].used ? g_sigslots[sig].handler
-                                        : (void *)oldsa.sa_handler;
-    old->flags = g_sigslots[sig].used ? g_sigslots[sig].flags : 0;
+    old->handler = prior.used ? prior.handler :
+                   (oldsa.sa_handler == SIG_IGN ? (void *)1 : NULL);
+    old->flags = prior.used ? prior.flags : 0;
     old->restorer = NULL;
     if (getenv("ELFONMAC_VERBOSE"))
       fprintf(stderr, "[SIG] old-mask sig=%d\n", sig);
@@ -1981,7 +1977,7 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
 long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
                          size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  (void)sigsetsize;
+  if(sigsetsize!=8)return fail(22);
   int mh;
   switch (how) {
   case 0: mh = SIG_BLOCK; break;
@@ -2004,7 +2000,7 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
   if (old) {
     uint32_t bits = 0;
     for (int s = 1; s <= 32; s++)
-      if (sigismember(&mold, s)) bits |= 1U << (s - 1);
+      if (sigismember(&mold, s)==1) bits |= 1U << (s - 1);
     mac_sigset_to_linux(bits, old);
   }
   return 0;
@@ -2081,35 +2077,44 @@ struct linux_sysinfo {
 
 /* Linux struct rusage (aarch64): timeval(16)x2 + 14 x long */
 struct linux_rusage {
-  struct timeval ru_utime, ru_stime;
-  long ru_maxrss, ru_ixrss, ru_idrss, ru_isrss, ru_minflt, ru_majflt;
-  long ru_nswap, ru_inblock, ru_oublock, ru_msgsnd, ru_msgrcv;
-  long ru_nsignals, ru_nvcsw, ru_nivcsw;
+  struct { int64_t sec,usec; } ru_utime,ru_stime;
+  int64_t ru_maxrss,ru_ixrss,ru_idrss,ru_isrss,ru_minflt,ru_majflt;
+  int64_t ru_nswap,ru_inblock,ru_oublock,ru_msgsnd,ru_msgrcv;
+  int64_t ru_nsignals,ru_nvcsw,ru_nivcsw;
 };
-
+static void translate_rusage(struct linux_rusage *out,const struct rusage *in){
+  memset(out,0,sizeof(*out));
+  out->ru_utime.sec=in->ru_utime.tv_sec;out->ru_utime.usec=in->ru_utime.tv_usec;
+  out->ru_stime.sec=in->ru_stime.tv_sec;out->ru_stime.usec=in->ru_stime.tv_usec;
+  out->ru_maxrss=in->ru_maxrss/1024; /* Darwin bytes -> Linux KiB */
+#define COPY(field) out->field=in->field
+  COPY(ru_ixrss);COPY(ru_idrss);COPY(ru_isrss);COPY(ru_minflt);COPY(ru_majflt);
+  COPY(ru_nswap);COPY(ru_inblock);COPY(ru_oublock);COPY(ru_msgsnd);COPY(ru_msgrcv);
+  COPY(ru_nsignals);COPY(ru_nvcsw);COPY(ru_nivcsw);
+#undef COPY
+}
 long hook_getrusage(int who, struct linux_rusage *buf) {
+  if(!buf)return fail(14);
+  int host;
+  if(who==0)host=RUSAGE_SELF;
+  else if(who==-1)host=RUSAGE_CHILDREN;
+  else return fail(22);
   struct rusage ru;
-  long r = RET(getrusage(who == 0 ? RUSAGE_SELF : RUSAGE_CHILDREN, &ru));
-  if (r == -1) return r;
-  memset(buf, 0, sizeof(*buf));
-  buf->ru_utime = ru.ru_utime;
-  buf->ru_stime = ru.ru_stime;
-  buf->ru_maxrss = ru.ru_maxrss;
-  buf->ru_minflt = ru.ru_minflt;
-  buf->ru_majflt = ru.ru_majflt;
-  buf->ru_nvcsw = ru.ru_nvcsw;
-  buf->ru_nivcsw = ru.ru_nivcsw;
+  if(getrusage(host,&ru))return RET(-1);
+  translate_rusage(buf,&ru);
   return 0;
 }
-
-long hook_wait4(int pid, int *status, int options, void *rusage) {
-  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  int st = 0;
-  pid_t r = wait4(pid, &st, options, NULL);
-  if (r == -1) return RET(r);
-  if (r > 0 && (WIFEXITED(st) || WIFSIGNALED(st))) eom_guest_reaped(r);
-  if (status) *status = st;
-  if (rusage) memset(rusage, 0, sizeof(struct linux_rusage));
+long hook_wait4(int pid,int *status,int options,void *rusage){
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore)))=tls_guard_enter();
+  int st=0,host_opts;
+  if(eom_wait_options(options,&host_opts))return RET(-1);
+  struct rusage ru;
+  pid_t r=wait4(pid,&st,host_opts,rusage?&ru:NULL);
+  if(r<0)return RET(-1);
+  if(!r)return 0; /* WNOHANG: leave output buffers unchanged */
+  if(WIFEXITED(st)||WIFSIGNALED(st))eom_guest_reaped(r);
+  if(status)*status=eom_wait_status(st);
+  if(rusage)translate_rusage(rusage,&ru);
   return r;
 }
 
@@ -2207,7 +2212,8 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
   return r;
 }
 long hook_rt_sigsuspend(const uint64_t *mask, size_t sz) {
-  (void)sz;
+  if(sz!=8)return fail(22);
+  if(!mask)return fail(14);
   sigset_t s;
   sigemptyset(&s);
   if (mask) {
@@ -2219,11 +2225,14 @@ long hook_rt_sigsuspend(const uint64_t *mask, size_t sz) {
   return fail(4); /* EINTR */
 }
 long hook_rt_sigpending(uint64_t *set, size_t sz) {
+  if(sz!=8)return fail(22);
+  if(!set)return fail(14);
   sigset_t s;
-  sigemptyset(&s);
-  if (sigpending(&s) == -1) return RET(-1);
-  (void)sz;
-  if (set) mac_sigset_to_linux(0, set);
+  if(sigpending(&s)<0)return RET(-1);
+  uint32_t bits=0;
+  for(int sig=1;sig<=32;sig++)
+    if(sigismember(&s,sig)==1)bits|=1U<<(sig-1);
+  mac_sigset_to_linux(bits,set);
   return 0;
 }
 /* Reenter the loader with the Linux argv/envp and all namespace options.
