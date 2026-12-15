@@ -17,4 +17,5 @@ int eom_vm_sync(void *addr,size_t len,int flags);
 int eom_vm_mincore(void *addr,size_t len,unsigned char *vec);
 int eom_vm_can_read(void *addr,size_t len);
 size_t eom_vm_bytes(void);
+int eom_vm_futex_shared(const void *addr);
 #endif

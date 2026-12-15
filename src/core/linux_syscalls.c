@@ -12,6 +12,7 @@
 #include "guest_cred_wire.h"
 #include "guest_fcntl.h"
 #include "threading.h"
+#include "guest_shared_futex.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1118,6 +1119,17 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
  * Cross-process shared futexes are not implemented. */
 long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if(!(op&FUTEX_WAIT_PRIVATE)){
+    int shared=eom_vm_futex_shared(uaddr);
+    if(shared<0)return fail(14);
+    if(shared){
+      int rc=eom_shared_futex(uaddr,op,(uint32_t)val,timeout,val3);
+      return RET(rc);
+    }
+    int cmd=op&127;
+    if((cmd==FUTEX_REQUEUE||cmd==FUTEX_CMP_REQUEUE)&&eom_vm_futex_shared(uaddr2))
+      return fail(38);
+  }
   return elf_futex(uaddr,op,(uint32_t)val,timeout,(uintptr_t)uaddr2,val3);
 }
 /* Traducao de numeros de sinal Linux<->macOS (definida junto ao bridge). */

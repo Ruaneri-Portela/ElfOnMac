@@ -21,6 +21,7 @@ set(COMMON_SOURCES
   src/core/linux_syscalls.c
   src/fs/linuxfs.c
   src/threads/threading.c
+  src/core/guest_shared_futex.c
   src/graphics/opengl.c
   elf/dynload.c
   src/graphics/glsw.c
@@ -154,6 +155,11 @@ if(BUILD_TESTING)
   target_link_libraries(stub_alloc_test PRIVATE Threads::Threads)
   add_test(NAME stub_alloc_regression COMMAND stub_alloc_test)
   set_tests_properties(stub_alloc_regression PROPERTIES TIMEOUT 30)
+  add_executable(guest_shared_futex_test tests/guest_shared_futex_test.c src/core/guest_shared_futex.c)
+  target_include_directories(guest_shared_futex_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(guest_shared_futex_test PRIVATE -UNDEBUG)
+  add_test(NAME guest_shared_futex_regression COMMAND guest_shared_futex_test)
+  set_tests_properties(guest_shared_futex_regression PROPERTIES TIMEOUT 30)
   add_executable(guest_fcntl_test tests/guest_fcntl_test.c src/core/guest_fcntl.c)
   target_include_directories(guest_fcntl_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(guest_fcntl_test PRIVATE -UNDEBUG)

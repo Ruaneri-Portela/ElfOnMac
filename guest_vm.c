@@ -9,7 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #define MAX_REGIONS 4096
-typedef struct { uintptr_t lo,hi; int image,prot,anonymous; } region;
+typedef struct { uintptr_t lo,hi; int image,prot,anonymous,shared; } region;
 static region regions[MAX_REGIONS];
 static size_t count,used,page,budget=1024ULL*1024*1024,single=512ULL*1024*1024;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
@@ -70,7 +70,7 @@ static void erase(uintptr_t lo,uintptr_t hi){
 static void coalesce(void){
   for(size_t i=1;i<count;){
     region *a=&regions[i-1],*b=&regions[i];
-    if(a->hi==b->lo&&a->image==b->image&&a->prot==b->prot&&a->anonymous==b->anonymous){
+    if(a->hi==b->lo&&a->image==b->image&&a->prot==b->prot&&a->anonymous==b->anonymous&&a->shared==b->shared){
       a->hi=b->hi;memmove(b,b+1,(count-i-1)*sizeof(region));count--;
     }else i++;
   }
@@ -88,7 +88,7 @@ int eom_vm_register_image(void *addr,size_t len){
   pthread_mutex_lock(&lock);
   int rc=0;
   if(count>=MAX_REGIONS||overlap(lo,hi))rc=err(EINVAL);
-  else insert((region){lo,hi,1,0,0});
+  else insert((region){lo,hi,1,0,0,0});
   pthread_mutex_unlock(&lock);return rc;
 }
 void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace){
@@ -114,7 +114,7 @@ void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int n
   if(noreplace&&p!=addr){munmap(p,n);p=MAP_FAILED;errno=EEXIST;goto done;}
   lo=(uintptr_t)p;hi=lo+n;
   if(fixed)erase(lo,hi);
-  insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE)});
+  insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),!!(flags&MAP_SHARED)});
   used+=n;coalesce();
 done:
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
@@ -190,4 +190,19 @@ int eom_vm_can_read(void *addr,size_t len){
 }
 size_t eom_vm_bytes(void){
   pthread_mutex_lock(&lock);size_t n=used;pthread_mutex_unlock(&lock);return n;
+}
+
+/* 1 = readable shared mapping, -1 = shared but inaccessible, 0 = local. */
+int eom_vm_futex_shared(const void *addr){
+  uintptr_t a=(uintptr_t)addr;
+  int result=0;
+  pthread_mutex_lock(&lock);
+  for(size_t i=0;i<count;i++){
+    const region *r=&regions[i];
+    if(r->shared&&a>=r->lo&&a<r->hi&&r->hi-a>=4){
+      result=(r->prot&PROT_READ)?1:-1;break;
+    }
+  }
+  pthread_mutex_unlock(&lock);
+  return result;
 }

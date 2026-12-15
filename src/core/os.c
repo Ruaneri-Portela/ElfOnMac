@@ -477,7 +477,7 @@ void os_exit(int code) {
      * semantics -- clear the tid word and wake any futex waiter (join). */
     if (g_clear_child_tid) {
       __atomic_store_n(g_clear_child_tid,0,__ATOMIC_RELEASE);
-      elf_futex((uint32_t *)g_clear_child_tid,FUTEX_WAKE,1,NULL,0,0);
+      hook_futex(g_clear_child_tid,FUTEX_WAKE,1,NULL,NULL,0);
       g_clear_child_tid=NULL;
     }
     eom_unregister_guest_tid(g_guest_tid);
