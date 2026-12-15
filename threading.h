@@ -10,16 +10,19 @@
 #define FUTEX_FD 2
 #define FUTEX_REQUEUE 3
 #define FUTEX_CMP_REQUEUE 4
+#define FUTEX_WAIT_BITSET 9
+#define FUTEX_WAKE_BITSET 10
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAKE_PRIVATE 129
 #define FUTEX_CLOCK_REALTIME 256
 
 void elf_threading_init(void);
 
-/* Emulacao de futex usando pthread mutex/cond do macOS.
- * Retorna 0, -EAGAIN (11), -ETIMEDOUT (110) ou -ENOSYS (38). */
+/* Linux futex ABI: WAIT timeout is relative, WAIT_BITSET absolute.
+ * For REQUEUE, timeout carries the integer requeue count and val2 the
+ * destination address. Wake/requeue return affected waiter counts. */
 int elf_futex(uint32_t *uaddr, int op, uint32_t val,
-              const struct timespec *timeout, uint32_t val2, int bitset);
+              const struct timespec *timeout, uintptr_t val2, int bitset);
 
 /* Mutex "futex" no estilo Linux (0 = destravado, 1 = travado, 2 = disputado) */
 int elf_mutex_lock(uint32_t *m);

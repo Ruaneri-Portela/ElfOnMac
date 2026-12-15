@@ -1,0 +1,20 @@
+name: Threading regression tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  threading:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test portable threading layer
+        run: |
+          clang -std=gnu11 -Wall -Wextra -Werror -pthread -I. tests/threading_test.c threading.c -o /tmp/elfonmac-threading-test
+          /tmp/elfonmac-threading-test

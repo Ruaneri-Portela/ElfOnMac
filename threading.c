@@ -1,118 +1,204 @@
-/*
- * threading.c — futex, mutex e condition variables em cima dos pthreads
- * do macOS. O codigo convidado Linux usa futex; nos traduzimos para
- * mutex/cond por endereco de futex (uma tabela hash pequena).
- */
+/* Linux futex emulation on host pthreads. */
 #include "threading.h"
 
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdlib.h>
-#include <string.h>
+#include <stdint.h>
 
-#define NBUCKETS 256
+typedef struct waiter {
+  uint32_t *addr;
+  uint32_t mask;
+  int woken;
+  pthread_cond_t cond;
+  struct waiter *next;
+} waiter_t;
 
-typedef struct bucket {
-  pthread_mutex_t m;
-  pthread_cond_t c;
-  int waiters;
-  struct bucket *next;
-} bucket_t;
-
-static bucket_t buckets[NBUCKETS];
-static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
-static int threading_ready;
+/* A single queue lock also makes cross-address requeue atomic. The condition
+ * belongs to the waiter, not to a hash bucket shared by unrelated addresses. */
+static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static waiter_t *waiters;
 
 void elf_threading_init(void) {
-  if (threading_ready)
-    return;
-  for (int i = 0; i < NBUCKETS; i++) {
-    pthread_mutex_init(&buckets[i].m, NULL);
-    pthread_cond_init(&buckets[i].c, NULL);
-  }
-  threading_ready = 1;
+  /* Static initialization is thread-safe and needs no reset. */
 }
 
-static bucket_t *get_bucket(uint32_t *uaddr) {
-  unsigned long key = ((unsigned long)(uintptr_t)uaddr >> 4) & (NBUCKETS - 1);
-  pthread_mutex_lock(&table_lock);
-  bucket_t *b = &buckets[key];
-  pthread_mutex_unlock(&table_lock);
-  /* mutex da bucket e inicializado estaticamente a zero (PTHREAD_MUTEX_INITIALIZER) */
-  return b;
+static int valid_time(const struct timespec *t) {
+  return t->tv_sec >= 0 && t->tv_nsec >= 0 && t->tv_nsec < 1000000000L;
+}
+
+static int before(const struct timespec *a, const struct timespec *b) {
+  return a->tv_sec < b->tv_sec ||
+         (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
+}
+
+static int add_time(struct timespec *a, const struct timespec *b) {
+  time_t seconds;
+  if (__builtin_add_overflow(a->tv_sec, b->tv_sec, &seconds))
+    return -22;
+  long nanos = a->tv_nsec + b->tv_nsec;
+  if (nanos >= 1000000000L) {
+    if (__builtin_add_overflow(seconds, (time_t)1, &seconds))
+      return -22;
+    nanos -= 1000000000L;
+  }
+  a->tv_sec = seconds;
+  a->tv_nsec = nanos;
+  return 0;
+}
+
+static struct timespec subtract_time(struct timespec a, struct timespec b) {
+  a.tv_sec -= b.tv_sec;
+  a.tv_nsec -= b.tv_nsec;
+  if (a.tv_nsec < 0) {
+    a.tv_sec--;
+    a.tv_nsec += 1000000000L;
+  }
+  return a;
+}
+
+/* Convert guest timeouts into a deadline on the selected Linux clock. */
+static int futex_deadline(int base, int op, const struct timespec *timeout,
+                          clockid_t *clock, struct timespec *deadline) {
+  if (!valid_time(timeout))
+    return -22;
+  *clock = (op & FUTEX_CLOCK_REALTIME) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+  *deadline = *timeout;
+  if (base == FUTEX_WAIT) {
+    if (clock_gettime(*clock, deadline) != 0)
+      return -22;
+    return add_time(deadline, timeout);
+  }
+  return 0;
+}
+
+static int wait_on_deadline(waiter_t *w, clockid_t clock,
+                            const struct timespec *deadline) {
+  if (!deadline)
+    return pthread_cond_wait(&w->cond, &queue_lock);
+  struct timespec now;
+  if (clock_gettime(clock, &now) != 0)
+    return EINVAL;
+  if (!before(&now, deadline))
+    return ETIMEDOUT;
+#if defined(__APPLE__)
+  if (clock == CLOCK_MONOTONIC) {
+    struct timespec remaining = subtract_time(*deadline, now);
+    return pthread_cond_timedwait_relative_np(&w->cond, &queue_lock, &remaining);
+  }
+  return pthread_cond_timedwait(&w->cond, &queue_lock, deadline);
+#else
+  /* The condition uses CLOCK_REALTIME by default on non-Darwin hosts. */
+  if (clock == CLOCK_MONOTONIC) {
+    struct timespec remaining = subtract_time(*deadline, now), abs;
+    if (clock_gettime(CLOCK_REALTIME, &abs) || add_time(&abs, &remaining))
+      return EINVAL;
+    return pthread_cond_timedwait(&w->cond, &queue_lock, &abs);
+  }
+  return pthread_cond_timedwait(&w->cond, &queue_lock, deadline);
+#endif
+}
+
+static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
+  int n = 0;
+  for (waiter_t *w = waiters; w && n < count; w = w->next) {
+    if (!w->woken && w->addr == addr && (w->mask & mask)) {
+      w->woken = 1;
+      pthread_cond_signal(&w->cond);
+      n++;
+    }
+  }
+  return n;
 }
 
 int elf_futex(uint32_t *uaddr, int op, uint32_t val,
-              const struct timespec *timeout, uint32_t val2, int bitset) {
-  (void)val2;
-  (void)bitset;
+              const struct timespec *timeout, uintptr_t val2, int bitset) {
   if (!uaddr)
-    return -14; /* EFAULT */
-  elf_threading_init();
-  int base = op & 0x7f; /* remove FUTEX_PRIVATE/CLOCK_REALTIME */
-  bucket_t *b = get_bucket(uaddr);
-
-  if (base == FUTEX_WAIT) {
-    int r = 0;
-    pthread_mutex_lock(&b->m);
-    if (atomic_load((_Atomic uint32_t *)uaddr) != val) {
-      r = -11; /* EAGAIN */
-    } else {
-      b->waiters++;
-      if (timeout) {
-        struct timespec abs = *timeout;
-        r = pthread_cond_timedwait(&b->c, &b->m, &abs);
-        if (r == ETIMEDOUT)
-          r = -110;
-        else if (r != 0)
-          r = -1;
-      } else {
-        pthread_cond_wait(&b->c, &b->m);
-      }
-      b->waiters--;
+    return -14;
+  if ((uintptr_t)uaddr & 3)
+    return -22;
+  int base = op & ~(FUTEX_CLOCK_REALTIME | FUTEX_WAIT_PRIVATE);
+  if ((op & FUTEX_CLOCK_REALTIME) && base != FUTEX_WAIT_BITSET)
+    return -38;
+  uint32_t mask = (base == FUTEX_WAIT_BITSET || base == FUTEX_WAKE_BITSET)
+                    ? (uint32_t)bitset : UINT32_MAX;
+  if (!mask)
+    return -22;
+  if (base == FUTEX_WAIT || base == FUTEX_WAIT_BITSET) {
+    clockid_t clock = CLOCK_MONOTONIC;
+    struct timespec deadline;
+    if (timeout) {
+      int r = futex_deadline(base, op, timeout, &clock, &deadline);
+      if (r)
+        return r;
     }
-    pthread_mutex_unlock(&b->m);
+    waiter_t w = { .addr = uaddr, .mask = mask };
+    if (pthread_cond_init(&w.cond, NULL))
+      return -12;
+    pthread_mutex_lock(&queue_lock);
+    int r = 0;
+    if (atomic_load((_Atomic uint32_t *)uaddr) != val) {
+      r = -11;
+    } else {
+      w.next = waiters;
+      waiters = &w;
+      while (!w.woken) {
+        int err = wait_on_deadline(&w, clock, timeout ? &deadline : NULL);
+        if (!w.woken && err) {
+          r = err == ETIMEDOUT ? -110 : -22;
+          break;
+        }
+      }
+      waiter_t **p = &waiters;
+      while (*p != &w)
+        p = &(*p)->next;
+      *p = w.next;
+    }
+    pthread_mutex_unlock(&queue_lock);
+    pthread_cond_destroy(&w.cond);
     return r;
   }
-  if (base == FUTEX_WAKE) {
-    int n = (int)val;
-    pthread_mutex_lock(&b->m);
-    if (n >= b->waiters) {
-      pthread_cond_broadcast(&b->c);
-      b->waiters = 0;
-    } else if (n > 0) {
-      for (int i = 0; i < n && b->waiters > 0; i++) {
-        pthread_cond_signal(&b->c);
-        b->waiters--;
-      }
-    }
-    pthread_mutex_unlock(&b->m);
-    return 0;
+  if (base == FUTEX_WAKE || base == FUTEX_WAKE_BITSET) {
+    if (val > INT32_MAX)
+      return -22;
+    pthread_mutex_lock(&queue_lock);
+    int n = wake_locked(uaddr, (int)val, mask);
+    pthread_mutex_unlock(&queue_lock);
+    return n;
   }
   if (base == FUTEX_REQUEUE || base == FUTEX_CMP_REQUEUE) {
+    uint32_t *dst = (uint32_t *)val2;
+    uintptr_t count = (uintptr_t)timeout;
+    if (!dst)
+      return -14;
+    if (((uintptr_t)dst & 3) || dst == uaddr ||
+        val > INT32_MAX || count > INT32_MAX)
+      return -22;
+    pthread_mutex_lock(&queue_lock);
     if (base == FUTEX_CMP_REQUEUE &&
-        atomic_load((_Atomic uint32_t *)uaddr) != val2)
+        atomic_load((_Atomic uint32_t *)uaddr) != (uint32_t)bitset) {
+      pthread_mutex_unlock(&queue_lock);
       return -11;
-    pthread_mutex_lock(&b->m);
-    int wake = (int)val;
-    for (int i = 0; i < wake && b->waiters > 0; i++) {
-      pthread_cond_signal(&b->c);
-      b->waiters--;
     }
-    pthread_mutex_unlock(&b->m);
-    return b->waiters;
+    int n = wake_locked(uaddr, (int)val, UINT32_MAX);
+    for (waiter_t *w = waiters; w && count && n < INT32_MAX; w = w->next) {
+      if (!w->woken && w->addr == uaddr) {
+        w->addr = dst;
+        count--;
+        n++;
+      }
+    }
+    pthread_mutex_unlock(&queue_lock);
+    return n;
   }
-  return -38; /* ENOSYS */
+  return -38;
 }
 
 int elf_mutex_lock(uint32_t *m) {
-  uint32_t c = atomic_load((_Atomic uint32_t *)m);
-  if (c == 0 && atomic_compare_exchange_strong((_Atomic uint32_t *)m, &c, 1))
+  uint32_t c = 0;
+  if (atomic_compare_exchange_strong((_Atomic uint32_t *)m, &c, 1))
     return 0;
-  if (c != 2)
-    atomic_store((_Atomic uint32_t *)m, 2);
-  while (atomic_load((_Atomic uint32_t *)m) != 0) {
+  while (atomic_exchange((_Atomic uint32_t *)m, 2) != 0) {
     int r = elf_futex(m, FUTEX_WAIT_PRIVATE, 2, NULL, 0, 0);
     if (r != 0 && r != -11)
       return r;
@@ -124,7 +210,7 @@ int elf_mutex_trylock(uint32_t *m) {
   uint32_t c = 0;
   if (atomic_compare_exchange_strong((_Atomic uint32_t *)m, &c, 1))
     return 0;
-  return -16; /* EBUSY */
+  return -16;
 }
 
 int elf_mutex_unlock(uint32_t *m) {
@@ -135,20 +221,20 @@ int elf_mutex_unlock(uint32_t *m) {
 
 int elf_cond_wait(uint32_t *cond, uint32_t *mutex,
                   const struct timespec *abstime) {
-  /* libera o mutex externo, dorme no futex da cond, readquire */
+  uint32_t seq = atomic_load((_Atomic uint32_t *)cond);
   elf_mutex_unlock(mutex);
-  int r = elf_futex(cond, FUTEX_WAIT_PRIVATE,
-                    atomic_load((_Atomic uint32_t *)cond), abstime, 0, 0);
-  elf_mutex_lock(mutex);
-  return r;
+  int op = FUTEX_WAIT_BITSET | FUTEX_WAIT_PRIVATE | FUTEX_CLOCK_REALTIME;
+  int r = elf_futex(cond, op, seq, abstime, 0, -1);
+  int lock_r = elf_mutex_lock(mutex);
+  return lock_r ? lock_r : (r == -11 ? 0 : r);
 }
 
 int elf_cond_signal(uint32_t *cond) {
-  atomic_fetch_add((_Atomic uint32_t *)cond, 1); /* gera o wait */
+  atomic_fetch_add((_Atomic uint32_t *)cond, 1);
   return elf_futex(cond, FUTEX_WAKE_PRIVATE, 1, NULL, 0, 0);
 }
 
 int elf_cond_broadcast(uint32_t *cond) {
-  atomic_fetch_add((_Atomic uint32_t *)cond, 1); /* gera o wait */
+  atomic_fetch_add((_Atomic uint32_t *)cond, 1);
   return elf_futex(cond, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, 0, 0);
 }

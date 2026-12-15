@@ -768,7 +768,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     return 1; /* numero de CPUs */
   case 56: return do_clone(r, a0, a1, a4);            /* clone */
   case 202: return elf_futex((uint32_t *)a0, (int)a1, (uint32_t)a2,
-                             (const struct timespec *)a3, (uint32_t)a4,
+                             (const struct timespec *)a3, (uintptr_t)a4,
                              (int)a5); /* futex */
   case 218:
     *(long *)(uintptr_t)guest_to_host((uint64_t)a0) = 1;
