@@ -9,6 +9,7 @@
 
 #include "elfonmac.h"
 #include "guest_vm.h"
+#include "guest_limits.h"
 #include <pthread.h>
 #include "linuxfs.h"
 #include <errno.h>
@@ -158,6 +159,7 @@ int os_open(long dirfd, long path, long flags, long mode) {
 }
 
 int os_close(long fd) {
+  if (fd == eom_session_fd()) return -9;
   if (fd >= LFS_FD_BASE)
     return lfs_close((int)fd);
   int r = close((int)fd);
@@ -450,6 +452,7 @@ void *os_brk(long addr) {
 }
 
 int os_fcntl(long fd, long cmd, long arg) {
+  if (fd == eom_session_fd()) return -9;
   /* F_GETFL/F_SETFL tem os mesmos numeros (3/4) */
   if (cmd == 1030) cmd = 67; /* Linux F_DUPFD_CLOEXEC == macOS F_DUPFD_CLOEXEC */
   if (cmd == 4 && (arg & L_O_NONBLOCK))

@@ -16,6 +16,7 @@
 #include "nethelper.h"
 #include "guest_paths.h"
 #include "guest_vm.h"
+#include "guest_limits.h"
 
 static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
   return v >= lo + (uint64_t)bias ? v - (uint64_t)bias : v;
@@ -844,6 +845,7 @@ int main(int argc, const char **argv) {
     return 1;
   }
 
+  if (eom_session_init()) die("guest session limits");
   page_size = (uint64_t)sysconf(_SC_PAGESIZE);
 
   /* Com chroot, o ELF do convidado e um caminho dentro da raiz. */
@@ -1151,6 +1153,10 @@ int main(int argc, const char **argv) {
     }
     uint64_t ilo = align_down(ivmin);
     uint64_t ispan = align_up(ivmax) - ilo;
+    if (ispan > EOM_VM_MAX_IMAGE) {
+      fprintf(stderr, "[-] interpreter image exceeds memory limit\n");
+      free(iph); close(ifd); close(fd); return 1;
+    }
     /* The old fixed 64 MiB offset could overwrite the image or JIT.
      * Prefer unused pages in our arena; otherwise request a non-fixed hint. */
     uintptr_t iwant = (uintptr_t)base + 0x4000000;
@@ -1173,6 +1179,7 @@ int main(int argc, const char **argv) {
                 MAP_PRIVATE | MAP_ANON, -1, 0);
     if (ib == MAP_FAILED)
       die("mmap interp");
+    if (eom_vm_register_image(ib, ispan)) die("register interpreter image");
     for (int i = 0; i < ieh.e_phnum; i++) {
       if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)
         continue;
@@ -1844,26 +1851,7 @@ int main(int argc, const char **argv) {
     return 0;
   }
 
-  /* sh sem -c: le comandos do stdin e executa via "sh -c" */
-  if (eh.e_machine == EM_AARCH64 && argc >= 2 &&
-      (!strcmp(argv[1], "sh") || !strcmp(argv[1], "ash")) &&
-      argc == 2) {
-    char line[4096];
-    int interactive = isatty(STDIN_FILENO);
-    while (1) {
-      if (interactive) { fputs("busybox$ ", stdout); fflush(stdout); }
-      if (!fgets(line, sizeof(line), stdin)) break;
-      size_t n = strlen(line);
-      while (n && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
-      if (!*line) continue;
-      if (!strcmp(line, "exit")) break;
-      char cmd[8192];
-      snprintf(cmd, sizeof(cmd), "'%s' '%s' sh -c '%s'",
-               g_loader_path, g_guest_elf ? g_guest_elf : argv[1], line);
-      system(cmd);
-    }
-    return 0;
-  }
+  /* Guest shell input must not be interpreted by a host shell. */
 
   /* Heap e TLS emulados para o convidado arm64 */
   if (eh.e_machine == EM_AARCH64) {

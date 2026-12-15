@@ -18,6 +18,7 @@
 
 #include "elf.h"
 #include "elfonmac.h"
+#include "guest_limits.h"
 #include "elf/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
@@ -282,7 +283,9 @@ typedef struct {
 } clone_ctx_t;
 
 static void *clone_child(void *arg) {
-  clone_ctx_t *c = arg;
+  clone_ctx_t saved = *(clone_ctx_t *)arg;
+  free(arg);
+  clone_ctx_t *c = &saved;
   if (c->set_tls)
     guest_fs_base = guest_to_host(c->tls);
   /* cada thread convidada tem a sua propria hook stack */
@@ -310,7 +313,11 @@ static void *clone_child(void *arg) {
 }
 
 static long do_clone(amd64_regs_t *r, long flags, long stack, long tls) {
+  if (!(flags & 0x10000)) return hook_fork_safe();
+  if (!stack) return -22;
+  if (eom_thread_reserve()) return -11;
   clone_ctx_t *c = calloc(1, sizeof(*c));
+  if (!c) { eom_thread_refund(); return -12; }
   c->regs = *r;
   c->stack = (uint64_t)stack;
   c->set_tls = (flags & 0x80000) != 0; /* CLONE_SETTLS */
@@ -318,8 +325,10 @@ static long do_clone(amd64_regs_t *r, long flags, long stack, long tls) {
   pthread_t tid;
   if (pthread_create(&tid, NULL, clone_child, c) != 0) {
     free(c);
+    eom_thread_refund();
     return -11;
   }
+  pthread_detach(tid);
   return (long)(uintptr_t)tid;
 }
 
@@ -533,16 +542,12 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 38: return hook_setitimer((int)a0, (const struct itimerval *)a1,
                                   (struct itimerval *)a2);
   case 40: return hook_sendfile((int)a0, (int)a1, (long *)a2, (size_t)a3);
-  case 32: return dup((int)a0);                       /* dup */
-  case 33: return dup2((int)a0, (int)a1);             /* dup2 */
-  case 292: { /* dup3: fd, newfd, flags(O_CLOEXEC) */
-    int r = dup2((int)a0, (int)a1);
-    if (r >= 0 && ((int)a2 & 0x80000)) fcntl(r, F_SETFD, FD_CLOEXEC);
-    return r;
-  }
+  case 32: return hook_dup((int)a0);                       /* dup */
+  case 33: return hook_dup2((int)a0, (int)a1);             /* dup2 */
+  case 292: return hook_dup3((int)a0, (int)a1, (int)a2);
   case 16: return os_ioctl(a0, a1, a2);               /* ioctl */
   case 7: return poll((struct pollfd *)a0, (nfds_t)a1, (int)a2); /* poll */
-  case 57: return fork();                              /* fork */
+  case 57: return hook_fork_safe();                              /* fork */
   case 61: return hook_wait4((int)a0, (int *)a1, (int)a2, (void *)a3);
   case 22: { /* pipe */
     int fds[2];
@@ -622,7 +627,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                             (struct timespec *)a1);    /* nanosleep */
   case 39: return os_getpid();                         /* getpid */
   case 109: return 0;                                  /* setpgid: nao muda o grupo */
-  case 58: return fork();                              /* vfork (aprox.) */
+  case 58: return hook_fork_safe();                              /* vfork (aprox.) */
   case 59: { /* execve: reexecuta o loader com o applet pedido */
     extern const char *g_loader_path, *g_guest_elf;
     /* traceroute: o macOS recusa raw sockets TTL baixos do convidado;
@@ -672,7 +677,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 62: /* kill: ignorar sinais de job control do convidado */
     if ((int)a1 == 20 || (int)a1 == 21 || (int)a1 == 22)
       return 0;
-    return kill((pid_t)a0, (int)a1);
+    return hook_kill((int)a0, (int)a1);
   case 63: return os_uname(a0);                        /* uname */
   case 74: return hook_fsync((int)a0);
   case 75: return hook_fdatasync((int)a0);

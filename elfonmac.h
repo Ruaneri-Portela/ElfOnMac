@@ -165,6 +165,7 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
                 int val3);
 long hook_tgkill(int tgid, int tid, int sig);
 long hook_kill(int pid, int sig);
+long hook_fork_safe(void);
 long hook_tkill(int tid, int sig);
 long hook_prctl(int option, unsigned long a2, unsigned long a3,
                 unsigned long a4, unsigned long a5);

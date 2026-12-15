@@ -5,6 +5,7 @@
 #include "host_compat.h"
 #include "guest_paths.h"
 #include "guest_vm.h"
+#include "guest_limits.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -640,10 +641,11 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2,
   return fail(38); /* ENOSYS para ops nao emuladas */
 }
 long hook_tgkill(int tgid, int tid, int sig) {
-  (void)tgid;
+  if (tgid != getpid()) return fail(1);
   return hook_tkill(tid, sig);
 }
-long hook_kill(int pid, int sig) { return RET(kill(pid, sig)); }
+long hook_kill(int pid, int sig) { return RET(eom_guest_kill(pid, sig)); }
+long hook_fork_safe(void) { return RET(eom_guest_fork()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 long hook_tkill(int tid, int sig) {
   if (sig == 6 && getenv("EOM_DEBUG_ABORT")) {
@@ -1081,6 +1083,7 @@ long hook_wait4(int pid, int *status, int options, void *rusage) {
   int st = 0;
   pid_t r = wait4(pid, &st, options, NULL);
   if (r == -1) return RET(r);
+  if (r > 0 && (WIFEXITED(st) || WIFSIGNALED(st))) eom_guest_reaped(r);
   if (status) *status = st;
   if (rusage) memset(rusage, 0, sizeof(struct linux_rusage));
   return r;
@@ -1095,15 +1098,18 @@ long hook_capset(void *header, void *data) {
   (void)header; (void)data; return 0;
 }
 long hook_getpriority(int which, int who) {
-  int r = getpriority(which == 1 ? PRIO_PROCESS : which == 2 ? PRIO_PGRP
-                                                             : PRIO_USER,
-                      who);
-  return RET(r);
+  if (which != 0 || (who != 0 && who != getpid())) return fail(1);
+  errno = 0;
+  int r = getpriority(PRIO_PROCESS, 0);
+  return errno ? -to_linux_errno(errno) : 20 - r;
 }
 long hook_setpriority(int which, int who, int niceval) {
-  return RET(setpriority(which == 1 ? PRIO_PROCESS
-                                    : which == 2 ? PRIO_PGRP : PRIO_USER,
-                         who, niceval));
+  if (which != 0 || (who != 0 && who != getpid())) return fail(1);
+  errno = 0;
+  int current = getpriority(PRIO_PROCESS, 0);
+  if (errno) return RET(-1);
+  if (niceval < current) return fail(1);
+  return RET(setpriority(PRIO_PROCESS, 0, niceval));
 }
 long hook_unshare(int flags) { (void)flags; return 0; }
 long hook_reboot(int magic1, int magic2, int cmd, void *arg) {
@@ -1366,7 +1372,10 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
   if ((flags & 0x100UL) && (flags & 0x10000UL)) {
     /* CLONE_VM|CLONE_THREAD: real guest thread on its own host pthread,
      * with the guest stack, guest TLS and svc-time registers. */
+    if (!stack || !(frame || cur_save_frame())) return fail(22);
+    if (eom_thread_reserve()) return RET(-1);
     thread_start_t *t = calloc(1, sizeof(*t));
+    if (!t) { eom_thread_refund(); return fail(12); }
     t->stack = stack;
     t->tls = (flags & EOM_CLONE_SETTLS) ? tls : 0;
     t->ctid = ctid;
@@ -1383,19 +1392,21 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       t->regs[29] = sa[496 / 8]; /* x30 */
       t->regs[30] = resume_pc;  /* child entry: svc+4 */
     }
+    int child_tid = t->tid;
     pthread_t th;
     int e = pthread_create(&th, NULL, thread_starter, t);
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[THR] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n",
               flags, stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
-    if (e) { free(t); return fail(11); }
-    if ((flags & EOM_CLONE_PARENT_SETTID) && ptid) *ptid = t->tid;
-    return t->tid;
+    if (e) { free(t); eom_thread_refund(); return fail(11); }
+    pthread_detach(th);
+    if ((flags & EOM_CLONE_PARENT_SETTID) && ptid) *ptid = child_tid;
+    return child_tid;
   }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] clone fork flags=%#lx stack=%p\n", flags, stack);
-  pid_t p = fork();
+  pid_t p = eom_guest_fork();
   if (p == 0) {
     EOM_WRITE_TP(g_guest_tp);
     if (getenv("EOM_DEBUG_EXEC"))
@@ -1951,6 +1962,7 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   return r;
 }
 long hook_close_fd(int fd) {
+  if (fd == eom_session_fd()) return fail(9);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;
@@ -2016,14 +2028,21 @@ long hook_pipe2(int fds[2], int flags) {
   if (flags & LINUX_O_CLOEXEC) mflags |= O_CLOEXEC;
   return RET(eom_host_pipe2(fds, mflags));
 }
-long hook_dup(int fd) { return RET(dup(fd)); }
+long hook_dup(int fd) {
+  return fd == eom_session_fd() ? fail(9) : RET(dup(fd));
+}
 long hook_dup3(int oldfd, int newfd, int flags) {
+  if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
+  if (oldfd == newfd || flags & ~LINUX_O_CLOEXEC) return fail(22);
   int r = dup2(oldfd, newfd);
   if (r == -1) return RET(r);
   if (flags & LINUX_O_CLOEXEC) fcntl(newfd, F_SETFD, FD_CLOEXEC);
   return r;
 }
-long hook_dup2(int oldfd, int newfd) { return RET(dup2(oldfd, newfd)); }
+long hook_dup2(int oldfd, int newfd) {
+  if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
+  return RET(dup2(oldfd, newfd));
+}
 /* struct flock: Linux {type,whence,start,len,pid} vs Darwin
  * {start,len,pid,type,whence} -- traduzimos nos comandos de lock. */
 struct linux_flock {
@@ -2034,6 +2053,7 @@ struct linux_flock {
   int32_t l_pid;
 };
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
+  if (fd == eom_session_fd()) return fail(9);
   int mcmd = cmd;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   switch (cmd) {
@@ -2725,6 +2745,7 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
     fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
             addr, len, prot, flags, fd, (unsigned long long)off);
   int noreplace = !!(flags & 0x100000);
+  if (fd >= 0 && fd == eom_session_fd()) return (void *)(long)-9;
   if (!len || off < 0 || (uint64_t)off > INT64_MAX - len ||
       len > EOM_VM_MAX_IMAGE * 2)
     return (void *)(long)-22;
@@ -2921,6 +2942,7 @@ long hook_mincore(void *addr, size_t len, unsigned char *vec) {
 
 static int linux_resource(int r) {
   switch (r) {
+  case 0: return RLIMIT_CPU;
   case 3: return RLIMIT_STACK;
   case 4: return RLIMIT_CORE;
   case 5: return RLIMIT_RSS;
@@ -2936,10 +2958,14 @@ struct linux_rlimit { uint64_t rlim_cur, rlim_max; };
 
 long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
                     struct linux_rlimit *oldlim) {
+  if (pid != 0 && pid != getpid()) return fail(1);
   int res = linux_resource(resource);
   if (res < 0) return fail(22);
   struct rlimit rl;
   if (newlim) {
+    struct rlimit current;
+    if (getrlimit(res, &current)) return RET(-1);
+    if (newlim->rlim_max > current.rlim_max) return fail(1);
     rl.rlim_cur = newlim->rlim_cur;
     rl.rlim_max = newlim->rlim_max;
     long r = RET(setrlimit(res, &rl));
@@ -2966,6 +2992,10 @@ long hook_getrlimit(int resource, struct linux_rlimit *buf) {
 long hook_setrlimit(int resource, const struct linux_rlimit *buf) {
   int res = linux_resource(resource);
   if (res < 0) return fail(22);
+  if (!buf) return fail(14);
+  struct rlimit current;
+  if (getrlimit(res, &current)) return RET(-1);
+  if (buf->rlim_max > current.rlim_max) return fail(1);
   struct rlimit rl = {buf->rlim_cur, buf->rlim_max};
   return RET(setrlimit(res, &rl));
 }
