@@ -9,6 +9,7 @@
 #include "guest_exec.h"
 #include "guest_process.h"
 #include "guest_cred.h"
+#include "guest_fcntl.h"
 #include "threading.h"
 
 #include <dirent.h>
@@ -3191,58 +3192,15 @@ long hook_dup2(int oldfd, int newfd) {
     g_eom_full_fds[newfd] = was_full ? 1 : 0;
   return r;
 }
-/* struct flock: Linux {type,whence,start,len,pid} vs Darwin
- * {start,len,pid,type,whence} -- traduzimos nos comandos de lock. */
-struct linux_flock {
-  short l_type;
-  short l_whence;
-  int64_t l_start;
-  int64_t l_len;
-  int32_t l_pid;
-};
-long hook_fcntl_cmd(int fd, int cmd, long arg) {
-  if (fd == eom_session_fd()) return fail(9);
-  int mcmd = cmd;
-  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  switch (cmd) {
-  case 1030: mcmd = F_DUPFD_CLOEXEC; break; /* F_DUPFD_CLOEXEC */
-  case 5: mcmd = F_GETLK; break;            /* Linux F_GETLK */
-  case 6: mcmd = F_SETLK; break;
-  case 7: mcmd = F_SETLKW; break;
-  case 8: mcmd = F_SETOWN; break;
-  case 9: mcmd = F_GETOWN; break;
-  default: break;
-  }
-  if (cmd == 4 /* F_SETFL */) arg = mac_to_linux_open_flags((int)arg);
-  long out;
-  if (cmd == 5 || cmd == 6 || cmd == 7) {
-    struct linux_flock *lf = (struct linux_flock *)arg;
-    struct flock mf;
-    memset(&mf, 0, sizeof(mf));
-    if (lf) {
-      mf.l_type = lf->l_type;
-      mf.l_whence = lf->l_whence;
-      mf.l_start = lf->l_start;
-      mf.l_len = lf->l_len;
-      mf.l_pid = lf->l_pid;
-    }
-    int r = fcntl(fd, mcmd, &mf);
-    if (lf && cmd == 5) {
-      lf->l_type = mf.l_type;
-      lf->l_whence = mf.l_whence;
-      lf->l_start = mf.l_start;
-      lf->l_len = mf.l_len;
-      lf->l_pid = mf.l_pid;
-    }
-    out = RET(r);
-  } else {
-    int r = fcntl(fd, mcmd, arg);
-    /* F_GETFL returns macOS flags; translate back to Linux flags */
-    out = (cmd == 3 && r != -1) ? mac_to_linux_open_flags(r) : RET(r);
-  }
-  if (elf_debug())
-    fprintf(stderr, "[DBG] fcntl(%d,%d,%ld) -> %ld\n", fd, cmd, arg, out);
-  return out;
+long hook_fcntl_cmd(int fd,int cmd,long arg){
+  if(fd==eom_session_fd())return fail(9);
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore)))=tls_guard_enter();
+  if(cmd==8 && (arg<0 || arg>INT32_MAX))return fail(1);
+  if(cmd==8 && arg && eom_guest_kill((pid_t)arg,0)<0)return RET(-1);
+  errno=0;
+  long rc=eom_fcntl(fd,cmd,arg);
+  if(rc==-1 && errno)return RET(-1);
+  return rc;
 }
 long hook_flock(int fd, int operation) {
   int op = operation & ~4; /* Linux LOCK_NB */

@@ -402,3 +402,5 @@ Both guest architectures now use the same in-process futex queue (WAIT/WAKE, bit
 Virtual UID/GID state now tracks real, effective, saved and filesystem IDs, plus up to 256 supplementary groups. ARM64, Intel, auxv and libc fallback use consistent queries. The state is copied on fork; the current re-exec loader still seeds it again from the host. No host permissions are elevated or dropped by these virtual operations.
 
 Intel startup now constructs a bounded 16-byte-aligned ELF64 initial stack using the actual guest argv/envp, an 8 MiB stack with a guard page, AT_RANDOM from arc4random_buf and AT_EXECFN. The portable stack test covers 300 arguments, auxv layout, empty vectors and overflow rejection. ARM64 also uses arc4random_buf for AT_RANDOM.
+
+Both architectures now translate supported fcntl commands, Linux record-lock types and file status flags through a common adapter. Unknown command numbers are rejected rather than passed to Darwin; F_SETOWN is restricted to the loader's permitted process targets. The portable test uses a pipe and one child to verify lock ownership.
