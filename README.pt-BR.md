@@ -342,7 +342,8 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
 - Quando o destino de `PT_INTERP` ou a libc nas pastas padrão do convidado
   está ausente, ativa-se a ponte de ABI Linux para libc Darwin.
   O ld.so AArch64 nativo segue preferencial se disponível; a busca
-  RPATH/RUNPATH personalizada fica com o ld.so nativo. Force com
+  considera LD_LIBRARY_PATH e RPATH/RUNPATH com $ORIGIN. Outros tokens
+  e locais exclusivos do cache do loader não são modelados integralmente. Force com
   `--libc-stub`, desative o fallback automático com `--no-libc-stub`.
   Variável equivalente: `ELFONMAC_LIBC_STUB=1` ou `0`.
 - A ponte usa stubs executáveis de ABI Linux e as trampolines de syscall

@@ -8,6 +8,8 @@
 int eom_bind_add(const char *spec);
 size_t eom_bind_count(void);
 const char *eom_bind_spec(size_t i);
+const char *eom_bind_source(size_t i);
+const char *eom_bind_target(size_t i);
 int eom_path_map(const char *root, const char *proc, int dirfd,
                  const char *path, int follow_final, char *out, size_t cap);
 int eom_path_reverse(const char *root, const char *proc, const char *host,

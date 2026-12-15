@@ -98,6 +98,18 @@ const char *map_guest_path(const char *path, char *tmp, size_t n) {
   return map_guest_path_at(-100, path, 1, tmp, n);
 }
 
+/* Linux mount table fields use octal escapes for whitespace/backslashes. */
+static void mount_field(FILE *f, const char *path) {
+  for (; *path; path++) {
+    switch (*path) {
+    case ' ': fputs("\\040", f); break;
+    case '\t': fputs("\\011", f); break;
+    case '\n': fputs("\\012", f); break;
+    case '\\': fputs("\\134", f); break;
+    default: fputc((unsigned char)*path, f);
+    }
+  }
+}
 void init_proc_fs(void) {
   char tmpl[] = "/tmp/eom.proc.XXXXXX";
   if (!mkdtemp(tmpl)) return;
@@ -109,6 +121,12 @@ void init_proc_fs(void) {
   f = fopen(path, "w");
   if (f) {
     fprintf(f, "none / apfs rw,relatime 0 0\ndevfs /dev devfs rw 0 0\n");
+    for (size_t i = 0; i < eom_bind_count(); i++) {
+      mount_field(f, eom_bind_source(i));
+      fputc(' ', f);
+      mount_field(f, eom_bind_target(i));
+      fputs(" none rw,bind 0 0\n", f);
+    }
     fclose(f);
   }
   snprintf(path, sizeof(path), "%s/meminfo", g_proc_root);
@@ -219,10 +237,11 @@ void init_proc_fs(void) {
       snprintf(path, sizeof(path), "%s/1/exe", g_proc_root);
       symlink(g_guest_elf, path);
     }
-    char cwd[1024];
-    if (getcwd(cwd, sizeof(cwd))) {
+    char cwd[EOM_PATH_CAP], guest_cwd[EOM_PATH_CAP];
+    if (getcwd(cwd, sizeof(cwd)) &&
+        !eom_path_reverse(g_chroot_dir, g_proc_root, cwd, guest_cwd, sizeof(guest_cwd))) {
       snprintf(path, sizeof(path), "%s/1/cwd", g_proc_root);
-      symlink(cwd, path);
+      symlink(guest_cwd, path);
     }
     snprintf(path, sizeof(path), "%s/1/root", g_proc_root);
     symlink("/", path);
@@ -1838,23 +1857,23 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
     if (vfd >= 0) return vfd;
   }
   const char *original = path;
-  path = map_guest_path_at(dirfd, path, !(flags & LINUX_O_NOFOLLOW), mapped, sizeof(mapped));
-  if (!path) return RET(-1);
   /* /proc/self/exe e um "magic link" no Linux: abrir com O_NOFOLLOW
    * funciona la; como aqui e um symlink normal, removemos o bit. */
   if (was_proc) flags &= ~0x20000; /* O_NOFOLLOW */
   /* /proc/self/exe (magic link): abre o ELF real no host. */
-  if (was_proc && g_guest_elf && path &&
+  if (was_proc && g_guest_elf &&
       (!strcmp(original, "/proc/self/exe") || !strcmp(original, "/proc/thread-self/exe") ||
        (!strncmp(original, "/proc/", 6) && original[6] >= '0' &&
         original[6] <= '9' && strstr(original, "/exe") &&
         strstr(original, "/exe")[4] == 0))) {
-    char hostelf[1024];
+    char hostelf[EOM_PATH_CAP];
     const char *hp = map_guest_path(g_guest_elf, hostelf, sizeof(hostelf));
     if (!hp) return RET(-1);
     int mfl = linux_to_mac_open_flags(flags & ~0x20000);
     return RET(openat(AT_FDCWD, hp, mfl, (mode_t)mode));
   }
+  path = map_guest_path_at(dirfd, original, !(flags & LINUX_O_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path) return RET(-1);
   int mflags = linux_to_mac_open_flags(flags);
   long r = RET(openat(mac_dirfd(dirfd), path, mflags, (mode_t)mode));
   if (elf_debug())

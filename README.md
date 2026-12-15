@@ -329,8 +329,9 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
   namespace, and `.. ` crosses back to the guest parent at a bind root.
 - A missing `PT_INTERP` target or missing libc in standard guest library
   directories activates the built-in Linux ABI libc bridge. Native
-  AArch64 ld.so remains preferred if available; custom RPATH/RUNPATH
-  lookup is left to native ld.so. Force the bridge with `--libc-stub`,
+  AArch64 ld.so remains preferred if available; the probe also considers
+  LD_LIBRARY_PATH and RPATH/RUNPATH with $ORIGIN. Other loader tokens and
+  cache-only locations are not fully modeled. Force the bridge with `--libc-stub`,
   disable automatic fallback with `--no-libc-stub`. The equivalent
   environment variable is `ELFONMAC_LIBC_STUB=1` or `0`.
 - The bridge uses Linux-ABI executable stubs and existing syscall

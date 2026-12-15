@@ -84,6 +84,8 @@ int eom_bind_add(const char *spec) {
 }
 size_t eom_bind_count(void) { return nbind; }
 const char *eom_bind_spec(size_t i) { return i < nbind ? binds[i].spec : NULL; }
+const char *eom_bind_source(size_t i) { return i < nbind ? binds[i].source : NULL; }
+const char *eom_bind_target(size_t i) { return i < nbind ? binds[i].target : NULL; }
 
 static int guest_to_host_path(const char *root, const char *proc, const char *guest,
                                char *out, size_t cap) {
