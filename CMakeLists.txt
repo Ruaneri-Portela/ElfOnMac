@@ -84,6 +84,14 @@ endif()
 if(X11_INCLUDE_DIR)
   target_include_directories(ElfOnMac PRIVATE ${X11_INCLUDE_DIR})
 endif()
+find_path(X11_PROTO_INCLUDE_DIR X11/X.h
+  PATHS /opt/homebrew/opt/xorgproto/include /usr/local/opt/xorgproto/include
+        /opt/local/include /opt/X11/include /opt/homebrew/include /usr/local/include
+  NO_DEFAULT_PATH)
+if(NOT X11_PROTO_INCLUDE_DIR)
+  message(FATAL_ERROR "X11 protocol headers missing (install xorgproto)")
+endif()
+target_include_directories(ElfOnMac PRIVATE ${X11_PROTO_INCLUDE_DIR})
 # GLX (apenas header) precisa ser visível ao host, mas os headers X11
 # falsos de modules/ nao devem sombrear os reais do Homebrew.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)

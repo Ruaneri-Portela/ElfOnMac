@@ -1794,8 +1794,6 @@ int main(int argc, const char **argv) {
     if (mprotect((void *)s, e - s, prot) < 0)
       die("mprotect segment");
   }
-  close(fd);
-
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
   if (getenv("EOM_DEBUG_EXEC")) {
@@ -1931,6 +1929,7 @@ int main(int argc, const char **argv) {
     g_guest_auxv = auxv;
   }
 
+  close(fd);
   /* TLS do convidado: nenhuma chamada de libc depois disto */
 #if defined(__aarch64__) || defined(__arm64__)
   __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_guest_tp) : "memory");

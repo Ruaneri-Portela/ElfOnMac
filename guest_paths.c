@@ -29,7 +29,7 @@ static int join(char *out, size_t cap, const char *a, const char *b) {
 }
 static int prefix(const char *path, const char *p) {
   size_t n = strlen(p);
-  return n && !strncmp(path, p, n) && (n == 1 && p[0] == '/' ||
+  return n && !strncmp(path, p, n) && ((n == 1 && p[0] == '/') ||
                                           path[n] == 0 || path[n] == '/');
 }
 static void pop_component(char *s) {
