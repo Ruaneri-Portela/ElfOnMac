@@ -142,6 +142,7 @@ static void eom_resume_guest(void *uctx) {
 #endif
 }
 int g_prefer_low_mmap;
+uint64_t g_main_image_vmin, g_main_image_vmax;
 
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final,
                               char *tmp, size_t n) {
@@ -1291,8 +1292,9 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
   if ((sig != SIGSEGV && sig != SIGBUS) || !info || !g_prefer_low_mmap ||
       getenv("EOM_NO_PTR_RECOVER"))
     return 0;
-  uint64_t lo = 0, hi = 0;
-  arch_image_range(&lo, &hi);
+  uint64_t lo = g_main_image_vmin, hi = g_main_image_vmax;
+  if (!lo || hi <= lo)
+    arch_image_range(&lo, &hi);
   uint64_t far = (uint64_t)(uintptr_t)info->si_addr;
   uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
   uintptr_t module_off = 0;
@@ -1336,9 +1338,9 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
     /* If this pointer was just loaded from a writable guest global, repair
      * the source slot too. This prevents every later use of the same field
      * from re-entering the signal bridge. */
-    if (pc >= 4) {
+    for (int back = 1; back <= 16 && pc >= (uint64_t)(4 * back); back++) {
       uint32_t prev = 0;
-      memcpy(&prev, (void *)(uintptr_t)(pc - 4), sizeof(prev));
+      memcpy(&prev, (void *)(uintptr_t)(pc - 4 * back), sizeof(prev));
       if ((prev & 0xffc00000u) == 0xf9400000u &&
           (prev & 31) == rn) {
         unsigned source_reg = (prev >> 5) & 31;
@@ -1348,9 +1350,10 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
                                      : regs[source_reg];
           uint64_t source_slot = source_base +
                                  (uint64_t)((prev >> 10) & 0xfff) * 8;
-          uintptr_t source_module_off = 0;
+          /* Aceita qualquer regiao gravavel do convidado (heap incluso),
+           * nao so modulos; a protecao e validada abaixo. */
           if (source_slot >= source_base &&
-              eom_module_name((uintptr_t)source_slot, &source_module_off)) {
+              source_slot - source_base < 0x100000) {
             uint64_t stored = 0;
             memcpy(&stored, (void *)(uintptr_t)source_slot, sizeof(stored));
             if (stored == raw_base) {
@@ -1400,6 +1403,7 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
             }
           }
         }
+        break;
       }
     }
     /* Keep exact aliases and a nearby loop bound in the same address

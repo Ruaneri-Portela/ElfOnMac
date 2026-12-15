@@ -1064,6 +1064,8 @@ int main(int argc, const char **argv) {
     die("no PT_LOAD segments");
 
   uint64_t lo = align_down(vmin), hi = align_up(vmax);
+  g_main_image_vmin = lo;
+  g_main_image_vmax = hi;
   if (hi <= lo || hi - lo > EOM_VM_MAX_IMAGE) {
     fprintf(stderr, "[-] invalid ELF image span\n");
     close(fd);

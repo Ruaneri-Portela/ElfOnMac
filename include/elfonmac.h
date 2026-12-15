@@ -274,6 +274,9 @@ long hook_chdir(const char *path);
 long hook_chroot(const char *path);
 extern const char *g_chroot_dir;
 extern int g_prefer_low_mmap;
+/* Faixa de vaddrs da imagem principal em runtime (para recuperacao de
+ * ponteiros absolutos nao rebaseados de ET_EXEC). */
+extern uint64_t g_main_image_vmin, g_main_image_vmax;
 const char *map_guest_path(const char *path, char *tmp, size_t n);
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final, char *tmp, size_t n);
 extern void *jit_region_external;
