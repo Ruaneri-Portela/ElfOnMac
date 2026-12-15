@@ -1582,17 +1582,20 @@ void arch_patch_segment(void *seg, size_t size) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);
     size_t tlen = 0;
     uint64_t tret = 0;
-    int safe_tail = p + 5 <= (uint8_t *)seg + size &&
+    int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
+    int safe_tail = jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
+                    p + 5 <= (uint8_t *)seg + size &&
                     !has_incoming_branch(sites[i]) &&
                     trampoline_tail(seg, size, sites[i], &tlen, &tret);
     if (!safe_tail) {
       /* binario real: int3 nao sobrescreve instrucoes; o handler entra
        * numa trampoline JIT gerada para este site. */
-      if (n_trap_sites < MAX_TRAP_SITES) {
-        trap_tramps[n_trap_sites] = build_trampoline(
-            hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-        trap_sites[n_trap_sites++] = (uint64_t)p;
-      }
+      if (n_trap_sites >= MAX_TRAP_SITES ||
+          (jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
+        die("JIT trap capacity exhausted");
+      trap_tramps[n_trap_sites] = build_trampoline(
+          hook_stack_top, (uint64_t)p + 2, p + 2, 0);
+      trap_sites[n_trap_sites++] = (uint64_t)p;
       p[0] = 0xCC;
       p[1] = 0x90; /* RIP apos int3 deve ser p+2 */
       traps_here++;

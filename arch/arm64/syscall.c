@@ -203,7 +203,8 @@ static int jit_write_callback(void *context) {
 
   uint8_t *dst = (uint8_t *)jit_region + code->offset;
   /* MAP_JIT: alterna para escrita enquanto copiamos/patcheamos. */
-  pthread_jit_write_protect_np(0);
+  if (pthread_jit_write_protect_supported_np())
+    pthread_jit_write_protect_np(0);
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[JIT] slot off=%#zx len=%#zx @%p handler=%p ret=%p\n",
             code->offset, code->length, dst, (void *)code->patch_handler,
@@ -233,7 +234,8 @@ static int jit_write_callback(void *context) {
                      code->patch_retaddr);
 
 
-  pthread_jit_write_protect_np(1);
+  if (pthread_jit_write_protect_supported_np())
+    pthread_jit_write_protect_np(1);
   return 0;
 }
 
@@ -855,6 +857,9 @@ void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
 void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   uint64_t ovmin = img_vmin, ovmax = img_vmax;
   int64_t obias = img_bias;
+  int saved_nranges = n_exec_ranges;
+  unsigned char saved_ranges[sizeof(exec_ranges)];
+  memcpy(saved_ranges, exec_ranges, sizeof(exec_ranges));
   /* Se o modulo esta longe da regiao JIT atual, cria uma regiao propria
    * ao lado dele (os branches B alcancam +-128MB). */
   void *saved_region = jit_region;
@@ -886,7 +891,11 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   img_vmin = vaddr_lo;
   img_vmax = vaddr_lo + size;
   img_bias = (int64_t)(uintptr_t)base - (int64_t)vaddr_lo;
+  n_exec_ranges = 0;
+  arch_add_exec_range(vaddr_lo, size);
   arch_patch_segment(base, size);
+  n_exec_ranges = saved_nranges;
+  memcpy(exec_ranges, saved_ranges, sizeof(exec_ranges));
   img_vmin = ovmin;
   img_vmax = ovmax;
   img_bias = obias;

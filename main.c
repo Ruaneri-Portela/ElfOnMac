@@ -1024,6 +1024,9 @@ int main(int argc, const char **argv) {
                        MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
         if (j != MAP_FAILED)
           jit_region_external = j;
+        else if (mprotect((void *)image_end, jit_region_external_size,
+                          PROT_READ | PROT_WRITE | PROT_EXEC) == 0)
+          jit_region_external = (void *)image_end;
       }
     }
     for (int t = 0; t < 32 && !jit_region_external; t++) {
@@ -1032,7 +1035,10 @@ int main(int argc, const char **argv) {
                      PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
       if (j == MAP_FAILED)
-        continue;
+        j = mmap((void *)hint, jit_region_external_size,
+                 PROT_READ | PROT_WRITE | PROT_EXEC,
+                 MAP_PRIVATE | MAP_ANON, -1, 0);
+      if (j == MAP_FAILED) continue;
       uintptr_t addr = (uintptr_t)j;
       uintptr_t dist = addr > image_end ? addr - image_end : image_end - addr;
       if (dist < 0x6000000)
@@ -1040,10 +1046,8 @@ int main(int argc, const char **argv) {
       else
         munmap(j, jit_region_external_size);
     }
-    if (!jit_region_external) {
-      fprintf(stderr, "[-] cannot allocate ARM64 JIT pages near ELF image\n");
-      return 1;
-    }
+    if (!jit_region_external && elfonmac_verbose)
+      fprintf(stderr, "[!] near JIT reservation unavailable; retry at patch sites\n");
     if (elfonmac_verbose)
       fprintf(stderr, "[+] JIT trampolines @ %p\n", jit_region_external);
   }

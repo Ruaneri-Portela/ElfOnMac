@@ -24,7 +24,7 @@ jobs:
           brew install libx11
           if [ "$(uname -m)" = x86_64 ]; then brew install capstone; fi
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DX11_INCLUDE_DIR="$(brew --prefix libx11)/include" -DX11_LIBRARY="$(brew --prefix libx11)/lib/libX11.dylib"
       - name: Build
         run: cmake --build build --parallel 4
       - name: Test host code and malformed ELF handling

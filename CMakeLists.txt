@@ -64,7 +64,7 @@ target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} /opt/loc
 # Modulo OpenGL: shim para o OpenGL.framework do macOS + X11 (XQuartz).
 # NO_DEFAULT_PATH primeiro: sem ele o find_path casa o stub X11/Xlib.h do
 # Tk.framework do SDK (sem XOpenDisplay) antes dos prefixes reais.
-find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /opt/X11/include /usr/X11/include NO_DEFAULT_PATH)
+find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/local/include /opt/X11/include /usr/X11/include NO_DEFAULT_PATH)
 if(NOT X11_INCLUDE_DIR)
   find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/X11/include)
 endif()
