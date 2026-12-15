@@ -59,3 +59,7 @@ relocation tables, resolves both regular and PLT RELA entries, rejects unsupport
 relocations, and restores segment page permissions after patching. It supports
 x86-64 shims only; an ARM64 guest's own dynamic interpreter handles its dependencies.
 Sectionless GNU-hash-only shims are not supported by this minimal loader.
+
+The built-in libc fallback lives in `libc_stub.c`, `libc_stub_link.c` and
+`libc_stub_start.S`. It is separate from the X11/GL shim loader and is
+selected for missing Linux runtime files; see the main README for limitations.

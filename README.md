@@ -305,3 +305,41 @@ timeout -k 1 10 ./build/ElfOnMac ./busybox.elf echo OK
 | [elf/README.md](elf/README.md) / [elf/README.pt-BR.md](elf/README.pt-BR.md) | static & dynamic ELF loading |
 | [README-ElfOnMac.md](README-ElfOnMac.md) | legacy ARM64-only notes (merged into this README) |
 | [AGENTS.md](AGENTS.md) | guide for AI agents and contributors |
+
+## Rootfs, bind mounts and built-in libc fallback
+
+```sh
+./build/ElfOnMac --root ./rootfs \
+  --bind "$HOME/Documents:/mnt/documents" \
+  --bind /tmp:/mnt/host-tmp \
+  /bin/busybox sh
+# Run a dynamic ELF without its Linux runtime:
+./build/ElfOnMac --libc-stub ./program.elf
+```
+
+- `--root DIR` (alias `--chroot DIR`) selects a guest root; `--bind HOST:GUEST`
+  (repeatable, also `--bind=HOST:GUEST`) maps a real host directory into
+  an absolute guest path. `--bind /absolute/path` maps it at the same path.
+  The guest parent directory must exist; nested mounts use the longest
+  matching prefix. Bind sources must exist and be directories. Files
+  are shared directly, **read/write**, with the macOS user's permissions.
+  This is path translation, not a kernel mount or security sandbox.
+  Never run untrusted ELF binaries or expose sensitive host folders.
+  Binds survive guest execve. Symlinks are interpreted in the guest
+  namespace, and `.. ` crosses back to the guest parent at a bind root.
+- A missing `PT_INTERP` target or missing libc in standard guest library
+  directories activates the built-in Linux ABI libc bridge. Native
+  AArch64 ld.so remains preferred if available; custom RPATH/RUNPATH
+  lookup is left to native ld.so. Force the bridge with `--libc-stub`,
+  disable automatic fallback with `--no-libc-stub`. The equivalent
+  environment variable is `ELFONMAC_LIBC_STUB=1` or `0`.
+- The bridge uses Linux-ABI executable stubs and existing syscall
+  trampolines to invoke Darwin libc safely for an explicit subset:
+  startup, constructors/destructors, allocation, memory/string routines,
+  file I/O, basic integer/string printf, environment and errno. It is not
+  a complete glibc/musl replacement. Linux FILE, pthread, TLS, IFUNC,
+  COPY/RELR relocations, floating-point variadics, and arbitrary shared
+  libraries are not supported. Unsupported strong imports are rejected
+  with a diagnostic; install the actual Linux runtime for broader support.
+
+For native integration tests, see `tests/libc_stub_regression.py`.
