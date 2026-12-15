@@ -103,8 +103,9 @@ sh tests/linux_amd64/sweep.sh        # 401 applets with --help; expect OK=401 FA
 
 The threading regression suite runs in GitHub Actions on macOS and Linux
 and via `ctest --test-dir build --output-on-failure` after the CMake build.
-Guest integration and JIT verification still require the manual commands
-above. Say so in commit messages/PRs when you could not run them.
+Native macOS CI also builds both architectures and runs malformed ELF tests
+plus ARM64 BusyBox smoke tests. Extended guest/JIT verification still requires
+the manual commands above. Say so in commit messages/PRs when you could not run them.
 
 ## Conventions
 
@@ -256,8 +257,9 @@ sh tests/linux_amd64/sweep.sh        # 401 applets com --help; esperado OK=401 F
 
 A suíte de regressão de threading roda no GitHub Actions em macOS e Linux
 e via `ctest --test-dir build --output-on-failure` após o build CMake.
-A integração com convidados e a validação do JIT ainda exigem os
-comandos manuais acima. Informe quando não puder executá-los.
+O CI nativo macOS também compila as duas arquiteturas e testa ELFs inválidos
+além do smoke test BusyBox ARM64. A validação mais ampla de convidados/JIT
+continua manual. Informe quando não puder executá-los.
 
 ### Convenções
 

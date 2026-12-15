@@ -242,8 +242,9 @@ bundle.sh fixlibs.sh   bundle portátil + reescrita de install names
 ```sh
 # teste unitário de threading do lado host (roda no macOS, exercita threading.c)
 clang -I. -o /tmp/threading_test tests/threading_test.c threading.c -lpthread && /tmp/threading_test
-# Ou após o build CMake (regressão também no CI macOS e Linux):
+# Ou após o build CMake (threading também no CI macOS e Linux):
 ctest --test-dir build --output-on-failure
+python3 tests/loader_regression.py build/ElfOnMac
 
 # convidados x86-64 (precisa zig cc p/ x86_64-linux-musl; veja AGENTS.md)
 cd tests/linux_amd64 && sh build.sh                 # test_amd64.elf

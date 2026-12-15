@@ -1,0 +1,36 @@
+name: Native macOS build and smoke tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          brew install libx11
+          if [ "$(uname -m)" = x86_64 ]; then brew install capstone; fi
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test host code and malformed ELF handling
+        run: |
+          ctest --test-dir build --output-on-failure
+          python3 tests/loader_regression.py build/ElfOnMac
+      - name: Run ARM64 BusyBox smoke tests
+        if: matrix.arch == 'arm64'
+        run: python3 tests/loader_regression.py build/ElfOnMac --busybox busybox.elf
