@@ -411,3 +411,5 @@ Estados de processos e sinais são traduzidos entre Linux e Darwin, incluindo fl
 As duas arquiteturas agora usam a mesma fila futex intraprocesso (WAIT/WAKE, bitset e requeue). Fork limpa os waiters herdados no filho. `set_tid_address` registra o endereço de 32 bits a zerar na saída, e `exit_group` encerra o processo. Futex compartilhado entre processos e interrupção completa por sinais ainda não foram implementados; o isolamento TLS/trampolines do Intel continua incompleto.
 
 O estado virtual de UID/GID agora mantém IDs reais, efetivos, salvos e de filesystem, além de até 256 grupos suplementares. ARM64, Intel, auxv e libc stub usam consultas consistentes. O estado é copiado no fork; a reentrada atual do loader via exec ainda reinicializa a partir do host. Essas operações virtuais não elevam nem reduzem permissões Darwin.
+
+O startup Intel agora monta uma stack inicial ELF64 alinhada a 16 bytes, com argv/envp reais, stack de 8 MiB com guard page, AT_RANDOM via arc4random_buf e AT_EXECFN. O teste portável cobre 300 argumentos, layout auxv, vetores vazios e rejeição de overflow. ARM64 também usa arc4random_buf para AT_RANDOM.

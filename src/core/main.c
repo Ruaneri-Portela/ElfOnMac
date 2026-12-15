@@ -2360,9 +2360,7 @@ int main(int argc, const char **argv) {
     auxv[nax++] = (uint64_t)(t);                                               \
     auxv[nax++] = (uint64_t)(v);                                               \
   } while (0)
-    if (!aux_random[0]) {
-      for (int i = 0; i < 16; i++) aux_random[i] = (unsigned char)(rand() >> 8);
-    }
+    arc4random_buf(aux_random,sizeof(aux_random));
     AX(6, g_guest_page_size);        /* AT_PAGESZ: Linux ABI, not host VM */
     /* HWCAP aarch64: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS,
      * FPHP, ASIMDHP, CPUID, ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3,
@@ -2379,7 +2377,7 @@ int main(int argc, const char **argv) {
     AX(14, (uint64_t)hook_getegid());     /* AT_EGID */
     AX(23, 0);                       /* AT_SECURE */
     AX(25, aux_random);              /* AT_RANDOM */
-    AX(31, guest_argv[0]);           /* AT_EXECFN */
+    AX(31, g_guest_elf ? g_guest_elf : guest_argv[0]); /* AT_EXECFN */
     if (has_interp) {
       /* AT_PHDR = endereco do proprio phdr dentro da imagem; PT_PHDR
        * da o vaddr exato (para ET_EXEC, e lo + e_phoff). */

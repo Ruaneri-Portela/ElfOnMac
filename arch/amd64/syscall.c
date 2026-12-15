@@ -20,6 +20,7 @@
 #include "elf.h"
 #include "elfonmac.h"
 #include "guest_limits.h"
+#include "guest_stack.h"
 #include "elf/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
@@ -1639,58 +1640,26 @@ void arch_enter(void *entry, int argc, const char **argv) {
   if (mprotect(jit_base, JIT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC) < 0)
     die("mprotect jit RWX");
 
-  size_t stack_size = 1 << 20;
-  void *mem = mmap(NULL, stack_size + 4096, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (mem == MAP_FAILED)
-    die("mmap guest stack");
-  uint64_t top = ((uint64_t)mem + stack_size) & ~0xFULL;
-
-  /* strings do argv no topo */
-  uint64_t str[256];
-  int n = argc < 256 ? argc : 256;
-  uint64_t p = top;
-  for (int i = 0; i < n; i++) {
-    size_t len = strlen(argv[i]) + 1;
-    p -= len;
-    memcpy((void *)p, argv[i], len);
-    str[i] = p;
-  }
-  /* strings do envp (o shell e applets esperam PATH/HOME/TERM/etc.) */
-  static const char *env_src[] = {
-      "SHELL=/bin/sh", "HOME=/root", "USER=root", "LOGNAME=root",
-      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-      "TERM=xterm", "PWD=/", "LANG=C", "PS1=ElfOnMac:\\w$ ", NULL};
-  uint64_t estr[16];
-  int envn = 0;
-  for (int i = 0; env_src[i] && envn < 16; i++) {
-    size_t len = strlen(env_src[i]) + 1;
-    p -= len;
-    memcpy((void *)p, env_src[i], len);
-    estr[envn++] = p;
-  }
-  p &= ~0xFULL;
-
-  /* area de argc/argv/envp/auxv abaixo das strings */
-  uint64_t arrays = 16 + 8 * (uint64_t)(n + 1) + 8 * (uint64_t)(envn + 1) +
-                    14 * 8;
-  uint64_t pad = (16 - (arrays & 0xF)) & 0xF;
-  uint64_t q = p - arrays - pad;
-  q &= ~0xFULL;
-
-  uint64_t *s = (uint64_t *)q;
-  *s++ = (uint64_t)n;                 /* argc */
-  for (int i = 0; i < n; i++) *s++ = str[i];
-  *s++ = 0;                           /* argv NULL */
-  for (int i = 0; i < envn; i++) *s++ = estr[i];
-  *s++ = 0;                           /* envp NULL */
-  *s++ = 3; *s++ = aux_phdr;          /* AT_PHDR */
-  *s++ = 4; *s++ = aux_phent;         /* AT_PHENT */
-  *s++ = 5; *s++ = aux_phnum;         /* AT_PHNUM */
-  *s++ = 6; *s++ = 4096;              /* AT_PAGESZ */
-  *s++ = 7; *s++ = 0;                 /* AT_BASE */
-  *s++ = 9; *s++ = aux_entry;         /* AT_ENTRY */
-  *s++ = 0; *s++ = 0;                 /* AT_NULL */
+  extern const char **g_guest_envp;
+  extern int g_guest_envc;
+  extern const char *g_guest_elf;
+  size_t stack_size=8ULL*1024*1024;
+  size_t guard=(size_t)sysconf(_SC_PAGESIZE);
+  void *mem=mmap(NULL,stack_size+guard,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+  if(mem==MAP_FAILED)die("mmap guest stack");
+  if(mprotect(mem,guard,PROT_NONE))die("protect guest stack guard");
+  uint64_t aux[]={
+    3,aux_phdr,4,aux_phent,5,aux_phnum,6,g_guest_page_size,
+    7,0,9,aux_entry,11,(uint64_t)hook_getuid(),12,(uint64_t)hook_geteuid(),
+    13,(uint64_t)hook_getgid(),14,(uint64_t)hook_getegid(),
+    17,100,23,0
+  };
+  unsigned char random[16];arc4random_buf(random,sizeof(random));
+  uintptr_t q;
+  if(eom_stack_build((char *)mem+guard,stack_size,argc,argv,g_guest_envp,
+                     (size_t)g_guest_envc,aux,sizeof(aux)/sizeof(aux[0])/2,
+                     random,g_guest_elf?g_guest_elf:(argc?argv[0]:""),&q))
+    die("build guest initial stack");
 
   if (elfonmac_verbose)
     fprintf(stderr, "[+] Linux stack @ 0x%llx -> entry %p\n",
