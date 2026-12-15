@@ -178,7 +178,15 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
   }
   if (!(original_prot & VM_PROT_WRITE) && !changed_protection)
     return 0;
+  /* A imagem pode estar em arena MAP_JIT: a escrita exige desligar a
+   * protecao de escrita do JIT nesta thread (mesmo padrao do patch de
+   * codigo em arch/arm64/syscall.c). */
+  int jit_write = pthread_jit_write_protect_supported_np();
+  if (jit_write)
+    pthread_jit_write_protect_np(0);
   memcpy((void *)(uintptr_t)slot, &fixed, sizeof(fixed));
+  if (jit_write)
+    pthread_jit_write_protect_np(1);
   if (changed_protection) {
     mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
     (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
