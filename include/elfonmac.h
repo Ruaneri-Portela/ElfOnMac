@@ -277,6 +277,11 @@ extern int g_prefer_low_mmap;
 /* Faixa de vaddrs da imagem principal em runtime (para recuperacao de
  * ponteiros absolutos nao rebaseados de ET_EXEC). */
 extern uint64_t g_main_image_vmin, g_main_image_vmax;
+/* Slots de .rodata da imagem principal cujo valor aponta para dentro dela:
+ * candidatos a ponteiro absoluto nao rebaseado de ET_EXEC. */
+typedef struct { uint64_t value; uintptr_t slot; } eom_ro_ptr_t;
+extern eom_ro_ptr_t *g_ro_ptrs;
+extern size_t g_ro_ptr_count;
 const char *map_guest_path(const char *path, char *tmp, size_t n);
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final, char *tmp, size_t n);
 extern void *jit_region_external;

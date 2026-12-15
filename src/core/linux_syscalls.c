@@ -143,6 +143,49 @@ static void eom_resume_guest(void *uctx) {
 }
 int g_prefer_low_mmap;
 uint64_t g_main_image_vmin, g_main_image_vmax;
+eom_ro_ptr_t *g_ro_ptrs;
+size_t g_ro_ptr_count;
+
+/* Corrige um slot de memoria do convidado de expected para fixed, mudando a
+ * protecao temporariamente quando necessario. Retorna 1 se escreveu. */
+static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
+                           int trusted_data_slot) {
+  uint64_t stored = 0;
+  memcpy(&stored, (void *)(uintptr_t)slot, sizeof(stored));
+  if (stored != expected)
+    return 0;
+  mach_vm_address_t region = (mach_vm_address_t)slot;
+  mach_vm_size_t region_size = 0;
+  vm_region_basic_info_data_64_t region_info;
+  mach_port_t region_object = MACH_PORT_NULL;
+  mach_msg_type_number_t region_info_count = VM_REGION_BASIC_INFO_COUNT_64;
+  kern_return_t kr = mach_vm_region(
+      mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
+      (vm_region_info_t)&region_info, &region_info_count, &region_object);
+  if (region_object != MACH_PORT_NULL)
+    mach_port_deallocate(mach_task_self(), region_object);
+  if (kr != KERN_SUCCESS || region > slot ||
+      slot + sizeof(stored) > region + region_size ||
+      ((region_info.protection & VM_PROT_EXECUTE) && !trusted_data_slot))
+    return 0;
+  vm_prot_t original_prot = region_info.protection;
+  int changed_protection = 0;
+  if (!(original_prot & VM_PROT_WRITE)) {
+    mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
+    if (mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                        original_prot | VM_PROT_WRITE) == KERN_SUCCESS)
+      changed_protection = 1;
+  }
+  if (!(original_prot & VM_PROT_WRITE) && !changed_protection)
+    return 0;
+  memcpy((void *)(uintptr_t)slot, &fixed, sizeof(fixed));
+  if (changed_protection) {
+    mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
+    (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                          original_prot);
+  }
+  return 1;
+}
 
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final,
                               char *tmp, size_t n) {
@@ -1354,56 +1397,35 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
            * nao so modulos; a protecao e validada abaixo. */
           if (source_slot >= source_base &&
               source_slot - source_base < 0x100000) {
-            uint64_t stored = 0;
-            memcpy(&stored, (void *)(uintptr_t)source_slot, sizeof(stored));
-            if (stored == raw_base) {
-              mach_vm_address_t region = (mach_vm_address_t)source_slot;
-              mach_vm_size_t region_size = 0;
-              vm_region_basic_info_data_64_t region_info;
-              mach_port_t region_object = MACH_PORT_NULL;
-              mach_msg_type_number_t region_info_count =
-                  VM_REGION_BASIC_INFO_COUNT_64;
-              kern_return_t kr =
-                  mach_vm_region(mach_task_self(), &region, &region_size,
-                                 VM_REGION_BASIC_INFO_64,
-                                 (vm_region_info_t)&region_info,
-                                 &region_info_count, &region_object);
-              if (region_object != MACH_PORT_NULL)
-                mach_port_deallocate(mach_task_self(), region_object);
-              if (kr == KERN_SUCCESS && region <= source_slot &&
-                  source_slot + sizeof(stored) <= region + region_size &&
-                  !(region_info.protection & VM_PROT_EXECUTE)) {
-                vm_prot_t original_prot = region_info.protection;
-                int changed_protection = 0;
-                if (!(original_prot & VM_PROT_WRITE)) {
-                  mach_vm_address_t page =
-                      source_slot & ~((mach_vm_address_t)vm_page_size - 1);
-                  if (mach_vm_protect(mach_task_self(), page, vm_page_size,
-                                      FALSE,
-                                      original_prot | VM_PROT_WRITE) ==
-                      KERN_SUCCESS)
-                    changed_protection = 1;
-                }
-                if ((original_prot & VM_PROT_WRITE) || changed_protection) {
-                  memcpy((void *)(uintptr_t)source_slot, &fixed_base,
-                         sizeof(fixed_base));
-                  if (changed_protection) {
-                    mach_vm_address_t page =
-                        source_slot & ~((mach_vm_address_t)vm_page_size - 1);
-                    (void)mach_vm_protect(mach_task_self(), page, vm_page_size,
-                                          FALSE, original_prot);
-                  }
-                  if (getenv("ELFONMAC_DEBUG"))
-                    fprintf(stderr, "[RECOVER-SLOT] %#llx %#llx->%#llx\n",
-                            (unsigned long long)source_slot,
-                            (unsigned long long)stored,
-                            (unsigned long long)fixed_base);
-                }
-              }
-            }
+            if (eom_repair_slot(source_slot, raw_base, fixed_base, 0) &&
+                getenv("ELFONMAC_DEBUG"))
+              fprintf(stderr, "[RECOVER-SLOT] %#llx %#llx->%#llx\n",
+                      (unsigned long long)source_slot,
+                      (unsigned long long)raw_base,
+                      (unsigned long long)fixed_base);
           }
         }
         break;
+      }
+    }
+    /* Corrige tambem os slots read-only de .rodata que guardam o mesmo
+     * ponteiro sem bias; sem isso a copia reparada acima e reescrita a
+     * cada iteracao a partir da origem. */
+    for (size_t ri = 0; ri < g_ro_ptr_count; ri++) {
+      if (g_ro_ptrs[ri].value != raw_base)
+        continue;
+      int ro_ok = eom_repair_slot(g_ro_ptrs[ri].slot, raw_base, fixed_base, 1);
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[RO-TRY] slot=%#llx raw=%#llx ok=%d\n",
+                (unsigned long long)g_ro_ptrs[ri].slot,
+                (unsigned long long)raw_base, ro_ok);
+      if (ro_ok) {
+        g_ro_ptrs[ri].value = fixed_base;
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[RECOVER-RO] %#llx %#llx->%#llx\n",
+                  (unsigned long long)g_ro_ptrs[ri].slot,
+                  (unsigned long long)raw_base,
+                  (unsigned long long)fixed_base);
       }
     }
     /* Keep exact aliases and a nearby loop bound in the same address

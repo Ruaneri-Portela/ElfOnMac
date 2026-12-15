@@ -1763,6 +1763,29 @@ int main(int argc, const char **argv) {
        * absolutos que so o nosso scan corrige; slots geridos pelo ld.so
        * via relocacoes sao sobrescritos depois, sem dano. */
       uint8_t *seg = (uint8_t *)base + (sh.sh_addr - lo);
+      /* Coleta os qwords de .rodata que apontam para a imagem: sao os
+       * candidatos a ponteiro absoluto nao rebaseado que a recuperacao
+       * em runtime pode corrigir com mprotect temporario. */
+      if (!writable && !strncmp(name, ".rodata", 7)) {
+        static size_t cap;
+        for (size_t off = 0; off + 8 <= sh.sh_size; off += 8) {
+          uint64_t v;
+          memcpy(&v, seg + off, 8);
+          if (v < vmin || v >= vmax)
+            continue;
+          if (g_ro_ptr_count == cap) {
+            size_t ncap = cap ? cap * 2 : 4096;
+            eom_ro_ptr_t *np = realloc(g_ro_ptrs, ncap * sizeof(*np));
+            if (!np)
+              break;
+            g_ro_ptrs = np;
+            cap = ncap;
+          }
+          g_ro_ptrs[g_ro_ptr_count].value = v;
+          g_ro_ptrs[g_ro_ptr_count].slot = (uintptr_t)(seg + off);
+          g_ro_ptr_count++;
+        }
+      }
       size_t data_slots = sh.sh_size / sizeof(uint64_t);
       uint8_t *array_ptr_slots = NULL;
       if (has_interp && writable && !strcmp(name, ".data") &&
@@ -1931,6 +1954,14 @@ int main(int argc, const char **argv) {
   }
   if (elfonmac_verbose && fixed_up)
     fprintf(stderr, "[+] fixed up %zu absolute pointer(s)\n", fixed_up);
+  if (getenv("ELFONMAC_DEBUG")) {
+    size_t near = 0;
+    for (size_t i = 0; i < g_ro_ptr_count; i++)
+      if (g_ro_ptrs[i].value >= 0x1f00000 && g_ro_ptrs[i].value < 0x1f60000)
+        near++;
+    fprintf(stderr, "[FIX] candidatos .rodata=%zu (~0x1fxxxxx=%zu)\n",
+            g_ro_ptr_count, near);
+  }
   {
     const char *fa = getenv("ELFONMAC_FIXADDR");
     if (fa) {
