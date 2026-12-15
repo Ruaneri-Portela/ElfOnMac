@@ -297,17 +297,21 @@ git add -A && git commit -m "..." && git push origin main
 
 ### Root/bind and libc fallback
 
-Path translation is in `guest_paths.c`; CLI parsing in `main.c`; shared
+Path translation is in `src/fs/guest_paths.c`; CLI parsing in `main.c`; shared
 path hooks in `linux_syscalls.c` and x86 stat/open in `os.c`. Keep binds
-in execve arguments. The libc bridge is in `elf/libc_stub*.{c,h,S}`;
+in execve arguments; binds are listed in `/proc/mounts` (generated in
+`src/fs/linuxfs.c`, because `proc_refresh` regenerates the file on every
+open). The libc bridge is in `elf/libc_stub*.{c,h,S}`;
 never use unrestricted dlsym or Darwin FILE/pthread structures as Linux ABI.
 Native CI builds real ELF fixtures on Linux and runs `tests/libc_stub_regression.py`
 on both macOS architectures.
 
 ### Root/bind e fallback de libc
 
-A tradução de caminhos fica em `guest_paths.c`, CLI em `main.c`, hooks em
-`linux_syscalls.c` e stat/open x86 em `os.c`. Preserve binds no execve.
+A tradução de caminhos fica em `src/fs/guest_paths.c`, CLI em `main.c`, hooks em
+`linux_syscalls.c` e stat/open x86 em `os.c`. Preserve binds no execve;
+os binds aparecem em `/proc/mounts` (gerado em `src/fs/linuxfs.c`, pois
+`proc_refresh` regenera o arquivo a cada open).
 A ponte de libc fica em `elf/libc_stub*.{c,h,S}`; não use dlsym sem limites
 nem estruturas FILE/pthread Darwin como ABI Linux. CI nativo testa ELFs reais
 via `tests/libc_stub_regression.py` nas duas arquiteturas.

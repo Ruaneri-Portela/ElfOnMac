@@ -6,6 +6,7 @@
  * virtuais em memoria, no formato que o Linux usaria.
  */
 #include "linuxfs.h"
+#include "guest_paths.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -246,6 +247,23 @@ static int pid_stat_string(int pid, char *buf, size_t n) {
   return used;
 }
 
+
+/* Escapa um campo de /proc/mounts como o Linux (espaco, tab, newline, \\). */
+static size_t mount_field_escape(char *dst, size_t cap, const char *src) {
+  size_t n = 0;
+  for (; src && *src && n + 5 < cap; src++) {
+    switch (*src) {
+    case ' ': memcpy(dst + n, "\\040", 4); n += 4; break;
+    case '\t': memcpy(dst + n, "\\011", 4); n += 4; break;
+    case '\n': memcpy(dst + n, "\\012", 4); n += 4; break;
+    case '\\': memcpy(dst + n, "\\134", 4); n += 4; break;
+    default: dst[n++] = *src; break;
+    }
+  }
+  dst[n] = 0;
+  return n;
+}
+
 /* Gera o conteudo de um arquivo virtual. */
 static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   *is_dir = 0;
@@ -376,6 +394,16 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                     mnt[i].f_mntonname, fs);
       if (k > 7000)
         break;
+    }
+    /* binds do chroot: /proc/mounts e regenerado a cada open, entao eles
+     * precisam vir daqui (nao apenas do arquivo inicial em init_proc_fs). */
+    for (size_t i = 0; i < eom_bind_count() && k < 7500; i++) {
+      char src[EOM_PATH_CAP], tgt[EOM_PATH_CAP];
+      if (!mount_field_escape(src, sizeof(src), eom_bind_source(i)) ||
+          !mount_field_escape(tgt, sizeof(tgt), eom_bind_target(i)))
+        continue;
+      k += (size_t)snprintf(data + k, 8192 - k, "%s %s none rw,bind 0 0\n",
+                           src, tgt);
     }
     *out = data;
     *len = strlen(data);

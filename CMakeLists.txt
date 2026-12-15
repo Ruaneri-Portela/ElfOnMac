@@ -28,7 +28,7 @@ set(COMMON_SOURCES
   src/helpers/dumphelper.c
   src/net/netlink.c
   src/helpers/host_compat.c
-  guest_paths.c
+  src/fs/guest_paths.c
   elf/libc_stub.c
   elf/libc_stub_start.S
   elf/libc_stub_link.c
@@ -132,8 +132,8 @@ if(BUILD_TESTING)
   target_include_directories(threading_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(threading_test PRIVATE -UNDEBUG)
   target_link_libraries(threading_test PRIVATE Threads::Threads)
-  add_executable(guest_paths_test tests/guest_paths_test.c guest_paths.c)
-  target_include_directories(guest_paths_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_executable(guest_paths_test tests/guest_paths_test.c src/fs/guest_paths.c)
+  target_include_directories(guest_paths_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(guest_paths_test PRIVATE -UNDEBUG)
   add_test(NAME guest_paths_regression COMMAND guest_paths_test)
   set_tests_properties(guest_paths_regression PROPERTIES TIMEOUT 30)
