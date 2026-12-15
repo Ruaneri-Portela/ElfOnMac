@@ -566,6 +566,43 @@ size_t jit_region_external_size;
 static uint64_t align_down(uint64_t x) { return x & ~(page_size - 1); }
 static uint64_t align_up(uint64_t x) { return (x + page_size - 1) & ~(page_size - 1); }
 
+/* Reject malformed headers before mapping or reading guest-controlled ranges. */
+static int elf_file_size(int fd, uint64_t *size) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0 || !S_ISREG(st.st_mode))
+    return -1;
+  *size = (uint64_t)st.st_size;
+  return 0;
+}
+
+static int elf_range_ok(uint64_t off, uint64_t len, uint64_t size) {
+  return off <= size && len <= size - off;
+}
+
+static int elf_header_ok(const Elf64_Ehdr *eh, uint64_t size) {
+  return memcmp(eh->e_ident, ELFMAG, SELFMAG) == 0 &&
+         eh->e_ident[EI_CLASS] == ELFCLASS64 &&
+         eh->e_ident[EI_DATA] == ELFDATA2LSB &&
+         eh->e_ident[EI_VERSION] == EV_CURRENT && eh->e_version == EV_CURRENT &&
+         eh->e_ehsize == sizeof(*eh) &&
+         (eh->e_type == ET_EXEC || eh->e_type == ET_DYN) &&
+         eh->e_phnum != 0 && eh->e_phnum != PN_XNUM &&
+         eh->e_phentsize == sizeof(Elf64_Phdr) &&
+         elf_range_ok(eh->e_phoff,
+                      (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr), size) &&
+         (!eh->e_shnum ||
+          (eh->e_shentsize == sizeof(Elf64_Shdr) &&
+           elf_range_ok(eh->e_shoff,
+                        (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr), size)));
+}
+
+static int elf_load_segment_ok(const Elf64_Phdr *ph, uint64_t size) {
+  return ph->p_filesz <= ph->p_memsz &&
+         elf_range_ok(ph->p_offset, ph->p_filesz, size) &&
+         ph->p_vaddr <= UINT64_MAX - (page_size - 1) &&
+         ph->p_memsz <= UINT64_MAX - (page_size - 1) - ph->p_vaddr;
+}
+
 /* Aplica relocações R_AARCH64_RELATIVE de binários static-PIE (ET_DYN). */
 static void apply_relocations(int fd, const Elf64_Ehdr *eh, void *base,
                               Elf64_Addr min) {
@@ -822,11 +859,14 @@ int main(int argc, const char **argv) {
   }
 
   Elf64_Ehdr eh;
-  if (read(fd, &eh, sizeof(eh)) != sizeof(eh))
-    die("read ehdr");
-  if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
-      eh.e_ident[EI_CLASS] != ELFCLASS64)
-    die("not an ELF64 file");
+  uint64_t elf_size;
+  if (elf_file_size(fd, &elf_size) != 0 ||
+      pread(fd, &eh, sizeof(eh), 0) != sizeof(eh) ||
+      !elf_header_ok(&eh, elf_size)) {
+    fprintf(stderr, "[-] invalid or unsupported ELF64 header\n");
+    close(fd);
+    return 1;
+  }
   if (eh.e_machine != arch_machine()) {
     fprintf(stderr, "[-] wrong architecture: expected %d, got %d\n",
             arch_machine(), eh.e_machine);
@@ -843,7 +883,14 @@ int main(int argc, const char **argv) {
     Elf64_Phdr ph;
     if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
       die("read phdr");
-    if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
+    if (ph.p_type != PT_LOAD)
+      continue;
+    if (!elf_load_segment_ok(&ph, elf_size)) {
+      fprintf(stderr, "[-] invalid ELF load segment %d\n", i);
+      close(fd);
+      return 1;
+    }
+    if (ph.p_memsz == 0)
       continue;
     if (ph.p_vaddr < vmin) vmin = ph.p_vaddr;
     if (ph.p_vaddr + ph.p_memsz > vmax) vmax = ph.p_vaddr + ph.p_memsz;
@@ -852,6 +899,11 @@ int main(int argc, const char **argv) {
     die("no PT_LOAD segments");
 
   uint64_t lo = align_down(vmin), hi = align_up(vmax);
+  if (hi <= lo || hi - lo > SIZE_MAX) {
+    fprintf(stderr, "[-] invalid ELF image span\n");
+    close(fd);
+    return 1;
+  }
   /*
    * MAP_FIXED e rejeitado em alguns macOS recentes. Pedimos o endereco
    * original como dica e aceitamos qualquer base: o bias resultante e
@@ -872,6 +924,11 @@ int main(int argc, const char **argv) {
   if (base == MAP_FAILED) {
     if (eh.e_machine == EM_AARCH64) {
       /* arena reservada mantem imagem + trampolines a alcance de branch */
+      if (hi - lo > 127ULL * 1024 * 1024) {
+        fprintf(stderr, "[-] ELF image exceeds reserved ARM64 arena\n");
+        close(fd);
+        return 1;
+      }
       void *arena = mmap(NULL, 128ULL * 1024 * 1024, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANON, -1, 0);
       if (arena == MAP_FAILED) die("mmap arena");
@@ -932,7 +989,8 @@ int main(int argc, const char **argv) {
 
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
-    pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
+    if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
+      die("read load phdr");
     if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
       continue;
 
@@ -980,11 +1038,22 @@ int main(int argc, const char **argv) {
    * AT_PHDR/AT_BASE/AT_ENTRY do executavel principal via auxv.
    * ------------------------------------------------------------------ */
   const char *interp_path = NULL;
+  char interp_name[1024];
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
-    pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
-    if (ph.p_type == PT_INTERP && ph.p_memsz > 1)
-      interp_path = (const char *)((uint8_t *)base + (ph.p_vaddr - lo));
+    if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
+      die("read interp phdr");
+    if (ph.p_type != PT_INTERP)
+      continue;
+    if (interp_path || ph.p_filesz < 2 || ph.p_filesz > sizeof(interp_name) ||
+        !elf_range_ok(ph.p_offset, ph.p_filesz, elf_size) ||
+        pread(fd, interp_name, ph.p_filesz, ph.p_offset) != (ssize_t)ph.p_filesz ||
+        interp_name[ph.p_filesz - 1] != '\0' || interp_name[0] != '/') {
+      fprintf(stderr, "[-] invalid ELF interpreter path\n");
+      close(fd);
+      return 1;
+    }
+    interp_path = interp_name;
   }
   int has_interp = 0;
   void *interp_base = NULL;
@@ -993,24 +1062,56 @@ int main(int argc, const char **argv) {
   if (interp_path && eh.e_machine == EM_AARCH64) {
     char ipath[1024];
     const char *root = (g_chroot_dir && g_chroot_dir[0]) ? g_chroot_dir : "";
-    snprintf(ipath, sizeof(ipath), "%s%s", root, interp_path);
+    if (snprintf(ipath, sizeof(ipath), "%s%s", root, interp_path) >=
+        (int)sizeof(ipath)) {
+      fprintf(stderr, "[-] ELF interpreter path too long\n");
+      return 1;
+    }
     int ifd = open(ipath, O_RDONLY);
     if (ifd < 0) {
       perror(ipath);
       return 1;
     }
     Elf64_Ehdr ieh;
-    if (pread(ifd, &ieh, sizeof(ieh), 0) != sizeof(ieh))
-      die("interp ehdr");
-    Elf64_Phdr *iph = malloc(ieh.e_phnum * sizeof(*iph));
-    pread(ifd, iph, ieh.e_phnum * sizeof(*iph), ieh.e_phoff);
+    uint64_t interp_size;
+    if (elf_file_size(ifd, &interp_size) != 0 ||
+        pread(ifd, &ieh, sizeof(ieh), 0) != sizeof(ieh) ||
+        !elf_header_ok(&ieh, interp_size) || ieh.e_machine != eh.e_machine ||
+        ieh.e_type != ET_DYN) {
+      fprintf(stderr, "[-] invalid ELF interpreter header\n");
+      close(ifd);
+      return 1;
+    }
+    size_t phsize = ieh.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *iph = malloc(phsize);
+    if (!iph || pread(ifd, iph, phsize, ieh.e_phoff) != (ssize_t)phsize) {
+      fprintf(stderr, "[-] cannot read ELF interpreter program headers\n");
+      free(iph);
+      close(ifd);
+      return 1;
+    }
     uint64_t ivmin = UINT64_MAX, ivmax = 0;
-    for (int i = 0; i < ieh.e_phnum; i++)
-      if (iph[i].p_type == PT_LOAD && iph[i].p_memsz) {
-        if (iph[i].p_vaddr < ivmin) ivmin = iph[i].p_vaddr;
-        if (iph[i].p_vaddr + iph[i].p_memsz > ivmax)
-          ivmax = iph[i].p_vaddr + iph[i].p_memsz;
+    for (int i = 0; i < ieh.e_phnum; i++) {
+      if (iph[i].p_type != PT_LOAD)
+        continue;
+      if (!elf_load_segment_ok(&iph[i], interp_size)) {
+        fprintf(stderr, "[-] invalid interpreter load segment %d\n", i);
+        free(iph);
+        close(ifd);
+        return 1;
       }
+      if (!iph[i].p_memsz)
+        continue;
+      if (iph[i].p_vaddr < ivmin) ivmin = iph[i].p_vaddr;
+      if (iph[i].p_vaddr + iph[i].p_memsz > ivmax)
+        ivmax = iph[i].p_vaddr + iph[i].p_memsz;
+    }
+    if (ivmin == UINT64_MAX || align_up(ivmax) <= align_down(ivmin)) {
+      fprintf(stderr, "[-] invalid ELF interpreter image span\n");
+      free(iph);
+      close(ifd);
+      return 1;
+    }
     uint64_t ilo = align_down(ivmin);
     uint64_t ispan = align_up(ivmax) - ilo;
     /* perto da imagem principal: os branches do JIT alcancam */
