@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <signal.h>
 #include <unistd.h>
 extern void *jit_stack_top;
 extern void *g_guest_stack_top;
@@ -1021,4 +1022,76 @@ void arch_patch_segment(void *seg, size_t size) {
 void arch_enter(void *entry, int argc, const char **argv) {
   g_runtime_syscalls = 1;
   run_linux_entry((void (*)(void))entry, argc, argv, g_guest_stack_top);
+}
+
+/* Darwin nao restaura x18 (registrador reservado da plataforma) no
+ * sigreturn, mas codigo Linux o usa como registrador callee-saved. Ao
+ * retomar de um sinal, desviamos para um stub minusculo perto do PC
+ * interrompido:
+ *   ldr x18, [pc, #8]   ; recarrega o valor salvo no literal
+ *   b   <pc original>  ; branch PC-relativo (por isso precisa estar a +-128MB)
+ *   .quad x18
+ * Se nao houver stub possivel, mantem o comportamento antigo (x18 perdido). */
+#define EOM_X18_STUB_SIZE 16
+static uint8_t *x18_stub_page;
+static size_t x18_stub_used, x18_stub_len;
+
+static uint8_t *x18_page_near(uintptr_t pc) {
+  uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+  if (!page || (page & (page - 1)))
+    page = 16384;
+  size_t len = (size_t)page;
+  uintptr_t hint = pc & ~(uintptr_t)(page - 1);
+  for (int t = 1; t <= 64; t++) {
+    int64_t step = (int64_t)(t & 1 ? t : -t) * (int64_t)page * 16;
+    void *m = mmap((void *)((int64_t)hint + step), len,
+                   PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (m == MAP_FAILED)
+      continue;
+    int64_t d = (int64_t)(uintptr_t)m - (int64_t)pc;
+    if (d > -(1LL << 25) && d < (1LL << 25)) {
+      x18_stub_len = len;
+      return m;
+    }
+    munmap(m, len);
+  }
+  return NULL;
+}
+
+int arch_restore_x18_on_resume(void *uctx) {
+  ucontext_t *uc = (ucontext_t *)uctx;
+  uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+  uint64_t x18 = (uint64_t)uc->uc_mcontext->__ss.__x[18];
+  if (!pc || !x18) {
+    if (getenv("EOM_DEBUG_X18"))
+      fprintf(stderr, "[X18-STUB] skip pc=%#llx x18=%#llx\n",
+              (unsigned long long)pc, (unsigned long long)x18);
+    return 0;
+  }
+  if (!x18_stub_page || x18_stub_used + EOM_X18_STUB_SIZE > x18_stub_len) {
+    uint8_t *page = x18_page_near(pc);
+    if (!page) {
+      if (getenv("EOM_DEBUG_X18"))
+        fprintf(stderr, "[X18-STUB] no page near pc=%#llx (x18=%#llx)\n",
+                (unsigned long long)pc, (unsigned long long)x18);
+      return 0;
+    }
+    x18_stub_page = page;
+    x18_stub_used = 0;
+  }
+  uint32_t *s = (uint32_t *)(x18_stub_page + x18_stub_used);
+  int64_t delta = (int64_t)pc - (int64_t)((uintptr_t)s + 4);
+  if (delta < -(1LL << 25) || delta >= (1LL << 25))
+    return 0;
+  if (getenv("EOM_DEBUG_X18"))
+    fprintf(stderr, "[X18-STUB] pc=%#llx x18=%#llx stub=%p\n",
+            (unsigned long long)pc, (unsigned long long)x18, (void *)s);
+  s[0] = 0x58000052u; /* ldr x18, [pc, #8] */
+  s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
+  memcpy(&s[2], &x18, sizeof(x18));
+  __builtin___clear_cache((char *)s, (char *)s + EOM_X18_STUB_SIZE);
+  uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)s;
+  x18_stub_used += EOM_X18_STUB_SIZE;
+  return 1;
 }

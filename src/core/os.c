@@ -153,7 +153,7 @@ int os_open(long dirfd, long path, long flags, long mode) {
     dirfd = -2;
   char mapped[4096];
   const char *host = map_guest_path_at((int)dirfd, (const char *)path,
-                                       !(flags & 0x20000), mapped, sizeof(mapped));
+                                       !(flags & LINUX_O_NOFOLLOW), mapped, sizeof(mapped));
   if (!host) return (int)fail();
   int r = openat((int)dirfd, xlate_path(host),
                  xlate_open_flags((int)flags), (mode_t)mode);

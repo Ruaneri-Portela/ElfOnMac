@@ -96,6 +96,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         else if (rt == 29) uc->uc_mcontext->__ss.__fp = val;
         else if (rt == 30) uc->uc_mcontext->__ss.__lr = val;
         uc->uc_mcontext->__ss.__pc = pc + 4;
+        arch_restore_x18_on_resume(uc);
         if (getenv("ELFONMAC_DEBUG"))
           fprintf(stderr, "[RECOVER] mrs x%u (sysreg %#x) -> %#llx\n", rt, op,
                   (unsigned long long)val);
@@ -261,6 +262,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                 regs[i] = (uint64_t)((int64_t)regs[i] + b);
                 uc->uc_mcontext->__ss.__pc = regs[i];
                 recoveries++;
+                arch_restore_x18_on_resume(uc);
                 if (getenv("ELFONMAC_DEBUG"))
                   fprintf(stderr, "[RECOVER] br far=%#llx x%d -> %#llx\n",
                           (unsigned long long)far, i,
@@ -331,6 +333,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               if (sticky) {
                 regs[i] = biased;
                 recoveries++;
+                arch_restore_x18_on_resume(uc);
                 if (getenv("ELFONMAC_DEBUG"))
                   fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
                           (unsigned long long)far, i,
@@ -348,6 +351,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           if (fallback_reg >= 0) {
             regs[fallback_reg] = fallback_new;
             recoveries++;
+            arch_restore_x18_on_resume(uc);
             if (getenv("ELFONMAC_DEBUG"))
               fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
                       (unsigned long long)far, fallback_reg,

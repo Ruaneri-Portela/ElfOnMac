@@ -278,7 +278,20 @@ const char *map_guest_path(const char *path, char *tmp, size_t n);
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final, char *tmp, size_t n);
 extern void *jit_region_external;
 extern size_t jit_region_external_size;
+/* O arm64 sobrescreve os valores do asm-generic (arch/arm64/asm/fcntl.h):
+ * O_DIRECTORY=0x4000, O_NOFOLLOW=0x8000, O_LARGEFILE=0x20000. O x86-64 usa
+ * os valores genericos. O_LARGEFILE nao e flag real no Darwin e e ignorado
+ * (a musl o passa em todo open). */
+#if defined(__x86_64__)
+#define LINUX_O_DIRECTORY 0x10000
+#define LINUX_O_NOFOLLOW 0x20000
+#else
+#define LINUX_O_DIRECTORY 0x4000
+#define LINUX_O_NOFOLLOW 0x8000
+#endif
 extern uint64_t g_guest_page_size;
+/* ARM64: retoma em uc->pc restaurando x18 (perdido no sigreturn do Darwin). */
+int arch_restore_x18_on_resume(void *ucontext);
 extern int jit_region_external_plain;
 long hook_fchdir(int fd);
 long hook_getcwd(char *buf, size_t size);

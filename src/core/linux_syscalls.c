@@ -131,6 +131,16 @@ static int materialize_sys_tree(const char *guest, const char *host,
 /* Raiz de chroot do convidado (caminho real no host), vazia se nao ha. */
 const char *g_chroot_dir;
 const char *g_loader_abs;
+
+/* Retomada ao convidado: no ARM64 o sigreturn do Darwin perde x18; o stub
+ * em arch/arm64/syscall.c o restaura antes de voltar ao PC interrompido. */
+static void eom_resume_guest(void *uctx) {
+#if defined(__aarch64__) || defined(__arm64__)
+  arch_restore_x18_on_resume(uctx);
+#else
+  (void)uctx;
+#endif
+}
 int g_prefer_low_mmap;
 
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final,
@@ -775,8 +785,6 @@ long hook_ioprio_set(int which, int who, int priority) {
 #define LINUX_O_APPEND 0x00400
 #define LINUX_O_NONBLOCK 0x00800
 #define LINUX_O_DSYNC 0x01000
-#define LINUX_O_DIRECTORY 0x10000
-#define LINUX_O_NOFOLLOW 0x20000
 #define LINUX_O_CLOEXEC 0x80000
 #define LINUX_O_SYNC 0x101000
 #define LINUX_O_NOATIME 0x40000
@@ -1451,10 +1459,23 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
   eom_sigslot_t s = g_sigslots[lsig];
-  if (eom_recover_junk_tp_fault(sig, info, (ucontext_t *)uctx))
+  if (getenv("EOM_DEBUG_X18")) {
+    static int seen;
+    ucontext_t *uc = (ucontext_t *)uctx;
+    if (seen++ < 40)
+      fprintf(stderr, "[X18-BRIDGE] lsig=%d pc=%#llx x18=%#llx handler=%p\n",
+              lsig, (unsigned long long)uc->uc_mcontext->__ss.__pc,
+              (unsigned long long)uc->uc_mcontext->__ss.__x[18],
+              (void *)s.handler);
+  }
+  if (eom_recover_junk_tp_fault(sig, info, (ucontext_t *)uctx)) {
+    eom_resume_guest(uctx);
     return;
-  if (eom_recover_raw_image_pointer(sig, info, (ucontext_t *)uctx))
+  }
+  if (eom_recover_raw_image_pointer(sig, info, (ucontext_t *)uctx)) {
+    eom_resume_guest(uctx);
     return;
+  }
   if (getenv("ELFONMAC_DEBUG") && (sig == 11 || sig == 10 || sig == 4 ||
                                   sig == 7 || sig == 8 || sig == 6)) {
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -1604,6 +1625,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   /* Restaura EXATAMENTE o TP interrompido: se era o TP do host (main
    * thread vale 0x200a, <= 0x10000!), voltar com o TP do convidado faz o
    * sigtramp do host ler TLS errado e crashar (era o caso do udhcpc6). */
+  eom_resume_guest(uctx);
   EOM_WRITE_TP(old_tp ? old_tp : g_host_tp);
 
   g_sig_bridge_ran = 1;
@@ -2776,7 +2798,7 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
   const char *original = path;
   /* /proc/self/exe e um "magic link" no Linux: abrir com O_NOFOLLOW
    * funciona la; como aqui e um symlink normal, removemos o bit. */
-  if (was_proc) flags &= ~0x20000; /* O_NOFOLLOW */
+  if (was_proc) flags &= ~LINUX_O_NOFOLLOW;
   /* /proc/self/exe (magic link): abre o ELF real no host. */
   if (was_proc && g_guest_elf &&
       (!strcmp(original, "/proc/self/exe") || !strcmp(original, "/proc/thread-self/exe") ||
@@ -2786,7 +2808,7 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
     char hostelf[EOM_PATH_CAP];
     const char *hp = map_guest_path(g_guest_elf, hostelf, sizeof(hostelf));
     if (!hp) return RET(-1);
-    int mfl = linux_to_mac_open_flags(flags & ~0x20000);
+    int mfl = linux_to_mac_open_flags(flags & ~LINUX_O_NOFOLLOW);
     return RET(openat(AT_FDCWD, hp, mfl, (mode_t)mode));
   }
   path = map_guest_path_at(dirfd, original, !(flags & LINUX_O_NOFOLLOW), mapped, sizeof(mapped));
