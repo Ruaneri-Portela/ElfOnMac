@@ -893,6 +893,9 @@ int arch_is_exec_addr(uint64_t vaddr) { return is_exec_addr(vaddr); }
  * mesma regiao para sites dentro do alcance em vez de alocar outra a
  * cada patch de modulo (o jit_region e restaurado ao fim do patch). */
 #define EOM_NEAR_MAX 16
+/* Cada trampoline tem ~0x264 bytes; 1MB por regiao proxima da ~4000 slots
+ * e multiplica por 4 o numero de regioes dentro do teto de 64MB. */
+#define EOM_NEAR_REGION_SIZE (1ULL << 20)
 static struct { void *region; size_t size, used; int plain; } near_pool[EOM_NEAR_MAX];
 static int near_pool_n = -1;
 
@@ -908,10 +911,10 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain) {
   if (near_pool_n + 1 >= EOM_NEAR_MAX)
     return -1;
   int p = 0;
-  void *m = allocate_near_jit(site, JIT_REGION_SIZE, &p);
+  void *m = allocate_near_jit(site, EOM_NEAR_REGION_SIZE, &p);
   if (!m)
     return -1;
-  near_pool[++near_pool_n] = (typeof(near_pool[0])){m, JIT_REGION_SIZE, 0, p};
+  near_pool[++near_pool_n] = (typeof(near_pool[0])){m, EOM_NEAR_REGION_SIZE, 0, p};
   *plain = p;
   return near_pool_n;
 }
