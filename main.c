@@ -582,6 +582,44 @@ static int elf_load_segment_ok(const Elf64_Phdr *ph, uint64_t size) {
          ph->p_memsz <= UINT64_MAX - (page_size - 1) - ph->p_vaddr;
 }
 
+/* Bound metadata independently of image size. Reject out-of-image sections
+ * before any heuristic scan can read or modify unrelated host mappings. */
+#define EOM_METADATA_MAX (16ULL * 1024 * 1024)
+static int elf_metadata_ok(int fd,const Elf64_Ehdr *eh,uint64_t size,
+                           uint64_t lo,uint64_t hi) {
+  if(hi<=lo)return 0;
+  for(unsigned i=0;i<eh->e_phnum;i++){
+    Elf64_Phdr p;
+    if(pread(fd,&p,sizeof(p),eh->e_phoff+i*sizeof(p))!=sizeof(p))return 0;
+    if(p.p_filesz&&!elf_range_ok(p.p_offset,p.p_filesz,size))return 0;
+    if(p.p_type==PT_DYNAMIC){
+      if(p.p_filesz>p.p_memsz||p.p_memsz>EOM_METADATA_MAX||
+         p.p_memsz%sizeof(Elf64_Dyn)||p.p_vaddr<lo||
+         !elf_range_ok(p.p_vaddr-lo,p.p_memsz,hi-lo))return 0;
+      int terminated=0;
+      for(uint64_t k=0;k<p.p_filesz/sizeof(Elf64_Dyn);k++){
+        Elf64_Dyn d;
+        if(pread(fd,&d,sizeof(d),p.p_offset+k*sizeof(d))!=sizeof(d))return 0;
+        if(d.d_tag==DT_NULL){terminated=1;break;}
+        if((d.d_tag==DT_RELASZ||d.d_tag==DT_PLTRELSZ||
+            d.d_tag==DT_STRSZ)&&d.d_un.d_val>EOM_METADATA_MAX)return 0;
+        if(d.d_tag==DT_RELAENT&&d.d_un.d_val!=sizeof(Elf64_Rela))return 0;
+      }
+      if(!terminated)return 0;
+    }
+  }
+  for(unsigned i=0;i<eh->e_shnum;i++){
+    Elf64_Shdr sh;
+    if(pread(fd,&sh,sizeof(sh),eh->e_shoff+i*sizeof(sh))!=sizeof(sh))return 0;
+    if(sh.sh_type!=SHT_NOBITS&&sh.sh_size&&
+       !elf_range_ok(sh.sh_offset,sh.sh_size,size))return 0;
+    if((sh.sh_flags&SHF_ALLOC)&&sh.sh_size&&
+       (sh.sh_addr<lo||!elf_range_ok(sh.sh_addr-lo,sh.sh_size,hi-lo)))return 0;
+    if(sh.sh_type==SHT_DYNSYM&&sh.sh_size>EOM_METADATA_MAX)return 0;
+  }
+  return 1;
+}
+
 /* Aplica relocações R_AARCH64_RELATIVE de binários static-PIE (ET_DYN). */
 static void apply_relocations(int fd, const Elf64_Ehdr *eh, void *base,
                               Elf64_Addr min) {
@@ -923,6 +961,10 @@ int main(int argc, const char **argv) {
    * aplicado a segmentos e entry point. Binarios PIE/ET_DYN (e o teste
    * sem libc, que so usa enderecamento relativo ao RIP) funcionam assim.
    */
+  if (!elf_metadata_ok(fd, &eh, elf_size, lo, hi)) {
+    fprintf(stderr, "[-] invalid ELF metadata\n");
+    close(fd); return 1;
+  }
   void *desired = eh.e_type == ET_EXEC ? (void *)lo : NULL;
   void *base = MAP_FAILED;
   void *arm_arena = MAP_FAILED;
@@ -1159,6 +1201,10 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "[-] interpreter image exceeds memory limit\n");
       free(iph); close(ifd); close(fd); return 1;
     }
+    if (!elf_metadata_ok(ifd, &ieh, interp_size, ilo, ilo + ispan)) {
+      fprintf(stderr, "[-] invalid ELF interpreter metadata\n");
+      free(iph); close(ifd); close(fd); return 1;
+    }
     /* The old fixed 64 MiB offset could overwrite the image or JIT.
      * Prefer unused pages in our arena; otherwise request a non-fixed hint. */
     uintptr_t iwant = (uintptr_t)base + 0x4000000;
@@ -1358,7 +1404,7 @@ int main(int argc, const char **argv) {
               reloc_slots[n_reloc_slots++] = rel.r_offset;
               uint32_t type = (uint32_t)rel.r_info;
               uint64_t *slot = (uint64_t *)((uint8_t *)base + (rel.r_offset - lo));
-              if (rel.r_offset < lo || rel.r_offset >= hi)
+              if (rel.r_offset < lo || !elf_range_ok(rel.r_offset-lo,8,hi-lo))
                 continue;
               if (type == 1027) { /* R_AARCH64_RELATIVE */
                 *slot = (uint64_t)bias + (uint64_t)rel.r_addend;
@@ -1465,10 +1511,12 @@ int main(int argc, const char **argv) {
           if (slot < vmin || slot >= vmax)
             continue;
           if (n_ref_slots == cap_ref_slots) {
-            cap_ref_slots = cap_ref_slots ? cap_ref_slots * 2 : 4096;
-            ref_slots = realloc(ref_slots, cap_ref_slots * sizeof(uint64_t));
-            if (!ref_slots)
-              break;
+            if (cap_ref_slots >= EOM_METADATA_MAX / sizeof(uint64_t)) break;
+            size_t next = cap_ref_slots ? cap_ref_slots * 2 : 4096;
+            uint64_t *grown = realloc(ref_slots, next * sizeof(uint64_t));
+            if (!grown) break;
+            ref_slots = grown;
+            cap_ref_slots = next;
           }
           ref_slots[n_ref_slots++] = slot;
           break;
@@ -1706,7 +1754,8 @@ int main(int argc, const char **argv) {
       pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
       if (ph.p_type != PT_DYNAMIC) continue;
       Elf64_Dyn *dyn = (Elf64_Dyn *)((uint8_t *)base + (ph.p_vaddr - lo));
-      for (; dyn->d_tag != DT_NULL; dyn++) {
+      Elf64_Dyn *end = dyn + ph.p_memsz / sizeof(*dyn);
+      for (; dyn < end && dyn->d_tag != DT_NULL; dyn++) {
         if (dyn->d_tag != DT_NEEDED) continue;
         if (getenv("ELFONMAC_DYNDBG"))
           fprintf(stderr, "[DYNDBG] NEEDED val=%llu\n",
@@ -1714,17 +1763,23 @@ int main(int argc, const char **argv) {
         const char *name = 0;
         /* string vem da tabela dinamica; procuramos em .dynstr via DT_STRTAB */
         Elf64_Dyn *d2 = (Elf64_Dyn *)((uint8_t *)base + (ph.p_vaddr - lo));
-        uint64_t strtab = 0;
-        for (; d2->d_tag != DT_NULL; d2++)
-          if (d2->d_tag == DT_STRTAB) { strtab = d2->d_un.d_ptr; break; }
+        uint64_t strtab = 0, strsz = 0;
+        for (; d2 < end && d2->d_tag != DT_NULL; d2++) {
+          if (d2->d_tag == DT_STRTAB) strtab = d2->d_un.d_ptr;
+          if (d2->d_tag == DT_STRSZ) strsz = d2->d_un.d_val;
+        }
         strtab = elf_undyn(strtab, lo, bias);
-        if (strtab) name = (const char *)((uint8_t *)base + strtab - lo + dyn->d_un.d_val);
-        if (!name || !*name) continue;
+        uint64_t noff = dyn->d_un.d_val;
+        if (strtab < lo || !elf_range_ok(strtab-lo,strsz,hi-lo) || noff >= strsz)
+          return 1;
+        name = (const char *)((uint8_t *)base + strtab - lo + noff);
+        if (!memchr(name,0,strsz-noff) || !*name || strchr(name,'/')) return 1;
         if (getenv("ELFONMAC_DYNDBG"))
           fprintf(stderr, "[DYNDBG] name=%s strtab=%llx\n", name,
                   (unsigned long long)strtab);
         char path[512];
-        snprintf(path, sizeof(path), "%s/%s", libdir, name);
+        if (snprintf(path, sizeof(path), "%s/%s", libdir, name) >= (int)sizeof(path))
+          return 1;
         if (elf_dyn_load(path) == 0 && elfonmac_verbose)
           fprintf(stderr, "[+] modulo %s carregado\n", name);
       }
@@ -1740,9 +1795,10 @@ int main(int argc, const char **argv) {
       continue;
     Elf64_Dyn *dyn = (Elf64_Dyn *)((uint8_t *)base + (ph.p_vaddr - lo));
     uint64_t rela = 0, relasz = 0, relaent = sizeof(Elf64_Rela);
-    uint64_t symtab_off = 0, strtab_off = 0;
+    uint64_t symtab_off = 0, strtab_off = 0, strsz = 0;
     uint64_t jmprel = 0, pltrelsz = 0;
-    for (; dyn->d_tag != DT_NULL; dyn++) {
+    Elf64_Dyn *end = dyn + ph.p_memsz / sizeof(*dyn);
+    for (; dyn < end && dyn->d_tag != DT_NULL; dyn++) {
       if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
       if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
       if (dyn->d_tag == DT_RELAENT) relaent = dyn->d_un.d_val;
@@ -1750,6 +1806,7 @@ int main(int argc, const char **argv) {
       if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
       if (dyn->d_tag == DT_SYMTAB) symtab_off = dyn->d_un.d_ptr;
       if (dyn->d_tag == DT_STRTAB) strtab_off = dyn->d_un.d_ptr;
+      if (dyn->d_tag == DT_STRSZ) strsz = dyn->d_un.d_val;
     }
     rela = elf_undyn(rela, lo, bias);
     jmprel = elf_undyn(jmprel, lo, bias);
@@ -1763,27 +1820,39 @@ int main(int argc, const char **argv) {
     for (int tab = 0; tab < 2; tab++) {
     uint64_t table = tab ? jmprel : rela;
     uint64_t tablesz = tab ? pltrelsz : relasz;
-    for (uint64_t off = 0; off + relaent <= tablesz; off += relaent) {
+    if (!tablesz) continue;
+    if (relaent != sizeof(Elf64_Rela) || tablesz % relaent || table < lo ||
+        !elf_range_ok(table-lo,tablesz,hi-lo)) return 1;
+    for (uint64_t off = 0; off < tablesz; off += relaent) {
       Elf64_Rela *r = (Elf64_Rela *)((uint8_t *)base + table - lo + off);
       uint32_t type = ELF64_R_TYPE(r->r_info);
+      if (!type) continue;
+      if (r->r_offset < lo || !elf_range_ok(r->r_offset-lo,8,hi-lo)) return 1;
       uint64_t *slot = (uint64_t *)((uint8_t *)base + (r->r_offset - lo));
       if (getenv("ELFONMAC_RELDBG"))
         fprintf(stderr, "[REL] tab=%d off=%llx roff=%llx type=%u slot=%p\n",
                 tab, (unsigned long long)off, (unsigned long long)r->r_offset,
                 type, (void*)slot);
-      if (type == 8) /* R_X86_64_RELATIVE */
+      if ((eh.e_machine == EM_X86_64 && type == R_X86_64_RELATIVE) ||
+          (eh.e_machine == EM_AARCH64 && type == R_AARCH64_RELATIVE))
         *slot = (uint64_t)base + (r->r_addend - lo);
-      else if (type == 37) /* R_X86_64_IRELATIVE */
-        *slot = ((uint64_t(*)(uint64_t))((uint8_t *)base +
-                (r->r_addend - lo)))((uint64_t)base);
-      else if (type == 6 || type == 7 || type == 1) {
-        /* GLOB_DAT / JUMP_SLOT / R_X86_64_64 via conector de simbolos */
-        Elf64_Sym *sym = (Elf64_Sym *)((uint8_t *)base + symtab_off - lo);
-        const char *nm = (const char *)((uint8_t *)base + strtab_off - lo +
-                                        sym[ELF64_R_SYM(r->r_info)].st_name);
+      else if (eh.e_machine == EM_X86_64 && type == R_X86_64_IRELATIVE) {
+        fprintf(stderr,"[-] legacy loader cannot safely execute an unpatched IFUNC\n");
+        return 1;
+      } else if (eh.e_machine == EM_X86_64 && (type == 6 || type == 7 || type == 1)) {
+        uint64_t idx = ELF64_R_SYM(r->r_info);
+        if (symtab_off < lo || idx > (UINT64_MAX-symtab_off)/sizeof(Elf64_Sym) ||
+            !elf_range_ok(symtab_off-lo+idx*sizeof(Elf64_Sym),sizeof(Elf64_Sym),hi-lo) ||
+            strtab_off < lo || !elf_range_ok(strtab_off-lo,strsz,hi-lo)) return 1;
+        Elf64_Sym *sym = (Elf64_Sym *)((uint8_t *)base + symtab_off - lo) + idx;
+        if (sym->st_name >= strsz) return 1;
+        const char *nm = (const char *)((uint8_t *)base + strtab_off - lo + sym->st_name);
+        if (!memchr(nm,0,strsz-sym->st_name)) return 1;
         uint64_t v = elf_dyn_resolve(nm);
-        if (!v) fprintf(stderr, "[DYN] simbolo nao resolvido: %s\n", nm);
-        *slot = v + r->r_addend;
+        if (!v && ELF64_ST_BIND(sym->st_info) != STB_WEAK) {
+          fprintf(stderr, "[DYN] unresolved symbol: %s\n", nm); return 1;
+        }
+        *slot = v + (type == R_X86_64_64 ? r->r_addend : 0);
       } else
         continue;
       nreloc++;

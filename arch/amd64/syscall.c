@@ -1,3 +1,4 @@
+#include <limits.h>
 /*
  * arch/amd64/syscall.c
  *
@@ -561,6 +562,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
 
     struct iovec *v = (struct iovec *)(uintptr_t)guest_to_host((uint64_t)a1);
     struct iovec local[16];
+    if (a2 < 0 || a2 > 1024) return -22;
     int n = (int)a2;
     if (n > 16) n = 16;
     for (int k = 0; k < n; k++)
@@ -571,9 +573,15 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
 
     /* readv em pipe e problema no macOS: usar read linear. */
     size_t total = 0;
-    for (int k = 0; k < n; k++) total += local[k].iov_len;
-    unsigned char *tmp = malloc(total ? total : 1);
-    ssize_t r = read((int)a0, tmp, total);
+    const size_t cap = 64 * 1024;
+    for (int k = 0; k < n && total < cap; k++) {
+      size_t avail = cap - total;
+      total += local[k].iov_len < avail ? local[k].iov_len : avail;
+    }
+    if (!total) return 0;
+    unsigned char *tmp = malloc(total);
+    if (!tmp) return -12;
+    ssize_t r = hook_read_g((int)a0, tmp, total);
     if (r > 0) {
       size_t done = 0;
       for (int k = 0; k < n && (size_t)r > done; k++) {
@@ -588,6 +596,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     return r;
   }
   case 20: { /* writev */
+    if (a0 == eom_session_fd()) return -9;
+    if (a2 < 0 || a2 > 1024) return -22;
     static char jc_prefix[8];
     static size_t jc_prefix_len;
     if (a0 == 2) {
@@ -599,11 +609,12 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
         if (v[i].iov_len == 4 && !memcmp(v[i].iov_base, "sh: ", 4))
           only_prefix = 1;
       for (int i = 0; i < (int)a2; i++) {
-        if (contains_bytes(v[i].iov_base, v[i].iov_len,
+        if (contains_bytes(v[i].iov_base, v[i].iov_len > 256 ? 256 : v[i].iov_len,
                            "job control turned off", 22))
           has_jc = 1;
         if (v[i].iov_len)
           content = 1;
+        if (v[i].iov_len > (size_t)LONG_MAX - total) return -22;
         total += v[i].iov_len;
       }
       if (only_prefix)
