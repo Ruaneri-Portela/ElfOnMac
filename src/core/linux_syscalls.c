@@ -1522,6 +1522,49 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
               (unsigned long long)(uintptr_t)(info ? info->si_addr : 0),
               (unsigned long long)uc->uc_mcontext->__ss.__x[18],
               hm ? hm : "?", (unsigned long long)hoff);
+      /* Localiza na imagem o slot que contem o valor invalido de x5: se
+       * for um ponteiro absoluto nao rebaseado, o slot de origem ainda
+       * guarda o mesmo valor sem bias. */
+      if (seen <= 3) {
+        uint64_t x5 = uc->uc_mcontext->__ss.__x[5];
+        eom_module_t *mod = NULL;
+        uintptr_t mpc = uc->uc_mcontext->__ss.__pc;
+        for (int i = 0; i < g_eom_nmodules; i++)
+          if (mpc >= g_eom_modules[i].base &&
+              mpc < g_eom_modules[i].base + g_eom_modules[i].size) {
+            mod = &g_eom_modules[i];
+            break;
+          }
+        int found = 0;
+        if (mod) {
+          uint8_t chunk[4096];
+          for (uint64_t a = mod->base;
+               a < mod->base + mod->size && found < 8;
+               a += sizeof(chunk)) {
+            size_t want = mod->base + mod->size - a < sizeof(chunk)
+                              ? (size_t)(mod->base + mod->size - a)
+                              : sizeof(chunk);
+            mach_vm_size_t got = 0;
+            if (mach_vm_read_overwrite(
+                    mach_task_self(), a, want,
+                    (mach_vm_address_t)(uintptr_t)chunk,
+                    &got) != KERN_SUCCESS || got != want)
+              continue;
+            for (size_t o = 0; o + 8 <= want; o += 8) {
+              uint64_t w;
+              memcpy(&w, chunk + o, 8);
+              if (w == x5) {
+                fprintf(stderr, "[X18-SRC] slot=%s+%#llx\n", mod->name,
+                        (unsigned long long)(a + o - mod->base));
+                found++;
+              }
+            }
+          }
+        }
+        if (!found)
+          fprintf(stderr, "[X18-SRC] nenhum slot com %#llx\n",
+                  (unsigned long long)x5);
+      }
       if (seen <= 3)
         fprintf(stderr, "[X18-REGS] x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx x6=%#llx x7=%#llx sp=%#llx lr=%#llx\n",
                 (unsigned long long)uc->uc_mcontext->__ss.__x[0],
