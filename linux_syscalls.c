@@ -2,6 +2,7 @@
 #include "elfonmac.h"
 #include "elf.h"
 #include "linuxfs.h"
+#include "host_compat.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1932,7 +1933,7 @@ static int eom_eventfd_write_end(int fd) {
 }
 long hook_eventfd2(unsigned int initval, int flags) {
   int p[2];
-  if (pipe2(p, O_CLOEXEC) < 0)
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0)
     return RET(-1);
   int rfd = p[0];
   if (rfd >= 0 && rfd < EOM_EVENTFD_MAX) {
@@ -2020,10 +2021,13 @@ long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off) {
 long hook_pipe2(int fds[2], int flags) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] pipe2 flags=%x\n", flags);
+  if (!fds) return fail(14); /* EFAULT */
+  if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC))
+    return fail(22); /* EINVAL */
   int mflags = 0;
   if (flags & LINUX_O_NONBLOCK) mflags |= O_NONBLOCK;
   if (flags & LINUX_O_CLOEXEC) mflags |= O_CLOEXEC;
-  return RET(pipe2(fds, mflags));
+  return RET(eom_host_pipe2(fds, mflags));
 }
 long hook_dup(int fd) { return RET(dup(fd)); }
 long hook_dup3(int oldfd, int newfd, int flags) {

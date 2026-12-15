@@ -242,7 +242,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                 mach_port_t robj = MACH_PORT_NULL;
                 mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
                 if (mach_vm_region(mach_task_self(), &ra, &rsz,
-                                   VM_REGION_BASIC_INFO_64, &ri, &ric,
+                                   VM_REGION_BASIC_INFO_64, (vm_region_info_t)&ri, &ric,
                                    &robj) != KERN_SUCCESS)
                   continue;
                 mach_port_deallocate(mach_task_self(), robj);

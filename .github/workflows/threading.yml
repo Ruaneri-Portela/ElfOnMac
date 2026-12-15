@@ -22,3 +22,7 @@ jobs:
         run: |
           clang -std=gnu11 -Wall -Wextra -I. tests/dynload_test.c elf/dynload.c -o /tmp/elfonmac-dynload-test
           /tmp/elfonmac-dynload-test
+      - name: Build and test pipe2 fallback
+        run: |
+          clang -std=gnu11 -Wall -Wextra -Werror -I. tests/host_compat_test.c host_compat.c -o /tmp/elfonmac-host-compat-test
+          /tmp/elfonmac-host-compat-test

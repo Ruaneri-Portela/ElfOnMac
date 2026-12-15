@@ -15,7 +15,7 @@ if(CMAKE_OSX_ARCHITECTURES)
   set(EOM_ARCH "${CMAKE_OSX_ARCHITECTURES}")
 endif()
 
-set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c netlink.c)
+set(COMMON_SOURCES main.c os.c linux_syscalls.c linuxfs.c threading.c opengl.c elf/dynload.c glsw.c nethelper.c dumphelper.c netlink.c host_compat.c)
 
 # Portabilidade: as dylibs ficam em build/lib junto do executavel.
 set(CMAKE_MACOSX_RPATH ON)
@@ -35,6 +35,12 @@ else()
 endif()
 
 add_executable(ElfOnMac ${COMMON_SOURCES} ${ARCH_SOURCES})
+
+include(CheckSymbolExists)
+check_symbol_exists(pipe2 "unistd.h;fcntl.h" EOM_HAVE_PIPE2)
+if(EOM_HAVE_PIPE2)
+  target_compile_definitions(ElfOnMac PRIVATE EOM_HAVE_PIPE2=1)
+endif()
 
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   find_path(CAPSTONE_INCLUDE_DIR capstone/capstone.h PATHS /opt/local/include /opt/homebrew/include /usr/local/include)
@@ -101,6 +107,11 @@ if(BUILD_TESTING)
   target_include_directories(threading_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_options(threading_test PRIVATE -UNDEBUG)
   target_link_libraries(threading_test PRIVATE Threads::Threads)
+  add_executable(host_compat_test tests/host_compat_test.c host_compat.c)
+  target_include_directories(host_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(host_compat_test PRIVATE -UNDEBUG)
+  add_test(NAME host_compat_regression COMMAND host_compat_test)
+  set_tests_properties(host_compat_regression PROPERTIES TIMEOUT 30)
   add_executable(dynload_test tests/dynload_test.c elf/dynload.c)
   target_include_directories(dynload_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_options(dynload_test PRIVATE -UNDEBUG)
