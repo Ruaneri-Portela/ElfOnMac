@@ -1509,11 +1509,32 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (getenv("EOM_DEBUG_X18")) {
     static int seen;
     ucontext_t *uc = (ucontext_t *)uctx;
-    if (seen++ < 40)
-      fprintf(stderr, "[X18-BRIDGE] lsig=%d pc=%#llx x18=%#llx handler=%p\n",
-              lsig, (unsigned long long)uc->uc_mcontext->__ss.__pc,
+    if (seen++ < 12) {
+      uintptr_t poff = 0, hoff = 0;
+      const char *pm = eom_module_name(uc->uc_mcontext->__ss.__pc, &poff);
+      const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
+      uint32_t ins = 0;
+      memcpy(&ins, (void *)(uintptr_t)uc->uc_mcontext->__ss.__pc, sizeof(ins));
+      fprintf(stderr,
+              "[X18-BRIDGE] lsig=%d pc=%s+%#llx ins=%08x far=%#llx x18=%#llx "
+              "handler=%s+%#llx\n",
+              lsig, pm ? pm : "?", (unsigned long long)poff, ins,
+              (unsigned long long)(uintptr_t)(info ? info->si_addr : 0),
               (unsigned long long)uc->uc_mcontext->__ss.__x[18],
-              (void *)s.handler);
+              hm ? hm : "?", (unsigned long long)hoff);
+      if (seen <= 3)
+        fprintf(stderr, "[X18-REGS] x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx x6=%#llx x7=%#llx sp=%#llx lr=%#llx\n",
+                (unsigned long long)uc->uc_mcontext->__ss.__x[0],
+                (unsigned long long)uc->uc_mcontext->__ss.__x[1],
+                (unsigned long long)uc->uc_mcontext->__ss.__x[2],
+                (unsigned long long)uc->uc_mcontext->__ss.__x[3],
+                (unsigned long long)uc->uc_mcontext->__ss.__x[4],
+                (unsigned long long)uc->uc_mcontext->__ss.__x[5],
+                (unsigned long long)uc->uc_mcontext->__ss.__x[6],
+                (unsigned long long)uc->uc_mcontext->__ss.__x[7],
+                (unsigned long long)uc->uc_mcontext->__ss.__sp,
+                (unsigned long long)uc->uc_mcontext->__ss.__lr);
+    }
   }
   if (eom_recover_junk_tp_fault(sig, info, (ucontext_t *)uctx)) {
     eom_resume_guest(uctx);
