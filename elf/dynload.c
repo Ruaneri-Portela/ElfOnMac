@@ -1,165 +1,323 @@
-/*
- * dynload.c — loader dinamico minimo para os shims de OpenGL/X11.
- * Suporta ET_DYN, DT_NEEDED, simbolos dynsym e relocacoes
- * RELATIVE / GLOB_DAT / JUMP_SLOT / R_X86_64_64.
- */
+/* Minimal ELF64 x86-64 loader for the project's trusted shim modules.
+ * This is not a general-purpose ld.so or a sandbox. */
 #define _GNU_SOURCE
 #include "dynload.h"
 #include "elf.h"
 #include "elfonmac.h"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-
-#ifndef MAP_ANON
-#define MAP_ANON 0x1000
-#endif
+#include <limits.h>
+#include <sys/stat.h>
 
 #define MAX_SO 8
+
 typedef struct {
   uint8_t *base;
   size_t size;
+  uint64_t lo;
   Elf64_Sym *sym;
   size_t nsym;
   char *str;
   size_t strsz;
-  char name[128];
+  char *name;
 } so_t;
+
+typedef struct {
+  uint64_t symtab, strtab, strsz, syment, hash;
+  uint64_t rela, relasz, relaent, jmprel, pltrelsz, pltrel;
+} dyn_t;
 
 static so_t sos[MAX_SO];
 static int nso;
 
-static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
-
-static void relocate(uint8_t *base, int64_t bias, so_t *so) {
-  uint64_t lo = 0;
-  Elf64_Ehdr *eh = (Elf64_Ehdr *)base;
-  Elf64_Phdr *ph = (Elf64_Phdr *)((uint8_t *)base + eh->e_phoff);
-  for (int i = 0; i < eh->e_phnum; i++) {
-    if (ph[i].p_type != PT_DYNAMIC) continue;
-    Elf64_Dyn *dyn = (Elf64_Dyn *)(base + ph[i].p_vaddr - lo);
-    uint64_t rela = 0, relasz = 0, relaent = sizeof(Elf64_Rela);
-    for (; dyn->d_tag != DT_NULL; dyn++) {
-      if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
-      if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
-      if (dyn->d_tag == DT_RELAENT) relaent = dyn->d_un.d_val;
-    }
-    if (!rela || !relasz) continue;
-    Elf64_Rela *r = (Elf64_Rela *)(base + rela - lo);
-    for (size_t k = 0; k < relasz / relaent; k++, r++) {
-      uint32_t type = ELF64_R_TYPE(r->r_info);
-      uint64_t symidx = ELF64_R_SYM(r->r_info);
-      uint8_t *site = base + r->r_offset - lo;
-      if (type == 8) { /* RELATIVE */
-        *(uint64_t *)site = (uint64_t)base + r->r_addend - lo;
-      } else if (type == 6 || type == 7) { /* GLOB_DAT / JUMP_SLOT */
-        const char *name = "";
-        if (so && so->sym && symidx < so->nsym) {
-          Elf64_Sym *s = &so->sym[symidx];
-          name = so->str + s->st_name;
-        }
-        uint64_t v = elf_dyn_resolve(name);
-        if (!v) fprintf(stderr, "[DYN] simbolo nao resolvido: %s\n", name);
-        *(uint64_t *)site = v + (type == 6 ? r->r_addend : 0);
-      } else if (type == 1) { /* R_X86_64_64 */
-        const char *name = "";
-        if (so && so->sym && symidx < so->nsym)
-          name = so->str + so->sym[symidx].st_name;
-        uint64_t v = elf_dyn_resolve(name);
-        *(uint64_t *)site = v + r->r_addend;
-      }
-    }
-  }
+static int within(uint64_t offset, uint64_t length, uint64_t size) {
+  return offset <= size && length <= size - offset;
 }
 
-static void load_symbols(so_t *so) {
-  uint64_t lo = 0;
-  Elf64_Ehdr *eh = (Elf64_Ehdr *)so->base;
-  Elf64_Phdr *ph = (Elf64_Phdr *)(so->base + eh->e_phoff);
-  int64_t bias = (int64_t)so->base;
-  for (int i = 0; i < eh->e_phnum; i++) {
-    if (ph[i].p_type != PT_DYNAMIC) continue;
-    Elf64_Dyn *dyn = (Elf64_Dyn *)(so->base + ph[i].p_vaddr - lo);
-    for (; dyn->d_tag != DT_NULL; dyn++) {
-      if (dyn->d_tag == DT_SYMTAB) so->sym = (Elf64_Sym *)(so->base + dyn->d_un.d_ptr - lo);
-      if (dyn->d_tag == DT_STRTAB) so->str = (char *)(so->base + dyn->d_un.d_ptr - lo);
-      if (dyn->d_tag == DT_STRSZ) so->strsz = dyn->d_un.d_val;
-      if (dyn->d_tag == DT_SYMTAB) /* nothing */ ;
-      if (dyn->d_tag == DT_HASH) {
-        uint32_t *h = (uint32_t *)(so->base + dyn->d_un.d_ptr - lo);
-        so->nsym = h[1]; /* nchain */
-      }
-    }
-    if (!so->nsym && so->sym && so->str && (char *)so->str > (char *)so->sym)
-      so->nsym = ((char *)so->str - (char *)so->sym) / sizeof(Elf64_Sym);
-  }
+static void *image_ptr(const so_t *so, uint64_t va, uint64_t len) {
+  if (va < so->lo || !within(va - so->lo, len, so->size))
+    return NULL;
+  return so->base + (va - so->lo);
 }
 
-int elf_dyn_load(const char *path) {
-  if (nso >= MAX_SO) return -1;
-  FILE *f = fopen(path, "rb");
-  if (!f) { if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] nao abre %s\n", path); return -1; }
-  fseek(f, 0, SEEK_END); long fsz = ftell(f); fseek(f, 0, SEEK_SET);
-  Elf64_Ehdr eh;
-  if (fread(&eh, sizeof(eh), 1, f) != 1) { fclose(f); return -1; }
-  uint64_t vmin = UINT64_MAX, vmax = 0;
-  Elf64_Phdr *ph = malloc(eh.e_phnum * sizeof(Elf64_Phdr));
-  fseek(f, eh.e_phoff, SEEK_SET);
-  fread(ph, sizeof(Elf64_Phdr), eh.e_phnum, f);
-  for (int i = 0; i < eh.e_phnum; i++)
-    if (ph[i].p_type == PT_LOAD) {
-      if (ph[i].p_vaddr < vmin) vmin = ph[i].p_vaddr;
-      if (ph[i].p_vaddr + ph[i].p_memsz > vmax)
-        vmax = ph[i].p_vaddr + ph[i].p_memsz;
-    }
-  uint64_t lo = vmin & ~0xfffULL;
-  uint64_t span = align_up(vmax, 0x1000) - lo;
-  void *base = mmap(NULL, span, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (base == MAP_FAILED) { free(ph); fclose(f); return -1; }
-  int64_t bias = (int64_t)base - (int64_t)lo;
-  for (int i = 0; i < eh.e_phnum; i++) {
-    if (ph[i].p_type != PT_LOAD) continue;
-    uint8_t *seg = (uint8_t *)base + ph[i].p_vaddr - lo;
-    fseek(f, ph[i].p_offset, SEEK_SET);
-    fread(seg, 1, ph[i].p_filesz, f);
-    int prot = PROT_READ | PROT_WRITE;
-    if (ph[i].p_flags & PF_X) prot |= PROT_EXEC;
-    if (ph[i].p_memsz > ph[i].p_filesz)
-      memset(seg + ph[i].p_filesz, 0, ph[i].p_memsz - ph[i].p_filesz);
-  }
-  fclose(f);
-  free(ph);
-  mprotect(base, span, PROT_READ | PROT_WRITE | PROT_EXEC);
-  arch_patch_module(base, lo, span);
+static int read_at(FILE *f, uint64_t offset, void *ptr, size_t size) {
+  return offset <= INT64_MAX && fseeko(f, (off_t)offset, SEEK_SET) == 0 &&
+         fread(ptr, 1, size, f) == size;
+}
 
-  so_t *so = &sos[nso++];
-  memset(so, 0, sizeof(*so));
-  so->base = base; so->size = span;
-  snprintf(so->name, sizeof(so->name), "%s", path);
-  load_symbols(so);
-  relocate(base, bias, so);
-  if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] carregado %s @ %p\n", path, base);
+static int loaded_range(const Elf64_Phdr *ph, unsigned n, uint64_t va,
+                        uint64_t len, unsigned flags) {
+  for (unsigned i = 0; i < n; i++)
+    if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & flags) == flags &&
+        va >= ph[i].p_vaddr && within(va - ph[i].p_vaddr, len, ph[i].p_memsz))
+      return 1;
   return 0;
+}
+
+static int parse_dynamic(const so_t *so, const Elf64_Phdr *ph, unsigned n,
+                         dyn_t *d) {
+  int found = 0;
+  d->syment = sizeof(Elf64_Sym);
+  d->relaent = sizeof(Elf64_Rela);
+  for (unsigned i = 0; i < n; i++) {
+    if (ph[i].p_type != PT_DYNAMIC) continue;
+    if (found++ || ph[i].p_memsz % sizeof(Elf64_Dyn) ||
+        !loaded_range(ph, n, ph[i].p_vaddr, ph[i].p_memsz, PF_R))
+      return -1;
+    const uint8_t *p = image_ptr(so, ph[i].p_vaddr, ph[i].p_memsz);
+    if (!p) return -1;
+    int terminated = 0;
+    for (uint64_t off = 0; off < ph[i].p_memsz; off += sizeof(Elf64_Dyn)) {
+      Elf64_Dyn entry;
+      memcpy(&entry, p + off, sizeof(entry));
+      uint64_t val = entry.d_un.d_val;
+      if (entry.d_tag == DT_NULL) { terminated = 1; break; }
+      switch (entry.d_tag) {
+        case DT_SYMTAB: d->symtab = val; break;
+        case DT_STRTAB: d->strtab = val; break;
+        case DT_STRSZ: d->strsz = val; break;
+        case DT_SYMENT: d->syment = val; break;
+        case DT_HASH: d->hash = val; break;
+        case DT_RELA: d->rela = val; break;
+        case DT_RELASZ: d->relasz = val; break;
+        case DT_RELAENT: d->relaent = val; break;
+        case DT_JMPREL: d->jmprel = val; break;
+        case DT_PLTRELSZ: d->pltrelsz = val; break;
+        case DT_PLTREL: d->pltrel = val; break;
+      }
+    }
+    if (!terminated) return -1;
+  }
+  return found == 1 ? 0 : -1;
+}
+
+static int load_symbols(so_t *so, const dyn_t *d, FILE *f,
+                        const Elf64_Ehdr *eh, uint64_t fsz,
+                        const Elf64_Phdr *ph) {
+  if (!d->symtab || !d->strtab || !d->strsz ||
+      d->syment != sizeof(Elf64_Sym) || d->symtab % _Alignof(Elf64_Sym))
+    return -1;
+  if (!loaded_range(ph, eh->e_phnum, d->strtab, d->strsz, PF_R))
+    return -1;
+  so->str = image_ptr(so, d->strtab, d->strsz);
+  so->strsz = d->strsz;
+  if (!so->str) return -1;
+
+  /* DT_HASH gives the exact symbol count. For GNU-hash-only shims, prefer
+   * the section header's dynsym size over guessing from adjacent tables. */
+  if (d->hash) {
+    uint32_t hash[2];
+    void *p = image_ptr(so, d->hash, sizeof(hash));
+    if (!p || !loaded_range(ph, eh->e_phnum, d->hash, sizeof(hash), PF_R))
+      return -1;
+    memcpy(hash, p, sizeof(hash));
+    so->nsym = hash[1];
+  } else if (eh->e_shnum && eh->e_shentsize == sizeof(Elf64_Shdr) &&
+             within(eh->e_shoff, (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr), fsz)) {
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+      Elf64_Shdr sh;
+      if (!read_at(f, eh->e_shoff + (uint64_t)i * sizeof(sh), &sh, sizeof(sh)))
+        return -1;
+      if (sh.sh_type == SHT_DYNSYM && sh.sh_addr == d->symtab &&
+          sh.sh_entsize == sizeof(Elf64_Sym) && sh.sh_size % sizeof(Elf64_Sym) == 0) {
+        so->nsym = sh.sh_size / sizeof(Elf64_Sym);
+        break;
+      }
+    }
+  }
+  /* Sectionless GNU-hash-only inputs are outside this minimal shim loader. */
+  if (!so->nsym || so->nsym > SIZE_MAX / sizeof(Elf64_Sym))
+    return -1;
+  size_t bytes = so->nsym * sizeof(Elf64_Sym);
+  if (!loaded_range(ph, eh->e_phnum, d->symtab, bytes, PF_R))
+    return -1;
+  so->sym = image_ptr(so, d->symtab, bytes);
+  if (!so->sym) return -1;
+  for (size_t i = 0; i < so->nsym; i++) {
+    uint32_t off = so->sym[i].st_name;
+    if (off >= so->strsz || !memchr(so->str + off, '\0', so->strsz - off))
+      return -1;
+  }
+  return 0;
+}
+
+static uint64_t symbol_value(const so_t *so, const Elf64_Sym *s) {
+  if (s->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(s->st_info) == STT_TLS)
+    return 0;
+  if (s->st_shndx == SHN_ABS)
+    return s->st_value;
+  return (uintptr_t)image_ptr(so, s->st_value, s->st_size ? s->st_size : 1);
 }
 
 uint64_t elf_dyn_resolve(const char *name) {
   if (!name || !*name) return 0;
   for (int i = 0; i < nso; i++) {
     so_t *so = &sos[i];
-    if (!so->sym || !so->str) continue;
     for (size_t k = 0; k < so->nsym; k++) {
       Elf64_Sym *s = &so->sym[k];
-      const char *sn = so->str + s->st_name;
-      if (sn && *sn && !strcmp(sn, name) && s->st_value)
-        return (uint64_t)so->base + s->st_value;
+      unsigned bind = ELF64_ST_BIND(s->st_info);
+      unsigned vis = ELF64_ST_VISIBILITY(s->st_other);
+      if ((bind != STB_GLOBAL && bind != STB_WEAK) ||
+          (vis != STV_DEFAULT && vis != STV_PROTECTED))
+        continue;
+      if (!strcmp(so->str + s->st_name, name)) {
+        uint64_t value = symbol_value(so, s);
+        if (value) return value;
+      }
     }
   }
   return 0;
 }
 
-void elf_dyn_relocate(uint8_t *base, int64_t bias) {
-  relocate(base, bias, NULL);
+static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
+                          uint64_t va, uint64_t bytes) {
+  if (!bytes) return 0;
+  if (!va || bytes % sizeof(Elf64_Rela) ||
+      !loaded_range(ph, n, va, bytes, PF_R))
+    return -1;
+  const uint8_t *table = image_ptr(so, va, bytes);
+  if (!table) return -1;
+  for (uint64_t off = 0; off < bytes; off += sizeof(Elf64_Rela)) {
+    Elf64_Rela r;
+    memcpy(&r, table + off, sizeof(r));
+    uint32_t type = ELF64_R_TYPE(r.r_info);
+    uint64_t index = ELF64_R_SYM(r.r_info);
+    if (type == R_X86_64_NONE) continue;
+    void *site = image_ptr(so, r.r_offset, sizeof(uint64_t));
+    if (!site || !loaded_range(ph, n, r.r_offset, sizeof(uint64_t), PF_W))
+      return -1;
+    uint64_t value;
+    if (type == R_X86_64_RELATIVE) {
+      value = (uintptr_t)so->base - so->lo + (uint64_t)r.r_addend;
+    } else if (type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT ||
+               type == R_X86_64_64) {
+      if (index >= so->nsym) return -1;
+      const Elf64_Sym *s = &so->sym[index];
+      value = symbol_value(so, s);
+      if (!value) value = elf_dyn_resolve(so->str + s->st_name);
+      if (!value && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[DYN] unresolved symbol: %s\n", so->str + s->st_name);
+        return -1;
+      }
+      if (type == R_X86_64_64) value += (uint64_t)r.r_addend;
+    } else {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[DYN] unsupported relocation: %u\n", type);
+      return -1;
+    }
+    memcpy(site, &value, sizeof(value));
+  }
+  return 0;
+}
+
+int elf_dyn_load(const char *path) {
+  if (!path || arch_machine() != EM_X86_64) return -1;
+  for (int i = 0; i < nso; i++)
+    if (!strcmp(sos[i].name, path)) return 0;
+  if (nso >= MAX_SO) return -1;
+  FILE *f = fopen(path, "rb");
+  if (!f) return -1;
+  int rc = -1;
+  struct stat st;
+  Elf64_Ehdr eh;
+  Elf64_Phdr *ph = NULL;
+  so_t so = {0};
+  uint8_t *page_prot = NULL;
+  long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0 || ((unsigned long)page & ((unsigned long)page - 1)) ||
+      fstat(fileno(f), &st) || st.st_size < 0 || !S_ISREG(st.st_mode) ||
+      !read_at(f, 0, &eh, sizeof(eh)))
+    goto done;
+  uint64_t fsz = st.st_size;
+  if (memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
+      eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+      eh.e_ident[EI_VERSION] != EV_CURRENT || eh.e_version != EV_CURRENT ||
+      eh.e_ehsize != sizeof(eh) || eh.e_type != ET_DYN || eh.e_machine != EM_X86_64 ||
+      !eh.e_phnum || eh.e_phnum == PN_XNUM || eh.e_phentsize != sizeof(Elf64_Phdr) ||
+      !within(eh.e_phoff, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr), fsz))
+    goto done;
+  size_t phsize = eh.e_phnum * sizeof(Elf64_Phdr);
+  ph = malloc(phsize);
+  if (!ph || !read_at(f, eh.e_phoff, ph, phsize)) goto done;
+  uint64_t lo = UINT64_MAX, hi = 0, mask = (uint64_t)page - 1;
+  for (unsigned i = 0; i < eh.e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD) continue;
+    if (ph[i].p_filesz > ph[i].p_memsz ||
+        !within(ph[i].p_offset, ph[i].p_filesz, fsz) ||
+        !within(ph[i].p_vaddr, ph[i].p_memsz, UINT64_MAX - mask))
+      goto done;
+    if (!ph[i].p_memsz) continue;
+    if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr;
+    uint64_t end = ph[i].p_vaddr + ph[i].p_memsz;
+    if (end > hi) hi = end;
+  }
+  if (lo == UINT64_MAX) goto done;
+  lo &= ~mask;
+  hi = (hi + mask) & ~mask;
+  if (hi <= lo || hi - lo > SIZE_MAX) goto done;
+  so.lo = lo;
+  so.size = hi - lo;
+  so.base = mmap(NULL, so.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (so.base == MAP_FAILED) { so.base = NULL; goto done; }
+  size_t pages = so.size / (size_t)page;
+  page_prot = calloc(pages, 1);
+  if (!page_prot) goto done;
+  for (unsigned i = 0; i < eh.e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz) continue;
+    uint8_t *seg = image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz);
+    if (!seg || !read_at(f, ph[i].p_offset, seg, ph[i].p_filesz)) goto done;
+    memset(seg + ph[i].p_filesz, 0, ph[i].p_memsz - ph[i].p_filesz);
+    unsigned prot = ((ph[i].p_flags & PF_R) ? PROT_READ : 0) |
+                    ((ph[i].p_flags & PF_W) ? PROT_WRITE : 0) |
+                    ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0);
+    size_t first = (ph[i].p_vaddr - lo) / (size_t)page;
+    size_t end = (ph[i].p_vaddr - lo + ph[i].p_memsz + mask) / (size_t)page;
+    for (size_t p = first; p < end; p++) page_prot[p] |= prot;
+  }
+  dyn_t d = {0};
+  if (parse_dynamic(&so, ph, eh.e_phnum, &d) ||
+      load_symbols(&so, &d, f, &eh, fsz, ph) ||
+      d.relaent != sizeof(Elf64_Rela) ||
+      (d.pltrelsz && d.pltrel != DT_RELA) ||
+      relocate_table(&so, ph, eh.e_phnum, d.rela, d.relasz) ||
+      relocate_table(&so, ph, eh.e_phnum, d.jmprel, d.pltrelsz))
+    goto done;
+  so.name = strdup(path);
+  if (!so.name) goto done;
+  /* Validate executable protection before registering trampolines. */
+  for (size_t p = 0; p < pages;) {
+    size_t end = p + 1;
+    while (end < pages && page_prot[end] == page_prot[p]) end++;
+    int prot = page_prot[p];
+    if (prot & PROT_EXEC) prot |= PROT_WRITE;
+    if (mprotect(so.base + p * page, (end - p) * page, prot)) goto done;
+    p = end;
+  }
+  for (unsigned i = 0; i < eh.e_phnum; i++)
+    if (ph[i].p_type == PT_LOAD && ph[i].p_memsz && (ph[i].p_flags & PF_X))
+      arch_patch_module(image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz),
+                        ph[i].p_vaddr, ph[i].p_memsz);
+  /* Drop temporary write permission from executable pages when possible. */
+  for (size_t p = 0; p < pages;) {
+    size_t end = p + 1;
+    while (end < pages && page_prot[end] == page_prot[p]) end++;
+    if (mprotect(so.base + p * page, (end - p) * page, page_prot[p])) {
+      /* JIT sites may already have been registered; do not unmap them. */
+      fprintf(stderr, "[DYN] failed to finalize shim page protections\n");
+      exit(1);
+    }
+    p = end;
+  }
+  sos[nso++] = so;
+  rc = 0;
+done:
+  if (rc) {
+    if (so.base) munmap(so.base, so.size);
+    free(so.name);
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] rejected shim: %s\n", path);
+  }
+  free(page_prot);
+  free(ph);
+  fclose(f);
+  return rc;
 }

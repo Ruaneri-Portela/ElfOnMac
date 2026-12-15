@@ -1621,8 +1621,8 @@ int main(int argc, const char **argv) {
     }
   }
 
-  /* Carrega modulos compartilhados (shims X11/OpenGL) pedidos por DT_NEEDED */
-  {
+  /* Native guest ld.so owns its dependencies; these shims are x86-64 only. */
+  if (!has_interp && eh.e_machine == EM_X86_64) {
     const char *libdir = getenv("ELFONMAC_LIB_PATH");
     if (!libdir) libdir = "/tmp/elfonmac_lib";
     for (int i = 0; i < eh.e_phnum; i++) {
