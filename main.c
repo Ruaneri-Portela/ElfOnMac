@@ -27,6 +27,9 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <termios.h>
 #include <ucontext.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <spawn.h>
+#include <errno.h>
 
 #ifndef MAP_ANON
 #define MAP_ANON 0x1000
@@ -36,6 +39,19 @@ extern int main(int, const char **);
 extern uintptr_t g_host_tp;
 extern uintptr_t g_guest_tp_good;
 extern __thread uintptr_t g_thread_guest_tp_good;
+#if defined(__aarch64__) || defined(__arm64__)
+/* Kernel-mediated reads fail cleanly for unmapped or unreadable addresses.
+ * Never dereference the faulting PC/SP directly inside a fault handler. */
+static int crash_read(uint64_t address, void *out, size_t size) {
+  mach_vm_size_t copied = 0;
+  if (!address || size > UINT64_MAX - address)
+    return 0;
+  return mach_vm_read_overwrite(mach_task_self(), address, size,
+                               (mach_vm_address_t)(uintptr_t)out,
+                               &copied) == KERN_SUCCESS && copied == size;
+}
+#endif
+
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
 #if defined(__x86_64__)
@@ -55,9 +71,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
      * Emulamos o MRS e avancamos o pc. */
     if (sig == SIGILL && pc) {
       uint32_t ins = 0;
-      memcpy(&ins, (void *)(uintptr_t)pc, sizeof(ins));
+      int readable = crash_read(pc, &ins, sizeof(ins));
       uint32_t op = ins & 0xffffffe0u;
-      if ((ins & 0xfff00000u) == 0xd5300000u) { /* MRS <Rt>, <sysreg> */
+      if (readable && (op == 0xd5380000u || op == 0xd53b0020u ||
+                       op == 0xd53b00e0u)) { /* supported MRS only */
         unsigned rt = ins & 31;
         uint64_t val = op == 0xd5380000u ? 0x410fd034ULL   /* MIDR_EL1: Cortex-A53 */
                      : op == 0xd53b0020u ? 0x8444c004ULL  /* CTR_EL0 */
@@ -65,6 +82,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                                         : 0ULL;
         uint64_t *regs2 = uc->uc_mcontext->__ss.__x;
         if (rt < 29) regs2[rt] = val;
+        else if (rt == 29) uc->uc_mcontext->__ss.__fp = val;
+        else if (rt == 30) uc->uc_mcontext->__ss.__lr = val;
         uc->uc_mcontext->__ss.__pc = pc + 4;
         if (getenv("ELFONMAC_DEBUG"))
           fprintf(stderr, "[RECOVER] mrs x%u (sysreg %#x) -> %#llx\n", rt, op,
@@ -109,9 +128,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           int fixed = -1;
           uint64_t nv = 0;
           /* (a) mrs-fed base register */
-          for (int k = 1; k <= 64 && fixed < 0; k++) {
+          for (int k = 1; k <= 6 && fixed < 0; k++) {
             uint32_t ins = 0;
-            memcpy(&ins, (void *)(uintptr_t)(pc - 4 * k), sizeof(ins));
+            if (pc < (uint64_t)4 * k ||
+                !crash_read(pc - (uint64_t)4 * k, &ins, sizeof(ins)))
+              break;
             if ((ins & 0xFFFFFFE0u) != 0xD53BD040u)
               continue; /* not MRS Rt, TPIDR_EL0 */
             unsigned rt = ins & 31;
@@ -164,7 +185,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         far >= 0x10000 && !getenv("EOM_NO_PTR_RECOVER")) {
       uint64_t vlo = 0, vhi = 0;
       arch_image_range(&vlo, &vhi);
-      if (vlo && far >= vlo && far < vhi) {
+      if (b && vlo && far >= vlo && far < vhi) {
         static int recoveries;
         uint64_t *regs = uc->uc_mcontext->__ss.__x;
         if (recoveries < 400) {
@@ -196,17 +217,23 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               int sticky = 0;
               for (int k = 1; k <= 12 && !sticky; k++) {
                 uint32_t ins = 0;
-                memcpy(&ins, (void *)(uintptr_t)(pc - 4 * k), sizeof(ins));
+                if (pc < (uint64_t)4 * k ||
+                    !crash_read(pc - (uint64_t)4 * k, &ins, sizeof(ins)))
+                  break;
                 if ((ins & 0xFFC00000u) != 0xF9400000u)
                   continue; /* not LDR Xt,[Xn,#imm] */
                 unsigned rt = ins & 31;
                 unsigned rn = (ins >> 5) & 31;
                 if ((int)rt != i || (int)rn == i)
                   continue;
-                uint64_t base = (rn == 31)
-                                    ? (uint64_t)uc->uc_mcontext->__ss.__sp
-                                    : regs[rn];
-                uint64_t slot = base + (uint64_t)((ins >> 10) & 0xFFF) * 8;
+                uint64_t base = rn == 31 ? uc->uc_mcontext->__ss.__sp
+                                : rn == 30 ? uc->uc_mcontext->__ss.__lr
+                                : rn == 29 ? uc->uc_mcontext->__ss.__fp
+                                           : regs[rn];
+                uint64_t delta = (uint64_t)((ins >> 10) & 0xFFF) * 8;
+                if (base > UINT64_MAX - delta)
+                  continue;
+                uint64_t slot = base + delta;
                 uint64_t cur = 0;
                 /* validate slot is writable-mapped before touching it */
                 mach_vm_address_t ra = slot & ~0xfffULL;
@@ -219,9 +246,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                                    &robj) != KERN_SUCCESS)
                   continue;
                 mach_port_deallocate(mach_task_self(), robj);
-                if (!(ri.protection & VM_PROT_WRITE))
+                if (!(ri.protection & VM_PROT_WRITE) || slot < ra ||
+                    rsz < sizeof(cur) || slot - ra > rsz - sizeof(cur) ||
+                    !crash_read(slot, &cur, sizeof(cur)))
                   continue;
-                memcpy(&cur, (void *)(uintptr_t)slot, sizeof(cur));
                 if (cur != old)
                   continue;
                 memcpy((void *)(uintptr_t)slot, &biased, sizeof(biased));
@@ -234,8 +262,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                           (unsigned long long)biased);
               }
               regs[i] = biased;
-              if (!sticky)
-                recoveries++;
+              /* Sticky fixups also consume the recovery budget. */
+              recoveries++;
               if (getenv("ELFONMAC_DEBUG"))
                 fprintf(stderr, "[RECOVER] far=%#llx x%d %#llx->%#llx\n",
                         (unsigned long long)far, i, (unsigned long long)old,
@@ -285,7 +313,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       mn = eom_module_name(lr, &off);
       if (mn) fprintf(stderr, "[CRASH] lr in %s+0x%llx\n", mn,
                       (unsigned long long)off);
-      mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__x[29], &off);
+      mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__fp, &off);
       if (mn) fprintf(stderr, "[CRASH] fp in %s+0x%llx\n", mn,
                       (unsigned long long)off);
       if (!mn && getenv("ELFONMAC_DEBUG"))
@@ -308,8 +336,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)uc->uc_mcontext->__ss.__x[19],
             (unsigned long long)uc->uc_mcontext->__ss.__x[20],
             (unsigned long long)uc->uc_mcontext->__ss.__x[21],
-            (unsigned long long)uc->uc_mcontext->__ss.__x[29],
-            (unsigned long long)uc->uc_mcontext->__ss.__x[30]);
+            (unsigned long long)uc->uc_mcontext->__ss.__fp,
+            (unsigned long long)uc->uc_mcontext->__ss.__lr);
     {
       Dl_info di;
       if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname)
@@ -346,8 +374,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       for (int i = 0; i < 64 && hit < 12; i++) {
         uint64_t v = 0;
         uint64_t off = (uint64_t)sp + (uint64_t)i * 8;
-        if (off & 7) break;
-        memcpy(&v, (void *)(uintptr_t)off, 8);
+        if ((off & 7) || off < sp || !crash_read(off, &v, sizeof(v)))
+          break;
         if (v >= lo && v < lo + 0x200000) {
           fprintf(stderr, " %llx", (unsigned long long)(v - (uint64_t)b));
           hit++;
@@ -355,11 +383,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       }
       fprintf(stderr, "\n");
     }
-    if (pc > 16) {
-      const uint32_t *ins = (const uint32_t *)(pc - 16);
+    uint32_t ins[4];
+    if (pc >= sizeof(ins) && crash_read(pc - sizeof(ins), ins, sizeof(ins)))
       fprintf(stderr, "[CRASH] ins: %08x %08x %08x %08x\n", ins[0], ins[1],
               ins[2], ins[3]);
-    }
   }
 #else
   fprintf(stderr, "[CRASH] sig=%d addr=%p\n", sig, si->si_addr);
@@ -391,132 +418,75 @@ static void install_crash_handler(void) {
   sigaction(SIGTRAP, &sa, NULL);
 }
 
-/*
- * Gera automaticamente a lista de instrucoes com imediato absoluto usando
- * o objdump cross do MacPorts (mesmo formato usado por run_busybox.sh).
- */
-static void auto_imm_list(const char *path, uint64_t vmin, uint64_t vmax) {
-  struct stat st;
-  char cache[256];
-  if (stat(path, &st) == 0) {
-    snprintf(cache, sizeof(cache), "/tmp/elfonmac_imm_%llx_%llx_%llx",
-             (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
-             (unsigned long long)st.st_mtime);
-    FILE *c = fopen(cache, "r");
-    if (c) {
-      char line[64];
-      while (fgets(line, sizeof(line), c)) {
-        uint64_t a = strtoull(line, NULL, 16);
-        if (a)
-          arch_add_imm_addr(a);
-      }
-      fclose(c);
-      return;
-    }
-  } else {
-    cache[0] = 0;
-  }
-
-  char cmd[1024];
-  snprintf(cmd, sizeof(cmd), "x86_64-linux-objdump -d '%s' 2>/dev/null", path);
-  FILE *f = popen(cmd, "r");
-  if (!f)
+/* One disassembly pass for both x86-64 fixup lists. No shell interpolation
+ * or shared /tmp cache: neither guest names nor other users can inject
+ * patch addresses through those paths. */
+static void auto_instruction_lists(const char *path, uint64_t vmin,
+                                   uint64_t vmax, int collect_imm) {
+  int fds[2];
+  if (pipe(fds) != 0)
     return;
-  char line[512];
-  char *dump = malloc(1 << 20);
-  size_t dump_len = 0;
-  if (dump)
-    dump[0] = 0;
-  size_t added = 0;
-  while (fgets(line, sizeof(line), f)) {
-    char *p = line;
-    while (*p == ' ' || *p == '\t')
-      p++;
-    if (!isxdigit((unsigned char)*p))
-      continue;
-    char *end = NULL;
-    uint64_t addr = strtoull(p, &end, 16);
-    if (!end || *end != ':')
-      continue;
-    char *d = strchr(p, '$');
-    if (!d || d[1] != '0' || (d[2] != 'x' && d[2] != 'X'))
-      continue;
-    char *vend = NULL;
-    uint64_t v = strtoull(d + 3, &vend, 16);
-    if (vend == d + 3 || *vend != ',')
-      continue;
-    if (v >= vmin && v < vmax) {
-      arch_add_imm_addr(addr);
-      added++;
-      if (dump && dump_len + 32 < (1 << 20))
-        dump_len += snprintf(dump + dump_len, (1 << 20) - dump_len,
-                             "%llx\n", (unsigned long long)addr);
-    }
-  }
-  pclose(f);
-  if (cache[0] && dump) {
-    FILE *c = fopen(cache, "w");
-    if (c) {
-      fwrite(dump, 1, dump_len, c);
-      fclose(c);
-    }
-  }
-  free(dump);
-  if (elfonmac_verbose && added)
-    fprintf(stderr, "[+] %zu enderecos de imediato detectados\n", added);
-}
-
-/* Lista exata de instrucoes `mov %fs:...,%reg` via objdump. Varrer bytes
- * na mao gera falsos positivos (ex.: o 0x64 no `jmp eb 64`). */
-static void auto_fs_list(const char *path) {
-  struct stat st;
-  char cache[256];
-  if (stat(path, &st) == 0) {
-    snprintf(cache, sizeof(cache), "/tmp/elfonmac_fs_%llx_%llx_%llx",
-             (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
-             (unsigned long long)st.st_mtime);
-    FILE *c = fopen(cache, "r");
-    if (c) {
-      char line[64];
-      while (fgets(line, sizeof(line), c)) {
-        uint64_t a = strtoull(line, NULL, 16);
-        if (a) arch_add_fs_addr(a);
+  /* Make descriptors distinct from the standard streams even if the caller
+   * closed stdin/stdout/stderr. */
+  for (int i = 0; i < 2; i++) {
+    if (fds[i] <= STDERR_FILENO) {
+      int fd = fcntl(fds[i], F_DUPFD, STDERR_FILENO + 1);
+      if (fd < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
       }
-      fclose(c);
-      return;
+      close(fds[i]);
+      fds[i] = fd;
     }
+  }
+  posix_spawn_file_actions_t actions;
+  int err = posix_spawn_file_actions_init(&actions);
+  if (err) {
+    close(fds[0]);
+    close(fds[1]);
+    return;
+  }
+  err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+  if (!err) err = posix_spawn_file_actions_addclose(&actions, fds[0]);
+  if (!err) err = posix_spawn_file_actions_addclose(&actions, fds[1]);
+  if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
+                                                  "/dev/null", O_WRONLY, 0);
+  pid_t pid;
+  char *const args[] = {"x86_64-linux-objdump", "-d", "--", (char *)path, NULL};
+  extern char **environ;
+  if (!err) err = posix_spawnp(&pid, args[0], &actions, NULL, args, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(fds[1]);
+  if (err) {
+    close(fds[0]);
+    return;
+  }
+  FILE *f = fdopen(fds[0], "r");
+  if (f) {
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+      char *p = line;
+      while (*p == ' ' || *p == '\t') p++;
+      if (!isxdigit((unsigned char)*p)) continue;
+      char *end = NULL;
+      uint64_t addr = strtoull(p, &end, 16);
+      if (!end || *end != ':' || addr < vmin || addr >= vmax) continue;
+      if (strstr(end, "%fs:"))
+        arch_add_fs_addr(addr);
+      if (!collect_imm) continue;
+      char *d = strchr(end, '$');
+      if (!d || d[1] != '0' || (d[2] != 'x' && d[2] != 'X')) continue;
+      char *vend = NULL;
+      uint64_t v = strtoull(d + 3, &vend, 16);
+      if (vend != d + 3 && *vend == ',' && v >= vmin && v < vmax)
+        arch_add_imm_addr(addr);
+    }
+    fclose(f);
   } else {
-    cache[0] = 0;
+    close(fds[0]);
   }
-
-  char cmd[1024];
-  snprintf(cmd, sizeof(cmd), "x86_64-linux-objdump -d '%s' 2>/dev/null", path);
-  FILE *f = popen(cmd, "r");
-  if (!f) return;
-  char line[512];
-  char *dump = malloc(1 << 16);
-  size_t dump_len = 0;
-  if (dump) dump[0] = 0;
-  while (fgets(line, sizeof(line), f)) {
-    if (!strstr(line, "%fs:"))
-      continue;
-    char *p = line;
-    while (*p == ' ' || *p == '\t') p++;
-    if (!isxdigit((unsigned char)*p)) continue;
-    char *end = NULL;
-    uint64_t addr = strtoull(p, &end, 16);
-    if (!end || *end != ':') continue;
-    arch_add_fs_addr(addr);
-    if (dump && dump_len + 32 < (1 << 16))
-      dump_len += snprintf(dump + dump_len, (1 << 16) - dump_len,
-                           "%llx\n", (unsigned long long)addr);
-  }
-  pclose(f);
-  if (cache[0] && dump) {
-    FILE *c = fopen(cache, "w");
-    if (c) { fwrite(dump, 1, dump_len, c); fclose(c); }
-  }
-  free(dump);
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 /* Coloca o processo no grupo de primeiro plano do terminal: com isso o
@@ -951,9 +921,9 @@ int main(int argc, const char **argv) {
 
   /* Lista opcional de enderecos de instrucoes (gerada com objdump). */
   const char *list_path = getenv("ELFONMAC_IMM_ADDRS");
-  if (!list_path && eh.e_type == ET_EXEC)
-    auto_imm_list(argv[1], vmin, vmax);
-    auto_fs_list(argv[1]);
+  if (eh.e_machine == EM_X86_64)
+    auto_instruction_lists(elf_path, vmin, vmax,
+                           !list_path && eh.e_type == ET_EXEC);
   if (list_path) {
     FILE *f = fopen(list_path, "r");
     if (!f)

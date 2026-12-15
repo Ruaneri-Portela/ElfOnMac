@@ -67,7 +67,7 @@ Logs are off by default; do not add unconditional `printf`s to hot paths.
 | Syscall hooks (guest ABI → host) | `linux_syscalls.c` (large; shared), `os.c` (host-side implementations) |
 | Virtual `/proc` `/sys` `/dev` | `linuxfs.c` / `linuxfs.h` |
 | Threads/futex/mutex/condvar | `threading.c/.h` (x86-64 path), `arch/arm64/syscall.c` + `linux_syscalls.c:hook_clone/hook_futex` (ARM64: real `__ulock_wait/__ulock_wake`, per-thread JIT slices) |
-| JIT x86-64 | `arch/amd64/syscall.c` — byte-generated trampolines, direct `E9 rel32` patch or `int3`+`SIGTRAP`, Capstone-validated immediate fixups cached in `/tmp/elfonmac_imm_*` |
+| JIT x86-64 | `arch/amd64/syscall.c` — byte-generated trampolines, direct `E9 rel32` patch or `int3`+`SIGTRAP`, Capstone-validated immediate fixups with a single optional objdump pass |
 | JIT ARM64 | `arch/arm64/hooks.s` (assembly trampolines) + `arch/arm64/syscall.c` (slot allocation, patch points). Save frame is staged on the guest stack, copied into a per-host-thread 1 MiB slice from `eom_jit_stack_top()` (pthread-specific storage; cursor at `top-16`). **Do not** reintroduce patched `__thread` TLS offsets (e.g. the removed `g_thread_jit_sp` scheme): on Darwin the `__thread` offset vs `TPIDRRO_EL0` differs between main and pthread-created threads. |
 | Dynamic guests / shims | `elf/dynload.c/.h` (`DT_NEEDED`, symbol connector), `modules/x11shim.c`, `modules/glshim.c`, host `opengl.c` + `glsw.c` (software rasterizer) |
 | Networking helpers | `netlink.c`, `nethelper.c` (native `/usr/sbin/traceroute` fallback), `dumphelper.c` (`hexdump`/`xxd`/`od` native path) |
@@ -218,7 +218,7 @@ em caminhos quentes.
 | Hooks de syscall (ABI convidado → host) | `linux_syscalls.c` (grande; compartilhado), `os.c` (implementações do lado host) |
 | `/proc` `/sys` `/dev` virtuais | `linuxfs.c` / `linuxfs.h` |
 | Threads/futex/mutex/condvar | `threading.c/.h` (caminho x86-64), `arch/arm64/syscall.c` + `linux_syscalls.c:hook_clone/hook_futex` (ARM64: `__ulock_wait/__ulock_wake` reais, fatias JIT por thread) |
-| JIT x86-64 | `arch/amd64/syscall.c` — trampolines em bytes, patch direto `E9 rel32` ou `int3`+`SIGTRAP`, fixups de imediatos validados com Capstone cacheados em `/tmp/elfonmac_imm_*` |
+| JIT x86-64 | `arch/amd64/syscall.c` — trampolines em bytes, patch direto `E9 rel32` ou `int3`+`SIGTRAP`, fixups de imediatos validados com Capstone com uma passagem opcional do objdump |
 | JIT ARM64 | `arch/arm64/hooks.s` (assembly) + `arch/arm64/syscall.c` (slots, patch points). A save frame é montada na stack do convidado e copiada para a fatia de 1 MiB da thread host via `eom_jit_stack_top()` (storage de pthread; cursor em `top-16`). **Não** reintroduza offsets TLS de `__thread` patcheados (o esquema removido `g_thread_jit_sp`): no Darwin o offset de `__thread` vs `TPIDRRO_EL0` difere entre a thread principal e threads criadas via pthread. |
 | Convidados dinâmicos / shims | `elf/dynload.c/.h` (`DT_NEEDED`, conector de símbolos), `modules/x11shim.c`, `modules/glshim.c`, host `opengl.c` + `glsw.c` (rasterizador de software) |
 | Helpers de rede | `netlink.c`, `nethelper.c` (fallback nativo `/usr/sbin/traceroute`), `dumphelper.c` (caminho nativo de `hexdump`/`xxd`/`od`) |

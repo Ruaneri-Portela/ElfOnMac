@@ -143,7 +143,7 @@ Os logs informativos são **desligados por padrão**. Chaves úteis:
 | Instrução do convidado | `syscall` (`0F 05`) | `svc #0` |
 | Patch | `E9 rel32 → trampoline` direto quando a cauda sobrescrita é segura; senão `CC 90` (`int3`) + redirecionamento via `SIGTRAP` | branch (`B`) para um slot por ponto numa região JIT (`MAP_JIT` + `pthread_jit_write_protect`) |
 | Trampoline | gerada como bytes em C; salva 16 GPRs + RFLAGS + RSP do convidado, troca para a stack de hook do host por thread, chama o hook C, restaura tudo exceto RAX e retoma na stack do convidado | assembly em `hooks.s`; monta a save frame na stack do convidado e a copia para a fatia de stack JIT (1 MiB) da thread host chamadora (storage específico de pthread via `eom_jit_stack_top()`; um cursor em `top-16` torna o aninhamento seguro), troca `TPIDR_EL0` host↔convidado, passa o PC de retorno (`svc+4`) e o ponteiro da frame ao `clone` |
-| TLS | `arch_prctl(ARCH_SET_FS)` → FS do convidado; fixups de imediatos absolutos para binários não-PIE (varredura de bytes validada com Capstone, cacheada em `/tmp/elfonmac_imm_*`) | `TPIDR_EL0` por thread convidada (`g_thread_guest_tp_good`), com caminho de recuperação no fault handler quando o código convidado observa TP com lixo do host |
+| TLS | `arch_prctl(ARCH_SET_FS)` → FS do convidado; fixups de imediatos absolutos para binários não-PIE (varredura de bytes validada com Capstone, com uma passagem opcional do objdump) | `TPIDR_EL0` por thread convidada (`g_thread_guest_tp_good`), com caminho de recuperação no fault handler quando o código convidado observa TP com lixo do host |
 
 ### Tradução de syscalls (`linux_syscalls.c`, `os.c`)
 

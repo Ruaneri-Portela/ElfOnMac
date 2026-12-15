@@ -138,7 +138,7 @@ Informational logs are **off by default**. Useful switches:
 | Guest instruction | `syscall` (`0F 05`) | `svc #0` |
 | Patch | direct `E9 rel32 → trampoline` when the overwritten tail is safe; otherwise `CC 90` (`int3`) + `SIGTRAP` redirect | branch (`B`) to a per-site slot in a JIT region (`MAP_JIT` + `pthread_jit_write_protect`) |
 | Trampoline | generated as bytes in C; saves 16 GPRs + RFLAGS + guest RSP, switches to a per-thread host hook stack, calls the C hook, restores everything except RAX, resumes on the guest stack | assembly in `hooks.s`; stages the save frame on the guest stack, then copies it to the calling host thread's own 1 MiB JIT-stack slice (pthread-specific storage via `eom_jit_stack_top()`; a cursor at `top-16` makes nesting safe), swaps `TPIDR_EL0` host↔guest, passes the resume PC (`svc+4`) and frame pointer to `clone` |
-| TLS | `arch_prctl(ARCH_SET_FS)` → guest FS; absolute-immediate fixups for non-PIE binaries (Capstone-validated byte scan, cached in `/tmp/elfonmac_imm_*`) | `TPIDR_EL0` per guest thread (`g_thread_guest_tp_good`), with a recovery path in the fault handler when guest code observes host junk in TP |
+| TLS | `arch_prctl(ARCH_SET_FS)` → guest FS; absolute-immediate fixups for non-PIE binaries (Capstone-validated byte scan, single optional objdump pass) | `TPIDR_EL0` per guest thread (`g_thread_guest_tp_good`), with a recovery path in the fault handler when guest code observes host junk in TP |
 
 ### Syscall translation (`linux_syscalls.c`, `os.c`)
 
