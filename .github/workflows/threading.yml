@@ -34,3 +34,7 @@ jobs:
         run: |
           clang -std=gnu11 -Wall -Wextra -pthread -I. tests/guest_vm_test.c guest_vm.c -o /tmp/elfonmac-guest-vm-test
           /tmp/elfonmac-guest-vm-test
+      - name: Test session launch budget (one child only)
+        run: |
+          clang -std=gnu11 -Wall -Wextra -pthread -I. tests/guest_limits_test.c guest_limits.c -o /tmp/elfonmac-guest-limits-test
+          /tmp/elfonmac-guest-limits-test
