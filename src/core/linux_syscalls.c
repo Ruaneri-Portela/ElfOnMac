@@ -173,9 +173,13 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
   int changed_protection = 0;
   if (!(original_prot & VM_PROT_WRITE)) {
     mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
-    if (mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
-                        original_prot | VM_PROT_WRITE) == KERN_SUCCESS)
+    kern_return_t pk = mach_vm_protect(mach_task_self(), page, vm_page_size,
+                                      FALSE, original_prot | VM_PROT_WRITE);
+    if (pk == KERN_SUCCESS)
       changed_protection = 1;
+    else if (getenv("EOM_DEBUG_REPAIR"))
+      fprintf(stderr, "[REPAIR-PROT] fail slot=%#llx prot=%d kr=%d\n",
+              (unsigned long long)slot, (int)original_prot, (int)pk);
   }
   if (!(original_prot & VM_PROT_WRITE) && !changed_protection)
     return 0;
@@ -188,6 +192,22 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
   memcpy((void *)(uintptr_t)slot, &fixed, sizeof(fixed));
   if (jit_write)
     pthread_jit_write_protect_np(1);
+  {
+    uint64_t check = 0;
+    memcpy(&check, (void *)(uintptr_t)slot, sizeof(check));
+    if (check != fixed) {
+      if (getenv("EOM_DEBUG_REPAIR"))
+        fprintf(stderr, "[REPAIR-VERIFY] slot=%#llx esperado=%#llx lido=%#llx\n",
+                (unsigned long long)slot, (unsigned long long)fixed,
+                (unsigned long long)check);
+      if (changed_protection) {
+        mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
+        (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                              original_prot);
+      }
+      return 0;
+    }
+  }
   if (changed_protection) {
     mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
     (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,

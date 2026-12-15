@@ -2051,6 +2051,20 @@ int main(int argc, const char **argv) {
         near++;
     fprintf(stderr, "[FIX] candidatos .rodata=%zu (~0x1fxxxxx=%zu)\n",
             g_ro_ptr_count, near);
+    if (vmin <= 0x2422fe0 && 0x2422fe0 < vmax) {
+      uintptr_t want_slot = (uintptr_t)((uint8_t *)base + (0x2422fe0 - lo));
+      uint64_t mem = 0;
+      memcpy(&mem, (void *)want_slot, sizeof(mem));
+      long found = -1;
+      for (size_t i = 0; i < g_ro_ptr_count; i++)
+        if (g_ro_ptrs[i].slot == want_slot) { found = (long)i; break; }
+      fprintf(stderr, "[FIX] slot-0x2422fe0 host=%p mem=%#llx cand=%ld",
+              (void *)want_slot, (unsigned long long)mem, found);
+      if (found >= 0)
+        fprintf(stderr, " candval=%#llx",
+                (unsigned long long)g_ro_ptrs[found].value);
+      fputc('\n', stderr);
+    }
   }
   {
     const char *fa = getenv("ELFONMAC_FIXADDR");
