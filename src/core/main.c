@@ -870,6 +870,19 @@ static void eom_sample_threads(void) {
       uintptr_t off = 0, loff = 0;
       const char *mn = eom_module_name((uintptr_t)pc, &off);
       const char *lm = eom_module_name((uintptr_t)lr, &loff);
+      if (lm && !strcmp(lm, "cc1")) {
+        uintptr_t cbase = (uintptr_t)lr - loff;
+        uint64_t bias = (uint64_t)cbase - 0x400000;
+        int raw = 0, fixed = 0;
+        for (int ei = 0; ei < 32; ei++) {
+          uint64_t tv = 0;
+          memcpy(&tv, (void *)(cbase + 0x2022fd0 + (uintptr_t)ei * 8),
+                 sizeof(tv));
+          if (tv == 0x2103788) raw++;
+          if (tv == 0x2103788 + bias) fixed++;
+        }
+        fprintf(stderr, "[SAMPLE-TBL] crus=%d reparados=%d\n", raw, fixed);
+      }
       fprintf(stderr,
               "[SAMPLE] pc=%s+%#llx (%#llx) lr=%s+%#llx (%#llx) "
               "x1=%#llx x20=%#llx\n",

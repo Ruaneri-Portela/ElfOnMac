@@ -1433,33 +1433,16 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
         break;
       }
     }
-    /* Corrige tambem os slots read-only de .rodata que guardam o mesmo
-     * ponteiro sem bias. So quando o valor ocorre UMA vez na imagem:
-     * valores repetidos costumam ser tabelas de dados e reescrever todas
-     * as copias corrompe o convidado (abort observado). */
-    {
-      size_t first = SIZE_MAX, matches = 0;
-      for (size_t ri = 0; ri < g_ro_ptr_count; ri++)
-        if (g_ro_ptrs[ri].value == raw_base) {
-          if (!matches)
-            first = ri;
-          matches++;
-        }
-      if (matches == 1) {
-        int ro_ok =
-            eom_repair_slot(g_ro_ptrs[first].slot, raw_base, fixed_base, 1);
-        if (ro_ok) {
-          g_ro_ptrs[first].value = fixed_base;
-          g_eom_ro_repairs++;
-        }
-        if (getenv("ELFONMAC_DEBUG"))
-          fprintf(stderr, "[RECOVER-RO] %#llx %#llx->%#llx ok=%d\n",
-                  (unsigned long long)g_ro_ptrs[first].slot,
-                  (unsigned long long)raw_base,
-                  (unsigned long long)fixed_base, ro_ok);
-      } else if (matches > 1 && getenv("ELFONMAC_DEBUG")) {
-        fprintf(stderr, "[RO-SKIP] %#llx ocorre %zu vezes\n",
-                (unsigned long long)raw_base, matches);
+    /* Corrige os slots read-only de .rodata que guardam o mesmo ponteiro
+     * sem bias. O valor chegou aqui porque o convidado o desreferenciou
+     * como ponteiro, entao todas as copias estaticas dele sao candidatas
+     * legitimas (tabelas repetem o mesmo ponteiro para varias entradas). */
+    for (size_t ri = 0; ri < g_ro_ptr_count; ri++) {
+      if (g_ro_ptrs[ri].value != raw_base)
+        continue;
+      if (eom_repair_slot(g_ro_ptrs[ri].slot, raw_base, fixed_base, 1)) {
+        g_ro_ptrs[ri].value = fixed_base;
+        g_eom_ro_repairs++;
       }
     }
     /* Keep exact aliases and a nearby loop bound in the same address
