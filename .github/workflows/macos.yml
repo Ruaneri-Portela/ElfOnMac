@@ -5,7 +5,19 @@ on:
 permissions:
   contents: read
 jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build real ELF fixtures for both guest architectures
+        run: sh tests/build_libc_stub_guests.sh /tmp/elfonmac-fixtures
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libc-stub-guests
+          path: /tmp/elfonmac-fixtures
   macos:
+    needs: fixtures
     strategy:
       fail-fast: false
       matrix:
@@ -18,19 +30,28 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libc-stub-guests
+          path: /tmp/elfonmac-fixtures
       - name: Install dependencies
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
-          brew install libx11
+          brew install libx11 xorgproto
           if [ "$(uname -m)" = x86_64 ]; then brew install capstone; fi
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DX11_INCLUDE_DIR="$(brew --prefix libx11)/include" -DX11_LIBRARY="$(brew --prefix libx11)/lib/libX11.dylib" -DX11_PROTO_INCLUDE_DIR="$(brew --prefix xorgproto)/include"
       - name: Build
         run: cmake --build build --parallel 4
       - name: Test host code and malformed ELF handling
         run: |
           ctest --test-dir build --output-on-failure
           python3 tests/loader_regression.py build/ElfOnMac
+      - name: Test libc fallback and bind mounts
+        run: |
+          arch=x86_64
+          if [ "$(uname -m)" = arm64 ]; then arch=aarch64; fi
+          python3 tests/libc_stub_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/$arch
       - name: Run ARM64 BusyBox smoke tests
         if: matrix.arch == 'arm64'
         run: python3 tests/loader_regression.py build/ElfOnMac --busybox assets/busybox.elf

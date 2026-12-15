@@ -12,7 +12,9 @@
 #include "elfonmac.h"
 #include "linuxfs.h"
 #include "elf/dynload.h"
+#include "elf/libc_stub.h"
 #include "nethelper.h"
+#include "guest_paths.h"
 
 static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
   return v >= lo + (uint64_t)bias ? v - (uint64_t)bias : v;
@@ -111,7 +113,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
      *      register): preserve the delta relative to EL0 at handler entry
      *      when that still looks like the same junk TP.
      * A per-PC streak cap prevents recovery loops on unrelated faults. */
-    if ((sig == SIGSEGV || sig == SIGBUS) && far < 0x10000 && pc &&
+    /* A negative TLS displacement may underflow when the saved TP is zero
+     * (musl errno is TP-0xa4). Restrict recovery to the known offsets. */
+    int negative_tls = far == (uint64_t)-0xa4 || far == (uint64_t)-104;
+    if ((sig == SIGSEGV || sig == SIGBUS) && (far < 0x10000 || negative_tls) && pc &&
         !getenv("EOM_NO_TP_RECOVER")) {
       uint64_t cur = 0;
       __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur));
@@ -163,7 +168,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             }
           }
           /* (a) mrs-fed base register */
-          for (int k = 1; k <= 6 && fixed < 0; k++) {
+          for (int k = 1; !negative_tls && k <= 6 && fixed < 0; k++) {
             uint32_t ins = 0;
             if (pc < (uint64_t)4 * k ||
                 !crash_read(pc - (uint64_t)4 * k, &ins, sizeof(ins)))
@@ -198,11 +203,12 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
            * exact known delta vs cur; a tag mismatch between the `mrs`
            * junk value and handler EL0 would otherwise misplace the
            * access by ~0x1000 and corrupt neighbouring TLS fields. */
-          if (fixed < 0 && cur < 0x10000 && far >= 0x100) {
+          if (fixed < 0 && cur < 0x10000 && (far >= 0x100 || negative_tls)) {
             for (int i = 0; i < 29; i++) {
-              if (regs[i] >= 0x10000 || far != regs[i])
+              if ((!negative_tls && regs[i] >= 0x10000) || far != regs[i])
                 continue;
-              int64_t delta = (int64_t)regs[i] - (int64_t)cur;
+              int64_t delta = negative_tls ? (int64_t)far :
+                                             (int64_t)regs[i] - (int64_t)cur;
               if (delta != 0 && delta != -0xa4 && delta != -104)
                 continue;
               fixed = i;
@@ -620,6 +626,7 @@ size_t guest_mmap_used;
 void *jit_region_external;
 size_t jit_region_external_size;
 void *g_guest_stack_top;
+int jit_region_external_plain;
 
 static uint64_t align_down(uint64_t x) { return x & ~(page_size - 1); }
 static uint64_t align_up(uint64_t x) { return (x + page_size - 1) & ~(page_size - 1); }
@@ -830,20 +837,50 @@ int main(int argc, const char **argv) {
     if (realpath(argv[0], real)) g_loader_abs = strdup(real);
     else g_loader_abs = argv[0];
   }
-  if (argc > 3 && !strcmp(argv[1], "--root")) {
-    char real[1024];
-    g_chroot_dir = strdup(realpath(argv[2], real) ? real : argv[2]);
-    argv += 2;
-    argc -= 2;
-  }
-  /* --exec ELF ARGV0...: entrada de um execve real (sem deslocar argv[0]) */
+  /* Parse repeatable root and bind options before the guest arguments. */
   int exec_mode = 0;
-  if (argc > 3 && !strcmp(argv[1], "--exec")) {
-    exec_mode = 1;
-    g_guest_elf = argv[2];
-    argv += 2;
-    argc -= 2;
+  while (argc > 1) {
+    const char *opt = argv[1];
+    if (!strcmp(opt, "--")) { argv++; argc--; break; }
+    if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot")) {
+      if (argc < 3 || g_chroot_dir) {
+        fprintf(stderr, "[-] --root requires one directory\n");
+        return 1;
+      }
+      char *real = realpath(argv[2], NULL);
+      struct stat st;
+      if (!real || stat(real, &st) || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "[-] invalid root directory: %s\n", argv[2]);
+        free(real);
+        return 1;
+      }
+      g_chroot_dir = real;
+      argv += 2; argc -= 2;
+    } else if (!strcmp(opt, "--bind") || !strncmp(opt, "--bind=", 7)) {
+      int inline_spec = opt[6] == '=';
+      if ((!inline_spec && argc < 3) ||
+          eom_bind_add(inline_spec ? opt + 7 : argv[2])) {
+        perror("--bind HOST:GUEST");
+        return 1;
+      }
+      int count = inline_spec ? 1 : 2;
+      argv += count; argc -= count;
+    } else if (!strcmp(opt, "--libc-stub") || !strcmp(opt, "--no-libc-stub")) {
+      setenv("ELFONMAC_LIBC_STUB", !strcmp(opt, "--libc-stub") ? "1" : "0", 1);
+      argv++; argc--;
+    } else if (!strcmp(opt, "--exec")) {
+      if (argc < 4) return 1;
+      exec_mode = 1;
+      g_guest_elf = argv[2];
+      argv += 2; argc -= 2;
+      break;
+    } else if (opt[0] == '-') {
+      fprintf(stderr, "[-] unknown loader option: %s\n", opt);
+      return 1;
+    } else break;
   }
+  if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
+    die("chdir root");
   /* Nao alterar o grupo de processo do terminal: isso faz o zsh suspender
    * o loader quando o shell convidado manipula o foreground. */
   elfonmac_verbose = getenv("ELFONMAC_VERBOSE") != NULL;
@@ -889,7 +926,7 @@ int main(int argc, const char **argv) {
     }
   }
   if (argc < 2) {
-    fprintf(stderr, "usage: %s <linux.elf> [args...]\n", argv[0]);
+    fprintf(stderr, "usage: %s [--root DIR] [--bind HOST:GUEST] <linux.elf> [args...]\n", loader_path_saved);
     return 1;
   }
 
@@ -906,18 +943,19 @@ int main(int argc, const char **argv) {
     }
   }
 
-  /* Com chroot, um caminho absoluto do convidado normalmente e relativo a
-   * raiz; se so existir no host, mantem o caminho como veio (o argumento
-   * costuma ser o caminho do binario no host). */
-  char elf_host_path[1024];
+  /* Com chroot/binds, um caminho absoluto do convidado normalmente e
+   * relativo a raiz; se so existir no host, mantem o caminho como veio (o
+   * argumento costuma ser o caminho do binario no host). */
+  char elf_host_path[EOM_PATH_CAP];
   const char *elf_path = g_guest_elf ? g_guest_elf : argv[1];
-  if (g_chroot_dir && g_chroot_dir[0] && elf_path[0] == '/') {
+  if ((g_chroot_dir && g_chroot_dir[0]) || eom_bind_count()) {
     const char *mapped =
         map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
     struct stat st;
-    if (stat(mapped, &st) == 0 || stat(elf_path, &st) != 0)
+    if (mapped && (stat(mapped, &st) == 0 || stat(elf_path, &st) != 0))
       elf_path = mapped;
   }
+  if (!elf_path) die("resolve ELF path");
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[DBG] elf_path='%s'\n", elf_path);
   int fd = open(elf_path, O_RDONLY);
@@ -933,7 +971,7 @@ int main(int argc, const char **argv) {
   unsigned char magic[4];
   if (pread(fd, magic, 4, 0) != 4 || memcmp(magic, ELFMAG, SELFMAG) != 0) {
     close(fd);
-    execv(argv[1], (char *const *)&argv[1]);
+    execv(elf_path, (char *const *)&argv[1]);
     perror("execv");
     return 127;
   }
@@ -1106,8 +1144,11 @@ int main(int argc, const char **argv) {
         if (j != MAP_FAILED)
           jit_region_external = j;
         else if (mprotect((void *)image_end, jit_region_external_size,
-                          PROT_READ | PROT_WRITE | PROT_EXEC) == 0)
+                          PROT_READ | PROT_WRITE) == 0 &&
+                 mprotect((void *)image_end, page_size, PROT_READ | PROT_EXEC) == 0) {
           jit_region_external = (void *)image_end;
+          jit_region_external_plain = 1;
+        }
       }
     }
     for (int t = 0; t < 32 && !jit_region_external; t++) {
@@ -1115,19 +1156,27 @@ int main(int argc, const char **argv) {
       void *j = mmap((void *)hint, jit_region_external_size,
                      PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-      if (j == MAP_FAILED)
-        continue;
+      int plain = 0;
+      if (j == MAP_FAILED) {
+        j = mmap((void *)hint, jit_region_external_size,
+                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (j != MAP_FAILED && mprotect(j, page_size, PROT_READ | PROT_EXEC)) {
+          munmap(j, jit_region_external_size);
+          j = MAP_FAILED;
+        }
+        plain = 1;
+      }
+      if (j == MAP_FAILED) continue;
       uintptr_t addr = (uintptr_t)j;
       uintptr_t dist = addr > image_end ? addr - image_end : image_end - addr;
-      if (dist < 0x6000000)
+      if (dist < 0x6000000) {
         jit_region_external = j;
-      else
+        jit_region_external_plain = plain;
+      } else
         munmap(j, jit_region_external_size);
     }
-    if (!jit_region_external) {
-      fprintf(stderr, "[-] cannot allocate ARM64 JIT pages near ELF image\n");
-      return 1;
-    }
+    if (!jit_region_external && elfonmac_verbose)
+      fprintf(stderr, "[!] near JIT reservation unavailable; retry at patch sites\n");
     if (elfonmac_verbose)
       fprintf(stderr, "[+] JIT trampolines @ %p\n", jit_region_external);
   }
@@ -1155,19 +1204,16 @@ int main(int argc, const char **argv) {
     }
     interp_path = interp_name;
   }
+  int use_libc_stub = eom_libc_missing(fd, &eh, interp_path, g_guest_elf ? g_guest_elf : elf_path);
   int has_interp = 0;
   void *interp_base = NULL;
   int64_t interp_bias = 0;
   uint64_t interp_entry = 0;
-  if (interp_path && eh.e_machine == EM_AARCH64) {
-    char ipath[1024];
+  if (interp_path && !use_libc_stub && eh.e_machine == EM_AARCH64) {
+    char ipath[EOM_PATH_CAP];
     const char *root = (g_chroot_dir && g_chroot_dir[0]) ? g_chroot_dir : "";
-    if (snprintf(ipath, sizeof(ipath), "%s%s", root, interp_path) >=
-        (int)sizeof(ipath)) {
-      fprintf(stderr, "[-] ELF interpreter path too long\n");
-      return 1;
-    }
-    int ifd = open(ipath, O_RDONLY);
+    const char *interp_host = map_guest_path(interp_path, ipath, sizeof(ipath));
+    int ifd = interp_host ? open(interp_host, O_RDONLY) : -1;
     if (ifd < 0) {
       /* Mesmo loader em outro diretorio padrao (multiarch, /usr/lib, ou o
        * diretorio de shims do convidado). Nunca troca glibc por musl. */
@@ -1835,7 +1881,7 @@ int main(int argc, const char **argv) {
    * Program headers carregam p_vaddr/p_paddr absolutos: o proprio glibc
    * le a sua tabela atraves de AT_PHDR, entao precisam do nosso bias.
    */
-  if (bias && eh.e_type == ET_EXEC && !has_interp) {
+  if (bias && eh.e_type == ET_EXEC && !has_interp && !use_libc_stub) {
     uint64_t *e = (uint64_t *)base;
     e[3] += (uint64_t)bias; /* e_entry */
     Elf64_Phdr *ph = (Elf64_Phdr *)((uint8_t *)base + eh.e_phoff);
@@ -1845,8 +1891,25 @@ int main(int argc, const char **argv) {
     }
   }
 
+  if (use_libc_stub) {
+    void *storage = MAP_FAILED;
+    if (arm_arena != MAP_FAILED &&
+        mprotect(arm_arena, EOM_LIBC_CODE_SIZE, PROT_READ | PROT_WRITE) == 0)
+      storage = arm_arena;
+    if (storage == MAP_FAILED)
+      storage = mmap(NULL, EOM_LIBC_CODE_SIZE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (storage == MAP_FAILED || eom_libc_prepare(storage, EOM_LIBC_CODE_SIZE) ||
+        eom_libc_relocate(fd, &eh, base, lo, hi)) {
+      fprintf(stderr, "[-] libc stub fallback failed\n");
+      return 1;
+    }
+    if (elfonmac_verbose)
+      fprintf(stderr, "[+] using built-in Linux ABI -> Darwin libc stub\n");
+  }
+
   /* Native guest ld.so owns its dependencies; these shims are x86-64 only. */
-  if (!has_interp && eh.e_machine == EM_X86_64) {
+  if (!use_libc_stub && !has_interp && eh.e_machine == EM_X86_64) {
     const char *libdir = getenv("ELFONMAC_LIB_PATH");
     if (!libdir) libdir = "/tmp/elfonmac_lib";
     for (int i = 0; i < eh.e_phnum; i++) {
@@ -1881,7 +1944,7 @@ int main(int argc, const char **argv) {
 
   /* Relocacoes R_X86_64_RELATIVE de binarios PIE/ET_DYN.
    * Com interprete, quem relocaliza e o ld.so do convidado. */
-  for (int i = 0; !has_interp && i < eh.e_phnum; i++) {
+  for (int i = 0; !use_libc_stub && !has_interp && i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
     pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
     if (ph.p_type != PT_DYNAMIC)
@@ -2034,7 +2097,8 @@ int main(int argc, const char **argv) {
     guest_mmap_used = 0;
     if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
     /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */
-    if (eh.e_type == ET_EXEC && hi - lo >= 0x123000) {
+    if (!use_libc_stub && eh.e_type == ET_EXEC && hi - lo >= 0x123000 &&
+        lo <= 0x5035bc && hi > 0x51f498 + sizeof(void *)) {
       g_applet_names = (const char *)((uint8_t *)base + (0x5035bc - lo));
       g_applet_main = (void **)((uint8_t *)base + (0x51f498 - lo));
     }
@@ -2120,6 +2184,7 @@ int main(int argc, const char **argv) {
   }
 #endif
 
+  close(fd);
   /* TLS do convidado: nenhuma chamada de libc depois disto */
 #if defined(__aarch64__) || defined(__arm64__)
   __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_guest_tp) : "memory");

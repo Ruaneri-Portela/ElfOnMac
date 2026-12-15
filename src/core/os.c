@@ -147,7 +147,11 @@ int os_open(long dirfd, long path, long flags, long mode) {
   /* AT_FDCWD: Linux = -100, macOS = -2 */
   if (dirfd == -100)
     dirfd = -2;
-  int r = openat((int)dirfd, xlate_path((const char *)path),
+  char mapped[4096];
+  const char *host = map_guest_path_at((int)dirfd, (const char *)path,
+                                       !(flags & 0x20000), mapped, sizeof(mapped));
+  if (!host) return (int)fail();
+  int r = openat((int)dirfd, xlate_path(host),
                  xlate_open_flags((int)flags), (mode_t)mode);
   return r < 0 ? (int)fail() : r;
 }
@@ -287,7 +291,13 @@ int os_fstatat(long dirfd, long path, long buf, long flags) {
     return 0;
   struct stat st;
   int mflags = (flags & 0x100) ? AT_SYMLINK_NOFOLLOW : 0; /* LINUX AT_SYMLINK_NOFOLLOW */
-  if (fstatat((int)dirfd, (const char *)path, &st, mflags) < 0)
+  char mapped[4096];
+  const char *host = map_guest_path_at((int)dirfd, (const char *)path,
+                                       !(flags & 0x100), mapped, sizeof(mapped));
+  if (!host) return (int)fail();
+  if (dirfd == -100) dirfd = AT_FDCWD;
+  if (((flags & 0x1000) && !*host ? fstat((int)dirfd, &st) :
+       fstatat((int)dirfd, host, &st, mflags)) < 0)
     return (int)fail();
   linux_stat_t *ls = (linux_stat_t *)buf;
   memset(ls, 0, sizeof(*ls));
@@ -366,7 +376,9 @@ int os_stat(long path, long buf) {
   if (lfs_stat((const char *)path, (linux_stat_t *)buf) == 0)
     return 0;
   struct stat st;
-  if (stat((const char *)path, &st) < 0)
+  char mapped[4096];
+  const char *host = map_guest_path((const char *)path, mapped, sizeof(mapped));
+  if (!host || stat(host, &st) < 0)
     return (int)fail();
   linux_stat_t *ls = (linux_stat_t *)buf;
   memset(ls, 0, sizeof(*ls));

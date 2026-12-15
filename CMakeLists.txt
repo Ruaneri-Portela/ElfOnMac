@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10.0)
-project(ElfOnMac VERSION 0.2.0 LANGUAGES C)
+project(ElfOnMac VERSION 0.2.0 LANGUAGES C ASM)
 
 if(NOT APPLE)
   message(FATAL_ERROR "ElfOnMac requires a macOS target")
@@ -28,6 +28,10 @@ set(COMMON_SOURCES
   src/helpers/dumphelper.c
   src/net/netlink.c
   src/helpers/host_compat.c
+  guest_paths.c
+  elf/libc_stub.c
+  elf/libc_stub_start.S
+  elf/libc_stub_link.c
 )
 
 # Portabilidade: as dylibs ficam em build/lib junto do executavel.
@@ -77,7 +81,7 @@ target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_
 # Modulo OpenGL: shim para o OpenGL.framework do macOS + X11 (XQuartz).
 # NO_DEFAULT_PATH primeiro: sem ele o find_path casa o stub X11/Xlib.h do
 # Tk.framework do SDK (sem XOpenDisplay) antes dos prefixes reais.
-find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /opt/X11/include /usr/X11/include NO_DEFAULT_PATH)
+find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/local/include /opt/X11/include /usr/X11/include NO_DEFAULT_PATH)
 if(NOT X11_INCLUDE_DIR)
   find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/X11/include)
 endif()
@@ -97,6 +101,14 @@ endif()
 if(X11_INCLUDE_DIR)
   target_include_directories(ElfOnMac PRIVATE ${X11_INCLUDE_DIR})
 endif()
+find_path(X11_PROTO_INCLUDE_DIR X11/X.h
+  PATHS /opt/homebrew/opt/xorgproto/include /usr/local/opt/xorgproto/include
+        /opt/local/include /opt/X11/include /opt/homebrew/include /usr/local/include
+  NO_DEFAULT_PATH)
+if(NOT X11_PROTO_INCLUDE_DIR)
+  message(FATAL_ERROR "X11 protocol headers missing (install xorgproto)")
+endif()
+target_include_directories(ElfOnMac PRIVATE ${X11_PROTO_INCLUDE_DIR})
 # GLX (apenas header) precisa ser visível ao host, mas os headers X11
 # falsos de modules/ nao devem sombrear os reais do Homebrew.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
@@ -120,6 +132,11 @@ if(BUILD_TESTING)
   target_include_directories(threading_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(threading_test PRIVATE -UNDEBUG)
   target_link_libraries(threading_test PRIVATE Threads::Threads)
+  add_executable(guest_paths_test tests/guest_paths_test.c guest_paths.c)
+  target_include_directories(guest_paths_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(guest_paths_test PRIVATE -UNDEBUG)
+  add_test(NAME guest_paths_regression COMMAND guest_paths_test)
+  set_tests_properties(guest_paths_regression PROPERTIES TIMEOUT 30)
   add_executable(host_compat_test tests/host_compat_test.c
     src/helpers/host_compat.c)
   target_include_directories(host_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)

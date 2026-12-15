@@ -18,6 +18,7 @@
 
 #include "elf.h"
 #include "elfonmac.h"
+#include "elf/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
 #include "opengl.h"
@@ -373,6 +374,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   long a0 = (long)r->rdi, a1 = (long)r->rsi, a2 = (long)r->rdx;
   long a3 = (long)r->r10, a4 = (long)r->r8, a5 = (long)r->r9;
   long nr = (long)r->rax;
+  eom_libc_fn libc = eom_libc_hook(nr);
+  if (libc) return libc(a0,a1,a2,a3,a4,a5);
   if (getenv("ELFONMAC_ALLDBG"))
     fprintf(stderr, "[NR] %ld a0=%ld a1=%ld a2=%ld a3=%ld a4=%ld a5=%ld rip=%llx\n",
             nr, a0, a1, a2, a3, a4, a5, (unsigned long long)r->rip);
@@ -508,7 +511,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 3:  return os_close(a0);                        /* close */
   case 4:  return os_stat(a0, a1);                     /* stat */
   case 5:  return os_fstat(a0, a1);                    /* fstat */
-  case 6:  return os_stat(a0, a1);                     /* lstat (aprox.) */
+  case 6:  return os_fstatat(-100, a0, a1, 0x100);     /* lstat */
   case 8:  return os_lseek(a0, a1, a2);                /* lseek */
   case 9:  return (long)os_mmap(a0, a1, a2, a3, a4, a5); /* mmap */
   case 10: return os_mprotect(a0, a1, a2);             /* mprotect */
@@ -664,18 +667,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
         os_exit(0);
       }
     }
-    if (!g_loader_path || !g_guest_elf)
-      return -38;
-    char *nargv[128];
-    int n = 0;
-    nargv[n++] = (char *)g_loader_path;
-    nargv[n++] = (char *)g_guest_elf;
-    char **ga = (char **)a1;
-    for (int i = 0; i < 120 && ga[i]; i++)
-      nargv[n++] = ga[i];
-    nargv[n] = NULL;
-    execv(g_loader_path, nargv);
-    return -2;
+    return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
   }
   case 62: /* kill: ignorar sinais de job control do convidado */
     if ((int)a1 == 20 || (int)a1 == 21 || (int)a1 == 22)
@@ -685,7 +677,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 74: return hook_fsync((int)a0);
   case 75: return hook_fdatasync((int)a0);
   case 73: return hook_flock((int)a0, (int)a1);
-  case 76: return truncate((const char *)a0, (off_t)a1);
+  case 76: return hook_truncate((const char *)a0, a1);
   case 77: return ftruncate((int)a0, (off_t)a1);
   case 81: return hook_fchdir((int)a0);
   case 96: return hook_gettimeofday((struct timeval *)a0, (void *)a1);
@@ -707,8 +699,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                               (const char *)a1, 0);
   case 87: return hook_unlinkat(-100, (const char *)a0, 0);
   case 88: return hook_symlinkat((const char *)a0, -100, (const char *)a1);
-  case 89: return lfs_readlink((const char *)a0, (char *)a1,
-                                (size_t)a2); /* readlink */
+  case 89: return hook_readlinkat(-100, (const char *)a0, (char *)a1,
+                                   (size_t)a2);
   case 90: return hook_fchmodat(-100, (const char *)a0, (int)a1, 0);
   case 91: return hook_fchmod((int)a0, (int)a1);
   case 92: return hook_fchownat(-100, (const char *)a0, (int)a1,
@@ -928,9 +920,9 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 264: /* renameat */ return hook_syscall_enosys();
   case 265: /* linkat */ return hook_syscall_enosys();
   case 266: /* symlinkat */ return hook_syscall_enosys();
-  case 267: /* readlinkat */ return hook_syscall_enosys();
+  case 267: return hook_readlinkat((int)a0, (const char *)a1, (char *)a2, (size_t)a3);
   case 268: /* fchmodat */ return hook_syscall_enosys();
-  case 269: /* faccessat */ return hook_syscall_enosys();
+  case 269: return hook_faccessat((int)a0, (const char *)a1, (int)a2, 0);
   case 270: /* pselect6 */ return hook_syscall_enosys();
   case 271: /* ppoll */ return hook_syscall_enosys();
   case 272: /* unshare */ return hook_syscall_enosys();
@@ -1597,17 +1589,20 @@ void arch_patch_segment(void *seg, size_t size) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);
     size_t tlen = 0;
     uint64_t tret = 0;
-    int safe_tail = p + 5 <= (uint8_t *)seg + size &&
+    int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
+    int safe_tail = jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
+                    p + 5 <= (uint8_t *)seg + size &&
                     !has_incoming_branch(sites[i]) &&
                     trampoline_tail(seg, size, sites[i], &tlen, &tret);
     if (!safe_tail) {
       /* binario real: int3 nao sobrescreve instrucoes; o handler entra
        * numa trampoline JIT gerada para este site. */
-      if (n_trap_sites < MAX_TRAP_SITES) {
-        trap_tramps[n_trap_sites] = build_trampoline(
-            hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-        trap_sites[n_trap_sites++] = (uint64_t)p;
-      }
+      if (n_trap_sites >= MAX_TRAP_SITES ||
+          (jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
+        die("JIT trap capacity exhausted");
+      trap_tramps[n_trap_sites] = build_trampoline(
+          hook_stack_top, (uint64_t)p + 2, p + 2, 0);
+      trap_sites[n_trap_sites++] = (uint64_t)p;
       p[0] = 0xCC;
       p[1] = 0x90; /* RIP apos int3 deve ser p+2 */
       traps_here++;

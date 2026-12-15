@@ -1,6 +1,9 @@
 #include "elf.h"
 #include "elfonmac.h"
+#include "elf/libc_stub.h"
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -77,6 +80,9 @@ uint64_t eom_guest_tp_fallback(void) {
 // ============================================================
 static void *jit_region = NULL;
 static size_t jit_region_size = 0;
+static int jit_region_plain;
+static pthread_mutex_t jit_patch_lock = PTHREAD_MUTEX_INITIALIZER;
+extern int g_runtime_syscalls;
 static uint64_t img_vmin, img_vmax;
 static int64_t img_bias;
 
@@ -103,55 +109,60 @@ extern size_t jit_region_external_size;
 #define JIT_REGION_SIZE (4ULL * 1024 * 1024)
 
 
-static void init_jit_region(size_t size) {
-  if (jit_region)
-    return; // já inicializado
+/* MAP_JIT placement hints may be ignored by Darwin. In a non-hardened
+ * executable, allocate an unused virtual range without overwrite and
+ * switch ordinary pages RW -> RX. Never write to a live guest JIT page. */
+static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  uintptr_t origin = anchor & ~(uintptr_t)(page - 1);
+  for (unsigned t = 1; t <= 25; t++) {
+    uintptr_t delta = (uintptr_t)t * JIT_REGION_SIZE;
+    for (int dir = 0; dir < 2; dir++) {
+      if ((!dir && origin > UINTPTR_MAX - delta) ||
+          (dir && origin < delta)) continue;
+      uintptr_t hint = dir ? origin - delta : origin + delta;
+      void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+      if (p != MAP_FAILED) {
+        uintptr_t addr = (uintptr_t)p;
+        uintptr_t dist = addr > anchor ? addr - anchor : anchor - addr;
+        if (dist < 0x6400000) { *plain = 0; return p; }
+        munmap(p, size);
+      }
+      mach_vm_address_t addr = hint;
+      /* VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE fails on collisions. */
+      if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) != KERN_SUCCESS)
+        continue;
+      p = (void *)(uintptr_t)addr;
+      if (mprotect(p, page, PROT_READ | PROT_EXEC) == 0) {
+        *plain = 1;
+        return p;
+      }
+      mach_vm_deallocate(mach_task_self(), addr, size);
+    }
+  }
+  return NULL;
+}
 
+static void init_jit_region(size_t size) {
+  if (jit_region) return;
   if (jit_region_external && jit_region_external_size >= size) {
     jit_region = jit_region_external;
     jit_region_size = jit_region_external_size;
-    jit_region_used = 0;
-    EOM_LOG("[+] JIT trampolines @ %p (%zu KB)\n", jit_region,
-           jit_region_size >> 10);
-    return;
-  }
-
-  size_t pagesize = (size_t)sysconf(_SC_PAGESIZE);
-  if (size < JIT_REGION_SIZE)
-    size = JIT_REGION_SIZE;
-  size = (size + pagesize - 1) & ~(pagesize - 1);
-
-  // MAP_JIT obrigatório para Hardened Runtime. Tenta ancorar logo apos o
-  // fim da imagem do convidado: os B dos patchpoints alcancam +-128MB, e um
-  // mmap(NULL) longe da imagem fazia patch_to_b abortar (delta > 128MB).
-  jit_region = MAP_FAILED;
-  if (img_vmax) {
-    uintptr_t img_end = (uintptr_t)(img_vmax + (uint64_t)img_bias);
-    for (int t = 0; t < 64 && jit_region == MAP_FAILED; t++) {
-      void *cand = (void *)(img_end + 0x10000 + (uintptr_t)t * 0x400000);
-      void *m = mmap(cand, size, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-      if (m == MAP_FAILED)
-        continue;
-      int64_t dd = (int64_t)(uintptr_t)m - (int64_t)img_end;
-      if (dd > -0x6400000 && dd < 0x6400000)
-        jit_region = m;
-      else
-        munmap(m, size);
+    jit_region_plain = jit_region_external_plain;
+  } else {
+    if (size < JIT_REGION_SIZE) size = JIT_REGION_SIZE;
+    jit_region = allocate_near_jit((uintptr_t)(img_vmin + (uint64_t)img_bias),
+                                   size, &jit_region_plain);
+    if (!jit_region) {
+      fprintf(stderr, "[-] cannot allocate ARM64 JIT in branch range\n");
+      abort();
     }
+    jit_region_size = size;
   }
-  if (jit_region == MAP_FAILED)
-    jit_region = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-  if (jit_region == MAP_FAILED) {
-    perror("mmap jit");
-    abort();
-  }
-  jit_region_size = size;
   jit_region_used = 0;
-  EOM_LOG("[+] JIT region @ %p (%zu KB)\n", jit_region, size >> 10);
-
-  mprotect(jit_region, size, PROT_READ | PROT_WRITE | PROT_EXEC);
+  EOM_LOG("[+] JIT region @ %p (%zu KB, %s)\n", jit_region,
+           jit_region_size >> 10, jit_region_plain ? "RW/RX" : "MAP_JIT");
 }
 
 // ============================================================
@@ -203,8 +214,15 @@ static int jit_write_callback(void *context) {
     return -1;
 
   uint8_t *dst = (uint8_t *)jit_region + code->offset;
-  /* MAP_JIT: alterna para escrita enquanto copiamos/patcheamos. */
-  pthread_jit_write_protect_np(0);
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  uintptr_t begin = (uintptr_t)dst & ~(uintptr_t)(page - 1);
+  uintptr_t end = ((uintptr_t)dst + code->length + page - 1) & ~(uintptr_t)(page - 1);
+  if (jit_region_plain) {
+    if (mprotect((void *)begin, end - begin, PROT_READ | PROT_WRITE))
+      return -1;
+  } else if (pthread_jit_write_protect_supported_np()) {
+    pthread_jit_write_protect_np(0);
+  }
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[JIT] slot off=%#zx len=%#zx @%p handler=%p ret=%p\n",
             code->offset, code->length, dst, (void *)code->patch_handler,
@@ -234,7 +252,12 @@ static int jit_write_callback(void *context) {
                      code->patch_retaddr);
 
 
-  pthread_jit_write_protect_np(1);
+  if (jit_region_plain) {
+    if (mprotect((void *)begin, end - begin, PROT_READ | PROT_EXEC))
+      return -1;
+  } else if (pthread_jit_write_protect_supported_np()) {
+    pthread_jit_write_protect_np(1);
+  }
   return 0;
 }
 
@@ -317,7 +340,10 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
       };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
-  jit_write_callback(&code);
+  if (jit_write_callback(&code)) {
+    perror("JIT page protection");
+    abort();
+  }
   sys_icache_invalidate((uint8_t *)jit_region + code.offset, tramp_size);
   free(tr);
   return (uint8_t *)jit_region + code.offset;
@@ -350,7 +376,10 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
-  jit_write_callback(&code);
+  if (jit_write_callback(&code)) {
+    perror("JIT page protection");
+    abort();
+  }
   sys_icache_invalidate((uint8_t *)jit_region + code.offset, tramp_size);
   free(tr);
   return (uint8_t *)jit_region + code.offset;
@@ -449,6 +478,8 @@ static void patch_to_b(void *from, void *to) {
 int g_runtime_syscalls = 0;
 
 void *get_syscall_function(int nr) {
+  eom_libc_fn libc = eom_libc_hook(nr);
+  if (libc) return (void *)libc;
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] dispatch pid=%d nr=%d\n", getpid(), nr);
   if (getenv("ELFONMAC_DEBUG")) {
@@ -875,54 +906,22 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     void *trampoline;
     void *return_addr = p + 4;
 
-    /* B branches reach +-128MB: if this site is too far from the current
-     * JIT region (large modules), allocate a fresh region near the site
-     * instead of aborting in patch_to_b. Regions are never freed. */
-    if (jit_region) {
-      int64_t d = (int64_t)(uintptr_t)p - (int64_t)(uintptr_t)jit_region;
-      if (d > 0x6000000 || d < -0x6000000) {
-        void *near = NULL;
-        /* Ancora no fim da imagem (nao no site): logo apos a imagem ha o
-         * arena de 512MB do convidado, que frustra hints relativos ao site.
-         * Reserva-se primeiro uma janela PROT_NONE de 256MB perto da
-         * imagem (o kernel honra o hint de reserva) e mapeia-se a regiao
-         * JIT com MAP_FIXED dentro dela: hints diretos de MAP_JIT eram
-         * ignorados sempre que o endereco estava ocupado, e o patch_to_b
-         * abortava o loader (delta > 128MB). */
-        uintptr_t img_end = (uintptr_t)(img_vmax + (uint64_t)img_bias);
-        for (int t = 0; t < 16 && !near; t++) {
-          void *hint = (void *)(img_end + 0x10000 + (uintptr_t)t * 0x400000);
-          void *res = mmap(hint, 256ULL * 1024 * 1024, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANON, -1, 0);
-          if (res == MAP_FAILED)
-            continue;
-          int64_t dr = (int64_t)(uintptr_t)res - (int64_t)img_end;
-          if (dr < -0x6000000 || dr > 0x6000000) {
-            munmap(res, 256ULL * 1024 * 1024);
-            continue;
-          }
-          void *m = mmap((uint8_t *)res + 0x10000, 4ULL * 1024 * 1024,
-                         PROT_READ | PROT_WRITE | PROT_EXEC,
-                         MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
-          if (m == MAP_FAILED) {
-            munmap(res, 256ULL * 1024 * 1024);
-            continue;
-          }
-          /* The trampoline mapping persists; release unused guard space
-           * from this temporary placement reservation. */
-          munmap(res, 0x10000);
-          munmap((uint8_t *)m + 4ULL * 1024 * 1024,
-                 256ULL * 1024 * 1024 - 0x10000 - 4ULL * 1024 * 1024);
-          near = m;
-        }
-        if (near) {
-          jit_region = near;
-          jit_region_size = 4ULL * 1024 * 1024;
-          jit_region_used = 0;
-          if (getenv("ELFONMAC_DEBUG"))
-            fprintf(stderr, "[JIT] near region @%p for site %p\n", near, p);
-        }
+    /* Use the actual next slot, and allocate a fresh region before the
+     * branch displacement or region capacity can overflow. */
+    uintptr_t site = (uintptr_t)p, next = (uintptr_t)jit_region + jit_region_used;
+    uintptr_t distance = site > next ? site - next : next - site;
+    size_t needed = (size_t)(trampoline_undefined_syscall_end - trampoline_undefined_syscall) + 16;
+    if (distance >= 0x7000000 || needed > jit_region_size - jit_region_used) {
+      int plain;
+      void *near = allocate_near_jit(site, JIT_REGION_SIZE, &plain);
+      if (!near) {
+        fprintf(stderr, "[-] cannot allocate ARM64 JIT near syscall site %p\n", p);
+        abort();
       }
+      jit_region = near;
+      jit_region_size = JIT_REGION_SIZE;
+      jit_region_used = 0;
+      jit_region_plain = plain;
     }
     if (getenv("ELFONMAC_DEBUG"))
       printf("[HOOK] syscall %d @ %p (dispatch dinâmico)\n", nr, p);
@@ -944,50 +943,39 @@ void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
 }
 
 void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
+  pthread_mutex_lock(&jit_patch_lock);
   uint64_t ovmin = img_vmin, ovmax = img_vmax;
   int64_t obias = img_bias;
-  /* Se o modulo esta longe da regiao JIT atual, cria uma regiao propria
-   * ao lado dele (os branches B alcancam +-128MB). */
+  int saved_nranges = n_exec_ranges;
+  unsigned char saved_ranges[sizeof(exec_ranges)];
+  memcpy(saved_ranges, exec_ranges, sizeof(exec_ranges));
   void *saved_region = jit_region;
   size_t saved_size = jit_region_size, saved_used = jit_region_used;
-  void *near = NULL;
-  if (jit_region) {
-    int64_t d = (int64_t)(uintptr_t)base - (int64_t)(uintptr_t)jit_region;
-    if (d > 0x6400000 || d < -0x6400000) {
-      for (int t = 0; t < 16 && !near; t++) {
-        void *cand = (uint8_t *)base + size + 0x10000 +
-                     (uintptr_t)t * 0x400000;
-        void *m = mmap(cand, 4ULL * 1024 * 1024,
-                       PROT_READ | PROT_WRITE | PROT_EXEC,
-                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-        if (m == MAP_FAILED) continue;
-        int64_t dd = (int64_t)(uintptr_t)m - (int64_t)(uintptr_t)base;
-        if (dd > -0x6400000 && dd < 0x6400000) near = m;
-        else munmap(m, 4ULL * 1024 * 1024);
-      }
-      if (near) {
-        jit_region = near;
-        jit_region_size = 4ULL * 1024 * 1024;
-        jit_region_used = 0;
-        if (getenv("ELFONMAC_DEBUG"))
-          fprintf(stderr, "[JIT] regiao por modulo @%p para %p\n", near, base);
-      }
-    }
+  int saved_plain = jit_region_plain;
+  /* A running guest may be executing a previous trampoline. Begin each
+   * runtime module on a fresh plain page; only new pages are rewritten. */
+  if (jit_region && jit_region_plain && g_runtime_syscalls) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    jit_region_used = (jit_region_used + page - 1) & ~(page - 1);
+    if (jit_region_used > jit_region_size) jit_region_used = jit_region_size;
   }
   img_vmin = vaddr_lo;
   img_vmax = vaddr_lo + size;
   img_bias = (int64_t)(uintptr_t)base - (int64_t)vaddr_lo;
+  n_exec_ranges = 0;
+  arch_add_exec_range(vaddr_lo, size);
   arch_patch_segment(base, size);
-  img_vmin = ovmin;
-  img_vmax = ovmax;
-  img_bias = obias;
-  if (near) {
+  n_exec_ranges = saved_nranges;
+  memcpy(exec_ranges, saved_ranges, sizeof(exec_ranges));
+  img_vmin = ovmin; img_vmax = ovmax; img_bias = obias;
+  if (saved_region && saved_region != jit_region) {
     jit_region = saved_region;
     jit_region_size = saved_size;
     jit_region_used = saved_used;
+    jit_region_plain = saved_plain;
   }
+  pthread_mutex_unlock(&jit_patch_lock);
 }
-
 
 
 void arch_add_imm_addr(uint64_t vaddr) { (void)vaddr; }
@@ -1020,5 +1008,6 @@ void arch_patch_segment(void *seg, size_t size) {
 }
 
 void arch_enter(void *entry, int argc, const char **argv) {
+  g_runtime_syscalls = 1;
   run_linux_entry((void (*)(void))entry, argc, argv, g_guest_stack_top);
 }

@@ -1,0 +1,17 @@
+#ifndef EOM_GUEST_PATHS_H
+#define EOM_GUEST_PATHS_H
+#include <stddef.h>
+#define EOM_MAX_BINDS 32
+#define EOM_PATH_CAP 4096
+
+/* Startup configuration; immutable while guest threads are running. */
+int eom_bind_add(const char *spec);
+size_t eom_bind_count(void);
+const char *eom_bind_spec(size_t i);
+const char *eom_bind_source(size_t i);
+const char *eom_bind_target(size_t i);
+int eom_path_map(const char *root, const char *proc, int dirfd,
+                 const char *path, int follow_final, char *out, size_t cap);
+int eom_path_reverse(const char *root, const char *proc, const char *host,
+                     char *out, size_t cap);
+#endif

@@ -60,3 +60,7 @@ relocações não suportadas e restaura permissões de página após o patch.
 Suporta apenas shims x86-64; o interpretador dinâmico do convidado ARM64 cuida
 das próprias dependências. Shims sem seções e apenas com GNU hash não são
 suportados por este loader mínimo.
+
+O fallback de libc integrado fica em `libc_stub.c`, `libc_stub_link.c` e
+`libc_stub_start.S`. É separado do loader dos shims X11/GL e selecionado
+quando faltam arquivos do runtime Linux; veja os limites no README principal.

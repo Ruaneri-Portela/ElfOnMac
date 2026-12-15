@@ -326,3 +326,43 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf echo OK
 | [elf/README.pt-BR.md](elf/README.pt-BR.md) / [elf/README.md](elf/README.md) | carregamento ELF estático e dinâmico |
 | [README-ElfOnMac.md](README-ElfOnMac.md) | notas legadas só-ARM64 (incorporadas a este README) |
 | [AGENTS.md](AGENTS.md) | guia para agentes de IA e colaboradores |
+
+## Rootfs, bind mounts e fallback integrado de libc
+
+```sh
+./build/ElfOnMac --root ./rootfs \
+  --bind "$HOME/Documents:/mnt/documentos" \
+  --bind /tmp:/mnt/host-tmp \
+  /bin/busybox sh
+# Executar ELF dinâmico sem seu runtime Linux:
+./build/ElfOnMac --libc-stub ./programa.elf
+```
+
+- `--root DIR` (alias `--chroot DIR`) escolhe a raiz convidada; `--bind HOST:GUEST`
+  (repetível, também `--bind=HOST:GUEST`) mapeia uma pasta real do host em
+  um caminho absoluto convidado. `--bind /caminho/absoluto` usa o mesmo
+  caminho no convidado. O diretório pai do destino deve existir; binds
+  aninhados usam o prefixo mais específico. As origens devem existir e
+  ser diretórios. Os arquivos são compartilhados diretamente, **leitura
+  e escrita**, com as permissões do usuário macOS. Trata-se de tradução
+  de caminhos, não de mount do kernel nem sandbox de segurança.
+  Não execute ELF não confiável nem exponha pastas sensíveis.
+  Os binds são preservados no execve. Symlinks seguem o namespace
+  convidado e `..` na raiz de um bind volta ao pai convidado.
+- Quando o destino de `PT_INTERP` ou a libc nas pastas padrão do convidado
+  está ausente, ativa-se a ponte de ABI Linux para libc Darwin.
+  O ld.so AArch64 nativo segue preferencial se disponível; a busca
+  considera LD_LIBRARY_PATH e RPATH/RUNPATH com $ORIGIN. Outros tokens
+  e locais exclusivos do cache do loader não são modelados integralmente. Force com
+  `--libc-stub`, desative o fallback automático com `--no-libc-stub`.
+  Variável equivalente: `ELFONMAC_LIBC_STUB=1` ou `0`.
+- A ponte usa stubs executáveis de ABI Linux e as trampolines de syscall
+  para chamar a libc Darwin em um subconjunto explícito: startup,
+  construtores/destrutores, alocação, memória/strings, I/O de arquivos,
+  printf básico inteiro/string, ambiente e errno. Não substitui toda
+  a glibc/musl. FILE Linux, pthread, TLS, IFUNC, relocações COPY/RELR,
+  variádicas de ponto flutuante e bibliotecas arbitrárias não são
+  suportados. Imports fortes não suportados são rejeitados com diagnóstico;
+  instale o runtime Linux real para compatibilidade mais ampla.
+
+Testes de integração nativos: `tests/libc_stub_regression.py`.

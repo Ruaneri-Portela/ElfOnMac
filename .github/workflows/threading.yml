@@ -26,3 +26,7 @@ jobs:
         run: |
           clang -std=gnu11 -Wall -Wextra -Werror -I. tests/host_compat_test.c src/helpers/host_compat.c -o /tmp/elfonmac-host-compat-test
           /tmp/elfonmac-host-compat-test
+      - name: Build and test guest path and bind resolver
+        run: |
+          clang -std=gnu11 -Wall -Wextra -I. tests/guest_paths_test.c guest_paths.c -o /tmp/elfonmac-guest-paths-test
+          /tmp/elfonmac-guest-paths-test
