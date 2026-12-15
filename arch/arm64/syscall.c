@@ -889,6 +889,33 @@ static int is_exec_addr(uint64_t vaddr) {
 
 int arch_is_exec_addr(uint64_t vaddr) { return is_exec_addr(vaddr); }
 
+/* Regioes JIT proximas custam 4MB cada e o total tem teto: reusa a
+ * mesma regiao para sites dentro do alcance em vez de alocar outra a
+ * cada patch de modulo (o jit_region e restaurado ao fim do patch). */
+#define EOM_NEAR_MAX 16
+static struct { void *region; size_t size, used; int plain; } near_pool[EOM_NEAR_MAX];
+static int near_pool_n = -1;
+
+static int near_pool_get(uintptr_t site, size_t need, int *plain) {
+  for (int i = 0; i <= near_pool_n; i++) {
+    int64_t d = (int64_t)site - (int64_t)(uintptr_t)near_pool[i].region;
+    if (d > -0x7000000 && d < 0x7000000 &&
+        near_pool[i].size - near_pool[i].used >= need) {
+      *plain = near_pool[i].plain;
+      return i;
+    }
+  }
+  if (near_pool_n + 1 >= EOM_NEAR_MAX)
+    return -1;
+  int p = 0;
+  void *m = allocate_near_jit(site, JIT_REGION_SIZE, &p);
+  if (!m)
+    return -1;
+  near_pool[++near_pool_n] = (typeof(near_pool[0])){m, JIT_REGION_SIZE, 0, p};
+  *plain = p;
+  return near_pool_n;
+}
+
 void scan_for_syscalls(void *seg, size_t size, void *stack) {
   init_jit_region(0x1000 * 16); // 64KB JIT region
 
@@ -924,17 +951,17 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     uintptr_t distance = site > next ? site - next : next - site;
     size_t needed = (size_t)(trampoline_undefined_syscall_end - trampoline_undefined_syscall) + 16;
     if (distance >= 0x7000000 || needed > jit_region_size - jit_region_used) {
-      int plain;
-      void *near = allocate_near_jit(site, JIT_REGION_SIZE, &plain);
-      if (!near) {
+      int plain = 0;
+      int idx = near_pool_get(site, needed, &plain);
+      if (idx < 0) {
         fprintf(stderr,
                 "[-] cannot allocate ARM64 JIT near syscall site %p "
                 "(total=%zu errno=%d)\n", p, jit_total_bytes, errno);
         abort();
       }
-      jit_region = near;
-      jit_region_size = JIT_REGION_SIZE;
-      jit_region_used = 0;
+      jit_region = near_pool[idx].region;
+      jit_region_size = near_pool[idx].size;
+      jit_region_used = near_pool[idx].used;
       jit_region_plain = plain;
     }
     if (getenv("ELFONMAC_DEBUG"))
@@ -942,6 +969,11 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     trampoline = build_undefined_trampoline(return_addr, stack);
 
     patch_to_b(p, trampoline);
+    for (int i = 0; i <= near_pool_n; i++)
+      if (near_pool[i].region == jit_region) {
+        near_pool[i].used = jit_region_used;
+        break;
+      }
   }
 }
 
