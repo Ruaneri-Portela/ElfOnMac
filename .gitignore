@@ -1,4 +1,4 @@
-/.DS_Store
+.DS_Store
 /.cache
 /.vscode
 /build
@@ -7,3 +7,5 @@
 /tests/linux_amd64/busybox-linux-x64
 /typescript
 /build2
+
+/dist/

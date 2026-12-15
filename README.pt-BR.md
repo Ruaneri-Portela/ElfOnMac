@@ -176,7 +176,7 @@ reentra no convidado com a stack, o TLS e o estado de registradores
 pedidos em `svc+4` (para wrappers de `clone`) com `rax/x0 = 0`; cada
 thread convidada tem tids virtuais (`gettid`) e semântica
 `CLONE_CHILD_CLEARTID` na saída. O `futex` (WAIT/WAKE/REQUEUE e variantes
-`_PRIVATE`/`_BITSET`) usa buckets de mutex/cond de pthread em
+`_PRIVATE`/`_BITSET`) usa uma fila com uma condição por espera em
 `threading.c` no x86-64 e `__ulock_wait`/`__ulock_wake` reais do Darwin no
 ARM64; `exit` termina só a thread, `exit_group` termina o processo.
 
@@ -242,6 +242,8 @@ bundle.sh fixlibs.sh   bundle portátil + reescrita de install names
 ```sh
 # teste unitário de threading do lado host (roda no macOS, exercita threading.c)
 clang -I. -o /tmp/threading_test tests/threading_test.c threading.c -lpthread && /tmp/threading_test
+# Ou após o build CMake (regressão também no CI macOS e Linux):
+ctest --test-dir build --output-on-failure
 
 # convidados x86-64 (precisa zig cc p/ x86_64-linux-musl; veja AGENTS.md)
 cd tests/linux_amd64 && sh build.sh                 # test_amd64.elf

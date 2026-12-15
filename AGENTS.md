@@ -101,9 +101,10 @@ sh tests/linux_amd64/run_busybox.sh echo hello-from-busybox
 sh tests/linux_amd64/sweep.sh        # 401 applets with --help; expect OK=401 FAIL=0
 ```
 
-There is no CI and no `make test` target — verification is manual, via
-the commands above. Say so in commit messages/PRs when you could not run
-the x86-64 suite (e.g. working on an Apple Silicon Mac).
+The threading regression suite runs in GitHub Actions on macOS and Linux
+and via `ctest --test-dir build --output-on-failure` after the CMake build.
+Guest integration and JIT verification still require the manual commands
+above. Say so in commit messages/PRs when you could not run them.
 
 ## Conventions
 
@@ -253,9 +254,10 @@ sh tests/linux_amd64/run_busybox.sh echo hello-from-busybox
 sh tests/linux_amd64/sweep.sh        # 401 applets com --help; esperado OK=401 FAIL=0
 ```
 
-Não há CI nem alvo `make test` — a verificação é manual, com os comandos
-acima. Diga isso em mensagens de commit/PRs quando não tiver rodado a
-suíte x86-64 (p. ex. trabalhando num Mac Apple Silicon).
+A suíte de regressão de threading roda no GitHub Actions em macOS e Linux
+e via `ctest --test-dir build --output-on-failure` após o build CMake.
+A integração com convidados e a validação do JIT ainda exigem os
+comandos manuais acima. Informe quando não puder executá-los.
 
 ### Convenções
 
