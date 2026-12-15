@@ -414,3 +414,5 @@ Shared futex routing tracks MAP_SHARED in the VM registry. On Darwin, __ulock_wa
 ### Supervised execution (optional)
 
 Run `python3 scripts/supervise.py --wall-seconds 120 --rss-mib 1536 --cpu-seconds 90 -- ./build/ElfOnMac /path/to/app.elf`. The supervisor creates a separate process group, samples aggregate RSS/CPU, and terminates the group on timeout, interruption or leader exit. Supervised guest setsid and group changes that leave the group are rejected. Limits are sampled, shared pages may be counted twice, short-lived CPU usage may be missed, and this is not a sandbox or interactive terminal job-control implementation. The Linux regression verifies exit status, memory/CPU limits and descendant cleanup; Darwin integration remains untested.
+
+The minimal ELF shim loader accepts bounded sectionless GNU-hash symbol tables; both the shim and libc-stub linker support packed RELR relative relocations after validating all writable target slots. IFUNC/TLS relocations are still rejected in these minimal paths, rather than treating a resolver as a callable implementation. This is not full glibc dynamic linker compatibility.

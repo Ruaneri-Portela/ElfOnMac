@@ -24,6 +24,7 @@ set(COMMON_SOURCES
   src/core/guest_shared_futex.c
   src/graphics/opengl.c
   elf/dynload.c
+  elf/elf_reloc.c
   src/graphics/glsw.c
   src/net/nethelper.c
   src/helpers/dumphelper.c
@@ -218,7 +219,12 @@ if(BUILD_TESTING)
   target_compile_options(host_compat_test PRIVATE -UNDEBUG)
   add_test(NAME host_compat_regression COMMAND host_compat_test)
   set_tests_properties(host_compat_regression PROPERTIES TIMEOUT 30)
-  add_executable(dynload_test tests/dynload_test.c elf/dynload.c)
+  add_executable(elf_reloc_test tests/elf_reloc_test.c elf/elf_reloc.c)
+  target_include_directories(elf_reloc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(elf_reloc_test PRIVATE -UNDEBUG)
+  add_test(NAME elf_reloc_regression COMMAND elf_reloc_test)
+  set_tests_properties(elf_reloc_regression PROPERTIES TIMEOUT 30)
+  add_executable(dynload_test tests/dynload_test.c elf/dynload.c elf/elf_reloc.c)
   target_include_directories(dynload_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(dynload_test PRIVATE -UNDEBUG)
   add_test(NAME dynload_regression COMMAND dynload_test)

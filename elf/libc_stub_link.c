@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include "libc_stub.h"
 #include "dynload.h"
+#include "elf_reloc.h"
 #include "elf.h"
 #include "elfonmac.h"
 #include "guest_paths.h"
@@ -11,6 +12,7 @@
 typedef struct {
   uint64_t sym, str, strsz, syment, rela, relasz, relaent, plt, pltsz, pltrel;
   uint64_t init, ia, iasz, fini, fa, fasz;
+  uint64_t relr,relrsz,relrent;
   int unsupported;
 } dynamic_t;
 typedef struct {
@@ -194,6 +196,9 @@ int eom_libc_missing(int fd,const void *header,const char *interp,const char *el
 }
 extern void eom_libc_set_startup(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 
+static void *stub_relr_slot(void *ctx,uint64_t va){
+  return ptr(ctx,va,8,PF_W);
+}
 static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t bytes){
   if(!bytes)return 0;
   const uint8_t *table=ptr(im,va,bytes,PF_R);
@@ -245,7 +250,7 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
   image_t im={.eh=header,.base=base,.lo=lo,.hi=hi};
   if(phdrs(fd,im.eh,&im.ph))return -1;
   int rc=-1;
-  dynamic_t d={.syment=sizeof(Elf64_Sym),.relaent=sizeof(Elf64_Rela)};
+  dynamic_t d={.syment=sizeof(Elf64_Sym),.relaent=sizeof(Elf64_Rela),.relrent=8};
   const uint8_t *dyn=NULL;uint64_t dynsz=0;
   for(unsigned i=0;i<im.eh->e_phnum;i++){
     Elf64_Phdr *p=&im.ph[i];
@@ -270,7 +275,9 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     case DT_INIT:d.init=v;break;case DT_INIT_ARRAY:d.ia=v;break;
     case DT_INIT_ARRAYSZ:d.iasz=v;break;case DT_FINI:d.fini=v;break;
     case DT_FINI_ARRAY:d.fa=v;break;case DT_FINI_ARRAYSZ:d.fasz=v;break;
-    case DT_RELSZ:case DT_RELRSZ:case DT_PREINIT_ARRAYSZ:
+    case DT_RELR:d.relr=v;break;case DT_RELRSZ:d.relrsz=v;break;
+    case DT_RELRENT:d.relrent=v;break;
+    case DT_RELSZ:case DT_PREINIT_ARRAYSZ:
       if(v)d.unsupported=1;break;
     }
   }
@@ -292,6 +299,9 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     }
     fprintf(stderr,"[-] libc stub: unsupported dependency %s\n",name);goto done;
   }
+  if(d.relrsz&&(!d.relr||d.relrent!=8||
+     eom_relr_apply(ptr(&im,d.relr,d.relrsz,PF_R),d.relrsz,d.relr,
+                     (uintptr_t)base-lo,stub_relr_slot,&im)))goto done;
   if(relocs(&im,&d,d.rela,d.relasz)||relocs(&im,&d,d.plt,d.pltsz))goto done;
   uint64_t init=d.init?(uintptr_t)ptr(&im,d.init,1,PF_X):0;
   uint64_t fini=d.fini?(uintptr_t)ptr(&im,d.fini,1,PF_X):0;

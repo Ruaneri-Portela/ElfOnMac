@@ -19,7 +19,7 @@ void arch_patch_module(void *base, uint64_t lo, size_t size) {
   assert(!"data-only test fixture must not be patched");
 }
 
-static void fixture(int bad) {
+static void fixture(int bad,int modern) {
   memset(bytes, 0, sizeof(bytes));
   Elf64_Ehdr eh = {0};
   memcpy(eh.e_ident, ELFMAG, SELFMAG);
@@ -39,13 +39,16 @@ static void fixture(int bad) {
     {.d_tag = DT_STRTAB, .d_un.d_ptr = VA + STR},
     {.d_tag = DT_STRSZ, .d_un.d_val = 15},
     {.d_tag = DT_SYMENT, .d_un.d_val = sizeof(Elf64_Sym)},
-    {.d_tag = DT_HASH, .d_un.d_ptr = VA + HASH},
+    {.d_tag = modern ? DT_GNU_HASH : DT_HASH, .d_un.d_ptr = VA + HASH},
     {.d_tag = DT_RELA, .d_un.d_ptr = VA + RELA},
     {.d_tag = DT_RELASZ, .d_un.d_val = sizeof(Elf64_Rela)},
     {.d_tag = DT_RELAENT, .d_un.d_val = bad == 2 ? 0 : sizeof(Elf64_Rela)},
     {.d_tag = DT_JMPREL, .d_un.d_ptr = VA + JMP},
     {.d_tag = DT_PLTRELSZ, .d_un.d_val = sizeof(Elf64_Rela)},
     {.d_tag = DT_PLTREL, .d_un.d_val = DT_RELA},
+    {.d_tag = modern?DT_RELR:DT_DEBUG,.d_un.d_ptr=VA+0x580},
+    {.d_tag = modern?DT_RELRSZ:DT_DEBUG,.d_un.d_val=modern?8:0},
+    {.d_tag = modern?DT_RELRENT:DT_DEBUG,.d_un.d_val=8},
     {.d_tag = bad == 3 ? DT_DEBUG : DT_NULL},
   };
   Elf64_Phdr ph[] = {
@@ -67,7 +70,12 @@ static void fixture(int bad) {
   memcpy(bytes + SYM, symbols, sizeof(symbols));
   memcpy(bytes + STR, "\0slot\0data\0plt\0", 15);
   uint32_t hash[] = {1, 3, 1, 0, 2, 0};
-  memcpy(bytes + HASH, hash, sizeof(hash));
+  if(modern){
+    uint32_t gnu[]={1,1,1,5,0,0,1,0x100,0x101};
+    memcpy(bytes+HASH,gnu,sizeof(gnu));
+    uint64_t relr=VA+0x618,addend=VA+DATA;
+    memcpy(bytes+0x580,&relr,8);memcpy(bytes+0x618,&addend,8);
+  }else memcpy(bytes + HASH, hash, sizeof(hash));
   Elf64_Rela relative = {
     .r_offset = bad == 6 ? VA + 0x100000 : VA + SLOT,
     .r_info = ELF64_R_INFO(0, R_X86_64_RELATIVE),
@@ -90,13 +98,13 @@ int main(void) {
   FILE *f = fdopen(fd, "wb");
   assert(f);
   for (int bad = 1; bad <= 7; bad++) {
-    fixture(bad);
+    fixture(bad,0);
     rewind(f);
     assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
     assert(fflush(f) == 0);
     assert(elf_dyn_load(path) == -1);
   }
-  fixture(0);
+  fixture(0,0);
   rewind(f);
   assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
   assert(fclose(f) == 0);
@@ -114,6 +122,11 @@ int main(void) {
   assert(elf_dyn_resolve("slot") == slot);
   assert(elf_dyn_resolve("missing") == 0);
   unlink(path);
+  char modern[]="/tmp/elfonmac-modern-shim-XXXXXX";
+  fd=mkstemp(modern);assert(fd>=0);
+  fixture(0,1);assert(write(fd,bytes,sizeof(bytes))==sizeof(bytes));close(fd);
+  assert(elf_dyn_load(modern)==0);
+  unlink(modern);
   puts("shim loader regression tests passed");
   return 0;
 }

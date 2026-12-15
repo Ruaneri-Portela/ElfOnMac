@@ -2,6 +2,7 @@
  * This is not a general-purpose ld.so or a sandbox. */
 #define _GNU_SOURCE
 #include "dynload.h"
+#include "elf_reloc.h"
 #include "elf.h"
 #include "elfonmac.h"
 
@@ -22,7 +23,8 @@ typedef struct {
 } so_t;
 
 typedef struct {
-  uint64_t symtab, strtab, strsz, syment, hash;
+  uint64_t symtab, strtab, strsz, syment, hash, gnu_hash;
+  uint64_t relr,relrsz,relrent;
   uint64_t rela, relasz, relaent, jmprel, pltrelsz, pltrel;
 } dyn_t;
 
@@ -58,6 +60,7 @@ static int parse_dynamic(const so_t *so, const Elf64_Phdr *ph, unsigned n,
   int found = 0;
   d->syment = sizeof(Elf64_Sym);
   d->relaent = sizeof(Elf64_Rela);
+  d->relrent=8;
   for (unsigned i = 0; i < n; i++) {
     if (ph[i].p_type != PT_DYNAMIC) continue;
     if (found++ || ph[i].p_memsz % sizeof(Elf64_Dyn) ||
@@ -77,6 +80,10 @@ static int parse_dynamic(const so_t *so, const Elf64_Phdr *ph, unsigned n,
         case DT_STRSZ: d->strsz = val; break;
         case DT_SYMENT: d->syment = val; break;
         case DT_HASH: d->hash = val; break;
+        case DT_GNU_HASH:d->gnu_hash=val;break;
+        case DT_RELR:d->relr=val;break;
+        case DT_RELRSZ:d->relrsz=val;break;
+        case DT_RELRENT:d->relrent=val;break;
         case DT_RELA: d->rela = val; break;
         case DT_RELASZ: d->relasz = val; break;
         case DT_RELAENT: d->relaent = val; break;
@@ -90,6 +97,13 @@ static int parse_dynamic(const so_t *so, const Elf64_Phdr *ph, unsigned n,
   return found == 1 ? 0 : -1;
 }
 
+static size_t readable_span(const Elf64_Phdr *ph,unsigned n,uint64_t va){
+  for(unsigned i=0;i<n;i++)
+    if(ph[i].p_type==PT_LOAD&&(ph[i].p_flags&PF_R)&&va>=ph[i].p_vaddr&&
+       va-ph[i].p_vaddr<ph[i].p_memsz)
+      return (size_t)(ph[i].p_memsz-(va-ph[i].p_vaddr));
+  return 0;
+}
 static int load_symbols(so_t *so, const dyn_t *d, FILE *f,
                         const Elf64_Ehdr *eh, uint64_t fsz,
                         const Elf64_Phdr *ph) {
@@ -110,7 +124,15 @@ static int load_symbols(so_t *so, const dyn_t *d, FILE *f,
     if (!p || !loaded_range(ph, eh->e_phnum, d->hash, sizeof(hash), PF_R))
       return -1;
     memcpy(hash, p, sizeof(hash));
+    uint64_t words=2ULL+hash[0]+hash[1];
+    if(!hash[0]||hash[1]>(1u<<20)||
+       !loaded_range(ph,eh->e_phnum,d->hash,words*4,PF_R))return -1;
     so->nsym = hash[1];
+  } else if(d->gnu_hash){
+    size_t span=readable_span(ph,eh->e_phnum,d->gnu_hash);
+    size_t max=readable_span(ph,eh->e_phnum,d->symtab)/sizeof(Elf64_Sym);
+    const void *p=image_ptr(so,d->gnu_hash,span);
+    if(!p||eom_gnu_hash_count(p,span,max,&so->nsym))return -1;
   } else if (eh->e_shnum && eh->e_shentsize == sizeof(Elf64_Shdr) &&
              within(eh->e_shoff, (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr), fsz)) {
     for (unsigned i = 0; i < eh->e_shnum; i++) {
@@ -124,8 +146,8 @@ static int load_symbols(so_t *so, const dyn_t *d, FILE *f,
       }
     }
   }
-  /* Sectionless GNU-hash-only inputs are outside this minimal shim loader. */
-  if (!so->nsym || so->nsym > SIZE_MAX / sizeof(Elf64_Sym))
+  /* Reject unbounded or absent dynamic symbol tables. */
+  if (!so->nsym || so->nsym > (1u<<20) || so->nsym > SIZE_MAX / sizeof(Elf64_Sym))
     return -1;
   size_t bytes = so->nsym * sizeof(Elf64_Sym);
   if (!loaded_range(ph, eh->e_phnum, d->symtab, bytes, PF_R))
@@ -141,7 +163,8 @@ static int load_symbols(so_t *so, const dyn_t *d, FILE *f,
 }
 
 static uint64_t symbol_value(const so_t *so, const Elf64_Sym *s) {
-  if (s->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(s->st_info) == STT_TLS)
+  if (s->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(s->st_info) == STT_TLS ||
+      ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)
     return 0;
   if (s->st_shndx == SHN_ABS)
     return s->st_value;
@@ -192,6 +215,8 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
                type == R_X86_64_64) {
       if (index >= so->nsym) return -1;
       const Elf64_Sym *s = &so->sym[index];
+      if(ELF64_ST_TYPE(s->st_info)==STT_TLS||ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)
+        return -1;
       value = symbol_value(so, s);
       if (!value) value = elf_dyn_resolve(so->str + s->st_name);
       if (!value && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
@@ -210,6 +235,19 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
   return 0;
 }
 
+typedef struct { so_t *so;const Elf64_Phdr *ph;unsigned n; } relr_ctx;
+static void *relr_slot(void *opaque,uint64_t va){
+  relr_ctx *c=opaque;
+  if(!loaded_range(c->ph,c->n,va,8,PF_W))return NULL;
+  return image_ptr(c->so,va,8);
+}
+static int relocate_relr(so_t *so,const Elf64_Phdr *ph,unsigned n,const dyn_t *d){
+  if(!d->relrsz)return 0;
+  if(!d->relr||d->relrent!=8||!loaded_range(ph,n,d->relr,d->relrsz,PF_R))return -1;
+  relr_ctx ctx={so,ph,n};
+  return eom_relr_apply(image_ptr(so,d->relr,d->relrsz),d->relrsz,d->relr,
+                        (uintptr_t)so->base-so->lo,relr_slot,&ctx);
+}
 int elf_dyn_load(const char *path) {
   if (!path || arch_machine() != EM_X86_64) return -1;
   for (int i = 0; i < nso; i++)
@@ -280,6 +318,7 @@ int elf_dyn_load(const char *path) {
       load_symbols(&so, &d, f, &eh, fsz, ph) ||
       d.relaent != sizeof(Elf64_Rela) ||
       (d.pltrelsz && d.pltrel != DT_RELA) ||
+      relocate_relr(&so,ph,eh.e_phnum,&d) ||
       relocate_table(&so, ph, eh.e_phnum, d.rela, d.relasz) ||
       relocate_table(&so, ph, eh.e_phnum, d.jmprel, d.pltrelsz))
     goto done;
