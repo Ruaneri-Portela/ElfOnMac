@@ -23,6 +23,7 @@ set(EOM_ROOT "${PROJECT_SOURCE_DIR}")
 set(EOM_CORE "${EOM_ROOT}/src/core")
 
 eom_regression(threading threading_test.c ${EOM_ROOT}/src/threads/threading.c)
+eom_regression(libc_stub_pure libc_stub_pure_test.c)
 eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/elf/stub_alloc.c)
 eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_CORE}/guest_shared_futex.c)
 eom_regression(guest_fcntl guest_fcntl_test.c ${EOM_CORE}/guest_fcntl.c)
