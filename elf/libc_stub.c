@@ -2018,6 +2018,61 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_sleep: {struct timespec req={(unsigned int)a,0},rem={0};long rc=hook_nanosleep(&req,&rem);if(rc<0){guest_errno=(int)-rc;return (unsigned long)rem.tv_sec+(rem.tv_nsec!=0);}return 0;}
   case EOM_LC_usleep: {unsigned int us=(unsigned int)a;struct timespec req={us/1000000,(long)(us%1000000)*1000};return result(hook_nanosleep(&req,NULL));}
   case EOM_LC_gettimeofday: {struct timeval now;if(b){guest_errno=38;return -1;}long rc=hook_gettimeofday(&now,NULL);if(rc<0)return result(rc);if(a){int64_t v[2]={(int64_t)now.tv_sec,(int64_t)now.tv_usec};memcpy((void *)a,v,sizeof(v));}return 0;}
+  case EOM_LC_posix_memalign: {if(!a||(size_t)b<sizeof(void *)||((size_t)b&((size_t)b-1)))return 22;void *p=eom_stub_memalign((size_t)b,(size_t)c);if(!p)return errno==EINVAL?22:12;*(void **)a=p;return 0;}
+  case EOM_LC_aligned_alloc: {if(!b&&a<=0){guest_errno=22;return 0;}if(a<=0||((size_t)a&((size_t)a-1))||(size_t)b%(size_t)a){guest_errno=22;return 0;}size_t al=(size_t)a<sizeof(void *)?sizeof(void *):(size_t)a;return alloc_result(eom_stub_memalign(al,(size_t)b),1);}
+  case EOM_LC_memalign: {if(a<=0||((size_t)a&((size_t)a-1))){guest_errno=22;return 0;}return alloc_result(eom_stub_memalign((size_t)a<sizeof(void *)?sizeof(void *):(size_t)a,(size_t)b),1);}
+  case EOM_LC_valloc: {extern uint64_t g_guest_page_size;return alloc_result(eom_stub_memalign((size_t)g_guest_page_size,(size_t)a),1);}
+  case EOM_LC_pvalloc: {extern uint64_t g_guest_page_size;size_t p=(size_t)g_guest_page_size,n=(size_t)a;if(!p||n>SIZE_MAX-(p-1)){guest_errno=12;return 0;}n=n?(n+p-1)&~(p-1):p;return alloc_result(eom_stub_memalign(p,n),1);}
+  case EOM_LC___libc_malloc: return alloc_result(eom_stub_malloc((size_t)a),(size_t)a);
+  case EOM_LC___libc_calloc: return alloc_result(eom_stub_calloc((size_t)a,(size_t)b),a&&b);
+  case EOM_LC___libc_realloc: return alloc_result(eom_stub_realloc((void *)a,(size_t)b),(size_t)b);
+  case EOM_LC___libc_free: if(eom_stub_free((void *)a)){guest_errno=22;return -1;}return 0;
+  case EOM_LC___libc_memalign: return dispatch(EOM_LC_memalign,a,b,c,d,e,f);
+  case EOM_LC___strdup: return alloc_result(eom_stub_strdup((const char *)a),1);
+  case EOM_LC___strndup: return dispatch(EOM_LC_strndup,a,b,c,d,e,f);
+  case EOM_LC___strtok_r: return (long)eom_strtok_r((char *)a,(const char *)b,(char **)c);
+  case EOM_LC___errno: return (long)&guest_errno;
+  case EOM_LC___strcat_chk: {size_t n=strnlen((const char *)a,(size_t)c);if(n==(size_t)c||strlen((const char *)b)>=(size_t)c-n)_exit(134);return (long)strcat((char *)a,(const char *)b);}
+  case EOM_LC___strncat_chk: {size_t n=strnlen((const char *)a,(size_t)d),m=strnlen((const char *)b,(size_t)c);if(n==(size_t)d||m>=(size_t)d-n)_exit(134);return (long)strncat((char *)a,(const char *)b,(size_t)c);}
+  case EOM_LC___mempcpy_chk: if((size_t)c>(size_t)d)_exit(134);return (long)((char *)memcpy((void *)a,(const void *)b,(size_t)c)+(size_t)c);
+  case EOM_LC___open_2: if((b&0x40)||((b&0x410000)==0x410000))_exit(134);return result(hook_openat(-100,(const char *)a,(int)b,0));
+  case EOM_LC___open64_2: return dispatch(EOM_LC___open_2,a,b,c,d,e,f);
+  case EOM_LC___openat_2: if((c&0x40)||((c&0x410000)==0x410000))_exit(134);return result(hook_openat((int)a,(const char *)b,(int)c,0));
+  case EOM_LC___openat64_2: return dispatch(EOM_LC___openat_2,a,b,c,d,e,f);
+  case EOM_LC___readlink_chk: if((size_t)c>(size_t)d)_exit(134);return result(hook_readlinkat(-100,(const char *)a,(char *)b,(size_t)c));
+  case EOM_LC___readlinkat_chk: if((size_t)d>(size_t)e)_exit(134);return result(hook_readlinkat((int)a,(const char *)b,(char *)c,(size_t)d));
+  case EOM_LC___pread_chk: if((size_t)c>(size_t)e)_exit(134);return result(hook_pread64((int)a,(void *)b,(size_t)c,d));
+  case EOM_LC___pread64_chk: return dispatch(EOM_LC___pread_chk,a,b,c,d,e,f);
+  case EOM_LC___getcwd_chk: if((size_t)b>(size_t)c)_exit(134);return dispatch(EOM_LC_getcwd,a,b,c,d,e,f);
+  case EOM_LC_getpagesize: {extern uint64_t g_guest_page_size;return (long)g_guest_page_size;}
+  case EOM_LC_sendfile: return result(hook_sendfile((int)a,(int)b,(long *)c,(size_t)d));
+  case EOM_LC_preadv: return result(hook_preadv((int)a,(const struct iovec *)b,(int)c,d));
+  case EOM_LC_pwritev: return result(hook_pwritev((int)a,(const struct iovec *)b,(int)c,d));
+  case EOM_LC_eventfd: return result(hook_eventfd2((unsigned)a,(int)b));
+  case EOM_LC_memfd_create: return result(hook_memfd_create((const char *)a,(unsigned)b));
+  case EOM_LC_fallocate: return result(hook_fallocate((int)a,(int)b,c,d));
+  case EOM_LC_fallocate64: return result(hook_fallocate((int)a,(int)b,c,d));
+  case EOM_LC_posix_fallocate: {long rc=hook_fallocate((int)a,0,b,c);return rc<0?-rc:0;}
+  case EOM_LC_posix_fallocate64: return dispatch(EOM_LC_posix_fallocate,a,b,c,d,e,f);
+  case EOM_LC_mincore: return result(hook_mincore((void *)a,(size_t)b,(unsigned char *)c));
+  case EOM_LC_statfs: return result(hook_statfs((const char *)a,(struct linux_statfs *)b));
+  case EOM_LC_statfs64: return result(hook_statfs((const char *)a,(struct linux_statfs *)b));
+  case EOM_LC_fstatfs: return result(hook_fstatfs((int)a,(struct linux_statfs *)b));
+  case EOM_LC_fstatfs64: return result(hook_fstatfs((int)a,(struct linux_statfs *)b));
+  case EOM_LC_statx: return result(hook_statx((int)a,(const char *)b,(int)c,(unsigned)d,(void *)e));
+  case EOM_LC_listen: return result(hook_listen((int)a,(int)b));
+  case EOM_LC_accept: return result(hook_accept((int)a,(void *)b,(void *)c));
+  case EOM_LC_socketpair: return result(hook_socketpair((int)a,(int)b,(int)c,(int *)d));
+  case EOM_LC_getpeername: return result(hook_getpeername((int)a,(void *)b,(void *)c));
+  case EOM_LC_tgkill: return result(hook_tgkill((int)a,(int)b,(int)c));
+  case EOM_LC_raise: return result(hook_tgkill((int)hook_getpid(),(int)hook_gettid(),(int)a));
+  case EOM_LC_getrusage: return result(hook_getrusage((int)a,(struct linux_rusage *)b));
+  case EOM_LC_prlimit: return result(hook_prlimit64((int)a,(int)b,(const struct linux_rlimit *)c,(struct linux_rlimit *)d));
+  case EOM_LC_prlimit64: return dispatch(EOM_LC_prlimit,a,b,c,d,e,f);
+  case EOM_LC_readahead: return result(hook_readahead((int)a,b,(size_t)c));
+  case EOM_LC_sync: return result(hook_sync());
+  case EOM_LC_strcoll: return strcmp((const char *)a,(const char *)b);
+  case EOM_LC_strxfrm: {size_t n=strlen((const char *)b);if((size_t)c>n)memcpy((void *)a,(const void *)b,n+1);else if(c)memcpy((void *)a,(const void *)b,(size_t)c);return n;}
   default: guest_errno = 38; return -1;
   }
 }

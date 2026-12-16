@@ -28,7 +28,7 @@ int eom_stub_alloc_init(size_t total,size_t single){
   else{budget=total;max_one=single;}
   pthread_mutex_unlock(&lock);return rc;
 }
-static void *allocate(size_t n,int zero){
+static void *allocate(size_t n,int zero,size_t alignment){
   pthread_once(&once,setup);
   if(!n)n=1;
   pthread_mutex_lock(&lock);
@@ -36,16 +36,25 @@ static void *allocate(size_t n,int zero){
   if(n>max_one||n>budget-used){errno=ENOMEM;goto done;}
   size_t slot=find(NULL);
   if(slot==SLOTS){errno=ENOMEM;goto done;}
-  ptr=zero?calloc(1,n):malloc(n);
+  if(alignment){
+    int e=posix_memalign(&ptr,alignment,n);
+    if(e){errno=e;ptr=NULL;}
+  }else ptr=zero?calloc(1,n):malloc(n);
   if(ptr){live[slot]=(allocation){ptr,n};used+=n;}
 done:
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
   return ptr;
 }
-void *eom_stub_malloc(size_t n){return allocate(n,0);}
+void *eom_stub_malloc(size_t n){return allocate(n,0,0);}
 void *eom_stub_calloc(size_t count,size_t n){
   if(count&&n>SIZE_MAX/count){errno=ENOMEM;return NULL;}
-  return allocate(count*n,1);
+  return allocate(count*n,1,0);
+}
+void *eom_stub_memalign(size_t alignment,size_t n){
+  if(alignment<sizeof(void *)||(alignment&(alignment-1))){
+    errno=EINVAL;return NULL;
+  }
+  return allocate(n,0,alignment);
 }
 int eom_stub_free(void *ptr){
   if(!ptr)return 0;
@@ -63,7 +72,10 @@ void *eom_stub_realloc(void *ptr,size_t n){
   size_t i=find(ptr);void *next=NULL;
   if(i==SLOTS){errno=EINVAL;goto done;}
   if(n>max_one||n>budget-used+live[i].size){errno=ENOMEM;goto done;}
-  next=realloc(ptr,n);
+  /* POSIX aligned blocks can be freed, but are not guaranteed to be
+   * accepted by host realloc. Copy instead, retaining the tracked budget. */
+  next=malloc(n);
+  if(next){memcpy(next,ptr,n<live[i].size?n:live[i].size);free(ptr);}
   if(next){used=used-live[i].size+n;live[i]=(allocation){next,n};}
 done:
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
@@ -81,6 +93,7 @@ size_t eom_stub_alloc_bytes(void){
   pthread_mutex_lock(&lock);size_t n=used;pthread_mutex_unlock(&lock);return n;
 }
 size_t eom_stub_malloc_usable_size(const void *ptr){
+  if(!ptr)return 0;
   pthread_mutex_lock(&lock);
   size_t i=find((void *)ptr);
   size_t n=i==SLOTS?0:live[i].size;
