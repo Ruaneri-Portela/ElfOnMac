@@ -4,6 +4,7 @@
 #include "libc_stub.h"
 #include "stub_alloc.h"
 #include "libc_stub_pure.h"
+#include "libc_stat_abi.h"
 #include <sys/time.h>
 #include "elfonmac.h"
 #include "elf.h"
@@ -62,6 +63,8 @@ typedef struct {
   uint64_t magic;
   int fd;
   unsigned in_use,owned,eof,error;
+  unsigned pushed;
+  unsigned char push_byte;
 } guest_FILE;
 static guest_FILE guest_streams[3] = {
   {UINT64_C(0x454f4d46494c4531),0,1,0,0,0},
@@ -91,20 +94,6 @@ typedef struct {
   uint8_t type;
   char name[];
 } guest_dirent64;
-struct linux_stat {
-  unsigned long st_dev,st_ino;
-  unsigned int st_mode,st_nlink,st_uid,st_gid;
-  unsigned long st_rdev,__pad;
-  long st_size;
-  int st_blksize,__pad2;
-  long st_blocks,atime;
-  unsigned long atime_nsec;
-  long mtime;
-  unsigned long mtime_nsec;
-  long ctime;
-  unsigned long ctime_nsec;
-  unsigned int reserved[2];
-};
 typedef struct {
   unsigned long f_bsize,f_frsize,f_blocks,f_bfree,f_bavail;
   unsigned long f_files,f_ffree,f_favail,f_fsid,f_flag,f_namemax;
@@ -842,10 +831,18 @@ static size_t guest_fread(void *buffer,size_t size,size_t count,void *stream) {
   if(!size||!count)return 0;
   if(count>SIZE_MAX/size){guest_errno=75;file->error=1;return 0;}
   size_t bytes=size*count;
-  long n=result(hook_read_g(file->fd,buffer,bytes));
-  if(n<0){file->error=1;return 0;}
-  if(!n)file->eof=1;
-  return (size_t)n/size;
+  size_t done=0;
+  if(file->pushed){
+    *(unsigned char *)buffer=file->push_byte;file->pushed=0;done=1;
+  }
+  while(done<bytes){
+    long n=hook_read_g(file->fd,(unsigned char *)buffer+done,bytes-done);
+    if(n==-4)continue;
+    if(n<0){result(n);file->error=1;break;}
+    if(!n){file->eof=1;break;}
+    done+=(size_t)n;
+  }
+  return done/size;
 }
 static size_t guest_fwrite(const void *buffer,size_t size,size_t count,
                            void *stream) {
@@ -853,9 +850,18 @@ static size_t guest_fwrite(const void *buffer,size_t size,size_t count,
   if(!file)return 0;
   if(!size||!count)return 0;
   if(count>SIZE_MAX/size){guest_errno=75;file->error=1;return 0;}
-  long n=result(hook_write_g(file->fd,buffer,size*count));
-  if(n<0){file->error=1;return 0;}
-  return (size_t)n/size;
+  if(file->pushed){
+    if(hook_lseek(file->fd,-1,1)<0){guest_errno=29;file->error=1;return 0;}
+    file->pushed=0;
+  }
+  size_t bytes=size*count,done=0;
+  while(done<bytes){
+    long n=hook_write_g(file->fd,(const unsigned char *)buffer+done,bytes-done);
+    if(n==-4)continue;
+    if(n<=0){result(n?n:-5);file->error=1;break;}
+    done+=(size_t)n;
+  }
+  return done/size;
 }
 static int guest_ferror(void *stream) {
   guest_FILE *file=guest_file_get(stream);
@@ -977,17 +983,69 @@ static int guest_fclose(void *stream) {
 static int guest_fseek(void *stream,long offset,int whence) {
   guest_FILE *file=guest_file_get(stream);
   if(!file)return -1;
+  if(file->pushed&&whence==1){
+    if(offset==LONG_MIN){guest_errno=75;return -1;}
+    offset--;
+  }
   long rc=result(hook_lseek(file->fd,offset,whence));
   if(rc<0)return -1;
-  file->eof=0;return 0;
+  file->pushed=0;file->eof=0;return 0;
 }
 static long guest_ftell(void *stream) {
   guest_FILE *file=guest_file_get(stream);
-  return file?result(hook_lseek(file->fd,0,1)):-1;
+  if(!file)return -1;
+  long n=result(hook_lseek(file->fd,0,1));
+  return n>=0&&file->pushed?n-1:n;
+}
+static int guest_fgetc(void *stream){
+  unsigned char c;
+  return guest_fread(&c,1,1,stream)==1?c:-1;
+}
+static char *guest_fgets(char *buf,int n,void *stream){
+  if(!buf||n<=0){guest_errno=22;return NULL;}
+  if(!guest_file_get(stream))return NULL;
+  int i=0;
+  while(i<n-1){int c=guest_fgetc(stream);if(c<0)break;buf[i++]=(char)c;if(c=='\n')break;}
+  if(guest_ferror(stream)||(!i&&n>1))return NULL;
+  buf[i]=0;return buf;
+}
+static int guest_ungetc(int c,void *stream){
+  guest_FILE *f=guest_file_get(stream);
+  if(!f||c==-1||f->pushed)return -1;
+  f->pushed=1;f->push_byte=(unsigned char)c;f->eof=0;
+  return f->push_byte;
+}
+static void guest_clearerr(void *stream){
+  guest_FILE *f=guest_file_get(stream);if(f)f->eof=f->error=0;
+}
+static void guest_rewind(void *stream){
+  (void)guest_fseek(stream,0,0);guest_clearerr(stream);
+}
+static guest_FILE *guest_fdopen(int fd,const char *mode){
+  if(!mode||!strchr("rwa",*mode)||!*mode){guest_errno=22;return NULL;}
+  int access_mode=*mode=='r'?0:1,append=*mode=='a',cloexec=0;
+  for(const char *p=mode+1;*p;p++){
+    if(*p=='+')access_mode=2;
+    else if(*p=='e')cloexec=1;
+    else if(*p!='b'){guest_errno=22;return NULL;}
+  }
+  long flags=hook_fcntl_cmd(fd,3,0);
+  if(flags<0){result(flags);return NULL;}
+  int actual=(int)flags&3;
+  if(actual==3||(actual!=2&&actual!=access_mode)){guest_errno=22;return NULL;}
+  guest_FILE *f=guest_file_new(fd);if(!f)return NULL;
+  if(append&&result(hook_fcntl_cmd(fd,4,flags|0x400))<0)goto failed;
+  if(cloexec&&result(hook_fcntl_cmd(fd,2,1))<0)goto failed;
+  return f;
+failed:
+  f->in_use=0;return NULL;
 }
 static int guest_setvbuf(void *stream,char *buffer,int mode,size_t size) {
-  (void)buffer;(void)mode;(void)size;
-  return guest_file_get(stream)?0:-1;
+  (void)buffer;(void)size;
+  if(!guest_file_get(stream))return -1;
+  /* Streams are unbuffered; do not claim support for buffering modes. */
+  if(mode!=2){guest_errno=38;return -1;}
+  return 0;
 }
 static int guest_munmap(void *address,size_t length) {
   return (int)result(hook_munmap_g(address,length));
@@ -1078,15 +1136,34 @@ static int guest_cxa_atexit(void (*destructor)(void *),void *argument,
   (void)destructor;(void)argument;(void)dso_handle;
   return 0;
 }
-static int guest_stat64(const char *path,struct linux_stat *buffer) {
-  return (int)result(hook_newfstatat(-100,path,buffer,0));
+static int guest_stat_finish(long rc,const struct linux_stat *st,void *out){
+  if(rc<0)return (int)result(rc);
+#if defined(__x86_64__)
+  eom_stat_copy(out,st,1);
+#else
+  eom_stat_copy(out,st,0);
+#endif
+  return 0;
 }
-static int guest_fstat64(int fd,struct linux_stat *buffer) {
-  return (int)result(hook_fstat(fd,buffer));
+static int guest_fstatat64(int dirfd,const char *path,void *buffer,int flags){
+  LIBC_HOST_TLS_GUARD;
+  if(!buffer){guest_errno=14;return -1;}
+  struct linux_stat st;
+  long rc=hook_newfstatat(dirfd,path,&st,flags);
+  return guest_stat_finish(rc,&st,buffer);
 }
-static int guest_fstatat64(int dirfd,const char *path,
-                           struct linux_stat *buffer,int flags) {
-  return (int)result(hook_newfstatat(dirfd,path,buffer,flags));
+static int guest_stat64(const char *path,void *buffer){
+  return guest_fstatat64(-100,path,buffer,0);
+}
+static int guest_lstat64(const char *path,void *buffer){
+  return guest_fstatat64(-100,path,buffer,0x100);
+}
+static int guest_fstat64(int fd,void *buffer){
+  LIBC_HOST_TLS_GUARD;
+  if(!buffer){guest_errno=14;return -1;}
+  struct linux_stat st;
+  long rc=hook_fstat(fd,&st);
+  return guest_stat_finish(rc,&st,buffer);
 }
 static void guest_statvfs_from_statfs(guest_statvfs64 *out,
                                       const struct linux_statfs *in) {
@@ -2073,6 +2150,56 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_sync: return result(hook_sync());
   case EOM_LC_strcoll: return strcmp((const char *)a,(const char *)b);
   case EOM_LC_strxfrm: {size_t n=strlen((const char *)b);if((size_t)c>n)memcpy((void *)a,(const void *)b,n+1);else if(c)memcpy((void *)a,(const void *)b,(size_t)c);return n;}
+  case EOM_LC_stat: return guest_stat64((const char *)a,(void *)b);
+  case EOM_LC_lstat: return guest_lstat64((const char *)a,(void *)b);
+  case EOM_LC_lstat64: return guest_lstat64((const char *)a,(void *)b);
+  case EOM_LC_fstat: return guest_fstat64((int)a,(void *)b);
+  case EOM_LC_fstatat: return guest_fstatat64((int)a,(const char *)b,(void *)c,(int)d);
+  case EOM_LC___xstat: if(a!=0&&a!=1){guest_errno=22;return -1;}return guest_stat64((const char *)b,(void *)c);
+  case EOM_LC___xstat64: return dispatch(EOM_LC___xstat,a,b,c,d,e,f);
+  case EOM_LC___lxstat: if(a!=0&&a!=1){guest_errno=22;return -1;}return guest_lstat64((const char *)b,(void *)c);
+  case EOM_LC___lxstat64: return dispatch(EOM_LC___lxstat,a,b,c,d,e,f);
+  case EOM_LC___fxstat: if(a!=0&&a!=1){guest_errno=22;return -1;}return guest_fstat64((int)b,(void *)c);
+  case EOM_LC___fxstat64: return dispatch(EOM_LC___fxstat,a,b,c,d,e,f);
+  case EOM_LC___fxstatat: if(a!=0&&a!=1){guest_errno=22;return -1;}return guest_fstatat64((int)b,(const char *)c,(void *)d,(int)e);
+  case EOM_LC___fxstatat64: return dispatch(EOM_LC___fxstatat,a,b,c,d,e,f);
+  case EOM_LC_fdopen: return (long)guest_fdopen((int)a,(const char *)b);
+  case EOM_LC_fileno: {guest_FILE *f=guest_file_get((void *)a);return f?f->fd:-1;}
+  case EOM_LC_fileno_unlocked: return dispatch(EOM_LC_fileno,a,b,c,d,e,f);
+  case EOM_LC_fgetc: return guest_fgetc((void *)a);
+  case EOM_LC_getc: return guest_fgetc((void *)a);
+  case EOM_LC_getchar: return guest_fgetc(guest_stdin);
+  case EOM_LC_fgetc_unlocked: return guest_fgetc((void *)a);
+  case EOM_LC_getc_unlocked: return guest_fgetc((void *)a);
+  case EOM_LC_getchar_unlocked: return guest_fgetc(guest_stdin);
+  case EOM_LC_fgets: return (long)guest_fgets((char *)a,(int)b,(void *)c);
+  case EOM_LC_fgets_unlocked: return (long)guest_fgets((char *)a,(int)b,(void *)c);
+  case EOM_LC_ungetc: return guest_ungetc((int)a,(void *)b);
+  case EOM_LC_clearerr: guest_clearerr((void *)a);return 0;
+  case EOM_LC_clearerr_unlocked: guest_clearerr((void *)a);return 0;
+  case EOM_LC_feof_unlocked: return guest_feof((void *)a);
+  case EOM_LC_ferror_unlocked: return guest_ferror((void *)a);
+  case EOM_LC_fread_unlocked: return guest_fread((void *)a,(size_t)b,(size_t)c,(void *)d);
+  case EOM_LC_fwrite_unlocked: return guest_fwrite((const void *)a,(size_t)b,(size_t)c,(void *)d);
+  case EOM_LC_fputc_unlocked: return guest_fputc((int)a,(void *)b);
+  case EOM_LC_putc_unlocked: return guest_fputc((int)a,(void *)b);
+  case EOM_LC_putchar_unlocked: return guest_fputc((int)a,guest_stdout);
+  case EOM_LC_fputs_unlocked: return guest_fputs((const char *)a,(void *)b);
+  case EOM_LC_fflush_unlocked: return guest_fflush((void *)a);
+  case EOM_LC_rewind: guest_rewind((void *)a);return 0;
+  case EOM_LC_fseeko: return guest_fseek((void *)a,b,(int)c);
+  case EOM_LC_fseeko64: return guest_fseek((void *)a,b,(int)c);
+  case EOM_LC_ftello: return guest_ftell((void *)a);
+  case EOM_LC_ftello64: return guest_ftell((void *)a);
+  case EOM_LC_getline: return guest_getdelim((char **)a,(size_t *)b,'\n',(void *)c);
+  case EOM_LC_getdelim: return guest_getdelim((char **)a,(size_t *)b,(int)c,(void *)d);
+  case EOM_LC___fgets_chk: if(b<0||(size_t)c>(size_t)b)_exit(134);return (long)guest_fgets((char *)a,(int)c,(void *)d);
+  case EOM_LC___fread_chk: if(c&&((size_t)d>SIZE_MAX/(size_t)c||(size_t)c*(size_t)d>(size_t)b))_exit(134);return guest_fread((void *)a,(size_t)c,(size_t)d,(void *)e);
+  case EOM_LC_readdir: return (long)guest_readdir64((guest_DIR *)a);
+  case EOM_LC_rewinddir: {guest_DIR *dir=(guest_DIR *)a;if(!dir||dir->magic!=GUEST_DIR_MAGIC){guest_errno=9;return 0;}if(result(hook_lseek(dir->fd,0,0))>=0)dir->used=dir->pos=0;return 0;}
+  case EOM_LC_sigfillset: if(!a){guest_errno=22;return -1;}memset((void *)a,0,128);*(uint64_t *)a=UINT64_MAX&~(UINT64_C(3)<<31);return 0;
+  case EOM_LC_sigpending: {if(!a){guest_errno=14;return -1;}uint64_t bits=0;long rc=hook_rt_sigpending(&bits,8);if(rc<0)return result(rc);memset((void *)a,0,128);memcpy((void *)a,&bits,8);return 0;}
+  case EOM_LC_sigsuspend: return result(hook_rt_sigsuspend((const uint64_t *)a,8));
   default: guest_errno = 38; return -1;
   }
 }
@@ -2176,7 +2303,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"if_nameindex")) return (uintptr_t)&guest_if_nameindex_get;
   if (!strcmp(name,"if_freenameindex"))
     return (uintptr_t)&guest_if_freenameindex;
-  if (!strcmp(name,"clock_gettime")) return (uintptr_t)&guest_clock_gettime;
+  /* Use the checked clock_gettime dispatcher (Linux clock IDs). */
   if (!strcmp(name,"recvfrom")) return (uintptr_t)&guest_recvfrom;
   if (!strcmp(name,"recv")) return (uintptr_t)&guest_recv;
   if (!strcmp(name,"send")) return (uintptr_t)&guest_send;
@@ -2250,7 +2377,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"__memcpy_chk")) return (uintptr_t)&guest_memcpy_chk;
   if (!strcmp(name,"__strcpy_chk")) return (uintptr_t)&guest_strcpy_chk;
   if (!strcmp(name,"memrchr")) return (uintptr_t)&guest_memrchr;
-  if (!strcmp(name,"faccessat")) return (uintptr_t)&guest_faccessat;
+  /* faccessat is handled by the four-argument Linux syscall stub. */
   if (!strcmp(name,"__cxa_atexit")) return (uintptr_t)&guest_cxa_atexit;
   if (!strcmp(name,"shutdown")) return (uintptr_t)&guest_shutdown;
   if (!strcmp(name,"stat64")) return (uintptr_t)&guest_stat64;
