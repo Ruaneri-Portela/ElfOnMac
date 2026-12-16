@@ -297,6 +297,34 @@ void init_proc_fs(void) {
   char tmpl[] = "/tmp/eom.proc.XXXXXX";
   if (!mkdtemp(tmpl)) return;
   snprintf(g_proc_root, sizeof(g_proc_root), "%s", tmpl);
+  char sys_path[512];
+  snprintf(sys_path, sizeof(sys_path), "%s/sys", g_proc_root);
+  mkdir(sys_path, 0755);
+  snprintf(sys_path, sizeof(sys_path), "%s/sys/kernel", g_proc_root);
+  mkdir(sys_path, 0755);
+  {
+    static const char *const keys[] = {
+        "hostname", "osrelease", "ostype", "domainname"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+      char guest[128], target[512];
+      char *data = NULL;
+      size_t len = 0;
+      int is_dir = 0;
+      snprintf(guest, sizeof(guest), "/proc/sys/kernel/%s", keys[i]);
+      if (lfs_generate(guest, &data, &len, &is_dir) < 0 || is_dir) {
+        free(data);
+        continue;
+      }
+      snprintf(target, sizeof(target), "%s/sys/kernel/%s", g_proc_root,
+               keys[i]);
+      FILE *sysf = fopen(target, "w");
+      if (sysf) {
+        if (len) fwrite(data, 1, len, sysf);
+        fclose(sysf);
+      }
+      free(data);
+    }
+  }
   char sys_tmpl[] = "/tmp/eom.sys.XXXXXX";
   if (mkdtemp(sys_tmpl)) {
     snprintf(g_sys_root, sizeof(g_sys_root), "%s", sys_tmpl);
@@ -737,6 +765,9 @@ static void proc_refresh(const char *guest_path) {
     mkdir(parent, 0755);
   }
   FILE *f = fopen(target, "w");
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[PROC] refresh %s -> %s data=%p len=%zu open=%d\n",
+            pathbuf, target, (void *)data, len, f != NULL);
   if (f) {
     fwrite(data, 1, len, f);
     fclose(f);
@@ -798,11 +829,20 @@ static void tls_guard_restore(tls_guard_t *g) {
 static tls_guard_t tls_guard_enter(void) {
   tls_guard_t g;
   EOM_READ_TP(g.tp);
+  EOM_WRITE_TP(g_host_tp);
+  /* This is Darwin TLS: do not touch it while the guest TP is installed. */
   if (g.tp > 0x10000)
     g_thread_guest_tp_good = g.tp;
-
-  EOM_WRITE_TP(g_host_tp);
   return g;
+}
+/* Direct libc-stub bindings call into Darwin without crossing a syscall
+ * trampoline. Expose the same host-TP guard for those ABI adapters. */
+uintptr_t eom_host_tls_enter(void) {
+  tls_guard_t g=tls_guard_enter();
+  return g.tp;
+}
+void eom_host_tls_leave(uintptr_t guest_tp) {
+  if(guest_tp)EOM_WRITE_TP(guest_tp);
 }
 
 /* ============================================================
@@ -953,6 +993,7 @@ long hook_exit_group(int code) {
 }
 extern __thread int *g_clear_child_tid;
 long hook_set_tid_address(void *tidptr) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   g_clear_child_tid=tidptr;
   return hook_gettid();
 }
@@ -965,6 +1006,7 @@ long hook_getpid(void) { return getpid(); }
 long hook_getppid(void) { return getppid(); }
 extern __thread int g_guest_tid;
 long hook_gettid(void) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   return g_guest_tid ? g_guest_tid : getpid();
 }
 /* Virtual credentials are intentionally separate from Darwin credentials.
@@ -1047,10 +1089,22 @@ long hook_ftruncate(int fd, int64_t length) {
 static long cred_read(uint32_t *value){
   cred_enter();long out=*value;cred_release();return out;
 }
-long hook_getuid(void){return cred_read(&guest_cred.uid.real);}
-long hook_geteuid(void){return cred_read(&guest_cred.uid.effective);}
-long hook_getgid(void){return cred_read(&guest_cred.gid.real);}
-long hook_getegid(void){return cred_read(&guest_cred.gid.effective);}
+long hook_getuid(void){
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  return cred_read(&guest_cred.uid.real);
+}
+long hook_geteuid(void){
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  return cred_read(&guest_cred.uid.effective);
+}
+long hook_getgid(void){
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  return cred_read(&guest_cred.gid.real);
+}
+long hook_getegid(void){
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  return cred_read(&guest_cred.gid.effective);
+}
 long hook_getsid(int pid) { return RET(getsid(pid)); }
 long hook_setsid(void) {
   if(getenv("EOM_SUPERVISED"))return fail(1);
@@ -1216,6 +1270,21 @@ long hook_prctl(int option, unsigned long a2, unsigned long a3,
     if (setenv("EOM_GUEST_NO_NEW_PRIVS", "1", 1) < 0) return RET(-1);
     return 0;
   }
+  /* The guest capability set is empty and is not backed by host caps. */
+  if (option == 47) { /* PR_CAP_AMBIENT */
+    if (a2 == 1) { /* IS_SET */
+      return a3 <= 40 ? 0 : fail(22);
+    }
+    if (a2 == 2) return fail(1); /* RAISE: no inheritable guest capability */
+    if (a2 == 3 || a2 == 4) return 0; /* LOWER / CLEAR_ALL */
+    return fail(22);
+  }
+  if (option == 23) { /* PR_CAPBSET_READ */
+    return a2 <= 40 ? 0 : fail(22); /* empty guest bounding set */
+  }
+  if (option == 24) { /* PR_CAPBSET_DROP */
+    return a2 <= 40 ? 0 : fail(22);
+  }
   return fail(22); /* EINVAL */
 }
 
@@ -1325,6 +1394,51 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
   uint64_t far = (uint64_t)(uintptr_t)info->si_addr;
   if (base >= 0x10000 || (far > base ? far - base : base - far) > 0x1000)
     return 0;
+  uint64_t good = g_thread_guest_tp_good > 0x10000
+                      ? g_thread_guest_tp_good
+                      : g_guest_tp_good > 0x10000 ? g_guest_tp_good
+                                                  : g_guest_tp;
+  uintptr_t live_tp = 0;
+  EOM_READ_TP(live_tp);
+  /* musl's __errno_location returns TP-0xa4. Darwin's signal context does
+   * not expose TPIDR_EL0, so a fault in the caller has no nearby MRS to scan.
+   * Match the exact interrupted live-TP delta before repairing errno's base. */
+  int stale_host_errno =
+      g_host_tp > 0xa4 && far == (uint64_t)(g_host_tp - 0xa4);
+  if (good > 0x10000 && base == far &&
+      ((live_tp > 0xa4 && far == (uint64_t)(live_tp - 0xa4)) ||
+       stale_host_errno) &&
+      good >= 0xa4) {
+    uint64_t fixed = good - 0xa4;
+    regs[rn] = fixed;
+    /* A caller may have spilled the bad errno pointer before its first
+     * dereference (musl's aligned_alloc does this across munmap). Repair
+     * that exact stack spill too, or its later reload recreates the fault. */
+    uint64_t sp = uc->uc_mcontext->__ss.__sp;
+    int repaired_spill = 0;
+    for (int k = 1; k <= 16 && pc >= (uint64_t)(4 * k); k++) {
+      uint32_t prev = 0;
+      memcpy(&prev, (void *)(uintptr_t)(pc - (uint64_t)(4 * k)),
+             sizeof(prev));
+      if ((prev & 0xFFC003E0u) != 0xF90003E0u || (prev & 31) != rn)
+        continue;
+      uint64_t slot = sp + (uint64_t)((prev >> 10) & 0xfff) * 8;
+      uint64_t spilled = 0;
+      if (slot >= sp && slot - sp < 0x1000 &&
+          (memcpy(&spilled, (void *)(uintptr_t)slot, sizeof(spilled)),
+           spilled == base)) {
+        memcpy((void *)(uintptr_t)slot, &fixed, sizeof(fixed));
+        repaired_spill = 1;
+      }
+      break;
+    }
+    EOM_WRITE_TP(good);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[RECOVER-TP] errno x%u %#llx->%#llx tp=%#llx spill=%d\n",
+              rn, (unsigned long long)base, (unsigned long long)fixed,
+              (unsigned long long)good, repaired_spill);
+    return 1;
+  }
 
   uint64_t tp_junk = 0;
   int found_tp = 0;
@@ -1345,10 +1459,6 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
   int64_t delta = (int64_t)base - (int64_t)tp_junk;
   if (delta < -0x1000 || delta > 0x1000)
     return 0;
-  uint64_t good = g_thread_guest_tp_good > 0x10000
-                      ? g_thread_guest_tp_good
-                      : g_guest_tp_good > 0x10000 ? g_guest_tp_good
-                                                  : g_guest_tp;
   if (good <= 0x10000 || (delta < 0 && good < (uint64_t)-delta))
     return 0;
   uint64_t fixed_base = (uint64_t)((int64_t)good + delta);
@@ -1447,17 +1557,20 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
   if (recoveries >= 100000)
     return 0;
   /* Teto por PC: se o mesmo site volta a falhar muitas vezes, o reparo so
-   * conserta o registrador e a origem e recarregada em seguida (loop). Para
-   * de recuperar e deixa o handler do convidado tratar (ex.: ICE do GCC). */
+   * conserta o registrador e a origem e recarregada em seguida (loop). Conte
+   * apenas repeticoes do mesmo endereco: um unico site pode carregar muitos
+   * ponteiros absolutos diferentes durante a inicializacao do GCC. */
   static uint64_t last_fault_pc;
+  static uint64_t last_fault_far;
   static unsigned pc_streak;
   const char *capenv = getenv("EOM_PC_STREAK_CAP");
   unsigned pc_cap = capenv ? (unsigned)strtoul(capenv, NULL, 10) : 256;
-  if (pc == last_fault_pc) {
+  if (pc == last_fault_pc && far == last_fault_far) {
     if (pc_cap && ++pc_streak > pc_cap)
       return 0;
   } else {
     last_fault_pc = pc;
+    last_fault_far = far;
     pc_streak = 1;
   }
   uint32_t ins = 0;
@@ -1483,6 +1596,7 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
     uc->uc_mcontext->__ss.__sp = fixed_base;
   } else {
     regs[rn] = fixed_base;
+    int source_slot_repaired = 0;
     /* If this pointer was just loaded from a writable guest global, repair
      * the source slot too. This prevents every later use of the same field
      * from re-entering the signal bridge. */
@@ -1502,9 +1616,8 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
            * nao so modulos; a protecao e validada abaixo. */
           if (source_slot >= source_base &&
               source_slot - source_base < 0x100000) {
-            if (eom_repair_slot(source_slot, raw_base, fixed_base, 0) &&
-                getenv("ELFONMAC_DEBUG"))
-            {
+            if (eom_repair_slot(source_slot, raw_base, fixed_base, 0)) {
+              source_slot_repaired = 1;
               g_eom_slot_repairs++;
               if (getenv("ELFONMAC_DEBUG"))
                 fprintf(stderr, "[RECOVER-SLOT] %#llx %#llx->%#llx\n",
@@ -1532,7 +1645,7 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
         cnt_dbg++;
       }
     }
-    for (size_t ri = 0; ri < g_ro_ptr_count; ri++) {
+    for (size_t ri = 0; !source_slot_repaired && ri < g_ro_ptr_count; ri++) {
       if (g_ro_ptrs[ri].value != raw_base)
         continue;
       if (eom_repair_slot(g_ro_ptrs[ri].slot, raw_base, fixed_base, 1)) {
@@ -2127,11 +2240,16 @@ long hook_wait4(int pid,int *status,int options,void *rusage){
 }
 
 long hook_capget(void *header, void *data) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (!header) return fail(14); /* EFAULT */
   /* Linux cap_user_header_t: version + pid. Report the supported v3 ABI
    * and an empty guest capability set; never expose host capabilities. */
   uint32_t *version = (uint32_t *)header;
   int32_t pid = ((int32_t *)header)[1];
+  /* Some capability probes use their own compact version tags. Normalize
+   * those to the Linux v3 ABI before returning the guest capability data. */
+  if (*version == 1u || *version == 2u)
+    *version = 0x20080522u;
   if (*version != 0x20080522u && *version != 0x20071026u &&
       *version != 0x19980330u) {
     *version = 0x20080522u;
@@ -2144,13 +2262,18 @@ long hook_capget(void *header, void *data) {
   return 0;
 }
 long hook_capset(void *header, void *data) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (!header || !data) return fail(14); /* EFAULT */
   const uint32_t *version = (const uint32_t *)header;
   if (*version != 0x20080522u && *version != 0x20071026u &&
       *version != 0x19980330u)
     return fail(22); /* EINVAL */
-  /* Guest credentials/capabilities are not mapped to host credentials. */
-  return fail(1); /* EPERM */
+  int32_t pid = ((const int32_t *)header)[1];
+  if (pid != 0 && pid != (int32_t)g_guest_tid) return fail(3); /* ESRCH */
+  const uint32_t *caps = (const uint32_t *)data;
+  for (size_t i = 0; i < 6; i++)
+    if (caps[i]) return fail(1); /* EPERM: never grant host capabilities */
+  return 0; /* dropping to the already-empty guest set is harmless */
 }
 long hook_getpriority(int which, int who) {
   if (which != 0 || (who != 0 && who != getpid())) return fail(1);
@@ -2243,10 +2366,61 @@ long hook_rt_sigpending(uint64_t *set, size_t sz) {
   mac_sigset_to_linux(bits,set);
   return 0;
 }
+static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path,
+                                      const char **argv) {
+  char mapped[EOM_EXEC_PATH], line[257];
+  const char *host = map_guest_path(path, mapped, sizeof(mapped));
+  if (!host) return 0;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  ssize_t n = read(fd, line, sizeof(line) - 1);
+  close(fd);
+  if (n < 3 || line[0] != '#' || line[1] != '!') return 0;
+  line[n] = 0;
+  char *end = strpbrk(line + 2, "\r\n");
+  if (end) *end = 0;
+  char *interp = line + 2;
+  while (*interp == ' ' || *interp == '\t') interp++;
+  char *opt = interp;
+  while (*opt && *opt != ' ' && *opt != '\t') opt++;
+  if (*opt) *opt++ = 0;
+  while (*opt == ' ' || *opt == '\t') opt++;
+  char *tail = opt + strlen(opt);
+  while (tail > opt && (tail[-1] == ' ' || tail[-1] == '\t')) *--tail = 0;
+  const char *applet = !strcmp(interp, "/bin/sh") ? "sh" :
+                       !strcmp(interp, "/bin/ash") ? "ash" : NULL;
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] shebang path=%s interp=%s opt=%s applet=%s\n",
+            path, interp, opt, applet ? applet : "(none)");
+  if (!applet || !g_guest_elf || !g_applet_names) return 0;
+  int found = 0;
+  for (const char *name = g_applet_names; name < g_applet_names_end;) {
+    const char *name_end = memchr(name, 0, (size_t)(g_applet_names_end - name));
+    if (!name_end) break;
+    if (!strcmp(name, applet)) { found = 1; break; }
+    name = name_end + 1;
+  }
+  if (!found) return 0;
+  size_t argc = 0;
+  plan->target = g_guest_elf;
+  plan->argv[argc++] = applet;
+  if (*opt) plan->argv[argc++] = opt;
+  plan->argv[argc++] = path;
+  for (size_t i = argv ? 1 : 0; argv && argv[i]; i++) {
+    if (argc == EOM_EXEC_MAX_ARGS) return fail(E2BIG);
+    plan->argv[argc++] = argv[i];
+  }
+  plan->argc = argc;
+  plan->argv[argc] = NULL;
+  return 1;
+}
 /* Reenter the loader with the Linux argv/envp and all namespace options.
  * Scratch is a bounded anonymous mapping rather than the small Intel
  * hook stack or a host malloc arena inherited by a fork child. */
 long hook_execve(const char *path, const char **argv, const char **envp) {
+  /* The replacement loader starts in this host process; it must inherit the
+   * host TP, not the guest TP left installed by the syscall trampoline. */
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   extern char **environ;
   typedef struct {
     eom_exec_plan plan;
@@ -2258,10 +2432,35 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
                              MAP_PRIVATE|MAP_ANON,-1,0);
   if(scratch==MAP_FAILED)return RET(-1);
   int rc=eom_exec_prepare(&scratch->plan,path,argv,arch_machine(),map_guest_path);
-  if(rc<0 && errno==ENOENT && path && g_applet_names && g_guest_elf &&
+  if (rc < 0 && (errno == ENOEXEC || errno == ENOENT) && path) {
+    int shebang = exec_builtin_shell_shebang(&scratch->plan, path, argv);
+    if (shebang > 0) rc = 0;
+  }
+  if (getenv("EOM_DEBUG_EXEC") && rc < 0)
+    fprintf(stderr, "[EXECDBG] reject path=%s errno=%d\n",
+            path ? path : "(null)", errno);
+  int host_macho = 0;
+  if (rc < 0 && errno == ENOEXEC && path && !g_chroot_dir &&
+      !eom_bind_count()) {
+    char mapped[EOM_EXEC_PATH], magic[4];
+    const char *host = map_guest_path(path, mapped, sizeof(mapped));
+    int fd = host ? open(host, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd >= 0) {
+      ssize_t n = read(fd, magic, sizeof(magic));
+      close(fd);
+      /* A host Mach-O executable is not a Linux guest executable. In the
+       * no-root mode, resolve its basename through this BusyBox's applets. */
+      host_macho = n == 4 &&
+          (!memcmp(magic, "\xcf\xfa\xed\xfe", 4) ||
+           !memcmp(magic, "\xfe\xed\xfa\xcf", 4) ||
+           !memcmp(magic, "\xca\xfe\xba\xbe", 4) ||
+           !memcmp(magic, "\xbe\xba\xfe\xca", 4));
+    }
+  }
+  if(rc<0 && (errno==ENOENT || host_macho) && path &&
+     g_applet_names && g_guest_elf &&
      !g_chroot_dir && !eom_bind_count()){
-    /* Preserve standalone BusyBox applets only when the named ELF does
-     * not exist; never override a real executable in a Linux rootfs. */
+    /* Never override a real guest executable or a root/bind filesystem. */
     const char *app=strrchr(path,'/'); app=app?app+1:path;
     const char *name=g_applet_names;
     for(int k=0;k<400 && name<g_applet_names_end;k++){
@@ -2269,6 +2468,23 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
       if(!end)break;
       if(!strcmp(name,app)){
         rc=eom_exec_prepare(&scratch->plan,g_guest_elf,argv,arch_machine(),map_guest_path);
+        if (rc < 0 && errno == EACCES) {
+          /* The loader can run an ELF passed as its input even when that
+           * file lacks executable mode. Re-entering its already-loaded
+           * BusyBox image for an applet must not require host X_OK. */
+          scratch->plan.target=g_guest_elf;
+          scratch->plan.argc=0;
+          scratch->plan.argv[scratch->plan.argc++]=app;
+          for(size_t i=argv?1:0;argv&&argv[i];i++){
+            if(scratch->plan.argc==EOM_EXEC_MAX_ARGS){
+              rc=fail(E2BIG);
+              break;
+            }
+            scratch->plan.argv[scratch->plan.argc++]=argv[i];
+          }
+          if(rc<0&&errno==EACCES)rc=0;
+          scratch->plan.argv[scratch->plan.argc]=NULL;
+        }
         if(!rc)scratch->plan.argv[0]=app;
         break;
       }
@@ -2296,12 +2512,15 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   for(size_t b=0;b<eom_bind_count();b++){
     scratch->args[k++]="--bind";scratch->args[k++]=(char *)eom_bind_spec(b);
   }
-  scratch->args[k++]="--exec";
+  scratch->args[k++]="--exec-argv0";
   scratch->args[k++]=(char *)scratch->plan.target;
   for(size_t a=0;a<scratch->plan.argc;a++)
     scratch->args[k++]=(char *)scratch->plan.argv[a];
   scratch->args[k]=NULL;
   execve(loader,scratch->args,scratch->env);
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] reexec failed path=%s target=%s errno=%d\n",
+            path ? path : "(null)", scratch->plan.target, errno);
 done:
   {int saved=errno;munmap(scratch,sizeof(*scratch));errno=saved;}
   return RET(-1);
@@ -2441,6 +2660,7 @@ static void *thread_starter(void *arg) {
 long hook_clone(unsigned long flags, void *stack, int *ptid,
                 unsigned long tls, int *ctid, unsigned long unused_x5,
                 unsigned long resume_pc, void *frame) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n",
             flags, stack, (void *)ptid, tls, (void *)ctid);
@@ -2496,7 +2716,6 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
     pthread_mutex_unlock(&t->gate);
     return child_tid;
   }
-  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] clone fork flags=%#lx stack=%p\n", flags, stack);
   pid_t p = eom_guest_fork();
@@ -2537,12 +2756,6 @@ static int lin_domain_to_mac(int d) { return d == 10 ? AF_INET6 : d; }
 
 long hook_socket(int domain, int type, int protocol) {
   if (domain == 16 /* AF_NETLINK */) {
-    /* udhcpc6: sem netlink/PACKET utilizavel no host ela crasharia o loader
-     * na entrega de SIGTERM durante o recvfrom (signal frame aninhado sobre
-     * o frame do trampoline -> sigreturn invalido). Falha graciosa com
-     * EPERM, como o udhcpc (v4) ja faz no socket raw. Nao afeta ip/ping6. */
-    if (lfs_guest_is_applet("udhcpc6"))
-      return fail(1); /* EPERM */
     int fd = nl_socket();
     if (elf_debug()) fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
     return fd < 0 ? fail(97) : fd;
@@ -3043,6 +3256,7 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
    * O mapeamento vem antes do lfs para que opendir/chdir vejam o mesmo
    * conjunto de arquivos. */
   char mapped[EOM_PATH_CAP];
+  char proc_relative_path[EOM_PATH_CAP] = {0};
   if (!path) return fail(14);
   int was_proc = path && (strcmp(path, "/proc") == 0 ||
                           strncmp(path, "/proc/", 6) == 0);
@@ -3068,15 +3282,35 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
       }
       if (!strncmp(hd, root, rootlen)) {
         char guest[1200];
-        snprintf(guest, sizeof(guest), "/proc%s/%s", hd + rootlen, path);
+        if (!strcmp(path, "."))
+          snprintf(guest, sizeof(guest), "/proc%s", hd + rootlen);
+        else
+          snprintf(guest, sizeof(guest), "/proc%s/%s", hd + rootlen, path);
+        if (!strncmp(guest, "/proc/sys/", 10) &&
+            !strchr(guest + 10, '/') && strchr(guest + 10, '.')) {
+          for (char *q = guest + 10; *q; q++)
+            if (*q == '.') *q = '/';
+        }
+        if (elf_debug())
+          fprintf(stderr, "[PROC] relative open hd=%s root=%s guest=%s\n",
+                  hd, root, guest);
         proc_refresh(guest);
+        snprintf(proc_relative_path, sizeof(proc_relative_path), "%s%s",
+                 g_proc_root, guest + 5);
+      } else if (elf_debug()) {
+        fprintf(stderr, "[PROC] relative open outside proc hd=%s root=%s\n",
+                hd, root);
       }
     }
   }
   /* Virtual files see the original guest name. */
-  if (!was_proc) {
+  if (!was_proc && !proc_relative_path[0]) {
     int vfd = lfs_open(path, flags);
     if (vfd >= 0) return vfd;
+  }
+  if (proc_relative_path[0]) {
+    int mflags = linux_to_mac_open_flags(flags);
+    return RET(openat(AT_FDCWD, proc_relative_path, mflags, (mode_t)mode));
   }
   const char *original = path;
   /* /proc/self/exe e um "magic link" no Linux: abrir com O_NOFOLLOW
@@ -3681,6 +3915,9 @@ long hook_linkat(int olddir, const char *oldpath, int newdir,
 }
 long hook_fchmod(int fd, int mode) { return RET(fchmod(fd, (mode_t)mode)); }
 long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  /* Linux AArch64 fchmodat is a three-argument syscall; x3 is unspecified. */
+  flags = 0;
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
   if (!path) return RET(-1);
@@ -3987,9 +4224,11 @@ static int elf_debug(void) {
 
 /* Destructive VM operations may touch only registered guest memory. */
 long hook_munmap_g(void *addr, size_t len) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   return RET(eom_vm_unmap(addr, len));
 }
 long hook_mprotect_g(void *addr, size_t len, int prot) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   return RET(eom_vm_protect(addr, len, prot));
 }
 
@@ -4173,6 +4412,7 @@ static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len,
 
 void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off) {
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_MMAP"))
     fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
             addr, len, prot, flags, fd, (unsigned long long)off);
@@ -4326,6 +4566,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
     }
   }
   void *r = eom_vm_map(addr, len, prot, mf, linux_anon ? -1 : fd, off, noreplace);
+  if (r != MAP_FAILED)
+    eom_record_guest_map(r, len);
   if (getenv("EOM_DEBUG_MMAP") && r == MAP_FAILED)
     fprintf(stderr, "[MMAP] FAIL addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx errno=%d\n",
             addr, len, prot, flags, fd, (unsigned long long)off, errno);

@@ -123,7 +123,9 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
   }
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
   uintptr_t origin = anchor & ~(uintptr_t)(page - 1);
-  for (unsigned t = 1; t <= 25; t++) {
+  /* Match the 120 MiB pool window. AArch64 B has a +/-128 MiB range,
+   * so retain headroom while searching most of the available branch range. */
+  for (unsigned t = 1; t <= 30; t++) {
     uintptr_t delta = (uintptr_t)t * JIT_REGION_SIZE;
     for (int dir = 0; dir < 2; dir++) {
       if ((!dir && origin > UINTPTR_MAX - delta) ||
@@ -134,7 +136,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       if (p != MAP_FAILED) {
         uintptr_t addr = (uintptr_t)p;
         uintptr_t dist = addr > anchor ? addr - anchor : anchor - addr;
-        if (dist < 0x6400000) {
+        if (dist < 0x7800000) {
           *plain = 0; jit_total_bytes += size; return p;
         }
         munmap(p, size);
@@ -496,9 +498,12 @@ void *get_syscall_function(int nr) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] dispatch pid=%d nr=%d\n", getpid(), nr);
   if (getenv("ELFONMAC_DEBUG")) {
+    uintptr_t tp = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
     void *fr = eom_cur_frame();
     uint64_t cs = fr ? (uint64_t)*(void **)((char *)fr + 496) - 4 : 0;
-    fprintf(stderr, "[DBG] syscall %d @ %p gv=0x%llx\n", nr, (void *)cs,
+    fprintf(stderr, "[DBG] syscall %d tp=%#llx @ %p gv=0x%llx\n", nr,
+            (unsigned long long)tp, (void *)cs,
             (unsigned long long)(cs - (uint64_t)guest_bias()));
   }
   switch (nr) {
@@ -903,7 +908,7 @@ static int near_pool_n = -1;
 static int near_pool_get(uintptr_t site, size_t need, int *plain) {
   for (int i = 0; i <= near_pool_n; i++) {
     int64_t d = (int64_t)site - (int64_t)(uintptr_t)near_pool[i].region;
-    if (d > -0x7000000 && d < 0x7000000 &&
+    if (d > -0x7800000 && d < 0x7800000 &&
         near_pool[i].size - near_pool[i].used >= need) {
       *plain = near_pool[i].plain;
       return i;
@@ -954,7 +959,7 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     uintptr_t site = (uintptr_t)p, next = (uintptr_t)jit_region + jit_region_used;
     uintptr_t distance = site > next ? site - next : next - site;
     size_t needed = (size_t)(trampoline_undefined_syscall_end - trampoline_undefined_syscall) + 16;
-    if (distance >= 0x7000000 || needed > jit_region_size - jit_region_used) {
+    if (distance >= 0x7800000 || needed > jit_region_size - jit_region_used) {
       int plain = 0;
       int idx = near_pool_get(site, needed, &plain);
       if (idx < 0) {

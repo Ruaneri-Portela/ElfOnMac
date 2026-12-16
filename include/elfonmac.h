@@ -116,6 +116,8 @@ uint64_t hook_syscall_dispatch(uint64_t x0, uint64_t x1, uint64_t x2,
 
 /* --- Linux -> macOS syscall translation layer --- */
 long hook_syscall_enosys(void);
+uintptr_t eom_host_tls_enter(void);
+void eom_host_tls_leave(uintptr_t guest_tp);
 long hook_personality(unsigned long persona);
 long hook_ioprio_get(int which, int who);
 long hook_ioprio_set(int which, int who, int priority);

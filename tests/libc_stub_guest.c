@@ -1,7 +1,10 @@
 /* Dynamic Linux executable; link against a symbol-only fake libc.
  * The native runner receives only the executable, not a Linux runtime. */
+#include <stdarg.h>
+typedef unsigned long size_t;
 extern int puts(const char *);
 extern int printf(const char *, ...);
+extern int __vsnprintf_chk(char *,size_t,int,size_t,const char *,va_list);
 extern void *malloc(unsigned long);
 extern void free(void *);
 extern void *memcpy(void *, const void *, unsigned long);
@@ -27,6 +30,11 @@ extern int getentropy(void *,unsigned long);
 static int initialized;
 __attribute__((constructor)) static void init(void) { initialized=42; }
 __attribute__((destructor)) static void fini(void) { puts("fini"); }
+static int checked_format(char *dst,size_t cap,const char *fmt,...) {
+  va_list ap;va_start(ap,fmt);
+  int n=__vsnprintf_chk(dst,cap,0,cap,fmt,ap);
+  va_end(ap);return n;
+}
 int main(int argc, char **argv) {
   if (initialized!=42 || argc<1) return 11;
   char *p=malloc(32);
@@ -34,6 +42,14 @@ int main(int argc, char **argv) {
   memcpy(p,"stub-ok",8);
   if(strlen(p)!=7 || strcmp(p,"stub-ok"))return 13;
   printf("%s %d\n",p,initialized);
+#if defined(__aarch64__)
+  {
+    char formatted[64];
+    int n=checked_format(formatted,sizeof(formatted),"%s:%d:%08x",
+                         "fmt",42,0xabc);
+    if(n!=15 || strcmp(formatted,"fmt:42:00000abc"))return 18;
+  }
+#endif
   free(p);
   char small[8], token[]="a::b", *save=0;
   if(strlcpy(small,"abc",sizeof(small))!=3||strlcat(small,"DEF",sizeof(small))!=6)return 21;

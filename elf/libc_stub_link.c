@@ -24,6 +24,9 @@ typedef struct {
 static int range(uint64_t a, uint64_t n, uint64_t limit) {
   return a <= limit && n <= limit-a;
 }
+static uint64_t unbias_dynamic(uint64_t value,uint64_t lo,uint64_t bias) {
+  return value>=lo+bias ? value-bias : value;
+}
 static void *ptr(const image_t *im,uint64_t va,uint64_t n,unsigned flags) {
   if (va<im->lo || !range(va-im->lo,n,im->hi-im->lo)) return NULL;
   for(unsigned i=0;i<im->eh->e_phnum;i++){
@@ -54,6 +57,7 @@ static int libc_name(const char *s) {
   const char *slash = strrchr(s, '/');
   if (slash) s = slash + 1;
   return !strcmp(s,"libc.so") || !strcmp(s,"libc.so.6") ||
+         !strcmp(s,"libm.so") || !strcmp(s,"libm.so.6") ||
          !strcmp(s,"linux.so") || !strncmp(s,"libc.musl-",10) ||
          !strncmp(s,"ld-linux",8) || !strncmp(s,"ld-musl",7);
 }
@@ -210,6 +214,27 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
     Elf64_Rela r;memcpy(&r,table+off,sizeof(r));
     uint32_t type=ELF64_R_TYPE(r.r_info);
     if(!type)continue;
+    if(arm&&type==R_AARCH64_COPY){
+      uint64_t idx=ELF64_R_SYM(r.r_info);
+      if(!str||d->syment!=sizeof(Elf64_Sym)||
+         idx>(UINT64_MAX-d->sym)/sizeof(Elf64_Sym))return -1;
+      const void *sp=ptr(im,d->sym+idx*sizeof(Elf64_Sym),
+                         sizeof(Elf64_Sym),PF_R);
+      if(!sp)return -1;
+      Elf64_Sym sym;memcpy(&sym,sp,sizeof(sym));
+      if(sym.st_name>=d->strsz||
+         !memchr(str+sym.st_name,0,d->strsz-sym.st_name))return -1;
+      const char *name=str+sym.st_name;
+      uint64_t source=eom_libc_resolve(name);
+      void *dst=ptr(im,r.r_offset,sym.st_size,PF_W);
+      if(!dst||!sym.st_size||!source){
+        fprintf(stderr,"[-] libc stub: unsupported COPY relocation symbol %s\n",
+                name);
+        return -1;
+      }
+      memcpy(dst,(const void *)(uintptr_t)source,sym.st_size);
+      continue;
+    }
     void *slot=ptr(im,r.r_offset,8,PF_W);
     if(!slot)return -1;
     uint64_t value=0;
@@ -250,18 +275,22 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
   image_t im={.eh=header,.base=base,.lo=lo,.hi=hi};
   if(phdrs(fd,im.eh,&im.ph))return -1;
   int rc=-1;
+  const char *failure="unsupported ELF dynamic metadata";
   dynamic_t d={.syment=sizeof(Elf64_Sym),.relaent=sizeof(Elf64_Rela),.relrent=8};
   const uint8_t *dyn=NULL;uint64_t dynsz=0;
   for(unsigned i=0;i<im.eh->e_phnum;i++){
     Elf64_Phdr *p=&im.ph[i];
     if(p->p_type==PT_TLS && p->p_memsz){fprintf(stderr,"[-] libc stub: ELF TLS is not supported\n");goto done;}
     if(p->p_type==PT_DYNAMIC){
-      if(dyn||p->p_memsz%sizeof(Elf64_Dyn))goto done;
+      if(dyn||p->p_memsz%sizeof(Elf64_Dyn)){
+        failure="invalid or duplicate PT_DYNAMIC";
+        goto done;
+      }
       dyn=ptr(&im,p->p_vaddr,p->p_memsz,PF_R);dynsz=p->p_memsz;
-      if(!dyn)goto done;
+      if(!dyn){failure="PT_DYNAMIC is outside readable PT_LOAD";goto done;}
     }
   }
-  if(!dyn)goto done;
+  if(!dyn){failure="missing PT_DYNAMIC";goto done;}
   int terminated=0;
   for(uint64_t off=0;off<dynsz;off+=sizeof(Elf64_Dyn)){
     Elf64_Dyn e;memcpy(&e,dyn+off,sizeof(e));uint64_t v=e.d_un.d_val;
@@ -281,15 +310,37 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
       if(v)d.unsupported=1;break;
     }
   }
+  /* The main loader's ET_EXEC pointer fixup may already have biased pointer
+   * values stored in the writable PT_DYNAMIC table. Convert those entries
+   * back to ELF virtual addresses before passing them through ptr(). */
+  uint64_t map_bias=(uintptr_t)base-im.lo;
+  d.sym=unbias_dynamic(d.sym,im.lo,map_bias);
+  d.str=unbias_dynamic(d.str,im.lo,map_bias);
+  d.rela=unbias_dynamic(d.rela,im.lo,map_bias);
+  d.plt=unbias_dynamic(d.plt,im.lo,map_bias);
+  d.init=unbias_dynamic(d.init,im.lo,map_bias);
+  d.ia=unbias_dynamic(d.ia,im.lo,map_bias);
+  d.fini=unbias_dynamic(d.fini,im.lo,map_bias);
+  d.fa=unbias_dynamic(d.fa,im.lo,map_bias);
+  d.relr=unbias_dynamic(d.relr,im.lo,map_bias);
   if(!terminated||d.unsupported||d.relaent!=sizeof(Elf64_Rela)||
-     (d.pltsz&&d.pltrel!=DT_RELA))goto done;
+     (d.pltsz&&d.pltrel!=DT_RELA)){
+    failure="unsupported or unterminated dynamic table";
+    goto done;
+  }
   const char *str=ptr(&im,d.str,d.strsz,PF_R);
   for(uint64_t off=0;off<dynsz;off+=sizeof(Elf64_Dyn)){
     Elf64_Dyn e;memcpy(&e,dyn+off,sizeof(e));
     if(e.d_tag==DT_NULL)break;
     if(e.d_tag!=DT_NEEDED)continue;
     uint64_t k=e.d_un.d_val;
-    if(!str||k>=d.strsz||!memchr(str+k,0,d.strsz-k))goto done;
+    if(!str||k>=d.strsz||!memchr(str+k,0,d.strsz-k)){
+      fprintf(stderr,"[-] libc stub: bad DT_NEEDED string table=%p va=%#llx size=%#llx offset=%#llx\n",
+              (const void *)str,(unsigned long long)d.str,
+              (unsigned long long)d.strsz,(unsigned long long)k);
+      failure="invalid DT_STRTAB/DT_NEEDED";
+      goto done;
+    }
     const char *name=str+k;
     if(libc_name(name))continue;
     if(im.eh->e_machine==EM_X86_64 && !strchr(name,'/')){
@@ -297,31 +348,45 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
       char path[EOM_PATH_CAP];
       if(snprintf(path,sizeof(path),"%s/%s",dir,name)<(int)sizeof(path)&&!elf_dyn_load(path))continue;
     }
-    fprintf(stderr,"[-] libc stub: unsupported dependency %s\n",name);goto done;
+    fprintf(stderr,"[-] libc stub: unsupported dependency %s\n",name);
+    failure="unsupported dependency";
+    goto done;
   }
   if(d.relrsz&&(!d.relr||d.relrent!=8||
      eom_relr_apply(ptr(&im,d.relr,d.relrsz,PF_R),d.relrsz,d.relr,
-                     (uintptr_t)base-lo,stub_relr_slot,&im)))goto done;
-  if(relocs(&im,&d,d.rela,d.relasz)||relocs(&im,&d,d.plt,d.pltsz))goto done;
+                     (uintptr_t)base-lo,stub_relr_slot,&im))){
+    failure="unsupported or invalid RELR relocations";
+    goto done;
+  }
+  if(relocs(&im,&d,d.rela,d.relasz)||relocs(&im,&d,d.plt,d.pltsz)){
+    failure="unsupported symbol or relocation";
+    goto done;
+  }
   uint64_t init=d.init?(uintptr_t)ptr(&im,d.init,1,PF_X):0;
   uint64_t fini=d.fini?(uintptr_t)ptr(&im,d.fini,1,PF_X):0;
   uint64_t ia=d.iasz?(uintptr_t)ptr(&im,d.ia,d.iasz,PF_R):0;
   uint64_t fa=d.fasz?(uintptr_t)ptr(&im,d.fa,d.fasz,PF_R):0;
   if((d.init&&!init)||(d.fini&&!fini)||(d.iasz&&!ia)||(d.fasz&&!fa)||
-     (d.iasz%8)||(d.fasz%8))goto done;
+     (d.iasz%8)||(d.fasz%8)){
+    failure="invalid init/fini array";
+    goto done;
+  }
   /* Array entries must refer to executable guest code after relocation. */
   uint64_t bias=(uintptr_t)base-lo;
   for(unsigned t=0;t<2;t++){
     uint64_t array=t?fa:ia,count=(t?d.fasz:d.iasz)/8;
     for(uint64_t i=0;i<count;i++){
       uint64_t addr;memcpy(&addr,(void *)(uintptr_t)(array+i*8),8);
-      if(addr && !ptr(&im,addr-bias,1,PF_X))goto done;
+      if(addr && !ptr(&im,addr-bias,1,PF_X)){
+        failure="init/fini array entry is not executable";
+        goto done;
+      }
     }
   }
   eom_libc_set_startup(init,ia,d.iasz/8,fini,fa,d.fasz/8);
   rc=0;
 done:
   free(im.ph);
-  if(rc)fprintf(stderr,"[-] libc stub: cannot link this ELF; install its Linux runtime or use a supported subset\n");
+  if(rc)fprintf(stderr,"[-] libc stub: cannot link this ELF (%s); install its Linux runtime or use a supported subset\n",failure);
   return rc;
 }

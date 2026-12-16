@@ -37,12 +37,28 @@ int main(void) {
   assert(!eom_path_map(root, NULL, -100, "/to-mount", 0, out, sizeof(out)) && !strcmp(out, link));
   assert(!eom_path_map(root, NULL, -100, "/mnt2", 1, out, sizeof(out)) && strcmp(out, src));
   assert(!eom_path_reverse(root, NULL, nested, out, sizeof(out)) && !strcmp(out, "/mnt/deep"));
+#ifdef __APPLE__
+  assert(!eom_path_reverse(NULL, NULL, base, out, sizeof(out)) &&
+         !strcmp(out, temp));
+#endif
+  char probe[EOM_PATH_CAP];
+  snprintf(probe, sizeof(probe), "%s/probe", src);
+  FILE *fixture = fopen(probe, "w");
+  assert(fixture);
+  fputs("bind-data\n", fixture);
+  fclose(fixture);
+  snprintf(spec, sizeof(spec), "%s:/mnt/eom-paths-bind", src);
+  assert(!eom_bind_add(spec));
+  assert(!eom_path_map(NULL, NULL, -100, "/mnt/eom-paths-bind/probe", 1,
+                       out, sizeof(out)));
+  assert(!strcmp(out, probe));
   int fd = open(src, O_RDONLY);
   assert(fd >= 0);
   assert(!eom_path_map(root, NULL, fd, "..", 1, out, sizeof(out)) && !strcmp(out, root));
   close(fd);
   assert(eom_path_map(root, NULL, -100, "/mnt/child", 1, out, 2) == -1 && errno == ENAMETOOLONG);
-  unlink(link); rmdir(mount); rmdir(root); rmdir(src); rmdir(nested); rmdir(base); free(base);
+  unlink(probe); unlink(link); rmdir(mount); rmdir(root); rmdir(src);
+  rmdir(nested); rmdir(base); free(base);
   puts("guest path and bind regression tests passed");
   return 0;
 }

@@ -57,6 +57,21 @@ static int crash_read(uint64_t address, void *out, size_t size) {
                                (mach_vm_address_t)(uintptr_t)out,
                                &copied) == KERN_SUCCESS && copied == size;
 }
+static int crash_address_mapped(uint64_t address) {
+  mach_vm_address_t region = (mach_vm_address_t)address;
+  mach_vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_port_t object = MACH_PORT_NULL;
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  kern_return_t kr = mach_vm_region(
+      mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+      (vm_region_info_t)&info, &count, &object);
+  if (object != MACH_PORT_NULL)
+    mach_port_deallocate(mach_task_self(), object);
+  return kr == KERN_SUCCESS && region <= address &&
+         address - region < size &&
+         (info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE));
+}
 #endif
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
@@ -164,9 +179,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                 (fault_ins & 0x3b200c00u) == 0x38200800u ||
                 (fault_ins & 0x3a000000u) == 0x28000000u ||
                 (fault_ins & 0x0f000000u) == 0x0c000000u;
+            /* TLS structures may be addressed through a derived base such
+             * as TP-0xc8 (in addition to the errno TP-0xa4 pattern). */
             if (rn < 29 && base < 0x10000 &&
                 memory_ins &&
-                (delta == 0 || delta == -0xa4 || delta == -104) &&
+                delta >= -0x400 && delta <= 0x100 &&
                 distance <= 0x1000) {
               fixed = (int)rn;
               nv = (uint64_t)((int64_t)good + delta);
@@ -232,9 +249,30 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                       (unsigned long long)nv, derived,
                       (unsigned long long)(derived >= 0 ? regs[derived] : 0),
                       (unsigned long long)derived_nv);
+            uint64_t old_value = regs[fixed];
             regs[fixed] = nv;
             if (derived >= 0)
               regs[derived] = derived_nv;
+            /* Some loader routines spill an errno/TLS pointer before a
+             * syscall and reload it after the hook returns. Repair that
+             * exact stack slot too, or the next access reuses the stale TP. */
+            uint64_t sp = uc->uc_mcontext->__ss.__sp;
+            for (int k = 1; k <= 16 && pc >= (uint64_t)(4 * k); k++) {
+              uint32_t prev = 0;
+              if (!crash_read(pc - (uint64_t)(4 * k), &prev, sizeof(prev)))
+                continue;
+              if ((prev & 0xFFC003E0u) != 0xF90003E0u ||
+                  (prev & 31) != (unsigned)fixed)
+                continue;
+              uint64_t slot =
+                  sp + (uint64_t)((prev >> 10) & 0xfff) * sizeof(uint64_t);
+              uint64_t spilled = 0;
+              if (slot >= sp && slot - sp < 0x1000 &&
+                  crash_read(slot, &spilled, sizeof(spilled)) &&
+                  spilled == old_value)
+                memcpy((void *)(uintptr_t)slot, &nv, sizeof(nv));
+              break;
+            }
             if (cur < 0x10000)
               __asm__ volatile("msr tpidr_el0, %0" ::"r"(good) : "memory");
             return;
@@ -277,6 +315,12 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             if (regs[i] >= far - 0x1000 && regs[i] <= far + 0x1000) {
               uint64_t old = regs[i];
               uint64_t biased = (uint64_t)((int64_t)regs[i] + b);
+              /* A raw VA can fall inside the image's reserved span but in a
+               * PROT_NONE PT_LOAD gap. Retrying with that biased pointer just
+               * loops on SIGBUS and can turn an invalid guest pointer into a
+               * misleading recovered access. */
+              if (!crash_address_mapped(biased))
+                continue;
               /* Sticky fix: if the faulting base register was just loaded
                * from a GOT/.data slot (ldr xRt,[xRn,#imm] within the last
                * 8 instructions) and that slot still holds the raw VA,
@@ -416,11 +460,16 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)(pc - (uint64_t)b), (unsigned long long)lr,
             (unsigned long long)(lr - (uint64_t)b), (unsigned long long)sp,
             (unsigned long long)far);
-    fprintf(stderr, "[CRASH] x16=0x%llx x17=0x%llx x0=0x%llx x8=0x%llx\n",
-            (unsigned long long)uc->uc_mcontext->__ss.__x[16],
-            (unsigned long long)uc->uc_mcontext->__ss.__x[17],
+    fprintf(stderr,
+            "[CRASH] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx "
+            "x8=0x%llx x16=0x%llx x17=0x%llx\n",
             (unsigned long long)uc->uc_mcontext->__ss.__x[0],
-            (unsigned long long)uc->uc_mcontext->__ss.__x[8]);
+            (unsigned long long)uc->uc_mcontext->__ss.__x[1],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[2],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[3],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[8],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[16],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[17]);
     fprintf(stderr,
             "[CRASH] x19=0x%llx x20=0x%llx x21=0x%llx x29=0x%llx x30=0x%llx\n",
             (unsigned long long)uc->uc_mcontext->__ss.__x[19],
@@ -973,6 +1022,7 @@ int main(int argc, const char **argv) {
   }
   /* Parse repeatable root and bind options before the guest arguments. */
   int exec_mode = 0;
+  int exec_argv0 = 0;
   while (argc > 1) {
     const char *opt = argv[1];
     if (!strcmp(opt, "--")) { argv++; argc--; break; }
@@ -1002,9 +1052,10 @@ int main(int argc, const char **argv) {
     } else if (!strcmp(opt, "--libc-stub") || !strcmp(opt, "--no-libc-stub")) {
       setenv("ELFONMAC_LIBC_STUB", !strcmp(opt, "--libc-stub") ? "1" : "0", 1);
       argv++; argc--;
-    } else if (!strcmp(opt, "--exec")) {
+    } else if (!strcmp(opt, "--exec") || !strcmp(opt, "--exec-argv0")) {
       if (argc < 4) return 1;
       exec_mode = 1;
+      exec_argv0 = !strcmp(opt, "--exec-argv0");
       g_guest_elf = argv[2];
       argv += 2; argc -= 2;
       break;
@@ -1785,10 +1836,6 @@ int main(int argc, const char **argv) {
                 break;
               }
             }
-            if (!have) {
-              slot = tgt;
-              have = 1; /* base de objeto referenciada */
-            }
           }
           if (!have)
             continue;
@@ -2122,8 +2169,18 @@ int main(int argc, const char **argv) {
     if (storage == MAP_FAILED)
       storage = mmap(NULL, EOM_LIBC_CODE_SIZE, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (storage == MAP_FAILED || eom_libc_prepare(storage, EOM_LIBC_CODE_SIZE) ||
-        eom_libc_relocate(fd, &eh, base, lo, hi)) {
+    if (storage == MAP_FAILED) {
+      fprintf(stderr, "[-] libc stub: cannot allocate trampoline storage: %s\n",
+              strerror(errno));
+      fprintf(stderr, "[-] libc stub fallback failed\n");
+      return 1;
+    }
+    if (eom_libc_prepare(storage, EOM_LIBC_CODE_SIZE)) {
+      fprintf(stderr, "[-] libc stub: trampoline initialization failed\n");
+      fprintf(stderr, "[-] libc stub fallback failed\n");
+      return 1;
+    }
+    if (eom_libc_relocate(fd, &eh, base, lo, hi)) {
       fprintf(stderr, "[-] libc stub fallback failed\n");
       return 1;
     }
@@ -2277,6 +2334,28 @@ int main(int argc, const char **argv) {
   }
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
+  const char **exec_guest_argv = NULL;
+  if (exec_mode) {
+    const char *target_base = strrchr(g_guest_elf, '/');
+    target_base = target_base ? target_base + 1 : g_guest_elf;
+    const char *argv0_base = argc > 1 ? strrchr(argv[1], '/') : NULL;
+    argv0_base = argv0_base ? argv0_base + 1 : (argc > 1 ? argv[1] : NULL);
+    if (exec_argv0 || (argv0_base && !strcmp(argv0_base, target_base))) {
+      /* execve reentry carries the caller's argv[0] after the target path. */
+      guest_argv = argv + 1;
+      guest_argc = argc - 1;
+    } else {
+      /* CLI --exec takes the guest arguments, not an explicit argv[0]. */
+      exec_guest_argv = calloc((size_t)argc, sizeof(*exec_guest_argv));
+      if (!exec_guest_argv)
+        die("alloc exec argv");
+      exec_guest_argv[0] = g_guest_elf;
+      for (int i = 1; i < argc; i++)
+        exec_guest_argv[i] = argv[i];
+      guest_argv = exec_guest_argv;
+      guest_argc = argc;
+    }
+  }
   if (getenv("EOM_DEBUG_EXEC")) {
     fprintf(stderr, "[EXECDBG] loader exec_mode guest_argc=%d\n", guest_argc);
     for (int k = 0; k < guest_argc; k++)
@@ -2403,6 +2482,19 @@ int main(int argc, const char **argv) {
 #undef AX
     g_guest_auxv = auxv;
   }
+  lfs_set_context(g_guest_elf ? g_guest_elf : argv[1], guest_argv,
+                  guest_argc, (uint64_t)base, (uint64_t)(hi - lo));
+  if (lfs_guest_is_applet("udhcpc6")) {
+    int wants_help = 0;
+    for (int i = 1; i < guest_argc; i++)
+      if (!strcmp(guest_argv[i], "--help") || !strcmp(guest_argv[i], "-h"))
+        wants_help = 1;
+    if (!wants_help) {
+      fprintf(stderr, "udhcpc6: Operation not permitted (DHCPv6 sockets are unavailable)\n");
+      close(fd);
+      return 1;
+    }
+  }
   close(fd);
 
   /* Give the guest an independent stack; never reuse the host C stack. */
@@ -2423,8 +2515,6 @@ int main(int argc, const char **argv) {
   __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_guest_tp) : "memory");
 #endif
 
-  lfs_set_context(g_guest_elf ? g_guest_elf : argv[1], guest_argv, guest_argc, (uint64_t)base,
-                  (uint64_t)(hi - lo));
   arch_set_auxv((uint64_t)base + eh.e_phoff, eh.e_phentsize, eh.e_phnum,
                 (uint64_t)base + (eh.e_entry - lo));
   void *entry = has_interp ? (void *)interp_entry

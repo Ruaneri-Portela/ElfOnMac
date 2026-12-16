@@ -49,7 +49,18 @@ python3 scripts/supervise.py --wall-seconds 120 --rss-mib 1536 -- \
   --bind "$HOME/elfonmac-share:/mnt/shared" /bin/busybox sh
 ```
 
-Prepare um rootfs Linux da arquitetura correta e crie antes o diretório de origem e o diretório pai no convidado. Binds dão acesso direto de leitura e escrita ao host por tradução de caminhos; não são montagens do kernel nem isolamento. Use uma pasta temporária dedicada, sem dados sensíveis.
+Prepare um rootfs Linux da arquitetura correta. Com `--root`, crie antes
+o diretório de origem e o diretório pai convidado. Sem raiz, caminhos abaixo
+do destino do bind são traduzidos mesmo quando os ancestrais do ponto de
+montagem não existem no host. Binds dão acesso direto de leitura e escrita
+ao host por tradução de caminhos; não são montagens do kernel nem isolamento.
+Use uma pasta temporária dedicada, sem dados sensíveis.
+
+Execute `python3 tests/virtual_fs_guest_smoke.py build/ElfOnMac assets/busybox.elf`
+e `python3 tests/bind_no_root_smoke.py build/ElfOnMac assets/busybox.elf`
+para testar filesystem virtual traduzido e binds sem raiz convidada.
+`python3 tests/lzo_guest_roundtrip.py build/ElfOnMac assets/busybox.elf`
+verifica compressão/descompressão LZO no BusyBox.
 
 A ausência do interpretador Linux ou da libc pode acionar o fallback de libc integrado. Use `--libc-stub` para forçá-lo ou `--no-libc-stub` para desativá-lo. A ponte implementa apenas um subconjunto documentado da libc Linux.
 

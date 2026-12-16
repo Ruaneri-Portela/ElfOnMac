@@ -54,7 +54,6 @@ static const char *g_elf_path = "";
 static const char **g_argv = NULL;
 static int g_argc = 0;
 static uint64_t g_img_base, g_img_size;
-static unsigned long g_tick; /* simula avanco de tempo entre amostras */
 
 /* 1 se o applet do convidado (argv[0] ou argv[1] no multicall) e `name`. */
 int lfs_guest_is_applet(const char *name) {
@@ -201,13 +200,14 @@ static int iflist_info(const char *name, uint64_t *ibytes, uint64_t *ipackets,
 }
 
 /* Gera /proc/<pid>/stat real via rusage do host (ticks de 10ms / USER_HZ). */
-static int pid_stat_string(int pid, char *buf, size_t n) {
+static int pid_stat_string(int pid, const char *comm, char *buf, size_t n) {
   struct rusage_info_v4 ri;
   memset(&ri, 0, sizeof(ri));
   int have_ru = proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0;
   int ppid = 1, pgrp = pid;
   char name[32];
-  host_proc_comm(pid, name, sizeof(name));
+  if (comm) snprintf(name, sizeof(name), "%s", comm);
+  else host_proc_comm(pid, name, sizeof(name));
   long long start_ticks = 0;
   {
     struct proc_bsdinfo bi;
@@ -233,7 +233,7 @@ static int pid_stat_string(int pid, char *buf, size_t n) {
     }
   }
   int used = snprintf(buf, n,
-                      "%d (%s) R %d %d 0 -1 0 0 0 0 0 0 0 %lu %lu 0 0 20 "
+                      "%d (%s) R %d %d 0 -1 0 0 0 0 0 0 %lu %lu 0 0 20 "
                       "0 1 0 %lld %lu %lu",
                       pid, name, ppid, pgrp, ut, st, start_ticks, vs, rs);
   if (used < 0 || (size_t)used >= n)
@@ -505,8 +505,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     return 0;
   }
   if (!strcmp(p, "/proc/self/stat")) {
-    snprintf(buf, sizeof(buf), "%d (busybox) S %d %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-             getpid(), getppid(), getpgrp());
+    pid_stat_string(getpid(), "busybox", buf, sizeof(buf));
     *out = strdup(buf);
     *len = strlen(*out);
     return 0;
@@ -759,7 +758,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           *out = strdup(buf); *len = strlen(*out); return 0;
         }
         if (!strcmp(what, "stat")) {
-          pid_stat_string(pid, buf, sizeof(buf));
+          pid_stat_string(pid, NULL, buf, sizeof(buf));
           *out = strdup(buf); *len = strlen(*out); return 0;
         }
         if (!strcmp(what, "statm")) {
@@ -874,15 +873,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           const char *file = strrchr(sub, '/');
           file = file ? file + 1 : sub;
           if (!strcmp(file, "stat")) {
-            g_tick++;
-          unsigned long ut = (unsigned long)((pid * 7 + g_tick * 11) % 1200);
-            unsigned long st = (unsigned long)((pid * 3) % 600);
-            unsigned long vs = 20UL * 1024 * 1024 + (unsigned long)(pid % 4096) * 1024;
-            unsigned long rs = 800 + (unsigned long)(pid % 600);
-            snprintf(buf, sizeof(buf),
-                     "%d (%s) S 1 1 1 0 -1 0 0 0 0 0 %lu %lu 0 0 20 0 0 0 "
-                     "%lu %lu %lu\n",
-                     pid, name, ut, st, (unsigned long)(pid % 1000), vs, rs);
+            pid_stat_string(pid, NULL, buf, sizeof(buf));
             *out = strdup(buf); *len = strlen(*out); return 0;
           }
           if (!strcmp(file, "status")) {

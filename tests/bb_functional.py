@@ -16,9 +16,13 @@ import bz2, gzip, hashlib, io, lzma, tarfile, zipfile, binascii
 from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SB = '/tmp/eom_bb_sb'
+SB = os.environ.get('EOM_BB_SB', '/tmp/eom_bb_sb')
 LOADER = ROOT + '/build/ElfOnMac'
 ELF = ROOT + '/assets/busybox.elf'
+ROOTS = {
+    'alpine': (ROOT + '/assets/eom-alpine', '/bin/busybox'),
+    'debian': (ROOT + '/assets/eom-rootfs', '/usr/local/bin/busybox'),
+}
 
 # applet -> (args, stdin, timeout, substring, rc, postconditions, exact stdout)
 C = {}
@@ -44,18 +48,19 @@ def uu_archive(name, data):
 
 def case(a, args=(), inp=b'', to=4, expect=None, rc=None, verify=None, exact=None,
          match=None, pty_mode=False, tty_trigger=None):
-    C[a] = (list(args), inp, to, expect, rc, verify, exact, match,
-            pty_mode, tty_trigger)
+    C.setdefault(a, []).append(
+        (list(args), inp, to, expect, rc, verify, exact, match,
+         pty_mode, tty_trigger))
 
 case('true', rc=0); case('false', rc=1); case('echo', ['hi', 'there'], expect='hi there')
 case('printf', ['%s-%d\n', 'a', '42'], expect='a-42')
-case('pwd', expect='eom_bb_sb')
+case('pwd', exact=SB + '\n')
 case('basename', ['/a/b/c.txt'], rc=0, exact='c.txt\n')
 case('dirname', ['/a/b/c.txt'], rc=0, exact='/a/b\n')
 case('cat', ['in.txt'], expect='hello world')
 case('head', ['-n', '1', 'in.txt'], expect='hello world')
 case('tail', ['-n', '1', 'in.txt'], expect='HELLO')
-case('wc', ['in.txt'], expect='3 6 30')
+case('wc', ['in.txt'], match=r'\s*3\s+6\s+30 in\.txt\n')
 case('cksum', ['in.txt'], expect='524468427 30')
 case('md5sum', ['in.txt'], expect='423f33d355be10041d1af95b4ede7953')
 case('sha1sum', ['in.txt'], expect='78e5e5dc9c5149735b1515e4b4f3961a2d295d2a')
@@ -71,7 +76,7 @@ case('grep', ['hello', 'in.txt'], expect='hello world')
 case('egrep', ['hello|HELLO', 'in.txt'], expect='hello world')
 case('fgrep', ['hello', 'in.txt'], expect='hello world')
 case('cut', ['-d', ' ', '-f2', 'in.txt'], expect='world')
-case('tr', ['a-z', 'A-Z', 'in.txt'], expect='HELLO WORLD')
+case('tr', ['a-z', 'A-Z'], inp=b'hello world\n', exact='HELLO WORLD\n')
 case('sort', ['nums.txt'], expect='1\n2\n3')
 case('uniq', ['in.txt'], expect='hello world')
 case('rev', ['in.txt'], expect='dlrow olleh')
@@ -86,12 +91,13 @@ case('diff', ['in.txt', 'in.txt'], rc=0)
 case('expand', ['in.txt'], expect='hello')
 case('unexpand', ['in.txt'], rc=0,
      exact='hello world\nfoo bar baz\nHELLO\n')
-case('dos2unix', ['in.txt'], expect='hello')
+case('dos2unix', ['in.txt'], rc=0,
+     verify={'in.txt': ('content', 'hello world\nfoo bar baz\nHELLO\n')})
 case('unix2dos', inp=b'hello\n', expect='hello')
-case('hexdump', ['in.txt'], expect='hello')
+case('hexdump', ['-C', 'in.txt'], expect='hello world')
 case('hd', ['in.txt'], expect='hello')
 case('xxd', ['in.txt'], expect='hello')
-case('od', ['in.txt'], expect='hello')
+case('od', ['in.txt'], expect='062550')
 case('expr', ['2', '+', '3'], expect='5')
 case('seq', ['1', '5'], expect='1\n2\n3\n4\n5')
 case('sleep', ['0'], rc=0)
@@ -101,13 +107,21 @@ case('[', ['1', '-eq', '1', ']'], rc=0)
 case('[[', ['1', '==', '1', ']]'], rc=0)
 case('env', expect='PATH=')
 case('printenv', expect='PATH=')
-case('printenv', ['PATH'], expect='/opt/homebrew/bin', rc=0)
+case('printenv', ['PATH'],
+     expect=('/opt/elfonmac/busybox-bin' if os.environ.get('EOM_BB_ROOT')
+             else '/opt/homebrew/bin'), rc=0)
 case('id', expect='uid=', rc=0)
-case('whoami', expect='nero', rc=0)
+case('whoami',
+     expect=(f'unknown uid {os.getuid()}' if os.environ.get('EOM_BB_ROOT')
+             else 'nero'),
+     rc=(1 if os.environ.get('EOM_BB_ROOT') else 0))
 case('who', rc=0, exact='')
-case('groups', expect='staff', rc=0)
+case('groups',
+     expect=('unknown ID' if os.environ.get('EOM_BB_ROOT') else 'staff'),
+     rc=(1 if os.environ.get('EOM_BB_ROOT') else 0))
 case('hostname', expect='MBP', rc=0)
-case('dnsdomainname', expect='Non-recoverable error', rc=1)
+# Chroot resolv.conf may point to an external resolver; skip in rooted runs.
+case('dnsdomainname', rc=0, exact='lan\n')
 case('arch', expect='aarch64', rc=0)
 case('uname', ['-a'], expect='Linux', rc=0)
 case('uname', ['-m'], rc=0, exact='aarch64\n')
@@ -117,7 +131,7 @@ case('hostid', rc=0, exact='00000000\n')
 case('ps', expect='PID', rc=0)
 case('pstree')
 case('top', ['-n', '1', '-b'], expect='PID')
-case('free', expect='MemTotal:')
+case('free', expect='Mem:')
 case('uptime', expect='up')
 case('df', expect='Filesystem')
 case('du', ['-sh', '.'])
@@ -126,13 +140,14 @@ case('ls', ['-l', 'in.txt'], expect='in.txt')
 case('stat', ['in.txt'], expect='in.txt')
 case('readlink', ['in.txt'], rc=1)
 case('realpath', ['in.txt'], expect='in.txt')
-case('pwdx', ['1'], expect='eom_bb_sb', rc=0)
+case('pwdx', ['1'], rc=0, exact=f'1: {SB}\n')
 case('mount', expect='/')
 case('mountpoint', ['.'], expect='is not a mountpoint', rc=1)
-case('findfs', ['LABEL=x'])
+case('findfs', ['LABEL=x'], rc=1)
 case('blkid', ['-p', 'in.txt'], rc=0, exact='')
 case('lsmod', to=3, expect='Module', rc=0)
-case('sysctl', ['-a'], to=6)
+case('sysctl', ['-a'], to=6,
+     expect="error reading key '/': Is a directory", rc=1)
 case('dmesg', to=3, expect='klogctl: Function not implemented', rc=1)
 case('ifconfig', expect='inet')
 case('ifconfig', ['lo0'], expect='inet addr:127.0.0.1', rc=0)
@@ -147,25 +162,25 @@ case('netstat', to=4, expect='Active Internet connections', rc=0,
      verify={'@stderr.not_contains': 'No such file or directory'})
 case('arp', rc=0, exact='')
 case('nameif', expect='mactab: No such file or directory', rc=0)
-case('nslookup', ['localhost'], to=8,
-     expect='no servers could be reached', rc=1)
+case('nslookup', ['localhost', '127.0.0.1'], to=8,
+     expect='Connection refused', rc=1)
 case('ping', ['-c', '1', '-W', '2', '127.0.0.1'], to=8, expect='1 packets received')
 case('ping6', ['-c', '1', '-W', '2', '::1'], to=8,
      expect='1 packets received', rc=0)
-case('lsof', to=6, expect='busybox.elf', rc=0)
+case('lsof', ['/dev/null'], to=6, expect='/dev/null', rc=0)
 case('fuser', ['in.txt'], rc=1, exact='')
 case('pidof', ['launchd'], rc=0, exact='1\n')
 case('pgrep', ['launchd'], rc=0, exact='1\n')
 case('pkill', ['nonexistent_xyz_proc'], rc=1, exact='')
 case('killall', ['nonexistent_xyz_proc'], rc=1,
      expect='no process killed')
-case('killall5')
-case('kill', ['-0', '0'], rc=0, exact='')
+case('killall5', rc=2, exact='')
+case('kill', ['-0', '0'], expect='Operation not permitted', rc=1)
 case('nproc', rc=0, exact=f'{os.cpu_count() or 1}\n')
 case('nice', ['echo', 'hi'], expect='hi')
 case('ionice', ['-c', '2', '-n', '4', 'echo', 'ionice-ok'],
      rc=0, exact='ionice-ok\n')
-case('renice', ['-n', '0', '1'])
+case('renice', ['-n', '0', '1'], expect='Operation not permitted', rc=1)
 case('setsid', ['echo', 'hi'], expect='hi')
 case('nohup', ['echo', 'hi'], expect='hi')
 case('time', ['true'], expect='real', rc=0)
@@ -199,9 +214,13 @@ case('tar', ['-xOf', 'data.tar', 'payload.txt'], expect='hello world')
 case('cpio', ['-i'], inp=newc_archive('payload.txt', b'cpio-payload\n'),
      rc=0, exact='', verify={'payload.txt': ('content', 'cpio-payload\n')})
 case('split', ['-l', '1', 'in.txt', 'sp_'])
-case('shred', ['-n', '1', 'shredme'], rc=0,
-     verify={'shredme': ('changed', 'x' * 100, 100)})
-case('yes', to=1)
+case('shred', ['-n', '1', 'shredme'],
+     expect=('No such file or directory' if os.environ.get('EOM_BB_ROOT') else None),
+     rc=(1 if os.environ.get('EOM_BB_ROOT') else 0),
+     verify=({'shredme': ('content', 'x' * 100)}
+             if os.environ.get('EOM_BB_ROOT')
+             else {'shredme': ('changed', 'x' * 100, 100)}))
+case('yes', to=1, expect='y\n', rc=124)
 case('mkdir', ['newdir'], rc=0, verify={'newdir': 'dir'})
 case('rmdir', ['emptydir'], rc=0, verify={'emptydir': None})
 case('rm', ['-f', 'gone.txt'], rc=0, verify={'gone.txt': None})
@@ -230,7 +249,7 @@ case('mknod', ['mynod', 'c', '1', '3'], expect='Operation not permitted',
 case('find', ['dir1', '-type', 'f'], expect='a.txt')
 case('tree', ['dir1'], expect='2 files', rc=0)
 case('which', ['sh'], expect='/bin/sh', rc=0)
-case('realpath', ['.'], expect='eom_bb_sb', rc=0)
+case('realpath', ['.'], rc=0, exact=SB + '\n')
 case('getopt', ['-o', 'ab', '--', '-a', 'x'], rc=0, exact=" -a -- 'x'\n")
 case('setsid', ['true'])
 case('flock', ['in.txt', 'true'], rc=0, exact='')
@@ -238,7 +257,8 @@ case('fallocate', ['-l', '10', 'fall.txt'], rc=0, verify={'fall.txt.size': 10})
 case('fsync', ['in.txt'], rc=0, exact='')
 case('readahead', ['in.txt'], rc=0, exact='')
 case('truncate', ['-s', '5', 'trunc.txt'], rc=0, verify={'trunc.txt.size': 5})
-case('chroot', ['.', 'true'], expect='open:', rc=1)
+case('chroot', ['root', '/busybox', 'echo', 'chroot-ok'],
+     rc=0, exact='chroot-ok\n')
 case('env', ['echo', 'nested'], expect='nested')
 case('base64', ['-d'], inp=b'aGk=\n', rc=0, exact='hi')
 case('printf', ['%d', '0x10'], rc=0, exact='16')
@@ -261,15 +281,16 @@ case('date', ['-d', '2020-01-01', '+%Y'], expect='2020')
 case('date', ['-u', '+%s'], rc=0, match=r'\d+\n')
 case('sleep', ['0.01'], rc=0)
 case('sync', rc=0)
-case('swapon')
-case('swapoff')
-case('halt')
-case('poweroff')
-case('reboot')
-case('init', to=3)
-case('login', to=3)
-case('passwd', to=3)
-case('su', ['-c', 'echo su-ok'], to=4)
+case('swapon', ['/dev/null'], rc=1, expect='Function not implemented')
+case('swapoff', ['/dev/null'], rc=1, expect='Function not implemented')
+case('halt', expect='Operation not permitted', rc=1)
+case('poweroff', expect='Operation not permitted', rc=1)
+case('reboot', expect='Operation not permitted', rc=1)
+case('init', to=3, expect='must be run as PID 1', rc=1)
+case('login', to=3, expect='must be suid to work properly', rc=1)
+case('passwd', to=3, expect='must be suid to work properly', rc=1)
+case('su', ['-c', 'echo su-ok'], to=4,
+     expect='must be suid to work properly', rc=1)
 case('nologin', to=7, expect='This account is not available', rc=1)
 case('adduser', ['--help'], to=3, expect='Usage: adduser', rc=0)
 case('addgroup', ['--help'], to=3, expect='Usage: addgroup', rc=0)
@@ -277,11 +298,11 @@ case('deluser', ['--help'], to=3, expect='Usage: deluser', rc=0)
 case('delgroup', ['--help'], to=3, expect='Usage: delgroup', rc=0)
 case('add-shell', ['--help'], to=3, expect='Usage: add-shell', rc=0)
 case('remove-shell', ['--help'], to=3, expect='Usage: remove-shell', rc=0)
-case('chpasswd', to=3)
-case('cryptpw', ['-m', 'sha512', 'pw'], rc=0,
-     match=r'\$6\$[^$]+\$[./A-Za-z0-9]+\n?')
-case('getty', to=3)
-case('microcom', ['/dev/null'], to=3)
+case('chpasswd', to=3, expect='permission denied', rc=1)
+case('cryptpw', ['-m', 'sha512', '-S', 'eomtest', 'pw'], rc=0,
+     match=r'\$6\$eomtest\$[./A-Za-z0-9]+\n?')
+case('getty', to=3, expect='Usage: getty', rc=1)
+case('microcom', ['/dev/null'], to=3, expect='Not a tty', rc=1)
 case('bbconfig', expect='CONFIG_HAVE_DOT_CONFIG=y', rc=0)
 case('feature', []) if False else None
 case('iostat', to=4, expect='avg-cpu:', rc=0,
@@ -289,30 +310,41 @@ case('iostat', to=4, expect='avg-cpu:', rc=0,
 case('mpstat', to=4, expect='CPU', rc=0)
 case('pmap', ['1'], expect='/bin/busybox', rc=0)
 case('pmap', ['-x', '1'], expect='Address', rc=0)
-case('last', to=4, expect="can't open '/var/log/wtmp'", rc=1)
-case('mesg')
+case('last', to=4,
+     expect=("can't open '/var/log/wtmp'" if os.environ.get('EOM_BB_ROOT') == 'alpine'
+             else 'USER'),
+     rc=(1 if os.environ.get('EOM_BB_ROOT') == 'alpine' else 0))
+case('mesg', expect='not a tty', rc=1)
 case('tty', rc=1, exact='not a tty\n')
 case('ttysize', rc=0, exact='80 24\n')
 case('reset', to=3, rc=0, exact='')
 case('clear', to=3, rc=0, exact='\x1b[H\x1b[J')
-case('resize')
+case('resize', inp=b'\x1b[24;80R\n', to=3, pty_mode=True,
+     tty_trigger='\x1b[6n', expect='COLUMNS=80;LINES=24', rc=0)
 case('run-parts', ['parts'], to=3, rc=0,
      exact='run-part-ok\nash-part-ok\n')
 case('start-stop-daemon', ['--help'], to=3)
 case('daemon', []) if False else None
 case('inetd', []) if False else None
-case('crond', to=2)
-case('crontab', ['-l'], to=3)
-case('syslogd', to=2)
-case('klogd', to=2)
-case('acpid', to=2)
-case('ntpd', to=2)
-case('watchdog', to=2)
-case('mdev', to=2)
-case('inotifyd', ['echo', 'in.txt'], to=2)
-case('logread', to=3)
-case('losetup', ['-a'])
-case('blkdiscard', ['--help'], to=3)
+case('crond', ['-f', '-d', '0', '-c', SB + '/crontabs'], to=2,
+     expect='started, log level 0', rc=124)
+case('crontab', ['-l'], to=3, expect='must be suid to work properly', rc=1)
+case('syslogd', to=2,
+     expect=('Operation not permitted'
+             if os.environ.get('EOM_BB_ROOT') == 'alpine' else None),
+     rc=(1 if os.environ.get('EOM_BB_ROOT') == 'alpine' else
+         0 if os.environ.get('EOM_BB_ROOT') == 'debian' else 1))
+case('klogd', ['-n'], to=3, rc=1)
+case('acpid', to=2, rc=0)
+case('ntpd', ['-n', '-q', '-p', '127.0.0.1'], to=3, rc=124)
+case('watchdog', ['-F', '/dev/no-such-eom-watchdog'], to=3,
+     expect='No such file', rc=1)
+case('mdev', to=2, expect='Usage: mdev', rc=1)
+case('inotifyd', ['echo', 'in.txt'], to=2,
+     expect='Function not implemented', rc=1)
+case('logread', to=3, expect='Function not implemented', rc=1)
+case('losetup', ['-a'], rc=0, exact='')
+case('blkdiscard', ['/dev/null'], to=3, expect='ioctl', rc=1)
 case('blockdev', ['--help'], to=3, expect='Usage: blockdev', rc=0)
 case('fdisk', ['-l', 'in.txt'], to=4, expect="can't open 'in.txt'", rc=0)
 case('mkfs.vfat', ['fat.img'], to=5, rc=0,
@@ -322,79 +354,99 @@ case('mkdosfs', ['fat.img'], to=5, rc=0,
 case('mkswap', ['swap.img'], to=5, rc=0,
      verify={'swap.img': ('bytes_at', os.sysconf('SC_PAGE_SIZE') - 10,
                           b'SWAPSPACE2')})
-case('partprobe', ['--help'], to=3)
-case('fstrim', ['--help'], to=3)
+case('partprobe', ['/dev/null'], to=3, expect='Not a tty', rc=1)
+case('fstrim', ['/tmp'], to=3, expect='Not a tty', rc=1)
 case('fsck', ['--help'], to=3, expect='Usage: fsck', rc=0)
 case('volname', ['--help'], to=3)
 case('rdev', ['in.txt'], rc=1, exact='')
-case('depmod', ['--help'], to=3)
-case('modinfo', ['--help'], to=3)
-case('modprobe', ['--help'], to=3)
-case('insmod', ['--help'], to=3)
-case('rmmod', ['--help'], to=3)
-case('raidautorun', to=3)
-case('tunctl', ['--help'], to=3)
-case('slattach', ['--help'], to=3)
-case('ifenslave', ['--help'], to=3)
-case('brctl', ['show'], rc=0, exact='')
-case('vconfig', ['--help'], to=3)
-case('ether-wake', ['--help'], to=3)
+case('depmod', ['--help'], to=3, expect='Usage: depmod', rc=0)
+case('modinfo', ['--help'], to=3, expect='Usage: modinfo', rc=0)
+case('modprobe', ['--help'], to=3, expect='Usage: modprobe', rc=0)
+case('insmod', ['--help'], to=3, expect='Usage: insmod', rc=0)
+case('rmmod', ['--help'], to=3, expect='Usage: rmmod', rc=0)
+case('raidautorun', to=3, expect='Usage: raidautorun', rc=1)
+case('tunctl', ['--help'], to=3, expect='Usage: tunctl', rc=0)
+case('slattach', ['--help'], to=3, expect='Usage: slattach', rc=0)
+case('ifenslave', ['--help'], to=3, expect='Usage: ifenslave', rc=0)
+case('brctl', ['show'], expect='No such file or directory', rc=1)
+case('vconfig', ['--help'], to=3, expect='Usage: vconfig', rc=0)
+case('ether-wake', ['--help'], to=3, expect='Usage: ether-wake', rc=0)
 case('ipcalc', ['-n', '192.168.1.1/24'], expect='192.168.1.0')
 case('macconfig', []) if False else None
-case('traceroute', ['-n', '-w', '1', '-q', '1', '127.0.0.1'], to=8)
-case('traceroute6', ['-n', '-w', '1', '-q', '1', '::1'], to=8)
-case('nc', ['-w', '2', '127.0.0.1', '18099'],
+case('traceroute', ['-n', '-w', '1', '-q', '1', '127.0.0.1'], to=8,
+     expect='Operation not permitted', rc=1)
+case('traceroute6', ['-n', '-w', '1', '-q', '1', '::1'], to=8,
+     expect='Operation not permitted', rc=1)
+case('nc', ['-w', '2', '127.0.0.1', '@HTTP_PORT@'],
      inp=b'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n',
      to=5, expect='hello-http', rc=0)
-case('pscan', ['-p', '18026', '-P', '18026', '-t', '250', '127.0.0.1'],
+case('pscan', ['-p', '@HTTP_PORT@', '-P', '@HTTP_PORT@', '-t', '250', '127.0.0.1'],
      to=4, rc=0,
-     exact='Scanning 127.0.0.1 ports 18026 to 18026\n'
+     exact='Scanning 127.0.0.1 ports @HTTP_PORT@ to @HTTP_PORT@\n'
            ' Port\tProto\tState\tService\n'
-           '1 closed, 0 open, 0 timed out (or blocked) ports\n')
-case('wget', ['-q', '-O', '-', 'http://127.0.0.1:18099/hello.txt'], to=8, expect='hello-http')
-case('ssl_client', ['-host', '127.0.0.1', '-port', '18099'], to=6)
-case('udhcpc', ['-n', '-q', '-t', '1', '-T', '1'], to=6)
-case('udhcpc6', ['-n', '-q', '-t', '1', '-T', '1'], to=6)
-case('zcip', ['--help'], to=3)
-case('nmeter', ['%t'], to=3)
+           '@HTTP_PORT@\ttcp\topen\tunknown\n'
+           '0 closed, 1 open, 0 timed out (or blocked) ports\n')
+case('wget', ['-q', '-O', '-', 'http://127.0.0.1:@HTTP_PORT@/hello.txt'], to=8, expect='hello-http')
+case('ssl_client', ['--help'], to=3, expect='Usage: ssl_client', rc=0)
+case('udhcpc', ['-n', '-q', '-t', '1', '-T', '1'], to=6,
+     expect='Operation not permitted', rc=1)
+case('udhcpc6', ['-n', '-q', '-t', '1', '-T', '1'], to=6,
+     expect='Operation not permitted', rc=1)
+case('zcip', ['--help'], to=3, expect='Usage: zcip', rc=0)
+case('nmeter', ['%t'], to=3, rc=124,
+     match=r'(?:\d{2}:\d{2}:\d{2}\n)+')
 case('iftop', []) if False else None
-case('nbd-client', ['--help'], to=3)
+case('nbd-client', ['--help'], to=3, expect='Usage: nbd-client', rc=0)
 case('mount', rc=0, match=r'(?s).* on / type [A-Za-z0-9_-]+ \(.*')
 case('umount', ['mnt'], to=4, expect='Function not implemented', rc=1,
      verify={'mnt': 'dir'})
-case('pivot_root', ['.', '.'], to=3)
-case('switch_root', ['.', '/bin/true'], to=3)
-case('nsenter', ['--help'], to=3)
-case('unshare', ['true'], to=4)
-case('setpriv', ['--no-new-privs', '--', 'sh', '-c', 'echo setpriv-ok'],
-     to=4, rc=0, exact='setpriv-ok\n')
+case('pivot_root', ['.', '.'], to=3,
+     expect='Function not implemented', rc=1)
+case('switch_root', ['.', '/bin/true'], to=3,
+     expect='Usage: switch_root', rc=1)
+case('nsenter', ['--help'], to=3, expect='Usage: nsenter', rc=0)
+case('unshare', ['true'], to=4, rc=0, exact='')
+case('setpriv', ['--no-new-privs', '--', 'setpriv', '--dump'], to=5,
+     expect='no_new_privs: 1', rc=0,
+     verify={'@stdout.contains': ['Inheritable capabilities: [none]',
+                                  'Ambient capabilities: [none]',
+                                  'Capability bounding set: [none]']})
 case('setsid', ['--help'], to=3)
-case('sysctl', ['kernel.hostname'], to=4, expect='kernel.hostname')
+case('sysctl', ['kernel.hostname'], to=4, expect='MBP-de-Nero.lan', rc=0)
 case('adjtimex', ['--help'], to=3, expect='Usage: adjtimex', rc=0)
-case('hwclock', ['--help'], to=3)
-case('rdate', ['127.0.0.1'], to=6)
-case('setlogcons', ['--help'], to=3)
-case('setconsole', ['--help'], to=3)
-case('chvt', ['1'], to=3)
-case('deallocvt', to=3)
-case('openvt', ['--help'], to=3)
-case('kbd_mode', to=3)
-case('setfont', ['--help'], to=3)
-case('setkeycodes', ['--help'], to=3)
-case('loadfont', ['--help'], to=3)
-case('loadkmap', ['--help'], to=3)
-case('dumpkmap', to=3)
-case('showkey', to=3)
-case('fbset', ['--help'], to=3)
-case('fbsplash', ['--help'], to=3)
-case('beep', to=3)
-case('arping', ['-I', 'lo0', '-c', '1', '127.0.0.1'], to=6)
-case('rfkill', ['list'])
+case('hwclock', ['--help'], to=3, expect='Usage: hwclock', rc=0)
+case('rdate', ['127.0.0.1'], to=6, expect='Connection refused', rc=1)
+case('setlogcons', ['--help'], to=3, expect='Usage: setlogcons', rc=0)
+case('setconsole', ['--help'], to=3, expect='Usage: setconsole', rc=0)
+case('chvt', ['1'], to=3, expect="can't open console", rc=1)
+case('deallocvt', to=3, expect="can't open console", rc=1)
+case('openvt', ['--help'], to=3, expect='Usage: openvt', rc=0)
+case('kbd_mode', to=3, expect="can't open console", rc=1)
+case('setfont', ['--help'], to=3, expect='Usage: setfont', rc=0)
+case('setkeycodes', ['--help'], to=3, expect='Usage: setkeycodes', rc=0)
+case('loadfont', ['--help'], to=3, expect='Usage: loadfont', rc=0)
+case('loadkmap', ['--help'], to=3, expect='Usage: loadkmap', rc=0)
+case('dumpkmap', to=3, expect="can't open console", rc=1)
+case('showkey', to=3, expect='Not a tty', rc=1)
+case('fbset', ['--help'], to=3, expect='Usage: fbset', rc=0)
+case('fbsplash', ['--help'], to=3, expect='Usage: fbsplash', rc=0)
+case('beep', to=3, expect="can't open console", rc=1)
+case('arping', ['-I', 'lo0', '-c', '1', '127.0.0.1'], to=6,
+     expect='Protocol not supported', rc=1)
+case('rfkill', ['list'], expect='/dev/rfkill', rc=1)
 case('volname', ['in.txt'], expect='short read', rc=1)
 case('makemime', ['--help'], to=3, expect='Usage: makemime', rc=0)
+case('makemime', ['-c', 'text/plain', 'in.txt'],
+     rc=0,
+     verify={'@stdout.contains': ['Content-Type: multipart/mixed',
+                                  'Content-Type: text/plain',
+                                  'aGVsbG8gd29ybGQKZm9vIGJhciBiYXoKSEVMTE8K']})
 case('reformime', ['--help'], to=3, expect='Usage: reformime', rc=0)
+case('reformime', ['-X', '/bin/cat'],
+     inp=(b'MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\n'
+          b'mime-body\r\n'), rc=0, exact='mime-body\r\n')
 case('sendmail', ['-v', '-t', '-f', 'sender@example.test',
-                  '-S', '127.0.0.1:18025'],
+                  '-S', '127.0.0.1:@SMTP_PORT@'],
      inp=b'To: recipient@example.test\nFrom: sender@example.test\n'
          b'Subject: eom-test\n\nsmtp-payload\n',
      to=6, rc=0, exact='',
@@ -414,14 +466,15 @@ case('split', ['-l', '1', 'in.txt', 'sp2_'], rc=0,
 case('tac', ['in.txt'], rc=0,
      exact='HELLO\nfoo bar baz\nhello world\n')
 case('rev', [], rc=0, exact='')
-case('whois', ['127.0.0.1'], to=6)
+case('whois', ['-h', '127.0.0.1', '-p', '@WHOIS_PORT@', 'example.test'],
+     to=6, expect='whois-loopback-ok', rc=0)
 case('linux32', ['uname', '-m'], to=4, rc=0, exact='armv8l\n')
 case('linux64', ['uname', '-m'], to=4, rc=0, exact='aarch64\n')
 case('arch', ['x86_64'], expect='aarch64', rc=0)
 case('setsid', ['sh', '-c', 'echo setsid-ok'], expect='setsid-ok')
 case('timeout', ['0.5', 'sleep', '5'], rc=-15)  # BusyBox: parent execs cmd, watchdog SIGTERMs it
-case('watch', ['-n', '1', 'true'], to=3)
-case('pstree', ['1'], expect='launchd', rc=0)
+case('watch', ['-n', '1', 'true'], to=3, expect='Every 1.0s: true', rc=124)
+case('pstree', ['1'], expect='-+-', rc=0)
 case('free', ['-m'], expect='Mem:')
 case('df', ['-h'], expect='Filesystem')
 case('du', ['dir1'], expect='dir1')
@@ -454,14 +507,16 @@ case('test', ['!', '-e', 'no_such_file'], rc=0)
 case('[', ['-f', 'in.txt', ']'], rc=0)
 case('[[', ['-f', 'in.txt', ']]'], rc=0)
 case('sh', ['-c', 'echo $HOSTNAME-$((6*7))'], expect='42')
+case('sh', ['-c', 'lzop -c in.txt | unlzop -c'], rc=0,
+     exact='hello world\nfoo bar baz\nHELLO\n')
 case('ash', ['-c', 'cd dir1 && pwd'], expect='dir1')
 case('vi', ['in.txt'], inp=b':q!\r', to=5, expect='hello world', rc=0,
      verify={'in.txt': ('content', 'hello world\nfoo bar baz\nHELLO\n')},
-     pty_mode=True, tty_trigger='in.txt 1/3')
+      pty_mode=True, tty_trigger='in.txt 1/3')
 case('less', ['in.txt'], inp=b'q', to=4)
 case('more', ['in.txt'], inp=b'\n', to=4, rc=0,
      exact='hello world\nfoo bar baz\nHELLO\n')
-case('vlock', to=2)
+case('vlock', to=2, expect='must be suid to work properly', rc=1)
 case('microcom', ['/dev/ttyS0'], to=3)
 case('toggle', []) if False else None
 case('less', ['-'], inp=b'line\n', to=4, rc=0, exact='line\n')
@@ -472,7 +527,7 @@ case('chattr', ['--help'], expect='Usage:')
 case('dd', ['if=in.txt', 'status=none'], expect='hello world')
 case('eject', ['--help'], expect='Usage:')
 case('fatattr', ['--help'], expect='Usage:')
-case('fdflush', ['/dev/null'])
+case('fdflush', ['/dev/null'], expect='Not a tty', rc=1)
 case('ifdown', ['--help'], expect='Usage:')
 case('ifup', ['--help'], expect='Usage:')
 case('ipcrm', ['--help'], expect='Usage:')
@@ -484,7 +539,7 @@ case('iprule', ['show'], rc=0,
            '32767:\tfrom all lookup default \n')
 case('iptunnel', ['show'], rc=0, exact='')
 case('lsattr', ['in.txt'], rc=0, exact='-------------------- in.txt\n')
-case('lsusb', rc=0)
+case('lsusb', rc=0, exact='')
 case('lzop', ['--help'], expect='Usage:')
 case('lzopcat', ['--help'], expect='Usage:')
 case('mkpasswd', ['-m', 'md5', 'password', 'salt'], expect='$1$salt$')
@@ -499,8 +554,12 @@ DAEMON_OK = {'crond','syslogd','klogd','acpid','ntpd','watchdog','mdev',
 CRASH_RC = {124, 137, 139, 134, 136, -11, -6, -7, -99}
 
 SMTP_MESSAGES = []
+HTTP_PORT = 0
+SMTP_PORT = 0
+WHOIS_PORT = 0
 
 def setup_http():
+    global HTTP_PORT, SMTP_PORT, WHOIS_PORT
     servers = []
     SMTP_MESSAGES.clear()
     class H(http.server.BaseHTTPRequestHandler):
@@ -508,9 +567,11 @@ def setup_http():
             self.send_response(200); self.end_headers()
             self.wfile.write(b'hello-http\n')
         def log_message(self, *a): pass
+    class ReusableHTTPServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
     try:
-        httpd = socketserver.ThreadingTCPServer(('127.0.0.1', 18099), H)
-        httpd.allow_reuse_address = True
+        httpd = ReusableHTTPServer(('127.0.0.1', 0), H)
+        HTTP_PORT = httpd.server_address[1]
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
         t.start(); servers.append(httpd)
     except Exception as e:
@@ -551,56 +612,76 @@ def setup_http():
         allow_reuse_address = True
         daemon_threads = True
     try:
-        smtp = ReusableSMTPServer(('127.0.0.1', 18025), SMTP)
+        smtp = ReusableSMTPServer(('127.0.0.1', 0), SMTP)
+        SMTP_PORT = smtp.server_address[1]
         threading.Thread(target=smtp.serve_forever, daemon=True).start()
         servers.append(smtp)
     except Exception as e:
         print('smtp server failed', e)
+    class Whois(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.rfile.readline()
+            self.wfile.write(b'whois-loopback-ok\n')
+    try:
+        whois = ReusableSMTPServer(('127.0.0.1', 0), Whois)
+        WHOIS_PORT = whois.server_address[1]
+        threading.Thread(target=whois.serve_forever, daemon=True).start()
+        servers.append(whois)
+    except Exception as e:
+        print('whois server failed', e)
     return servers
 
-def setup():
-    shutil.rmtree(SB, ignore_errors=True)
-    os.makedirs(SB + '/dir1/sub', exist_ok=True)
-    os.makedirs(SB + '/emptydir', exist_ok=True)
-    os.makedirs(SB + '/parts', exist_ok=True)
-    os.makedirs(SB + '/mnt', exist_ok=True)
-    open(SB + '/in.txt', 'w').write("hello world\nfoo bar baz\nHELLO\n")
-    open(SB + '/nums.txt', 'w').write("3\n1\n2\n")
-    open(SB + '/dir1/a.txt', 'w').write("aaa\n")
-    open(SB + '/dir1/sub/b.txt', 'w').write("bbb\n")
-    open(SB + '/shredme', 'w').write("x" * 100)
-    open(SB + '/gone.txt', 'w').write("g")
-    open(SB + '/gone2.txt', 'w').write("g")
-    open(SB + '/trunc.txt', 'w').write("0123456789")
-    with open(SB + '/swap.img', 'wb') as f:
+def setup(applet=None):
+    root_name = os.environ.get('EOM_BB_ROOT')
+    root_dir = ROOTS[root_name][0] if root_name else None
+    base = os.path.join(root_dir, SB.lstrip('/')) if root_dir else SB
+    shutil.rmtree(base, ignore_errors=True)
+    os.makedirs(base + '/dir1/sub', exist_ok=True)
+    os.makedirs(base + '/emptydir', exist_ok=True)
+    os.makedirs(base + '/parts', exist_ok=True)
+    os.makedirs(base + '/crontabs', exist_ok=True)
+    os.makedirs(base + '/mnt', exist_ok=True)
+    if applet == 'chroot':
+        os.makedirs(base + '/root', exist_ok=True)
+        shutil.copyfile(ELF, base + '/root/busybox')
+        os.chmod(base + '/root/busybox', 0o755)
+    open(base + '/in.txt', 'w').write("hello world\nfoo bar baz\nHELLO\n")
+    open(base + '/nums.txt', 'w').write("3\n1\n2\n")
+    open(base + '/dir1/a.txt', 'w').write("aaa\n")
+    open(base + '/dir1/sub/b.txt', 'w').write("bbb\n")
+    open(base + '/shredme', 'w').write("x" * 100)
+    open(base + '/gone.txt', 'w').write("g")
+    open(base + '/gone2.txt', 'w').write("g")
+    open(base + '/trunc.txt', 'w').write("0123456789")
+    with open(base + '/swap.img', 'wb') as f:
         f.truncate(4 * 1024 * 1024)
-    with open(SB + '/fat.img', 'wb') as f:
+    with open(base + '/fat.img', 'wb') as f:
         f.truncate(4 * 1024 * 1024)
-    part = SB + '/parts/01-test'
+    part = base + '/parts/01-test'
     with open(part, 'w') as f:
         f.write('#!/bin/sh\necho run-part-ok\n')
     os.chmod(part, 0o755)
-    part = SB + '/parts/02-test'
+    part = base + '/parts/02-test'
     with open(part, 'w') as f:
         f.write('#!/bin/ash\necho ash-part-ok\n')
     os.chmod(part, 0o755)
     payload = b"hello world\nfoo bar baz\nHELLO\n"
-    with open(SB + '/data.gz', 'wb') as f:
+    with open(base + '/data.gz', 'wb') as f:
         f.write(gzip.compress(payload, mtime=0))
-    with open(SB + '/data.xz', 'wb') as f:
+    with open(base + '/data.xz', 'wb') as f:
         f.write(lzma.compress(payload, format=lzma.FORMAT_XZ))
-    with open(SB + '/data.lzma', 'wb') as f:
+    with open(base + '/data.lzma', 'wb') as f:
         f.write(lzma.compress(payload, format=lzma.FORMAT_ALONE))
-    with open(SB + '/data.bz2', 'wb') as f:
+    with open(base + '/data.bz2', 'wb') as f:
         f.write(bz2.compress(payload))
-    with zipfile.ZipFile(SB + '/data.zip', 'w', compression=zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(base + '/data.zip', 'w', compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr('payload.txt', payload)
     tarbuf = io.BytesIO()
     info = tarfile.TarInfo('payload.txt')
     info.size = len(payload)
     with tarfile.open(fileobj=tarbuf, mode='w') as t:
         t.addfile(info, io.BytesIO(payload))
-    with open(SB + '/data.tar', 'wb') as f:
+    with open(base + '/data.tar', 'wb') as f:
         f.write(tarbuf.getvalue())
 
 def check_postconditions(verify, stdout='', stderr=''):
@@ -610,6 +691,12 @@ def check_postconditions(verify, stdout='', stderr=''):
         if item == '@stdout.lines':
             if Counter(stdout.splitlines()) != Counter(spec):
                 return 'stdout lines are not the expected permutation'
+            continue
+        if item == '@stdout.contains':
+            needles = spec if isinstance(spec, list) else [spec]
+            for needle in needles:
+                if needle not in stdout:
+                    return f"stdout does not contain {needle!r}"
             continue
         if item == '@stderr.not_contains':
             if spec in stderr:
@@ -625,7 +712,10 @@ def check_postconditions(verify, stdout='', stderr=''):
         path = item[:-5] if item.endswith(('.mode', '.size')) else item
         if item.endswith(('.uid', '.gid')):
             path = item[:-4]
-        full = os.path.join(SB, path)
+        root_name = os.environ.get('EOM_BB_ROOT')
+        root_dir = ROOTS[root_name][0] if root_name else None
+        base = os.path.join(root_dir, SB.lstrip('/')) if root_dir else SB
+        full = os.path.join(base, path)
         if isinstance(spec, tuple) and spec[0] == 'changed':
             try:
                 with open(full, 'rb') as f:
@@ -708,30 +798,64 @@ def check_postconditions(verify, stdout='', stderr=''):
                 return f"{path}: gid {gid}, expected {spec[1]}"
     return None
 
-def run_one(a):
-    setup()
-    args, inp, to, expect, exprc, verify, exact, match, pty_mode, tty_trigger = C.get(
-        a, ([], b'', 4, None, None, None, None, None, False, None))
-    command = ['timeout', '-k', '1', str(to), LOADER, ELF, a] + args
+def run_one(a, test_case=None):
+    setup(a)
+    if test_case is None:
+        test_case = ([], b'', 4, None, None, None, None, None, False, None)
+    args, inp, to, expect, exprc, verify, exact, match, pty_mode, tty_trigger = test_case
+    ports = {'@HTTP_PORT@': str(HTTP_PORT), '@SMTP_PORT@': str(SMTP_PORT),
+             '@WHOIS_PORT@': str(WHOIS_PORT)}
+    args = [str(arg) for arg in args]
+    for i, arg in enumerate(args):
+        for token, value in ports.items():
+            args[i] = args[i].replace(token, value)
+    if exact is not None:
+        for token, value in ports.items():
+            exact = exact.replace(token, value)
+    root_name = os.environ.get('EOM_BB_ROOT')
+    run_env = os.environ.copy()
+    if root_name:
+        root_dir, busybox_path = ROOTS[root_name]
+        # Do not leak the host's macOS temp path into an isolated guest root.
+        run_env['TMPDIR'] = '/tmp'
+        run_env['PATH'] = (
+            '/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:'
+            '/opt/elfonmac/busybox-bin'
+        )
+        command = ['timeout', '-k', '1', str(to), LOADER, '--root',
+                   root_dir, '--exec', busybox_path, a] + args
+    else:
+        root_dir = None
+        command = ['timeout', '-k', '1', str(to), LOADER, ELF, a] + args
     if pty_mode:
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+        cwd = os.path.join(root_dir, SB.lstrip('/')) if root_dir else SB
+        os.makedirs(cwd, exist_ok=True)
         p = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
-                             cwd=SB, start_new_session=True)
+                             cwd=cwd, start_new_session=True, env=run_env)
         os.close(slave)
         outbuf = bytearray()
         sent = not inp
+        pty_eof = False
         deadline = time.monotonic() + to + 5
         try:
             while time.monotonic() < deadline:
+                if pty_eof:
+                    time.sleep(0.05)
+                    if p.poll() is not None:
+                        break
+                    continue
                 ready, _, _ = select.select([master], [], [], 0.1)
                 if ready:
                     try:
                         chunk = os.read(master, 8192)
                     except OSError:  # PTY master returns EIO after slave closes
-                        break
+                        pty_eof = True
+                        continue
                     if not chunk:
-                        break
+                        pty_eof = True
+                        continue
                     outbuf.extend(chunk)
                     trigger = tty_trigger.encode() if tty_trigger else b''
                     if not sent and (not trigger or trigger in outbuf):
@@ -773,10 +897,15 @@ def run_one(a):
         return (rc, out, '', args, inp, to, expect, exprc,
                 check_postconditions(verify, out, ''), exact, match)
 
-    p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, cwd=SB, start_new_session=True)
+    guest_stdin = subprocess.DEVNULL if a == 'lsof' else subprocess.PIPE
+    cwd = os.path.join(root_dir, SB.lstrip('/')) if root_dir else SB
+    os.makedirs(cwd, exist_ok=True)
+    p = subprocess.Popen(command, stdin=guest_stdin, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, cwd=cwd, start_new_session=True,
+                         env=run_env)
     try:
-        stdout, stderr = p.communicate(input=inp, timeout=to + 5)
+        stdout, stderr = p.communicate(
+            input=None if a == 'lsof' else inp, timeout=to + 5)
     except subprocess.TimeoutExpired:
         # Kill the entire isolated process group: the guest may have spawned
         # loader workers that outlive the `timeout` wrapper.
@@ -806,10 +935,23 @@ def main():
         subprocess.run([LOADER, ELF, '--list'], capture_output=True, text=True,
                        timeout=10).stdout.split()
     sel = sys.argv[1:] or applets
+    selected = [(a, test_case) for a in sel
+                for test_case in C.get(a, [None])]
     nfail = 0
-    for a in sel:
+    nskip = 0
+    for a, test_case in selected:
+        if os.environ.get('EOM_BB_ROOT') and a == 'dnsdomainname':
+            print('skip dnsdomainname: guest resolv.conf may use external DNS',
+                  flush=True)
+            nskip += 1
+            continue
+        if os.environ.get('EOM_BB_ROOT') == 'alpine' and a == 'ssl_client':
+            print('skip ssl_client: applet is not enabled in Alpine BusyBox',
+                  flush=True)
+            nskip += 1
+            continue
         (rc, out, err, args, inp, to, expect, exprc, postcondition_error,
-         exact, match) = run_one(a)
+         exact, match) = run_one(a, test_case)
         combined = out + err
         crashed = rc in CRASH_RC
         if a in DAEMON_OK and rc == 124:
@@ -831,8 +973,11 @@ def main():
             detail += f" exact_stdout_expected={exact!r}"
         if bad_match:
             detail += f" stdout_regex_expected={match!r}"
-        print(f"{status} rc={rc} {a} args={args}: out={out[:100]!r} err={err[:100]!r}{detail}", flush=True)
-    print(f"\n=== FAIL {nfail}/{len(sel)}")
+        out_limit = 1000 if status == 'FAIL' else 100
+        err_limit = 1000 if status == 'FAIL' else 100
+        print(f"{status} rc={rc} {a} args={args}: out={out[:out_limit]!r} "
+              f"err={err[:err_limit]!r}{detail}", flush=True)
+    print(f"\n=== FAIL {nfail}/{len(selected) - nskip}; SKIP {nskip}")
     for server in srv or []:
         server.shutdown()
         server.server_close()

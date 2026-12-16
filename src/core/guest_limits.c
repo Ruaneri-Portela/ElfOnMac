@@ -18,6 +18,8 @@
 #define MAX_CHILDREN 256
 typedef struct {
   uint64_t magic;
+  pid_t root_pid;
+  pid_t guest_pids[MAX_CHILDREN + 1];
   unsigned fork_max,thread_max;
   unsigned forks,threads;
 } session_t;
@@ -26,6 +28,26 @@ static int backing_fd=-1;
 static pid_t children[MAX_CHILDREN];
 static pthread_mutex_t child_lock=PTHREAD_MUTEX_INITIALIZER;
 static int fail(int e){errno=e;return -1;}
+static int guest_pid_allowed(pid_t pid){
+  if(!session)return 0;
+  for(size_t i=0;i<MAX_CHILDREN+1;i++)
+    if(__atomic_load_n(&session->guest_pids[i],__ATOMIC_ACQUIRE)==pid)return 1;
+  return 0;
+}
+static void guest_pid_add(pid_t pid){
+  for(size_t i=1;i<MAX_CHILDREN+1;i++){
+    pid_t empty=0;
+    if(__atomic_compare_exchange_n(&session->guest_pids[i],&empty,pid,0,
+                                   __ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+  }
+}
+static void guest_pid_remove(pid_t pid){
+  for(size_t i=1;i<MAX_CHILDREN+1;i++){
+    pid_t found=pid;
+    (void)__atomic_compare_exchange_n(&session->guest_pids[i],&found,0,0,
+                                      __ATOMIC_RELEASE,__ATOMIC_RELAXED);
+  }
+}
 static int setting(const char *key,unsigned def,unsigned max,unsigned *out){
   const char *s=getenv(key);
   if(!s){*out=def;return 0;}
@@ -48,8 +70,9 @@ static int inherit(int fd){
   void *p=mmap(NULL,sizeof(session_t),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
   if(p==MAP_FAILED)return -1;
   session_t *s=p;
-  if(s->magic!=MAGIC||s->fork_max>MAX_CHILDREN||s->thread_max>1024||
-     s->forks>s->fork_max||s->threads>s->thread_max){
+  if(s->magic!=MAGIC||s->root_pid<=0||s->guest_pids[0]!=s->root_pid||
+     s->fork_max>MAX_CHILDREN||s->thread_max>1024||
+      s->forks>s->fork_max||s->threads>s->thread_max){
     munmap(p,sizeof(session_t));return fail(EINVAL);
   }
   session=s;backing_fd=fd;return 0;
@@ -90,7 +113,8 @@ int eom_session_init(void){
   void *p=mmap(NULL,sizeof(session_t),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
   if(p==MAP_FAILED){int e=errno;close(fd);return fail(e);}
   session_t *s=p;
-  *s=(session_t){.magic=MAGIC,.fork_max=forks,.thread_max=threads};
+  *s=(session_t){.magic=MAGIC,.root_pid=getpid(),.fork_max=forks,.thread_max=threads};
+  s->guest_pids[0]=s->root_pid;
   char buf[32];snprintf(buf,sizeof(buf),"%d",fd);
   if(setenv("EOM_SESSION_FD",buf,1)){
     int e=errno;munmap(p,sizeof(session_t));close(fd);return fail(e);
@@ -116,20 +140,30 @@ pid_t eom_guest_fork(void){
   pid_t pid=fork();
   int saved=errno;
   if(pid==0)memset(children,0,sizeof(children));
-  else if(pid>0)children[slot]=pid;
+  else if(pid>0){children[slot]=pid;guest_pid_add(pid);}
   else __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);
   pthread_mutex_unlock(&child_lock);
   errno=saved;return pid;
 }
 void eom_guest_reaped(pid_t pid){
   if(pid<=0)return;
+  guest_pid_remove(pid);
   pthread_mutex_lock(&child_lock);
-  for(size_t i=0;i<MAX_CHILDREN;i++)if(children[i]==pid){children[i]=0;break;}
+  int tracked=0;
+  for(size_t i=0;i<MAX_CHILDREN;i++)if(children[i]==pid){children[i]=0;tracked=1;break;}
   pthread_mutex_unlock(&child_lock);
+  /* The fork budget limits concurrent children, not the lifetime total.
+   * Reaping releases the reservation so package managers can spawn workers
+   * throughout a long-running guest session. */
+  if(tracked&&session)
+    __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);
 }
 int eom_guest_kill(pid_t pid,int sig){
   if(pid<=0)return fail(EPERM); /* no host process-group or broadcast signals */
   if(pid==getpid())return kill(pid,sig);
+  /* Guest watchdogs (for example BusyBox timeout) may signal another guest
+   * process. The shared session registry excludes unrelated host processes. */
+  if(guest_pid_allowed(pid))return kill(pid,sig);
   pthread_mutex_lock(&child_lock);
   int rc=-1;errno=EPERM;
   for(size_t i=0;i<MAX_CHILDREN;i++)if(children[i]==pid){rc=kill(pid,sig);break;}

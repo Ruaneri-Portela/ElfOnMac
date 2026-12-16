@@ -80,3 +80,10 @@ char *eom_stub_strdup(const char *s){
 size_t eom_stub_alloc_bytes(void){
   pthread_mutex_lock(&lock);size_t n=used;pthread_mutex_unlock(&lock);return n;
 }
+size_t eom_stub_malloc_usable_size(const void *ptr){
+  pthread_mutex_lock(&lock);
+  size_t i=find((void *)ptr);
+  size_t n=i==SLOTS?0:live[i].size;
+  pthread_mutex_unlock(&lock);
+  return n;
+}

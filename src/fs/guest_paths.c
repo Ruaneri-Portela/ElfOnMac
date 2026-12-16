@@ -32,6 +32,16 @@ static int prefix(const char *path, const char *p) {
   return n && !strncmp(path, p, n) && ((n == 1 && p[0] == '/') ||
                                           path[n] == 0 || path[n] == '/');
 }
+static int bind_target_below(const char *path) {
+  size_t n = strlen(path);
+  for (size_t i = 0; i < nbind; i++) {
+    const char *target = binds[i].target;
+    if (!strncmp(target, path, n) &&
+        ((n == 1 && path[0] == '/') || target[n] == '/'))
+      return 1;
+  }
+  return 0;
+}
 static void pop_component(char *s) {
   char *p = strrchr(s, '/');
   if (p && p != s) *p = 0;
@@ -112,6 +122,12 @@ int eom_path_reverse(const char *root, const char *proc, const char *host,
         (!best || strlen(binds[i].source) > strlen(best->source)))
       best = &binds[i];
   if (best) return join(out, cap, best->target, host + strlen(best->source));
+#ifdef __APPLE__
+  /* Darwin resolves /tmp through its physical /private/tmp location. Keep
+   * guest-visible paths in the conventional Linux namespace. */
+  if (prefix(host, "/private/tmp"))
+    return join(out, cap, "/tmp", host + strlen("/private/tmp"));
+#endif
   if (!root || !*root || !strcmp(root, "/")) return copy(out, cap, host);
   if (!prefix(host, root)) return error(ENOENT);
   const char *rest = host + strlen(root);
@@ -169,6 +185,13 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
     char next[EOM_PATH_CAP];
     if (join(next, sizeof(next), cur, part) ||
         guest_to_host_path(root, proc, next, host, sizeof(host))) return -1;
+    /* Do not resolve host symlinks in an ancestor of a virtual bind target.
+     * For example, macOS /tmp is a symlink to /private/tmp, while the guest
+     * mountpoint remains /tmp/<name>. */
+    if (bind_target_below(next)) {
+      if (copy(cur, sizeof(cur), next)) return -1;
+      continue;
+    }
     struct stat st;
     if (lstat(host, &st) < 0) {
       if (errno != ENOENT || *pending || trailing) return -1;
