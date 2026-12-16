@@ -1,0 +1,17 @@
+# Documentation
+
+**English** · [Português (BR)](README.pt-BR.md) · [Project](../README.md)
+
+Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPATIBILITY.md) matrix is the canonical source of support status; implementation is not the same as native validation.
+
+| Topic | Reference |
+| --- | --- |
+| Installation, launch options, environment and limits | [Usage](USAGE.md) |
+| Loader, JIT, ABI adapters and subsystem boundaries | [Architecture](ARCHITECTURE.md) |
+| ELF loading, initial stack and syscall ABI | [Process startup](PROCESS_STARTUP.md) |
+| Current support, historical results and roadmap | [Compatibility](COMPATIBILITY.md) |
+| Portable unit tests and macOS integration | [Testing](TESTING.md) |
+| Dynamic linking and libc bridge | [ELF internals](../elf/README.md) |
+| Contribution rules | [Contributing](../CONTRIBUTING.md) |
+
+English is the canonical documentation language. Update the corresponding `.pt-BR.md` page in the same change. The old architecture, startup and ARM64 README paths remain as link-preserving redirects. The old [Portuguese SVG](arquitetura.svg) is a historical Intel-only diagram, not a current implementation reference.

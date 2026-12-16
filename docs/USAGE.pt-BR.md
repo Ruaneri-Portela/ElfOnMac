@@ -1,0 +1,95 @@
+# Build e uso
+
+[English](USAGE.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
+
+## Requisitos e compilação
+
+O launcher exige macOS com ferramentas de linha de comando do Xcode, CMake 3.16+, headers/biblioteca X11 reais e o framework OpenGL. Instale `libx11` e `xorgproto` pelo Homebrew (ou pacotes equivalentes do MacPorts); no Intel, também Capstone. Python 3 é necessário para supervisão e integração. O XQuartz exibe os convidados experimentais X11/GL. Use Zig e ferramentas de cross-compilação Linux para fixtures opcionais.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4
+```
+
+Use `-DCMAKE_OSX_ARCHITECTURES=arm64` ou `x86_64` para um alvo único e execute no Mac correspondente. Builds universais não são suportados. Para dependências em prefixos diferentes, passe `-DCMAKE_PREFIX_PATH="$(brew --prefix)"`. Se a detecção falhar, defina `X11_INCLUDE_DIR`, `X11_LIBRARY`, `X11_PROTO_INCLUDE_DIR` e, no Intel, `CAPSTONE_INCLUDE_DIR` / `CAPSTONE_LIBRARY`. O build rejeita o stub X11 incompleto do Tk.framework.
+
+O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxiliar legado de empacotamento Intel/MacPorts; inspecione as dependências das dylibs com `otool -L` antes de distribuir. Não é um empacotador genérico Homebrew/Apple Silicon validado.
+
+## Interface de execução
+
+```text
+ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--libc-stub | --no-libc-stub] [--] ELF [args...]
+```
+
+| Opção | Comportamento |
+| --- | --- |
+| `--root DIR`, `--chroot DIR` | Traduz caminhos relativos à raiz do convidado |
+| `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Mapeamento repetível de diretórios para caminho absoluto do convidado |
+| `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
+| `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
+| `--` | Encerra a leitura das opções do loader |
+
+`--exec` é um protocolo interno de reentrada usado por `execve`, não a interface pública. Sem root/binds, um alvo inicial não ELF pode ser encaminhado ao `execv` Darwin; o exec convidado não usa esse fallback nativo. O exec convidado resolve cadeias limitadas de shebang (um argumento opcional por interpretador) e transporta argv/envp, root e binds. A entrada inicial espera ELF, não é um executor genérico de scripts.
+
+## Rootfs e libc
+
+Use rootfs da ISA do host. As origens dos binds devem ser diretórios reais; os pais dos destinos convidados devem existir. Mapeamentos aninhados usam o maior prefixo; symlinks e navegação para o pai são resolvidos no namespace convidado. Binds são leitura/escrita com as permissões do usuário do host. A entrada inicial pode manter um caminho ELF existente no host quando o alvo mapeado não existe. Não trate root/bind como uma barreira de segurança.
+
+```sh
+mkdir -p "$HOME/elfonmac-share" ./rootfs/mnt
+python3 scripts/supervise.py --wall-seconds 30 -- \
+  ./build/ElfOnMac --root ./rootfs \
+  --bind "$HOME/elfonmac-share:/mnt/shared" /bin/busybox ls /mnt/shared
+
+python3 scripts/supervise.py --wall-seconds 10 -- \
+  ./build/ElfOnMac --libc-stub ./program.elf
+```
+
+A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../elf/README.pt-BR.md).
+
+## Ambiente e diagnóstico
+
+Flags booleanas de debug geralmente são verificadas pela presença; remova a variável para desativar. Não suponha que definir zero desative a flag.
+
+| Configuração | Finalidade |
+| --- | --- |
+| `ELFONMAC_VERBOSE=1` | Progresso loader/JIT e chamadas não mapeadas |
+| `ELFONMAC_DEBUG=1` | Rastros de syscalls e subsistemas |
+| `ELFONMAC_LIB_PATH` | Diretório de shims Linux (padrão /tmp/elfonmac_lib) |
+| `ELFONMAC_LIBC_STUB=1` ou `0` | Força ou desativa fallback |
+| `ELFONMAC_GUEST_PAGE_SIZE` | Tamanho de página informado ao convidado, potência de dois entre 4096 e 65536; não muda alinhamento do host |
+| `EOM_NO_PTR_RECOVER=1`, `EOM_NO_TP_RECOVER=1` | Desativa as respectivas recuperações de falha para diagnóstico |
+| `EOM_NO_BRIDGE=1` | Desativa ponte de sinais para diagnóstico |
+| `EOM_DEBUG_EXEC=1`, `EOM_DEBUG_MMAP=1` | Rastros de execução e mapeamentos |
+| `EOM_PROGRESS_REPORT` | Intervalo de relatório em segundos |
+| `EOM_NATIVE_HELPERS=1` | Habilita helpers legados de dump/traceroute fora de root/binds |
+| `EOM_EXPERIMENTAL_INTEL_THREADS=1` | Habilita threads Intel ainda não validadas |
+
+`EOM_SESSION_FD`, `EOM_CRED_STATE` e `EOM_SUPERVISED` são controles internos, não configurações de usuário. O adaptador exec reserva `EOM_*`, `ELFONMAC_*` e `DYLD_*` contra substituições no envp convidado. Não é uma barreira de segurança.
+
+## Limites de recursos e testes seguros
+
+| Limite | Padrão / faixa |
+| --- | --- |
+| VM dinâmica por processo convidado | 1 GiB total / 512 MiB por mapeamento |
+| Imagem principal/interpretador/shim | Máximo 256 MiB; arena principal ARM64 pode ser menor |
+| Heap libc fallback | 256 MiB total / 128 MiB por alocação |
+| Alocação JIT ARM64 | 64 MiB cumulativos |
+| `EOM_MAX_FORKS` | 32 tokens vitalícios; 0–256 |
+| `EOM_MAX_THREADS` | 64 tokens vitalícios; 0–1024 |
+| `EOM_CPU_SECONDS` | 120 segundos de CPU por processo; 0 mantém limite host, máximo 86400 |
+| `EOM_NICE` | 5; 0–19, nunca eleva prioridade existente |
+| `EOM_WALLCLOCK_LIMIT` | Watchdog opcional por entrada do loader, 1–86400 segundos |
+
+Tokens de fork/thread são cumulativos na sessão e sobrevivem à reentrada. Limites de VM e libc são por processo, não agregados da máquina. Hooks destrutivos verificam intervalos pertencentes ao convidado; instruções nativas não são restringidas por essas verificações.
+
+```sh
+python3 scripts/supervise.py --wall-seconds 120 --rss-mib 1536 \
+  --cpu-seconds 90 -- ./build/ElfOnMac ./program.elf
+```
+
+O supervisor opcional cria um grupo de processos, amostra RSS/CPU e encerra o grupo ao atingir timeout, limite, interrupção ou saída do líder. Páginas compartilhadas podem ser contadas várias vezes; filhos breves podem escapar da amostragem de CPU. Mudanças de grupo/sessão do convidado supervisionado são restringidas; job control interativo é incompleto. Não é sandbox, limite rígido de memória ou garantia contra falhas do host. Sempre limite os testes e não execute ELFs não confiáveis nem testes que esgotem recursos do host.
+
+## Gráficos
+
+Com XQuartz ativo, compile os shims experimentais x86-64 com `ZIG=/path/to/zig sh modules/build.sh`. A saída padrão é `/tmp/elfonmac_lib`. Consulte [Testes](TESTING.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md).
