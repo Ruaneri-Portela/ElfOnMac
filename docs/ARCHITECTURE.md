@@ -1,90 +1,60 @@
-# ElfOnMac architecture
+# Runtime architecture
 
-[Português (BR)](ARQUITETURA.md) · SVG version: [arquitetura.svg](arquitetura.svg)
+**English** · [Português (BR)](ARCHITECTURE.pt-BR.md) · [Documentation](README.md)
+
+ElfOnMac is an in-process compatibility layer, not a VM or a CPU translator. The guest uses the host ISA; its Linux ABI is translated at patched instruction sites. The guest can still execute native instructions directly, so the loader is not a security boundary.
 
 ```mermaid
-flowchart TB
-    A["App: ElfOnMac (Mach-O)<br/>src/core/main.c — dispatcher"] --> B{"argv[1] is ELF?"}
-    B -- no --> D["execv → macOS loader (dyld)"]
-    B -- yes --> L["ELF64 loader<br/>PT_LOAD · bias · BSS · PROT_*<br/>relocations · guest stack/TLS"]
-
-    L --> J{"JIT layer<br/>arch/&lt;host-arch&gt;/syscall.c"}
-    J -->|"x86-64: E9 rel32 (safe tail)<br/>or CC 90 + SIGTRAP"| T1["Byte-generated trampoline<br/>saves 16 GPRs + RFLAGS<br/>host hook stack · host FS<br/>calls hook · restores RAX"]
-    J -->|"ARM64: B to per-site slot<br/>in MAP_JIT region"| T2["Assembly trampoline (hooks.s)<br/>save frame → per-thread JIT slice<br/>swaps TPIDR_EL0 host↔guest<br/>passes resume PC + frame"]
-
-    T1 --> H["hook_syscall_dispatch<br/>src/core/linux_syscalls.c / src/core/os.c<br/>Linux nr → macOS · flags/errno/structs translated"]
-    T2 --> H
-    H --> FS["Virtual FS — src/fs/linuxfs.c<br/>/proc · /sys · /dev · statfs · dirent64"]
-    H --> K["macOS kernel / libc"]
-    H -. "DT_NEEDED shims" .-> G2["modules/: libX11.so.6 · libGL.so.1<br/>elf/dynload.c symbol connector"]
-
-    T1 --> G["GUEST: Linux ELF64<br/>own stack · own TLS/FS · native code"]
-    T2 --> G
-    G -->|syscall / svc| J
-    FS -->|/proc/&lt;pid&gt;| G
-
-    style A fill:#e0f2fe,stroke:#0284c7
-    style L fill:#e0f2fe,stroke:#0284c7
-    style J fill:#fef3c7,stroke:#d97706
-    style T1 fill:#fef3c7,stroke:#d97706
-    style T2 fill:#fef3c7,stroke:#d97706
-    style H fill:#dcfce7,stroke:#16a34a
-    style FS fill:#dcfce7,stroke:#16a34a
-    style G fill:#ede9fe,stroke:#7c3aed
-    style K fill:#f1f5f9,stroke:#64748b
+flowchart TD
+    A[Launcher / main.c] --> B[ELF validation and segment mapping]
+    B --> C[Native interpreter or minimal linker / libc bridge]
+    C --> D[Guest stack and TLS]
+    D --> E[Native ELF execution]
+    E --> F{JIT syscall boundary}
+    F --> G[ARM64 trampoline and TP switch]
+    F --> H[Intel generated frame and FS helpers]
+    G --> I[Shared Linux ABI hooks]
+    H --> I
+    I --> J[Guest VFS and bind resolver]
+    I --> K[Processes / futex / credentials / VM]
+    I --> L[Network and graphics adapters]
+    J --> M[Darwin libc and XNU]
+    K --> M
+    L --> M
+    M --> E
 ```
 
-## Idea
+## Components and ownership
 
-Run a **Linux ELF64** binary on macOS **with no VM and no CPU emulation**:
-the guest code executes natively on the host CPU. A loader maps the ELF,
-and each `syscall`/`svc` site is intercepted by a **JIT trampoline** that
-carries the context Linux ↔ macOS. The guest keeps its own stack, registers
-and TLS; the hook runs in C with the host ABI.
+| Layer | Source | Role |
+| --- | --- | --- |
+| Entry and ELF mapping | `src/core/main.c` | ELF metadata checks, load bias, interpreter selection, stack setup, crash diagnostics |
+| ABI boundary | `src/core/linux_syscalls.c`, `os.c` | Linux numbers, errors, structs and flags translated to host APIs |
+| Guest execution | `guest_exec.c`, `guest_stack.c` | Bounded shebang and argv/envp preparation; Intel ELF64 initial stack |
+| Process and credentials | `guest_process.c`, `guest_cred*.c`, `guest_limits.c` | Signal/status translation, virtual IDs, exec record and session limits |
+| Memory | `guest_vm.c` | Ownership registry, mapping budget, guest mapping protections and shared flags |
+| JIT Intel | `arch/amd64/syscall.c`, `src/core/guest_x86_emit.c` | Capstone, direct branches or registered SIGTRAP sites, local frames and supported FS loads |
+| JIT ARM64 | `arch/arm64/syscall.c`, `hooks.s` | Per-site branch slots, saved registers and guest/host TP switching |
+| Thread synchronization | `src/threads/threading.c`, `src/core/guest_shared_futex.c` | Local wait queues and restricted shared futex adapter |
+| Filesystem | `src/fs/guest_paths.c`, `linuxfs.c` | Root/bind path translation and synthetic Linux filesystem |
+| Dynamic linking | `elf/` | Trusted x86-64 shims, symbol resolution, RELR/GNU hash and limited libc fallback |
+| Graphics/network | `src/graphics/`, `src/net/`, `modules/` | X11/GL adapters, software renderer and netlink synthesis |
+| Supervision | `scripts/supervise.py` | Optional sampled limits and process-group cleanup |
 
-Only the syscall instruction is rewritten — every other guest instruction
-runs exactly as compiled.
+Unqualified guest module filenames in the table are under `src/core/`. Shared headers live in `include/`; ELF-private interfaces stay in `elf/`.
 
-## Flow
+## Architecture-specific boundaries
 
-```
-argv[1] --ELF?--> src/core/main.c (loader) --> arch_patch_segment (JIT scan)
-                                        |  x86-64: E9 rel32 (safe tail) / CC 90 + SIGTRAP
-                                        |  ARM64:  B → per-site MAP_JIT slot
-                                        v
-                                  trampoline
-                                        |
-                       save regs/flags -> host stack + host TLS -> hook
-                                        |
-                       src/core/linux_syscalls.c / src/core/os.c / src/fs/linuxfs.c -> macOS kernel
-                                        |
-                       restore (return reg. from hook) -> guest stack/TLS -> resume
-```
+**ARM64:** `svc #0` branches into a per-site JIT slot. The assembly trampoline stages a register frame, uses a per-host-thread JIT stack slice and switches TPIDR_EL0 for host calls. Clone resumes at svc+4 with x0=0. Recovery from invalid guest TP or biased absolute pointers is heuristic and can fail.
 
-## Layers
+**Intel:** supported syscall sites use a five-byte direct branch when the displaced tail is safe; otherwise a registered int3/SIGTRAP redirects to a generated trampoline. The new emitter keeps spill frames below the guest red zone, uses a thread-local hook stack and preserves GPRs, RFLAGS and x87/MMX/SSE (FXSAVE64). Supported absolute 64-bit FS loads use a thread-local guest FS base. This is not complete FS or AVX emulation. Native threading remains opt-in pending Darwin tests.
 
-| Layer | File | Role |
-|---|---|---|
-| Dispatcher | `src/core/main.c` | ELF → ElfOnMac; anything else → `execv` to dyld |
-| ELF loader | `src/core/main.c` | `PT_LOAD`, BSS, `PROT_*`, bias, relocations, initial guest stack, crash handler |
-| Dynamic loading | `elf/dynload.c` | `DT_NEEDED` shims, symbol connector to `modules/` |
-| JIT / trampolines | `arch/amd64/syscall.c` | x86-64 patching, byte-generated trampolines, immediate fixups (Capstone) |
-| JIT / trampolines | `arch/arm64/syscall.c` + `arch/arm64/hooks.s` | AArch64 per-site slots, assembly trampolines, per-thread JIT stack slices (`eom_jit_stack_top()`) |
-| Syscall hooks | `src/core/linux_syscalls.c`, `src/core/os.c` | Linux→macOS translation of numbers, flags, errno, structs |
-| Virtual FS | `src/fs/linuxfs.c` | `/proc`, `/sys`, `/dev`, `stat`, `getdents64` |
-| Threads | `src/threads/threading.c`, `src/core/linux_syscalls.c` | `clone`→host pthreads, futex/mutex/condvar (`__ulock_*` on ARM64) |
-| Graphics | `modules/x11shim.c`, `modules/glshim.c`, `src/graphics/opengl.c`, `src/graphics/glsw.c` | guest `libX11`/`libGL`, host CGL + software rasterizer |
-| Common ABI | `include/elfonmac.h` | interface between loader, arch backends and linuxfs |
+Both paths share the Linux ABI adapters rather than blindly forwarding Linux numeric constants to Darwin. Unsupported operations should fail with a translated error, not fake success.
 
-## Observed results
+## Process and memory lifecycle
 
-```
-$ ElfOnMac ./assets/busybox.elf echo OK                    -> OK            (ARM64)
-$ ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z' -> ABC       (ARM64)
-$ ElfOnMac busybox-linux-x64 df                     -> macOS filesystems in Linux format
-$ ElfOnMac busybox-linux-x64 top -b -n 1            -> macOS processes with VSZ/RSS/CPU%
-$ ElfOnMac busybox-linux-x64 sh -c 'echo $SHELL'    -> /opt/local/bin/zsh
-$ ElfOnMac /bin/echo oi                             -> oi  (forwarded to dyld)
-```
+Guest fork uses a session launch budget; thread IDs are assigned before child entry. Fork resets the local futex queue and TID registry. Exec re-enters the loader with the root, binds and requested arguments/environment; virtual credentials have an internal versioned transport. Guest identities never change actual Darwin permissions.
 
-Startup checklist details: [`../PROCESS_STARTUP.md`](../PROCESS_STARTUP.md).
+The VM registry tracks guest mappings and restricts destructive hooks. Local futexes use an in-process pthread queue; registered MAP_SHARED futexes have a limited kernel adapter. Shared bitset selection, exact wake counts and requeue are incomplete. The supervisor is optional and independent of the loader; it samples a process group, not a hard sandbox.
+
+See [Process startup](PROCESS_STARTUP.md) for ABI details and [Compatibility](COMPATIBILITY.md) for validation status.

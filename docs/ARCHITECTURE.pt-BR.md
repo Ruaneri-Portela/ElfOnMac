@@ -1,0 +1,60 @@
+# Arquitetura do runtime
+
+[English](ARCHITECTURE.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
+
+O ElfOnMac é uma camada de compatibilidade dentro de um processo, não uma VM ou tradutor de CPU. O convidado usa a ISA do host; sua ABI Linux é traduzida nos pontos de instrução modificados. O convidado ainda pode executar instruções nativas diretamente, portanto o loader não é uma barreira de segurança.
+
+```mermaid
+flowchart TD
+    A[Launcher / main.c] --> B[Validação ELF e mapeamento de segmentos]
+    B --> C[Interpretador nativo ou linker mínimo / ponte libc]
+    C --> D[Stack e TLS do convidado]
+    D --> E[Execução ELF nativa]
+    E --> F{Fronteira de syscall JIT}
+    F --> G[Trampoline ARM64 e troca de TP]
+    F --> H[Frame gerado Intel e helpers FS]
+    G --> I[Hooks compartilhados da ABI Linux]
+    H --> I
+    I --> J[VFS e resolução de binds]
+    I --> K[Processos / futex / credenciais / VM]
+    I --> L[Adaptadores de rede e gráficos]
+    J --> M[Darwin libc e XNU]
+    K --> M
+    L --> M
+    M --> E
+```
+
+## Componentes e responsabilidades
+
+| Camada | Fonte | Papel |
+| --- | --- | --- |
+| Entrada e mapeamento ELF | `src/core/main.c` | Metadados ELF, bias, escolha do interpretador, stack e diagnóstico de falhas |
+| Fronteira ABI | `src/core/linux_syscalls.c`, `os.c` | Números, erros, structs e flags Linux para APIs host |
+| Execução convidada | `guest_exec.c`, `guest_stack.c` | Shebang e argv/envp limitados; stack ELF64 inicial Intel |
+| Processo e credenciais | `guest_process.c`, `guest_cred*.c`, `guest_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |
+| Memória | `guest_vm.c` | Registro de propriedade, orçamento de mapeamentos, proteções e flags compartilhadas |
+| JIT Intel | `arch/amd64/syscall.c`, `src/core/guest_x86_emit.c` | Capstone, branches diretos ou pontos SIGTRAP registrados, frames locais e loads FS suportados |
+| JIT ARM64 | `arch/arm64/syscall.c`, `hooks.s` | Slots por ponto, registradores salvos e troca de TP host/convidado |
+| Sincronização | `src/threads/threading.c`, `src/core/guest_shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
+| Filesystem | `src/fs/guest_paths.c`, `linuxfs.c` | Tradução root/bind e filesystem Linux sintético |
+| Linkagem dinâmica | `elf/` | Shims x86-64 confiáveis, símbolos, RELR/GNU hash e fallback libc limitado |
+| Gráficos/rede | `src/graphics/`, `src/net/`, `modules/` | X11/GL, renderizador em software e netlink sintético |
+| Supervisão | `scripts/supervise.py` | Limites opcionais por amostragem e limpeza de grupos de processos |
+
+Nomes de módulos convidados sem caminho completo na tabela ficam em `src/core/`. Headers compartilhados ficam em `include/`; interfaces privadas ELF em `elf/`.
+
+## Fronteiras específicas por arquitetura
+
+**ARM64:** `svc #0` desvia para um slot JIT por ponto. O trampoline em assembly prepara o frame, usa uma stack JIT por thread host e troca TPIDR_EL0 para chamadas host. Clone retoma em svc+4 com x0=0. Recuperação de TP inválido ou ponteiros absolutos com bias é heurística e pode falhar.
+
+**Intel:** pontos de syscall suportados usam branch direto de cinco bytes quando a cauda deslocada é segura; caso contrário int3/SIGTRAP registrado redireciona ao trampoline gerado. O novo emissor usa frames abaixo da red zone, stack de hook por thread e preserva GPRs, RFLAGS e x87/MMX/SSE (FXSAVE64). Loads FS absolutos de 64 bits suportados usam base FS convidada por thread. Não é emulação completa de FS ou AVX. Threads nativas continuam opt-in até testes Darwin.
+
+Ambos compartilham adaptadores ABI Linux, em vez de encaminhar números Linux diretamente ao Darwin. Operações ausentes devem retornar erro traduzido, não sucesso fictício.
+
+## Ciclo de vida de processos e memória
+
+Fork convidado usa orçamento de sessão; TIDs são atribuídos antes da entrada do filho. Fork reinicia fila futex local e registro de TIDs. Exec reentra no loader com root, binds, argumentos/ambiente solicitados; credenciais virtuais têm transporte interno versionado. Identidades convidadas não mudam permissões Darwin reais.
+
+O registro VM rastreia mapeamentos e restringe hooks destrutivos. Futex local usa fila pthread intraprocesso; MAP_SHARED registrado tem adaptador de kernel limitado. Máscaras seletivas compartilhadas, contagens exatas de wake e requeue são incompletos. O supervisor é opcional e independente; amostra um grupo de processos, não um sandbox rígido.
+
+Consulte [Inicialização](PROCESS_STARTUP.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md).
