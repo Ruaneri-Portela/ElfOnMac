@@ -485,6 +485,10 @@ long hook_request_key(const char *type, const char *descr,
                       const char *callout_info, int32_t dest_keyring);
 long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
                  unsigned long a5);
+long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
+                      const struct timespec *timeout, int clkid);
+long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig);
+long hook_eopnotsupp(void);
 long hook_rt_sigtimedwait(const uint64_t *set, void *info,
                           const struct timespec *timeout,
                           size_t sigsetsize);

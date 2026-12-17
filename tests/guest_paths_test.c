@@ -57,6 +57,16 @@ int main(void) {
   assert(!eom_path_map(root, NULL, fd, "..", 1, out, sizeof(out)) && !strcmp(out, root));
   close(fd);
   assert(eom_path_map(root, NULL, -100, "/mnt/child", 1, out, 2) == -1 && errno == ENAMETOOLONG);
+  /* --chroot-hard: parsing de modos e recusa sem root */
+  assert(eom_hard_mode() == EOM_HARD_NONE);
+  assert(!eom_hard_mode_set("one-shot") && eom_hard_mode() == EOM_HARD_ONESHOT);
+  assert(!strcmp(eom_hard_mode_name(), "one-shot"));
+  assert(!eom_hard_mode_set("userland") && eom_hard_mode() == EOM_HARD_USERLAND);
+  assert(!eom_hard_mode_set("macos") && eom_hard_mode() == EOM_HARD_MACOS);
+  assert(eom_hard_mode_set("bogus") == -1 && errno == EINVAL);
+  assert(!eom_hard_mode_set("none") && eom_hard_mode() == EOM_HARD_NONE);
+  if (geteuid() != 0)
+    assert(eom_hard_prepare(root, EOM_HARD_ONESHOT) == -1 && errno == EPERM);
   unlink(probe); unlink(link); rmdir(mount); rmdir(root); rmdir(src);
   rmdir(nested); rmdir(base); free(base);
   puts("guest path and bind regression tests passed");

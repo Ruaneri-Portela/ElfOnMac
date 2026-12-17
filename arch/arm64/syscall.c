@@ -816,7 +816,7 @@ void *get_syscall_function(int nr) {
   case 111: /* timer_delete */ return hook_syscall_enosys;
   case 112: return hook_eperm;
   case 116: /* syslog */ return hook_syscall_enosys;
-  case 117: /* ptrace */ return hook_syscall_enosys;
+  case 117: return hook_eperm;
   case 118: return hook_sched_setparam;
   case 122: return hook_noop;
   case 127: return hook_sched_rr_get_interval;
@@ -862,7 +862,7 @@ void *get_syscall_function(int nr) {
   case 238: return hook_noop;
   case 239: /* move_pages */ return hook_syscall_enosys;
   case 240: /* rt_tgsigqueueinfo */ return hook_syscall_enosys;
-  case 241: /* perf_event_open */ return hook_syscall_enosys;
+  case 241: return hook_eperm;
   case 242: return hook_accept4;
   case 243: return hook_recvmmsg;
   case 262: /* fanotify_init */ return hook_syscall_enosys;
@@ -880,7 +880,7 @@ void *get_syscall_function(int nr) {
   case 275: return hook_sched_getattr;
   case 276: return hook_renameat2;
   case 277: return hook_seccomp;
-  case 280: /* bpf */ return hook_syscall_enosys;
+  case 280: return hook_eperm;
   case 281: return hook_execveat;
   case 282: /* userfaultfd */ return hook_syscall_enosys;
   case 283: return hook_membarrier;
@@ -892,12 +892,12 @@ void *get_syscall_function(int nr) {
   case 289: return hook_pkey_alloc;
   case 290: return hook_pkey_free;
   case 292: return hook_io_pgetevents;
-  case 293: /* rseq */ return hook_syscall_enosys;
+  case 293: return hook_rseq;
   case 294: /* kexec_file_load */ return hook_syscall_enosys;
   case 424: return hook_pidfd_send_signal;
-  case 425: /* io_uring_setup */ return hook_syscall_enosys;
-  case 426: /* io_uring_enter */ return hook_syscall_enosys;
-  case 427: /* io_uring_register */ return hook_syscall_enosys;
+  case 425: return hook_eopnotsupp;
+  case 426: return hook_eopnotsupp;
+  case 427: return hook_eopnotsupp;
   case 428: /* open_tree */ return hook_syscall_enosys;
   case 429: /* move_mount */ return hook_syscall_enosys;
   case 430: /* fsopen */ return hook_syscall_enosys;
@@ -918,7 +918,7 @@ void *get_syscall_function(int nr) {
   case 445: /* landlock_add_rule */ return hook_syscall_enosys;
   case 446: /* landlock_restrict_self */ return hook_syscall_enosys;
   case 448: /* process_mrelease */ return hook_syscall_enosys;
-  case 449: /* futex_waitv */ return hook_syscall_enosys;
+  case 449: return hook_futex_waitv;
   case 450: return hook_noop;
   case 451: return hook_cachestat;
   case 452: return hook_fchmodat2;

@@ -1321,6 +1321,7 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
 /* Field address recorded from a futex call site (diagnostic): lets the
  * bridge phases report when the TopicMonitor sem_t pointer changes. */
 static uintptr_t g_sem_field_addr;
+extern void *g_guest_stack_top;
 /* Guard page for the sem_t pointer field (diagnostic): while the bridged
  * handler runs, the page is read-only; a writer faults and the bridge
  * reports its PC before unprotecting. */
@@ -1365,6 +1366,21 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
       int reg=eom_vm_query(uaddr,&rlo,&rhi,&rprot,&rshared,&ranon);
       fprintf(stderr,"[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d anon=%d\n",
               reg,(unsigned long long)rlo,(unsigned long long)rhi,rprot,rshared,ranon);
+      if (uaddr && *(volatile uint32_t *)uaddr == 0x80000000u) {
+        uint64_t w64 = *(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL);
+        uintptr_t qlo = 0, qhi = 0;
+        int qprot = 0, qsh = 0, qan = 0;
+        int qreg = eom_vm_query((void *)(uintptr_t)w64, &qlo, &qhi, &qprot,
+                                &qsh, &qan);
+        fprintf(stderr,
+                "[DBG]   state64=%#llx target registered=%d [%#llx,%#llx) prot=%d anon=%d guest_stack=[%#llx,%#llx) in_stack=%d\n",
+                (unsigned long long)w64, qreg, (unsigned long long)qlo,
+                (unsigned long long)qhi, qprot, qan,
+                (unsigned long long)(uintptr_t)g_guest_stack_top - (16ULL << 20),
+                (unsigned long long)(uintptr_t)g_guest_stack_top,
+                w64 >= (uint64_t)(uintptr_t)g_guest_stack_top - (16ULL << 20) &&
+                    w64 < (uint64_t)(uintptr_t)g_guest_stack_top);
+      }
       if (fr && (op & 0x7f) == 0) {
         fprintf(stderr, "[DBG]   uaddr slots:");
         for (int k = 0; k < 0x480 / 8; k++)
@@ -6439,6 +6455,13 @@ long hook_chdir(const char *path) {
 long hook_chroot(const char *path) {
   char mapped[EOM_PATH_CAP];
   char real[PATH_MAX];
+  if (eom_hard_mode()) {
+    /* Ja estamos num chroot(2) nativo: o pedido do convidado vira um
+     * chroot real relativo a raiz atual (o processo roda como root). */
+    if (!path) return fail(14);
+    if (chroot(path)) return RET(-1);
+    return RET(chdir("/"));
+  }
   if (eom_bind_count()) return fail(16); /* do not silently remap existing binds */
   const char *p = map_guest_path(path, mapped, sizeof(mapped));
   if (!p) return RET(-1);
@@ -9718,3 +9741,103 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
     return fail(95); /* EOPNOTSUPP */
   }
 }
+
+/* ---- futex_waitv: espera no primeiro futex pronto -------------------
+ * struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 reserved; }.
+ * O Darwin nao espera em varios enderecos: rodamos em fatias de 10 ms por
+ * waiter, rechecando os valores entre elas. O timeout e absoluto. */
+struct eom_futex_waitv {
+  uint64_t val;
+  uint64_t uaddr;
+  uint32_t flags;
+  uint32_t reserved;
+};
+long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
+                      const struct timespec *timeout, int clkid) {
+  (void)clkid;
+  if (!waiters || !nr || nr > 128) return fail(22);
+  struct eom_futex_waitv *w = waiters;
+  uint64_t deadline = 0;
+  int has = timeout != NULL;
+  clockid_t hc = (flags & 256) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+  if (has) {
+    if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
+      return fail(22);
+    deadline = (uint64_t)timeout->tv_sec * 1000000000ull +
+               (uint64_t)timeout->tv_nsec;
+    struct timespec now;
+    clock_gettime(hc, &now);
+    if ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec >= deadline)
+      return fail(11); /* ETIMEDOUT */
+  }
+  /* Checagem inicial atomica: qualquer valor diferente -> EAGAIN. */
+  for (unsigned i = 0; i < nr; i++) {
+    uint32_t cur = 0;
+    memcpy(&cur, (void *)(uintptr_t)w[i].uaddr, 4);
+    if (cur != (uint32_t)w[i].val) return fail(11);
+  }
+  for (;;) {
+    for (unsigned i = 0; i < nr; i++) {
+      struct timespec slice = {0, 10000000};
+      if (has) {
+        struct timespec now;
+        clock_gettime(hc, &now);
+        uint64_t n =
+            (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+        if (n >= deadline) return fail(11);
+        uint64_t rem = deadline - n;
+        if (rem < 10000000) {
+          slice.tv_sec = (time_t)(rem / 1000000000ull);
+          slice.tv_nsec = (long)(rem % 1000000000ull);
+        }
+      }
+      int op = (int)(w[i].flags & 128); /* FUTEX_PRIVATE_FLAG */
+      long r = hook_futex((void *)(uintptr_t)w[i].uaddr, op, (int)w[i].val,
+                          &slice, NULL, 0);
+      if (r == 0 || r == -11) return (long)i; /* acordado / valor mudou */
+      if (r != -110 && r != -4) return r;
+      if (r == -110 && has) {
+        struct timespec now;
+        clock_gettime(hc, &now);
+        if ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec >=
+            deadline)
+          return fail(11);
+      }
+    }
+  }
+}
+
+/* ---- rseq: registro por thread --------------------------------------
+ * O Darwin nao aborta sequencias reiniciaveis; a area ABI e preenchida com
+ * valores seguros (cpu 0, sem rseq_cs) para o fast path de sched_getcpu. */
+struct eom_rseq {
+  uint32_t cpu_id_start;
+  uint32_t cpu_id;
+  uint64_t rseq_cs;
+  uint32_t flags;
+  uint32_t node_id;
+  uint32_t mm_cid;
+  uint32_t __pad;
+};
+static __thread void *g_rseq_area;
+long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig) {
+  (void)sig;
+  if (flags & ~1) return fail(22);
+  if (flags & 1) { /* RSEQ_FLAG_UNREGISTER */
+    g_rseq_area = NULL;
+    return 0;
+  }
+  if (!area) return fail(14);
+  if (len < 32 || (len & 31)) return fail(22);
+  if ((uintptr_t)area & 31) return fail(22);
+  struct eom_rseq *r = area;
+  r->cpu_id_start = 0;
+  r->cpu_id = 0;
+  r->rseq_cs = 0;
+  r->flags = 0;
+  r->node_id = 0;
+  r->mm_cid = 0;
+  g_rseq_area = area;
+  return 0;
+}
+long hook_eopnotsupp(void) { return fail(95); }

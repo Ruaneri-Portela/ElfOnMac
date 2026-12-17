@@ -19,8 +19,8 @@ O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxilia
 
 ```text
 ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
-         [--block DEV[,DEV...]] [--tmp DIR] [--libc-stub | --no-libc-stub]
-         [--] ELF [args...]
+         [--block DEV[,DEV...]] [--chroot-hard MODE] [--tmp DIR]
+         [--libc-stub | --no-libc-stub] [--] ELF [args...]
 ```
 
 | Opção | Comportamento |
@@ -30,6 +30,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
+| `--chroot-hard MODE` | Usa `chroot(2)` nativo do macOS (exige root): `one-shot`, `userland` ou `macos` |
 | `--tmp DIR`, `--tmp_path DIR` | Força o diretório `/tmp` do convidado (criado se preciso); vale também dentro de `--root` |
 | `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
 | `-h`, `--help` | Mostra o resumo completo de opções e ambiente |
@@ -49,6 +50,10 @@ A mesma lista limita o acesso a sockets IP: sem interface permitida, `socket()` 
 ## Dispositivos de bloco
 
 Dentro de `--root`, o `/dev` não tem nós de disco por padrão. `--block all` expõe todos os discos e partições do host como `sd*`; `--block sdb` (ou uma lista separada por vírgula, ou opções repetidas) expõe apenas os nomes escolhidos, e nomear um disco inclui as suas partições. A mesma lista filtrada alimenta `/proc/partitions`, `/sys/block` e `/sys/class/block`, então `lsblk` e `blkid` só enxergam o que foi permitido. `/dev/pts` fica vazio: os slaves de pty são resolvidos sob demanda pelos hooks de pty.
+
+## Chroot nativo (chroot-hard)
+
+`--chroot-hard MODE` chama o `chroot(2)` real do macOS em `--root` em vez de emular caminhos (exige root). Modos: `one-shot` roda um único comando ELF com o `/dev`, `/proc` e `/tmp` do próprio rootfs; `userland` monta também o ambiente Linux emulado (device nodes, `/proc`, `/sys`, `/tmp` privado) dentro da raiz antes de rodar o ELF; `macos` não carrega ELF nenhum - faz `execv` de um comando Mach-O nativo (padrão `/bin/sh`) dentro da raiz, útil para entrar num userland macOS. `--bind` não pode ser combinado com chroot nativo.
 
 ## Rootfs e libc
 

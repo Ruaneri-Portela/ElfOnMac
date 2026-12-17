@@ -19,8 +19,8 @@ The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy
 
 ```text
 ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
-         [--block DEV[,DEV...]] [--tmp DIR] [--libc-stub | --no-libc-stub]
-         [--] ELF [args...]
+         [--block DEV[,DEV...]] [--chroot-hard MODE] [--tmp DIR]
+         [--libc-stub | --no-libc-stub] [--] ELF [args...]
 ```
 
 | Option | Behaviour |
@@ -30,6 +30,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 | `--bind /absolute/path` | Map the same path in host and guest |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
 | `--block DEV[,DEV...]` | Expose only these block devices in the guest `/dev` (`all`, `none`; repeatable). Default inside `--root`: none |
+| `--chroot-hard MODE` | Use a real macOS `chroot(2)` (requires root): `one-shot`, `userland` or `macos` |
 | `--tmp DIR`, `--tmp_path DIR` | Force the guest `/tmp` directory (created if needed); also applies inside `--root` |
 | `--libc-stub` / `--no-libc-stub` | Force / disable the automatic fallback bridge |
 | `-h`, `--help` | Print the full option and environment summary |
@@ -49,6 +50,10 @@ The same list limits IP socket access: with no interface allowed, IPv4/IPv6 `soc
 ## Block devices
 
 Inside `--root`, `/dev` contains no disk nodes by default. `--block all` exposes every host disk and partition as `sd*`; `--block sdb` (or a comma-separated list, or repeated options) exposes only the named devices, and naming a disk also exposes its partitions. The same filtered list feeds `/proc/partitions`, `/sys/block` and `/sys/class/block`, so `lsblk` and `blkid` only see what was allowed. `/dev/pts` is kept empty: pty slaves are resolved on demand by the pty hooks.
+
+## Native chroot (chroot-hard)
+
+`--chroot-hard MODE` calls the real macOS `chroot(2)` on `--root` instead of emulating paths (requires root). Modes: `one-shot` runs a single ELF command with the rootfs's own `/dev`, `/proc` and `/tmp`; `userland` additionally sets up the emulated Linux environment (device nodes, `/proc`, `/sys`, private `/tmp`) inside the root before running the ELF; `macos` does not load an ELF at all - it `execv`s a native Mach-O command (default `/bin/sh`) inside the root, which is useful to enter a macOS userland chroot. `--bind` cannot be combined with a hard chroot.
 
 ## Root filesystem and libc
 
