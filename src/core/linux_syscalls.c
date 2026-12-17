@@ -994,6 +994,7 @@ long hook_ioprio_set(int which, int who, int priority) {
 #define LINUX_O_NOATIME 0x40000
 #define LINUX_AT_SYMLINK_NOFOLLOW 0x100
 #define LINUX_AT_EACCESS 0x200
+#define LINUX_AT_EMPTY_PATH 0x1000
 #define LINUX_AT_REMOVEDIR 0x200
 
 static int mac_dirfd(int fd) {
@@ -3382,33 +3383,120 @@ long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
   return sent ? sent : last;
 }
 
+/* msghdr/cmsghdr do Linux AArch64 usam size_t (8 bytes) para
+ * msg_iovlen/msg_controllen/cmsg_len e alinhamento 8; o Darwin usa
+ * int/socklen_t e alinhamento 4. Traduzimos campo a campo. */
+struct linux_msghdr {
+  void *msg_name;
+  unsigned int msg_namelen;
+  unsigned int __pad0;
+  void *msg_iov;
+  unsigned long msg_iovlen;
+  void *msg_control;
+  unsigned long msg_controllen;
+  int msg_flags;
+  int __pad1;
+};
+struct linux_cmsghdr {
+  size_t cmsg_len;
+  int cmsg_level;
+  int cmsg_type;
+};
+#define LIN_CMSG_ALIGN(n) (((n) + 7) & ~(size_t)7)
+#define MAC_CMSG_ALIGN(n) (((n) + 3) & ~(size_t)3)
+
+static size_t cmsg_lin_to_mac(const void *lin, size_t linlen, void *mac,
+                              size_t maclen) {
+  size_t off = 0, used = 0;
+  while (off + sizeof(struct linux_cmsghdr) <= linlen) {
+    const struct linux_cmsghdr *lc =
+        (const struct linux_cmsghdr *)((const char *)lin + off);
+    if (lc->cmsg_len < sizeof(*lc) || off + lc->cmsg_len > linlen) break;
+    size_t data = lc->cmsg_len - sizeof(*lc);
+    size_t need = CMSG_SPACE(data);
+    if (used + need > maclen) break;
+    struct cmsghdr *mc = (struct cmsghdr *)((char *)mac + used);
+    mc->cmsg_len = CMSG_LEN(data);
+    /* Linux SOL_SOCKET = 1; Darwin = 0xffff (SCM_RIGHTS idem). */
+    mc->cmsg_level = lc->cmsg_level == 1 ? SOL_SOCKET : lc->cmsg_level;
+    mc->cmsg_type = lc->cmsg_type;
+    memcpy(CMSG_DATA(mc), (const char *)lc + sizeof(*lc), data);
+    used += need;
+    off += LIN_CMSG_ALIGN(lc->cmsg_len);
+  }
+  return used;
+}
+
+static size_t cmsg_mac_to_lin(const void *mac, size_t maclen, void *lin,
+                              size_t linlen) {
+  size_t off = 0, used = 0;
+  while (off + sizeof(struct cmsghdr) <= maclen) {
+    const struct cmsghdr *mc =
+        (const struct cmsghdr *)((const char *)mac + off);
+    if (mc->cmsg_len < sizeof(*mc) || off + mc->cmsg_len > maclen) break;
+    size_t data = mc->cmsg_len - sizeof(*mc);
+    size_t need = LIN_CMSG_ALIGN(sizeof(struct linux_cmsghdr) + data);
+    if (used + need > linlen) break;
+    struct linux_cmsghdr *lc = (struct linux_cmsghdr *)((char *)lin + used);
+    lc->cmsg_len = sizeof(*lc) + data;
+    lc->cmsg_level = mc->cmsg_level == SOL_SOCKET ? 1 : mc->cmsg_level;
+    lc->cmsg_type = mc->cmsg_type;
+    memcpy((char *)lc + sizeof(*lc), CMSG_DATA(mc), data);
+    used += need;
+    off += MAC_CMSG_ALIGN(mc->cmsg_len);
+  }
+  return used;
+}
+
+/* Flags de saida do recvmsg: os bits de truncamento/EOR diferem. */
+static int mac_to_lin_msg_flags(int f) {
+  int l = f & 0x7;             /* OOB, PEEK, DONTROUTE iguais */
+  if (f & 0x8) l |= 0x80;      /* EOR */
+  if (f & 0x10) l |= 0x20;     /* TRUNC */
+  if (f & 0x20) l |= 0x8;      /* CTRUNC */
+  if (f & 0x40) l |= 0x100;    /* WAITALL */
+  return l;
+}
+
 long hook_sendmsg(int fd, const void *msg, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  const struct msghdr *m = (const struct msghdr *)msg;
+  const struct linux_msghdr *m = (const struct linux_msghdr *)msg;
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
     size_t n = 0;
     for (size_t i = 0; i < m->msg_iovlen && n < sizeof(tmp); i++) {
-      size_t c = m->msg_iov[i].iov_len;
+      const struct iovec *iv = &((const struct iovec *)m->msg_iov)[i];
+      size_t c = iv->iov_len;
       if (n + c > sizeof(tmp)) c = sizeof(tmp) - n;
-      memcpy(tmp + n, m->msg_iov[i].iov_base, c);
+      memcpy(tmp + n, iv->iov_base, c);
       n += c;
     }
     return nl_sendto(fd, tmp, n);
   }
-  struct msghdr mm = *m;
+  struct msghdr mm;
+  memset(&mm, 0, sizeof(mm));
+  mm.msg_iov = m->msg_iov;
+  mm.msg_iovlen = (int)m->msg_iovlen;
   struct sockaddr_storage ss;
   if (m->msg_name && m->msg_namelen >= 2) {
     mm.msg_namelen = lin_to_mac_sockaddr(m->msg_name, m->msg_namelen, &ss);
     mm.msg_name = &ss;
   }
+  unsigned char cbuf[2048];
+  if (m->msg_control && m->msg_controllen) {
+    size_t n = cmsg_lin_to_mac(m->msg_control, m->msg_controllen, cbuf,
+                               sizeof(cbuf));
+    if (n) {
+      mm.msg_control = cbuf;
+      mm.msg_controllen = (socklen_t)n;
+    }
+  }
   return RET(sendmsg(fd, &mm, flags));
 }
 long hook_recvmsg(int fd, void *msg, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  struct msghdr *m = (struct msghdr *)msg;
+  struct linux_msghdr *m = (struct linux_msghdr *)msg;
   struct sockaddr_storage ss;
-  struct msghdr mm = *m;
   if (nl_is_fd(fd)) {
     /* netlink emulado: o remetente e sempre o kernel (sockaddr_nl) */
     if (m->msg_name && m->msg_namelen >= 12) {
@@ -3417,19 +3505,38 @@ long hook_recvmsg(int fd, void *msg, int flags) {
       *(uint16_t *)p = 16;
       m->msg_namelen = 12;
     }
-    mm.msg_name = NULL;
-    mm.msg_namelen = 0;
+    struct msghdr mm;
+    memset(&mm, 0, sizeof(mm));
+    mm.msg_iov = m->msg_iov;
+    mm.msg_iovlen = (int)m->msg_iovlen;
     long r = RET(recvmsg(fd, &mm, flags));
     if (elf_debug())
       fprintf(stderr, "[DBG] nl recvmsg -> %ld\n", r);
     return r;
   }
+  struct msghdr mm;
+  memset(&mm, 0, sizeof(mm));
+  mm.msg_iov = m->msg_iov;
+  mm.msg_iovlen = (int)m->msg_iovlen;
   mm.msg_name = &ss;
   mm.msg_namelen = sizeof(ss);
+  unsigned char cbuf[2048];
+  size_t guest_ctrl = m->msg_control ? m->msg_controllen : 0;
+  if (guest_ctrl) {
+    mm.msg_control = cbuf;
+    mm.msg_controllen = guest_ctrl < sizeof(cbuf) ? (socklen_t)guest_ctrl
+                                                  : (socklen_t)sizeof(cbuf);
+  }
   long r = RET(recvmsg(fd, &mm, flags));
-  if (r >= 0 && m->msg_name)
-    m->msg_namelen = (socklen_t)mac_to_lin_sockaddr(
-        (struct sockaddr *)&ss, mm.msg_namelen, m->msg_name, m->msg_namelen);
+  if (r >= 0) {
+    if (m->msg_name)
+      m->msg_namelen = (unsigned int)mac_to_lin_sockaddr(
+          (struct sockaddr *)&ss, mm.msg_namelen, m->msg_name, m->msg_namelen);
+    if (m->msg_control)
+      m->msg_controllen =
+          cmsg_mac_to_lin(cbuf, mm.msg_controllen, m->msg_control, guest_ctrl);
+    m->msg_flags = mac_to_lin_msg_flags(mm.msg_flags);
+  }
   return r;
 }
 long hook_socketpair(int domain, int type, int protocol, int *sv) {
@@ -3597,11 +3704,43 @@ static void eom_pty_register(unsigned int n, const char *path) {
     return;
   }
 }
+static int eom_pty_fd_number(int fd, unsigned int *out);
 static const char *eom_pty_lookup(unsigned int n) {
   for (int i = 0; i < EOM_PTY_SLOTS; i++)
     if (g_eom_ptys[i].path[0] && g_eom_ptys[i].n == n)
       return g_eom_ptys[i].path;
+  /* O pty pode ter sido alocado noutro processo (monitor do sshd): procura
+   * entre os fds herdados deste processo e registra o caminho encontrado. */
+  for (int fd = 0; fd < 1024; fd++) {
+    unsigned int fn;
+    if (eom_pty_fd_number(fd, &fn) == 0 && fn == n) {
+      for (int i = 0; i < EOM_PTY_SLOTS; i++)
+        if (g_eom_ptys[i].path[0] && g_eom_ptys[i].n == n)
+          return g_eom_ptys[i].path;
+    }
+  }
   return NULL;
+}
+/* Descobre o numero do pty de um fd (master via TIOCPTYGNAME, slave pelo
+ * minor de st_rdev) e registra o caminho Darwin correspondente. */
+static int eom_pty_fd_number(int fd, unsigned int *out) {
+  char name[128] = {0};
+  struct stat st;
+  unsigned int n;
+  if (ioctl(fd, TIOCPTYGNAME, name) == 0 &&
+      sscanf(name, "/dev/ttys%u", &n) == 1) {
+    eom_pty_register(n, name);
+    *out = n;
+    return 0;
+  }
+  if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && (st.st_rdev >> 24) == 16) {
+    n = (unsigned int)(st.st_rdev & 0xffffff);
+    snprintf(name, sizeof(name), "/dev/ttys%03u", n);
+    eom_pty_register(n, name);
+    *out = n;
+    return 0;
+  }
+  return -1;
 }
 /* Devolve o caminho Darwin do slave para um caminho Linux /dev/pts/N,
  * ou NULL quando nao e desse formato. */
@@ -3656,6 +3795,8 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
    * TIOCGPTN registrou. */
   if (path && (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx")))
     return RET(open("/dev/ptmx", linux_to_mac_open_flags(flags), mode));
+  if (path && !strcmp(path, "/dev/tty"))
+    return RET(open("/dev/tty", linux_to_mac_open_flags(flags), mode));
   if (path && !strncmp(path, "/dev/pts/", 9)) {
     const char *slave = eom_pty_slave_path(path);
     if (!slave) return fail(2); /* ENOENT */
@@ -3847,6 +3988,27 @@ long hook_eventfd2(unsigned int initval, int flags) {
   close(p[0]);
   close(p[1]);
   return fail(24); /* EMFILE */
+}
+/* AIO do Linux emulado sobre um pipe: io_setup devolve o read end (que o
+ * nginx registra no epoll) e guarda o write end na tabela do eventfd.
+ * Sem aio configurado nada e submetido; io_destroy fecha o par. */
+long hook_io_setup(unsigned nr_events, void *ctxp) {
+  (void)nr_events;
+  if (!ctxp) return fail(14);
+  int p[2];
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return RET(-1);
+  if (p[0] >= EOM_EVENTFD_MAX) {
+    close(p[0]);
+    close(p[1]);
+    return fail(24); /* EMFILE */
+  }
+  g_eventfd_wr[p[0]] = p[1];
+  g_eventfd_valid[p[0]] = 1;
+  *(unsigned long *)ctxp = (unsigned long)p[0];
+  return 0;
+}
+long hook_io_destroy(unsigned long ctx) {
+  return hook_close_fd((int)ctx) < 0 ? fail(9) : 0;
 }
 /* epoll emulado sobre kqueue: o fd entregue ao convidado e um kqueue do
  * host e o udata de cada kevent carrega o data do epoll_event. */
@@ -4302,9 +4464,6 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   struct linux_termios *lt = (struct linux_termios *)arg;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long out;
-  if (elf_debug() && (req == 0x80045430 || req == 0xffffffff80045430UL ||
-                      req == 0x40045431))
-    fprintf(stderr, "[DBG] pty ioctl fd=%d req=%#lx arg=%#lx\n", fd, req, arg);
   switch (req) {
   case 0xffffffff80086601UL: /* FS_IOC_GETFLAGS sign-extended by AArch64. */
     if (!arg)
@@ -4384,11 +4543,8 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   case 0x80045430: /* TIOCGPTN -> TIOCPTYGNAME */
   case 0xffffffff80045430UL: /* pedido sign-extended pela ABI do convidado */
   {
-    char name[128] = {0};
-    if (ioctl(fd, TIOCPTYGNAME, name) < 0) return RET(-1);
     unsigned int n;
-    if (sscanf(name, "/dev/ttys%u", &n) != 1) return fail(22);
-    eom_pty_register(n, name);
+    if (eom_pty_fd_number(fd, &n) < 0) return fail(25); /* ENOTTY */
     if (!arg) return fail(14);
     *(unsigned int *)(uintptr_t)arg = n;
     return 0;
@@ -4472,6 +4628,31 @@ long hook_lseek(int fd, long offset, int whence) {
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   char mapped[EOM_PATH_CAP];
   if (!path) return fail(14);
+  /* /proc/self/fd/N: o ttyname compara o stat do alvo com fstat(fd).
+   * Para ptys devolvemos /dev/pts/N, que o resto dos hooks resolve. */
+  const char *fdp = NULL;
+  if (!strncmp(path, "/proc/self/fd/", 14)) fdp = path + 14;
+  else if (!strncmp(path, "/proc/thread-self/fd/", 21)) fdp = path + 21;
+  else if (!strncmp(path, "/proc/", 6)) {
+    char *end;
+    strtoul(path + 6, &end, 10);
+    if (end != path + 6 && !strncmp(end, "/fd/", 4)) fdp = end + 4;
+  }
+  if (fdp && *fdp) {
+    char *end;
+    long fd = strtol(fdp, &end, 10);
+    if (!*end && fd >= 0 && fd <= 0x7fffffff) {
+      unsigned int n;
+      if (eom_pty_fd_number((int)fd, &n) == 0) {
+        if (!bufsiz) return fail(22);
+        char tmp[32];
+        int len = snprintf(tmp, sizeof(tmp), "/dev/pts/%u", n);
+        size_t c = (size_t)len < bufsiz ? (size_t)len : bufsiz;
+        memcpy(buf, tmp, c);
+        return (long)c;
+      }
+    }
+  }
   long v = lfs_readlink(path, buf, bufsiz);
   if (v >= 0) return v;
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
@@ -4538,6 +4719,8 @@ long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   /* Linux AArch64 fchmodat is a three-argument syscall; x3 is unspecified. */
   flags = 0;
+  const char *slave = eom_pty_slave_path(path);
+  if (slave) return RET(fchmodat(AT_FDCWD, slave, (mode_t)mode, 0));
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
   if (!path) return RET(-1);
@@ -4558,6 +4741,8 @@ long hook_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
     if (uid >= 0) uid = getuid();
     if (gid >= 0) gid = getgid();
   }
+  const char *slave = eom_pty_slave_path(path);
+  if (slave) return RET(fchownat(AT_FDCWD, slave, (uid_t)uid, (gid_t)gid, 0));
   if (flags & ~LINUX_AT_SYMLINK_NOFOLLOW) return fail(22);
   path = map_guest_path_at(dirfd,path,!flags,mapped,sizeof(mapped));
   if (!path) return RET(-1);
@@ -4605,9 +4790,9 @@ long hook_utimensat(int dirfd, const char *path, const struct timespec *ts,
                     int flags) {
   char mapped[EOM_PATH_CAP];
   int nofollow = !!(flags & LINUX_AT_SYMLINK_NOFOLLOW);
-  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | 0x1000)) return fail(22);
+  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)) return fail(22);
   /* AT_EMPTY_PATH com path vazio age sobre o proprio dirfd. */
-  if (path && !*path && (flags & 0x1000)) path = NULL;
+  if (path && !*path && (flags & LINUX_AT_EMPTY_PATH)) path = NULL;
   const char *p = path ? map_guest_path_at(dirfd, path, !nofollow, mapped, sizeof(mapped)) : NULL;
   if (path && !p) return RET(-1);
   /* O Darwin nao aceita path NULL em utimensat: usa futimens. Os bits de

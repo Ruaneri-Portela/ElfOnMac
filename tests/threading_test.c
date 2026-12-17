@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -107,7 +108,9 @@ int main(void) {
   assert(child>=0);
   if(!child){
     alarm(3);
-    _exit(elf_futex(words+1,FUTEX_WAKE_PRIVATE,1,NULL,0,0)==0?0:1);
+    int wrc=elf_futex(words+1,FUTEX_WAKE_PRIVATE,1,NULL,0,0);
+    if(getenv("EOM_DEBUG_THR"))fprintf(stderr,"[child] wake rc=%d\n",wrc);
+    _exit(wrc==0?0:1);
   }
   int status;
   assert(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);

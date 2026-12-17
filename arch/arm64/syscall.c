@@ -759,8 +759,8 @@ void *get_syscall_function(int nr) {
   case 291: return hook_statx;
 
   /* Linux ABI calls without a safe Darwin equivalent: deliberate ENOSYS. */
-  case 0: /* io_setup */ return hook_syscall_enosys;
-  case 1: /* io_destroy */ return hook_syscall_enosys;
+  case 0: /* io_setup */ return hook_io_setup;
+  case 1: /* io_destroy */ return hook_io_destroy;
   case 2: /* io_submit */ return hook_syscall_enosys;
   case 3: /* io_cancel */ return hook_syscall_enosys;
   case 4: /* io_getevents */ return hook_syscall_enosys;
@@ -1208,6 +1208,8 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     unsigned fields = x18_fields(instr), shadow = 0;
     for (unsigned bits=fields; bits; bits &= bits-1)
       if (((instr >> __builtin_ctz(bits)) & 31)==18) shadow = fields;
+    if (shadow && getenv("EOM_X18_SHADOW") && !strcmp(getenv("EOM_X18_SHADOW"), "0"))
+      shadow = 0;
     if (!tp_op && !shadow && (instr & 0xFFE0001F) != 0xD4000001)
       continue; // não SVC
     if (!is_exec_addr((uint64_t)((int64_t)(uintptr_t)p - img_bias)))

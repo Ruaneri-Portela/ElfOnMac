@@ -92,6 +92,27 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           si->si_addr,
           (unsigned long long)uc->uc_mcontext->__ss.__rip,
           (unsigned long long)uc->uc_mcontext->__ss.__rsp);
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr,
+            "[CRASH-REG] rax=%#llx rbx=%#llx rcx=%#llx rdx=%#llx rsi=%#llx "
+            "rdi=%#llx rbp=%#llx r8=%#llx r9=%#llx r10=%#llx r11=%#llx "
+            "r12=%#llx r13=%#llx r14=%#llx r15=%#llx rflags=%#llx\n",
+            (unsigned long long)uc->uc_mcontext->__ss.__rax,
+            (unsigned long long)uc->uc_mcontext->__ss.__rbx,
+            (unsigned long long)uc->uc_mcontext->__ss.__rcx,
+            (unsigned long long)uc->uc_mcontext->__ss.__rdx,
+            (unsigned long long)uc->uc_mcontext->__ss.__rsi,
+            (unsigned long long)uc->uc_mcontext->__ss.__rdi,
+            (unsigned long long)uc->uc_mcontext->__ss.__rbp,
+            (unsigned long long)uc->uc_mcontext->__ss.__r8,
+            (unsigned long long)uc->uc_mcontext->__ss.__r9,
+            (unsigned long long)uc->uc_mcontext->__ss.__r10,
+            (unsigned long long)uc->uc_mcontext->__ss.__r11,
+            (unsigned long long)uc->uc_mcontext->__ss.__r12,
+            (unsigned long long)uc->uc_mcontext->__ss.__r13,
+            (unsigned long long)uc->uc_mcontext->__ss.__r14,
+            (unsigned long long)uc->uc_mcontext->__ss.__r15,
+            (unsigned long long)uc->uc_mcontext->__ss.__rflags);
 #elif defined(__aarch64__) || defined(__arm64__)
   {
     uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
@@ -1859,8 +1880,11 @@ int main(int argc, const char **argv) {
     has_interp = 1;
     g_prefer_low_mmap = 1; /* bibliotecas junto da imagem para o JIT */
     if (elfonmac_verbose)
-      fprintf(stderr, "[+] interp %s @ %p entry=0x%llx\n", interp_path, ib,
-              (unsigned long long)interp_entry);
+      fprintf(stderr,
+              "[+] interp %s @ %p entry=0x%llx lo=%#llx span=%#llx bias=%lld\n",
+              interp_path, ib, (unsigned long long)interp_entry,
+              (unsigned long long)ilo, (unsigned long long)ispan,
+              (long long)interp_bias);
   }
 
   /*
@@ -2805,6 +2829,15 @@ int main(int argc, const char **argv) {
     }
     AX(0, 0); /* AT_NULL */
 #undef AX
+    if (getenv("ELFONMAC_DEBUG")) {
+      fprintf(stderr, "[AUXV] main base=%p lo=%#llx hi=%#llx",
+              base, (unsigned long long)lo, (unsigned long long)hi);
+      for (size_t k = 0; auxv[k]; k += 2)
+        if (auxv[k] == 3 || auxv[k] == 7 || auxv[k] == 9)
+          fprintf(stderr, " AT_%llu=%#llx", (unsigned long long)auxv[k],
+                  (unsigned long long)auxv[k + 1]);
+      fprintf(stderr, "\n");
+    }
     g_guest_auxv = auxv;
   }
   lfs_set_context(g_guest_elf ? g_guest_elf : argv[1], guest_argv,

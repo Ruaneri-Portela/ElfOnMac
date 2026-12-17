@@ -1520,6 +1520,14 @@ void arch_enter(void *entry, int argc, const char **argv) {
   extern const char **g_guest_envp;
   extern int g_guest_envc;
   extern const char *g_guest_elf;
+  extern const uint64_t *g_guest_auxv;
+  uint64_t at_base = 0;
+  if (g_guest_auxv)
+    for (size_t i = 0; g_guest_auxv[i]; i += 2)
+      if (g_guest_auxv[i] == 7) {
+        at_base = g_guest_auxv[i + 1];
+        break;
+      }
   size_t stack_size=8ULL*1024*1024;
   size_t guard=(size_t)sysconf(_SC_PAGESIZE);
   void *mem=mmap(NULL,stack_size+guard,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
@@ -1527,7 +1535,7 @@ void arch_enter(void *entry, int argc, const char **argv) {
   if(mprotect(mem,guard,PROT_NONE))die("protect guest stack guard");
   uint64_t aux[]={
     3,aux_phdr,4,aux_phent,5,aux_phnum,6,g_guest_page_size,
-    7,0,9,aux_entry,11,(uint64_t)hook_getuid(),12,(uint64_t)hook_geteuid(),
+    7,at_base,9,aux_entry,11,(uint64_t)hook_getuid(),12,(uint64_t)hook_geteuid(),
     13,(uint64_t)hook_getgid(),14,(uint64_t)hook_getegid(),
     17,100,23,0
   };

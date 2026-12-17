@@ -18,6 +18,13 @@ typedef struct waiter {
  * belongs to the waiter, not to a hash bucket shared by unrelated addresses. */
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static waiter_t *waiters;
+/* A guest signal handler runs on the interrupted host thread and may call
+ * futex itself (fish's SIGCHLD handler posts to a condvar). queue_depth is
+ * non-zero while this thread holds queue_lock: a reentrant WAIT must not
+ * sleep and a reentrant WAKE only proceeds if it can take the lock with a
+ * trylock (the outer frame is normally inside cond_wait, which releases
+ * it). */
+static __thread int queue_depth;
 
 static pthread_once_t queue_once=PTHREAD_ONCE_INIT;
 static void queue_prepare(void){pthread_mutex_lock(&queue_lock);}
@@ -25,6 +32,7 @@ static void queue_parent(void){pthread_mutex_unlock(&queue_lock);}
 static void queue_child(void){
   /* Only the forking thread survives. Never traverse parent waiters. */
   waiters=NULL;
+  queue_depth=0;
   pthread_mutex_unlock(&queue_lock);
 }
 static void queue_setup(void){pthread_atfork(queue_prepare,queue_parent,queue_child);}
@@ -143,14 +151,32 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     waiter_t w = { .addr = uaddr, .mask = mask };
     if (pthread_cond_init(&w.cond, NULL))
       return -12;
+    if (queue_depth) {
+      /* Reentrant wait from a signal handler: sleeping would need the
+       * outer frame's lock. Report a spurious wakeup instead. */
+      pthread_cond_destroy(&w.cond);
+      return -11;
+    }
     pthread_mutex_lock(&queue_lock);
+    queue_depth = 1;
     int r = 0;
     if (atomic_load((_Atomic uint32_t *)uaddr) != val) {
       r = -11;
     } else {
       w.next = waiters;
       waiters = &w;
+      int rechecked = 0;
       while (!w.woken) {
+        /* A reentrant signal handler may have consumed the wake between
+         * our value check and this sleep; the kernel's wait is atomic
+         * against that, so re-check the word once before blocking. */
+        if (!rechecked) {
+          rechecked = 1;
+          if (atomic_load((_Atomic uint32_t *)uaddr) != val) {
+            r = -11;
+            break;
+          }
+        }
         int err = wait_on_deadline(&w, clock, timeout ? &deadline : NULL);
         if (!w.woken && err) {
           r = err == ETIMEDOUT ? -110 : -22;
@@ -162,6 +188,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         p = &(*p)->next;
       *p = w.next;
     }
+    queue_depth = 0;
     pthread_mutex_unlock(&queue_lock);
     pthread_cond_destroy(&w.cond);
     return r;
@@ -169,8 +196,20 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
   if (base == FUTEX_WAKE || base == FUTEX_WAKE_BITSET) {
     if (val > INT32_MAX)
       return -22;
+    if (queue_depth) {
+      /* Reentrant wake: only possible from the outer wait's cond_wait,
+       * where the lock is free. If it is not free, skip the wake instead
+       * of deadlocking. */
+      if (pthread_mutex_trylock(&queue_lock))
+        return 0;
+      int n = wake_locked(uaddr, (int)val, mask);
+      pthread_mutex_unlock(&queue_lock);
+      return n;
+    }
     pthread_mutex_lock(&queue_lock);
+    queue_depth = 1;
     int n = wake_locked(uaddr, (int)val, mask);
+    queue_depth = 0;
     pthread_mutex_unlock(&queue_lock);
     return n;
   }
