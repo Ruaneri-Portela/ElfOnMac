@@ -2200,6 +2200,50 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_sigfillset: if(!a){guest_errno=22;return -1;}memset((void *)a,0,128);*(uint64_t *)a=UINT64_MAX&~(UINT64_C(3)<<31);return 0;
   case EOM_LC_sigpending: {if(!a){guest_errno=14;return -1;}uint64_t bits=0;long rc=hook_rt_sigpending(&bits,8);if(rc<0)return result(rc);memset((void *)a,0,128);memcpy((void *)a,&bits,8);return 0;}
   case EOM_LC_sigsuspend: return result(hook_rt_sigsuspend((const uint64_t *)a,8));
+  case EOM_LC_wcslen: {const int32_t *p=(void *)a,*q=p;while(*q)q++;return q-p;}
+  case EOM_LC_wcsnlen: {const int32_t *p=(void *)a;size_t n=0;while(n<(size_t)b&&p[n])n++;return n;}
+  case EOM_LC_wmemcmp: {const int32_t *p=(void *)a,*q=(void *)b;for(size_t i=0;i<(size_t)c;i++)if(p[i]!=q[i])return p[i]<q[i]?-1:1;return 0;}
+  case EOM_LC_wmemcpy: {if((size_t)c>SIZE_MAX/4)_exit(134);return (long)memcpy((void *)a,(void *)b,(size_t)c*4);}
+  case EOM_LC_wmemmove: {if((size_t)c>SIZE_MAX/4)_exit(134);return (long)memmove((void *)a,(void *)b,(size_t)c*4);}
+  case EOM_LC_wmemset: {int32_t *p=(void *)a;for(size_t i=0;i<(size_t)c;i++)p[i]=(int32_t)b;return a;}
+  case EOM_LC_wmemchr: {int32_t *p=(void *)a;for(size_t i=0;i<(size_t)c;i++)if(p[i]==(int32_t)b)return (long)(p+i);return 0;}
+  case EOM_LC_wcscmp: {const int32_t *p=(void *)a,*q=(void *)b;while(*p&&*p==*q){p++;q++;}return *p==*q?0:*p<*q?-1:1;}
+  case EOM_LC_wcsncmp: {const int32_t *p=(void *)a,*q=(void *)b;for(size_t i=0;i<(size_t)c;i++){if(p[i]!=q[i])return p[i]<q[i]?-1:1;if(!p[i])break;}return 0;}
+  case EOM_LC_wcscpy: {int32_t *p=(void *)a;const int32_t *q=(void *)b;while((*p++=*q++)){}return a;}
+  case EOM_LC_wcpcpy: {int32_t *p=(void *)a;const int32_t *q=(void *)b;while((*p=*q++))p++;return (long)p;}
+  case EOM_LC_wcsncpy: {int32_t *p=(void *)a;const int32_t *q=(void *)b;size_t i=0;for(;i<(size_t)c&&q[i];i++)p[i]=q[i];for(;i<(size_t)c;i++)p[i]=0;return a;}
+  case EOM_LC_wcschr: {const int32_t *p=(void *)a;do{if(*p==(int32_t)b)return (long)p;}while(*p++);return 0;}
+  case EOM_LC_wcsrchr: {const int32_t *p=(void *)a,*last=NULL;do{if(*p==(int32_t)b)last=p;}while(*p++);return (long)last;}
+  case EOM_LC_wcsdup: {size_t n=(size_t)dispatch(EOM_LC_wcslen,a,0,0,0,0,0);if(n>=SIZE_MAX/4){guest_errno=12;return 0;}void *p=eom_stub_malloc((n+1)*4);if(p)memcpy(p,(void *)a,(n+1)*4);return alloc_result(p,1);}
+  case EOM_LC_towlower: return eom_ascii_lower((int)a);
+  case EOM_LC_towupper: return eom_ascii_upper((int)a);
+  case EOM_LC_btowc: return (unsigned long)a<128?a:UINT32_MAX;
+  case EOM_LC_wctob: return (unsigned long)a<128?a:-1;
+  case EOM_LC_iswalpha: return eom_ascii_alpha((int)a);
+  case EOM_LC_iswdigit: return eom_ascii_digit((int)a);
+  case EOM_LC_iswalnum: return eom_ascii_alpha((int)a)||eom_ascii_digit((int)a);
+  case EOM_LC_iswspace: return eom_ascii_space((int)a);
+  case EOM_LC_iswxdigit: return eom_ascii_xdigit((int)a);
+  case EOM_LC_iswlower: return (unsigned long)a>='a'&&(unsigned long)a<='z';
+  case EOM_LC_iswupper: return (unsigned long)a>='A'&&(unsigned long)a<='Z';
+  case EOM_LC_iswprint: return (unsigned long)a>=32&&(unsigned long)a<=126;
+  case EOM_LC_iswgraph: return (unsigned long)a>=33&&(unsigned long)a<=126;
+  case EOM_LC_iswblank: return a==32||a==9;
+  case EOM_LC_iswcntrl: return (unsigned long)a<32||a==127;
+  case EOM_LC_iswpunct: return (unsigned long)a>=33&&(unsigned long)a<=126&&!eom_ascii_alpha((int)a)&&!eom_ascii_digit((int)a);
+  case EOM_LC_mbrtowc: {if(!b){if(d)memset((void *)d,0,8);return 0;}if(!c)return -2;unsigned char ch=*(unsigned char *)b;if(ch>=128){guest_errno=84;return -1;}if(a)*(int32_t *)a=ch;return ch?1:0;}
+  case EOM_LC_mbrlen: return dispatch(EOM_LC_mbrtowc,0,a,b,c,0,0);
+  case EOM_LC_wcrtomb: {if(!a){if(c)memset((void *)c,0,8);return 1;}if((unsigned long)b>=128){guest_errno=84;return -1;}*(char *)a=(char)b;return 1;}
+  case EOM_LC_mbsinit: {if(!a)return 1;uint32_t n;memcpy(&n,(void *)a,4);return n==0;}
+  case EOM_LC_mblen: {long rc=dispatch(EOM_LC_mbrtowc,0,a,b,0,0,0);return rc==-2?-1:rc;}
+  case EOM_LC_mbtowc: {long rc=dispatch(EOM_LC_mbrtowc,a,b,c,0,0,0);return rc==-2?-1:rc;}
+  case EOM_LC_wctomb: return a?dispatch(EOM_LC_wcrtomb,a,b,0,0,0,0):0;
+  case EOM_LC___ctype_get_mb_cur_max: return 1;
+  case EOM_LC___wmemcpy_chk: if((size_t)c>(size_t)d)_exit(134);return dispatch(EOM_LC_wmemcpy,a,b,c,0,0,0);
+  case EOM_LC___wmemmove_chk: if((size_t)c>(size_t)d)_exit(134);return dispatch(EOM_LC_wmemmove,a,b,c,0,0,0);
+  case EOM_LC___wmemset_chk: if((size_t)c>(size_t)d)_exit(134);return dispatch(EOM_LC_wmemset,a,b,c,0,0,0);
+  case EOM_LC___wcscpy_chk: if((size_t)dispatch(EOM_LC_wcslen,b,0,0,0,0,0)>=(size_t)c)_exit(134);return dispatch(EOM_LC_wcscpy,a,b,0,0,0,0);
+  case EOM_LC___wcsncpy_chk: if((size_t)c>(size_t)d)_exit(134);return dispatch(EOM_LC_wcsncpy,a,b,c,0,0,0);
   default: guest_errno = 38; return -1;
   }
 }
