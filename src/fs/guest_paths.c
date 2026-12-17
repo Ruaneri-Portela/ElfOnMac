@@ -183,13 +183,25 @@ int eom_dev_init(const char *root) {
  * Sem chroot o convidado veria o /tmp compartilhado do macOS. Em vez disso
  * usa um diretorio gerado em /tmp, estavel entre execs via EOM_TMP_DIR. */
 static char g_tmp_root[EOM_PATH_CAP];
+static int g_tmp_forced; /* --tmp/--tmp_path: vale tambem dentro do chroot */
 const char *eom_tmp_root(void) { return g_tmp_root; }
-int eom_tmp_init(void) {
+int eom_tmp_init(const char *force) {
   if (g_tmp_root[0]) return 0;
+  if (force && *force) {
+    /* Nome fixo pedido pelo usuario; cria se ainda nao existe. */
+    if (mkdir(force, 0755) && errno != EEXIST) return -1;
+    char real[EOM_PATH_CAP];
+    if (!realpath(force, real)) return -1;
+    snprintf(g_tmp_root, sizeof(g_tmp_root), "%s", real);
+    g_tmp_forced = 1;
+    setenv("EOM_TMP_DIR", g_tmp_root, 1);
+    return 0;
+  }
   const char *env = getenv("EOM_TMP_DIR");
   struct stat st;
   if (env && *env && !stat(env, &st) && S_ISDIR(st.st_mode)) {
     snprintf(g_tmp_root, sizeof(g_tmp_root), "%s", env);
+    g_tmp_forced = 1; /* herdado de um --tmp do processo ancestral */
     return 0;
   }
   char tmpl[] = "/tmp/eom.tmp.XXXXXX";
@@ -315,7 +327,7 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
         return copy(out, cap, probe);
     }
   }
-  if (have_norm && g_tmp_root[0] && (!root || !*root) &&
+  if (have_norm && g_tmp_root[0] && (!root || !*root || g_tmp_forced) &&
       prefix(norm, "/tmp") && !bind_covers(norm)) {
     if (!strcmp(norm, "/tmp")) return copy(out, cap, g_tmp_root);
     return join(out, cap, g_tmp_root, norm + 4);

@@ -201,6 +201,8 @@ static uint64_t fs_addrs[MAX_FS_ADDRS];
 static int n_fs_addrs;
 
 void arch_add_fs_addr(uint64_t vaddr) {
+  if (getenv("ELFONMAC_DEBUG") && vaddr == 0x12ecb6)
+    fprintf(stderr, "[ISA-ADD] %#llx\n", (unsigned long long)vaddr);
   if (n_fs_addrs < MAX_FS_ADDRS)
     fs_addrs[n_fs_addrs++] = vaddr;
 }
@@ -1196,6 +1198,9 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
     /* 3) TLS (%fs:...): enderecos exatos do objdump (ver main.c). */
     for (int i = 0; i < n_fs_addrs && nfs && fsout && *nfs < fsmax; i++) {
       uint64_t va = fs_addrs[i] + (uint64_t)img_bias;
+      if (getenv("ELFONMAC_DEBUG") && fs_addrs[i] == 0x12ecb6)
+        fprintf(stderr, "[FS-IDX] i=%d n=%d va=%#llx seg=%p size=%#zx\n", i,
+                n_fs_addrs, (unsigned long long)va, seg, size);
       if (va < (uint64_t)seg || va + 16 > (uint64_t)seg + size)
         continue;
       cs_insn *ins = NULL;
@@ -1213,12 +1218,23 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         case X86_INS_TEST: fsop = 7; break;
         default: break;
         }
-      if (!c || !ins || fsop < 0 || !ins[0].detail ||
-          has_incoming_branch(va)) {
+      if (!c || !ins || fsop < 0 || !ins[0].detail) {
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[FS-REJ] va=%#llx c=%zu id=%d\n",
+                  (unsigned long long)va, c, c && ins ? ins[0].id : -1);
         if (c) cs_free(ins, c);
         continue;
       }
       cs_x86 *x = &ins[0].detail->x86;
+      if (getenv("ELFONMAC_DEBUG") && fs_addrs[i] == 0x12ecb6)
+        fprintf(stderr,
+                "[FS-OPS] size=%u opc=%d t0=%d t1=%d r=%d sz0=%d sz1=%d "
+                "seg=%d base=%d idx=%d inc=%d\n",
+                ins[0].size, x->op_count, x->operands[0].type,
+                x->operands[1].type, reg_index(h, x->operands[0].reg),
+                x->operands[0].size, x->operands[1].size,
+                x->operands[1].mem.segment, x->operands[1].mem.base,
+                x->operands[1].mem.index, (int)has_incoming_branch(va));
       if (x->op_count == 2 && x->operands[0].type == X86_OP_REG &&
           x->operands[1].type == X86_OP_MEM) {
         int r = reg_index(h, x->operands[0].reg);
@@ -1231,7 +1247,12 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           int dup = 0;
           for (size_t d = 0; d < *nfs; d++)
             if (fsout[d].off == foff) { dup = 1; break; }
-          if (dup) { cs_free(ins, c); continue; }
+          if (dup) {
+            if (getenv("ELFONMAC_DEBUG"))
+              fprintf(stderr, "[FS-DUP] va=%#llx\n", (unsigned long long)(va));
+            cs_free(ins, c);
+            continue;
+          }
           fsout[*nfs].off = foff;
           fsout[*nfs].len = ins[0].size;
           fsout[*nfs].reg = r;

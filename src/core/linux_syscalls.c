@@ -1971,7 +1971,7 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
 }
 #endif
 
-static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
+void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
   if (sig < 0 || sig > 64) return;
@@ -2414,7 +2414,12 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     } else if (getenv("EOM_NO_BRIDGE")) {
       sa.sa_handler = (void (*)(int))act->handler;
     } else {
+#if defined(__aarch64__) || defined(__arm64__)
+      extern void eom_sig_bridge_wrap(int, siginfo_t *, void *);
+      sa.sa_sigaction = eom_sig_bridge_wrap;
+#else
       sa.sa_sigaction = eom_sig_bridge;
+#endif
     }
     sa.sa_mask = linux_sigset_to_mac(&act->mask);
     sa.sa_flags = linux_sa_flags_to_mac(act->flags) | SA_SIGINFO;
@@ -3070,6 +3075,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
   if ((flags & 0x100UL) && (flags & 0x10000UL)) {
     /* CLONE_VM|CLONE_THREAD: real guest thread on its own host pthread,
      * with the guest stack, guest TLS and svc-time registers. */
+    if (getenv("EOM_NO_THREADS")) return fail(11); /* diagnostic: EAGAIN */
     if (!stack || !(frame || cur_save_frame())) return fail(22);
     if ((flags & EOM_CLONE_PARENT_SETTID) && !ptid) return fail(14);
     if ((flags & (EOM_CLONE_CHILD_SETTID|EOM_CLONE_CHILD_CLEARTID)) && !ctid)
@@ -5564,6 +5570,11 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
             /* Per-image ISA lists: this library has its own %fs: sites. */
             char modpath[4096];
             if (fcntl(fd, F_GETPATH, modpath) == 0) {
+              if (getenv("ELFONMAC_DEBUG"))
+                fprintf(stderr, "[JIT-MOD] %s map=%p vaddr_lo=%#llx len=%#zx\n",
+                        modpath, r,
+                        (unsigned long long)(iph.p_vaddr & ~0xfffULL),
+                        (size_t)len);
               arch_reset_isa_lists();
               eom_auto_instruction_lists(modpath, iph.p_vaddr & ~0xfffULL,
                                          (iph.p_vaddr & ~0xfffULL) + len, 0);

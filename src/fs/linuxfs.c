@@ -168,6 +168,34 @@ static struct kinfo_proc *find_proc(pid_t pid) {
 }
 
 static const char *host_proc_comm(int pid, char *buf, size_t n) {
+  if (g_chroot_dir && *g_chroot_dir && pid == 1) {
+    /* O pid 1 do convidado e o init virtual, nao o launchd do host. */
+    snprintf(buf, n, "init");
+    return buf;
+  }
+  /* argv[0] atual: o loader renomeia o processo para o binario do convidado
+   * (p_comm do kernel continua sendo o do exec do loader). */
+  int argmax = 0;
+  size_t am = sizeof(argmax);
+  int mib2[2] = {CTL_KERN, KERN_ARGMAX};
+  if (sysctl(mib2, 2, &argmax, &am, NULL, 0) == 0 && argmax > 4) {
+    char *args = malloc((size_t)argmax);
+    if (args) {
+      int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+      size_t len = (size_t)argmax;
+      if (sysctl(mib, 3, args, &len, NULL, 0) == 0 && len > 4) {
+        char *p = args + sizeof(int), *end = args + len;
+        while (p < end && *p) p++;  /* caminho do executavel */
+        while (p < end && !*p) p++; /* padding */
+        if (p < end) {
+          snprintf(buf, n, "%.15s", p);
+          free(args);
+          return buf;
+        }
+      }
+      free(args);
+    }
+  }
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
   struct kinfo_proc k;
   size_t len = sizeof(k);
@@ -176,6 +204,15 @@ static const char *host_proc_comm(int pid, char *buf, size_t n) {
   else
     snprintf(buf, n, "proc%d", pid);
   return buf;
+}
+
+/* Credenciais virtuais: no chroot o convidado enxerga root (uid 0), nao o
+ * usuario que executa o ElfOnMac no host. */
+static int lfs_uid(void) {
+  return (g_chroot_dir && *g_chroot_dir) ? 0 : (int)getuid();
+}
+static int lfs_gid(void) {
+  return (g_chroot_dir && *g_chroot_dir) ? 0 : (int)getgid();
 }
 
 extern char **environ;
@@ -620,8 +657,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     snprintf(buf, sizeof(buf),
              "Name:\t%s\nState:\tS (sleeping)\nPid:\t%d\nPPid:\t%d\n"
              "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nThreads:\t1\n",
-             comm, getpid(), getppid(), getuid(), getuid(), getuid(), getuid(),
-             getgid(), getgid(), getgid(), getgid());
+             comm, getpid(), getppid(), lfs_uid(), lfs_uid(), lfs_uid(),
+             lfs_uid(), lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid());
     *out = strdup(buf);
     *len = strlen(*out);
     return 0;
@@ -949,6 +986,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             uid = (int)bi.pbi_uid;
             gid = (int)bi.pbi_gid;
           }
+          if (g_chroot_dir && *g_chroot_dir) { uid = 0; gid = 0; }
           snprintf(buf, sizeof(buf),
                    "Name:\t%s\nState:\tS (sleeping)\nPid:\t%d\n"
                    "PPid:\t%d\nUid:\t%d\t%d\t%d\t%d\n"
@@ -1079,8 +1117,10 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           if (!strcmp(file, "status")) {
             snprintf(buf, sizeof(buf),
                      "Name:\tproc%d\nState:\tS (sleeping)\nPid:\t%d\n"
-                     "PPid:\t1\nUid:\t501\t501\t501\t501\n"
-                     "Gid:\t20\t20\t20\t20\nThreads:\t1\n", pid, pid);
+                     "PPid:\t1\nUid:\t%d\t%d\t%d\t%d\n"
+                     "Gid:\t%d\t%d\t%d\t%d\nThreads:\t1\n",
+                     pid, pid, lfs_uid(), lfs_uid(), lfs_uid(), lfs_uid(),
+                     lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid());
             *out = strdup(buf); *len = strlen(*out); return 0;
           }
           *is_dir = 1;
@@ -1485,8 +1525,8 @@ int lfs_stat(const char *path, linux_stat_t *st) {
       memset(st, 0, sizeof(*st));
       st->mode = (uint32_t)(S_IFDIR | 0555);
       st->nlink = 1;
-      st->uid = 501;
-      st->gid = 20;
+      st->uid = (uint32_t)lfs_uid();
+      st->gid = (uint32_t)lfs_gid();
       return 0;
     }
   }

@@ -120,6 +120,15 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if (mn)
       fprintf(stderr, "[CRASH] rip in %s+%#llx\n", mn,
               (unsigned long long)moff);
+    uint8_t cb[8] = {0};
+    mach_vm_size_t cg = 0;
+    if (mach_vm_read_overwrite(mach_task_self(),
+                               (mach_vm_address_t)uc->uc_mcontext->__ss.__rip,
+                               sizeof(cb), (mach_vm_address_t)(uintptr_t)cb,
+                               &cg) == KERN_SUCCESS && cg == sizeof(cb))
+      fprintf(stderr,
+              "[CRASH] code=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+              cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]);
   }
 #elif defined(__aarch64__) || defined(__arm64__)
   {
@@ -536,6 +545,23 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)uc->uc_mcontext->__ss.__x[21],
             (unsigned long long)uc->uc_mcontext->__ss.__fp,
             (unsigned long long)uc->uc_mcontext->__ss.__lr);
+    if (getenv("ELFONMAC_DEBUG")) {
+      uint64_t fp = (uint64_t)uc->uc_mcontext->__ss.__fp;
+      for (int d = 0; d < 16 && fp > 0x10000; d++) {
+        uint64_t nfp = 0, nlr = 0;
+        if (!crash_read(fp, &nfp, sizeof(nfp)) ||
+            !crash_read(fp + 8, &nlr, sizeof(nlr)))
+          break;
+        uintptr_t boff = 0;
+        const char *bm = nlr ? eom_module_name(nlr - 4, &boff) : NULL;
+        fprintf(stderr, "[CRASH] bt%d fp=%#llx lr=%s+%#llx\n", d,
+                (unsigned long long)fp, bm ? bm : "?",
+                (unsigned long long)boff);
+        if (nfp <= fp || nfp - fp > (1ULL << 20))
+          break;
+        fp = nfp;
+      }
+    }
     if (getenv("EOM_CRASH_FULL")) {
       /* Full register file: needed to trace a corrupted base register back
        * to the guest pointer it used to hold. Crash path only, opt-in. */
@@ -1216,6 +1242,7 @@ int main(int argc, const char **argv) {
   /* Parse repeatable root and bind options before the guest arguments. */
   int exec_mode = 0;
   int exec_argv0 = 0;
+  const char *tmp_dir = NULL;
   while (argc > 1) {
     const char *opt = argv[1];
     if (!strcmp(opt, "--")) { argv++; argc--; break; }
@@ -1242,6 +1269,16 @@ int main(int argc, const char **argv) {
       }
       int count = inline_spec ? 1 : 2;
       argv += count; argc -= count;
+    } else if (!strcmp(opt, "--tmp") || !strcmp(opt, "--tmp_path")) {
+      if (argc < 3) {
+        fprintf(stderr, "[-] %s requires one directory\n", opt);
+        return 1;
+      }
+      tmp_dir = argv[2];
+      argv += 2; argc -= 2;
+    } else if (!strncmp(opt, "--tmp=", 6) || !strncmp(opt, "--tmp_path=", 11)) {
+      tmp_dir = strchr(opt, '=') + 1;
+      argv++; argc--;
     } else if (!strcmp(opt, "--libc-stub") || !strcmp(opt, "--no-libc-stub")) {
       setenv("ELFONMAC_LIBC_STUB", !strcmp(opt, "--libc-stub") ? "1" : "0", 1);
       argv++; argc--;
@@ -1257,9 +1294,12 @@ int main(int argc, const char **argv) {
       return 1;
     } else break;
   }
-  /* /dev sintetico e /tmp privado valem por padrao (com ou sem chroot). */
+  /* /dev sintetico e /tmp privado valem por padrao (com ou sem chroot).
+   * --tmp/--tmp_path forca um diretorio fixo e vale tambem no chroot. */
   if (eom_dev_init(g_chroot_dir)) die("init /dev");
-  if ((!g_chroot_dir || !*g_chroot_dir) && eom_tmp_init()) die("init /tmp");
+  if ((tmp_dir || !g_chroot_dir || !*g_chroot_dir || getenv("EOM_TMP_DIR")) &&
+      eom_tmp_init(tmp_dir))
+    die("init /tmp");
   if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
     die("chdir root");
   /* Nao alterar o grupo de processo do terminal: isso faz o zsh suspender
@@ -1308,7 +1348,7 @@ int main(int argc, const char **argv) {
     }
   }
   if (argc < 2) {
-    fprintf(stderr, "usage: %s [--root DIR] [--bind HOST:GUEST] <linux.elf> [args...]\n", loader_path_saved);
+    fprintf(stderr, "usage: %s [--root DIR] [--bind HOST:GUEST] [--tmp DIR] <linux.elf> [args...]\n", loader_path_saved);
     return 1;
   }
 
@@ -1333,6 +1373,12 @@ int main(int argc, const char **argv) {
    * argumento costuma ser o caminho do binario no host). */
   char elf_host_path[EOM_PATH_CAP];
   const char *elf_path = g_guest_elf ? g_guest_elf : argv[1];
+  /* ps/Activity Monitor mostram o binario do convidado, nao o loader.
+   * Usa o nome visivel ao convidado: /bin/sleep continua "sleep" mesmo
+   * quando o host resolve o symlink para busybox. */
+  const char *guest_title = strrchr(elf_path, '/');
+  guest_title = guest_title ? guest_title + 1 : elf_path;
+  title_apply(guest_title);
   if ((g_chroot_dir && g_chroot_dir[0]) || eom_bind_count()) {
     const char *mapped =
         map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
@@ -2908,10 +2954,7 @@ int main(int argc, const char **argv) {
     pthread_jit_write_protect_np(0);
   void *entry = has_interp ? (void *)interp_entry
                            : (void *)((uint8_t *)base + (eh.e_entry - lo));
-  {
-    const char *name = strrchr(elf_path, '/');
-    title_apply(name ? name + 1 : elf_path);
-  }
+  title_apply(guest_title);
   arch_enter(entry, guest_argc, guest_argv);
   return 0;  arch_enter(entry, guest_argc, guest_argv);
   return 0;

@@ -1373,8 +1373,30 @@ void arch_patch_segment(void *seg, size_t size) {
 }
 
 void arch_enter(void *entry, int argc, const char **argv) {
+  extern const char **g_guest_envp;
+  extern int g_guest_envc;
   arch_register_tp(g_guest_tp);
   g_runtime_syscalls = 1;
+  /* O kernel Linux copia argv/envp para a stack do novo processo e o
+   * convidado pode escrever nesses buffers (bash normaliza variaveis, por
+   * exemplo). Sem a copia, ponteiros para .rodata do ElfOnMac fariam o
+   * convidado escrever no texto somente-leitura do host. */
+  if (argc > 0 && argv) {
+    const char **copy = calloc((size_t)argc, sizeof(*copy));
+    if (copy) {
+      for (int i = 0; i < argc; i++)
+        copy[i] = argv[i] ? strdup(argv[i]) : "";
+      argv = copy;
+    }
+  }
+  if (g_guest_envp && g_guest_envc > 0) {
+    const char **copy = calloc((size_t)g_guest_envc, sizeof(*copy));
+    if (copy) {
+      for (int i = 0; i < g_guest_envc; i++)
+        copy[i] = g_guest_envp[i] ? strdup(g_guest_envp[i]) : "";
+      g_guest_envp = copy;
+    }
+  }
   run_linux_entry((void (*)(void))entry, argc, argv, g_guest_stack_top);
 }
 
@@ -1494,6 +1516,8 @@ uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10) {
 
 int arch_restore_x18_on_resume(void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
+  if (!uc || !uc->uc_mcontext)
+    return 0; /* corrupt frame: never dereference it (nested-fault loop) */
   uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
   uint64_t x18 = (uint64_t)uc->uc_mcontext->__ss.__x[18];
   if (getenv("EOM_NO_X18_STUB") && !strcmp(getenv("EOM_NO_X18_STUB"), "1"))
