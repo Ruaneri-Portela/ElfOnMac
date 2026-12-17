@@ -17,5 +17,8 @@ for arch in aarch64 x86_64; do
   "$CC" --target="$arch-linux-gnu" -fuse-ld=lld -fPIE -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -pie \
     -Wl,-z,now -Wl,-z,max-page-size=16384 -Wl,--dynamic-linker=/elfonmac-test/ld-linux.so \
     "$ROOT/tests/libc_stub_crt.S" "$dir/unknown.c" -L"$dir" -l:libc.so.6 -o "$dir/unknown.elf"
+  "$CC" --target="$arch-linux-gnu" -fuse-ld=lld -O1 -fPIE -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static -pie \
+    -Wl,--no-dynamic-linker -Wl,-z,max-page-size=16384 \
+    "$ROOT/tests/event_wait_guest.c" -o "$dir/event_wait.elf"
   rm "$dir/unknown.c" "$dir/libc.so.6"
 done

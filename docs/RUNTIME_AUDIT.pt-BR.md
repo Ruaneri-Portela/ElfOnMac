@@ -31,3 +31,5 @@ Não oferece VM, tradução de CPU nem isolamento de segurança. Use apenas gues
 - poll Intel legado usa caminho compartilhado; ppoll/epoll ainda possuem substituição de máscara não atômica no fallback e exigem testes nativos.
 - Fechamento do writer interno na última referência signalfd, validação de flags e checagem de erros na configuração dos pipes.
 - Testes portáveis de timespec inválido, overflow e arredondamento. Resultados nativos de event loop e shell continuam pendentes.
+
+Uma fixture ELF freestanding nas duas arquiteturas testa syscalls reais signalfd, pselect6, ppoll, pipe e epoll no CI nativo. É uma barreira de regressão, não um resultado aprovado antes de executar o workflow.

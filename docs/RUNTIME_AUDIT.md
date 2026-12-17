@@ -31,3 +31,5 @@ No VM, CPU translation or security containment is provided. Run only trusted gue
 - Route legacy Intel poll through the shared path; ppoll/epoll mask replacement remains non-atomic on the current fallback and needs native stress tests.
 - Close the hidden signalfd writer on the last reference; validate creation flags and set both pipe endpoints' flags with checked failures.
 - Add portable tests for invalid timespecs, overflow and rounding. Native event-loop and shell regression results are still pending.
+
+A freestanding dual-architecture ELF fixture now exercises real signalfd, pselect6, ppoll, pipe and epoll syscalls in native CI. This is a regression gate, not a passing result until the workflow executes.

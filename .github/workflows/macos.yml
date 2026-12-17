@@ -51,6 +51,11 @@ jobs:
           arch=x86_64
           if [ "$(uname -m)" = arm64 ]; then arch=aarch64; fi
           python3 tests/libc_stub_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/$arch
+      - name: Exercise native guest event waits
+        run: |
+          arch=x86_64
+          if [ "$(uname -m)" = arm64 ]; then arch=aarch64; fi
+          python3 tests/event_wait_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/$arch/event_wait.elf
       - name: Run ARM64 BusyBox smoke tests
         if: matrix.arch == 'arm64'
         run: python3 tests/loader_regression.py build/ElfOnMac --busybox assets/busybox.elf
