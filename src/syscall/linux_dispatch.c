@@ -2994,8 +2994,12 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
     uint64_t lr = fr ? fr[496 / 8] : 0;
     uintptr_t off = 0;
     const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
-    fprintf(stderr, "[MASK] pid=%d how=%d set=%#llx r=%d at=%s+%#llx\n", getpid(), how,
-            set ? (unsigned long long)*set : 0ULL, r, mod ? mod : "?",
+    sigset_t now;
+    sigprocmask(0, NULL, &now);
+    fprintf(stderr,
+            "[MASK] pid=%d how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n",
+            getpid(), how, set ? (unsigned long long)*set : 0ULL, r,
+            sigismember(&now, SIGCHLD), mod ? mod : "?",
             (unsigned long long)off);
   }
   if (getenv("EOM_DEBUG_ABORT"))
@@ -10918,6 +10922,60 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         case 0x10: { uint8_t x = (uint8_t)v; memcpy((void *)(uintptr_t)addr, &x, 1); break; }
         default: memcpy((void *)(uintptr_t)addr, &v, 8); break;
         }
+      } else if (op == 0xc3 || op == 0xdb) { /* STX atomico (BPF_ATOMIC) */
+        int is64 = op == 0xdb;
+        uint8_t aop = in.imm & 0xf0;
+        int fetch = in.imm & 1;
+        uintptr_t ap = (uintptr_t)addr;
+        uint64_t sv = reg[src];
+        if (!is64) sv = (uint32_t)sv;
+        uint64_t old = 0;
+        switch (aop) {
+        case 0x00: /* BPF_ADD */
+          old = is64 ? __atomic_fetch_add((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
+                     : __atomic_fetch_add((uint32_t *)ap, (uint32_t)sv,
+                                          __ATOMIC_SEQ_CST);
+          break;
+        case 0x40: /* BPF_OR */
+          old = is64 ? __atomic_fetch_or((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
+                     : __atomic_fetch_or((uint32_t *)ap, (uint32_t)sv,
+                                         __ATOMIC_SEQ_CST);
+          break;
+        case 0x50: /* BPF_AND */
+          old = is64 ? __atomic_fetch_and((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
+                     : __atomic_fetch_and((uint32_t *)ap, (uint32_t)sv,
+                                          __ATOMIC_SEQ_CST);
+          break;
+        case 0xa0: /* BPF_XOR */
+          old = is64 ? __atomic_fetch_xor((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
+                     : __atomic_fetch_xor((uint32_t *)ap, (uint32_t)sv,
+                                          __ATOMIC_SEQ_CST);
+          break;
+        case 0xe0: /* BPF_XCHG: sempre devolve o antigo em src */
+          old = is64 ? __atomic_exchange_n((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
+                     : __atomic_exchange_n((uint32_t *)ap, (uint32_t)sv,
+                                           __ATOMIC_SEQ_CST);
+          reg[src] = is64 ? old : (uint32_t)old;
+          break;
+        case 0xf0: /* BPF_CMPXCHG: compara com r0 e devolve o antigo em r0 */
+          if (is64) {
+            old = reg[0];
+            __atomic_compare_exchange_n((uint64_t *)ap, &old, sv, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+          } else {
+            uint32_t o32 = (uint32_t)reg[0];
+            __atomic_compare_exchange_n((uint32_t *)ap, &o32, (uint32_t)sv, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            old = o32;
+          }
+          reg[0] = old;
+          break;
+        default:
+          *status = -22;
+          return -1;
+        }
+        if (fetch && aop != 0xe0 && aop != 0xf0)
+          reg[src] = is64 ? old : (uint32_t)old;
       } else { /* STX: valor em src */
         uint64_t v = reg[src];
         switch (op & 0x18) {
