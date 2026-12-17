@@ -10,4 +10,4 @@ case ${1:---check} in
   --write) set -- -i ;;
   *) echo 'Usage: scripts/format.sh [--check|--write]' >&2; exit 2 ;;
 esac
-find src include tests -type f \( -name '*.c' -o -name '*.h' \) ! -path 'src/bind/include/*' ! -path 'include/elf.h' ! -path 'tests/linux_amd64/glxgears_upstream.c' -exec "$FORMATTER" "$@" {} +
+find src include tests -type f \( -name '*.c' -o -name '*.h' \) ! -path 'src/lib/bind/include/*' ! -path 'include/elf.h' ! -path 'tests/linux_amd64/glxgears_upstream.c' -exec "$FORMATTER" "$@" {} +

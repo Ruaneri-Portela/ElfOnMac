@@ -1,7 +1,7 @@
 /* Minimal eager ELF linker for executables using the built-in libc bridge. */
 #define _DARWIN_C_SOURCE
 #include "libc_stub.h"
-#include "src/core/elf/dynamic_loader.h"
+#include "src/lib/core/elf/dynamic_loader.h"
 #include "elf_reloc.h"
 #include "elf.h"
 #include "elfonmac.h"

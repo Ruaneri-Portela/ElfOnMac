@@ -11,7 +11,7 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | ELF loading, initial stack and syscall ABI | [Process startup](PROCESS_STARTUP.md) |
 | Current support, historical results and roadmap | [Compatibility](COMPATIBILITY.md) |
 | Portable unit tests and macOS integration | [Testing](TESTING.md) |
-| Dynamic linking and libc bridge | [ELF internals](../src/core/elf/README.md) |
+| Dynamic linking and libc bridge | [ELF internals](../src/lib/core/elf/README.md) |
 | Contribution rules | [Contributing](../CONTRIBUTING.md) |
 
 English is the canonical documentation language. Update the corresponding `.pt-BR.md` page in the same change. The old architecture, startup and ARM64 README paths remain as link-preserving redirects. The old [Portuguese SVG](arquitetura.svg) is a historical Intel-only diagram, not a current implementation reference.

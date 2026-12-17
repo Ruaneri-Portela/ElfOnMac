@@ -11,8 +11,8 @@
 #include "elf.h"
 #include "elfonmac.h"
 #include "linuxfs.h"
-#include "src/core/elf/dynamic_loader.h"
-#include "src/bind/libc/libc_stub.h"
+#include "src/lib/core/elf/dynamic_loader.h"
+#include "src/lib/bind/libc/libc_stub.h"
 #include "nethelper.h"
 #include "guest_paths.h"
 #include "guest_vm.h"
@@ -46,7 +46,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #define MAP_ANON 0x1000
 #endif
 
-extern int main(int, const char **);
+extern int eom_main(int, const char **);
 extern uintptr_t g_host_tp;
 extern int g_virtual_tp;
 extern uintptr_t g_guest_tp_good;
@@ -1477,7 +1477,7 @@ static const char *opt_inline_value(const char *opt, char *name,
   return eq + 1;
 }
 
-int main(int argc, const char **argv) {
+int eom_main(int argc, const char **argv) {
   title_prepare(argc, argv);
   setvbuf(stdout, NULL, _IONBF, 0);
   install_crash_handler();

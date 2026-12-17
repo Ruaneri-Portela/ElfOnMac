@@ -26,6 +26,14 @@ extern int elfonmac_verbose;
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ */
+/*  API publica do ElfOnMac                                            */
+/* ------------------------------------------------------------------ */
+/* Entrada do launcher: processa argumentos e executa o convidado.
+ * O executavel (src/bin/main.c) so chama esta funcao; toda a emulacao
+ * fica na biblioteca ElfOnMacCore. */
+int eom_main(int argc, const char **argv);
+
+/* ------------------------------------------------------------------ */
 /*  Interface da camada especifica por arquitetura                     */
 /* ------------------------------------------------------------------ */
 int arch_machine(void);                   /* EM_AARCH64 / EM_X86_64 */
@@ -103,7 +111,7 @@ long os_getpid(void);
 void os_exit(int code) __attribute__((noreturn));
 
 /* ------------------------------------------------------------------ */
-/*  ARM64: trampolines em assembly (arquivo movido para src/core/arch/arm64)    */
+/*  ARM64: trampolines em assembly (arquivo movido para src/lib/core/arch/arm64)    */
 /* ------------------------------------------------------------------ */
 #ifdef __aarch64__
 ssize_t hook_read(int fd, void *buf, size_t sz);
@@ -584,7 +592,7 @@ extern uint8_t trampoline_undefined_syscall_patch_point[];
 extern uint8_t trampoline_undefined_syscall_end[];
 extern uint8_t run_linux_entry_end[];
 
-/* Per-host-thread JIT stack slices and save frames (src/core/arch/arm64/syscall_hook.c).
+/* Per-host-thread JIT stack slices and save frames (src/lib/core/arch/arm64/syscall_hook.c).
  * eom_jit_stack_top() returns the top of the calling host thread's slice
  * (created lazily, stored in pthread-specific storage). The word at
  * top-16 is a cursor: the base of the innermost live save frame. */

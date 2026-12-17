@@ -22,7 +22,7 @@
 #include "guest_limits.h"
 #include "guest_stack.h"
 #include "guest_x86_emit.h"
-#include "src/bind/libc/libc_stub.h"
+#include "src/lib/bind/libc/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
 #include "opengl.h"
@@ -99,6 +99,20 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
       sc->__rip=(uint64_t)trap_tramps[i];return;
     }
   }
+  /* Trap entregue depois do int3 (SIGTRAP estava bloqueado no momento):
+   * o kernel ja retomou no byte seguinte, entao so completamos o skip em
+   * vez de matar o processo. si_addr aponta para o int3 original. */
+  if (si && si->si_code == TRAP_BRKPT && si->si_addr) {
+    uint64_t late = (uint64_t)(uintptr_t)si->si_addr;
+    for (int i = 0; i < n; i++)
+      if (trap_sites[i] == late) {
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[TRAP] late trap at %#llx: skipping int3\n",
+                  (unsigned long long)late);
+        sc->__rip = late + 2;
+        return;
+      }
+  }
   /* Unknown traps must not become guest syscalls or skip instructions. */
   if (g_hw_watch_addr) {
     static int whits;
@@ -138,6 +152,14 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
 
 static void install_trap_handler(void *stack_top) {
   (void)stack_top;
+  /* SIGTRAP pertence ao JIT. A mascara de sinais e preservada pelo
+   * execve: se o pai (shell) bloqueou tudo em volta do fork, o int3 do
+   * loader executaria com SIGTRAP bloqueado e o trap chegaria depois,
+   * com RIP ja fora do site patcheado. Garanta-o desbloqueado. */
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGTRAP);
+  sigprocmask(SIG_UNBLOCK, &set, NULL);
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = trap_handler;
@@ -402,10 +424,10 @@ static void *clone_child(void *arg) {
     __atomic_store_n(c->ctid,c->tid,__ATOMIC_RELEASE);
   guest_fs_base=c->tls;
   /* cada thread convidada tem a sua propria hook stack */
-  void *hs = mmap(NULL, 64 * 1024, PROT_READ | PROT_WRITE,
+  void *hs = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0);
   if(hs==MAP_FAILED)os_exit(127);
-  tls_hook_stack = (uint64_t)hs + 64 * 1024 - 256;
+  tls_hook_stack = (uint64_t)hs + 1024 * 1024 - 256;
   uint64_t stack = guest_to_host(c->stack);
   /* Linux deixa o filho com rsp = stack (o __clone da musl ja gravou o
    * argumento no topo). Nao realinhe: o `pop %rdi' seguinte espera esse
@@ -1740,14 +1762,17 @@ static int has_incoming_branch(uint64_t site) {
 void arch_patch_segment(void *seg, size_t size) {
   init_jit();
   if (!hook_stack_top) {
-    void *p = mmap(NULL, 64 * 1024, PROT_READ | PROT_WRITE,
+    void *p = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED)
       die("mmap hook stack");
-    hook_stack_top = ((uint64_t)p + 64 * 1024 - 16) & ~0xFULL;
+    hook_stack_top = ((uint64_t)p + 1024 * 1024 - 16) & ~0xFULL;
     tls_hook_stack = hook_stack_top - 256;
-    install_trap_handler((void *)(uintptr_t)hook_stack_top);
   }
+  /* Handler de SIGTRAP ativo em todo processo que execute codigo
+   * patcheado: hook_stack_top pode ter sido herdado (fork) e entao o
+   * bloco acima nao roda, deixando o crash_handler como handler. */
+  install_trap_handler((void *)(uintptr_t)hook_stack_top);
 
 
   /* Capstone: lista de imediatos absolutos antes de qualquer patch */

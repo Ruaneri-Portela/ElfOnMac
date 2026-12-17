@@ -69,7 +69,7 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
   ./build/ElfOnMac --libc-stub ./program.elf
 ```
 
-A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../src/core/elf/README.pt-BR.md).
+A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../src/lib/core/elf/README.pt-BR.md).
 
 ## Isolamento do chroot
 
@@ -215,4 +215,4 @@ O supervisor opcional cria um grupo de processos, amostra RSS/CPU e encerra o gr
 
 ## Gráficos
 
-Com XQuartz ativo, compile os shims experimentais x86-64 com `ZIG=/path/to/zig sh src/bind/build.sh`. A saída padrão é `/tmp/elfonmac_lib`. Consulte [Testes](TESTING.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md).
+Com XQuartz ativo, compile os shims experimentais x86-64 com `ZIG=/path/to/zig sh src/lib/bind/build.sh`. A saída padrão é `/tmp/elfonmac_lib`. Consulte [Testes](TESTING.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md).

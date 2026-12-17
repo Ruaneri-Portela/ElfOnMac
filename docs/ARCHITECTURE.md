@@ -28,17 +28,17 @@ flowchart TD
 
 | Layer | Source | Role |
 | --- | --- | --- |
-| Entry and ELF mapping | `src/core/loader.c` | ELF metadata checks, load bias, interpreter selection, stack setup, crash diagnostics |
-| ABI boundary | `src/syscall/linux_dispatch.c`, `src/syscall/host_dispatch.c` | Linux numbers, errors, structs and flags translated to host APIs |
+| Entry and ELF mapping | `src/lib/core/loader.c` | ELF metadata checks, load bias, interpreter selection, stack setup, crash diagnostics |
+| ABI boundary | `src/lib/syscall/linux_dispatch.c`, `src/lib/syscall/host_dispatch.c` | Linux numbers, errors, structs and flags translated to host APIs |
 | Guest execution | `guest_exec.c`, `guest_stack.c` | Bounded shebang and argv/envp preparation; Intel ELF64 initial stack |
 | Process and credentials | `guest_process.c`, `guest_cred*.c`, `guest_limits.c` | Signal/status translation, virtual IDs, exec record and session limits |
 | Memory | `guest_vm.c` | Ownership registry, mapping budget, guest mapping protections and shared flags |
-| JIT Intel | `src/core/arch/amd64/syscall_hook.c`, `src/core/arch/amd64/emitter.c` | Capstone, direct branches or registered SIGTRAP sites, local frames and supported FS loads |
-| JIT ARM64 | `src/core/arch/arm64/syscall_hook.c`, `src/core/arch/arm64/trampoline.s` | Per-site branch slots, saved registers and guest/host TP switching |
-| Thread synchronization | `src/proc/threading.c`, `src/proc/shared_futex.c` | Local wait queues and restricted shared futex adapter |
-| Filesystem | `src/fs/path_resolver.c`, `src/fs/virtual_fs.c` | Root/bind path translation and synthetic Linux filesystem |
-| Dynamic linking | `src/core/elf/` and `src/bind/libc/` | Trusted x86-64 shims, symbol resolution, RELR/GNU hash and limited libc fallback |
-| Graphics/network | `src/bind/graphics/`, `src/net/`, `src/bind/` | X11/GL adapters, software renderer and netlink synthesis |
+| JIT Intel | `src/lib/core/arch/amd64/syscall_hook.c`, `src/lib/core/arch/amd64/emitter.c` | Capstone, direct branches or registered SIGTRAP sites, local frames and supported FS loads |
+| JIT ARM64 | `src/lib/core/arch/arm64/syscall_hook.c`, `src/lib/core/arch/arm64/trampoline.s` | Per-site branch slots, saved registers and guest/host TP switching |
+| Thread synchronization | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Local wait queues and restricted shared futex adapter |
+| Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Root/bind path translation and synthetic Linux filesystem |
+| Dynamic linking | `src/lib/core/elf/` and `src/lib/bind/libc/` | Trusted x86-64 shims, symbol resolution, RELR/GNU hash and limited libc fallback |
+| Graphics/network | `src/lib/bind/graphics/`, `src/lib/net/`, `src/lib/bind/` | X11/GL adapters, software renderer and netlink synthesis |
 | Supervision | `scripts/supervise.py` | Optional sampled limits and process-group cleanup |
 
 Shared interfaces live in `include/`; implementation files are grouped by subsystem under `src/`.

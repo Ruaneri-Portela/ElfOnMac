@@ -3196,8 +3196,8 @@ long hook_wait4(int pid,int *status,int options,void *rusage){
   if(WIFEXITED(st)||WIFSIGNALED(st))eom_guest_reaped(r);
   if (elf_debug())
     fprintf(stderr,
-            "[DBG] wait4(pid=%d,opt=%x) -> %d st=%#x exited=%d sig=%d code=%d\n",
-            pid, options, (int)r, st, WIFEXITED(st) ? 1 : 0,
+            "[DBG] wait4(self=%d,pid=%d,opt=%x) -> %d st=%#x exited=%d sig=%d code=%d\n",
+            getpid(), pid, options, (int)r, st, WIFEXITED(st) ? 1 : 0,
             WIFSIGNALED(st) ? WTERMSIG(st) : 0,
             WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   if(status)*status=eom_wait_status(st);
@@ -3614,7 +3614,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
      * (herdadas do fork), entao reentramos no main carregado em vez de
      * reexecutar o binario do loader. Isso remove a dependencia do arquivo
      * do loader dentro do chroot nativo. */
-    extern int main(int, const char **);
+    extern int eom_main(int, const char **);
     extern char **environ;
     static const char *inargv[EOM_EXEC_MAX_ARGS + 16];
     int in = 0;
@@ -3626,7 +3626,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     inargv[in] = NULL;
     char **saved_env = environ;
     environ = (char **)scratch->env;
-    int irc = main(in, inargv);
+    int irc = eom_main(in, inargv);
     environ = saved_env;
     return RET(irc ? irc : -1);
   }
@@ -7889,7 +7889,7 @@ long hook_readahead(int fd, int64_t offset, size_t count) {
 long hook_fdatasync(int fd) { return RET(fsync(fd)); }
 
 /* ------------------- stat translation ------------------- */
-#include "src/bind/libc/libc_stat_abi.h"
+#include "src/lib/bind/libc/libc_stat_abi.h"
 static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   memset(ls, 0, sizeof(*ls));
   ls->st_dev = (unsigned long)ms->st_dev;
@@ -10564,6 +10564,14 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   }
   case 34: /* SHUTDOWN */
     return hook_shutdown(fd, (int)s->len);
+  case 47: /* SEND_ZC: sem zerocopy, entrega normal */
+    r = send(fd, (const void *)(uintptr_t)s->addr, (size_t)s->len,
+             (int)s->rw_flags);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 48: /* SENDMSG_ZC */
+    return hook_sendmsg(fd, (const void *)(uintptr_t)s->addr, (int)s->rw_flags);
+  case 46: /* URING_CMD: sem driver */
+    return -95; /* EOPNOTSUPP */
   case 40: { /* MSG_RING: entrega um CQE direto no anel alvo */
     eom_uring_t *t =
         (s->fd >= 0 && s->fd < EOM_URING_MAX) ? g_uring[s->fd] : NULL;
@@ -11093,6 +11101,38 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
       return fail(3);
 #endif
     }
+    if ((int)addr == 6) { /* NT_ARM_SYSTEM_CALL: x8 (numero da syscall) */
+#if defined(__aarch64__) || defined(__arm64__)
+      uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
+      if (!sa) return fail(3);
+      if (iov->iov_len < 4) return fail(22);
+      int *sc = iov->iov_base;
+      if (request == 0x4204)
+        *sc = (int)sa[320 / 8];
+      else
+        sa[320 / 8] = (uint32_t)*sc;
+      iov->iov_len = 4;
+      return 0;
+#else
+      return fail(3);
+#endif
+    }
+    if ((int)addr == 5) { /* NT_ARM_TLS */
+#if defined(__aarch64__) || defined(__arm64__)
+      uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
+      if (!sa) return fail(3);
+      if (iov->iov_len < 8) return fail(22);
+      uint64_t *tls = iov->iov_base;
+      if (request == 0x4204)
+        *tls = sa[512 / 8]; /* TP do convidado na entrada */
+      else
+        sa[512 / 8] = *tls;
+      iov->iov_len = 8;
+      return 0;
+#else
+      return fail(3);
+#endif
+    }
     if ((int)addr != 1) return fail(22); /* so NT_PRSTATUS/NT_PRFPREG */
     if (iov->iov_len < 27 * 8) return fail(22);
     return hook_ptrace(request == 0x4204 ? 12 : 13, pid, NULL, iov->iov_base,
@@ -11106,6 +11146,26 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
   case 0x4200: /* PTRACE_SETOPTIONS */
   case 0x4202: /* PTRACE_GETEVENTMSG */
     return 0; /* nao ha parada real: controle vira no-op */
+  case 0x420e: { /* PTRACE_GET_SYSCALL_INFO */
+    if (!data) return fail(14);
+    size_t cap = (size_t)addr;
+    unsigned char *b = data;
+    size_t n = cap < 88 ? cap : 88;
+    memset(b, 0, n);
+    b[0] = 0; /* PTRACE_SYSCALL_INFO_NONE */
+    uint32_t arch = 0xC00000B7; /* AUDIT_ARCH_AARCH64 */
+#if !defined(__aarch64__) && !defined(__arm64__)
+    arch = 0xC000003E; /* AUDIT_ARCH_X86_64 */
+#endif
+    memcpy(b + 4, &arch, 4);
+    uint64_t ip = resume_pc, sp = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+    if (frame) sp = ((uint64_t *)frame)[536 / 8];
+#endif
+    memcpy(b + 8, &ip, 8);
+    memcpy(b + 16, &sp, 8);
+    return (long)n;
+  }
   case 0x420a: /* PTRACE_GETSIGMASK */
     if ((size_t)addr != 8 || !data) return fail(22);
     return hook_rt_sigprocmask(0, NULL, data, 8);
@@ -11171,12 +11231,14 @@ struct eom_bpf_insn {
   int32_t imm;
 };
 typedef struct {
+  uint32_t id;
   uint32_t type, key_size, value_size, max_entries;
   unsigned qcount; /* filas/pilhas: elementos em vals[0..qcount) */
   unsigned evict;  /* LRU: proximo slot a descartar */
   unsigned char *keys, *vals, *used;
 } eom_bpf_map_t;
 typedef struct {
+  uint32_t id;
   uint32_t type, insn_cnt;
   struct eom_bpf_insn *insns;
 } eom_bpf_prog_t;
@@ -11184,6 +11246,7 @@ static eom_bpf_map_t *g_bpf_maps[EOM_BPF_MAX];
 static eom_bpf_prog_t *g_bpf_progs[EOM_BPF_MAX];
 /* -1 = sem pipe de escrita: zero-fill faria bpf_close() fechar fd 0. */
 static int g_bpf_wr[EOM_BPF_MAX] = {[0 ... EOM_BPF_MAX - 1] = -1};
+static uint32_t g_bpf_next_id = 1;
 
 static void bpf_close(int fd) {
   if (fd < 0 || fd >= EOM_BPF_MAX) return;
@@ -11579,6 +11642,36 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           reg[0] = (uint64_t)(int64_t)rc;
           break;
         }
+        case 9: { /* skb_store_bytes(skb, offset, from, len, flags) */
+          uint32_t boff = (uint32_t)reg[2];
+          const void *bf = (const void *)(uintptr_t)reg[3];
+          uint32_t bn = (uint32_t)reg[4];
+          if (!bf || (uint64_t)boff + bn > data_len) {
+            reg[0] = (uint64_t)(int64_t)-14;
+            break;
+          }
+          memcpy(data + boff, bf, bn);
+          reg[0] = 0;
+          break;
+        }
+        case 10: /* l3_csum_replace */
+        case 11: { /* l4_csum_replace(skb, offset, from, to, flags) */
+          uint32_t boff = (uint32_t)reg[2];
+          uint32_t bfrom = (uint32_t)reg[3], bto = (uint32_t)reg[4];
+          if ((uint64_t)boff + 2 > data_len) {
+            reg[0] = (uint64_t)(int64_t)-14;
+            break;
+          }
+          uint16_t *cs = (uint16_t *)(data + boff);
+          uint32_t sum = (uint32_t)(uint16_t)*cs;
+          uint32_t tmp = eom_csum_add(~sum, ~bfrom);
+          tmp = eom_csum_add(tmp, bto);
+          uint32_t folded = (tmp & 0xffff) + (tmp >> 16);
+          folded = (folded & 0xffff) + (folded >> 16);
+          *cs = (uint16_t)~folded;
+          reg[0] = 0;
+          break;
+        }
         case 4:   /* probe_read */
         case 112: /* probe_read_user */
         case 113: { /* probe_read_kernel */
@@ -11665,6 +11758,35 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           memcpy(dp, sp, l);
           dp[l] = 0;
           reg[0] = l + 1;
+          break;
+        }
+        case 87: { /* map_push_elem(map, value, flags) */
+          eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
+          const void *val = (const void *)(uintptr_t)reg[2];
+          if (!m || !val) { reg[0] = (uint64_t)(int64_t)-9; break; }
+          if (m->type != 22 && m->type != 23) { reg[0] = (uint64_t)(int64_t)-22; break; }
+          if (m->qcount >= m->max_entries) { reg[0] = (uint64_t)(int64_t)-7; break; }
+          memcpy(m->vals + (size_t)m->qcount * m->value_size, val, m->value_size);
+          m->qcount++;
+          reg[0] = 0;
+          break;
+        }
+        case 88:   /* map_pop_elem(map, value) */
+        case 89: { /* map_peek_elem(map, value) */
+          eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
+          void *val = (void *)(uintptr_t)reg[2];
+          if (!m || !val) { reg[0] = (uint64_t)(int64_t)-9; break; }
+          if (m->type != 22 && m->type != 23) { reg[0] = (uint64_t)(int64_t)-22; break; }
+          if (!m->qcount) { reg[0] = (uint64_t)(int64_t)-2; break; }
+          unsigned qi = m->type == 22 ? 0 : m->qcount - 1;
+          memcpy(val, m->vals + (size_t)qi * m->value_size, m->value_size);
+          if (in.imm == 88) { /* pop remove */
+            if (m->type == 22)
+              memmove(m->vals, m->vals + m->value_size,
+                      (size_t)(m->qcount - 1) * m->value_size);
+            m->qcount--;
+          }
+          reg[0] = 0;
           break;
         }
         case 109: /* send_signal */
@@ -11773,6 +11895,7 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     }
     eom_bpf_map_t *m = calloc(1, sizeof(*m));
     if (!m) return fail(12);
+    m->id = g_bpf_next_id++;
     m->type = type;
     m->key_size = ks;
     m->value_size = vs;
@@ -11888,6 +12011,7 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
       return fail(22);
     eom_bpf_prog_t *p = calloc(1, sizeof(*p));
     if (!p) return fail(12);
+    p->id = g_bpf_next_id++;
     p->type = type;
     p->insn_cnt = cnt;
     p->insns = malloc((size_t)cnt * sizeof(*p->insns));
@@ -11904,6 +12028,72 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     }
     g_bpf_progs[fd] = p;
     return fd;
+  }
+  case 22: { /* BPF_MAP_LOOKUP_AND_DELETE_ELEM */
+    int fd = (int)bpf_attr_u32(attr, 0);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    eom_bpf_map_t *m = g_bpf_maps[fd];
+    void *val = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
+    if (!val) return fail(14);
+    if (m->type == 22 || m->type == 23) { /* fila/pilha */
+      if (!m->qcount) return fail(2);
+      unsigned idx = m->type == 22 ? 0 : m->qcount - 1;
+      memcpy(val, m->vals + (size_t)idx * m->value_size, m->value_size);
+      if (m->type == 22)
+        memmove(m->vals, m->vals + m->value_size,
+                (size_t)(m->qcount - 1) * m->value_size);
+      m->qcount--;
+      return 0;
+    }
+    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3) return fail(22);
+    void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
+    if (!key) return fail(14);
+    int pos = bpf_map_find(m, key);
+    if (pos < 0) return fail(2);
+    memcpy(val, m->vals + (size_t)pos * m->value_size, m->value_size);
+    m->used[pos] = 0;
+    return 0;
+  }
+  case 23: /* BPF_MAP_FREEZE */
+    return 0;
+  case 16: { /* BPF_OBJ_GET_INFO_BY_FD */
+    int fd = (int)bpf_attr_u32(attr, 0);
+    uint32_t ilen = bpf_attr_u32(attr, 4);
+    void *info = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
+    if (!info) return fail(14);
+    unsigned char tmp[128];
+    memset(tmp, 0, sizeof(tmp));
+    uint32_t avail;
+    if (fd >= 0 && fd < EOM_BPF_MAX && g_bpf_maps[fd]) {
+      eom_bpf_map_t *m = g_bpf_maps[fd];
+      memcpy(tmp + 0, &m->type, 4);
+      memcpy(tmp + 4, &m->id, 4);
+      memcpy(tmp + 8, &m->key_size, 4);
+      memcpy(tmp + 12, &m->value_size, 4);
+      memcpy(tmp + 16, &m->max_entries, 4);
+      memcpy(tmp + 48, "eom", 4);
+      avail = 96;
+    } else if (fd >= 0 && fd < EOM_BPF_MAX && g_bpf_progs[fd]) {
+      eom_bpf_prog_t *pg = g_bpf_progs[fd];
+      memcpy(tmp + 0, &pg->type, 4);
+      memcpy(tmp + 4, &pg->id, 4);
+      memcpy(tmp + 64, "eomprog", 8);
+      avail = 80;
+    } else {
+      return fail(9);
+    }
+    uint32_t n = ilen < avail ? ilen : avail;
+    memcpy(info, tmp, n);
+    bpf_attr_set_u32(attr, 4, n);
+    return 0;
+  }
+  case 19: { /* BPF_BTF_LOAD: aceita o blob e devolve um fd */
+    uint64_t btf = bpf_attr_u64(attr, 0);
+    uint32_t bsz = bpf_attr_u32(attr, 16);
+    if (!btf) return fail(14);
+    if (bsz < 24) return fail(22);
+    int fd = bpf_fd_new();
+    return fd < 0 ? RET(-1) : fd;
   }
   case 10: { /* BPF_PROG_TEST_RUN */
     int fd = (int)bpf_attr_u32(attr, 0);

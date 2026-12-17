@@ -1,33 +1,33 @@
 set(COMMON_SOURCES
-  src/core/loader.c
-  src/syscall/host_dispatch.c
-  src/syscall/linux_dispatch.c
-  src/fs/virtual_fs.c
-  src/proc/threading.c
-  src/proc/shared_futex.c
-  src/bind/graphics/opengl.c
-  src/core/elf/dynamic_loader.c
-  src/core/elf/relocation.c
-  src/bind/graphics/software_renderer.c
-  src/net/network_helper.c
-  src/fs/dump_helper.c
-  src/net/netlink.c
-  src/sys/host_compat.c
-  src/fs/path_resolver.c
-  src/bind/libc/bridge.c
-  src/bind/libc/startup.S
-  src/sys/virtual_memory.c
-  src/sys/resource_limits.c
-  src/proc/exec.c
-  src/proc/process.c
-  src/proc/credentials.c
-  src/proc/credentials_wire.c
-  src/core/stack.c
-  src/core/arch/arm64/x18_rewrite.c
-  src/sys/mach_demand.c
-  src/fs/fcntl_flags.c
-  src/bind/libc/allocator.c
-  src/bind/libc/linker.c
+  src/lib/core/loader.c
+  src/lib/syscall/host_dispatch.c
+  src/lib/syscall/linux_dispatch.c
+  src/lib/fs/virtual_fs.c
+  src/lib/proc/threading.c
+  src/lib/proc/shared_futex.c
+  src/lib/bind/graphics/opengl.c
+  src/lib/core/elf/dynamic_loader.c
+  src/lib/core/elf/relocation.c
+  src/lib/bind/graphics/software_renderer.c
+  src/lib/net/network_helper.c
+  src/lib/fs/dump_helper.c
+  src/lib/net/netlink.c
+  src/lib/sys/host_compat.c
+  src/lib/fs/path_resolver.c
+  src/lib/bind/libc/bridge.c
+  src/lib/bind/libc/startup.S
+  src/lib/sys/virtual_memory.c
+  src/lib/sys/resource_limits.c
+  src/lib/proc/exec.c
+  src/lib/proc/process.c
+  src/lib/proc/credentials.c
+  src/lib/proc/credentials_wire.c
+  src/lib/core/stack.c
+  src/lib/core/arch/arm64/x18_rewrite.c
+  src/lib/sys/mach_demand.c
+  src/lib/fs/fcntl_flags.c
+  src/lib/bind/libc/allocator.c
+  src/lib/bind/libc/linker.c
 )
 
 # Keep bundled dylibs beside the executable in build/lib.
@@ -38,24 +38,30 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
-  set(ARCH_SOURCES src/core/arch/amd64/syscall_hook.c src/core/arch/amd64/emitter.c
-                   src/core/arch/amd64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/core/arch/amd64/syscall_hook.c
+                   src/lib/core/arch/amd64/emitter.c
+                   src/lib/core/arch/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
   enable_language(ASM)
-  set(ARCH_SOURCES src/core/arch/arm64/syscall_hook.c src/core/arch/arm64/trampoline.s
-                   src/core/arch/arm64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/core/arch/arm64/syscall_hook.c
+                   src/lib/core/arch/arm64/trampoline.s
+                   src/lib/core/arch/arm64/libc_jump.s)
 else()
   message(FATAL_ERROR "Unsupported architecture: ${EOM_ARCH}")
 endif()
 
-add_executable(ElfOnMac ${COMMON_SOURCES} ${ARCH_SOURCES})
-target_compile_definitions(ElfOnMac PRIVATE EOM_VERSION="${PROJECT_VERSION}")
+# A biblioteca concentra toda a emulacao; o executavel e so a entrada.
+add_library(ElfOnMacCore STATIC ${COMMON_SOURCES} ${ARCH_SOURCES})
+add_executable(ElfOnMac src/bin/main.c)
+target_link_libraries(ElfOnMac PRIVATE ElfOnMacCore)
+
+target_compile_definitions(ElfOnMacCore PRIVATE EOM_VERSION="${PROJECT_VERSION}")
 
 include(CheckSymbolExists)
 check_symbol_exists(pipe2 "unistd.h;fcntl.h" EOM_HAVE_PIPE2)
 if(EOM_HAVE_PIPE2)
-  target_compile_definitions(ElfOnMac PRIVATE EOM_HAVE_PIPE2=1)
+  target_compile_definitions(ElfOnMacCore PRIVATE EOM_HAVE_PIPE2=1)
 endif()
 
 # Capstone is used by the x86-64 JIT and by the arm64 x18 rewriter.
@@ -64,17 +70,19 @@ find_library(CAPSTONE_LIBRARY capstone PATHS /opt/local/lib /opt/homebrew/lib /u
 if(NOT CAPSTONE_INCLUDE_DIR OR NOT CAPSTONE_LIBRARY)
   message(FATAL_ERROR "Capstone not found (brew install capstone or sudo port install capstone)")
 endif()
-target_include_directories(ElfOnMac PRIVATE ${CAPSTONE_INCLUDE_DIR})
-target_link_libraries(ElfOnMac PRIVATE ${CAPSTONE_LIBRARY})
+target_include_directories(ElfOnMacCore PRIVATE ${CAPSTONE_INCLUDE_DIR})
+target_link_libraries(ElfOnMacCore PRIVATE ${CAPSTONE_LIBRARY})
 
-
-target_compile_options(ElfOnMac PRIVATE
+target_compile_options(ElfOnMacCore PRIVATE
   -Wall -Wextra -g
   -Wno-deprecated-declarations
   -Wno-int-conversion
 )
 
-target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include /opt/local/include)
+# include/ e a API publica (propaga para o executavel); o resto e interno.
+target_include_directories(ElfOnMacCore
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} /opt/local/include)
 
 # Graphics bridge: macOS OpenGL.framework and X11 (XQuartz).
 # Prefer real X11 installations to the SDK's Tk.framework stub.
@@ -96,7 +104,7 @@ if(NOT X11_LIBRARY)
   message(FATAL_ERROR "libX11 not found; install libx11 or XQuartz")
 endif()
 if(X11_INCLUDE_DIR)
-  target_include_directories(ElfOnMac PRIVATE ${X11_INCLUDE_DIR})
+  target_include_directories(ElfOnMacCore PRIVATE ${X11_INCLUDE_DIR})
 endif()
 find_path(X11_PROTO_INCLUDE_DIR X11/X.h
   PATHS /opt/homebrew/opt/xorgproto/include /usr/local/opt/xorgproto/include
@@ -105,13 +113,13 @@ find_path(X11_PROTO_INCLUDE_DIR X11/X.h
 if(NOT X11_PROTO_INCLUDE_DIR)
   message(FATAL_ERROR "X11 protocol headers missing (install xorgproto)")
 endif()
-target_include_directories(ElfOnMac PRIVATE ${X11_PROTO_INCLUDE_DIR})
+target_include_directories(ElfOnMacCore PRIVATE ${X11_PROTO_INCLUDE_DIR})
 # Expose guest GL headers to host graphics code, but never shadow real X11 headers.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
-target_include_directories(ElfOnMac PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
-target_link_libraries(ElfOnMac PRIVATE "-framework OpenGL")
-target_link_libraries(ElfOnMac PRIVATE ${X11_LIBRARY})
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
+target_include_directories(ElfOnMacCore PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
+target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenGL")
+target_link_libraries(ElfOnMacCore PRIVATE ${X11_LIBRARY})
 
 # Preserve the @loader_path/lib install-name scheme after linking.
 add_custom_command(TARGET ElfOnMac POST_BUILD
@@ -119,4 +127,3 @@ add_custom_command(TARGET ElfOnMac POST_BUILD
   COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:ElfOnMac>
   COMMENT "Adjusting dylib install names for @loader_path"
   VERBATIM)
-

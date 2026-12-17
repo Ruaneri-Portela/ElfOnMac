@@ -1,4 +1,4 @@
-#include "src/bind/libc/stub_alloc.h"
+#include "src/lib/bind/libc/stub_alloc.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>

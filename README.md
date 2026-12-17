@@ -66,13 +66,13 @@ A missing Linux interpreter or libc can trigger the built-in libc fallback. Use 
 
 | Path | Responsibility |
 | --- | --- |
-| `src/core/` | ELF loader, relocations, JIT, trampolines and instruction rewriting |
-| `src/bind/` | Libc fallback, X11/GL shims and compatibility libraries |
-| `src/syscall/` | Architecture-independent syscall translation |
-| `src/fs/` | VFS, paths, root/bind and descriptors |
-| `src/net/` | Networking and netlink |
-| `src/sys/` | Memory, resource limits and Mach/Darwin services |
-| `src/proc/` | Processes, credentials, threads and futex |
+| `src/lib/core/` | ELF loader, relocations, JIT, trampolines and instruction rewriting |
+| `src/lib/bind/` | Libc fallback, X11/GL shims and compatibility libraries |
+| `src/lib/syscall/` | Architecture-independent syscall translation |
+| `src/lib/fs/` | VFS, paths, root/bind and descriptors |
+| `src/lib/net/` | Networking and netlink |
+| `src/lib/sys/` | Memory, resource limits and Mach/Darwin services |
+| `src/lib/proc/` | Processes, credentials, threads and futex |
 | `include/` | Shared interfaces |
 | `cmake/`, `scripts/` | Launcher build, bundling and supervision |
 | `tests/`, `assets/` | Regression tests, guest fixtures and historical sweep outputs |
@@ -87,7 +87,7 @@ A missing Linux interpreter or libc can trigger the built-in libc fallback. Use 
 | ELF entry and ABI | [Process startup](docs/PROCESS_STARTUP.md) | [Inicialização](docs/PROCESS_STARTUP.pt-BR.md) |
 | Support and limitations | [Compatibility](docs/COMPATIBILITY.md) | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) |
 | Host and native guest tests | [Testing](docs/TESTING.md) | [Testes](docs/TESTING.pt-BR.md) |
-| Linker implementation | [ELF loader](src/core/elf/README.md) | [Loader ELF](src/core/elf/README.pt-BR.md) |
+| Linker implementation | [ELF loader](src/lib/core/elf/README.md) | [Loader ELF](src/lib/core/elf/README.pt-BR.md) |
 | Development and contribution | [Contributing](CONTRIBUTING.md) | [Contribuição](CONTRIBUTING.pt-BR.md) |
 
 [Documentation index](docs/README.md) · [Agent instructions](AGENTS.md)

@@ -28,17 +28,17 @@ flowchart TD
 
 | Camada | Fonte | Papel |
 | --- | --- | --- |
-| Entrada e mapeamento ELF | `src/core/loader.c` | Metadados ELF, bias, escolha do interpretador, stack e diagnóstico de falhas |
-| Fronteira ABI | `src/syscall/linux_dispatch.c`, `src/syscall/host_dispatch.c` | Números, erros, structs e flags Linux para APIs host |
+| Entrada e mapeamento ELF | `src/lib/core/loader.c` | Metadados ELF, bias, escolha do interpretador, stack e diagnóstico de falhas |
+| Fronteira ABI | `src/lib/syscall/linux_dispatch.c`, `src/lib/syscall/host_dispatch.c` | Números, erros, structs e flags Linux para APIs host |
 | Execução convidada | `guest_exec.c`, `guest_stack.c` | Shebang e argv/envp limitados; stack ELF64 inicial Intel |
 | Processo e credenciais | `guest_process.c`, `guest_cred*.c`, `guest_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |
 | Memória | `guest_vm.c` | Registro de propriedade, orçamento de mapeamentos, proteções e flags compartilhadas |
-| JIT Intel | `src/core/arch/amd64/syscall_hook.c`, `src/core/arch/amd64/emitter.c` | Capstone, branches diretos ou pontos SIGTRAP registrados, frames locais e loads FS suportados |
-| JIT ARM64 | `src/core/arch/arm64/syscall_hook.c`, `src/core/arch/arm64/trampoline.s` | Slots por ponto, registradores salvos e troca de TP host/convidado |
-| Sincronização | `src/proc/threading.c`, `src/proc/shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
-| Filesystem | `src/fs/path_resolver.c`, `src/fs/virtual_fs.c` | Tradução root/bind e filesystem Linux sintético |
-| Linkagem dinâmica | `src/core/elf/` and `src/bind/libc/` | Shims x86-64 confiáveis, símbolos, RELR/GNU hash e fallback libc limitado |
-| Gráficos/rede | `src/bind/graphics/`, `src/net/`, `src/bind/` | X11/GL, renderizador em software e netlink sintético |
+| JIT Intel | `src/lib/core/arch/amd64/syscall_hook.c`, `src/lib/core/arch/amd64/emitter.c` | Capstone, branches diretos ou pontos SIGTRAP registrados, frames locais e loads FS suportados |
+| JIT ARM64 | `src/lib/core/arch/arm64/syscall_hook.c`, `src/lib/core/arch/arm64/trampoline.s` | Slots por ponto, registradores salvos e troca de TP host/convidado |
+| Sincronização | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
+| Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Tradução root/bind e filesystem Linux sintético |
+| Linkagem dinâmica | `src/lib/core/elf/` and `src/lib/bind/libc/` | Shims x86-64 confiáveis, símbolos, RELR/GNU hash e fallback libc limitado |
+| Gráficos/rede | `src/lib/bind/graphics/`, `src/lib/net/`, `src/lib/bind/` | X11/GL, renderizador em software e netlink sintético |
 | Supervisão | `scripts/supervise.py` | Limites opcionais por amostragem e limpeza de grupos de processos |
 
 Interfaces compartilhadas ficam em `include/`; implementações ficam nos subsistemas de `src/`.
