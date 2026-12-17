@@ -319,6 +319,10 @@ static void *clone_child(void *arg) {
 }
 
 static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,long tls) {
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%#lx ptid=%#lx ctid=%#lx tls=%#lx\n",
+            (unsigned long)flags, (unsigned long)stack, (unsigned long)ptid,
+            (unsigned long)ctid, (unsigned long)tls);
   if (!(flags & 0x10000)) return hook_fork_safe();
   /* The new per-thread trampoline/FS paths need native Darwin testing.
    * Keep experimental opt-in until nested signals, TLS and joins pass. */
@@ -569,8 +573,14 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 16: return os_ioctl(a0, a1, a2);               /* ioctl */
   case 7: return poll((struct pollfd *)a0, (nfds_t)a1, (int)a2); /* poll */
   case 57: return hook_fork_safe();                              /* fork */
-  case 61: return hook_wait4((int)a0, (int *)a1, (int)a2, (void *)a3);
+  case 61: {
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[EXECDBG] wait4 pid=%ld options=%d\n", a0, (int)a2);
+    return hook_wait4((int)a0, (int *)a1, (int)a2, (void *)a3);
+  }
   case 22: { /* pipe */
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[EXECDBG] pipe %p\n", (void *)a0);
     int fds[2];
     if (pipe(fds) < 0)
       return -5;

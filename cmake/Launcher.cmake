@@ -50,6 +50,7 @@ else()
 endif()
 
 add_executable(ElfOnMac ${COMMON_SOURCES} ${ARCH_SOURCES})
+target_compile_definitions(ElfOnMac PRIVATE EOM_VERSION="${PROJECT_VERSION}")
 
 include(CheckSymbolExists)
 check_symbol_exists(pipe2 "unistd.h;fcntl.h" EOM_HAVE_PIPE2)
