@@ -2738,8 +2738,12 @@ int main(int argc, const char **argv) {
              * keep it opt-in; symbol and instruction-referenced slots above
              * remain the default targeted fixups. */
             int data_all = getenv("EOM_SCAN_DATA_ALL") != NULL;
-            if (!ptr_section && !sym_ptr && !data_all &&
-                !arch_is_exec_addr(v)) {
+            /* Valor que cai em .text só é ponteiro de código se estiver
+             * alinhado: campos empacotados (insn_data.n_operands, etc.)
+             * produzem inteiros pequenos que caem na faixa de .text. */
+            int code_ptr = arch_is_exec_addr(v) &&
+                           (writable || (v & 3) == 0);
+            if (!ptr_section && !sym_ptr && !data_all && !code_ptr) {
               /* Ponteiro em secao gravavel para outro objeto gravavel da
                * imagem (.bss/.data: variavel global estatica nao
                * exportada). Inteiros raramente caem nesse intervalo. */
