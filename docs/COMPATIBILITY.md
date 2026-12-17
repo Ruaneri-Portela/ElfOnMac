@@ -31,8 +31,8 @@
   shell works with a custom prompt. Command substitution (`set x (uname)`)
   still hangs, so the default prompt never appears. The stuck futex word
   holds `INT_MIN` at `TP-0x4b8`; the guest TP was verified to be
-  `builtin_tls+0x130` inside ld-musl's BSS, so this word is a musl static in
-  the `main_tls` area, not a TLS semaphore counter. The writer is still not
+  `builtin_tls+0x130` inside ld-musl's BSS, so this word is a musl BSS static near the TLS
+  module descriptor, not a TLS semaphore counter. The writer is still not
   identified (lldb cannot install breakpoints in loader-mapped memory;
   hardware watchpoints work but only caught init-time writers). Guest TP accesses are
   virtualized (`TPIDR_EL0` stays on the host TP) and the old TP-switching

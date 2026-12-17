@@ -32,8 +32,8 @@
   Substituição de comando (`set x (uname)`) ainda trava, então o prompt
   padrão nunca aparece. A palavra de futex presa vale `INT_MIN` em
   `TP-0x4b8`; verificou-se que o TP do convidado é `builtin_tls+0x130` na BSS
-  da ld-musl, então essa palavra é uma estática da musl na área do
-  `main_tls`, não um contador de semáforo TLS. O escritor segue não
+  da ld-musl, então essa palavra é uma estática da BSS da musl
+  próxima do descritor de módulo TLS, não um contador de semáforo TLS. O escritor segue não
   identificado (o lldb não instala breakpoints na memória mapeada pelo
   loader; watchpoints de hardware funcionam mas só pegaram escritas de
   inicialização). Os acessos do convidado ao TP são
