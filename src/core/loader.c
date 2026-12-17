@@ -2700,10 +2700,17 @@ int main(int argc, const char **argv) {
              * so nesses casos biasamos em secoes gravaveis genericas. */
             int sym_ptr = array_ptr_slots && off / sizeof(uint64_t) < data_slots &&
                           array_ptr_slots[off / sizeof(uint64_t)];
+            /* Simbolo definido exato identifica um ponteiro em qualquer
+             * secao (inclusive .rodata com vtables/tabelas const). */
+            int dyn_ptr = 0;
+            if (!ptr_section) {
+              for (size_t k = 0; k < n_sym_vas; k++)
+                if (v == sym_vas[k]) { dyn_ptr = 1; break; }
+            }
+            if (dyn_ptr)
+              sym_ptr = 1;
             if (writable && !ptr_section) {
               uint64_t slot_va = sh.sh_addr + off;
-              for (size_t k = 0; k < n_sym_vas; k++)
-                if (v == sym_vas[k]) { sym_ptr = 1; break; }
               if (!sym_ptr)
                 for (size_t k = 0; k < n_obj8_vas; k++)
                   if (slot_va == obj8_vas[k]) { sym_ptr = 1; break; }
@@ -2750,10 +2757,22 @@ int main(int argc, const char **argv) {
              * remain the default targeted fixups. */
             int data_all = getenv("EOM_SCAN_DATA_ALL") != NULL;
             /* Valor que cai em .text só é ponteiro de código se estiver
-             * alinhado: campos empacotados (insn_data.n_operands, etc.)
-             * produzem inteiros pequenos que caem na faixa de .text. */
+             * alinhado e rodeado por outros ponteiros da imagem: tabelas de
+             * bytes empacotados (mode_class_start, insn_data) produzem
+             * qwords isolados que caem na faixa de .text. */
+            int neighbor_ptr = 0;
+            if (!writable) {
+              for (int q = -2; q <= 2; q++) {
+                if (q == 0) continue;
+                int64_t no = (int64_t)off + (int64_t)q * 8;
+                if (no < 0 || (uint64_t)no + 8 > sh.sh_size) continue;
+                uint64_t nv;
+                memcpy(&nv, seg + no, 8);
+                if (nv >= vmin && nv < vmax) { neighbor_ptr = 1; break; }
+              }
+            }
             int code_ptr = arch_is_exec_addr(v) &&
-                           (writable || (v & 3) == 0);
+                           (writable || ((v & 3) == 0 && neighbor_ptr));
             if (!ptr_section && !sym_ptr && !data_all && !code_ptr) {
               /* Ponteiro em secao gravavel para outro objeto gravavel da
                * imagem (.bss/.data: variavel global estatica nao
@@ -2790,6 +2809,11 @@ int main(int argc, const char **argv) {
               if (!data_ptr && !str_ptr)
                 continue;
             }
+            /* Um valor de .text isolado em .rodata (sem vizinhos que sejam
+             * ponteiros da imagem) e tipicamente um campo empacotado, nao um
+             * ponteiro de codigo. */
+            if (!writable && arch_is_exec_addr(v) && !code_ptr && !dyn_ptr)
+              continue;
           }
           v += (uint64_t)bias;
           if (getenv("ELFONMAC_FIXDBG"))
