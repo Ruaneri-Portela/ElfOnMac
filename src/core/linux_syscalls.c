@@ -10737,7 +10737,8 @@ typedef struct {
 } eom_bpf_prog_t;
 static eom_bpf_map_t *g_bpf_maps[EOM_BPF_MAX];
 static eom_bpf_prog_t *g_bpf_progs[EOM_BPF_MAX];
-static int g_bpf_wr[EOM_BPF_MAX];
+/* -1 = sem pipe de escrita: zero-fill faria bpf_close() fechar fd 0. */
+static int g_bpf_wr[EOM_BPF_MAX] = {[0 ... EOM_BPF_MAX - 1] = -1};
 
 static void bpf_close(int fd) {
   if (fd < 0 || fd >= EOM_BPF_MAX) return;
@@ -10989,6 +10990,14 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           reg[0] = (uint64_t)(int64_t)rc;
           break;
         }
+        case 4: { /* probe_read(dst, size, src) */
+          void *dp = (void *)(uintptr_t)reg[1];
+          size_t n = (size_t)reg[2];
+          const void *sp = (const void *)(uintptr_t)reg[3];
+          if (dp && sp && n) memcpy(dp, sp, n);
+          reg[0] = 0;
+          break;
+        }
         case 5: { /* ktime_get_ns */
           struct timespec ts;
           clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -11003,6 +11012,31 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           break;
         case 14: /* get_current_pid_tgid */
           reg[0] = (uint64_t)(uint32_t)getpid();
+          break;
+        case 15: { /* get_current_uid_gid: uid baixo, gid alto */
+          int rooted = g_chroot_dir && *g_chroot_dir;
+          uint64_t uid = rooted ? 0 : (uint32_t)getuid();
+          uint64_t gid = rooted ? 0 : (uint32_t)getgid();
+          reg[0] = (gid << 32) | uid;
+          break;
+        }
+        case 16: { /* get_current_comm(buf, size) */
+          char *b = (char *)(uintptr_t)reg[1];
+          size_t n = (size_t)reg[2];
+          const char *nm = getprogname();
+          if (!nm || !*nm) nm = "guest";
+          if (b && n) {
+            size_t l = strlen(nm);
+            if (l >= n) l = n - 1;
+            memcpy(b, nm, l);
+            b[l] = 0;
+          }
+          reg[0] = 0;
+          break;
+        }
+        case 17: /* get_cgroup_classid */
+        case 35: /* get_current_task */
+          reg[0] = 0;
           break;
         default:
           reg[0] = (uint64_t)(int64_t)-95; /* EOPNOTSUPP */
