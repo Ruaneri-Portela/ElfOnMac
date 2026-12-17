@@ -29,3 +29,5 @@ This is interpreter bootstrap support, not verified glibc/musl compatibility. Th
 Guest FD_CLOEXEC is tracked independently from host close-on-exec, including rooted openat. F_DUPFD and F_DUPFD_CLOEXEC allocate guest slots; F_GETFL/F_SETFL reuse common translation. Vectored I/O validates guest ranges. lseek supports SEEK_SET/CUR/END only. Hardware validation remains pending.
 
 Private file mmap accepts a virtual descriptor and page-aligned offset, and never writes back to the file. Regression coverage checks contents, zero-fill, isolation of changes, and rejection of unsupported ranges/protections.
+
+The limited HVF ppoll implementation uses virtual descriptors and monotonic deadlines. It handles negative fd entries, POLLNVAL for invalid descriptors, and common readiness bits; guest signal masks and POLLRDHUP are not implemented. Root directory opens now use independent open descriptions and respect nonblocking flags.

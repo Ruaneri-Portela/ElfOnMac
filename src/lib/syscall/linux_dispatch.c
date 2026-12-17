@@ -3303,8 +3303,21 @@ long hook_getcpu(unsigned *cpu, unsigned *node, void *cache) {
 }
 long hook_fallocate(int fd, int mode, long off, long len) {
   if (fd == eom_session_fd()) return fail(9);
-  (void)mode;
-  return RET(ftruncate(fd, (off_t)(off + len)));
+  /* Never shrink existing data or silently treat punch/zero/collapse
+   * modes as truncation. This is a size-extension fallback, not a
+   * physical space reservation on Darwin. */
+  if (off < 0 || len <= 0 || (uint64_t)off > INT64_MAX - (uint64_t)len)
+    return fail(22);
+  if (mode != 0) return fail(95);
+  struct stat st;
+  if (fstat(fd, &st) < 0) return RET(-1);
+  if (!S_ISREG(st.st_mode)) return fail(19);
+  int status = fcntl(fd, F_GETFL);
+  if (status < 0) return RET(-1);
+  if ((status & O_ACCMODE) == O_RDONLY) return fail(9);
+  off_t end = (off_t)(off + len);
+  if (end <= st.st_size) return 0;
+  return RET(ftruncate(fd, end));
 }
 long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev) {
   char mapped[EOM_PATH_CAP];
@@ -3313,13 +3326,7 @@ long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev) {
   return RET(mknodat(mac_dirfd(dirfd), path, (mode_t)mode, (dev_t)dev));
 }
 long hook_memfd_create(const char *name, unsigned flags) {
-  (void)flags;
-  char tmpl[128];
-  snprintf(tmpl, sizeof(tmpl), "/tmp/eom.memfd.XXXXXX");
-  int fd = mkstemp(tmpl);
-  if (fd == -1) return RET(fd);
-  unlink(tmpl);
-  return fd;
+  return RET(eom_host_memfd(name, flags));
 }
 /* Translate Linux signal masks; pselect can install the host mask
  * atomically. poll/kevent fallback uses a temporary pthread mask. */
@@ -6061,9 +6068,12 @@ static void epoll_drop_filters(int epfd, int fd) {
   (void)kevent(epfd, &kev, 1, NULL, 0, NULL);
 }
 long hook_epoll_create1(int flags) {
+  if (flags & ~LINUX_O_CLOEXEC) return fail(22);
   int kq = kqueue();
   if (kq < 0) return RET(-1);
-  if (flags & LINUX_O_CLOEXEC) fcntl(kq, F_SETFD, FD_CLOEXEC);
+  if ((flags & LINUX_O_CLOEXEC) && eom_host_fd_flags(kq, O_CLOEXEC) < 0) {
+    int saved = errno; close(kq); return fail(to_linux_errno(saved));
+  }
   return kq;
 }
 long hook_epoll_ctl(int epfd, int op, int fd, void *event) {

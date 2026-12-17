@@ -87,6 +87,19 @@ _start:
     svc #0
     cmp x0, #1
     b.ne fail
+    // ppoll: the pipe is initially empty, then ready after writev.
+    str w21, [x19, #64]
+    mov w9, #1
+    str w9, [x19, #68]
+    stp xzr, xzr, [x19, #80]
+    add x0, x19, #64
+    mov x1, #1
+    add x2, x19, #80
+    mov x3, #0
+    mov x4, #0
+    mov x8, #73
+    svc #0
+    cbnz x0, fail
     // writev/readv with checked guest pointers.
     mov x9, #1
     stp x19, x9, [x19, #32]
@@ -96,6 +109,18 @@ _start:
     mov x8, #66
     svc #0
     cmp x0, #1
+    b.ne fail
+    add x0, x19, #64
+    mov x1, #1
+    add x2, x19, #80
+    mov x3, #0
+    mov x4, #0
+    mov x8, #73
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    ldrh w9, [x19, #70]
+    cmp w9, #1
     b.ne fail
     add x10, x19, #2
     mov x9, #1

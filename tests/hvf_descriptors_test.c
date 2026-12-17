@@ -30,6 +30,16 @@ int main(void)
     assert(hvf_fd_fcntl(&d, p[0], 5, 1) == -1 && errno == EINVAL);
     char c = 0;
     assert(read(a, &c, 1) == -1 && errno == EAGAIN);
+    struct timespec zero = {0, 0}, bad = {0, 1000000000};
+    struct hvf_pollfd pollfds[3] = {{p[0], 1, 0}, {-1, 1, 99}, {256, 1, 0}};
+    assert(hvf_fd_poll(&d, pollfds, 3, NULL) == 1);
+    assert(pollfds[0].revents == 0 && pollfds[1].revents == 0 &&
+           pollfds[2].revents == 0x20);
+    assert(hvf_fd_poll(&d, pollfds, 1, &zero) == 0);
+    assert(hvf_fd_poll(&d, pollfds, 1, &bad) == -1 && errno == EINVAL);
+    assert(write(b, "P", 1) == 1);
+    assert(hvf_fd_poll(&d, pollfds, 1, &zero) == 1 && pollfds[0].revents == 1);
+    assert(read(a, &c, 1) == 1 && c == 'P');
     int n = hvf_fd_dup(&d, p[1]);
     assert(n >= 0 && n != p[1]);
     assert(hvf_fd_close(&d, p[1]) == 0);

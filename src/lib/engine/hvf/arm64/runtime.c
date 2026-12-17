@@ -268,6 +268,29 @@ static int64_t guest_fstat(struct guest *g, uint64_t fd, uint64_t a)
     return 0;
 }
 
+static int64_t guest_ppoll(struct guest *g, uint64_t a, uint64_t count,
+                           uint64_t timeout, uint64_t mask)
+{
+    if (count > HVF_FD_MAX) return -22;
+    if (mask) return -95; /* guest signal masks are not integrated yet */
+    size_t bytes = (size_t)count * sizeof(struct hvf_pollfd);
+    if (!hvf_access(&g->memory, a, bytes, HVF_PAGE_R | HVF_PAGE_W))
+        return -14;
+    struct timespec ts, *tp = NULL;
+    if (timeout) {
+        if (!hvf_access(&g->memory, timeout, 16, HVF_PAGE_R)) return -14;
+        int64_t wire[2];
+        memcpy(wire, g->memory.ram + timeout, sizeof(wire));
+        ts.tv_sec = (time_t)wire[0]; ts.tv_nsec = (long)wire[1];
+        tp = &ts;
+    }
+    struct hvf_pollfd fds[HVF_FD_MAX];
+    if (bytes) memcpy(fds, g->memory.ram + a, bytes);
+    int64_t r = host_result(hvf_fd_poll(&g->descriptors, fds, (unsigned)count, tp));
+    if (r >= 0 && bytes) memcpy(g->memory.ram + a, fds, bytes);
+    return r;
+}
+
 static int64_t guest_pipe(struct guest *g, uint64_t a, uint64_t flags)
 {
     if (!hvf_access(&g->memory, a, 2 * sizeof(int32_t), HVF_PAGE_W)) return -14;
@@ -387,6 +410,7 @@ int eom_hvf_run(int argc, const char **argv)
         case 56: result = guest_open(g, a0, a1, a2); break;
         case 62: result = guest_seek(g, a0, a1, a2); break;
         case 67: result = guest_pread(g, a0, a1, a2, a3); break;
+        case 73: result = guest_ppoll(g, a0, a1, a2, a3); break;
         case 80: result = guest_fstat(g, a0, a1); break;
         case 57: result = host_result(hvf_fd_close(&g->descriptors, a0)); break;
         case 59: result = guest_pipe(g, a0, a1); break;

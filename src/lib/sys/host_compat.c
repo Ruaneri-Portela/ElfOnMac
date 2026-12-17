@@ -5,6 +5,8 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -136,4 +138,21 @@ int eom_deadline_remaining(uint64_t deadline, uint64_t *remaining) {
 int eom_poll_milliseconds(uint64_t ns) {
   uint64_t ms = ns / UINT64_C(1000000) + (ns % UINT64_C(1000000) != 0);
   return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+
+int eom_host_memfd(const char *name, unsigned flags) {
+  if (!name) { errno = EFAULT; return -1; }
+  if (flags & ~1u) { errno = EINVAL; return -1; }
+  if (strnlen(name, 250) == 250) { errno = EINVAL; return -1; }
+  char path[] = "/tmp/eom.memfd.XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) return -1;
+  if (unlink(path) < 0 ||
+      ((flags & 1u) && eom_host_fd_flags(fd, O_CLOEXEC) < 0)) {
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+  return fd;
 }
