@@ -1063,7 +1063,8 @@ case 207: return hook_io_destroy((unsigned long)a0); /* io_destroy */
   case 210: return hook_io_cancel((unsigned long)a0, (void *)a1, (void *)a2);
   case 211: /* get_thread_area */ return hook_syscall_enosys();
   case 212: /* lookup_dcookie */ return hook_syscall_enosys();
-  case 213: /* epoll_create */ return hook_syscall_enosys();
+  case 213: /* epoll_create: legacy size hint must be positive */
+    return (int)a0 <= 0 ? -22 : hook_epoll_create1(0);
   case 214: /* epoll_ctl_old */ return hook_syscall_enosys();
   case 215: /* epoll_wait_old */ return hook_syscall_enosys();
   case 216: return hook_remap_file_pages((void *)a0, (size_t)a1, (int)a2, (size_t)a3, (int)a4);
@@ -1078,7 +1079,8 @@ case 207: return hook_io_destroy((unsigned long)a0); /* io_destroy */
   case 227: return hook_eperm();
 case 229: return hook_clock_getres((int)a0, (struct timespec *)(uintptr_t)a1); /* clock_getres */
 case 230: return hook_clock_nanosleep((int)a0, (int)a1, (const struct timespec *)(uintptr_t)a2, (struct timespec *)(uintptr_t)a3); /* clock_nanosleep */
-  case 232: /* epoll_wait */ return hook_syscall_enosys();
+  case 232: /* epoll_wait */
+    return hook_epoll_pwait((int)a0, (void *)a1, (int)a2, (int)a3, NULL, 0);
 case 233: return hook_epoll_ctl((int)a0, (int)a1, (int)a2, (void *)(uintptr_t)a3); /* epoll_ctl */
   case 234: return hook_tgkill((int)a0,(int)a1,(int)a2);
   case 235: /* utimes */ return hook_syscall_enosys();
@@ -1127,7 +1129,7 @@ case 280: return hook_utimensat((int)a0, (const char *)(uintptr_t)a1, (const str
 case 281: return hook_epoll_pwait((int)a0, (void *)(uintptr_t)a1, (int)a2, (int)a3, (void *)(uintptr_t)a4, (size_t)a5); /* epoll_pwait */
   case 282: return hook_signalfd((int)a0, (const uint64_t *)a1, (size_t)a2);
   case 283: return hook_timerfd_create((int)a0, (int)a1);
-  case 284: /* eventfd */ return hook_syscall_enosys();
+  case 284: /* eventfd */ return hook_eventfd2((unsigned)a0, 0);
 case 285: return hook_fallocate((int)a0, (int)a1, (long)a2, (long)a3); /* fallocate */
   case 286: return hook_timerfd_settime((int)a0, (int)a1, (const void *)a2, (void *)a3);
   case 287: return hook_timerfd_gettime((int)a0, (void *)a1);
