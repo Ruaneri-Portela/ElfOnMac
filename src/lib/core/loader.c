@@ -3417,7 +3417,6 @@ int eom_main(int argc, const char **argv) {
   }
 #endif
 
-  close(fd);
   /* TPIDR_EL0 stays on the host TP: the guest TP is virtualized through
    * the patched MRS/MSR tpidr_el0 trampolines (arch_enter registers the
    * initial value in the per-thread shadow). */
