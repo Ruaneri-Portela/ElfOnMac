@@ -120,15 +120,33 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if (mn)
       fprintf(stderr, "[CRASH] rip in %s+%#llx\n", mn,
               (unsigned long long)moff);
-    uint8_t cb[8] = {0};
+    uint8_t cb[16] = {0};
     mach_vm_size_t cg = 0;
-    if (mach_vm_read_overwrite(mach_task_self(),
-                               (mach_vm_address_t)uc->uc_mcontext->__ss.__rip,
+    uint64_t cbase = uc->uc_mcontext->__ss.__rip - 2;
+    if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)cbase,
                                sizeof(cb), (mach_vm_address_t)(uintptr_t)cb,
                                &cg) == KERN_SUCCESS && cg == sizeof(cb))
       fprintf(stderr,
-              "[CRASH] code=%02x %02x %02x %02x %02x %02x %02x %02x\n",
-              cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]);
+              "[CRASH] code@rip-2=%02x %02x %02x %02x %02x %02x %02x %02x "
+              "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+              cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
+              cb[8], cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
+    if (cb[0] == 0xE9) {
+      int32_t rel;
+      memcpy(&rel, cb + 1, sizeof(rel));
+      uint8_t tb[32] = {0};
+      mach_vm_size_t tg = 0;
+      uint64_t taddr = cbase + 5 + (int64_t)rel;
+      if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)taddr,
+                                 sizeof(tb), (mach_vm_address_t)(uintptr_t)tb,
+                                 &tg) == KERN_SUCCESS && tg == sizeof(tb))
+        fprintf(stderr,
+                "[CRASH] tramp=%#llx bytes=%02x %02x %02x %02x %02x %02x %02x "
+                "%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                (unsigned long long)taddr, tb[0], tb[1], tb[2], tb[3], tb[4],
+                tb[5], tb[6], tb[7], tb[8], tb[9], tb[10], tb[11], tb[12],
+                tb[13], tb[14], tb[15]);
+    }
   }
 #elif defined(__aarch64__) || defined(__arm64__)
   {
@@ -1408,11 +1426,12 @@ int main(int argc, const char **argv) {
     fprintf(stderr, "[-] unknown option: %s (try --help)\n", opt);
     return 1;
   }
-  /* /dev sintetico e /tmp privado valem por padrao (com ou sem chroot).
-   * --tmp/--tmp_path forca um diretorio fixo e vale tambem no chroot. */
-  if (eom_dev_init(g_chroot_dir)) die("init /dev");
-  if ((tmp_dir || !g_chroot_dir || !*g_chroot_dir || getenv("EOM_TMP_DIR")) &&
-      eom_tmp_init(tmp_dir))
+  /* Sem chroot o convidado acessa tudo como um processo macOS normal: /dev,
+   * /tmp, mounts, pids e rede do host. No chroot, /dev e /tmp passam a ser
+   * mapeados (--tmp/--tmp_path forcam um diretorio fixo). */
+  int rooted = g_chroot_dir && *g_chroot_dir;
+  if (rooted && eom_dev_init(g_chroot_dir)) die("init /dev");
+  if ((rooted || tmp_dir || getenv("EOM_TMP_DIR")) && eom_tmp_init(tmp_dir))
     die("init /tmp");
   if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
     die("chdir root");

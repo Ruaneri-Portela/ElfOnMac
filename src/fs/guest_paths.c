@@ -311,21 +311,13 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
         have_norm = 1;
     }
   }
-  if (have_norm && g_dev_root[0] && prefix(norm, "/dev") &&
+  if (have_norm && root && *root && g_dev_root[0] && prefix(norm, "/dev") &&
       !bind_covers(norm)) {
-    /* /dev: no chroot mapeia direto para a arvore sintetica; sem chroot o
-     * /dev do host continua valendo e so mapeamos nomes conhecidos. */
+    /* /dev do chroot: diretorio sintetico com os devices do host em nomes
+     * Linux. Sem chroot vale o /dev nativo do macOS. */
     const char *rest = !strcmp(norm, "/dev") ? "" : norm + 4;
-    if (root && *root) {
-      if (!rest[0]) return copy(out, cap, g_dev_root);
-      return join(out, cap, g_dev_root, rest);
-    }
-    if (rest[0]) {
-      char probe[EOM_PATH_CAP];
-      if (!join(probe, sizeof(probe), g_dev_root, rest) &&
-          access(probe, F_OK) == 0)
-        return copy(out, cap, probe);
-    }
+    if (!rest[0]) return copy(out, cap, g_dev_root);
+    return join(out, cap, g_dev_root, rest);
   }
   if (have_norm && g_tmp_root[0] && (!root || !*root || g_tmp_forced) &&
       prefix(norm, "/tmp") && !bind_covers(norm)) {

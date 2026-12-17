@@ -1303,6 +1303,19 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
             fprintf(stderr, "[DBG]   self candidate slot %#x = %#llx\n",
                     k * 8, (unsigned long long)v);
         }
+        {
+          static int scanned;
+          if (!scanned) {
+            scanned = 1;
+            uintptr_t hits[16];
+            size_t nh = eom_vm_find_word((uint64_t)(uintptr_t)uaddr, hits, 16,
+                                        512ULL * 1024 * 1024);
+            fprintf(stderr, "[DBG]   word scan matches=%zu:", nh);
+            for (size_t h = 0; h < nh; h++)
+              fprintf(stderr, " %#llx", (unsigned long long)hits[h]);
+            fprintf(stderr, "\n");
+          }
+        }
         uint64_t x22 = fr[432 / 8], x23 = fr[440 / 8];
         g_sem_field_addr = (uintptr_t)x22 + 8;
         fprintf(stderr, "[DBG]   caller x22=%#llx field[+8]=%#llx x23=%#llx\n",

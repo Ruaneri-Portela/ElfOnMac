@@ -15,6 +15,7 @@
 extern const char *g_chroot_dir;
 extern int eom_guest_pid_visible(int pid);
 
+#include <dirent.h>
 #include <errno.h>
 #include <ctype.h>
 #include <stdarg.h>
@@ -519,16 +520,46 @@ static size_t mount_field_escape(char *dst, size_t cap, const char *src) {
 /* Lista os dispositivos de bloco por tras dos filesystems montados.
  * /sys/block, /sys/class/block e /sys/dev/block sao derivados daqui para
  * lsblk/blkid. major/minor vem de st_rdev do noh do host (numeracao Darwin;
- * o convidado so precisa de consistencia). */
+ * o convidado so precisa de consistencia). No chroot a lista vem do /dev
+ * mapeado (sd*), nunca dos discos do host. */
 typedef struct {
   char name[64];
   int maj, min;
   unsigned long long sectors;
 } eom_block_t;
+static int eom_block_list(eom_block_t *out, int max);
 
 static int eom_block_list(eom_block_t *out, int max) {
   struct statfs *mnt = NULL;
   int n = getmntinfo(&mnt, MNT_NOWAIT), count = 0;
+  if (g_chroot_dir && *g_chroot_dir) {
+    /* Chroot: apenas os devices expostos em /dev (sd* <-> disk*). */
+    const char *devroot = eom_dev_root();
+    DIR *d = devroot && *devroot ? opendir(devroot) : NULL;
+    struct dirent *e;
+    while (d && (e = readdir(d)) && count < max) {
+      if (e->d_name[0] != 's' || e->d_name[1] != 'd') continue;
+      char link[EOM_PATH_CAP], target[EOM_PATH_CAP];
+      snprintf(link, sizeof(link), "%s/%s", devroot, e->d_name);
+      ssize_t tl = readlink(link, target, sizeof(target) - 1);
+      if (tl < 0) continue;
+      target[tl] = 0;
+      unsigned long long sectors = 0;
+      for (int i = 0; n > 0 && i < n; i++)
+        if (!strncmp(mnt[i].f_mntfromname, target, strlen(target))) {
+          sectors = ((unsigned long long)mnt[i].f_blocks *
+                     (unsigned long long)mnt[i].f_bsize) / 512;
+          break;
+        }
+      snprintf(out[count].name, sizeof(out[count].name), "%s", e->d_name);
+      out[count].maj = 8; /* SCSI block no Linux */
+      out[count].min = count;
+      out[count].sectors = sectors;
+      count++;
+    }
+    if (d) closedir(d);
+    return count;
+  }
   for (int i = 0; n > 0 && i < n && count < max; i++) {
     const char *src = mnt[i].f_mntfromname;
     if (strncmp(src, "/dev/", 5))
@@ -742,6 +773,13 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         k += snprintf(data + k, 8192 - k, "%8d %2d %12llu %s\n", 1, i,
                       (unsigned long long)(mnt[i].f_blocks / 2), d + 5);
       }
+    } else {
+      /* Mesmos devices da arvore /dev do chroot, em nomes Linux. */
+      eom_block_t bl[64];
+      int nb = eom_block_list(bl, 64);
+      for (int i = 0; i < nb && k < 7000; i++)
+        k += snprintf(data + k, 8192 - k, "%8d %2d %12llu %s\n", 8, bl[i].min,
+                      bl[i].sectors / 2, bl[i].name);
     }
     *out = data;
     *len = strlen(data);

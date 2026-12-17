@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -193,6 +194,30 @@ size_t eom_vm_bytes(void){
 }
 
 /* 1 = readable shared mapping, -1 = shared but inaccessible, 0 = local. */
+/* Debug helper: find 8-byte words equal to needle in readable anonymous
+ * regions, bounded by budget bytes scanned. */
+size_t eom_vm_find_word(uint64_t needle,uintptr_t *out,size_t max,size_t budget){
+  size_t n=0,scanned=0;
+  pthread_once(&once,init_once);
+  pthread_mutex_lock(&lock);
+  for(size_t i=0;i<count&&n<max&&scanned<budget;i++){
+    region *r=&regions[i];
+    if(!r->anonymous||!(r->prot&PROT_READ))continue;
+    for(uintptr_t a=r->lo;a+8<=r->hi&&n<max&&scanned<budget;a+=4096){
+      size_t chunk=r->hi-a<4096?r->hi-a:4096;
+      unsigned char buf[4096];
+      memcpy(buf,(void *)a,chunk);
+      for(size_t o=0;o+8<=chunk;o+=8)
+        if(*(uint64_t *)(buf+o)==needle&&n<max)out[n++]=a+o;
+      scanned+=chunk;
+    }
+  }
+  pthread_mutex_unlock(&lock);
+  if(getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr,"[DBG]   find_word scanned=%zu bytes\n",scanned);
+  return n;
+}
+
 /* Debug helper: describe the registered region containing addr. */
 int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
   uintptr_t a=(uintptr_t)addr;int r=0;

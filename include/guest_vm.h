@@ -1,6 +1,7 @@
 #ifndef EOM_GUEST_VM_H
 #define EOM_GUEST_VM_H
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 #define EOM_VM_MAX_IMAGE (256ULL * 1024 * 1024)
 /* All dynamic guest mappings must enter this registry. Loader/JIT/host
@@ -19,4 +20,5 @@ int eom_vm_can_read(void *addr,size_t len);
 size_t eom_vm_bytes(void);
 int eom_vm_futex_shared(const void *addr);
 int eom_vm_query(const void *addr,uintptr_t *,uintptr_t *,int *,int *,int *);
+size_t eom_vm_find_word(uint64_t needle,uintptr_t *out,size_t max,size_t budget);
 #endif
