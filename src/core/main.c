@@ -1799,6 +1799,12 @@ int main(int argc, const char **argv) {
           arch_add_exec_range(ish.sh_addr, ish.sh_size);
       }
     }
+#if defined(__x86_64__)
+    /* The interpreter is a separate image: rescan it so `%fs:` sites in
+     * the guest loader are patched too (the main image was patched above). */
+    arch_reset_isa_lists();
+    auto_instruction_lists(ipath, ilo, ilo + ispan, 0);
+#endif
     /* Compat: o resolver de simbolos da musl mantem o nome em x18, mas o
      * Darwin reserva x18 (o kernel o zera na entrega de sinais). Troca os
      * usos pelo slot livre [sp,#0x38], somente na assinatura exata. */

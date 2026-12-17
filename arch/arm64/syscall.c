@@ -1344,6 +1344,7 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
 
 void arch_add_imm_addr(uint64_t vaddr) { (void)vaddr; }
 void arch_add_fs_addr(uint64_t vaddr) { (void)vaddr; }
+void arch_reset_isa_lists(void) {}
 
 void arch_get_guest_args(const char ***argv, int *argc) {
   if (argv) *argv = NULL;
@@ -1450,6 +1451,8 @@ int arch_restore_x18_on_resume(void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
   uint64_t x18 = (uint64_t)uc->uc_mcontext->__ss.__x[18];
+  if (getenv("EOM_NO_X18_STUB") && !strcmp(getenv("EOM_NO_X18_STUB"), "1"))
+    return 0;
   uintptr_t stub = eom_x18_stub(pc, x18);
   if (!stub) {
     if (getenv("EOM_DEBUG_X18"))

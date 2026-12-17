@@ -205,6 +205,11 @@ void arch_add_fs_addr(uint64_t vaddr) {
     fs_addrs[n_fs_addrs++] = vaddr;
 }
 
+void arch_reset_isa_lists(void) {
+  n_fs_addrs = 0;
+  n_imm_addrs = 0;
+}
+
 void arch_add_exec_range(uint64_t addr, size_t size) {
   if (n_exec_ranges < MAX_EXEC_RANGES && size) {
     exec_ranges[n_exec_ranges].addr = addr;
@@ -1423,6 +1428,9 @@ void arch_patch_segment(void *seg, size_t size) {
   static uint64_t sites[16384];
   size_t nsites =
       collect_code_info(seg, size, sites, 16384, fsimms, 256, &nfs);
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[JIT-DBG] seg=%p size=%#zx bias=%lld fs_addrs=%d nfs=%zu\n",
+            seg, size, (long long)img_bias, n_fs_addrs, nfs);
   size_t hooks_here = 0, traps_here = 0;
   for (size_t i = 0; i < nsites; i++) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);

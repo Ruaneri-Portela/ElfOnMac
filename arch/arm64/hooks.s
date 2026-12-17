@@ -656,4 +656,9 @@ _run_linux_entry:
 4:
 
     // chama entry
+    // ABI do kernel no inicio do processo: x0 = rtld_fini (0 em binarios
+    // estaticos; o ld.so preenche o proprio valor no seu _start). Nunca
+    // passe o endereco de entrada aqui: o convidado o registaria no atexit
+    // e reentraria em _start no exit.
+    mov x0, #0
     br x25
