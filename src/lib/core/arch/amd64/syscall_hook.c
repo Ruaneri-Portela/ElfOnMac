@@ -644,17 +644,6 @@ static long do_connect(long fd, const void *sa, long salen) {
 /* ------------------------------------------------------------------ */
 /*  Dispatch: numeros de syscall do Linux x86_64                       */
 /* ------------------------------------------------------------------ */
-static int contains_bytes(const void *buf, size_t n, const char *needle,
-                          size_t m) {
-  const unsigned char *b = buf;
-  if (n < m)
-    return 0;
-  for (size_t i = 0; i + m <= n; i++)
-    if (!memcmp(b + i, needle, m))
-      return 1;
-  return 0;
-}
-
 static long hook_syscall_dispatch(amd64_regs_t *r) {
   long a0 = (long)r->rdi, a1 = (long)r->rsi, a2 = (long)r->rdx;
   long a3 = (long)r->r10, a4 = (long)r->r8, a5 = (long)r->r9;
