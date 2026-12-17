@@ -1453,7 +1453,8 @@ static int linux_sa_flags_to_mac(unsigned long f) {
   if (f & 0x00000001UL) m |= SA_NOCLDSTOP; /* Linux SA_NOCLDSTOP */
   if (f & 0x00000002UL) m |= SA_NOCLDWAIT; /* Linux SA_NOCLDWAIT */
   /* SA_SIGINFO e tratado pelo bridge (sempre chamamos a versao de 3 args) */
-  if (f & 0x08000000UL) m |= SA_ONSTACK;   /* Linux SA_ONSTACK */
+  if ((f & 0x08000000UL) && !getenv("EOM_NO_SIGALTSTACK"))
+    m |= SA_ONSTACK; /* Linux SA_ONSTACK */
   if (f & 0x10000000UL) m |= SA_RESTART;   /* Linux SA_RESTART */
   if (f & 0x40000000UL) m |= SA_NODEFER;   /* Linux SA_NODEFER */
   if (f & 0x80000000UL) m |= SA_RESETHAND; /* Linux SA_RESETHAND */
@@ -2322,6 +2323,12 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     {
       eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
+      if (getenv("ELFONMAC_DEBUG")) {
+        uintptr_t hoff = 0;
+        const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
+        fprintf(stderr, "[BRIDGE] call handler=%s+%#llx flags=%#x\n",
+                hm ? hm : "?", (unsigned long long)hoff, (unsigned)s.flags);
+      }
       if (getenv("EOM_SKIP_HANDLER")) {
         /* Diagnostic: does the frame corruption need the handler at all? */
       } else if (s.flags & 0x4UL) {
@@ -2336,10 +2343,16 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         fn(lsig);
       }
     }
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[BRIDGE] mc after handler=%p\n",
+              (void *)((ucontext_t *)uctx)->uc_mcontext);
     /* Like the Linux kernel: a handler ran on this thread, so an
      * interrupted futex wait reports EINTR instead of staying blocked. */
     eom_futex_interrupt();
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[BRIDGE] mc after handler+mask=%p\n",
+              (void *)((ucontext_t *)uctx)->uc_mcontext);
     /* Prefer resuming the private context over returning to the sigtramp:
      * the kernel may have rewritten the frame during the handler. */
 #if defined(__aarch64__) || defined(__arm64__)
