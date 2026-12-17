@@ -439,7 +439,31 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
     fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%#lx ptid=%#lx ctid=%#lx tls=%#lx\n",
             (unsigned long)flags, (unsigned long)stack, (unsigned long)ptid,
             (unsigned long)ctid, (unsigned long)tls);
-  if (!(flags & 0x10000)) return hook_fork_safe();
+  if (!(flags & 0x10000)) {
+    /* CLONE_VFORK: o pai tem de esperar o filho executar/exec, como no
+     * hook_clone do arm64 (pipe CLOEXEC: fecha no exec ou na saida). */
+    int is_vfork = (flags & 0x4000UL) != 0;
+    int vf_pipe[2] = {-1, -1};
+    if (is_vfork && pipe(vf_pipe) != 0)
+      vf_pipe[0] = vf_pipe[1] = -1;
+    long fp = hook_fork_safe();
+    if (fp == 0) {
+      if (vf_pipe[0] >= 0) {
+        close(vf_pipe[0]);
+        int high = fcntl(vf_pipe[1], F_DUPFD_CLOEXEC, 900);
+        close(vf_pipe[1]);
+        (void)high;
+      }
+      return 0;
+    }
+    if (fp > 0 && vf_pipe[0] >= 0) {
+      close(vf_pipe[1]);
+      char ch;
+      while (read(vf_pipe[0], &ch, 1) < 0 && errno == EINTR) {}
+      close(vf_pipe[0]);
+    }
+    return fp;
+  }
   /* Threads are enabled by default; EOM_NO_THREADS is a diagnostic opt-out
    * (mirrors the arm64 hook_clone). */
   if (getenv("EOM_NO_THREADS")) return -11; /* EAGAIN */
