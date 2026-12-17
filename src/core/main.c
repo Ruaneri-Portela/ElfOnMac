@@ -142,6 +142,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
        * (zeros / ASCII / pointers) hints at the overflowing writer. */
       uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__rdi;
       if (fp > 0x10000) {
+        uintptr_t poff = 0;
+        const char *pmod = eom_module_name(fp, &poff);
+        fprintf(stderr, "[CRASH] freed=%#llx in %s+%#llx\n",
+                (unsigned long long)fp, pmod ? pmod : "?",
+                (unsigned long long)poff);
         uint8_t mb[64] = {0};
         mach_vm_size_t mg = 0;
         uintptr_t mbase = fp - 32;
@@ -3163,6 +3168,12 @@ int main(int argc, const char **argv) {
                             -1, 0);
     if (guest_mmap_arena == MAP_FAILED) die("guest mmap arena");
     guest_mmap_used = 0;
+    if (elfonmac_verbose)
+      fprintf(stderr,
+              "[+] ranges: image %p-%p heap %p-%p arena %p\n", base,
+              (void *)((uintptr_t)base + (hi - lo)), guest_heap_base,
+              (void *)((uintptr_t)guest_heap_base + guest_heap_size),
+              guest_mmap_arena);
     if (elfonmac_verbose) fprintf(stderr, "[+] host_tp=%#llx\n", (unsigned long long)g_host_tp);
     /* tabela de applets do BusyBox (somente ET_EXEC conhecido) */
     const char *elf_basename = strrchr(elf_path, '/');
@@ -3325,6 +3336,18 @@ int main(int argc, const char **argv) {
         int hr = eom_hw_watch(hva);
         fprintf(stderr, "[HW-WATCH] armed %#llx rc=%d\n",
                 (unsigned long long)hva, hr);
+#if defined(__x86_64__)
+        const char *hwe = getenv("EOM_HW_WATCH_EXTRA");
+        if (hwe) {
+          uint64_t off2 = strtoull(hwe, NULL, 0);
+          if (off2 >= lo && off2 < hi) {
+            uintptr_t va2 = (uintptr_t)base + (off2 - lo);
+            int hr2 = eom_hw_watch_extra(va2);
+            fprintf(stderr, "[HW-WATCH] armed2 %#llx rc=%d\n",
+                    (unsigned long long)va2, hr2);
+          }
+        }
+#endif
       }
     }
   }

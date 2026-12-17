@@ -82,6 +82,7 @@ static uint64_t trap_sites[MAX_TRAP_SITES];
 static uint8_t *trap_tramps[MAX_TRAP_SITES];
 static int n_trap_sites;
 static uintptr_t g_hw_watch_addr; /* watchpoint de debug (EOM_HW_WATCH) */
+static uintptr_t g_hw_watch_addr2; /* segundo slot (DR1) */
 
 static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
   (void)si;
@@ -103,16 +104,29 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
     static int whits;
     uintptr_t hoff = 0;
     const char *hm = eom_module_name((uintptr_t)sc->__rip, &hoff);
-    uint64_t val = 0;
+    uint64_t val = 0, val2 = 0;
     memcpy(&val, (void *)g_hw_watch_addr, sizeof(val));
-    fprintf(stderr,
-            "[HW-WATCH] #%d writer rip=%s+%#llx addr=%#llx value=%#llx\n",
-            whits, hm ? hm : "?", (unsigned long long)hoff,
-            (unsigned long long)g_hw_watch_addr, (unsigned long long)val);
-    if (whits++ < 40)
-      eom_hw_watch(g_hw_watch_addr);
-    else
+    if (g_hw_watch_addr2)
+      memcpy(&val2, (void *)g_hw_watch_addr2, sizeof(val2));
+    int rrc = -1, rrc2 = -1;
+    if (whits < 40) {
+      rrc = eom_hw_watch(g_hw_watch_addr);
+      if (g_hw_watch_addr2)
+        rrc2 = eom_hw_watch_extra(g_hw_watch_addr2);
+    } else {
       eom_hw_watch_clear();
+    }
+    uintptr_t v2off = 0;
+    const char *v2mod = g_hw_watch_addr2 ? eom_module_name((uintptr_t)val2, &v2off) : NULL;
+    fprintf(stderr,
+            "[HW-WATCH] #%d writer rip=%s+%#llx addr=%#llx value=%#llx "
+            "v2=%#llx(%s+%#llx) rax=%#llx rcx=%#llx rearm=%d/%d\n",
+            whits, hm ? hm : "?", (unsigned long long)hoff,
+            (unsigned long long)g_hw_watch_addr, (unsigned long long)val,
+            (unsigned long long)val2, v2mod ? v2mod : "?",
+            (unsigned long long)v2off, (unsigned long long)sc->__rax,
+            (unsigned long long)sc->__rcx, rrc, rrc2);
+    whits++;
     return;
   }
   struct sigaction sa={0};
@@ -205,6 +219,25 @@ int eom_hw_watch(uintptr_t addr) {
   if (rc == KERN_SUCCESS) g_hw_watch_addr = addr & ~7ULL;
   return rc == KERN_SUCCESS ? 0 : -1;
 }
+int eom_hw_watch_extra(uintptr_t addr) {
+  x86_debug_state64_t ds;
+  mach_msg_type_number_t cnt = x86_DEBUG_STATE64_COUNT;
+  thread_t th = mach_thread_self();
+  if (thread_get_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
+      KERN_SUCCESS) {
+    mach_port_deallocate(mach_task_self(), th);
+    return -1;
+  }
+  ds.__dr1 = addr & ~7ULL;
+  ds.__dr6 = 0;
+  ds.__dr7 &= ~0xF00004ULL;                   /* L1 | RW1 | LEN1 */
+  ds.__dr7 |= 0x4ULL | (0x1ULL << 20) | (0x2ULL << 22);
+  cnt = x86_DEBUG_STATE64_COUNT;
+  int rc = thread_set_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, cnt);
+  mach_port_deallocate(mach_task_self(), th);
+  if (rc == KERN_SUCCESS) g_hw_watch_addr2 = addr & ~7ULL;
+  return rc == KERN_SUCCESS ? 0 : -1;
+}
 int eom_hw_watch_clear(void) {
   x86_debug_state64_t ds;
   mach_msg_type_number_t cnt = x86_DEBUG_STATE64_COUNT;
@@ -215,8 +248,10 @@ int eom_hw_watch_clear(void) {
     return -1;
   }
   ds.__dr0 = 0;
-  ds.__dr7 &= ~0xF0001ULL;
+  ds.__dr1 = 0;
+  ds.__dr7 &= ~0xF0005ULL;
   g_hw_watch_addr = 0;
+  g_hw_watch_addr2 = 0;
   cnt = x86_DEBUG_STATE64_COUNT;
   int rc = thread_set_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, cnt);
   mach_port_deallocate(mach_task_self(), th);
@@ -1059,7 +1094,7 @@ case 293: return hook_pipe2((int *)(uintptr_t)a0, (int)a1); /* pipe2 */
   case 295: return hook_preadv((int)a0, (const struct iovec *)a1, (int)a2, (long)a3);
   case 296: return hook_pwritev((int)a0, (const struct iovec *)a1, (int)a2, (long)a3);
   case 297: /* rt_tgsigqueueinfo */ return hook_syscall_enosys();
-  case 298: return hook_eperm();
+  case 298: return hook_perf_event_open((void *)guest_to_host(a0), (int)a1, (int)a2, (int)a3, (unsigned long)a4);
   case 299: return hook_recvmmsg((int)a0, (void *)a1, (unsigned)a2, (unsigned)a3, (struct timespec *)a4);
   case 300: /* fanotify_init */ return hook_syscall_enosys();
   case 301: /* fanotify_mark */ return hook_syscall_enosys();
@@ -1082,7 +1117,7 @@ case 309: return hook_getcpu((unsigned *)(uintptr_t)a0, (unsigned *)(uintptr_t)a
 case 318: return hook_getrandom((void *)(uintptr_t)a0, (size_t)a1, (unsigned)a2); /* getrandom */
 case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /* memfd_create */
   case 320: /* kexec_file_load */ return hook_syscall_enosys();
-  case 321: return hook_eperm();
+  case 321: return hook_bpf((int)a0, (void *)guest_to_host(a1), (unsigned)a2);
   case 322: return hook_execveat((int)a0, (const char *)a1, (const char **)a2, (const char **)a3, (int)a4);
   case 323: /* userfaultfd */ return hook_syscall_enosys();
   case 324: return hook_membarrier((int)a0, (unsigned)a1, (int)a2);

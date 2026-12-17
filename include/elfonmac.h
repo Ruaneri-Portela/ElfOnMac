@@ -337,6 +337,7 @@ extern size_t jit_region_external_size;
 /* x86-64 has no JIT save-frame cursor; returns NULL. */
 void *eom_cur_frame(void);
 void *hook_brk_g(void *addr);
+int eom_hw_watch_extra(uintptr_t addr);
 #else
 #define LINUX_O_DIRECTORY 0x4000
 #define LINUX_O_NOFOLLOW 0x8000
@@ -488,6 +489,9 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
 long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
                       const struct timespec *timeout, int clkid);
 long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig);
+long hook_bpf(int cmd, void *attr, unsigned int size);
+long hook_perf_event_open(void *attr_ptr, int pid, int cpu, int group_fd,
+                              unsigned long flags);
 long hook_ptrace(int request, int pid, void *addr, void *data,
                  unsigned long unused_x4, unsigned long unused_x5,
                  unsigned long resume_pc, void *frame);

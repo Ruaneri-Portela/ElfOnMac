@@ -862,7 +862,7 @@ void *get_syscall_function(int nr) {
   case 238: return hook_noop;
   case 239: /* move_pages */ return hook_syscall_enosys;
   case 240: /* rt_tgsigqueueinfo */ return hook_syscall_enosys;
-  case 241: return hook_eperm;
+  case 241: return hook_perf_event_open;
   case 242: return hook_accept4;
   case 243: return hook_recvmmsg;
   case 262: /* fanotify_init */ return hook_syscall_enosys;
@@ -880,7 +880,7 @@ void *get_syscall_function(int nr) {
   case 275: return hook_sched_getattr;
   case 276: return hook_renameat2;
   case 277: return hook_seccomp;
-  case 280: return hook_eperm;
+  case 280: return hook_bpf;
   case 281: return hook_execveat;
   case 282: /* userfaultfd */ return hook_syscall_enosys;
   case 283: return hook_membarrier;

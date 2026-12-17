@@ -2989,9 +2989,15 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
       sigdelset(&ms, SIGTRAP);
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
-  if (elf_debug())
-    fprintf(stderr, "[MASK] how=%d set=%#llx r=%d\n", how,
-            set ? (unsigned long long)*set : 0ULL, r);
+  if (elf_debug()) {
+    uint64_t *fr = cur_save_frame();
+    uint64_t lr = fr ? fr[496 / 8] : 0;
+    uintptr_t off = 0;
+    const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
+    fprintf(stderr, "[MASK] pid=%d how=%d set=%#llx r=%d at=%s+%#llx\n", getpid(), how,
+            set ? (unsigned long long)*set : 0ULL, r, mod ? mod : "?",
+            (unsigned long long)off);
+  }
   if (getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] sigprocmask how=%d set=%#llx -> %d\n", how,
             set ? (unsigned long long)*set : 0, r);
@@ -3563,6 +3569,28 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   for(size_t a=0;a<scratch->plan.argc;a++)
     scratch->args[k++]=(char *)scratch->plan.argv[a];
   scratch->args[k]=NULL;
+  if (eom_hard_mode() == EOM_HARD_MACOS || getenv("EOM_INPROC_EXEC")) {
+    /* Exec em processo: as paginas do loader/macOS ja estao mapeadas
+
+     * (herdadas do fork), entao reentramos no main carregado em vez de
+     * reexecutar o binario do loader. Isso remove a dependencia do arquivo
+     * do loader dentro do chroot nativo. */
+    extern int main(int, const char **);
+    extern char **environ;
+    static const char *inargv[EOM_EXEC_MAX_ARGS + 16];
+    int in = 0;
+    inargv[in++] = "ElfOnMac";
+    inargv[in++] = "--exec-argv0";
+    inargv[in++] = (char *)scratch->plan.target;
+    for (size_t a = 0; a < scratch->plan.argc; a++)
+      inargv[in++] = (char *)scratch->plan.argv[a];
+    inargv[in] = NULL;
+    char **saved_env = environ;
+    environ = (char **)scratch->env;
+    int irc = main(in, inargv);
+    environ = saved_env;
+    return RET(irc ? irc : -1);
+  }
   execve(loader,scratch->args,scratch->env);
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] reexec failed path=%s target=%s errno=%d\n",
@@ -6058,6 +6086,7 @@ int eom_pidfd_make(int pid) {
   return kq;
 }
 static void io_uring_close(int fd);
+static void bpf_close(int fd);
 long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
@@ -6069,6 +6098,7 @@ long hook_close_fd(int fd) {
   peek_close(fd);
   sfd_close(fd);
   aio_ctx_close(fd);
+  bpf_close(fd);
   if (fd >= 0 && fd < EOM_PERF_MAX) g_perf[fd].valid = 0;
   io_uring_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
@@ -7315,7 +7345,7 @@ long hook_process_madvise(int pidfd, const struct iovec *iov, size_t vlen,
 long hook_sched_setparam(int pid, const void *param) {
   int policy = (int)hook_sched_getscheduler(pid);
   if (policy < 0) return policy;
-  return hook_sched_setscheduler(pid, policy, param);
+  return hook_sched_setscheduler(pid, policy, (void *)param);
 }
 
 /* ---- mq_*: filas POSIX em arquivos de /dev/mqueue ---------------------
@@ -10180,7 +10210,7 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   case 17: { /* FALLOCATE */
     struct stat st;
     if (fstat(fd, &st) < 0) return -to_linux_errno(errno);
-    off_t end = (off_t)s->off + (off_t)s->len;
+    off_t end = (off_t)s->off + (off_t)s->addr;
     if (end > st.st_size && ftruncate(fd, end) < 0)
       return -to_linux_errno(errno);
     return 0;
@@ -10225,7 +10255,7 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     uint32_t *chead = (uint32_t *)((char *)u->cq + 0);
     uint32_t ct = __atomic_load_n(tail, __ATOMIC_ACQUIRE);
     uint32_t ch = __atomic_load_n(chead, __ATOMIC_ACQUIRE);
-    if (s->len && ct - ch >= s->len) return 0;
+    if (s->off && ct - ch >= (uint32_t)s->off) return 0;
     struct timespec req = *ts;
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L)
       return -22;
@@ -10285,6 +10315,50 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
                               : pwrite(fd, src, s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   }
+  case 28: /* OPENAT2 */
+    return hook_openat2(fd, (const char *)(uintptr_t)s->addr,
+                        (const void *)(uintptr_t)s->off, s->len);
+  case 29: /* EPOLL_CTL */
+    return hook_epoll_ctl(fd, (int)s->len, (int)s->off,
+                          (void *)(uintptr_t)s->addr);
+  case 30: { /* SPLICE */
+    long long oi = (long long)s->addr3, oo = (long long)s->off;
+    return hook_splice(s->splice_fd_in, oi == -1 ? NULL : &oi, fd,
+                       oo == -1 ? NULL : &oo, s->len, s->rw_flags);
+  }
+  case 33: /* TEE */
+    return hook_tee(s->splice_fd_in, fd, s->len, s->rw_flags);
+  case 35: /* RENAMEAT */
+    return hook_renameat2(fd, (const char *)(uintptr_t)s->addr, (int)s->len,
+                          (const char *)(uintptr_t)s->off, s->rw_flags);
+  case 36: /* UNLINKAT */
+    return hook_unlinkat(fd, (const char *)(uintptr_t)s->addr, (int)s->rw_flags);
+  case 37: /* MKDIRAT */
+    return hook_mkdirat(fd, (const char *)(uintptr_t)s->addr, (int)s->len);
+  case 38: /* SYMLINKAT */
+    return hook_symlinkat((const char *)(uintptr_t)s->addr, fd,
+                          (const char *)(uintptr_t)s->off);
+  case 39: /* LINKAT */
+    return hook_linkat(fd, (const char *)(uintptr_t)s->addr, (int)s->len,
+                       (const char *)(uintptr_t)s->off, (int)s->rw_flags);
+  case 41: /* FSETXATTR */
+    return hook_fsetxattr(fd, (const char *)(uintptr_t)s->addr,
+                          (const void *)(uintptr_t)s->off, s->len,
+                          (int)s->rw_flags);
+  case 42: /* SETXATTR */
+    return hook_setxattr((const char *)(uintptr_t)s->addr3,
+                         (const char *)(uintptr_t)s->addr,
+                         (const void *)(uintptr_t)s->off, s->len,
+                         (int)s->rw_flags);
+  case 43: /* FGETXATTR */
+    return hook_fgetxattr(fd, (const char *)(uintptr_t)s->addr,
+                          (void *)(uintptr_t)s->off, s->len);
+  case 44: /* GETXATTR */
+    return hook_getxattr((const char *)(uintptr_t)s->addr3,
+                         (const char *)(uintptr_t)s->addr,
+                         (void *)(uintptr_t)s->off, s->len);
+  case 45: /* SOCKET */
+    return hook_socket((int)s->fd, (int)s->off, (int)s->len);
   default:
     return -22; /* EINVAL */
   }
@@ -10636,4 +10710,439 @@ long hook_perf_event_open(void *attr_ptr, int pid, int cpu, int group_fd,
   g_perf[p[0]].cpu = cpu;
   fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
   return p[0];
+}
+/* ---- bpf: mapas hash/array + interpretador eBPF de um subconjunto ----
+ * Mapas e programas sao indexados por um fd (read end de um pipe interno).
+ * O interpretador cobre ALU32/64, LDX/STX/ST, LD IMM64 (inclusive
+ * BPF_PSEUDO_MAP_FD), saltos condicionais, CALL de helpers de mapa/tempo e
+ * EXIT. BPF_PROG_TEST_RUN executa com r1 apontando para data_in. */
+#define EOM_BPF_MAX 64
+#define EOM_BPF_INSNS 4096
+#define EOM_BPF_MAP_HASH 1
+#define EOM_BPF_MAP_ARRAY 2
+
+struct eom_bpf_insn {
+  uint8_t code;
+  uint8_t dst_src;
+  int16_t off;
+  int32_t imm;
+};
+typedef struct {
+  uint32_t type, key_size, value_size, max_entries;
+  unsigned char *keys, *vals, *used;
+} eom_bpf_map_t;
+typedef struct {
+  uint32_t type, insn_cnt;
+  struct eom_bpf_insn *insns;
+} eom_bpf_prog_t;
+static eom_bpf_map_t *g_bpf_maps[EOM_BPF_MAX];
+static eom_bpf_prog_t *g_bpf_progs[EOM_BPF_MAX];
+static int g_bpf_wr[EOM_BPF_MAX];
+
+static void bpf_close(int fd) {
+  if (fd < 0 || fd >= EOM_BPF_MAX) return;
+  if (g_bpf_wr[fd] >= 0) {
+    close(g_bpf_wr[fd]);
+    g_bpf_wr[fd] = -1;
+  }
+  if (g_bpf_maps[fd]) {
+    eom_bpf_map_t *m = g_bpf_maps[fd];
+    free(m->keys);
+    free(m->vals);
+    free(m->used);
+    free(m);
+    g_bpf_maps[fd] = NULL;
+  }
+  if (g_bpf_progs[fd]) {
+    eom_bpf_prog_t *p = g_bpf_progs[fd];
+    free(p->insns);
+    free(p);
+    g_bpf_progs[fd] = NULL;
+  }
+}
+static int bpf_fd_new(void) {
+  int p[2];
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return -1;
+  if (p[0] >= EOM_BPF_MAX) {
+    close(p[0]);
+    close(p[1]);
+    errno = EMFILE;
+    return -1;
+  }
+  int fl = fcntl(p[1], F_GETFL);
+  fcntl(p[1], F_SETFL, fl | O_NONBLOCK);
+  g_bpf_wr[p[0]] = p[1];
+  return p[0];
+}
+static uint32_t bpf_attr_u32(const void *a, size_t off) {
+  uint32_t v;
+  memcpy(&v, (const char *)a + off, 4);
+  return v;
+}
+static uint64_t bpf_attr_u64(const void *a, size_t off) {
+  uint64_t v;
+  memcpy(&v, (const char *)a + off, 8);
+  return v;
+}
+static void bpf_attr_set_u32(void *a, size_t off, uint32_t v) {
+  memcpy((char *)a + off, &v, 4);
+}
+static int bpf_map_find(eom_bpf_map_t *m, const void *key) {
+  if (m->type == EOM_BPF_MAP_ARRAY) {
+    uint32_t idx;
+    memcpy(&idx, key, 4);
+    return idx < m->max_entries && m->used[idx] ? (int)idx : -1;
+  }
+  for (unsigned i = 0; i < m->max_entries; i++)
+    if (m->used[i] && !memcmp(m->keys + (size_t)i * m->key_size, key,
+                              m->key_size))
+      return (int)i;
+  return -1;
+}
+static int bpf_map_free(eom_bpf_map_t *m) {
+  for (unsigned i = 0; i < m->max_entries; i++)
+    if (!m->used[i]) return (int)i;
+  return -1;
+}
+static int bpf_map_update(eom_bpf_map_t *m, const void *key, const void *val,
+                          uint64_t flags) {
+  int pos = bpf_map_find(m, key);
+  if (m->type == EOM_BPF_MAP_ARRAY) {
+    uint32_t idx;
+    memcpy(&idx, key, 4);
+    if (idx >= m->max_entries) return -2; /* ENOENT */
+    pos = (int)idx;
+  }
+  if (pos >= 0) {
+    if (flags == 1) return -17; /* BPF_NOEXIST -> EEXIST */
+  } else {
+    if (flags == 2) return -2; /* BPF_EXIST -> ENOENT */
+    pos = bpf_map_free(m);
+    if (pos < 0) return -7; /* E2BIG */
+    memcpy(m->keys + (size_t)pos * m->key_size, key, m->key_size);
+    m->used[pos] = 1;
+  }
+  memcpy(m->vals + (size_t)pos * m->value_size, val, m->value_size);
+  return 0;
+}
+
+static eom_bpf_map_t *bpf_map_from_reg(uint64_t v) {
+  int fd = (int)(uint32_t)v;
+  return fd >= 0 && fd < EOM_BPF_MAX ? g_bpf_maps[fd] : NULL;
+}
+
+/* Executa um programa; devolve o valor de r0 no EXIT (ou -1/EINVAL). */
+static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
+                       unsigned data_len, int *status) {
+  (void)data_len;
+  uint64_t reg[11];
+  unsigned char stack[512];
+  memset(reg, 0, sizeof(reg));
+  memset(stack, 0, sizeof(stack));
+  reg[1] = (uint64_t)(uintptr_t)data;
+  reg[10] = (uint64_t)(uintptr_t)(stack + sizeof(stack));
+  unsigned pc = 0;
+  *status = 0;
+  for (int steps = 0; steps < 1000000 && pc < p->insn_cnt; steps++) {
+    struct eom_bpf_insn in = p->insns[pc];
+    uint8_t op = in.code;
+    int dst = in.dst_src & 0xf, src = in.dst_src >> 4;
+    uint8_t cls = op & 0x07;
+    if (cls == 0x07 || cls == 0x04) { /* ALU64 / ALU32 */
+      int is64 = cls == 0x07;
+      uint64_t sv = (op & 0x08) ? reg[src] : (uint64_t)(int64_t)in.imm;
+      uint64_t dv = reg[dst];
+      if (!is64) {
+        sv = (uint32_t)sv;
+        dv = (uint32_t)dv;
+      }
+      uint64_t res = dv;
+      switch (op & 0xf0) {
+      case 0x00: res = dv + sv; break;
+      case 0x10: res = dv - sv; break;
+      case 0x20: res = dv * sv; break;
+      case 0x30: res = sv ? dv / sv : 0; break;
+      case 0x40: res = dv | sv; break;
+      case 0x50: res = dv & sv; break;
+      case 0x60: res = dv << (sv & (is64 ? 63 : 31)); break;
+      case 0x70: res = dv >> (sv & (is64 ? 63 : 31)); break;
+      case 0x80: res = (uint64_t)(-(int64_t)dv); break;
+      case 0x90: res = sv ? dv % sv : dv; break;
+      case 0xa0: res = dv ^ sv; break;
+      case 0xb0: res = sv; break;
+      case 0xc0: res = (uint64_t)((int64_t)dv >> (sv & (is64 ? 63 : 31))); break;
+      default: *status = -22; return -1;
+      }
+      reg[dst] = is64 ? res : (uint32_t)res;
+    } else if (cls == 0x00) { /* LD */
+      if (op == 0x18) { /* LD IMM64 */
+        uint64_t imm = (uint32_t)in.imm |
+                       ((uint64_t)(uint32_t)p->insns[pc + 1].imm << 32);
+        if (src == 1) reg[dst] = (uint32_t)in.imm; /* BPF_PSEUDO_MAP_FD */
+        else reg[dst] = imm;
+        pc++;
+      } else {
+        *status = -22;
+        return -1;
+      }
+    } else if (cls == 0x01 || cls == 0x02 || cls == 0x03) { /* LDX/ST/STX */
+      /* LDX usa src como base; ST/STX usam dst. */
+      uint64_t addr =
+          (cls == 0x01 ? reg[src] : reg[dst]) + (int64_t)in.off;
+      if (cls == 0x01) { /* LDX MEM */
+        switch (op & 0x18) {
+        case 0x00: { uint32_t v; memcpy(&v, (void *)(uintptr_t)addr, 4); reg[dst] = v; break; }
+        case 0x08: { uint16_t v; memcpy(&v, (void *)(uintptr_t)addr, 2); reg[dst] = v; break; }
+        case 0x10: { uint8_t v; memcpy(&v, (void *)(uintptr_t)addr, 1); reg[dst] = v; break; }
+        default: { uint64_t v; memcpy(&v, (void *)(uintptr_t)addr, 8); reg[dst] = v; break; }
+        }
+      } else if (cls == 0x02) { /* ST IMM */
+        uint64_t v = (uint64_t)(int64_t)in.imm;
+        switch (op & 0x18) {
+        case 0x00: { uint32_t x = (uint32_t)v; memcpy((void *)(uintptr_t)addr, &x, 4); break; }
+        case 0x08: { uint16_t x = (uint16_t)v; memcpy((void *)(uintptr_t)addr, &x, 2); break; }
+        case 0x10: { uint8_t x = (uint8_t)v; memcpy((void *)(uintptr_t)addr, &x, 1); break; }
+        default: memcpy((void *)(uintptr_t)addr, &v, 8); break;
+        }
+      } else { /* STX: valor em src */
+        uint64_t v = reg[src];
+        switch (op & 0x18) {
+        case 0x00: { uint32_t x = (uint32_t)v; memcpy((void *)(uintptr_t)addr, &x, 4); break; }
+        case 0x08: { uint16_t x = (uint16_t)v; memcpy((void *)(uintptr_t)addr, &x, 2); break; }
+        case 0x10: { uint8_t x = (uint8_t)v; memcpy((void *)(uintptr_t)addr, &x, 1); break; }
+        default: memcpy((void *)(uintptr_t)addr, &v, 8); break;
+        }
+      }
+    } else if (cls == 0x05) { /* JMP64 */
+      uint8_t jop = op & 0xf0;
+      if (jop == 0x00) { /* JA */
+        pc = (unsigned)((int)pc + 1 + in.off);
+        continue;
+      }
+      if (jop == 0x80) { /* CALL */
+        switch (in.imm) {
+        case 1: { /* map_lookup_elem(map, key) */
+          eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
+          uint64_t ret = 0;
+          if (m) {
+            int pos = bpf_map_find(m, (void *)(uintptr_t)reg[2]);
+            if (pos >= 0) ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->value_size);
+          }
+          reg[0] = ret;
+          break;
+        }
+        case 2: { /* map_update_elem(map, key, val, flags) */
+          eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
+          reg[0] = m ? (uint64_t)(int64_t)bpf_map_update(
+                                 m, (void *)(uintptr_t)reg[2],
+                                 (void *)(uintptr_t)reg[3], reg[4])
+                     : (uint64_t)(int64_t)-9;
+          break;
+        }
+        case 3: { /* map_delete_elem(map, key) */
+          eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
+          int rc = -9;
+          if (m) {
+            int pos = bpf_map_find(m, (void *)(uintptr_t)reg[2]);
+            if (pos >= 0) { m->used[pos] = 0; rc = 0; }
+            else rc = -2;
+          }
+          reg[0] = (uint64_t)(int64_t)rc;
+          break;
+        }
+        case 5: { /* ktime_get_ns */
+          struct timespec ts;
+          clock_gettime(CLOCK_MONOTONIC, &ts);
+          reg[0] = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+          break;
+        }
+        case 7: /* get_prandom_u32 */
+          reg[0] = (uint32_t)arc4random();
+          break;
+        case 8: /* get_smp_processor_id */
+          reg[0] = 0;
+          break;
+        case 14: /* get_current_pid_tgid */
+          reg[0] = (uint64_t)(uint32_t)getpid();
+          break;
+        default:
+          reg[0] = (uint64_t)(int64_t)-95; /* EOPNOTSUPP */
+          break;
+        }
+      } else if (jop == 0x90) { /* EXIT */
+        return (int64_t)reg[0];
+      } else { /* saltos condicionais */
+        uint64_t sv = (op & 0x08) ? reg[src] : (uint64_t)(int64_t)in.imm;
+        int cond = 0;
+        switch (jop) {
+        case 0x10: cond = reg[dst] == sv; break;
+        case 0x20: cond = reg[dst] > sv; break;
+        case 0x30: cond = reg[dst] >= sv; break;
+        case 0x40: cond = (reg[dst] & sv) != 0; break;
+        case 0x50: cond = reg[dst] != sv; break;
+        case 0x60: cond = (int64_t)reg[dst] > (int64_t)sv; break;
+        case 0x70: cond = (int64_t)reg[dst] >= (int64_t)sv; break;
+        case 0xa0: cond = reg[dst] < sv; break;
+        case 0xb0: cond = reg[dst] <= sv; break;
+        case 0xc0: cond = (int64_t)reg[dst] < (int64_t)sv; break;
+        case 0xd0: cond = (int64_t)reg[dst] <= (int64_t)sv; break;
+        default: *status = -22; return -1;
+        }
+        if (cond) pc = (unsigned)((int)pc + 1 + in.off);
+        else pc++;
+        continue;
+      }
+    } else {
+      *status = -22;
+      return -1;
+    }
+    pc++;
+  }
+  *status = -22;
+  return -1;
+}
+
+long hook_bpf(int cmd, void *attr, unsigned int size) {
+  (void)size;
+  if (!attr) return fail(14);
+  switch (cmd) {
+  case 0: { /* BPF_MAP_CREATE */
+    uint32_t type = bpf_attr_u32(attr, 0), ks = bpf_attr_u32(attr, 4);
+    uint32_t vs = bpf_attr_u32(attr, 8), me = bpf_attr_u32(attr, 12);
+    if (type != EOM_BPF_MAP_HASH && type != EOM_BPF_MAP_ARRAY)
+      return fail(22);
+    if (!ks || ks > 64 || !vs || vs > 1024 || !me || me > 1024)
+      return fail(22);
+    eom_bpf_map_t *m = calloc(1, sizeof(*m));
+    if (!m) return fail(12);
+    m->type = type;
+    m->key_size = ks;
+    m->value_size = vs;
+    m->max_entries = me;
+    m->keys = calloc(me, ks);
+    m->vals = calloc(me, vs);
+    m->used = calloc(me, 1);
+    if (!m->keys || !m->vals || !m->used) {
+      free(m->keys);
+      free(m->vals);
+      free(m->used);
+      free(m);
+      return fail(12);
+    }
+    int fd = bpf_fd_new();
+    if (fd < 0) {
+      free(m->keys);
+      free(m->vals);
+      free(m->used);
+      free(m);
+      return RET(-1);
+    }
+    g_bpf_maps[fd] = m;
+    return fd;
+  }
+  case 1: { /* BPF_MAP_LOOKUP_ELEM */
+    int fd = (int)bpf_attr_u32(attr, 0);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    eom_bpf_map_t *m = g_bpf_maps[fd];
+    void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
+    void *val = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
+    if (!key || !val) return fail(14);
+    int pos = bpf_map_find(m, key);
+    if (pos < 0) return fail(2); /* ENOENT */
+    memcpy(val, m->vals + (size_t)pos * m->value_size, m->value_size);
+    return 0;
+  }
+  case 2: { /* BPF_MAP_UPDATE_ELEM */
+    int fd = (int)bpf_attr_u32(attr, 0);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
+    void *val = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
+    uint64_t flags = bpf_attr_u64(attr, 24);
+    if (!key || !val) return fail(14);
+    int rc = bpf_map_update(g_bpf_maps[fd], key, val, flags);
+    return rc < 0 ? fail(-rc) : 0;
+  }
+  case 3: { /* BPF_MAP_DELETE_ELEM */
+    int fd = (int)bpf_attr_u32(attr, 0);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    eom_bpf_map_t *m = g_bpf_maps[fd];
+    void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
+    if (!key) return fail(14);
+    int pos = bpf_map_find(m, key);
+    if (pos < 0) return fail(2);
+    m->used[pos] = 0;
+    return 0;
+  }
+  case 4: { /* BPF_MAP_GET_NEXT_KEY */
+    int fd = (int)bpf_attr_u32(attr, 0);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    eom_bpf_map_t *m = g_bpf_maps[fd];
+    void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
+    void *next = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
+    unsigned start = 0;
+    if (key) {
+      int pos = bpf_map_find(m, key);
+      if (pos < 0) return fail(2);
+      start = (unsigned)pos + 1;
+    }
+    for (unsigned i = start; i < m->max_entries; i++)
+      if (m->used[i]) {
+        memcpy(next, m->keys + (size_t)i * m->key_size, m->key_size);
+        return 0;
+      }
+    return fail(2); /* ENOENT */
+  }
+  case 5: { /* BPF_PROG_LOAD */
+    uint32_t type = bpf_attr_u32(attr, 0), cnt = bpf_attr_u32(attr, 4);
+    uint64_t insns = bpf_attr_u64(attr, 8), lic = bpf_attr_u64(attr, 16);
+    if (!insns || !lic) return fail(14);
+    if (!cnt || cnt > EOM_BPF_INSNS) return fail(22);
+    eom_bpf_prog_t *p = calloc(1, sizeof(*p));
+    if (!p) return fail(12);
+    p->type = type;
+    p->insn_cnt = cnt;
+    p->insns = malloc((size_t)cnt * sizeof(*p->insns));
+    if (!p->insns) {
+      free(p);
+      return fail(12);
+    }
+    memcpy(p->insns, (void *)(uintptr_t)insns, (size_t)cnt * sizeof(*p->insns));
+    int fd = bpf_fd_new();
+    if (fd < 0) {
+      free(p->insns);
+      free(p);
+      return RET(-1);
+    }
+    g_bpf_progs[fd] = p;
+    return fd;
+  }
+  case 10: { /* BPF_PROG_TEST_RUN */
+    int fd = (int)bpf_attr_u32(attr, 0);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_progs[fd]) return fail(9);
+    eom_bpf_prog_t *p = g_bpf_progs[fd];
+    uint32_t dsz_in = bpf_attr_u32(attr, 8), dsz_out = bpf_attr_u32(attr, 12);
+    uint64_t din = bpf_attr_u64(attr, 16), dout = bpf_attr_u64(attr, 24);
+    if (dsz_in > 4096) dsz_in = 4096;
+    unsigned char data[4096];
+    memset(data, 0, sizeof(data));
+    if (din && dsz_in) memcpy(data, (void *)(uintptr_t)din, dsz_in);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int status = 0;
+    int64_t ret = bpf_run(p, data, dsz_in, &status);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (status) return fail(-status);
+    bpf_attr_set_u32(attr, 4, (uint32_t)ret); /* retval */
+    bpf_attr_set_u32(attr, 36,
+                     (uint32_t)(((t1.tv_sec - t0.tv_sec) * 1000000000LL +
+                                 (t1.tv_nsec - t0.tv_nsec))));
+    if (dout && dsz_out) {
+      uint32_t n = dsz_in < dsz_out ? dsz_in : dsz_out;
+      memcpy((void *)(uintptr_t)dout, data, n);
+    }
+    return 0;
+  }
+  default:
+    return fail(95); /* EOPNOTSUPP */
+  }
 }
