@@ -17,4 +17,7 @@ int eom_path_reverse(const char *root, const char *proc, const char *host,
 /* Arvore sintetica de /dev para o chroot (devices do host com nomes Linux). */
 int eom_dev_init(const char *root);
 const char *eom_dev_root(void);
+/* /tmp privado do modo nativo (gerado em /tmp, estavel entre execs). */
+int eom_tmp_init(void);
+const char *eom_tmp_root(void);
 #endif

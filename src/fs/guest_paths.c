@@ -122,9 +122,10 @@ static int dev_node(const char *dir, const char *name, const char *target) {
   return symlink(target, p);
 }
 int eom_dev_init(const char *root) {
-  if (!root || !*root || g_dev_root[0]) return 0;
+  if (g_dev_root[0]) return 0;
+  const char *key = root && *root ? root : "/";
   char path[EOM_PATH_CAP], real[EOM_PATH_CAP];
-  snprintf(path, sizeof(path), "/tmp/eom.dev.%08x", dev_hash(root));
+  snprintf(path, sizeof(path), "/tmp/eom.dev.%08x", dev_hash(key));
   struct stat st;
   if (lstat(path, &st) == 0) {
     if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return -1;
@@ -178,6 +179,28 @@ int eom_dev_init(const char *root) {
   chmod(g_dev_root, 0555);
   return 0;
 }
+/* ---- /tmp isolado (modo nativo) ----------------------------------
+ * Sem chroot o convidado veria o /tmp compartilhado do macOS. Em vez disso
+ * usa um diretorio gerado em /tmp, estavel entre execs via EOM_TMP_DIR. */
+static char g_tmp_root[EOM_PATH_CAP];
+const char *eom_tmp_root(void) { return g_tmp_root; }
+int eom_tmp_init(void) {
+  if (g_tmp_root[0]) return 0;
+  const char *env = getenv("EOM_TMP_DIR");
+  struct stat st;
+  if (env && *env && !stat(env, &st) && S_ISDIR(st.st_mode)) {
+    snprintf(g_tmp_root, sizeof(g_tmp_root), "%s", env);
+    return 0;
+  }
+  char tmpl[] = "/tmp/eom.tmp.XXXXXX";
+  if (!mkdtemp(tmpl)) return -1;
+  char real[EOM_PATH_CAP];
+  snprintf(g_tmp_root, sizeof(g_tmp_root), "%s",
+           realpath(tmpl, real) ? real : tmpl);
+  setenv("EOM_TMP_DIR", g_tmp_root, 1);
+  return 0;
+}
+
 static int bind_covers(const char *path) {
   for (size_t i = 0; i < nbind; i++)
     if (prefix(path, binds[i].target)) return 1;
@@ -205,6 +228,8 @@ int eom_path_reverse(const char *root, const char *proc, const char *host,
     return join(out, cap, "/proc", host + strlen(proc));
   if (g_dev_root[0] && prefix(host, g_dev_root))
     return join(out, cap, "/dev", host + strlen(g_dev_root));
+  if (g_tmp_root[0] && prefix(host, g_tmp_root))
+    return join(out, cap, "/tmp", host + strlen(g_tmp_root));
   const binding *best = NULL;
   for (size_t i = 0; i < nbind; i++)
     if (prefix(host, binds[i].source) &&
@@ -244,32 +269,60 @@ static int fd_path(int fd, char *out, size_t cap) {
 #endif
 }
 
+/* Dentro do chroot /Users/<user> do macOS vira /home/<user>. */
+static void translate_users(char *p) {
+  if (strncmp(p, "/Users", 6) || (p[6] && p[6] != '/')) return;
+  size_t n = strlen(p);
+  memmove(p + 5, p + 6, n - 6 + 1);
+  memcpy(p, "/home", 5);
+}
+
 int eom_path_map(const char *root, const char *proc, int dirfd,
                  const char *path, int follow_final, char *out, size_t cap) {
   if (!path) return error(EFAULT);
   if (!*path) return copy(out, cap, path); /* AT_EMPTY_PATH handled by caller */
+  /* /dev e /tmp especiais valem por padrao; normaliza uma vez para decidir. */
+  char norm[EOM_PATH_CAP];
+  int have_norm = 0;
+  if (g_dev_root[0] || (g_tmp_root[0] && (!root || !*root))) {
+    char full[EOM_PATH_CAP];
+    if (*path == '/') {
+      if (!copy(full, sizeof(full), path) &&
+          !normalize(full, norm, sizeof(norm)))
+        have_norm = 1;
+    } else {
+      char base[EOM_PATH_CAP], guestbase[EOM_PATH_CAP];
+      if (!fd_path(dirfd, base, sizeof(base)) &&
+          !eom_path_reverse(root, proc, base, guestbase, sizeof(guestbase)) &&
+          !join(full, sizeof(full), guestbase, path) &&
+          !normalize(full, norm, sizeof(norm)))
+        have_norm = 1;
+    }
+  }
+  if (have_norm && g_dev_root[0] && prefix(norm, "/dev") &&
+      !bind_covers(norm)) {
+    /* /dev: no chroot mapeia direto para a arvore sintetica; sem chroot o
+     * /dev do host continua valendo e so mapeamos nomes conhecidos. */
+    const char *rest = !strcmp(norm, "/dev") ? "" : norm + 4;
+    if (root && *root) {
+      if (!rest[0]) return copy(out, cap, g_dev_root);
+      return join(out, cap, g_dev_root, rest);
+    }
+    if (rest[0]) {
+      char probe[EOM_PATH_CAP];
+      if (!join(probe, sizeof(probe), g_dev_root, rest) &&
+          access(probe, F_OK) == 0)
+        return copy(out, cap, probe);
+    }
+  }
+  if (have_norm && g_tmp_root[0] && (!root || !*root) &&
+      prefix(norm, "/tmp") && !bind_covers(norm)) {
+    if (!strcmp(norm, "/tmp")) return copy(out, cap, g_tmp_root);
+    return join(out, cap, g_tmp_root, norm + 4);
+  }
   if ((!root || !*root) && !nbind &&
       !(proc && *proc && prefix(path, "/proc")))
     return copy(out, cap, path); /* preserve native relative-dirfd semantics */
-  if (root && *root && g_dev_root[0]) {
-    /* /dev do chroot: mapeia direto para a arvore sintetica. Normaliza antes
-     * para que ".." nunca escape dela e deixa binds sob /dev terem vez. */
-    char full[EOM_PATH_CAP], norm[EOM_PATH_CAP];
-    if (*path == '/') {
-      if (copy(full, sizeof(full), path)) return -1;
-    } else {
-      char base[EOM_PATH_CAP], guestbase[EOM_PATH_CAP];
-      if (fd_path(dirfd, base, sizeof(base))) return -1;
-      if (eom_path_reverse(root, proc, base, guestbase, sizeof(guestbase)))
-        return -1;
-      if (join(full, sizeof(full), guestbase, path)) return -1;
-    }
-    if (!normalize(full, norm, sizeof(norm)) && prefix(norm, "/dev") &&
-        !bind_covers(norm)) {
-      if (!strcmp(norm, "/dev")) return copy(out, cap, g_dev_root);
-      return join(out, cap, g_dev_root, norm + 4);
-    }
-  }
   char pending[EOM_PATH_CAP], cur[EOM_PATH_CAP] = "/", host[EOM_PATH_CAP];
   if (*path != '/') {
     if (fd_path(dirfd, host, sizeof(host))) return -1;
@@ -291,8 +344,9 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
     if (!strcmp(part, ".")) continue;
     if (!strcmp(part, "..")) { pop_component(cur); continue; }
     char next[EOM_PATH_CAP];
-    if (join(next, sizeof(next), cur, part) ||
-        guest_to_host_path(root, proc, next, host, sizeof(host))) return -1;
+    if (join(next, sizeof(next), cur, part)) return -1;
+    if (root && *root) translate_users(next);
+    if (guest_to_host_path(root, proc, next, host, sizeof(host))) return -1;
     /* Do not resolve host symlinks in an ancestor of a virtual bind target.
      * For example, macOS /tmp is a symlink to /private/tmp, while the guest
      * mountpoint remains /tmp/<name>. */

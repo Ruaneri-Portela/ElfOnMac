@@ -772,9 +772,11 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
     uint32_t stored, loaded;
     (void)saved_registers(&rw, &stored, &loaded);
     uint32_t preserved = stored & loaded;
+    /* Caller-saved substitutes only: a callee-saved register may be live in
+     * the caller (Darwin's sigtramp keeps its ucontext in x19/x20), and the
+     * preservation heuristic is not strong enough to prove otherwise. */
     static const unsigned order[] = {16, 17, 15, 14, 13, 12, 11, 10, 9, 8, 7,
-                                     6, 5, 4, 3, 2, 1, 0, 19, 20, 21, 22, 23,
-                                     24, 25, 26, 27, 28, 29};
+                                     6, 5, 4, 3, 2, 1, 0};
     int chosen = -1;
     for (size_t oi = 0; oi < sizeof(order) / sizeof(order[0]) && chosen < 0; oi++) {
       unsigned c = order[oi];

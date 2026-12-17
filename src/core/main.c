@@ -1249,7 +1249,9 @@ int main(int argc, const char **argv) {
       return 1;
     } else break;
   }
-  if (g_chroot_dir && *g_chroot_dir) eom_dev_init(g_chroot_dir);
+  /* /dev sintetico e /tmp privado valem por padrao (com ou sem chroot). */
+  if (eom_dev_init(g_chroot_dir)) die("init /dev");
+  if ((!g_chroot_dir || !*g_chroot_dir) && eom_tmp_init()) die("init /tmp");
   if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
     die("chdir root");
   /* Nao alterar o grupo de processo do terminal: isso faz o zsh suspender
