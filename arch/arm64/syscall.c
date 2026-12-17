@@ -593,7 +593,8 @@ void *get_syscall_function(int nr) {
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
     void *fr = eom_cur_frame();
     uint64_t cs = fr ? (uint64_t)*(void **)((char *)fr + 496) - 4 : 0;
-    fprintf(stderr, "[DBG] syscall %d tp=%#llx @ %p gv=0x%llx\n", nr,
+    fprintf(stderr, "[DBG] syscall %d pid=%d tp=%#llx @ %p gv=0x%llx\n", nr,
+            getpid(),
             (unsigned long long)tp, (void *)cs,
             (unsigned long long)(cs - (uint64_t)guest_bias()));
   }
@@ -1247,7 +1248,9 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       jit_region_plain = plain;
     }
     if (getenv("ELFONMAC_DEBUG"))
-      printf("[HOOK] syscall %d @ %p (dispatch dinâmico)\n", nr, p);
+      /* stderr: a daemonized child may have stdout connected to the
+       * network socket, and debug text must never corrupt its protocol. */
+      fprintf(stderr, "[HOOK] syscall %d @ %p (dispatch dinâmico)\n", nr, p);
     trampoline = (tp_op || shadow) ? shadow_trampoline(instr, (uintptr_t)return_addr, shadow)
                                    : build_undefined_trampoline(return_addr, stack);
     for (int attempt = 0; !trampoline && attempt < 4; attempt++) {

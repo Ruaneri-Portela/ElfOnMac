@@ -1028,6 +1028,8 @@ static int mac_to_linux_open_flags(int f) {
  * ============================================================ */
 long hook_exit_group(int code) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (elf_debug())
+    fprintf(stderr, "[DBG] exit_group(%d) pid=%d\n", code, getpid());
   _exit(code); /* exit_group terminates all host threads, not just caller */
 }
 extern __thread int *g_clear_child_tid;
@@ -1080,7 +1082,7 @@ static void cred_enter(void){
   pthread_once(&cred_once,cred_init);
   pthread_mutex_lock(&cred_lock);
 }
-#define CRED_CHANGE(action) do {cred_enter();action;cred_release();return 0;}while(0)
+#define CRED_CHANGE(action) do {cred_enter();int _rc=(action);int _saved=errno;cred_release();if(_rc<0){errno=_saved;return RET(-1);}return 0;}while(0)
 long hook_setuid(unsigned id){
   if(id==EOM_ID_KEEP)return fail(22);
   CRED_CHANGE(eom_ids_set(&guest_cred.uid,id));
@@ -1102,13 +1104,24 @@ static long cred_getres(eom_ids *id,unsigned *r,unsigned *e,unsigned *v){
 long hook_getresuid(unsigned *r,unsigned *e,unsigned *v){return cred_getres(&guest_cred.uid,r,e,v);}
 long hook_getresgid(unsigned *r,unsigned *e,unsigned *v){return cred_getres(&guest_cred.gid,r,e,v);}
 long hook_setfsuid(unsigned id){
-  cred_enter();long old=eom_ids_setfs(&guest_cred.uid,id);cred_release();return old;
+  uint32_t old;
+  cred_enter();int rc=eom_ids_setfs(&guest_cred.uid,id,&old);
+  int saved=errno;cred_release();
+  /* Linux returns the previous fsuid even when the change is denied. */
+  (void)rc;(void)saved;
+  return old;
 }
 long hook_setfsgid(unsigned id){
-  cred_enter();long old=eom_ids_setfs(&guest_cred.gid,id);cred_release();return old;
+  uint32_t old;
+  cred_enter();int rc=eom_ids_setfs(&guest_cred.gid,id,&old);
+  int saved=errno;cred_release();
+  (void)rc;(void)saved;
+  return old;
 }
 long hook_setgroups(size_t size,const unsigned *groups){
-  cred_enter();int rc=eom_groups_set(&guest_cred,size,groups);
+  cred_enter();
+  int rc=guest_cred.uid.effective==0?eom_groups_set(&guest_cred,size,groups):-1;
+  if(rc<0&&guest_cred.uid.effective!=0)errno=EPERM;
   int saved=errno;cred_release();errno=saved;return RET(rc);
 }
 long hook_time(long *tloc) {
@@ -1247,7 +1260,11 @@ long hook_tgkill(int tgid, int tid, int sig) {
 long hook_kill(int pid, int sig) {
   int host=eom_signal_to_host(sig);
   if(host<0)return fail(22);
-  return RET(eom_guest_kill(pid,host));
+  long r = RET(eom_guest_kill(pid,host));
+  if (elf_debug())
+    fprintf(stderr, "[DBG] kill(pid=%d, sig=%d->%d) -> %ld errno=%d\n", pid, sig,
+            host, r, r < 0 ? errno : 0);
+  return r;
 }
 long hook_fork_safe(void) { return RET(eom_guest_fork()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
@@ -1326,6 +1343,20 @@ long hook_prctl(int option, unsigned long a2, unsigned long a3,
   if (option == 24) { /* PR_CAPBSET_DROP */
     return a2 <= 40 ? 0 : fail(22);
   }
+  if (option == 1) { /* PR_SET_PDEATHSIG: semantics not emulated */
+    return a2 <= 64 ? 0 : fail(22);
+  }
+  if (option == 3) return 1; /* PR_GET_DUMPABLE */
+  if (option == 4) return 0; /* PR_SET_DUMPABLE */
+  if (option == 21) return 0; /* PR_GET_SECCOMP */
+  /* PR_SET_SECCOMP: Darwin has no seccomp. The guest already runs behind
+   * this loader's syscall translation, so accept the request without
+   * installing a filter instead of breaking sandbox-aware daemons. */
+  if (option == 22) return a2 <= 2 ? 0 : fail(22);
+  if (option == 29) return 0; /* PR_SET_TIMERSLACK */
+  if (option == 30) return 50000; /* PR_GET_TIMERSLACK */
+  if (option == 36) return 0; /* PR_SET_CHILD_SUBREAPER */
+  if (option == 37) return 0; /* PR_GET_CHILD_SUBREAPER */
   return fail(22); /* EINVAL */
 }
 
@@ -2380,7 +2411,8 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
     struct pollfd *pf = (struct pollfd *)fds;
     fprintf(stderr, "[DBG] ppoll thr=%p(n=%u,to=%d) -> %ld", (void *)pthread_self(), nfds, ms, r);
     for (unsigned i = 0; i < nfds && i < 8; i++)
-      fprintf(stderr, " [fd=%d ev=%x rev=%x]", pf[i].fd, pf[i].events, pf[i].revents);
+      fprintf(stderr, " [fd=%d ev=%x rev=%x]", pf[i].fd, pf[i].events,
+              pf[i].revents);
     fprintf(stderr, "\n");
   }
   return r;
@@ -3208,20 +3240,35 @@ long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
   }
   if (level == SOL_SOCKET) {
     switch (opt) {
-    case 7: opt = SO_SNDBUF; break;
-    case 8: opt = SO_RCVBUF; break;
+    case 1: opt = SO_DEBUG; break;
+    case 2: opt = SO_REUSEADDR; break;
+    case 5: opt = SO_DONTROUTE; break;
+    case 6: opt = SO_BROADCAST; break;
+    case 9: opt = SO_KEEPALIVE; break;
+    case 10: opt = SO_OOBINLINE; break;
+    case 13: opt = SO_LINGER; break;
+    case 15: opt = SO_REUSEPORT; break;
+    case 18: opt = SO_RCVLOWAT; break;
+    case 19: opt = SO_SNDLOWAT; break;
     case 20: opt = SO_RCVTIMEO; break;
     case 21: opt = SO_SNDTIMEO; break;
-    case 32: opt = SO_SNDBUF; break;
-    case 33: opt = SO_RCVBUF; break;
+    case 29: opt = SO_TIMESTAMP; break;
+    case 7: case 32: opt = SO_SNDBUF; break;
+    case 8: case 33: opt = SO_RCVBUF; break;
     }
     if (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
       struct timeval tv = {1, 0};
       return RET(setsockopt(fd, level, opt, &tv, sizeof(tv)));
     }
   }
+  if (level == 41) { /* IPPROTO_IPV6 */
+    if (opt == 26) opt = 27;      /* IPV6_V6ONLY */
+    else if (opt == 67) opt = 36; /* IPV6_TCLASS */
+  }
   long r = RET(setsockopt(fd, level, opt, val, (socklen_t)len));
-  if (r < 0 && level == 0) return 0; /* opcao IP nao suportada: ignorar */
+  /* Options without a Darwin equivalent are advisory: the guest does not
+   * require them to succeed (sshd, curl and friends continue anyway). */
+  if (r < 0 && (level == 0 || level == SOL_SOCKET || level == 41)) return 0;
   return r;
 }
 long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
@@ -3232,13 +3279,24 @@ long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
   }
   if (level == SOL_SOCKET) {
     switch (opt) {
-    case 7: opt = SO_SNDBUF; break;
-    case 8: opt = SO_RCVBUF; break;
+    case 3: opt = SO_TYPE; break;
+    case 4: opt = SO_ERROR; break;
+    case 2: opt = SO_REUSEADDR; break;
+    case 9: opt = SO_KEEPALIVE; break;
+    case 6: opt = SO_BROADCAST; break;
+    case 13: opt = SO_LINGER; break;
+    case 15: opt = SO_REUSEPORT; break;
+    case 18: opt = SO_RCVLOWAT; break;
+    case 19: opt = SO_SNDLOWAT; break;
     case 20: opt = SO_RCVTIMEO; break;
     case 21: opt = SO_SNDTIMEO; break;
-    case 32: opt = SO_SNDBUF; break;
-    case 33: opt = SO_RCVBUF; break;
+    case 7: case 32: opt = SO_SNDBUF; break;
+    case 8: case 33: opt = SO_RCVBUF; break;
     }
+  }
+  if (level == 41) {
+    if (opt == 26) opt = 27;
+    else if (opt == 67) opt = 36;
   }
   return RET(getsockopt(fd, level, opt, val, (socklen_t *)lenp));
 }
@@ -4841,6 +4899,8 @@ long hook_mincore(void *addr, size_t len, unsigned char *vec) {
 static int linux_resource(int r) {
   switch (r) {
   case 0: return RLIMIT_CPU;
+  case 1: return RLIMIT_FSIZE;
+  case 2: return RLIMIT_DATA;
   case 3: return RLIMIT_STACK;
   case 4: return RLIMIT_CORE;
   case 5: return RLIMIT_RSS;
@@ -4853,6 +4913,35 @@ static int linux_resource(int r) {
 }
 /* Linux struct rlimit: 2 x 64-bit; macOS: 2 x 64-bit -- same layout */
 struct linux_rlimit { uint64_t rlim_cur, rlim_max; };
+
+/* Darwin's poll()/select() treat descriptors at or above RLIMIT_NOFILE as
+ * invalid, while Linux keeps already-open descriptors usable after a process
+ * lowers the limit (sshd's sandbox sets it to zero). Track the guest's value
+ * and keep a host floor so existing descriptors stay valid. */
+static struct { uint64_t cur, max; int set; } g_guest_nofile;
+#define EOM_NOFILE_FLOOR 1024
+static int nofile_host_set(uint64_t cur, uint64_t max) {
+  struct rlimit hard;
+  if (getrlimit(RLIMIT_NOFILE, &hard)) return -1;
+  /* Never lower the host hard limit: it cannot be raised again and Darwin
+   * would start rejecting every descriptor above it. The guest sees its
+   * own value through hook_getrlimit instead. */
+  struct rlimit rl;
+  rl.rlim_max = max > hard.rlim_max ? max : hard.rlim_max;
+  rl.rlim_cur = cur < EOM_NOFILE_FLOOR ? EOM_NOFILE_FLOOR : cur;
+  if (rl.rlim_cur > rl.rlim_max) rl.rlim_cur = rl.rlim_max;
+  int r = setrlimit(RLIMIT_NOFILE, &rl);
+  if (r && rl.rlim_max > hard.rlim_max) {
+    rl.rlim_max = hard.rlim_max;
+    if (rl.rlim_cur > rl.rlim_max) rl.rlim_cur = rl.rlim_max;
+    r = setrlimit(RLIMIT_NOFILE, &rl);
+  }
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[DBG] nofile guest=%llu/%llu host=%llu/%llu r=%d\n",
+            (unsigned long long)cur, (unsigned long long)max,
+            (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max, r);
+  return r;
+}
 
 long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
                     struct linux_rlimit *oldlim) {
@@ -4894,12 +4983,24 @@ long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
     struct rlimit current;
     if (getrlimit(res, &current)) return RET(-1);
     if (newlim->rlim_max > current.rlim_max) return fail(1);
-    rl.rlim_cur = newlim->rlim_cur;
-    rl.rlim_max = newlim->rlim_max;
-    long r = RET(setrlimit(res, &rl));
-    if (r != 0) return r;
+    if (resource == 7) {
+      g_guest_nofile =
+          (typeof(g_guest_nofile)){newlim->rlim_cur, newlim->rlim_max, 1};
+      long r = RET(nofile_host_set(newlim->rlim_cur, newlim->rlim_max));
+      if (r != 0) return r;
+    } else {
+      rl.rlim_cur = newlim->rlim_cur;
+      rl.rlim_max = newlim->rlim_max;
+      long r = RET(setrlimit(res, &rl));
+      if (r != 0) return r;
+    }
   }
   if (oldlim) {
+    if (resource == 7 && g_guest_nofile.set) {
+      oldlim->rlim_cur = g_guest_nofile.cur;
+      oldlim->rlim_max = g_guest_nofile.max;
+      return 0;
+    }
     int trace_prlimit = resource == 3 && getenv("EOM_DEBUG_CC1SLOT");
     if (trace_prlimit)
       fprintf(stderr, "[SLOT] getrlimit begin host-resource=%d old=%p\n",
@@ -4922,6 +5023,11 @@ long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
 long hook_getrlimit(int resource, struct linux_rlimit *buf) {
   int res = linux_resource(resource);
   if (res < 0) return fail(22);
+  if (resource == 7 && g_guest_nofile.set) {
+    buf->rlim_cur = g_guest_nofile.cur;
+    buf->rlim_max = g_guest_nofile.max;
+    return 0;
+  }
   struct rlimit rl;
   long r = RET(getrlimit(res, &rl));
   if (r != 0) return r;
@@ -4936,6 +5042,10 @@ long hook_setrlimit(int resource, const struct linux_rlimit *buf) {
   struct rlimit current;
   if (getrlimit(res, &current)) return RET(-1);
   if (buf->rlim_max > current.rlim_max) return fail(1);
+  if (resource == 7) { /* RLIMIT_NOFILE */
+    g_guest_nofile = (typeof(g_guest_nofile)){buf->rlim_cur, buf->rlim_max, 1};
+    return RET(nofile_host_set(buf->rlim_cur, buf->rlim_max));
+  }
   struct rlimit rl = {buf->rlim_cur, buf->rlim_max};
   return RET(setrlimit(res, &rl));
 }

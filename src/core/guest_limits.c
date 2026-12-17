@@ -159,13 +159,22 @@ void eom_guest_reaped(pid_t pid){
     __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);
 }
 int eom_guest_kill(pid_t pid,int sig){
+  int dbg = getenv("ELFONMAC_DEBUG") != NULL;
   if(pid<=0)return fail(EPERM); /* no host process-group or broadcast signals */
   if(pid==getpid())return kill(pid,sig);
   /* Guest watchdogs (for example BusyBox timeout) may signal another guest
    * process. The shared session registry excludes unrelated host processes. */
-  if(guest_pid_allowed(pid))return kill(pid,sig);
+  if(guest_pid_allowed(pid)){
+    int r=kill(pid,sig);
+    if(dbg&&r<0)fprintf(stderr,"[DBG] guest_kill(%d,%d) self=%d via registry errno=%d\n",pid,sig,getpid(),errno);
+    return r;
+  }
   pthread_mutex_lock(&child_lock);
-  int rc=-1;errno=EPERM;
-  for(size_t i=0;i<MAX_CHILDREN;i++)if(children[i]==pid){rc=kill(pid,sig);break;}
-  int saved=errno;pthread_mutex_unlock(&child_lock);errno=saved;return rc;
+  int rc=-1;errno=ESRCH;int tracked=0;
+  for(size_t i=0;i<MAX_CHILDREN;i++)if(children[i]==pid){tracked=1;rc=kill(pid,sig);break;}
+  int saved=errno;pthread_mutex_unlock(&child_lock);errno=saved;
+  if (dbg)
+    fprintf(stderr, "[DBG] guest_kill(%d,%d) self=%d tracked=%d rc=%d errno=%d\n",
+            pid, sig, getpid(), tracked, rc, saved);
+  return rc;
 }

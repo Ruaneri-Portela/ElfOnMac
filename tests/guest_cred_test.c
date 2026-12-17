@@ -7,16 +7,24 @@ int main(void){
   eom_ids_init(&c.uid,501,502);
   eom_ids_init(&c.gid,20,80);
   assert(c.uid.saved==502&&c.uid.fs==502);
-  eom_ids_setres(&c.uid,EOM_ID_KEEP,100,200);
-  assert(c.uid.real==501&&c.uid.effective==100&&c.uid.saved==200&&c.uid.fs==100);
-  assert(eom_ids_setfs(&c.uid,300)==100&&c.uid.fs==300);
-  assert(eom_ids_setfs(&c.uid,EOM_ID_KEEP)==300&&c.uid.fs==300);
-  eom_ids_setre(&c.uid,EOM_ID_KEEP,501);
-  assert(c.uid.saved==200&&c.uid.fs==501);
-  eom_ids_setre(&c.uid,600,601);
-  assert(c.uid.saved==601&&c.uid.real==600);
-  eom_ids_set(&c.gid,42);
-  assert(c.gid.real==42&&c.gid.effective==42&&c.gid.saved==42&&c.gid.fs==42);
+  /* An unprivileged process cannot invent arbitrary ids. */
+  assert(eom_ids_setres(&c.uid,EOM_ID_KEEP,100,200)==-1&&errno==EPERM);
+  assert(c.uid.real==501&&c.uid.effective==502&&c.uid.saved==502);
+  uint32_t old=0;
+  assert(eom_ids_setfs(&c.uid,300,&old)==-1&&errno==EPERM&&old==502);
+  assert(eom_ids_setfs(&c.uid,501,&old)==0&&old==502&&c.uid.fs==501);
+  assert(eom_ids_setfs(&c.uid,EOM_ID_KEEP,&old)==0&&old==501&&c.uid.fs==501);
+  assert(eom_ids_setre(&c.uid,EOM_ID_KEEP,501)==0);
+  assert(c.uid.saved==502&&c.uid.fs==501);
+  assert(eom_ids_setre(&c.uid,600,601)==-1&&errno==EPERM);
+  assert(eom_ids_set(&c.gid,42)==-1&&errno==EPERM);
+  /* An effective root process may switch freely, and the switch is real:
+   * once it drops to 22 it must not be able to restore the old gid. */
+  eom_ids_init(&c.gid,0,0);
+  assert(eom_ids_setres(&c.gid,22,22,22)==0);
+  assert(eom_ids_setfs(&c.gid,20,&old)==-1&&errno==EPERM);
+  assert(eom_ids_set(&c.gid,20)==-1&&errno==EPERM);
+  assert(c.gid.real==22&&c.gid.effective==22&&c.gid.saved==22);
   uint32_t groups[]={10,20,30},out[3]={0};
   assert(!eom_groups_set(&c,3,groups));
   assert(eom_groups_get(&c,0,NULL)==3);

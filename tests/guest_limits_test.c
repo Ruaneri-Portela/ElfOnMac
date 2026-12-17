@@ -39,7 +39,9 @@ int main(int argc,char **argv){
   eom_thread_refund();assert(!eom_thread_reserve());
   assert(eom_guest_kill(0,0)==-1&&errno==EPERM);
   assert(eom_guest_kill(-1,0)==-1&&errno==EPERM);
-  assert(eom_guest_kill(getppid(),0)==-1&&errno==EPERM);
+  /* Unknown pids report "no such process", as the Linux kernel does for a
+   * reaped child, without revealing whether the host pid exists. */
+  assert(eom_guest_kill(getppid(),0)==-1&&errno==ESRCH);
   assert(!eom_guest_kill(getpid(),0));
   pid_t child=eom_guest_fork();
   assert(child>=0);
@@ -61,7 +63,7 @@ int main(int argc,char **argv){
     assert(waitpid(child,&status,0)==child);
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
     eom_guest_reaped(child);
-  assert(eom_guest_kill(child,0)==-1&&errno==EPERM);
+  assert(eom_guest_kill(child,0)==-1&&errno==ESRCH);
   puts("session fork/thread budget and signal isolation passed");
   return 0;
 }
