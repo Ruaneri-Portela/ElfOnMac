@@ -35,6 +35,8 @@ int main(void)
     assert(!hvf_access(m, a, 1, HVF_PAGE_R));
     assert(hvf_mmap(m, a, 8192, 3, 0x22, -1, 0) == a);
     assert(m->ram[a] == 0);
+    hvf_memory_init(m, HVF_STACK_BASE);
+    assert(hvf_mmap(m, 0, 4096, 3, 0x22, -1, 0) == -12);
     free(m->ram);
     free(m);
     return 0;

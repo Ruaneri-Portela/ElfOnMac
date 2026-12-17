@@ -18,6 +18,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <limits.h>
 #include <unistd.h>
 
 #define PAGE HVF_PAGE
@@ -159,6 +161,32 @@ static int64_t guest_io(struct guest *g, uint64_t fd, uint64_t a, uint64_t n,
     return host_result(writing ? write(host, p, (size_t)n) : read(host, p, (size_t)n));
 }
 
+/* Linux ELF64 iovec contains two 64-bit fields. Decode into native
+ * iovecs only after checking the entire guest vector and all data ranges. */
+static int64_t guest_iov(struct guest *g, uint64_t fd, uint64_t a,
+                         uint64_t count, int writing)
+{
+    int host = hvf_fd_get(&g->descriptors, fd);
+    if (host < 0) return host_result(-1);
+    if (count > 1024) return -22;
+    if (!count) return 0;
+    if (!hvf_access(&g->memory, a, count * 16, HVF_PAGE_R)) return -14;
+    struct iovec v[1024];
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t wire[2];
+        memcpy(wire, g->memory.ram + a + i * 16, sizeof(wire));
+        if (wire[1] > (uint64_t)SSIZE_MAX - total) return -22;
+        if (!hvf_access(&g->memory, wire[0], wire[1],
+                        writing ? HVF_PAGE_R : HVF_PAGE_W)) return -14;
+        v[i].iov_base = wire[1] ? g->memory.ram + wire[0] : g->memory.ram;
+        v[i].iov_len = (size_t)wire[1];
+        total += wire[1];
+    }
+    return host_result(writing ? writev(host, v, (int)count)
+                               : readv(host, v, (int)count));
+}
+
 static int64_t guest_path(struct guest *g, uint64_t a, char path[HVF_PATH_MAX])
 {
     for (size_t i = 0; i < HVF_PATH_MAX; i++) {
@@ -180,7 +208,7 @@ static int64_t guest_open(struct guest *g, uint64_t dirfd, uint64_t a, uint64_t 
     if (path[0] != '/' && (int32_t)dirfd != -100) return -9;
     int fd = hvf_fs_open(g->root, path, flags);
     if (fd < 0) return host_result(-1);
-    int guest = hvf_fd_adopt(&g->descriptors, fd);
+    int guest = hvf_fd_adopt(&g->descriptors, fd, (flags & 0x80000ULL) != 0);
     if (guest < 0) {
         int64_t e = host_result(-1);
         close(fd);
@@ -355,6 +383,7 @@ int eom_hvf_run(int argc, const char **argv)
         switch (nr) {
         case 23: result = host_result(hvf_fd_dup(&g->descriptors, a0)); break;
         case 24: result = host_result(hvf_fd_dup3(&g->descriptors, a0, a1, a2)); break;
+        case 25: result = host_result(hvf_fd_fcntl(&g->descriptors, a0, a1, a2)); break;
         case 56: result = guest_open(g, a0, a1, a2); break;
         case 62: result = guest_seek(g, a0, a1, a2); break;
         case 67: result = guest_pread(g, a0, a1, a2, a3); break;
@@ -363,6 +392,8 @@ int eom_hvf_run(int argc, const char **argv)
         case 59: result = guest_pipe(g, a0, a1); break;
         case 63: result = guest_io(g, a0, a1, a2, 0); break;
         case 64: result = guest_io(g, a0, a1, a2, 1); break;
+        case 65: result = guest_iov(g, a0, a1, a2, 0); break;
+        case 66: result = guest_iov(g, a0, a1, a2, 1); break;
         case 113: result = guest_clock(g, a0, a1, 0); break;
         case 114: result = guest_clock(g, a0, a1, 1); break;
         case 124: result = hook_sched_yield(); break;

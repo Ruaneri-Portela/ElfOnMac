@@ -71,7 +71,7 @@ int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t len,
     if (flags != 0x22 || offset || data_prot(prot) < 0) return -22;
     if (!len || len > LIMIT) return -22;
     uint64_t n = up(len), start = m->heap_limit;
-    if (n > LIMIT - start) return -12;
+    if (start >= LIMIT || n > LIMIT - start) return -12;
     /* Treat hint as a hint: try it if the entire range is available. */
     uint64_t end;
     if (page_range(hint, len, start, LIMIT, &end)) {
