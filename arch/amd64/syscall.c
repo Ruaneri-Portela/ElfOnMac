@@ -206,6 +206,8 @@ void arch_add_fs_addr(uint64_t vaddr) {
 }
 
 void arch_reset_isa_lists(void) {
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[ISA-DBG] reset fs=%d imm=%d\n", n_fs_addrs, n_imm_addrs);
   n_fs_addrs = 0;
   n_imm_addrs = 0;
 }
@@ -1194,6 +1196,10 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         continue;
       cs_insn *ins = NULL;
       size_t c = cs_disasm(h, (uint8_t *)(uintptr_t)va, 16, va, 1, &ins);
+      if (getenv("ELFONMAC_DEBUG") && i < 3)
+        fprintf(stderr, "[FS-DBG] i=%d va=%#llx c=%zu id=%d size=%u inc=%d\n",
+                i, (unsigned long long)va, c, c ? ins[0].id : -1,
+                c ? ins[0].size : 0, (int)has_incoming_branch(va));
       if (!c || !ins || ins[0].id != X86_INS_MOV || !ins[0].detail ||
           has_incoming_branch(va)) {
         if (c) cs_free(ins, c);

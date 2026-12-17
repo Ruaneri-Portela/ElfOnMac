@@ -1107,7 +1107,7 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
     0xca000000 | a<<16 | c<<5 | c,          /* eor c,c,a */
     0xb5ffffc0 | c,                         /* cbnz c, -2 */
     (read_tp ? 0xf85e8000 : 0xf81e8000) | b<<5 | rt,
-    0xd503201f, read_tp ? 0xd503201f : ins, 0xd503201f,
+    0xd503201f, 0xd503201f, 0xd503201f,
     0xf9400be0 | c, 0xa8c203e0 | b<<10 | a,
   };
   uintptr_t dst = (uintptr_t)jit_region + jit_region_used;
