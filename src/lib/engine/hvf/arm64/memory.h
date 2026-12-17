@@ -1,0 +1,34 @@
+#ifndef EOM_HVF_MEMORY_H
+#define EOM_HVF_MEMORY_H
+#include <stdint.h>
+
+#define HVF_PAGE 4096ULL
+#define HVF_RAM (64ULL * 1024 * 1024)
+#define HVF_USER_BASE 0x200000ULL
+#define HVF_STACK_SIZE (1024ULL * 1024)
+#define HVF_STACK_BASE (HVF_RAM - HVF_STACK_SIZE)
+#define HVF_L3 0x13000ULL
+/* ELF PF_* bits, not Linux PROT_* bits. */
+#define HVF_PAGE_X 1u
+#define HVF_PAGE_W 2u
+#define HVF_PAGE_R 4u
+#define HVF_PAGE_DYNAMIC 128u
+
+struct hvf_memory {
+    unsigned char *ram;
+    unsigned char flags[HVF_RAM / HVF_PAGE];
+    uint64_t heap_base, heap_end, heap_limit;
+    int dirty;
+};
+
+int hvf_access(const struct hvf_memory *m, uint64_t address, uint64_t size,
+               unsigned permission);
+uint64_t hvf_user_descriptor(uint64_t address, unsigned flags);
+void hvf_memory_init(struct hvf_memory *m, uint64_t image_end);
+int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t length,
+                 uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset);
+int64_t hvf_mprotect(struct hvf_memory *m, uint64_t address, uint64_t length,
+                     uint64_t prot);
+int64_t hvf_munmap(struct hvf_memory *m, uint64_t address, uint64_t length);
+uint64_t hvf_brk(struct hvf_memory *m, uint64_t address);
+#endif

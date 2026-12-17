@@ -51,3 +51,5 @@ if(EOM_PYTHON3)
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/supervisor_test.py")
   set_tests_properties(guest_supervisor_regression PROPERTIES TIMEOUT 30)
 endif()
+
+eom_regression(hvf_memory hvf_memory_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/memory.c)

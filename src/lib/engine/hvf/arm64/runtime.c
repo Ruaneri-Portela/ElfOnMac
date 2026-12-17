@@ -1,6 +1,7 @@
 /* Experimental hardware-trap runner for bounded, static ARM64 ELF files.
  * No guest instruction rewriting. Not yet a general Linux ABI backend. */
 #include "runtime.h"
+#include "memory.h"
 #include "elf.h"
 #include "guest_stack.h"
 #include <Hypervisor/Hypervisor.h>
@@ -14,25 +15,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define PAGE 4096ULL
-#define RAM (64ULL * 1024 * 1024)
-#define USER_BASE 0x200000ULL
-#define STACK_SIZE (1024ULL * 1024)
-#define STACK_BASE (RAM - STACK_SIZE)
+#define PAGE HVF_PAGE
+#define RAM HVF_RAM
+#define USER_BASE HVF_USER_BASE
+#define STACK_SIZE HVF_STACK_SIZE
+#define STACK_BASE HVF_STACK_BASE
 #define VECTOR 0x8000ULL
 #define BOOT 0x9000ULL
 #define L0 0x10000ULL
 #define L1 0x11000ULL
 #define L2 0x12000ULL
-#define L3 0x13000ULL
+#define L3 HVF_L3
 #define SYNC (VECTOR + 0x400)
 #define SCTLR_RES1 0x30d00980ULL
-#define PXN (1ULL << 53)
 #define UXN (1ULL << 54)
 
 struct guest {
-    unsigned char *ram;
-    unsigned char flags[RAM / PAGE];
+    struct hvf_memory memory;
     uint64_t entry, phdr, phnum, sp;
 };
 
@@ -72,6 +71,7 @@ static int load_elf(struct guest *g, const char *path)
         !eh.e_phnum || eh.e_phnum > 1024 ||
         !range(eh.e_phoff, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr), size))
         goto done;
+    uint64_t image_end = USER_BASE;
     uint64_t phsize = (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr);
     for (unsigned i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr ph;
@@ -83,24 +83,26 @@ static int load_elf(struct guest *g, const char *path)
             !range(ph.p_offset, ph.p_filesz, size) ||
             (ph.p_vaddr & (PAGE - 1)) != (ph.p_offset & (PAGE - 1)))
             goto done;
+        if (ph.p_vaddr + ph.p_memsz > image_end) image_end = ph.p_vaddr + ph.p_memsz;
         unsigned char f = (unsigned char)(ph.p_flags & 7);
         if (!(f & PF_R) || ((f & PF_W) && (f & PF_X))) goto done;
         for (uint64_t p = ph.p_vaddr / PAGE;
              p <= (ph.p_vaddr + ph.p_memsz - 1) / PAGE; p++) {
             /* Reject overlapping pages rather than accidentally merging W+X. */
-            if (g->flags[p]) goto done;
-            g->flags[p] = f;
+            if (g->memory.flags[p]) goto done;
+            g->memory.flags[p] = f;
         }
-        if (read_exact(fd, g->ram + ph.p_vaddr, (size_t)ph.p_filesz, ph.p_offset))
+        if (read_exact(fd, g->memory.ram + ph.p_vaddr, (size_t)ph.p_filesz, ph.p_offset))
             goto done;
         if (eh.e_phoff >= ph.p_offset &&
             range(eh.e_phoff - ph.p_offset, phsize, ph.p_filesz))
             g->phdr = ph.p_vaddr + eh.e_phoff - ph.p_offset;
     }
     if (eh.e_entry >= RAM || (eh.e_entry & 3) ||
-        !(g->flags[eh.e_entry / PAGE] & PF_X)) goto done;
+        !(g->memory.flags[eh.e_entry / PAGE] & PF_X)) goto done;
     g->entry = eh.e_entry;
     g->phnum = eh.e_phnum;
+    hvf_memory_init(&g->memory, image_end);
     rc = 0;
 done:
     close(fd);
@@ -115,74 +117,70 @@ static int build_stack(struct guest *g, int argc, const char **argv)
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     uintptr_t sp;
-    if (eom_stack_build(g->ram + STACK_BASE, STACK_SIZE, argc, argv,
+    if (eom_stack_build(g->memory.ram + STACK_BASE, STACK_SIZE, argc, argv,
                         NULL, 0, aux, sizeof(aux) / sizeof(aux[0]) / 2,
                         random, argv[0], &sp)) return -1;
     /* The common builder emits host pointers; the guest uses identity GVA/IPA. */
     uint64_t *v = (uint64_t *)sp;
-    uintptr_t bias = (uintptr_t)g->ram;
+    uintptr_t bias = (uintptr_t)g->memory.ram;
     for (int i = 0; i < argc; i++) v[1+i] -= bias;
     for (size_t i = (size_t)argc + 3; v[i]; i += 2)
         if (v[i] == 25 || v[i] == 31) v[i+1] -= bias;
     g->sp = sp - bias;
     for (uint64_t p = STACK_BASE / PAGE; p < RAM / PAGE; p++)
-        g->flags[p] = PF_R | PF_W;
+        g->memory.flags[p] = PF_R | PF_W;
     return 0;
 }
 
 static void setup_tables(struct guest *g)
 {
-    uint64_t *l0 = (uint64_t *)(g->ram + L0);
-    uint64_t *l1 = (uint64_t *)(g->ram + L1);
-    uint64_t *l2 = (uint64_t *)(g->ram + L2);
+    uint64_t *l0 = (uint64_t *)(g->memory.ram + L0);
+    uint64_t *l1 = (uint64_t *)(g->memory.ram + L1);
+    uint64_t *l2 = (uint64_t *)(g->memory.ram + L2);
     l0[0] = L1 | 3;
     l1[0] = L2 | 3;
     for (uint64_t i = 0; i < RAM / (512 * PAGE); i++) {
         uint64_t table = L3 + i * PAGE;
         l2[i] = table | 3;
-        uint64_t *l3 = (uint64_t *)(g->ram + table);
+        uint64_t *l3 = (uint64_t *)(g->memory.ram + table);
         for (uint64_t j = 0; j < 512; j++) {
             uint64_t addr = (i * 512 + j) * PAGE;
-            unsigned f = g->flags[addr / PAGE];
+            unsigned f = g->memory.flags[addr / PAGE];
             uint64_t desc = addr | 3 | (1ULL << 10) | (3ULL << 8);
             if (addr == VECTOR || addr == BOOT) {
                 /* Privileged RX only, inaccessible at EL0. */
                 l3[j] = desc | (2ULL << 6) | UXN;
             } else if (f) {
                 /* User RX/R/RW; never executable at EL1. */
-                l3[j] = desc | PXN | ((f & PF_W) ? (1ULL << 6) : (3ULL << 6))
-                        | ((f & PF_X) ? 0 : UXN);
+                l3[j] = hvf_user_descriptor(addr, f);
             }
         }
     }
-    uint32_t *vec = (uint32_t *)(g->ram + VECTOR);
+    uint32_t *vec = (uint32_t *)(g->memory.ram + VECTOR);
     for (unsigned i = 0; i < 16; i++) {
         vec[i * 32] = 0xd4000042; /* hvc #2: unsupported exception */
         vec[i * 32 + 1] = 0x14000000; /* b . */
     }
     vec[0x400 / 4] = 0xd40000a2; /* hvc #5: lower EL AArch64 synchronous */
     vec[0x404 / 4] = 0xd69f03e0; /* eret */
-    uint32_t *boot = (uint32_t *)(g->ram + BOOT);
+    /* Page-table changes take this return path; no guest GPR is clobbered. */
+    vec[0x408 / 4] = 0xd5033a9f; /* dsb ishst */
+    vec[0x40c / 4] = 0xd508831f; /* tlbi vmalle1is */
+    vec[0x410 / 4] = 0xd5033b9f; /* dsb ish */
+    vec[0x414 / 4] = 0xd5033fdf; /* isb */
+    vec[0x418 / 4] = 0xd69f03e0; /* eret */
+    uint32_t *boot = (uint32_t *)(g->memory.ram + BOOT);
     boot[0] = 0xd4000082; /* hvc #4: enable stage-1 translation */
     boot[1] = 0xd5033fdf; /* isb */
     boot[2] = 0xd69f03e0; /* eret */
 }
 
-static int readable(struct guest *g, uint64_t a, uint64_t n)
-{
-    if (!n) return 1;
-    if (a < USER_BASE || !range(a, n, RAM)) return 0;
-    for (uint64_t p = a / PAGE; p <= (a + n - 1) / PAGE; p++)
-        if (!(g->flags[p] & PF_R)) return 0;
-    return 1;
-}
-
 static int64_t guest_write(struct guest *g, uint64_t fd, uint64_t a, uint64_t n)
 {
     if (fd != 1 && fd != 2) return -9; /* EBADF */
-    if (!readable(g, a, n)) return -14; /* EFAULT */
+    if (!hvf_access(&g->memory, a, n, HVF_PAGE_R)) return -14; /* EFAULT */
     if (!n) return 0;
-    ssize_t r = write((int)fd, g->ram + a, (size_t)n);
+    ssize_t r = write((int)fd, g->memory.ram + a, (size_t)n);
     if (r >= 0) return r;
     switch (errno) {
     case EINTR: return -4;
@@ -205,8 +203,8 @@ int eom_hvf_run(int argc, const char **argv)
     if (argc < 1) { fprintf(stderr, "usage: ElfOnMac --backend=hvf ELF [args...]\n"); return 2; }
     struct guest *g = calloc(1, sizeof(*g));
     if (!g) return 1;
-    g->ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (g->ram == MAP_FAILED) { perror("mmap"); free(g); return 1; }
+    g->memory.ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (g->memory.ram == MAP_FAILED) { perror("mmap"); free(g); return 1; }
     int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0;
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *info = NULL;
@@ -214,7 +212,7 @@ int eom_hvf_run(int argc, const char **argv)
     setup_tables(g);
     CHECK(hv_vm_create(NULL)); vm = 1;
     /* Stage-1 descriptors enforce guest RX/RW permissions; stage-2 backs RAM. */
-    CHECK(hv_vm_map(g->ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    CHECK(hv_vm_map(g->memory.ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     mapped = 1;
     CHECK(hv_vcpu_create(&vcpu, &info, NULL)); cpu = 1;
     SYS(SCTLR_EL1, SCTLR_RES1);
@@ -249,7 +247,7 @@ int eom_hvf_run(int argc, const char **argv)
             booted = 1;
             continue;
         }
-        uint64_t esr, nr, a0, a1, a2;
+        uint64_t esr, nr, a0, a1, a2, a3, a4, a5;
         CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ESR_EL1, &esr));
         if (!booted || hvc != 5 || (pc != SYNC && pc != SYNC+4) ||
             (esr >> 26 & 63) != 0x15 || (esr & 0xffff)) {
@@ -261,20 +259,28 @@ int eom_hvf_run(int argc, const char **argv)
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X0, &a0));
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X1, &a1));
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X2, &a2));
+        CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X3, &a3));
+        CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X4, &a4));
+        CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X5, &a5));
         int64_t result = -38; /* ENOSYS */
         switch (nr) {
         case 64: result = guest_write(g, a0, a1, a2); break;
         case 93: case 94: rc = (int)(a0 & 255); goto cleanup;
         case 172: case 178: result = 1; break; /* single virtual process/thread */
+        case 214: result = (int64_t)hvf_brk(&g->memory, a0); break;
+        case 215: result = hvf_munmap(&g->memory, a0, a1); break;
+        case 222: result = hvf_mmap(&g->memory, a0, a1, a2, a3, a4, a5); break;
+        case 226: result = hvf_mprotect(&g->memory, a0, a1, a2); break;
         }
         REG(X0, (uint64_t)result);
-        REG(PC, SYNC + 4); /* ERET resumes after the original SVC. */
+        REG(PC, SYNC + (g->memory.dirty ? 8 : 4));
+        g->memory.dirty = 0; /* ERET resumes after the original SVC. */
     }
 cleanup:
     if (cpu) hv_vcpu_destroy(vcpu);
     if (mapped) hv_vm_unmap(0, RAM);
     if (vm) hv_vm_destroy();
-    munmap(g->ram, RAM);
+    munmap(g->memory.ram, RAM);
     free(g);
     return rc;
 }
