@@ -682,14 +682,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     return elf_x11_call((uint64_t)a0, (uint64_t)a1, (uint64_t)a2,
                         (uint64_t)a3, (uint64_t)a4);
   switch (nr) {
-  case 41: /* socket: SOCK_DGRAM -> SOCK_RAW quando root (traceroute) */
-    if ((int)a1 == SOCK_DGRAM && geteuid() == 0) {
-      int fd = socket((int)a0, SOCK_RAW, 1);
-      if (getenv("ELFONMAC_NETDBG"))
-        fprintf(stderr, "[SOCK] convertido fd=%d\n", fd);
-      return fd;
-    }
-    return hook_socket((int)a0, (int)a1, (int)a2);
+  case 41: return hook_socket((int)a0, (int)a1, (int)a2);
   case 42: return hook_connect((int)a0, (const void *)a1, a2); /* connect */
   case 43: return hook_accept((int)a0, (void *)a1, (void *)a2);
   case 44: return hook_sendto((int)a0, (const void *)a1, (size_t)a2, (int)a3,
@@ -709,29 +702,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 55: return hook_getsockopt((int)a0, (int)a1, (int)a2, (void *)a3,
                                   (void *)a4);
   case 0:  return hook_read_g((int)a0, (void *)a1, (size_t)a2); /* read */
-  case 1: {
-    /*Se o convidado imprime erro de sendto do traceroute, substitui
-     * pela saida do traceroute nativo do macOS. */
-    if (a0 == 2 && (int)a2 > 8 && a1) {
-      const char *msg = (const char *)(uintptr_t)a1;
-      if (strstr(msg, "sendto: Operation not permitted")) {
-        extern const char **guest_argv_global;
-        extern int guest_argc_global;
-        const char *dest = NULL;
-        if (guest_argc_global > 1 && guest_argv_global)
-          dest = guest_argv_global[guest_argc_global - 1];
-        if (dest && dest[0] != '-') {
-          const char *av[8]; int an = 0;
-          av[an++] = "/usr/sbin/traceroute";
-          av[an++] = "-n"; av[an++] = "-q"; av[an++] = "1";
-          av[an++] = dest; av[an] = NULL;
-          elf_nethelper(1, av);
-          os_exit(0);
-        }
-      }
-    }
-    return hook_write_g((int)a0, (const void *)a1, (size_t)a2);
-  }
+  case 1: return hook_write_g((int)a0, (const void *)a1, (size_t)a2);
   case 2:  return hook_openat(-100, (const char *)(uintptr_t)a0, (int)a1, (int)a2);           /* open */
 case 3:  return hook_close_fd((int)a0);                /* close */
   case 4:  return hook_newfstatat(-100, (const char *)(uintptr_t)a0, (struct linux_stat *)(uintptr_t)a1, 0);                     /* stat */
