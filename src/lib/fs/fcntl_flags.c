@@ -34,8 +34,14 @@ static int to_guest_status(int f){
 #ifdef O_DSYNC
   else if(f&O_DSYNC)out|=0x1000;
 #endif
+#if defined(__aarch64__) || defined(__arm64__)
+  /* Linux AArch64 overrides asm-generic open flag numbers. */
+  if(f&O_DIRECTORY)out|=0x4000;
+  if(f&O_NOFOLLOW)out|=0x8000;
+#else
   if(f&O_DIRECTORY)out|=0x10000;
   if(f&O_NOFOLLOW)out|=0x20000;
+#endif
   return out;
 }
 long eom_fcntl(int fd,int cmd,long arg){

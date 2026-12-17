@@ -26,6 +26,14 @@ int main(void) {
     assert(!(fcntl(p[i], F_GETFL) & O_NONBLOCK));
     assert(close(p[i]) == 0);
   }
-  puts("host pipe compatibility tests passed");
+  assert(eom_host_fd_flags(-1, O_NONBLOCK) == -1 && errno == EBADF);
+  assert(eom_host_fd_flags(-1, O_WRONLY) == -1 && errno == EINVAL);
+  assert(pipe(p) == 0);
+  assert(eom_host_fd_flags(p[0], O_NONBLOCK) == 0);
+  assert(eom_host_fd_flags(p[0], O_CLOEXEC) == 0);
+  assert(fcntl(p[0], F_GETFL) & O_NONBLOCK);
+  assert(fcntl(p[0], F_GETFD) & FD_CLOEXEC);
+  assert(close(p[0]) == 0 && close(p[1]) == 0);
+  puts("host pipe and descriptor compatibility tests passed");
   return 0;
 }

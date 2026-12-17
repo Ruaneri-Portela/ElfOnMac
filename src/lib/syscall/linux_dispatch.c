@@ -3998,7 +3998,22 @@ static int net_pin_iface(int fd, int mac_domain) {
   return 0;
 }
 
+/* Linux socket/accept flags are not native Darwin socket type flags. */
+static int socket_host_flags(int flags) {
+  if (flags & ~(0x800 | 0x80000)) return -1;
+  return (flags & 0x800 ? O_NONBLOCK : 0) |
+         (flags & 0x80000 ? O_CLOEXEC : 0);
+}
+
+static long close_socket_error(int fd) {
+  int saved = errno;
+  close(fd);
+  return fail(to_linux_errno(saved));
+}
+
 long hook_socket(int domain, int type, int protocol) {
+  int host_flags = socket_host_flags(type & ~0xf);
+  if (host_flags < 0) return fail(22);
   if (domain == 16 /* AF_NETLINK */) {
     int fd = nl_socket();
     if (elf_debug()) fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
@@ -4011,11 +4026,8 @@ long hook_socket(int domain, int type, int protocol) {
   if (r >= 0) {
     /* Linux mete SOCK_CLOEXEC (0x80000) e SOCK_NONBLOCK (0x800) no type;
      * o Darwin nao os aceita ali. */
-    int extra = type & ~0xf;
-    if (extra & 0x800)
-      fcntl((int)r, F_SETFL, fcntl((int)r, F_GETFL) | O_NONBLOCK);
-    if (extra & 0x80000)
-      fcntl((int)r, F_SETFD, FD_CLOEXEC);
+    if (eom_host_fd_flags((int)r, host_flags) < 0)
+      return close_socket_error((int)r);
     if (net_ip_domain(domain) && net_pin_iface((int)r, mac_domain) < 0) {
       close((int)r);
       return fail(13);
@@ -4163,13 +4175,11 @@ long hook_accept(int fd, void *sa, void *salenp) {
   return r;
 }
 long hook_accept4(int fd, void *sa, void *salenp, int flags) {
+  int host_flags = socket_host_flags(flags);
+  if (host_flags < 0) return fail(22);
   long r = hook_accept(fd, sa, salenp);
-  if (r >= 0) {
-    if (flags & 0x800) /* SOCK_NONBLOCK */
-      fcntl((int)r, F_SETFL, fcntl((int)r, F_GETFL) | O_NONBLOCK);
-    if (flags & 0x80000) /* SOCK_CLOEXEC */
-      fcntl((int)r, F_SETFD, FD_CLOEXEC);
-  }
+  if (r >= 0 && eom_host_fd_flags((int)r, host_flags) < 0)
+    return close_socket_error((int)r);
   return r;
 }
 long hook_listen(int fd, int backlog) { return RET(listen(fd, backlog)); }
@@ -4539,16 +4549,22 @@ long hook_recvmsg(int fd, void *msg, int flags) {
   return r;
 }
 long hook_socketpair(int domain, int type, int protocol, int *sv) {
-  int extra = type & ~0xf;
-  int base_type = type & 0xf;
-  long r = RET(socketpair(lin_domain_to_mac(domain), base_type, protocol, sv));
-  if (r >= 0) {
-    for (int i = 0; i < 2; i++) {
-      if (extra & 0x800) fcntl(sv[i], F_SETFL, fcntl(sv[i], F_GETFL) | O_NONBLOCK);
-      if (extra & 0x80000) fcntl(sv[i], F_SETFD, FD_CLOEXEC);
-    }
+  int host_flags = socket_host_flags(type & ~0xf);
+  if (host_flags < 0) return fail(22);
+  if (!sv) return fail(14);
+  int pair[2];
+  long r = RET(socketpair(lin_domain_to_mac(domain), type & 0xf, protocol, pair));
+  if (r < 0) return r;
+  if (eom_host_fd_flags(pair[0], host_flags) < 0 ||
+      eom_host_fd_flags(pair[1], host_flags) < 0) {
+    int saved = errno;
+    close(pair[0]);
+    close(pair[1]);
+    return fail(to_linux_errno(saved));
   }
-  return r;
+  sv[0] = pair[0];
+  sv[1] = pair[1];
+  return 0;
 }
 /* IPPROTO_IP: numeros Linux -> Darwin */
 static int map_ip_opt(int opt) {

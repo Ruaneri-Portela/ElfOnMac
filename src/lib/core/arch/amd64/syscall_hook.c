@@ -732,11 +732,11 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     }
     return hook_write_g((int)a0, (const void *)a1, (size_t)a2);
   }
-  case 2:  return os_open(-100, a0, a1, a2);           /* open */
+  case 2:  return hook_openat(-100, (const char *)(uintptr_t)a0, (int)a1, (int)a2);           /* open */
 case 3:  return hook_close_fd((int)a0);                /* close */
-  case 4:  return os_stat(a0, a1);                     /* stat */
+  case 4:  return hook_newfstatat(-100, (const char *)(uintptr_t)a0, (struct linux_stat *)(uintptr_t)a1, 0);                     /* stat */
 case 5:  return hook_fstat((int)a0, (struct linux_stat *)(uintptr_t)a1); /* fstat */
-  case 6:  return os_fstatat(-100, a0, a1, 0x100);     /* lstat */
+  case 6:  return hook_newfstatat(-100, (const char *)(uintptr_t)a0, (struct linux_stat *)(uintptr_t)a1, 0x100);     /* lstat */
 case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
   case 9:  return (long)os_mmap(a0, a1, a2, a3, a4, a5); /* mmap */
   case 10: return hook_mprotect_g((void *)a0, (size_t)a1, (int)a2); /* mprotect */
