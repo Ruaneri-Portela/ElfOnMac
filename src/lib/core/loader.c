@@ -614,6 +614,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)uc->uc_mcontext->__ss.__fp,
             (unsigned long long)uc->uc_mcontext->__ss.__lr);
     if (getenv("ELFONMAC_DEBUG")) {
+      void *jt = eom_jit_stack_top();
+      void *cf = eom_cur_frame();
+      fprintf(stderr, "[CRASH] jit top=%p cur=%p used=%#llx clamp=%s\n", jt,
+              cf, (unsigned long long)((uintptr_t)jt - (uintptr_t)cf),
+              cf == (void *)((uintptr_t)jt - 0xF0000) ? "SIM" : "nao");
       fprintf(stderr,
               "[CRASH] x22=0x%llx x23=0x%llx x24=0x%llx x25=0x%llx "
               "x26=0x%llx x27=0x%llx x28=0x%llx\n",
@@ -2784,13 +2789,21 @@ int eom_main(int argc, const char **argv) {
            * endereco. */
           int neighbor_ptr = 0;
           if (!writable) {
-            for (int q = -2; q <= 2; q++) {
+            for (int q = -4; q <= 4; q++) {
               if (q == 0) continue;
               int64_t no = (int64_t)off + (int64_t)q * 8;
               if (no < 0 || (uint64_t)no + 8 > sh.sh_size) continue;
               uint64_t nv;
               memcpy(&nv, seg + no, 8);
-              if (nv >= vmin && nv < vmax) { neighbor_ptr = 1; break; }
+              /* Slots anteriores ja foram biasados nesta varredura: aceite
+               * os dois estados, senao a ultima entrada de um bloco de
+               * ponteiros fica sem vizinhos e e pulada. */
+              if ((nv >= vmin && nv < vmax) ||
+                  (nv >= vmin + (uint64_t)bias &&
+                   nv < vmax + (uint64_t)bias)) {
+                neighbor_ptr = 1;
+                break;
+              }
             }
           }
           /* Packed, NUL-padded literals can numerically resemble a low
