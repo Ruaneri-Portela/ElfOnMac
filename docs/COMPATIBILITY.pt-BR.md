@@ -24,6 +24,22 @@
 | Gráficos | Shims X11/GL x86 mínimos, XQuartz, OpenGL host e rasterização software | GL moderno completo, shims ARM64, Wayland |
 | Supervisão | Limites por processo e supervisor de grupo por amostragem | Limpeza nativa de grupos, imposição agregada rígida; sem sandbox |
 
+## Problemas conhecidos (17/12/2026, ARM64)
+
+- **fish**: comandos externos em foreground, pipelines, redirecionamentos,
+  loops e `$status` funcionam após a correção do frame do slice JIT
+  (`e46f4b6`). Substituição de comando (`set x (uname)`) ainda trava e o
+  prompt interativo nunca aparece. O travamento é um `sem_wait` sobre um
+  ponteiro corrompido do semáforo do `TopicMonitor`, que cai no padding
+  file-backed do `libgcc_s`; o escritor não foi identificado (há
+  reutilização do frame durante handlers de sinal intermediados).
+- A entrega de sinais pelo bridge ainda depende de recuperação heurística
+  de TP/ponteiro. Um handler intermediado que executa código do convidado
+  pode corromper o frame de sinal do Darwin na pilha interrompida; o
+  `__sigreturn` então falha.
+- O `getdents64` perdia entradas quando o buffer do convidado enchia no
+  meio de uma entrada; corrigido (arquivos desapareciam das listagens).
+
 ## Evidência histórica (não é garantia da versão atual)
 
 - ARM64 BusyBox 1.36.1: sweeps anteriores relataram aproximadamente 300/305 chamadas help; echo e uname passaram no CI nativo, mas o pipeline shell expirou em execução posterior.

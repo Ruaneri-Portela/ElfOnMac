@@ -24,6 +24,20 @@
 | Graphics | Minimal x86 X11/GL shims, XQuartz, host OpenGL and software rasterizer | Modern GL completeness, ARM64 guest shims, Wayland |
 | Resource supervision | Per-process budgets and sampled group supervisor | Native group cleanup, hard aggregate enforcement; no sandbox |
 
+## Known issues (2026-12-17, ARM64)
+
+- **fish**: external foreground commands, pipelines, redirections, loops and
+  `$status` work after the JIT-slice frame fix (`e46f4b6`). Command
+  substitution (`set x (uname)`) still hangs and the interactive prompt never
+  appears. The hang is a `sem_wait` on a corrupted `TopicMonitor` semaphore
+  pointer that lands in `libgcc_s` file-backed padding; the writer has not
+  been identified (frame reuse during bridged signal handlers is involved).
+- Signal delivery through the bridge still relies on heuristic TP/pointer
+  recovery. A bridged handler that runs guest code can corrupt the Darwin
+  signal frame on the interrupted stack; `__sigreturn` then fails.
+- `getdents64` used to drop entries when the guest buffer filled mid-entry;
+  fixed (it silently hid files from directory listings).
+
 ## Historical evidence (not a current release guarantee)
 
 - ARM64 BusyBox 1.36.1: prior applet sweeps reported roughly 300/305 help invocations; echo and uname passed in native CI, but the shell pipeline timed out in a later run.
