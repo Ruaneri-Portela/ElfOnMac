@@ -19,3 +19,8 @@ for arch in aarch64 x86_64; do
     "$ROOT/tests/libc_stub_crt.S" "$dir/unknown.c" -L"$dir" -l:libc.so.6 -o "$dir/unknown.elf"
   rm "$dir/unknown.c" "$dir/libc.so.6"
 done
+
+# Static hardware-trap integration fixture, no libc or dynamic interpreter.
+"$CC" --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static \
+  -Wl,-Ttext=0x401000 -Wl,-z,max-page-size=4096 -Wl,--build-id=none \
+  "$ROOT/tests/hvf_guest.S" -o "$OUT/aarch64/hvf_guest.elf"

@@ -29,3 +29,10 @@ with tempfile.TemporaryDirectory() as tmp:
     p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
     assert p.returncode == 1 and b"malformed" in p.stderr, p
 print("PASS: HVF SVC getpid/exit and invalid ELF rejection")
+
+if len(sys.argv) > 2:
+    guest = pathlib.Path(sys.argv[2]).resolve(strict=True)
+    p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
+    assert p.returncode == 42 and p.stdout == b"A" and not p.stderr, (
+        p.returncode, p.stdout, p.stderr)
+    print("PASS: HVF X18/TLS, memory, pipe, EFAULT and exit")

@@ -1,0 +1,99 @@
+.text
+.global _start
+_start:
+    // Verify original X18 and TPIDR_EL0 survive syscalls.
+    mov x18, #0x4321
+    mov x19, #0x1234
+    msr tpidr_el0, x19
+    mov x8, #172
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    mov x20, #0x4321
+    cmp x18, x20
+    b.ne fail
+    mrs x20, tpidr_el0
+    cmp x19, x20
+    b.ne fail
+
+    // mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    mov x0, #0
+    mov x1, #4096
+    mov x2, #3
+    mov x3, #0x22
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    tbnz x0, #63, fail
+    mov x19, x0
+    mov w20, #65
+    strb w20, [x19]
+
+    // Create pipe, write one byte and read it back into guest memory.
+    add x0, x19, #16
+    mov x1, #0x800
+    mov x8, #59
+    svc #0
+    cbnz x0, fail
+    ldp w21, w22, [x19, #16]
+    mov w0, w22
+    mov x1, x19
+    mov x2, #1
+    mov x8, #64
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    mov w0, w21
+    add x1, x19, #1
+    mov x2, #1
+    mov x8, #63
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    ldrb w20, [x19, #1]
+    cmp w20, #65
+    b.ne fail
+    mov w0, w21
+    mov x8, #57
+    svc #0
+    cbnz x0, fail
+    mov w0, w22
+    mov x8, #57
+    svc #0
+    cbnz x0, fail
+
+    // Read-only mapping must be readable by write().
+    mov x0, x19
+    mov x1, #4096
+    mov x2, #1
+    mov x8, #226
+    svc #0
+    cbnz x0, fail
+    mov x0, #1
+    mov x1, x19
+    mov x2, #1
+    mov x8, #64
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    mov x0, x19
+    mov x1, #4096
+    mov x8, #215
+    svc #0
+    cbnz x0, fail
+    mov x0, #1
+    mov x1, x19
+    mov x2, #1
+    mov x8, #64
+    svc #0
+    cmn x0, #14
+    b.ne fail
+    mov x0, #42
+    b exit
+fail:
+    mov x0, #99
+exit:
+    mov x8, #93
+    svc #0
+    brk #0
