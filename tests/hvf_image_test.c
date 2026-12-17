@@ -31,6 +31,11 @@ static void fixture(int fd, unsigned type, unsigned extra)
     ph[0].p_memsz = 8192;
     ph[0].p_align = 4096;
     ph[1].p_type = extra;
+    if (extra == PT_INTERP) {
+        ph[1].p_offset = 0x300;
+        ph[1].p_filesz = sizeof("/lib/ld.so");
+        memcpy(data + 0x300, "/lib/ld.so", sizeof("/lib/ld.so"));
+    }
     memcpy(data, &eh, sizeof(eh));
     memcpy(data + sizeof(eh), ph, sizeof(ph));
     data[0x200] = 0x42;
@@ -56,8 +61,17 @@ int main(void)
     assert(im.bias == 0x400000 && im.entry == 0x400200 && im.phnum == 2);
     memset(m->flags, 0, sizeof(m->flags));
     fixture(fd, ET_DYN, PT_INTERP);
-    assert(hvf_image_load(m, path, &im) == -1);
-    assert(!m->flags[0x400000 / HVF_PAGE]);
+    assert(!hvf_image_load(m, path, &im));
+    assert(!strcmp(im.interpreter, "/lib/ld.so"));
+    struct hvf_image interp;
+    assert(hvf_interpreter_load(m, fd, im.end, &interp) == -1);
+    fixture(fd, ET_DYN, PT_DYNAMIC);
+    assert(!hvf_interpreter_load(m, fd, im.end, &interp));
+    assert(interp.bias >= im.end && interp.entry == interp.bias + 0x200);
+    assert(!interp.interpreter[0]);
+    assert(hvf_interpreter_load(m, fd, im.end, &interp) == -1);
+    fixture(fd, ET_EXEC, 0);
+    assert(hvf_interpreter_load(m, fd, 0x800000, &interp) == -1);
     close(fd);
     unlink(path);
     free(m->ram);

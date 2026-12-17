@@ -39,7 +39,7 @@ struct guest {
     struct hvf_memory memory;
     struct hvf_descriptors descriptors;
     int root;
-    uint64_t entry, phdr, phnum, sp;
+    uint64_t entry, start_pc, interp_base, phdr, phnum, sp;
 };
 
 static int load_elf(struct guest *g, const char *path)
@@ -52,14 +52,35 @@ static int load_elf(struct guest *g, const char *path)
     g->entry = image.entry;
     g->phdr = image.phdr;
     g->phnum = image.phnum;
-    hvf_memory_init(&g->memory, image.end);
+    g->start_pc = image.entry;
+    uint64_t end = image.end;
+    if (image.interpreter[0]) {
+        int fd = hvf_fs_open(g->root, image.interpreter, 0);
+        if (fd < 0) {
+            fprintf(stderr, "hvf: cannot open guest interpreter %s (configure EOM_HVF_ROOT)\n",
+                    image.interpreter);
+            return -1;
+        }
+        struct hvf_image interp;
+        /* Keep the initial image and interpreter disjoint, including pages. */
+        int rc = hvf_interpreter_load(&g->memory, fd, image.end, &interp);
+        close(fd);
+        if (rc) {
+            fprintf(stderr, "hvf: unsupported or malformed guest interpreter\n");
+            return -1;
+        }
+        g->start_pc = interp.entry;
+        g->interp_base = interp.bias;
+        end = interp.end > end ? interp.end : end;
+    }
+    hvf_memory_init(&g->memory, end);
     return 0;
 }
 
 static int build_stack(struct guest *g, int argc, const char **argv)
 {
     uint64_t aux[] = {6, PAGE, 9, g->entry, 3, g->phdr, 4, sizeof(Elf64_Phdr),
-                      5, g->phnum, 7, 0, 17, 100};
+                      5, g->phnum, 7, g->interp_base, 17, 100};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     uintptr_t sp;
@@ -290,7 +311,7 @@ int eom_hvf_run(int argc, const char **argv)
     SYS(MAIR_EL1, 0xff);
     SYS(VBAR_EL1, VECTOR);
     SYS(SP_EL0, g->sp);
-    SYS(ELR_EL1, g->entry);
+    SYS(ELR_EL1, g->start_pc);
     SYS(SPSR_EL1, 0);
     SYS(CPACR_EL1, 3ULL << 20);
     REG(CPSR, 0x3c5);

@@ -29,11 +29,10 @@ static int read_exact(int fd, void *out, size_t n, uint64_t offset)
     }
     return 0;
 }
-int hvf_image_load(struct hvf_memory *m, const char *path, struct hvf_image *out)
+static int load_fd(struct hvf_memory *m, int fd, uint64_t minimum,
+                   int interpreter, struct hvf_image *out)
 {
-    if (!m || !m->ram || !out || !path) return -1;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
+    if (!m || !m->ram || !out || fd < 0) return -1;
     struct stat st;
     Elf64_Ehdr eh;
     Elf64_Phdr *ph = NULL;
@@ -48,6 +47,7 @@ int hvf_image_load(struct hvf_memory *m, const char *path, struct hvf_image *out
         eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_ident[EI_VERSION] != EV_CURRENT ||
         eh.e_version != EV_CURRENT || eh.e_machine != EM_AARCH64 ||
         (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
+        (interpreter && eh.e_type != ET_DYN) ||
         eh.e_ehsize != sizeof(eh) || eh.e_phentsize != sizeof(*ph) ||
         !eh.e_phnum || eh.e_phnum > 1024 ||
         !range(eh.e_phoff, (uint64_t)eh.e_phnum * sizeof(*ph), size))
@@ -58,7 +58,15 @@ int hvf_image_load(struct hvf_memory *m, const char *path, struct hvf_image *out
     if (!ph || !pages || read_exact(fd, ph, (size_t)phsize, eh.e_phoff)) goto done;
     uint64_t alignment = HVF_PAGE;
     for (unsigned i = 0; i < eh.e_phnum; i++) {
-        if (ph[i].p_type == PT_INTERP) goto done;
+        if (ph[i].p_type == PT_INTERP) {
+            uint64_t n = ph[i].p_filesz;
+            if (interpreter || image.interpreter[0] || n < 2 ||
+                n > sizeof(image.interpreter) ||
+                !range(ph[i].p_offset, n, size) ||
+                read_exact(fd, image.interpreter, (size_t)n, ph[i].p_offset) ||
+                image.interpreter[0] != '/' || image.interpreter[n-1] ||
+                memchr(image.interpreter, 0, (size_t)n-1)) goto done;
+        }
         if (ph[i].p_type != PT_LOAD) continue;
         uint64_t a = ph[i].p_align;
         if (a > 1 && ((a & (a - 1)) ||
@@ -68,7 +76,9 @@ int hvf_image_load(struct hvf_memory *m, const char *path, struct hvf_image *out
     }
     if (eh.e_type == ET_DYN) {
         if (alignment > LIMIT) goto done;
-        image.bias = (PIE_BASE + alignment - 1) & ~(alignment - 1);
+        if (minimum > LIMIT) goto done;
+        uint64_t base = minimum > PIE_BASE ? minimum : PIE_BASE;
+        image.bias = (base + alignment - 1) & ~(alignment - 1);
     }
     if (!range(image.bias, eh.e_entry, LIMIT)) goto done;
     image.entry = image.bias + eh.e_entry;
@@ -117,6 +127,21 @@ int hvf_image_load(struct hvf_memory *m, const char *path, struct hvf_image *out
 done:
     free(pages);
     free(ph);
+    return rc;
+}
+
+int hvf_image_load(struct hvf_memory *m, const char *path, struct hvf_image *out)
+{
+    if (!path) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    int rc = load_fd(m, fd, PIE_BASE, 0, out);
     close(fd);
     return rc;
+}
+
+int hvf_interpreter_load(struct hvf_memory *m, int fd, uint64_t minimum,
+                         struct hvf_image *out)
+{
+    return load_fd(m, fd, minimum, 1, out);
 }
