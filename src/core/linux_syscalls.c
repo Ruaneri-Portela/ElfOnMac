@@ -10871,6 +10871,19 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
       case 0xa0: res = dv ^ sv; break;
       case 0xb0: res = sv; break;
       case 0xc0: res = (uint64_t)((int64_t)dv >> (sv & (is64 ? 63 : 31))); break;
+      case 0xd0: { /* END: converte endianness para 16/32/64 bits */
+        int bits = in.imm;
+        uint64_t x = dv;
+        if (bits == 16) x = (uint16_t)x;
+        else if (bits == 32) x = (uint32_t)x;
+        if (op & 0x08) { /* BPF_TO_BE */
+          if (bits == 16) x = __builtin_bswap16((uint16_t)x);
+          else if (bits == 32) x = __builtin_bswap32((uint32_t)x);
+          else x = __builtin_bswap64(x);
+        }
+        res = x;
+        break;
+      }
       default: *status = -22; return -1;
       }
       reg[dst] = is64 ? res : (uint32_t)res;
@@ -10913,6 +10926,32 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         default: memcpy((void *)(uintptr_t)addr, &v, 8); break;
         }
       }
+    } else if (cls == 0x06) { /* JMP32 */
+      uint8_t jop = op & 0xf0;
+      if (jop == 0x00) { /* JA */
+        pc = (unsigned)((int)pc + 1 + in.off);
+        continue;
+      }
+      uint32_t dv = (uint32_t)reg[dst];
+      uint32_t sv = (op & 0x08) ? (uint32_t)reg[src] : (uint32_t)in.imm;
+      int cond = 0;
+      switch (jop) {
+      case 0x10: cond = dv == sv; break;
+      case 0x20: cond = dv > sv; break;
+      case 0x30: cond = dv >= sv; break;
+      case 0x40: cond = (dv & sv) != 0; break;
+      case 0x50: cond = dv != sv; break;
+      case 0x60: cond = (int32_t)dv > (int32_t)sv; break;
+      case 0x70: cond = (int32_t)dv >= (int32_t)sv; break;
+      case 0xa0: cond = dv < sv; break;
+      case 0xb0: cond = dv <= sv; break;
+      case 0xc0: cond = (int32_t)dv < (int32_t)sv; break;
+      case 0xd0: cond = (int32_t)dv <= (int32_t)sv; break;
+      default: *status = -22; return -1;
+      }
+      if (cond) pc = (unsigned)((int)pc + 1 + in.off);
+      else pc++;
+      continue;
     } else if (cls == 0x05) { /* JMP64 */
       uint8_t jop = op & 0xf0;
       if (jop == 0x00) { /* JA */
