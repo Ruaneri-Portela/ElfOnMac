@@ -32,6 +32,8 @@ extern int elfonmac_verbose;
  * O executavel (src/bin/main.c) so chama esta funcao; toda a emulacao
  * fica na biblioteca ElfOnMacCore. */
 int eom_main(int argc, const char **argv);
+/* 1 quando a engine HVF esta executando o convidado. */
+extern int g_engine_is_hvf;
 
 /* ------------------------------------------------------------------ */
 /*  Interface da camada especifica por arquitetura                     */

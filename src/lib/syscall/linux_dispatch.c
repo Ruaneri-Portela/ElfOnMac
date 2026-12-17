@@ -920,7 +920,11 @@ static void tls_guard_restore(tls_guard_t *g) {
     EOM_WRITE_TP(g->tp);
 }
 static tls_guard_t tls_guard_enter(void) {
-  tls_guard_t g;
+  tls_guard_t g = {0};
+  /* HVF roda o convidado no hardware: TPIDR_EL0 pertence a ele e nao ha
+   * TP virtualizado pela engine. Mantem o TLS do host intacto. */
+  if (g_engine_is_hvf)
+    return g;
   EOM_READ_TP(g.tp);
   EOM_WRITE_TP(g_host_tp);
   /* This is Darwin TLS: do not touch it while the guest TP is installed. */
@@ -1146,7 +1150,13 @@ long hook_get_robust_list(int tid, void **head, size_t *len) {
   (void)tid; (void)head; (void)len;
   return fail(38); /* ENOSYS: musl treats this as "not supported" */
 }
-long hook_getpid(void) { return getpid(); }
+/* Sinal de engine: o HVF executa um unico processo virtual (pid 1);
+ * o backend native devolve o pid do host. */
+int g_engine_is_hvf;
+long hook_getpid(void) {
+  if (g_engine_is_hvf) return 1;
+  return getpid();
+}
 long hook_getppid(void) { return getppid(); }
 extern __thread int g_guest_tid;
 long hook_gettid(void) {
@@ -2788,9 +2798,23 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   int code = info ? info->si_code : 0;
   memcpy(fake, &signo, sizeof(int));
   memcpy(fake + 8, &code, sizeof(int));
-  {
-    uint64_t addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
-    memcpy(fake + 16, &addr, sizeof(addr)); /* si_addr na ABI Linux */
+  if (info) {
+    if (signo == SIGSEGV || signo == SIGBUS || signo == SIGILL ||
+        signo == SIGFPE || signo == SIGTRAP) {
+      uint64_t addr = (uint64_t)(uintptr_t)info->si_addr;
+      memcpy(fake + 16, &addr, sizeof(addr)); /* si_addr na ABI Linux */
+    } else {
+      /* Sinais de usuario/gerados pelo kernel (SIGCHLD, SIGTERM...): no
+       * Linux o campo em 16 e si_pid, nao um ponteiro. */
+      int32_t spid = (int32_t)info->si_pid;
+      uint32_t suid = (uint32_t)info->si_uid;
+      memcpy(fake + 16, &spid, 4);
+      memcpy(fake + 20, &suid, 4);
+      if (signo == SIGCHLD) {
+        int32_t st = (int32_t)info->si_status;
+        memcpy(fake + 24, &st, 4);
+      }
+    }
   }
   /* Preserve guest FP state across the handler call: kernel signal
    * delivery saves all q0-q31, but host C code (memset/fprintf here)
@@ -3404,6 +3428,19 @@ long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
 
 long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                 const void *sigmask, size_t sigsetsize) {
+  if (g_engine_is_hvf) {
+    /* HVF: a mascara de sinais pertence ao convidado no hardware e os
+     * ponteiros ja foram traduzidos; poll direto. */
+    (void)sigmask;
+    (void)sigsetsize;
+    int ms = -1;
+    if (timeout) {
+      long long t = (long long)timeout->tv_sec * 1000 +
+                    (long long)timeout->tv_nsec / 1000000;
+      ms = t > 600000 ? 600000 : (int)t;
+    }
+    return RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+  }
   uint64_t deadline = 0;
   if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
   tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
@@ -4354,12 +4391,37 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
   }
   struct pollfd pfd = {fd, POLLIN, 0};
   int pr;
+  /* SO_RCVTIMEO vale para o recv inteiro, nao para cada fatia de poll. */
+  uint64_t deadline = 0;
+  if (!nowait) {
+    struct timeval rto;
+    socklen_t rl = sizeof(rto);
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rto, &rl) == 0 &&
+        (rto.tv_sec || rto.tv_usec)) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      deadline = (uint64_t)now.tv_sec * 1000000000ull +
+                 (uint64_t)now.tv_nsec +
+                 (uint64_t)rto.tv_sec * 1000000000ull +
+                 (uint64_t)rto.tv_usec * 1000ull;
+    }
+  }
   for (;;) {
     if (g_sig_bridge_ran) {
       g_sig_bridge_ran = 0;
       return fail(4); /* EINTR */
     }
-    pr = poll(&pfd, 1, nowait ? 0 : 50);
+    int slice = nowait ? 0 : 50;
+    if (deadline) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+      if (n >= deadline) return fail(11); /* EAGAIN: timeout do socket */
+      int rem = (int)((deadline - n) / 1000000);
+      if (rem < slice) slice = rem;
+      if (slice < 0) slice = 0;
+    }
+    pr = poll(&pfd, 1, slice);
     if (pr > 0) break;
     if (pr == 0 && nowait) return fail(11); /* EAGAIN, como MSG_DONTWAIT */
     if (pr < 0 && errno == EINTR) continue;
@@ -4683,16 +4745,18 @@ long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
     case 7: case 32: opt = SO_SNDBUF; break;
     case 8: case 33: opt = SO_RCVBUF; break;
     }
-    if (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
-      struct timeval tv = {1, 0};
-      return RET(setsockopt(fd, level, opt, &tv, sizeof(tv)));
-    }
+    /* Timeouts de socket seguem o pedido do convidado: o layout de
+     * struct timeval e o mesmo no Linux e no Darwin (64-bit). */
   }
   if (level == 41) { /* IPPROTO_IPV6 */
     if (opt == 26) opt = 27;      /* IPV6_V6ONLY */
     else if (opt == 67) opt = 36; /* IPV6_TCLASS */
   }
   long r = RET(setsockopt(fd, level, opt, val, (socklen_t)len));
+  if (r < 0 && elf_debug())
+    fprintf(stderr,
+            "[DBG] setsockopt fd=%ld lvl=%d opt=%d len=%ld -> %ld errno=%d\n",
+            fd, level, opt, len, r, errno);
   /* Options without a Darwin equivalent are advisory: the guest does not
    * require them to succeed (sshd, curl and friends continue anyway). */
   if (r < 0 && (level == 0 || level == SOL_SOCKET || level == 41)) return 0;
@@ -4700,6 +4764,32 @@ long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
 }
 long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
   if (level == 1) level = SOL_SOCKET;
+  if (level == SOL_SOCKET && (opt == 38 || opt == 39)) {
+    /* SO_PROTOCOL (38) / SO_DOMAIN (39): nao existem no Darwin. */
+    if (!val || !lenp) return fail(14);
+    int v = 0;
+    if (opt == 39) {
+      struct sockaddr_storage ss;
+      socklen_t sl = sizeof(ss);
+      if (getsockname(fd, (struct sockaddr *)&ss, &sl) < 0) return RET(-1);
+      v = ss.ss_family;
+      if (v == AF_INET6) v = 10; /* numeracao Linux */
+    } else {
+      int t = 0;
+      socklen_t tl = sizeof(t);
+      struct sockaddr_storage ss;
+      socklen_t sl = sizeof(ss);
+      int dom = getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 ? ss.ss_family : 0;
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &tl) < 0) return RET(-1);
+      v = dom == AF_UNIX ? 0
+          : t == SOCK_STREAM ? 6
+          : t == SOCK_DGRAM  ? 17
+                             : 0;
+    }
+    memcpy(val, &v, 4);
+    *(socklen_t *)lenp = 4;
+    return 0;
+  }
   if (level == SOL_SOCKET && opt == 17) { /* SO_PEERCRED */
     /* O Darwin devolve as credenciais do processo host em
      * SOL_LOCAL/LOCAL_PEERCRED. O convidado espera struct ucred
@@ -11043,12 +11133,22 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
     u->n_files = 0;
     return 0;
   case 4: /* IORING_REGISTER_EVENTFD */
-  case 10: /* IORING_REGISTER_EVENTFD_ASYNC */
+  case 7: /* IORING_REGISTER_EVENTFD_ASYNC */
     u->eventfd = arg ? *(const int *)arg : -1;
     return 0;
   case 5: /* IORING_UNREGISTER_EVENTFD */
     u->eventfd = -1;
     return 0;
+  case 6: { /* IORING_REGISTER_FILES_UPDATE */
+    struct { uint32_t offset; int32_t resv; uint64_t fds; } *up = arg;
+    if (!up || !up->fds) return fail(14);
+    const int *fds = (const int *)(uintptr_t)up->fds;
+    for (unsigned i = 0; i < nr_args; i++) {
+      uint64_t idx = up->offset + i;
+      if (idx < u->n_files) u->reg_files[idx] = fds[i];
+    }
+    return 0;
+  }
   case 8: { /* IORING_REGISTER_PROBE */
     struct eom_uring_probe {
       uint8_t last_op, ops_len;
@@ -11070,18 +11170,21 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
     }
     return 0;
   }
-  case 9: { /* IORING_REGISTER_FILES_UPDATE */
-    struct { uint32_t offset; int32_t resv; uint64_t fds; } *up = arg;
-    if (!up || !up->fds) return fail(14);
-    const int *fds = (const int *)(uintptr_t)up->fds;
-    for (unsigned i = 0; i < nr_args; i++) {
-      uint64_t idx = up->offset + i;
-      if (idx < u->n_files) u->reg_files[idx] = fds[i];
-    }
+  case 9: /* IORING_REGISTER_PERSONALITY */
+    return 1;
+  case 10: /* IORING_UNREGISTER_PERSONALITY */
     return 0;
-  }
-  case 13: /* IORING_REGISTER_RING_FDS */
+  case 11: /* IORING_REGISTER_RESTRICTIONS: nao aplicadas */
+    return fail(95);
+  case 12: /* IORING_REGISTER_ENABLE_RINGS */
+  case 13: case 14: case 15: case 16: /* FILES2/UPDATE2/BUFFERS2/UPDATE */
+  case 17: case 18: case 19: /* IOWQ affinity / max workers */
+  case 20: case 21: /* RING_FDS */
+  case 25: /* FILE_ALLOC_RANGE */
     return 0;
+  case 22: case 23: /* PBUF_RING */
+  case 24: /* SYNC_CANCEL */
+    return fail(95);
   default:
     return fail(22);
   }

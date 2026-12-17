@@ -15,6 +15,17 @@ static int takes_value(const char *a)
            !strcmp(a, "--block");
 }
 
+static void hvf_set_root(const char *path)
+{
+    /* O HVF usa o mesmo VFS/common dispatcher do native: o root precisa
+     * estar visivel tanto para o adaptador HVF quanto para g_chroot_dir. */
+    char rp[1024];
+    const char *real = realpath(path, rp) ? rp : path;
+    setenv("EOM_HVF_ROOT", real, 1);
+    free((void *)g_chroot_dir);
+    g_chroot_dir = strdup(real);
+}
+
 int main(int argc, const char **argv)
 {
     /* --backend native|hvf (ou --backend=...) em qualquer posicao entre as
@@ -56,16 +67,16 @@ int main(int argc, const char **argv)
         for (int i = 0; i < n && k < 255; i++) {
             const char *a = filt[i];
             if ((!strcmp(a, "--root") || !strcmp(a, "--chroot")) && i + 1 < n) {
-                setenv("EOM_HVF_ROOT", filt[++i], 1);
+                hvf_set_root(filt[++i]);
             } else if ((!strcmp(a, "--net") || !strcmp(a, "--block") ||
                         !strcmp(a, "--tmp") || !strcmp(a, "--tmp_path") ||
                         !strcmp(a, "--bind")) &&
                        i + 1 < n) {
                 i++; /* o HVF experimental nao usa rede/blocos/tmp/binds */
             } else if (!strncmp(a, "--root=", 7)) {
-                setenv("EOM_HVF_ROOT", a + 7, 1);
+                hvf_set_root(a + 7);
             } else if (!strncmp(a, "--chroot=", 9)) {
-                setenv("EOM_HVF_ROOT", a + 9, 1);
+                hvf_set_root(a + 9);
             } else if (!strncmp(a, "--net=", 6) || !strncmp(a, "--block=", 8) ||
                        !strncmp(a, "--tmp=", 6) || !strncmp(a, "--bind=", 7)) {
                 /* idem, formas inline */
