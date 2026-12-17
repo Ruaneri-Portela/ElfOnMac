@@ -348,6 +348,7 @@ extern size_t jit_region_external_size;
 void *eom_cur_frame(void);
 void *hook_brk_g(void *addr);
 int eom_hw_watch_extra(uintptr_t addr);
+void arch_reset_jit_region(void);
 #else
 #define LINUX_O_DIRECTORY 0x4000
 #define LINUX_O_NOFOLLOW 0x8000
