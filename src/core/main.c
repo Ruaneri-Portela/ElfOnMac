@@ -120,6 +120,25 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if (mn)
       fprintf(stderr, "[CRASH] rip in %s+%#llx\n", mn,
               (unsigned long long)moff);
+    /* Resolve guest return addresses on the stack: identifies who called
+     * the failing libc function (e.g. free with an invalid pointer). */
+    if (getenv("ELFONMAC_DEBUG")) {
+      uint64_t sw[32] = {0};
+      mach_vm_size_t sg = 0;
+      if (mach_vm_read_overwrite(
+              mach_task_self(),
+              (mach_vm_address_t)uc->uc_mcontext->__ss.__rsp, sizeof(sw),
+              (mach_vm_address_t)(uintptr_t)sw,
+              &sg) == KERN_SUCCESS) {
+        for (int k = 0; k < (int)(sg / sizeof(sw[0])); k++) {
+          uintptr_t soff = 0;
+          const char *sm = eom_module_name(sw[k], &soff);
+          if (sm)
+            fprintf(stderr, "[CRASH] stk[%d]=%s+%#llx\n", k, sm,
+                    (unsigned long long)soff);
+        }
+      }
+    }
     uint8_t cb[16] = {0};
     mach_vm_size_t cg = 0;
     uint64_t cbase = uc->uc_mcontext->__ss.__rip - 2;

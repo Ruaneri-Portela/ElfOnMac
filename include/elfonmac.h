@@ -463,6 +463,11 @@ long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
                          const struct timespec *abs);
 long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr);
 long hook_mq_notify(int mqd, const void *sevp);
+long hook_rt_sigtimedwait(const uint64_t *set, void *info,
+                          const struct timespec *timeout,
+                          size_t sigsetsize);
+long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize, int flags);
+long hook_signalfd(int fd, const uint64_t *mask, size_t sigsetsize);
 long hook_fsync(int fd);
 long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);

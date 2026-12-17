@@ -800,7 +800,7 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 78: /* getdents */ return hook_syscall_enosys();
   case 101: /* ptrace */ return hook_syscall_enosys();
   case 103: /* syslog */ return hook_syscall_enosys();
-  case 128: /* rt_sigtimedwait */ return hook_syscall_enosys();
+  case 128: return hook_rt_sigtimedwait;
   case 129: /* rt_sigqueueinfo */ return hook_syscall_enosys();
   case 132: return hook_utime;
   case 134: /* uselib */ return hook_syscall_enosys();
@@ -935,14 +935,14 @@ case 272: return hook_unshare((int)a0); /* unshare */
   case 279: /* move_pages */ return hook_syscall_enosys();
 case 280: return hook_utimensat((int)a0, (const char *)(uintptr_t)a1, (const struct timespec *)(uintptr_t)a2, (int)a3); /* utimensat */
 case 281: return hook_epoll_pwait((int)a0, (void *)(uintptr_t)a1, (int)a2, (int)a3, (void *)(uintptr_t)a4, (size_t)a5); /* epoll_pwait */
-  case 282: /* signalfd */ return hook_syscall_enosys();
+  case 282: return hook_signalfd;
   case 283: return hook_timerfd_create;
   case 284: /* eventfd */ return hook_syscall_enosys();
 case 285: return hook_fallocate((int)a0, (int)a1, (long)a2, (long)a3); /* fallocate */
   case 286: return hook_timerfd_settime;
   case 287: return hook_timerfd_gettime;
   case 288: return hook_accept4;
-  case 289: /* signalfd4 */ return hook_syscall_enosys();
+  case 289: return hook_signalfd4;
 case 290: return hook_eventfd2((unsigned)a0, (int)a1); /* eventfd2 */
 case 291: return hook_epoll_create1((int)a0); /* epoll_create1 */
 case 293: return hook_pipe2((int *)(uintptr_t)a0, (int)a1); /* pipe2 */

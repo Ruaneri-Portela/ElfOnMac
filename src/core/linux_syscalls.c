@@ -1617,6 +1617,183 @@ static void mac_sigset_to_linux(uint32_t m, uint64_t *lmask) {
   *lmask = bits;
 }
 
+/* ---- signalfd: fila por fd consumida na thread do convidado ----------
+ * O fd e o read end de um pipe; quando ha sinal pendente escrevemos um byte
+ * nele (sfd_prime_all), entao poll/epoll do host acordam normalmente.
+ * read() consome com sigpending+sigwait, a mesma base do rt_sigtimedwait. */
+#define EOM_SFD_MAX 256
+#define EOM_SFD_Q 128
+typedef struct {
+  int refs, wr, primed;
+  pthread_mutex_t lock;
+  uint64_t mask; /* bits na numeracao Linux */
+  struct {
+    uint32_t signo, code;
+    int32_t pid;
+    uint32_t uid;
+  } q[EOM_SFD_Q];
+  unsigned head, count;
+} eom_signalfd_t;
+static eom_signalfd_t *g_sfd[EOM_SFD_MAX];
+static pthread_mutex_t g_sfd_table = PTHREAD_MUTEX_INITIALIZER;
+static int g_sfd_live;
+
+static eom_signalfd_t *sfd_get(int fd) {
+  return fd >= 0 && fd < EOM_SFD_MAX ? g_sfd[fd] : NULL;
+}
+static void sfd_unref(eom_signalfd_t *c) {
+  pthread_mutex_lock(&g_sfd_table);
+  int last = --c->refs <= 0;
+  pthread_mutex_unlock(&g_sfd_table);
+  if (last) {
+    pthread_mutex_destroy(&c->lock);
+    free(c);
+  }
+}
+static void sfd_close(int fd) {
+  eom_signalfd_t *c = NULL;
+  pthread_mutex_lock(&g_sfd_table);
+  if (fd >= 0 && fd < EOM_SFD_MAX && g_sfd[fd]) {
+    c = g_sfd[fd];
+    g_sfd[fd] = NULL;
+    g_sfd_live--;
+  }
+  pthread_mutex_unlock(&g_sfd_table);
+  if (c) sfd_unref(c);
+}
+static long sfd_duplicate(int src, long dst) {
+  if (dst < 0 || dst >= EOM_SFD_MAX || dst == src) return dst;
+  eom_signalfd_t *c = sfd_get(src);
+  if (!c) return dst;
+  pthread_mutex_lock(&g_sfd_table);
+  c->refs++;
+  g_sfd[dst] = c;
+  g_sfd_live++;
+  pthread_mutex_unlock(&g_sfd_table);
+  return dst;
+}
+static int sfd_any(void) {
+  pthread_mutex_lock(&g_sfd_table);
+  int a = g_sfd_live > 0;
+  pthread_mutex_unlock(&g_sfd_table);
+  return a;
+}
+static int sfd_pending(eom_signalfd_t *c) {
+  pthread_mutex_lock(&c->lock);
+  uint64_t mask = c->mask;
+  pthread_mutex_unlock(&c->lock);
+  uint32_t m = linux_sigset_to_mac(&mask);
+  sigset_t pending;
+  sigpending(&pending);
+  for (int s = 1; s <= 31; s++)
+    if ((m & (1u << (s - 1))) && sigismember(&pending, s))
+      return 1;
+  return 0;
+}
+/* Deixa legivel todo signalfd com sinal pendente (um token por vez). */
+static void sfd_prime_all(void) {
+  pthread_mutex_lock(&g_sfd_table);
+  for (int fd = 0; fd < EOM_SFD_MAX; fd++) {
+    eom_signalfd_t *c = g_sfd[fd];
+    if (!c) continue;
+    if (sfd_pending(c)) {
+      if (!c->primed) {
+        char t = 0;
+        ssize_t w = write(c->wr, &t, 1);
+        if (w == 1) c->primed = 1;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_sfd_table);
+}
+static long sfd_read(int fd, void *buf, size_t n) {
+  eom_signalfd_t *c = sfd_get(fd);
+  if (!c) return fail(9);
+  if (n < 128) return fail(22);
+  int nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
+  for (;;) {
+    pthread_mutex_lock(&c->lock);
+    uint64_t mask = c->mask;
+    pthread_mutex_unlock(&c->lock);
+    uint32_t m = linux_sigset_to_mac(&mask);
+    sigset_t pending;
+    sigpending(&pending);
+    int sig = 0;
+    for (int s = 1; s <= 31; s++)
+      if ((m & (1u << (s - 1))) && sigismember(&pending, s)) {
+        sig = s;
+        break;
+      }
+    if (sig) {
+      sigset_t one;
+      sigemptyset(&one);
+      sigaddset(&one, sig);
+      int got = 0;
+      if (sigwait(&one, &got) == 0) {
+        char tok;
+        ssize_t rd = read(fd, &tok, 1); /* drena a marca de prontidao */
+        (void)rd;
+        c->primed = 0;
+        uint32_t signo = (uint32_t)mac_to_lin_sig(got), code = 0;
+        int32_t pid = getpid();
+        uint32_t uid = (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getuid();
+        unsigned char si[128];
+        memset(si, 0, sizeof(si));
+        memcpy(si + 0, &signo, 4);
+        memcpy(si + 8, &code, 4);
+        memcpy(si + 12, &pid, 4);
+        memcpy(si + 16, &uid, 4);
+        memcpy(buf, si, 128);
+        return 128;
+      }
+    }
+    if (nonblock) return fail(11);
+    usleep(1000);
+  }
+}
+long hook_signalfd(int fd, const uint64_t *mask, size_t sigsetsize) {
+  return hook_signalfd4(fd, mask, sigsetsize, 0);
+}
+long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize,
+                    int flags) {
+  if (!mask || sigsetsize != 8) return fail(22);
+  uint64_t m = *mask;
+  if (fd >= 0) {
+    eom_signalfd_t *c = sfd_get(fd);
+    if (!c) return fail(22);
+    pthread_mutex_lock(&c->lock);
+    c->mask = m;
+    pthread_mutex_unlock(&c->lock);
+    return fd;
+  }
+  int p[2];
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return RET(-1);
+  if (p[0] >= EOM_SFD_MAX) {
+    close(p[0]);
+    close(p[1]);
+    return fail(24);
+  }
+  eom_signalfd_t *c = calloc(1, sizeof(*c));
+  if (!c) {
+    close(p[0]);
+    close(p[1]);
+    return fail(12);
+  }
+  pthread_mutex_init(&c->lock, NULL);
+  c->refs = 1;
+  c->wr = p[1];
+  c->mask = m;
+  pthread_mutex_lock(&g_sfd_table);
+  g_sfd[p[0]] = c;
+  g_sfd_live++;
+  pthread_mutex_unlock(&g_sfd_table);
+  if (flags & 0x800)
+    fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+  if (flags & 0x80000) fcntl(p[0], F_SETFD, FD_CLOEXEC);
+  fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
+  return p[0];
+}
+
 static int linux_sa_flags_to_mac(unsigned long f) {
   int m = 0;
   if (f & 0x00000001UL) m |= SA_NOCLDSTOP; /* Linux SA_NOCLDSTOP */
@@ -3005,15 +3182,82 @@ long hook_memfd_create(const char *name, unsigned flags) {
 long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
                    const struct timespec *timeout, const void *sigmask) {
   (void)sigmask;
-  return RET(pselect(nfds, (fd_set *)readfds, (fd_set *)writefds,
-                     (fd_set *)exceptfds, timeout, NULL));
+  if (!sfd_any())
+    return RET(pselect(nfds, (fd_set *)readfds, (fd_set *)writefds,
+                       (fd_set *)exceptfds, timeout, NULL));
+  fd_set or_, ow_, oe_;
+  int hr = readfds != NULL, hw = writefds != NULL, he = exceptfds != NULL;
+  if (hr) or_ = *(fd_set *)readfds;
+  if (hw) ow_ = *(fd_set *)writefds;
+  if (he) oe_ = *(fd_set *)exceptfds;
+  uint64_t deadline = 0;
+  int has = timeout != NULL;
+  if (has) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
+               (uint64_t)timeout->tv_sec * 1000000000ull +
+               (uint64_t)timeout->tv_nsec;
+  }
+  for (;;) {
+    sfd_prime_all();
+    if (hr) *(fd_set *)readfds = or_;
+    if (hw) *(fd_set *)writefds = ow_;
+    if (he) *(fd_set *)exceptfds = oe_;
+    struct timespec slice = {0, 10000000}, zero = {0, 0}, *tp = &slice;
+    if (has) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+      if (n >= deadline) {
+        tp = &zero;
+      } else {
+        uint64_t rem = deadline - n;
+        slice.tv_sec = (time_t)(rem / 1000000000ull);
+        slice.tv_nsec = (long)(rem % 1000000000ull);
+      }
+    }
+    long r = RET(pselect(nfds, (fd_set *)readfds, (fd_set *)writefds,
+                         (fd_set *)exceptfds, tp, NULL));
+    if (r != 0) return r;
+  }
 }
 long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                 const void *sigmask, size_t sigsetsize) {
   (void)sigmask; (void)sigsetsize;
   int ms = timeout ? (int)(timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000)
                    : -1;
-  long r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+  long r;
+  if (!sfd_any()) {
+    r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+  } else {
+    uint64_t deadline = 0;
+    int has = timeout != NULL;
+    if (has) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
+                 (uint64_t)timeout->tv_sec * 1000000000ull +
+                 (uint64_t)timeout->tv_nsec;
+    }
+    for (;;) {
+      sfd_prime_all();
+      int slice = 10;
+      if (has) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+        if (n >= deadline) {
+          r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, 0));
+          break;
+        }
+        int rem = (int)((deadline - n) / 1000000);
+        if (rem < slice) slice = rem;
+      }
+      r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, slice));
+      if (r != 0) break;
+    }
+  }
   if (elf_debug() && nfds > 0) {
     struct pollfd *pf = (struct pollfd *)fds;
     fprintf(stderr, "[DBG] ppoll thr=%p(n=%u,to=%d) -> %ld", (void *)pthread_self(), nfds, ms, r);
@@ -5090,6 +5334,7 @@ long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
   ssize_t pk = peek_take(fd, buf, n);
   if (pk != -2) return (long)pk;
+  if (sfd_get(fd)) return sfd_read(fd, buf, n);
   if (timerfd_entry(fd)) return timerfd_read(fd, buf, n);
   if (inotify_get(fd)) return inotify_read(fd, buf, n);
   if (fd >= LFS_FD_BASE) return RET(lfs_read(fd, buf, n));
@@ -5499,12 +5744,58 @@ static long epoll_wait_common(int epfd, void *events, int maxevents,
   char *out = events;
   struct timespec zero = {0, 0};
   int total = 0;
+  uint64_t deadline = 0;
+  int has = timeout != NULL;
+  if (has) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
+               (uint64_t)timeout->tv_sec * 1000000000ull +
+               (uint64_t)timeout->tv_nsec;
+  }
   while (total < maxevents) {
     struct kevent kev[64];
     int want = maxevents - total;
     if (want > 64) want = 64;
-    int n = kevent(epfd, NULL, 0, kev, want, total ? &zero : timeout);
+    struct timespec slice = {0, 10000000}, *tp;
+    if (sfd_any()) {
+      sfd_prime_all();
+      if (has) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+        if (n >= deadline) {
+          tp = &zero;
+        } else {
+          uint64_t rem = deadline - n;
+          slice.tv_sec = (time_t)(rem / 1000000000ull);
+          slice.tv_nsec = (long)(rem % 1000000000ull);
+          tp = &slice;
+        }
+      } else {
+        tp = &slice;
+      }
+    } else {
+      tp = total ? &zero : (struct timespec *)timeout;
+    }
+    int n = kevent(epfd, NULL, 0, kev, want, tp);
     if (n < 0) return total ? total : RET(-1);
+    if (n == 0) {
+      int more = 0;
+      if (sfd_any()) {
+        if (!has) {
+          more = 1;
+        } else {
+          struct timespec now;
+          clock_gettime(CLOCK_MONOTONIC, &now);
+          more = (uint64_t)now.tv_sec * 1000000000ull +
+                     (uint64_t)now.tv_nsec <
+                 deadline;
+        }
+      }
+      if (more) continue;
+      return total;
+    }
     for (int i = 0; i < n; i++) {
       uint32_t ev = 0;
       if (kev[i].filter == EVFILT_READ) ev |= EOM_EPOLLIN;
@@ -5574,6 +5865,7 @@ long hook_close_fd(int fd) {
   pidfd_close(fd);
   inotify_close(fd);
   peek_close(fd);
+  sfd_close(fd);
   aio_ctx_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
@@ -5672,6 +5964,7 @@ long hook_dup(int fd) {
   long d = eventfd_duplicate(fd,r);
   timerfd_duplicate(fd,d);
   inotify_duplicate(fd,d);
+  sfd_duplicate(fd,d);
   return d;
 }
 long hook_dup3(int oldfd, int newfd, int flags) {
@@ -5685,6 +5978,7 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   long d = eventfd_duplicate(oldfd,r);
   timerfd_duplicate(oldfd,d);
   inotify_duplicate(oldfd,d);
+  sfd_duplicate(oldfd,d);
   return d;
 }
 long hook_dup2(int oldfd, int newfd) {
@@ -5698,6 +5992,7 @@ long hook_dup2(int oldfd, int newfd) {
   long d = eventfd_duplicate(oldfd,r);
   timerfd_duplicate(oldfd,d);
   inotify_duplicate(oldfd,d);
+  sfd_duplicate(oldfd,d);
   return d;
 }
 long hook_fcntl_cmd(int fd,int cmd,long arg){
@@ -5715,6 +6010,7 @@ long hook_fcntl_cmd(int fd,int cmd,long arg){
     long d = eventfd_duplicate(fd,rc);
     timerfd_duplicate(fd,d);
   inotify_duplicate(fd,d);
+  sfd_duplicate(fd,d);
     return d;
   }
   return rc;
@@ -7057,6 +7353,64 @@ long hook_mq_notify(int mqd, const void *sevp) {
   flock(mqd, LOCK_UN);
   return 0;
 }
+/* rt_sigtimedwait: o Darwin so tem sigwait (sem timeout nem siginfo), entao
+ * consultamos sigpending e usamos sigwait quando o sinal esta pendente. O
+ * convidado ja bloqueou o conjunto via rt_sigprocmask. */
+long hook_rt_sigtimedwait(const uint64_t *set, void *info,
+                          const struct timespec *timeout,
+                          size_t sigsetsize) {
+  if (!set) return fail(14);
+  if (sigsetsize != 8) return fail(22);
+  uint32_t m = linux_sigset_to_mac(set);
+  sigset_t ms;
+  sigemptyset(&ms);
+  for (int s = 1; s <= 31; s++)
+    if (m & (1u << (s - 1)))
+      sigaddset(&ms, s);
+  uint64_t deadline = 0;
+  int has_deadline = 0;
+  if (timeout) {
+    if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+        timeout->tv_nsec >= 1000000000L)
+      return fail(22);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
+               (uint64_t)timeout->tv_sec * 1000000000ull +
+               (uint64_t)timeout->tv_nsec;
+    has_deadline = 1;
+  }
+  for (;;) {
+    sigset_t pending;
+    sigpending(&pending);
+    int ready = 0;
+    for (int s = 1; s <= 31 && !ready; s++)
+      if (sigismember(&ms, s) && sigismember(&pending, s))
+        ready = 1;
+    if (ready) {
+      int sig = 0;
+      if (sigwait(&ms, &sig) == 0) {
+        if (info) {
+          linux_siginfo_t *li = info;
+          memset(li, 0, sizeof(*li));
+          li->si_signo = mac_to_lin_sig(sig);
+          li->si_code = 0; /* SI_USER */
+          li->si_pid = getpid();
+          li->si_uid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
+        }
+        return mac_to_lin_sig(sig);
+      }
+    }
+    if (has_deadline) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+      if (n >= deadline) return fail(11); /* EAGAIN */
+    }
+    usleep(1000);
+  }
+}
+
 long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr) {
   if (mq_lock(mqd, NULL, 0) < 0) return RET(-1);
   eom_mq_hdr_t h;
@@ -7222,29 +7576,7 @@ long hook_readahead(int fd, int64_t offset, size_t count) {
 long hook_fdatasync(int fd) { return RET(fsync(fd)); }
 
 /* ------------------- stat translation ------------------- */
-/* musl aarch64 (arch/generic/bits/stat.h): uid_t/gid_t têm 4 bytes */
-struct linux_stat {
-  unsigned long st_dev;     /*  0 */
-  unsigned long st_ino;     /*  8 */
-  unsigned int st_mode;     /* 16 */
-  unsigned int st_nlink;    /* 20 */
-  unsigned int st_uid;      /* 24 */
-  unsigned int st_gid;      /* 28 */
-  unsigned long st_rdev;    /* 32 */
-  unsigned long __pad;      /* 40 */
-  long st_size;             /* 48 */
-  int st_blksize;           /* 56 */
-  int __pad2;               /* 60 */
-  long st_blocks;           /* 64 */
-  long atime;               /* 72 */
-  unsigned long atime_nsec; /* 80 */
-  long mtime;               /* 88 */
-  unsigned long mtime_nsec; /* 96 */
-  long ctime;               /*104 */
-  unsigned long ctime_nsec; /*112 */
-  unsigned int reserved[2]; /*120 */
-};
-
+#include "elf/libc_stat_abi.h"
 static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   memset(ls, 0, sizeof(*ls));
   ls->st_dev = (unsigned long)ms->st_dev;
@@ -7269,6 +7601,20 @@ static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   ls->ctime_nsec = (unsigned long)ms->st_ctimespec.tv_nsec;
 }
 
+/* fill_linux_stat produz o layout canonico AArch64; a musl x86-64 usa
+ * outro layout (nlink antes de mode), entao converte na saida. */
+static void fill_guest_stat(void *out, const struct stat *ms) {
+  struct linux_stat ls;
+  fill_linux_stat(&ls, ms);
+  eom_stat_copy(out, &ls,
+#if defined(__x86_64__)
+                1
+#else
+                0
+#endif
+  );
+}
+
 long hook_fstat(int fd, struct linux_stat *buf) {
   if (!buf) return fail(14);
   if (fd >= LFS_FD_BASE) {
@@ -7281,7 +7627,7 @@ long hook_fstat(int fd, struct linux_stat *buf) {
     fprintf(stderr, "[DBG] fstat(%d) size=%lld -> %p\n", fd,
             (long long)st.st_size, buf);
   if (r < 0) return r;
-  fill_linux_stat(buf, &st);
+  fill_guest_stat(buf, &st);
   return 0;
 }
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
@@ -7291,13 +7637,13 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
   if (path && !strcmp(path, "/dev/null")) {
     struct stat st;
     if (stat("/dev/null", &st)) return RET(-1);
-    fill_linux_stat(buf, &st);
+    fill_guest_stat(buf, &st);
     return 0;
   }
   if (path && (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx"))) {
     struct stat st;
     if (stat("/dev/ptmx", &st)) return RET(-1);
-    fill_linux_stat(buf, &st);
+    fill_guest_stat(buf, &st);
     return 0;
   }
   if (path && !strncmp(path, "/dev/pts/", 9)) {
@@ -7305,7 +7651,7 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
     if (slave) {
       struct stat st;
       if (stat(slave, &st)) return RET(-1);
-      fill_linux_stat(buf, &st);
+      fill_guest_stat(buf, &st);
       return 0;
     }
   }
@@ -7315,14 +7661,21 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
   if (path && !strcmp(path, "/dev/full") &&
       !(g_chroot_dir && g_chroot_dir[0]) && !(flags & 0x100)) {
     /* stat sintetico de /dev/full (major 1, minor 7) */
-    struct linux_stat *ls = buf;
-    memset(ls, 0, sizeof(*ls));
-    ls->st_dev = 0x107;
-    ls->st_ino = 7;
-    ls->st_mode = (0020000 | 0666); /* S_IFCHR | 0666 */
-    ls->st_nlink = 1;
-    ls->st_rdev = 0x107;
-    ls->st_blksize = 4096;
+    struct linux_stat ls;
+    memset(&ls, 0, sizeof(ls));
+    ls.st_dev = 0x107;
+    ls.st_ino = 7;
+    ls.st_mode = (0020000 | 0666); /* S_IFCHR | 0666 */
+    ls.st_nlink = 1;
+    ls.st_rdev = 0x107;
+    ls.st_blksize = 4096;
+    eom_stat_copy(buf, &ls,
+#if defined(__x86_64__)
+                  1
+#else
+                  0
+#endif
+    );
     return 0;
   }
   char mapped[EOM_PATH_CAP];
@@ -7355,7 +7708,7 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
       struct stat st;
       long r = RET(fstatat(mac_dirfd(dirfd), path, &st, 0));
       if (r < 0) return r;
-      fill_linux_stat(buf, &st);
+      fill_guest_stat(buf, &st);
       return 0;
     }
   }
@@ -7379,7 +7732,7 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
     fprintf(stderr, "\n");
   }
   if (r < 0) return r;
-  fill_linux_stat(buf, &st);
+  fill_guest_stat(buf, &st);
   if (elf_debug()) {
     fprintf(stderr, "[DBG] filled st_size=%ld words:",
             ((struct linux_stat *)buf)->st_size);

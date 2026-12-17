@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -12,8 +13,10 @@ typedef struct waiter {
   uint64_t magic_head;
   uint32_t *addr;
   uint32_t mask;
+  unsigned tid_hint;
   int woken;
   int interrupted;
+  unsigned seq;
   pthread_cond_t cond;
   struct waiter *next;
   uint64_t magic_tail;
@@ -36,6 +39,7 @@ static __thread waiter_t *current_waiter;
  * belongs to the waiter, not to a hash bucket shared by unrelated addresses. */
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static waiter_t *waiters;
+static unsigned next_waiter_seq;
 /* A guest signal handler runs on the interrupted host thread and may call
  * futex itself (fish's SIGCHLD handler posts to a condvar). queue_depth is
  * non-zero while this thread holds queue_lock: a reentrant WAIT must not
@@ -166,6 +170,9 @@ static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
               (void *)w, (void *)w->addr, w->mask, w->woken);
     if (!w->woken && w->addr == addr && (w->mask & mask)) {
       w->woken = 1;
+      if (getenv("EOM_FUTEX_DEBUG"))
+        fprintf(stderr, "[FW] wake addr=%p -> seq=%u tid=%u\n", (void *)addr,
+                w->seq, w->tid_hint);
       pthread_cond_signal(&w->cond);
       n++;
     }
@@ -227,7 +234,12 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     } else {
       w.next = waiters;
       waiters = &w;
+      w.seq = ++next_waiter_seq;
+      w.tid_hint = (unsigned)getpid();
       current_waiter = &w;
+      if (getenv("EOM_FUTEX_DEBUG"))
+        fprintf(stderr, "[FW] wait seq=%u addr=%p val=%u\n", w.seq, (void *)uaddr,
+                val);
       int rechecked = 0;
       while (!w.woken) {
         if (w.interrupted) {
@@ -262,6 +274,9 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         }
       }
       current_waiter = NULL;
+      if (getenv("EOM_FUTEX_DEBUG"))
+        fprintf(stderr, "[FW] done seq=%u r=%d woken=%d intr=%d\n", w.seq, r,
+                w.woken, w.interrupted);
       waiter_t **p = &waiters;
       while (*p != &w)
         p = &(*p)->next;

@@ -795,7 +795,7 @@ void *get_syscall_function(int nr) {
   case 46: return hook_ftruncate;
   case 58: /* vhangup */ return hook_syscall_enosys;
   case 60: /* quotactl */ return hook_syscall_enosys;
-  case 74: /* signalfd4 */ return hook_syscall_enosys;
+  case 74: return hook_signalfd4;
   case 75: return hook_vmsplice;
   case 76: return hook_splice;
   case 77: return hook_tee;
@@ -821,7 +821,7 @@ void *get_syscall_function(int nr) {
   case 122: return hook_noop;
   case 127: return hook_sched_rr_get_interval;
   case 128: /* restart_syscall */ return hook_syscall_enosys;
-  case 137: /* rt_sigtimedwait */ return hook_syscall_enosys;
+  case 137: return hook_rt_sigtimedwait;
   case 138: /* rt_sigqueueinfo */ return hook_syscall_enosys;
   case 162: return hook_noop;
   case 170: return hook_eperm;
