@@ -63,6 +63,69 @@ _start:
     svc #0
     cbnz x0, fail
 
+    // Guest fd flags must not expose the host's always-CLOEXEC flag.
+    add x0, x19, #16
+    mov x1, #0x800
+    mov x8, #59
+    svc #0
+    cbnz x0, fail
+    ldp w21, w22, [x19, #16]
+    mov w0, w21
+    mov x1, #1
+    mov x8, #25
+    svc #0
+    cbnz x0, fail
+    mov w0, w21
+    mov x1, #2
+    mov x2, #1
+    mov x8, #25
+    svc #0
+    cbnz x0, fail
+    mov w0, w21
+    mov x1, #1
+    mov x8, #25
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    // writev/readv with checked guest pointers.
+    mov x9, #1
+    stp x19, x9, [x19, #32]
+    mov w0, w22
+    add x1, x19, #32
+    mov x2, #1
+    mov x8, #66
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    add x10, x19, #2
+    mov x9, #1
+    stp x10, x9, [x19, #32]
+    mov w0, w21
+    add x1, x19, #32
+    mov x2, #1
+    mov x8, #65
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    ldrb w20, [x19, #2]
+    cmp w20, #65
+    b.ne fail
+    mov w0, w21
+    mov x1, #0
+    mov x2, #0
+    mov x8, #62
+    svc #0
+    cmn x0, #29
+    b.ne fail
+    mov w0, w21
+    mov x8, #57
+    svc #0
+    cbnz x0, fail
+    mov w0, w22
+    mov x8, #57
+    svc #0
+    cbnz x0, fail
+
     // Read-only mapping must be readable by write().
     mov x0, x19
     mov x1, #4096
