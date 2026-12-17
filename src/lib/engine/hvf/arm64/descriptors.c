@@ -38,6 +38,14 @@ static int slot(const struct hvf_descriptors *d, int after)
         if (d->host[i] < 0) return i;
     return err(EMFILE);
 }
+int hvf_fd_adopt(struct hvf_descriptors *d, int host)
+{
+    if (host < 0) return err(EBADF);
+    int n = slot(d, 0);
+    if (n < 0) return -1;
+    d->host[n] = host;
+    return n;
+}
 int hvf_fd_dup(struct hvf_descriptors *d, unsigned long long fd)
 {
     int old = hvf_fd_get(d, fd);

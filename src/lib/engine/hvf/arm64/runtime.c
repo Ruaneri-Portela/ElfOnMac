@@ -4,6 +4,7 @@
 #include "memory.h"
 #include "image.h"
 #include "descriptors.h"
+#include "filesystem.h"
 #include "elfonmac.h"
 #include <time.h>
 #include "elf.h"
@@ -37,6 +38,7 @@
 struct guest {
     struct hvf_memory memory;
     struct hvf_descriptors descriptors;
+    int root;
     uint64_t entry, phdr, phnum, sp;
 };
 
@@ -136,6 +138,87 @@ static int64_t guest_io(struct guest *g, uint64_t fd, uint64_t a, uint64_t n,
     return host_result(writing ? write(host, p, (size_t)n) : read(host, p, (size_t)n));
 }
 
+static int64_t guest_path(struct guest *g, uint64_t a, char path[HVF_PATH_MAX])
+{
+    for (size_t i = 0; i < HVF_PATH_MAX; i++) {
+        if (a >= RAM || i >= RAM - a ||
+            !hvf_access(&g->memory, a + i, 1, HVF_PAGE_R)) return -14;
+        path[i] = (char)g->memory.ram[a + i];
+        if (!path[i]) return 0;
+    }
+    return -36;
+}
+
+static int64_t guest_open(struct guest *g, uint64_t dirfd, uint64_t a, uint64_t flags)
+{
+    char path[HVF_PATH_MAX];
+    int64_t r = guest_path(g, a, path);
+    if (r < 0) return r;
+    /* CWD is the configured root for now. Directory-relative openat
+     * needs directory provenance and is deliberately not forwarded. */
+    if (path[0] != '/' && (int32_t)dirfd != -100) return -9;
+    int fd = hvf_fs_open(g->root, path, flags);
+    if (fd < 0) return host_result(-1);
+    int guest = hvf_fd_adopt(&g->descriptors, fd);
+    if (guest < 0) {
+        int64_t e = host_result(-1);
+        close(fd);
+        return e;
+    }
+    return guest;
+}
+
+static int64_t guest_pread(struct guest *g, uint64_t fd, uint64_t a,
+                           uint64_t n, uint64_t off)
+{
+    int host = hvf_fd_get(&g->descriptors, fd);
+    if (host < 0) return host_result(-1);
+    if (off > INT64_MAX) return -22;
+    if (!hvf_access(&g->memory, a, n, HVF_PAGE_W)) return -14;
+    return host_result(pread(host, n ? g->memory.ram + a : g->memory.ram,
+                            (size_t)n, (off_t)off));
+}
+
+static int64_t guest_seek(struct guest *g, uint64_t fd, uint64_t off, uint64_t whence)
+{
+    int host = hvf_fd_get(&g->descriptors, fd);
+    if (host < 0) return host_result(-1);
+    if (whence > 2) return -22;
+    return host_result(lseek(host, (off_t)(int64_t)off, (int)whence));
+}
+
+/* Linux generic ELF64 stat wire layout; do not copy Darwin struct stat. */
+struct hvf_stat_wire {
+    uint64_t dev, ino;
+    uint32_t mode, nlink, uid, gid;
+    uint64_t rdev, pad;
+    int64_t size;
+    int32_t blksize, pad2;
+    int64_t blocks, atime, atime_nsec, mtime, mtime_nsec, ctime, ctime_nsec;
+    uint32_t reserved[2];
+};
+_Static_assert(sizeof(struct hvf_stat_wire) == 128, "Linux AArch64 stat");
+
+static int64_t guest_fstat(struct guest *g, uint64_t fd, uint64_t a)
+{
+    int host = hvf_fd_get(&g->descriptors, fd);
+    if (host < 0) return host_result(-1);
+    if (!hvf_access(&g->memory, a, sizeof(struct hvf_stat_wire), HVF_PAGE_W))
+        return -14;
+    struct stat st;
+    if (fstat(host, &st)) return host_result(-1);
+    struct hvf_stat_wire v = {0};
+    v.dev = st.st_dev; v.ino = st.st_ino; v.mode = st.st_mode;
+    v.nlink = st.st_nlink; v.uid = st.st_uid; v.gid = st.st_gid;
+    v.rdev = st.st_rdev; v.size = st.st_size; v.blksize = st.st_blksize;
+    v.blocks = st.st_blocks;
+    v.atime = st.st_atimespec.tv_sec; v.atime_nsec = st.st_atimespec.tv_nsec;
+    v.mtime = st.st_mtimespec.tv_sec; v.mtime_nsec = st.st_mtimespec.tv_nsec;
+    v.ctime = st.st_ctimespec.tv_sec; v.ctime_nsec = st.st_ctimespec.tv_nsec;
+    memcpy(g->memory.ram + a, &v, sizeof(v));
+    return 0;
+}
+
 static int64_t guest_pipe(struct guest *g, uint64_t a, uint64_t flags)
 {
     if (!hvf_access(&g->memory, a, 2 * sizeof(int32_t), HVF_PAGE_W)) return -14;
@@ -180,8 +263,16 @@ int eom_hvf_run(int argc, const char **argv)
     struct guest *g = calloc(1, sizeof(*g));
     if (!g) return 1;
     hvf_fd_init(&g->descriptors);
+    g->root = -1;
+    const char *root = getenv("EOM_HVF_ROOT");
+    if (root && *root) {
+        g->root = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (g->root < 0) {
+            perror("EOM_HVF_ROOT"); hvf_fd_destroy(&g->descriptors); free(g); return 1;
+        }
+    }
     g->memory.ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (g->memory.ram == MAP_FAILED) { perror("mmap"); hvf_fd_destroy(&g->descriptors); free(g); return 1; }
+    if (g->memory.ram == MAP_FAILED) { perror("mmap"); if (g->root >= 0) close(g->root); hvf_fd_destroy(&g->descriptors); free(g); return 1; }
     int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0;
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *info = NULL;
@@ -243,6 +334,10 @@ int eom_hvf_run(int argc, const char **argv)
         switch (nr) {
         case 23: result = host_result(hvf_fd_dup(&g->descriptors, a0)); break;
         case 24: result = host_result(hvf_fd_dup3(&g->descriptors, a0, a1, a2)); break;
+        case 56: result = guest_open(g, a0, a1, a2); break;
+        case 62: result = guest_seek(g, a0, a1, a2); break;
+        case 67: result = guest_pread(g, a0, a1, a2, a3); break;
+        case 80: result = guest_fstat(g, a0, a1); break;
         case 57: result = host_result(hvf_fd_close(&g->descriptors, a0)); break;
         case 59: result = guest_pipe(g, a0, a1); break;
         case 63: result = guest_io(g, a0, a1, a2, 0); break;
@@ -267,6 +362,7 @@ cleanup:
     if (mapped) hv_vm_unmap(0, RAM);
     if (vm) hv_vm_destroy();
     munmap(g->memory.ram, RAM);
+    if (g->root >= 0) close(g->root);
     hvf_fd_destroy(&g->descriptors);
     free(g);
     return rc;
