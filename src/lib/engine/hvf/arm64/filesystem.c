@@ -23,13 +23,22 @@ int hvf_fs_open(int root, const char *path, uint64_t flags)
     if (n == HVF_PATH_MAX) return err(ENAMETOOLONG);
     char buf[HVF_PATH_MAX];
     memcpy(buf, path, n + 1);
-    int current = fcntl(root, F_DUPFD_CLOEXEC, 3);
+    /* A new open description avoids changing root or another guest
+     * descriptor's status flags when opening "/" or ".". */
+    int current = openat(root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC |
+                         (flags & 0x800 ? O_NONBLOCK : 0));
     if (current < 0) return -1;
     char *p = buf;
     int trailing = buf[n - 1] == '/';
     for (;;) {
         while (*p == '/') p++;
         if (!*p) {
+            int status = fcntl(current, F_GETFL);
+            if (status < 0 ||
+                fcntl(current, F_SETFL, (status & ~O_NONBLOCK) |
+                      (flags & 0x800 ? O_NONBLOCK : 0)) < 0) {
+                int saved = errno; close(current); return err(saved);
+            }
             return current; /* root or final directory */
         }
         char *component = p;

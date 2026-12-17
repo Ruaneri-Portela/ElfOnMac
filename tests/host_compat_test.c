@@ -65,6 +65,16 @@ int main(void) {
   assert(eom_poll_milliseconds(1000000) == 1);
   assert(eom_poll_milliseconds(1000001) == 2);
   assert(eom_poll_milliseconds(UINT64_MAX) == INT_MAX);
-  puts("host pipe, descriptor, message flag and deadline tests passed");
+  assert(eom_host_memfd(NULL, 0) == -1 && errno == EFAULT);
+  assert(eom_host_memfd("unsupported", 2) == -1 && errno == EINVAL);
+  int mem = eom_host_memfd("test", 1);
+  assert(mem >= 0 && (fcntl(mem, F_GETFD) & FD_CLOEXEC));
+  assert(write(mem, "M", 1) == 1 && lseek(mem, 0, SEEK_SET) == 0);
+  assert(read(mem, &c, 1) == 1 && c == 'M');
+  close(mem);
+  mem = eom_host_memfd("test", 0);
+  assert(mem >= 0 && !(fcntl(mem, F_GETFD) & FD_CLOEXEC));
+  close(mem);
+  puts("host pipe, descriptor, message flag, deadline and memfd tests passed");
   return 0;
 }

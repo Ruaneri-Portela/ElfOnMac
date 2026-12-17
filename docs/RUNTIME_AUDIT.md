@@ -33,3 +33,7 @@ No VM, CPU translation or security containment is provided. Run only trusted gue
 - Add portable tests for invalid timespecs, overflow and rounding. Native event-loop and shell regression results are still pending.
 
 A freestanding dual-architecture ELF fixture now exercises real signalfd, pselect6, ppoll, pipe and epoll syscalls in native CI. This is a regression gate, not a passing result until the workflow executes.
+
+## Follow-up on main
+
+Both audit PRs were merged, preserving the concurrent HVF PT_INTERP bootstrap. The native memfd fallback now validates names/flags and honors CLOEXEC; sealing and hugetlb remain unsupported. fallocate mode 0 no longer shrinks existing files and other modes return EOPNOTSUPP; physical allocation remains unimplemented. epoll_create1 validates flags. HVF adds virtual-descriptor ppoll without signal masks, and corrects rooted directory status flags. Portable and hardware fixtures cover the new paths; native validation remains pending.

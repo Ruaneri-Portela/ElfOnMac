@@ -33,3 +33,7 @@ Não oferece VM, tradução de CPU nem isolamento de segurança. Use apenas gues
 - Testes portáveis de timespec inválido, overflow e arredondamento. Resultados nativos de event loop e shell continuam pendentes.
 
 Uma fixture ELF freestanding nas duas arquiteturas testa syscalls reais signalfd, pselect6, ppoll, pipe e epoll no CI nativo. É uma barreira de regressão, não um resultado aprovado antes de executar o workflow.
+
+## Continuação na main
+
+Os dois PRs foram mesclados preservando o bootstrap PT_INTERP do HVF. O fallback nativo memfd valida nomes/flags e respeita CLOEXEC; sealing e hugetlb seguem não suportados. fallocate modo 0 não reduz arquivos existentes e outros modos retornam EOPNOTSUPP; reserva física segue pendente. epoll_create1 valida flags. HVF ganha ppoll de descritores virtuais sem máscaras de sinais e corrige flags de diretórios no rootfs. Fixtures portáveis e de hardware cobrem os caminhos; validação nativa permanece pendente.

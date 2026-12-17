@@ -23,4 +23,7 @@ int eom_deadline_start(const struct timespec *timeout, uint64_t *deadline);
 int eom_deadline_remaining(uint64_t deadline, uint64_t *remaining);
 int eom_poll_milliseconds(uint64_t ns);
 
+/* Unlinked temporary-file approximation for Linux memfd_create.
+ * Only MFD_CLOEXEC is supported; sealing/hugetlb are not emulated. */
+int eom_host_memfd(const char *name, unsigned flags);
 #endif

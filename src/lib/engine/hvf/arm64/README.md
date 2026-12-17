@@ -27,3 +27,5 @@ Set `EOM_HVF_ROOT=/path/to/rootfs` to enable the initial read-only filesystem ad
 This is interpreter bootstrap support, not verified glibc/musl compatibility. The restricted filesystem rejects symlinks, and shared-library mmap, full RELRO and process initialization remain incomplete. Heap placement after both images is an experimental simplification.
 
 Guest FD_CLOEXEC is tracked independently from host close-on-exec, including rooted openat. F_DUPFD and F_DUPFD_CLOEXEC allocate guest slots; F_GETFL/F_SETFL reuse common translation. Vectored I/O validates guest ranges. lseek supports SEEK_SET/CUR/END only. Hardware validation remains pending.
+
+The limited HVF ppoll implementation uses virtual descriptors and monotonic deadlines. It handles negative fd entries, POLLNVAL for invalid descriptors, and common readiness bits; guest signal masks and POLLRDHUP are not implemented. Root directory opens now use independent open descriptions and respect nonblocking flags.

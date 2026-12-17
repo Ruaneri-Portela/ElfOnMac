@@ -30,6 +30,13 @@ int main(void)
     assert(hvf_fs_open(root, "/dir/test", 1) == -1);
     assert(hvf_fs_open(-1, "/dir/test", 0) == -1);
     assert(hvf_fs_open(root, "/dir/test", 0x4000) == -1);
+    fd = hvf_fs_open(root, "/", 0x800);
+    assert(fd >= 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK));
+    assert(!(fcntl(root, F_GETFL) & O_NONBLOCK));
+    close(fd);
+    fd = hvf_fs_open(root, "/dir/.", 0);
+    assert(fd >= 0 && !(fcntl(fd, F_GETFL) & O_NONBLOCK));
+    close(fd);
     fd = hvf_fs_open(root, "/dir/", 0x4000);
     assert(fd >= 0); close(fd);
     assert(unlinkat(root, "link", 0) == 0);
