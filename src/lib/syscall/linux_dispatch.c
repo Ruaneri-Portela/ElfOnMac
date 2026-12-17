@@ -4450,7 +4450,7 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
     for (size_t i = 0; i < m->msg_iovlen && n < sizeof(tmp); i++) {
       const struct iovec *iv = &((const struct iovec *)m->msg_iov)[i];
       size_t c = iv->iov_len;
-      if (n + c > sizeof(tmp)) c = sizeof(tmp) - n;
+      if (c > sizeof(tmp) - n) c = sizeof(tmp) - n;
       memcpy(tmp + n, iv->iov_base, c);
       n += c;
     }
@@ -6204,6 +6204,8 @@ long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
   if (fd == eom_session_fd()) return fail(9);
+  if (iovcnt < 0 || iovcnt > 1024) return fail(22);
+  if (iovcnt && !iov) return fail(14);
   ssize_t pk = iovcnt > 0 ? peek_take(fd, iov[0].iov_base, iov[0].iov_len) : -2;
   if (pk >= 0) {
     size_t total = (size_t)pk;
@@ -6221,6 +6223,8 @@ static int g_writev_dbg;
 long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (fd == eom_session_fd()) return fail(9);
+  if (iovcnt < 0 || iovcnt > 1024) return fail(22);
+  if (iovcnt && !iov) return fail(14);
   if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
