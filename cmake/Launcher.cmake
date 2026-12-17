@@ -137,7 +137,8 @@ if(EOM_ENABLE_HVF AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
   endif()
   target_sources(ElfOnMacCore PRIVATE src/lib/engine/hvf/arm64/runtime.c
     src/lib/engine/hvf/arm64/memory.c
-    src/lib/engine/hvf/arm64/descriptors.c)
+    src/lib/engine/hvf/arm64/descriptors.c
+    src/lib/engine/hvf/arm64/image.c)
   target_compile_definitions(ElfOnMac PRIVATE EOM_ENABLE_HVF=1)
   target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(ElfOnMacCore PRIVATE ${EOM_HYPERVISOR_FRAMEWORK})

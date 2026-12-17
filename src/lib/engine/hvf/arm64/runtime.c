@@ -2,6 +2,7 @@
  * No guest instruction rewriting. Not yet a general Linux ABI backend. */
 #include "runtime.h"
 #include "memory.h"
+#include "image.h"
 #include "descriptors.h"
 #include "elfonmac.h"
 #include <time.h>
@@ -39,79 +40,18 @@ struct guest {
     uint64_t entry, phdr, phnum, sp;
 };
 
-static int range(uint64_t a, uint64_t n, uint64_t limit)
-{
-    return a <= limit && n <= limit - a;
-}
-
-static int read_exact(int fd, void *out, size_t n, uint64_t offset)
-{
-    unsigned char *p = out;
-    while (n) {
-        ssize_t r = pread(fd, p, n, (off_t)offset);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return -1;
-        p += r;
-        n -= (size_t)r;
-        offset += (uint64_t)r;
-    }
-    return 0;
-}
-
 static int load_elf(struct guest *g, const char *path)
 {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) { perror(path); return -1; }
-    struct stat st;
-    Elf64_Ehdr eh;
-    int rc = -1;
-    if (fstat(fd, &st) || st.st_size < (off_t)sizeof(eh) ||
-        read_exact(fd, &eh, sizeof(eh), 0)) goto done;
-    uint64_t size = (uint64_t)st.st_size;
-    if (memcmp(eh.e_ident, "\177ELF", 4) || eh.e_ident[4] != 2 ||
-        eh.e_ident[5] != 1 || eh.e_ident[6] != 1 || eh.e_version != 1 ||
-        eh.e_machine != EM_AARCH64 || eh.e_type != ET_EXEC ||
-        eh.e_ehsize != sizeof(eh) || eh.e_phentsize != sizeof(Elf64_Phdr) ||
-        !eh.e_phnum || eh.e_phnum > 1024 ||
-        !range(eh.e_phoff, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr), size))
-        goto done;
-    uint64_t image_end = USER_BASE;
-    uint64_t phsize = (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr);
-    for (unsigned i = 0; i < eh.e_phnum; i++) {
-        Elf64_Phdr ph;
-        if (read_exact(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph))) goto done;
-        if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC) goto done;
-        if (ph.p_type != PT_LOAD || !ph.p_memsz) continue;
-        if (ph.p_filesz > ph.p_memsz || ph.p_vaddr < USER_BASE ||
-            !range(ph.p_vaddr, ph.p_memsz, STACK_BASE - PAGE) ||
-            !range(ph.p_offset, ph.p_filesz, size) ||
-            (ph.p_vaddr & (PAGE - 1)) != (ph.p_offset & (PAGE - 1)))
-            goto done;
-        if (ph.p_vaddr + ph.p_memsz > image_end) image_end = ph.p_vaddr + ph.p_memsz;
-        unsigned char f = (unsigned char)(ph.p_flags & 7);
-        if (!(f & PF_R) || ((f & PF_W) && (f & PF_X))) goto done;
-        for (uint64_t p = ph.p_vaddr / PAGE;
-             p <= (ph.p_vaddr + ph.p_memsz - 1) / PAGE; p++) {
-            /* Reject overlapping pages rather than accidentally merging W+X. */
-            if (g->memory.flags[p]) goto done;
-            g->memory.flags[p] = f;
-        }
-        if (read_exact(fd, g->memory.ram + ph.p_vaddr, (size_t)ph.p_filesz, ph.p_offset))
-            goto done;
-        if (eh.e_phoff >= ph.p_offset &&
-            range(eh.e_phoff - ph.p_offset, phsize, ph.p_filesz))
-            g->phdr = ph.p_vaddr + eh.e_phoff - ph.p_offset;
+    struct hvf_image image;
+    if (hvf_image_load(&g->memory, path, &image)) {
+        fprintf(stderr, "hvf: unsupported or malformed static ARM64 ELF\n");
+        return -1;
     }
-    if (eh.e_entry >= RAM || (eh.e_entry & 3) ||
-        !(g->memory.flags[eh.e_entry / PAGE] & PF_X)) goto done;
-    g->entry = eh.e_entry;
-    g->phnum = eh.e_phnum;
-    hvf_memory_init(&g->memory, image_end);
-    rc = 0;
-done:
-    close(fd);
-    if (rc) fprintf(stderr, "hvf: unsupported or malformed static ARM64 ELF\n");
-    return rc;
+    g->entry = image.entry;
+    g->phdr = image.phdr;
+    g->phnum = image.phnum;
+    hvf_memory_init(&g->memory, image.end);
+    return 0;
 }
 
 static int build_stack(struct guest *g, int argc, const char **argv)

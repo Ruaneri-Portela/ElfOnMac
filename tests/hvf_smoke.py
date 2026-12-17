@@ -9,11 +9,11 @@ import tempfile
 BASE = 0x400000
 OFFSET = 0x1000
 
-def elf(code):
+def elf(code, pie=False):
     ident = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
-    eh = struct.pack("<16sHHIQQQIHHHHHH", ident, 2, 183, 1,
-                     BASE + OFFSET, 64, 0, 0, 64, 56, 1, 0, 0, 0)
-    ph = struct.pack("<IIQQQQQQ", 1, 5, 0, BASE, BASE,
+    eh = struct.pack("<16sHHIQQQIHHHHHH", ident, 3 if pie else 2, 183, 1,
+                     OFFSET if pie else BASE + OFFSET, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    ph = struct.pack("<IIQQQQQQ", 1, 5, 0, 0 if pie else BASE, 0 if pie else BASE,
                      OFFSET + len(code), OFFSET + len(code), 4096)
     return (eh + ph).ljust(OFFSET, b"\0") + code
 
@@ -23,6 +23,9 @@ exe = str(pathlib.Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory() as tmp:
     guest = pathlib.Path(tmp) / "guest.elf"
     guest.write_bytes(elf(code))
+    p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
+    assert p.returncode == 42 and not p.stderr, (p.returncode, p.stdout, p.stderr)
+    guest.write_bytes(elf(code, pie=True))
     p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
     assert p.returncode == 42 and not p.stderr, (p.returncode, p.stdout, p.stderr)
     guest.write_bytes(b"\x7fELF")
