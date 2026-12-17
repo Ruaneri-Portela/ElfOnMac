@@ -346,7 +346,7 @@ static int guest_getifaddrs(void **result_ptr) {
   if(!result_ptr){guest_errno=22;return -1;}
   *result_ptr=NULL;
   struct ifaddrs *host=NULL;
-  if(getifaddrs(&host)){guest_errno=errno;return -1;}
+  if(getifaddrs(&host)){guest_errno=to_linux_errno(errno);return -1;}
   guest_ifaddrs *head=NULL,**tail=&head;
   for(struct ifaddrs *src=host;src;src=src->ifa_next) {
     guest_ifaddrs *dst=eom_stub_calloc(1,sizeof(*dst));
@@ -389,7 +389,7 @@ static void guest_if_nameindex_destroy(guest_if_nameindex *root,size_t count) {
 static guest_if_nameindex *guest_if_nameindex_get(void) {
   LIBC_HOST_TLS_GUARD;
   struct if_nameindex *host=if_nameindex();
-  if(!host){guest_errno=errno;return NULL;}
+  if(!host){guest_errno=to_linux_errno(errno);return NULL;}
   size_t count=0;
   while(host[count].if_index&&host[count].if_name)count++;
   if(count>SIZE_MAX/sizeof(guest_if_nameindex)-1) {
@@ -1128,8 +1128,8 @@ static void *guest_memrchr(const void *memory,int byte,size_t length) {
   while(length)if(p[--length]==(unsigned char)byte)return (void *)(p+length);
   return NULL;
 }
-static int guest_faccessat(int dirfd,const char *path,int mode) {
-  return (int)result(hook_faccessat(dirfd,path,mode,0));
+static int guest_faccessat(int dirfd,const char *path,int mode,int flags) {
+  return (int)result(hook_faccessat(dirfd,path,mode,flags));
 }
 static int guest_cxa_atexit(void (*destructor)(void *),void *argument,
                             void *dso_handle) {
@@ -1341,7 +1341,7 @@ static long guest_sysconf(int name) {
   case 1: host_name=_SC_CHILD_MAX;break;
   case 2: host_name=_SC_CLK_TCK;break;
   case 4: host_name=_SC_OPEN_MAX;break;
-  case 30: host_name=_SC_PAGESIZE;break;
+  case 30: return (long)g_guest_page_size;
   case 69: host_name=_SC_GETGR_R_SIZE_MAX;break;
   case 70: host_name=_SC_GETPW_R_SIZE_MAX;break;
   case 83: host_name=_SC_NPROCESSORS_CONF;break;
@@ -1351,7 +1351,7 @@ static long guest_sysconf(int name) {
   }
   errno=0;
   long value=sysconf(host_name);
-  if(value<0&&errno)guest_errno=errno;
+  if(value<0&&errno)guest_errno=to_linux_errno(errno);
   return value;
 }
 /* Linux posix_spawn action/attribute objects are opaque glibc layouts and
@@ -1926,8 +1926,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_strchr: return (long)strchr((const char *)a,(int)b);
   case EOM_LC_strrchr: return (long)strrchr((const char *)a,(int)b);
   case EOM_LC_strdup: return alloc_result(eom_stub_strdup((const char *)a),1);
-  case EOM_LC_strtol: { errno=0; long v=strtol((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return v; }
-  case EOM_LC_strtoul: { errno=0; unsigned long v=strtoul((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return (long)v; }
+  case EOM_LC_strtol: { errno=0; long v=strtol((const char *)a,(char **)b,(int)c); if(errno) guest_errno=to_linux_errno(errno); return v; }
+  case EOM_LC_strtoul: { errno=0; unsigned long v=strtoul((const char *)a,(char **)b,(int)c); if(errno) guest_errno=to_linux_errno(errno); return (long)v; }
   case EOM_LC_atoi: return atoi((const char *)a);
   case EOM_LC_getenv: {
     const char *key=(const char *)a; size_t n=strlen(key);
@@ -2072,8 +2072,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_bcopy: memmove((void *)b,(const void *)a,(size_t)c);return 0;
   case EOM_LC_strtok: {static _Thread_local char *save;return (long)eom_strtok_r((char *)a,(const char *)b,&save);}
   case EOM_LC_strndup: {size_t n=strnlen((const char *)a,(size_t)b);if(n==SIZE_MAX){guest_errno=12;return 0;}char *p=eom_stub_malloc(n+1);if(!p)return alloc_result(NULL,1);memcpy(p,(const void *)a,n);p[n]=0;return (long)p;}
-  case EOM_LC_strtoll: {errno=0;long long v=strtoll((const char *)a,(char **)b,(int)c);if(errno)guest_errno=errno;return (long)v;}
-  case EOM_LC_strtoull: {errno=0;unsigned long long v=strtoull((const char *)a,(char **)b,(int)c);if(errno)guest_errno=errno;return (long)v;}
+  case EOM_LC_strtoll: {errno=0;long long v=strtoll((const char *)a,(char **)b,(int)c);if(errno)guest_errno=to_linux_errno(errno);return (long)v;}
+  case EOM_LC_strtoull: {errno=0;unsigned long long v=strtoull((const char *)a,(char **)b,(int)c);if(errno)guest_errno=to_linux_errno(errno);return (long)v;}
   case EOM_LC_atol: {return strtol((const char *)a,NULL,10);}
   case EOM_LC_atoll: {return (long)strtoll((const char *)a,NULL,10);}
   case EOM_LC_reallocarray: {if((size_t)b&&(size_t)c>SIZE_MAX/(size_t)b){guest_errno=12;return 0;}return alloc_result(eom_stub_realloc((void *)a,(size_t)b*(size_t)c),(size_t)b*(size_t)c);}

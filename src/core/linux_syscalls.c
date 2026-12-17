@@ -882,8 +882,27 @@ static int to_linux_errno(int e) {
   case EDQUOT: return 122;
   case ESTALE: return 116;
   case ENOSYS: return 38;
-  case ENOTSUP:
+  case ENOTSUP: return 95;
+#if EOPNOTSUPP != ENOTSUP
   case EOPNOTSUPP: return 95;
+#endif
+  case EDEADLK: return 35;
+  case ENOLCK: return 37;
+  case EOVERFLOW: return 75;
+  case EILSEQ: return 84;
+  case ECANCELED: return 125;
+  case EBADMSG: return 74;
+  case ENODATA: return 61;
+  case ENOSR: return 63;
+  case ENOSTR: return 60;
+  case ETIME: return 62;
+  case EPROTO: return 71;
+  case EIDRM: return 43;
+  case ENOMSG: return 42;
+  case EMULTIHOP: return 72;
+  case ENOLINK: return 67;
+  case ESOCKTNOSUPPORT: return 94;
+  case EPFNOSUPPORT: return 96;
   default: return e; /* 1..34 são iguais */
   }
 }
@@ -4043,6 +4062,7 @@ static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
 }
 
 long hook_fstat(int fd, struct linux_stat *buf) {
+  if (!buf) return fail(14);
   if (fd >= LFS_FD_BASE) {
     if (lfs_fstat(fd, (linux_stat_t *)buf) == 0) return 0;
     return fail(9); /* EBADF */
@@ -4052,12 +4072,13 @@ long hook_fstat(int fd, struct linux_stat *buf) {
   if (elf_debug())
     fprintf(stderr, "[DBG] fstat(%d) size=%lld -> %p\n", fd,
             (long long)st.st_size, buf);
-  if (r == -1) return r;
+  if (r < 0) return r;
   fill_linux_stat(buf, &st);
   return 0;
 }
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
                      int flags) {
+  if (!buf) return fail(14);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (path && dirfd == -100 &&
       (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0))
