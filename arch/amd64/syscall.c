@@ -158,6 +158,10 @@ void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
 /* Endereco vindo do convidado pode ser virtual do ELF (imediato ainda nao
  * convertido) ou ja um ponteiro do host (derivado de rsp/TLS). */
 int64_t guest_bias(void) { return img_bias; }
+/* x86-64 uses its own register frame (amd64_regs_t) passed to the hooks;
+ * the arm64 JIT-slice cursor has no equivalent here. */
+void *eom_cur_frame(void) { return NULL; }
+
 uint64_t guest_to_host(uint64_t a) {
   if (!img_bias)
     return a;
@@ -1092,7 +1096,7 @@ static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
   cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
   size_t pos = (size_t)(site - (uint64_t)seg) + 2;
   size_t consumed = 0;
-  int safe = 1;
+  int safe = 1, ret_seen = 0;
   if (pos >= size) {
     cs_close(&h);
     return 0;
@@ -1105,9 +1109,19 @@ static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
       safe = 0;
       break;
     }
+    /* A `ret' in the tail is fine: the trampoline runs the copied tail on
+     * the guest stack, so it returns exactly like the original code. The
+     * remaining overwritten bytes are unreachable (has_incoming_branch
+     * already rejects branches into the patched window). */
+    if (cs_insn_group(h, &ins[0], CS_GRP_RET)) {
+      pos += ins[0].size;
+      consumed += ins[0].size;
+      cs_free(ins, c);
+      ret_seen = 1;
+      break;
+    }
     if (cs_insn_group(h, &ins[0], CS_GRP_JUMP) ||
-        cs_insn_group(h, &ins[0], CS_GRP_CALL) ||
-        cs_insn_group(h, &ins[0], CS_GRP_RET))
+        cs_insn_group(h, &ins[0], CS_GRP_CALL))
       safe = 0;
     cs_x86 *x = &ins[0].detail->x86;
     for (int i = 0; i < x->op_count; i++)
@@ -1119,11 +1133,10 @@ static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
     cs_free(ins, c);
   }
   cs_close(&h);
-  /* exigimos exatamente 3 bytes: o E9 tem 5 bytes e o ret e site+5 */
-  if (!safe || consumed != 3)
+  if (!safe || (!ret_seen && consumed != 3))
     return 0;
   *tail_len = consumed;
-  *ret_addr = (uint64_t)(site + 5);
+  *ret_addr = (uint64_t)(site + 2 + consumed);
   return 1;
 }
 
@@ -1178,28 +1191,36 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
     if (rsize > size || start < seg || start >= seg + size)
       continue;
 
-    /* 1) alvos de desvios (precisam estar prontos antes dos patches) */
-    for (size_t k = 0; k + 5 <= rsize; k++) {
-      int32_t rel = 0;
-      size_t len = 0;
-      if (start[k] == 0xE8 || start[k] == 0xE9) {
-        memcpy(&rel, start + k + 1, 4);
-        len = 5;
-      } else if (start[k] == 0x0F && (start[k + 1] & 0xF0) == 0x80 &&
-                 k + 6 <= rsize) {
-        memcpy(&rel, start + k + 2, 4);
-        len = 6;
+    /* 1) alvos de desvios reais: decodifica o fluxo em vez de varrer bytes
+     * crus (dados no meio do .text geravam alvos falsos e o inverso). */
+    {
+      cs_insn *ins = cs_malloc(h);
+      if (ins) {
+        uint8_t *p = start;
+        size_t rem = rsize;
+        uint64_t a = vaddr;
+        while (rem) {
+          const uint8_t *ca = p;
+          size_t crem = rem;
+          uint64_t caddr = a;
+          if (!cs_disasm_iter(h, &ca, &crem, &caddr, ins)) {
+            p++; rem--; a++;
+            continue;
+          }
+          p = (uint8_t *)ca; rem = crem; a = caddr;
+          if (!(cs_insn_group(h, ins, CS_GRP_JUMP) ||
+                cs_insn_group(h, ins, CS_GRP_CALL)))
+            continue;
+          cs_x86 *bx = &ins->detail->x86;
+          for (int oi = 0; oi < bx->op_count; oi++)
+            if (bx->operands[oi].type == X86_OP_IMM) {
+              if (n_branch_targets < MAX_BRANCH_TARGETS)
+                branch_targets[n_branch_targets++] = (uint64_t)bx->operands[oi].imm;
+              break;
+            }
+        }
+        cs_free(ins, 1);
       }
-      if (len && n_branch_targets < MAX_BRANCH_TARGETS)
-        branch_targets[n_branch_targets++] = (uint64_t)(start + k + len + rel);
-    }
-    for (size_t k = 0; k + 2 <= rsize; k++) {
-      if ((start[k] & 0xF0) != 0x70)
-        continue;
-      int8_t rel;
-      memcpy(&rel, start + k + 1, 1);
-      if (n_branch_targets < MAX_BRANCH_TARGETS)
-        branch_targets[n_branch_targets++] = (uint64_t)(start + k + 2 + rel);
     }
 
     /* 2) syscalls reais (0F 05 validado com Capstone) */

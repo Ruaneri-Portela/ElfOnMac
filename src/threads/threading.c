@@ -9,13 +9,25 @@
 #include <stdlib.h>
 
 typedef struct waiter {
+  uint64_t magic_head;
   uint32_t *addr;
   uint32_t mask;
   int woken;
   int interrupted;
   pthread_cond_t cond;
   struct waiter *next;
+  uint64_t magic_tail;
 } waiter_t;
+#define WAITER_MAGIC 0x5741495445523138ULL
+static int waiter_ok(const waiter_t *w) {
+  if (w->magic_head == WAITER_MAGIC && w->magic_tail == WAITER_MAGIC)
+    return 1;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[WAITER] CORRUPT %p head=%#llx tail=%#llx\n", (void *)w,
+            (unsigned long long)w->magic_head,
+            (unsigned long long)w->magic_tail);
+  return 0;
+}
 /* Innermost futex wait of this thread: a signal handler running nested on
  * the same thread marks it interrupted, like a Linux futex returns EINTR. */
 static __thread waiter_t *current_waiter;
@@ -129,7 +141,7 @@ void eom_futex_interrupt(void) {
   waiter_t *w = current_waiter;
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[INT] interrupt waiter=%p\n", (void *)w);
-  if (!w)
+  if (!w || !waiter_ok(w))
     return;
   w->interrupted = 1;
   int tl = pthread_mutex_trylock(&queue_lock);
@@ -183,7 +195,8 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       if (r)
         return r;
     }
-    waiter_t w = { .addr = uaddr, .mask = mask };
+    waiter_t w = { .magic_head = WAITER_MAGIC, .addr = uaddr,
+                   .mask = mask, .magic_tail = WAITER_MAGIC };
     if (pthread_cond_init(&w.cond, NULL))
       return -12;
     if (queue_depth) {
@@ -218,6 +231,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
           }
         }
         int err = wait_on_deadline(&w, clock, timeout ? &deadline : NULL);
+        waiter_ok(&w);
         if (w.interrupted && !w.woken) {
           r = -4; /* EINTR: a signal handler ran during the wait */
           break;

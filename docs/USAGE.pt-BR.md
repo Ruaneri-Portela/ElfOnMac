@@ -26,10 +26,17 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--libc-stub | --no-libc-stub] [--]
 | `--root DIR`, `--chroot DIR` | Traduz caminhos relativos à raiz do convidado |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Mapeamento repetível de diretórios para caminho absoluto do convidado |
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
+| `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
 | `--` | Encerra a leitura das opções do loader |
 
 `--exec` é um protocolo interno de reentrada usado por `execve`, não a interface pública. Sem root/binds, um alvo inicial não ELF pode ser encaminhado ao `execv` Darwin; o exec convidado não usa esse fallback nativo. O exec convidado resolve cadeias limitadas de shebang (um argumento opcional por interpretador) e transporta argv/envp, root e binds. A entrada inicial espera ELF, não é um executor genérico de scripts.
+
+## Rede
+
+Dentro de `--root`, nenhuma interface do host é exposta sem `--net`; sem raiz, todas continuam visíveis como antes. `--net en4` (ou uma lista separada por vírgula, ou opções repetidas) expõe apenas as interfaces escolhidas em `/proc/net/dev`, `/proc/net/route`, `/sys/class/net` e nas chamadas emuladas de netlink/ioctl, incluindo endereços MAC e contadores de tráfego. `--net all` expõe tudo e `--net none` não expõe nada. O loopback usa o nome Linux `lo` (`--net lo`).
+
+A mesma lista limita o acesso a sockets IP: sem interface permitida, `socket()` IPv4/IPv6 falha com `EACCES`; com exatamente uma interface, o socket é preso a ela via `IP_BOUND_IF`/`IPV6_BOUND_IF`; com várias, `bind` de endereço específico e `connect`/`sendto` são conferidos pelo endereço ou pela rota. Listeners em wildcard com várias interfaces não ficam confinados ao conjunto; use uma única interface para confinamento total. `SO_BINDTODEVICE` é traduzido para o mesmo mecanismo e recusado para interfaces fora da lista. Sockets AF_UNIX não são afetados. É uma política visível ao convidado, não uma barreira de segurança contra o processo convidado, que ainda roda com as permissões do host.
 
 ## Rootfs e libc
 

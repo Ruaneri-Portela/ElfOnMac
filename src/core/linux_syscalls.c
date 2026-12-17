@@ -39,6 +39,9 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#ifndef IPV6_BOUND_IF
+#define IPV6_BOUND_IF 125
+#endif
 #include <sys/un.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -1985,6 +1988,29 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
 }
 #endif
 
+/* Keep nested trampoline save frames away from the interrupted hook's C
+ * locals: the save-frame cursor and the C stack share the per-thread JIT
+ * slice. A bridged handler that makes syscalls would otherwise allocate a
+ * nested frame right on top of the interrupted hook's variables. */
+static void jit_reserve_below_sp(uintptr_t isp) {
+  void *fr = eom_cur_frame();
+  if (!fr || isp < 0x10000)
+    return;
+  uint64_t *frame = fr;
+  uintptr_t top = (uintptr_t)frame[1248 / 8];
+  if (!top || isp >= top || top - isp > (1ULL << 20))
+    return; /* the signal did not interrupt code running on the slice */
+  uintptr_t *cursor = (uintptr_t *)(top - 16);
+  uintptr_t old = *cursor;
+  uintptr_t want = (isp - 0x8000) & ~(uintptr_t)0xf;
+  if (old > want)
+    *cursor = want;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[BRIDGE] reserve cursor %#llx -> %#llx (isp=%#llx)\n",
+            (unsigned long long)old, (unsigned long long)*cursor,
+            (unsigned long long)isp);
+}
+
 void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
@@ -2018,8 +2044,10 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   }
 #if defined(__aarch64__) || defined(__arm64__)
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc);
+  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp);
 #else
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rip);
+  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp);
 #endif
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
@@ -2331,12 +2359,6 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     {
       eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
-      if (getenv("ELFONMAC_DEBUG")) {
-        uintptr_t hoff = 0;
-        const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
-        fprintf(stderr, "[BRIDGE] call handler=%s+%#llx flags=%#x\n",
-                hm ? hm : "?", (unsigned long long)hoff, (unsigned)s.flags);
-      }
       if (getenv("EOM_SKIP_HANDLER")) {
         /* Diagnostic: does the frame corruption need the handler at all? */
       } else if (s.flags & 0x4UL) {
@@ -2351,16 +2373,10 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         fn(lsig);
       }
     }
-    if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[BRIDGE] mc after handler=%p\n",
-              (void *)((ucontext_t *)uctx)->uc_mcontext);
     /* Like the Linux kernel: a handler ran on this thread, so an
      * interrupted futex wait reports EINTR instead of staying blocked. */
     eom_futex_interrupt();
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
-    if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[BRIDGE] mc after handler+mask=%p\n",
-              (void *)((ucontext_t *)uctx)->uc_mcontext);
     /* Prefer resuming the private context over returning to the sigtramp:
      * the kernel may have rewritten the frame during the handler. */
 #if defined(__aarch64__) || defined(__arm64__)
@@ -3743,6 +3759,8 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
   if (m->msg_name && m->msg_namelen >= 2) {
     mm.msg_namelen = lin_to_mac_sockaddr(m->msg_name, m->msg_namelen, &ss);
     mm.msg_name = &ss;
+    if (!net_dst_allowed((struct sockaddr *)&ss, mm.msg_namelen))
+      return fail(101);
   }
   unsigned char cbuf[2048];
   if (m->msg_control && m->msg_controllen) {

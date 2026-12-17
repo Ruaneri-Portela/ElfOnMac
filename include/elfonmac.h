@@ -315,6 +315,8 @@ extern size_t jit_region_external_size;
 #if defined(__x86_64__)
 #define LINUX_O_DIRECTORY 0x10000
 #define LINUX_O_NOFOLLOW 0x20000
+/* x86-64 has no JIT save-frame cursor; returns NULL. */
+void *eom_cur_frame(void);
 #else
 #define LINUX_O_DIRECTORY 0x4000
 #define LINUX_O_NOFOLLOW 0x8000

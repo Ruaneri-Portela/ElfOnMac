@@ -26,10 +26,17 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--libc-stub | --no-libc-stub] [--]
 | `--root DIR`, `--chroot DIR` | Translate paths relative to a guest root directory |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Repeatable directory mapping into an absolute guest path |
 | `--bind /absolute/path` | Map the same path in host and guest |
+| `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
 | `--libc-stub` / `--no-libc-stub` | Force / disable the automatic fallback bridge |
 | `--` | End loader option parsing |
 
 `--exec` is an internal re-entry protocol used by guest `execve`, not the public launch interface. Without root/binds, an initial non-ELF target can be passed to Darwin `execv`; guest exec does not use this native fallback. Guest exec resolves bounded shebang chains (one optional argument per interpreter) and carries argv/envp, root and binds. Initial entry expects ELF, not a general script runner.
+
+## Network
+
+Inside `--root`, no host interface is exposed unless `--net` is given; without a root all interfaces remain visible as before. `--net en4` (or a comma-separated list, or repeated options) exposes only the selected interfaces to `/proc/net/dev`, `/proc/net/route`, `/sys/class/net` and the emulated netlink/ioctl calls, including their MAC addresses and traffic counters. `--net all` exposes everything and `--net none` exposes nothing. Loopback uses the Linux name `lo` (`--net lo`).
+
+The same list limits IP socket access: with no interface allowed, IPv4/IPv6 `socket()` fails with `EACCES`; with exactly one interface, sockets are pinned to it with `IP_BOUND_IF`/`IPV6_BOUND_IF`; with several, `bind` of a specific address and `connect`/`sendto` are checked against the address or route interface. Wildcard listeners with several interfaces are not confined to the set; use a single interface for full confinement. `SO_BINDTODEVICE` is translated to the same mechanism and rejected for interfaces outside the list. AF_UNIX sockets are unaffected. This is a guest-visible policy, not a security boundary against the guest process, which still runs with host permissions.
 
 ## Root filesystem and libc
 
