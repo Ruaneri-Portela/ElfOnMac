@@ -253,9 +253,9 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       w.tid_hint = (uintptr_t)pthread_self();
       current_waiter = &w;
       if (getenv("EOM_FUTEX_DEBUG"))
-        fprintf(stderr, "[FW] wait seq=%u addr=%p val=%u mem=%u\n", w.seq,
-                (void *)uaddr, val,
-                *(volatile uint32_t *)uaddr);
+        fprintf(stderr, "[FW] wait seq=%u addr=%p val=%u mem32=%u mem64=%#llx\n",
+                w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
+                (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL));
       int rechecked = 0;
       while (!w.woken) {
         if (w.interrupted) {

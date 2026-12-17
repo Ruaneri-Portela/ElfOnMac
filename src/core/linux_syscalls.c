@@ -9483,3 +9483,238 @@ long hook_clone3(void *uargs, size_t size, unsigned long resume_pc,
   }
   return r;
 }
+
+/* ---- keyrings: gerenciamento de chaves em memoria -------------------
+ * Tabela por processo (keyrings de sessao/processo/thread). Sem persistencia
+ * entre execs, como um keyring de sessao volatil. */
+#define EOM_KEY_MAX 64
+#define EOM_KEY_PAYLOAD 256
+#define EOM_KEY_SPEC_THREAD (-1)
+#define EOM_KEY_SPEC_PROCESS (-2)
+#define EOM_KEY_SPEC_SESSION (-3)
+typedef struct {
+  int32_t serial;
+  int32_t parent;
+  char type[16];
+  char descr[64];
+  unsigned char payload[EOM_KEY_PAYLOAD];
+  size_t plen;
+  uint32_t perm;
+  int revoked, is_keyring;
+} eom_key_t;
+static eom_key_t g_keys[EOM_KEY_MAX];
+static int g_key_count;
+static int32_t g_key_next = 1;
+static int32_t g_session_keyring, g_process_keyring, g_thread_keyring;
+
+static eom_key_t *key_by_serial(int32_t serial) {
+  for (int i = 0; i < g_key_count; i++)
+    if (g_keys[i].serial == serial) return &g_keys[i];
+  return NULL;
+}
+static int32_t key_new_keyring(const char *descr) {
+  if (g_key_count >= EOM_KEY_MAX) return -28; /* ENOSPC */
+  eom_key_t *k = &g_keys[g_key_count++];
+  memset(k, 0, sizeof(*k));
+  k->serial = g_key_next++;
+  k->is_keyring = 1;
+  k->perm = 0x3f3f0000;
+  snprintf(k->type, sizeof(k->type), "keyring");
+  snprintf(k->descr, sizeof(k->descr), "%s", descr ? descr : "_volatile");
+  return k->serial;
+}
+static int32_t keyring_get(int32_t spec, int create) {
+  int32_t *slot = NULL;
+  if (spec == EOM_KEY_SPEC_THREAD) slot = &g_thread_keyring;
+  else if (spec == EOM_KEY_SPEC_PROCESS) slot = &g_process_keyring;
+  else if (spec == EOM_KEY_SPEC_SESSION) slot = &g_session_keyring;
+  else if (spec <= -4 && spec >= -7) slot = &g_session_keyring;
+  else if (spec > 0) return key_by_serial(spec) ? spec : -126; /* ENOKEY */
+  else return -22;
+  if (!*slot && create) {
+    int32_t s = key_new_keyring(spec == EOM_KEY_SPEC_THREAD
+                                    ? "_thr"
+                                    : spec == EOM_KEY_SPEC_PROCESS ? "_prs"
+                                                                   : "_ses");
+    if (s < 0) return s;
+    *slot = s;
+  }
+  return *slot ? *slot : -126;
+}
+static int32_t key_search(int32_t keyring, const char *type,
+                          const char *descr, int depth) {
+  if (depth > 8) return -126;
+  for (int i = 0; i < g_key_count; i++) {
+    eom_key_t *k = &g_keys[i];
+    if (k->parent != keyring || k->revoked) continue;
+    if (!k->is_keyring && type && descr && !strcmp(k->type, type) &&
+        !strcmp(k->descr, descr))
+      return k->serial;
+  }
+  for (int i = 0; i < g_key_count; i++) {
+    eom_key_t *k = &g_keys[i];
+    if (k->parent != keyring || k->revoked || !k->is_keyring) continue;
+    int32_t r = key_search(k->serial, type, descr, depth + 1);
+    if (r > 0) return r;
+  }
+  return -126;
+}
+long hook_add_key(const char *type, const char *descr, const void *payload,
+                  size_t plen, int32_t keyring) {
+  if (!type || !descr) return fail(14);
+  if (!*type || !*descr || strlen(type) >= 16 || strlen(descr) >= 64)
+    return fail(22);
+  int32_t kr = keyring_get(keyring, 1);
+  if (kr < 0) return fail(-kr);
+  if (!strcmp(type, "keyring")) {
+    int32_t sk = key_new_keyring(descr);
+    if (sk < 0) return fail(-sk);
+    eom_key_t *k = key_by_serial(sk);
+    if (k) k->parent = kr;
+    return sk;
+  }
+  if (plen > EOM_KEY_PAYLOAD) return fail(7); /* E2BIG */
+  for (int i = 0; i < g_key_count; i++) {
+    eom_key_t *k = &g_keys[i];
+    if (k->parent == kr && !k->revoked && !k->is_keyring &&
+        !strcmp(k->type, type) && !strcmp(k->descr, descr)) {
+      memcpy(k->payload, payload, plen);
+      k->plen = plen;
+      return k->serial;
+    }
+  }
+  if (g_key_count >= EOM_KEY_MAX) return fail(28);
+  eom_key_t *k = &g_keys[g_key_count++];
+  memset(k, 0, sizeof(*k));
+  k->serial = g_key_next++;
+  k->parent = kr;
+  k->perm = 0x3f3f0000;
+  snprintf(k->type, sizeof(k->type), "%s", type);
+  snprintf(k->descr, sizeof(k->descr), "%s", descr);
+  if (plen) memcpy(k->payload, payload, plen);
+  k->plen = plen;
+  return k->serial;
+}
+long hook_request_key(const char *type, const char *descr,
+                      const char *callout_info, int32_t dest_keyring) {
+  (void)callout_info;
+  if (!type || !descr) return fail(14);
+  int32_t kr = keyring_get(EOM_KEY_SPEC_SESSION, 1);
+  if (kr < 0) return fail(-kr);
+  int32_t serial = key_search(kr, type, descr, 0);
+  if (serial < 0) return fail(126); /* ENOKEY */
+  if (dest_keyring) {
+    int32_t d = keyring_get(dest_keyring, 1);
+    eom_key_t *k = key_by_serial(serial);
+    if (d > 0 && k) k->parent = d;
+  }
+  return serial;
+}
+long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
+                 unsigned long a5) {
+  (void)a5;
+  switch (op) {
+  case 0: { /* GET_KEYRING_ID */
+    int32_t kr = keyring_get((int32_t)a2, a3 != 0);
+    return kr < 0 ? fail(-kr) : kr;
+  }
+  case 1: /* JOIN_SESSION_KEYRING */
+    return keyring_get(EOM_KEY_SPEC_SESSION, 1);
+  case 2: { /* UPDATE */
+    eom_key_t *k = key_by_serial((int32_t)a2);
+    if (!k) return fail(126);
+    if (k->revoked) return fail(128);
+    if (a4 > EOM_KEY_PAYLOAD) return fail(7);
+    memcpy(k->payload, (const void *)a3, a4);
+    k->plen = a4;
+    return 0;
+  }
+  case 3: /* REVOKE */
+  case 13: /* NEGATE */
+  case 21: { /* INVALIDATE */
+    eom_key_t *k = key_by_serial((int32_t)a2);
+    if (!k) return fail(126);
+    k->revoked = 1;
+    return 0;
+  }
+  case 4: /* CHOWN */
+    return key_by_serial((int32_t)a2) ? 0 : fail(126);
+  case 5: { /* SETPERM */
+    eom_key_t *k = key_by_serial((int32_t)a2);
+    if (!k) return fail(126);
+    k->perm = (uint32_t)a3;
+    return 0;
+  }
+  case 6: { /* DESCRIBE */
+    eom_key_t *k = key_by_serial((int32_t)a2);
+    if (!k) return fail(126);
+    char tmp[160];
+    int n = snprintf(tmp, sizeof(tmp), "%s;%u;%u;%08x;%s", k->type,
+                     (unsigned)shm_uid(), (unsigned)shm_gid(), k->perm,
+                     k->descr);
+    if (a3 && a4) {
+      size_t c = (size_t)n < a4 ? (size_t)n : a4;
+      memcpy((void *)a3, tmp, c);
+    }
+    return n;
+  }
+  case 7: { /* CLEAR */
+    int32_t kr = keyring_get((int32_t)a2, 0);
+    if (kr < 0) return fail(-kr);
+    for (int i = 0; i < g_key_count; i++)
+      if (g_keys[i].parent == kr) g_keys[i].parent = 0;
+    return 0;
+  }
+  case 8: { /* LINK */
+    eom_key_t *k = key_by_serial((int32_t)a2);
+    int32_t kr = keyring_get((int32_t)a3, 1);
+    if (!k) return fail(126);
+    if (kr < 0) return fail(-kr);
+    k->parent = kr;
+    return 0;
+  }
+  case 9: { /* UNLINK */
+    eom_key_t *k = key_by_serial((int32_t)a2);
+    if (!k) return fail(126);
+    k->parent = 0;
+    return 0;
+  }
+  case 10: { /* SEARCH */
+    int32_t kr = keyring_get((int32_t)a2, 0);
+    if (kr < 0) return fail(-kr);
+    int32_t s = key_search(kr, (const char *)a3, (const char *)a4, 0);
+    return s < 0 ? fail(-s) : s;
+  }
+  case 11: { /* READ */
+    eom_key_t *k = key_by_serial((int32_t)a2);
+    if (!k) return fail(126);
+    if (k->revoked) return fail(128);
+    if (k->is_keyring) {
+      int32_t list[EOM_KEY_MAX];
+      int n = 0;
+      for (int i = 0; i < g_key_count; i++)
+        if (g_keys[i].parent == k->serial) list[n++] = g_keys[i].serial;
+      if (a3 && a4) {
+        size_t c = (size_t)n * 4 < a4 ? (size_t)n * 4 : a4;
+        memcpy((void *)a3, list, c);
+      }
+      return n * 4;
+    }
+    if (a3 && a4) {
+      size_t c = k->plen < a4 ? k->plen : a4;
+      memcpy((void *)a3, k->payload, c);
+    }
+    return (long)k->plen;
+  }
+  case 14: /* SET_REQKEY_KEYRING */
+    return 5; /* KEY_REQKEY_DEFL_DEFAULT anterior */
+  case 15: /* SET_TIMEOUT */
+    return key_by_serial((int32_t)a2) ? 0 : fail(126);
+  case 17: /* GET_SECURITY */
+    return 0;
+  case 18: /* SESSION_TO_PARENT */
+    return 0;
+  default:
+    return fail(95); /* EOPNOTSUPP */
+  }
+}

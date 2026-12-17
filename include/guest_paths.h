@@ -21,6 +21,20 @@ const char *eom_dev_root(void);
  * ou "all"/"none". Padrao dentro do chroot: nenhum. */
 int eom_block_add(const char *spec);
 int eom_block_allowed(const char *name);
+/* Chroot nativo do macOS (--chroot-hard MODE), exige root:
+ * one-shot (sem ambiente sintetico), userland (ambiente Linux completo)
+ * ou macos (executa um binario Mach-O dentro da raiz). */
+enum {
+  EOM_HARD_NONE = 0,
+  EOM_HARD_ONESHOT,
+  EOM_HARD_USERLAND,
+  EOM_HARD_MACOS
+};
+int eom_hard_mode_set(const char *mode);
+int eom_hard_mode(void);
+const char *eom_hard_mode_name(void);
+int eom_hard_prepare(const char *root, int mode);
+int eom_hard_enter(const char *root);
 /* /tmp privado (gerado em /tmp ou fixado por --tmp/--tmp_path, estavel
  * entre execs). force != NULL tambem vale dentro do chroot. */
 int eom_tmp_init(const char *force);

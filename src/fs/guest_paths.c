@@ -9,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
+extern int chroot(const char *);
 
 typedef struct { char source[EOM_PATH_CAP], target[EOM_PATH_CAP];
                  char spec[2 * EOM_PATH_CAP + 2]; } binding;
@@ -148,6 +150,94 @@ int eom_block_allowed(const char *name) {
       return 1;
   }
   return 0;
+}
+
+/* ---- chroot nativo do macOS (--chroot-hard) ---------------------- */
+static int g_hard_mode = EOM_HARD_NONE;
+int eom_hard_mode(void) { return g_hard_mode; }
+const char *eom_hard_mode_name(void) {
+  switch (g_hard_mode) {
+  case EOM_HARD_ONESHOT: return "one-shot";
+  case EOM_HARD_USERLAND: return "userland";
+  case EOM_HARD_MACOS: return "macos";
+  default: return "none";
+  }
+}
+int eom_hard_mode_set(const char *mode) {
+  if (!mode || !*mode || !strcmp(mode, "none")) {
+    g_hard_mode = EOM_HARD_NONE;
+    return 0;
+  }
+  if (!strcmp(mode, "one-shot") || !strcmp(mode, "oneshot"))
+    g_hard_mode = EOM_HARD_ONESHOT;
+  else if (!strcmp(mode, "userland"))
+    g_hard_mode = EOM_HARD_USERLAND;
+  else if (!strcmp(mode, "macos"))
+    g_hard_mode = EOM_HARD_MACOS;
+  else
+    return error(EINVAL);
+  return 0;
+}
+
+static int dev_link(const char *dir, const char *name, const char *target) {
+  char p[EOM_PATH_CAP];
+  if (snprintf(p, sizeof(p), "%s/%s", dir, name) >= (int)sizeof(p))
+    return -1;
+  struct stat st;
+  if (lstat(p, &st) == 0) return 0;
+  return symlink(target, p);
+}
+
+/* Prepara a raiz para um chroot(2) real: os device nodes que antes eram
+ * symlinks para o /dev do host precisam existir dentro da raiz, porque
+ * depois do chroot o /dev do host deixa de ser visivel. */
+int eom_hard_prepare(const char *root, int mode) {
+  if (!root || !*root) return error(EINVAL);
+  if (geteuid() != 0) return error(EPERM); /* chroot(2) exige root */
+  char dev[EOM_PATH_CAP], pts[EOM_PATH_CAP], shm[EOM_PATH_CAP], tmp[EOM_PATH_CAP];
+  if (snprintf(dev, sizeof(dev), "%s/dev", root) >= (int)sizeof(dev) ||
+      snprintf(pts, sizeof(pts), "%s/pts", dev) >= (int)sizeof(pts) ||
+      snprintf(shm, sizeof(shm), "%s/shm", dev) >= (int)sizeof(shm) ||
+      snprintf(tmp, sizeof(tmp), "%s/tmp", root) >= (int)sizeof(tmp))
+    return error(ENAMETOOLONG);
+  if ((mkdir(dev, 0755) && errno != EEXIST) ||
+      (mkdir(pts, 0755) && errno != EEXIST) ||
+      (mkdir(shm, 01777) && errno != EEXIST) ||
+      (mkdir(tmp, 01777) && errno != EEXIST))
+    return -1;
+  chmod(shm, 01777);
+  chmod(tmp, 01777);
+  static const char *const names[] = {"null", "zero", "random", "urandom",
+                                     "tty", "ptmx"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    char host[64], node[EOM_PATH_CAP];
+    snprintf(host, sizeof(host), "/dev/%s", names[i]);
+    snprintf(node, sizeof(node), "%s/%s", dev, names[i]);
+    struct stat st, cur;
+    if (stat(host, &st)) continue;
+    if (lstat(node, &cur) == 0) continue;
+    if (mknod(node, S_IFCHR | 0666, st.st_rdev) && errno != EEXIST)
+      return -1;
+  }
+  /* Slaves de pty: o kernel do macOS cria /dev/ttysNNN; o convidado espera
+   * /dev/pts/N -> /dev/ttysNNN (ver os hooks de pty). */
+  for (unsigned n = 0; n < 256; n++) {
+    char node[EOM_PATH_CAP];
+    snprintf(node, sizeof(node), "%s/ttys%03u", dev, n);
+    struct stat cur;
+    if (lstat(node, &cur) == 0) continue;
+    if (mknod(node, S_IFCHR | 0666, makedev(16, n)) && errno != EEXIST)
+      break; /* nem todos os minors existem; segue com os criados */
+  }
+  dev_link(dev, "console", "/dev/tty");
+  (void)mode;
+  return 0;
+}
+
+int eom_hard_enter(const char *root) {
+  if (!root || !*root) return error(EINVAL);
+  if (chroot(root)) return -1;
+  return chdir("/");
 }
 static unsigned dev_hash(const char *s) {
   unsigned h = 2166136261u;

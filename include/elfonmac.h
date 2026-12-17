@@ -479,6 +479,12 @@ long hook_semop(int semid, const void *sops, size_t nsops);
 long hook_semtimedop(int semid, const void *sops, size_t nsops,
                      const struct timespec *timeout);
 long hook_semctl(int semid, int semnum, int cmd, long arg);
+long hook_add_key(const char *type, const char *descr,
+                   const void *payload, size_t plen, int32_t keyring);
+long hook_request_key(const char *type, const char *descr,
+                      const char *callout_info, int32_t dest_keyring);
+long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
+                 unsigned long a5);
 long hook_rt_sigtimedwait(const uint64_t *set, void *info,
                           const struct timespec *timeout,
                           size_t sigsetsize);

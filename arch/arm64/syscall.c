@@ -845,9 +845,9 @@ void *get_syscall_function(int nr) {
   case 196: return hook_shmat;
   case 197: return hook_shmdt;
   case 213: /* readahead */ return hook_readahead;
-  case 217: /* add_key */ return hook_syscall_enosys;
-  case 218: /* request_key */ return hook_syscall_enosys;
-  case 219: /* keyctl */ return hook_syscall_enosys;
+  case 217: return hook_add_key;
+  case 218: return hook_request_key;
+  case 219: return hook_keyctl;
   case 223: return hook_fadvise64;
   case 224: return hook_eperm;
   case 225: return hook_eperm;
