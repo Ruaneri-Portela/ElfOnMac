@@ -826,12 +826,12 @@ void *get_syscall_function(int nr) {
   case 162: return hook_noop;
   case 170: return hook_eperm;
   case 171: /* adjtimex */ return hook_syscall_enosys;
-  case 180: /* mq_open */ return hook_syscall_enosys;
-  case 181: /* mq_unlink */ return hook_syscall_enosys;
-  case 182: /* mq_timedsend */ return hook_syscall_enosys;
-  case 183: /* mq_timedreceive */ return hook_syscall_enosys;
+  case 180: return hook_mq_open;
+  case 181: return hook_mq_unlink;
+  case 182: return hook_mq_timedsend;
+  case 183: return hook_mq_timedreceive;
   case 184: /* mq_notify */ return hook_syscall_enosys;
-  case 185: /* mq_getsetattr */ return hook_syscall_enosys;
+  case 185: return hook_mq_getsetattr;
   case 186: /* msgget */ return hook_syscall_enosys;
   case 187: /* msgctl */ return hook_syscall_enosys;
   case 188: /* msgrcv */ return hook_syscall_enosys;

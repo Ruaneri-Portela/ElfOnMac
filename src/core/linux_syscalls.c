@@ -6701,6 +6701,233 @@ long hook_sched_setparam(int pid, const void *param) {
   if (policy < 0) return policy;
   return hook_sched_setscheduler(pid, policy, param);
 }
+
+/* ---- mq_*: filas POSIX em arquivos de /dev/mqueue ---------------------
+ * Cada fila e um arquivo com cabecalho + slots de tamanho fixo. flock
+ * serializa processos; pread/pwrite nao dependem do offset compartilhado. */
+#define EOM_MQ_MAGIC 0x454f4d51u /* EOMQ */
+typedef struct {
+  uint32_t magic, maxmsg, msgsize, head, tail, count, pad[2];
+} eom_mq_hdr_t;
+
+static unsigned mq_slot(const eom_mq_hdr_t *h) {
+  return (8u + h->msgsize + 7u) & ~7u;
+}
+static int mq_host_path(const char *name, char *out, size_t n) {
+  if (!name || name[0] != '/' || !name[1]) {
+    errno = EINVAL;
+    return -1;
+  }
+  for (const char *p = name + 1; *p; p++)
+    if (*p == '/') {
+      errno = EINVAL;
+      return -1;
+    }
+  if (strlen(name + 1) > 255) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  const char *dev = eom_dev_root();
+  if (!dev || !*dev) {
+    errno = ENOENT;
+    return -1;
+  }
+  if (snprintf(out, n, "%s/mqueue%s", dev, name) >= (int)n) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (getenv("LFS_DEBUG"))
+    fprintf(stderr, "[MQ] dev=%s path=%s\n", dev, out);
+  return 0;
+}
+static int mq_init_file(int fd, const void *attr) {
+  unsigned maxmsg = 10, msgsize = 8192;
+  if (attr) {
+    const long *a = attr; /* mq_attr: flags, maxmsg, msgsize, curmsgs */
+    if (a[1] > 0) maxmsg = (unsigned)a[1];
+    if (a[2] > 0) msgsize = (unsigned)a[2];
+  }
+  if (maxmsg > 65536) maxmsg = 65536;
+  if (msgsize > (1u << 20)) msgsize = 1u << 20;
+  eom_mq_hdr_t h;
+  memset(&h, 0, sizeof(h));
+  h.magic = EOM_MQ_MAGIC;
+  h.maxmsg = maxmsg;
+  h.msgsize = msgsize;
+  unsigned slot = mq_slot(&h);
+  if (ftruncate(fd, (off_t)sizeof(h) + (off_t)maxmsg * slot) < 0) return -1;
+  return pwrite(fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h) ? 0 : -1;
+}
+static int mq_expired(const struct timespec *abs) {
+  if (!abs) return 0;
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  return now.tv_sec > abs->tv_sec ||
+         (now.tv_sec == abs->tv_sec && now.tv_nsec >= abs->tv_nsec);
+}
+static int mq_lock(int fd, const struct timespec *abs, int nonblock) {
+  for (;;) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    if (errno != EWOULDBLOCK && errno != EAGAIN) return -1;
+    if (nonblock || mq_expired(abs)) {
+      errno = EAGAIN;
+      return -1;
+    }
+    usleep(1000);
+  }
+}
+static int mq_read_hdr(int fd, eom_mq_hdr_t *h) {
+  if (pread(fd, h, sizeof(*h), 0) != (ssize_t)sizeof(*h) ||
+      h->magic != EOM_MQ_MAGIC) {
+    errno = EBADF;
+    return -1;
+  }
+  return 0;
+}
+long hook_mq_open(const char *name, int oflag, int mode, void *attr) {
+  char path[EOM_PATH_CAP];
+  if (mq_host_path(name, path, sizeof(path)) < 0) return RET(-1);
+  int acc = oflag & 3;
+  int nbf = (oflag & 0x800) ? O_NONBLOCK : 0;
+  int cef = (oflag & 0x80000) ? O_CLOEXEC : 0;
+  int fd = -1;
+  if (oflag & 0x40) { /* O_CREAT */
+    /* O dono real e o usuario do host: garante rw para ele mesmo quando o
+     * convidado pede modo 0 (la ele seria root). */
+    mode_t cmode = (mode_t)(((unsigned)mode & 0777u) | 0600u);
+    fd = open(path, O_RDWR | ((oflag & 0x80) ? O_EXCL : 0), cmode);
+    if (fd < 0 && errno == EEXIST && !(oflag & 0x80))
+      fd = open(path, O_RDWR);
+    if (fd < 0) return RET(-1);
+    if (flock(fd, LOCK_EX) == 0) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && st.st_size == 0 &&
+          mq_init_file(fd, attr) < 0) {
+        int e = errno;
+        flock(fd, LOCK_UN);
+        close(fd);
+        errno = e;
+        return RET(-1);
+      }
+      flock(fd, LOCK_UN);
+    }
+    if (acc != O_RDWR) {
+      int nf = open(path, acc | nbf | cef);
+      close(fd);
+      fd = nf;
+    } else {
+      if (nbf) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+      if (cef) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+  } else {
+    fd = open(path, acc | nbf | cef);
+  }
+  return RET(fd);
+}
+long hook_mq_unlink(const char *name) {
+  char path[EOM_PATH_CAP];
+  if (mq_host_path(name, path, sizeof(path)) < 0) return RET(-1);
+  return RET(unlink(path));
+}
+long hook_mq_timedsend(int mqd, const char *msg, size_t len, unsigned prio,
+                       const struct timespec *abs) {
+  if (!msg && len) return fail(14);
+  int nonblock = (fcntl(mqd, F_GETFL) & O_NONBLOCK) != 0;
+  for (;;) {
+    if (mq_lock(mqd, abs, nonblock) < 0) return RET(-1);
+    eom_mq_hdr_t h;
+    if (mq_read_hdr(mqd, &h) < 0) {
+      flock(mqd, LOCK_UN);
+      return RET(-1);
+    }
+    if (len > h.msgsize) {
+      flock(mqd, LOCK_UN);
+      return fail(90); /* EMSGSIZE */
+    }
+    if (h.count < h.maxmsg) {
+      uint32_t rh[2] = {prio, (uint32_t)len};
+      off_t off = (off_t)sizeof(h) + (off_t)h.tail * mq_slot(&h);
+      if (pwrite(mqd, rh, sizeof(rh), off) != (ssize_t)sizeof(rh) ||
+          (len && pwrite(mqd, msg, len, off + 8) != (ssize_t)len)) {
+        flock(mqd, LOCK_UN);
+        return RET(-1);
+      }
+      h.tail = (h.tail + 1) % h.maxmsg;
+      h.count++;
+      pwrite(mqd, &h, sizeof(h), 0);
+      flock(mqd, LOCK_UN);
+      return 0;
+    }
+    flock(mqd, LOCK_UN);
+    if (nonblock) return fail(11); /* EAGAIN */
+    usleep(1000);
+  }
+}
+long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
+                          const struct timespec *abs) {
+  if (!msg) return fail(14);
+  int nonblock = (fcntl(mqd, F_GETFL) & O_NONBLOCK) != 0;
+  for (;;) {
+    if (mq_lock(mqd, abs, nonblock) < 0) return RET(-1);
+    eom_mq_hdr_t h;
+    if (mq_read_hdr(mqd, &h) < 0) {
+      flock(mqd, LOCK_UN);
+      return RET(-1);
+    }
+    if (h.count) {
+      if (len < h.msgsize) {
+        flock(mqd, LOCK_UN);
+        return fail(90); /* EMSGSIZE: buffer menor que mq_msgsize */
+      }
+      uint32_t rh[2];
+      off_t off = (off_t)sizeof(h) + (off_t)h.head * mq_slot(&h);
+      if (pread(mqd, rh, sizeof(rh), off) != (ssize_t)sizeof(rh) ||
+          rh[1] > len ||
+          (rh[1] && pread(mqd, msg, rh[1], off + 8) != (ssize_t)rh[1])) {
+        flock(mqd, LOCK_UN);
+        return RET(-1);
+      }
+      if (prio) *prio = rh[0];
+      h.head = (h.head + 1) % h.maxmsg;
+      h.count--;
+      pwrite(mqd, &h, sizeof(h), 0);
+      flock(mqd, LOCK_UN);
+      return (long)rh[1];
+    }
+    flock(mqd, LOCK_UN);
+    if (nonblock) return fail(11);
+    usleep(1000);
+  }
+}
+long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr) {
+  if (mq_lock(mqd, NULL, 0) < 0) return RET(-1);
+  eom_mq_hdr_t h;
+  if (mq_read_hdr(mqd, &h) < 0) {
+    flock(mqd, LOCK_UN);
+    return RET(-1);
+  }
+  long *oa = oldattr;
+  if (oa) {
+    oa[0] = (fcntl(mqd, F_GETFL) & O_NONBLOCK) ? 0x800 : 0;
+    oa[1] = h.maxmsg;
+    oa[2] = h.msgsize;
+    oa[3] = h.count;
+  }
+  if (newattr) {
+    const long *na = newattr; /* mq_attr: flags, maxmsg, msgsize, curmsgs */
+    if ((na[1] && (unsigned)na[1] != h.maxmsg) ||
+        (na[2] && (unsigned)na[2] != h.msgsize)) {
+      flock(mqd, LOCK_UN);
+      return fail(22);
+    }
+    int fl = fcntl(mqd, F_GETFL);
+    if (na[0] & 0x800) fl |= O_NONBLOCK;
+    else fl &= ~O_NONBLOCK;
+    fcntl(mqd, F_SETFL, fl);
+  }
+  flock(mqd, LOCK_UN);
+  return 0;
+}
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   char mapped[EOM_PATH_CAP];
   linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));
@@ -7744,3 +7971,4 @@ long hook_uname(void *buf) {
   }
   return 0;
 }
+

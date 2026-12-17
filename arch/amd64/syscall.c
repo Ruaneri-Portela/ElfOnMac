@@ -899,12 +899,12 @@ case 233: return hook_epoll_ctl((int)a0, (int)a1, (int)a2, (void *)(uintptr_t)a3
   case 237: return hook_mbind;
   case 238: return hook_set_mempolicy;
   case 239: return hook_get_mempolicy;
-  case 240: /* mq_open */ return hook_syscall_enosys();
-  case 241: /* mq_unlink */ return hook_syscall_enosys();
-  case 242: /* mq_timedsend */ return hook_syscall_enosys();
-  case 243: /* mq_timedreceive */ return hook_syscall_enosys();
+  case 240: return hook_mq_open;
+  case 241: return hook_mq_unlink;
+  case 242: return hook_mq_timedsend;
+  case 243: return hook_mq_timedreceive;
   case 244: /* mq_notify */ return hook_syscall_enosys();
-  case 245: /* mq_getsetattr */ return hook_syscall_enosys();
+  case 245: return hook_mq_getsetattr;
   case 246: return hook_eperm;
   case 247: return hook_waitid;
   case 248: /* add_key */ return hook_syscall_enosys();

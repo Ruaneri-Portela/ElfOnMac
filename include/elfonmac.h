@@ -453,6 +453,13 @@ long hook_mseal(void *addr, size_t len, unsigned long flags);
 long hook_process_madvise(int pidfd, const struct iovec *iov, size_t vlen,
                           int advice, unsigned flags);
 long hook_sched_setparam(int pid, const void *param);
+long hook_mq_open(const char *name, int oflag, int mode, void *attr);
+long hook_mq_unlink(const char *name);
+long hook_mq_timedsend(int mqd, const char *msg, size_t len, unsigned prio,
+                      const struct timespec *abs);
+long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
+                         const struct timespec *abs);
+long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr);
 long hook_fsync(int fd);
 long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);

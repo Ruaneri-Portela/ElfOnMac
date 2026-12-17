@@ -2640,7 +2640,27 @@ int main(int argc, const char **argv) {
                   if (v >= wrr[k].a && v < wrr[k].a + wrr[k].s)
                     data_ptr = 1;
               }
-              if (!data_ptr)
+              /* Nome de spec/string: aponta para um identificador C curto em
+               * .rodata (ex.: tabelas {nome, funcao}). Inteiros que caem
+               * exatamente num inicio de string valida sao raros. */
+              int str_ptr = 0;
+              if (!data_ptr) {
+                const unsigned char *sp =
+                    (const unsigned char *)((uint8_t *)base + (v - lo));
+                int n = 0;
+                while (n < 32) {
+                  unsigned char ch = sp[n];
+                  if (!ch) break;
+                  if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+                        ch == '.'))
+                    break;
+                  n++;
+                }
+                if (n > 0 && n < 32 && sp[n] == 0)
+                  str_ptr = 1;
+              }
+              if (!data_ptr && !str_ptr)
                 continue;
             }
           }
