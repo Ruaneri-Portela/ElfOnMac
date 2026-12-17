@@ -8,4 +8,8 @@ int eom_host_fd_flags(int fd, int flags);
 
 int eom_host_pipe2(int fds[2], int flags);
 
+/* Convert supported Linux message flags to host socket API constants. */
+int eom_host_msg_flags(int flags);
+int eom_guest_msg_flags(int flags);
+
 #endif

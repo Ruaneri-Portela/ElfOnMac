@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/socket.h>
 
 int main(void) {
   int p[2] = {-1, -1};
@@ -34,6 +35,19 @@ int main(void) {
   assert(fcntl(p[0], F_GETFL) & O_NONBLOCK);
   assert(fcntl(p[0], F_GETFD) & FD_CLOEXEC);
   assert(close(p[0]) == 0 && close(p[1]) == 0);
-  puts("host pipe and descriptor compatibility tests passed");
+  assert(eom_host_msg_flags(0x40) == MSG_DONTWAIT);
+  assert(eom_host_msg_flags(0x100) == MSG_WAITALL);
+  assert(eom_host_msg_flags(0x22) == (MSG_PEEK | MSG_TRUNC));
+  assert(eom_guest_msg_flags(MSG_CTRUNC | MSG_EOR) == (0x8 | 0x80));
+  assert(eom_guest_msg_flags(eom_host_msg_flags(0x1ef)) == 0x1ef);
+  int sv[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  assert(recv(sv[0], &c, 1, eom_host_msg_flags(0x40)) == -1 &&
+         (errno == EAGAIN || errno == EWOULDBLOCK));
+  assert(send(sv[1], "Y", 1, eom_host_msg_flags(0)) == 1);
+  assert(recv(sv[0], &c, 1, eom_host_msg_flags(0x2)) == 1 && c == 'Y');
+  assert(recv(sv[0], &c, 1, 0) == 1 && c == 'Y');
+  close(sv[0]); close(sv[1]);
+  puts("host pipe, descriptor and message flag compatibility tests passed");
   return 0;
 }

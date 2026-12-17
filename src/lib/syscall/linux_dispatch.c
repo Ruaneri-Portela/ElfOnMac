@@ -4050,7 +4050,8 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
                                      struct sockaddr_storage *ss) {
   memset(ss, 0, sizeof(*ss));
   if (!sa || salen < 2) return 0;
-  uint16_t fam = *(const uint16_t *)sa;
+  uint16_t fam;
+  memcpy(&fam, sa, sizeof(fam));
   const uint8_t *b = (const uint8_t *)sa;
   if (fam == AF_UNIX) {
     struct sockaddr_un *u = (struct sockaddr_un *)ss;
@@ -4064,6 +4065,7 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
     return u->sun_len;
   }
   if (fam == AF_INET) {
+    if (salen < 16) return 0;
     struct sockaddr_in *in = (struct sockaddr_in *)ss;
     in->sin_len = sizeof(*in);
     in->sin_family = AF_INET;
@@ -4071,7 +4073,8 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
     memcpy(&in->sin_addr, b + 4, 4);
     return sizeof(*in);
   }
-  if (fam == AF_INET6 || fam == 10) {
+  if (fam == 10) {
+    if (salen < 28) return 0;
     struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)ss;
     in6->sin6_len = sizeof(*in6);
     in6->sin6_family = AF_INET6;
@@ -4112,43 +4115,46 @@ static socklen_t map_unix_sockaddr(struct sockaddr_storage *ss, socklen_t sl) {
 
 static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
                                 void *out, long outlen) {
-  if (!sa || !out || outlen < 2) return 0;
-  uint8_t *b = (uint8_t *)out;
-  memset(out, 0, (size_t)outlen);
-  if (sa->sa_family == AF_INET && outlen >= 16) {
+  if (!sa || salen < 2 || outlen < 0) return 0;
+  /* Build the Linux address separately, then copy only the caller's
+   * capacity. Linux reports the complete address length on truncation. */
+  uint8_t b[128] = {0};
+  size_t n;
+  uint16_t family = sa->sa_family;
+  if (sa->sa_family == AF_INET && salen >= sizeof(struct sockaddr_in)) {
     const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
-    *(uint16_t *)b = AF_INET;
     memcpy(b + 2, &in->sin_port, 2);
     memcpy(b + 4, &in->sin_addr, 4);
-    return 16;
-  }
-  if (sa->sa_family == AF_INET6 && outlen >= 28) {
+    n = 16;
+  } else if (sa->sa_family == AF_INET6 && salen >= sizeof(struct sockaddr_in6)) {
     const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
-    *(uint16_t *)b = 10; /* AF_INET6 do Linux */
+    family = 10;
     memcpy(b + 2, &in6->sin6_port, 2);
     memcpy(b + 4, &in6->sin6_flowinfo, 4);
     memcpy(b + 8, &in6->sin6_addr, 16);
     memcpy(b + 24, &in6->sin6_scope_id, 4);
-    return 28;
-  }
-  if (sa->sa_family == AF_UNIX) {
+    n = 28;
+  } else if (sa->sa_family == AF_UNIX) {
     const struct sockaddr_un *u = (const struct sockaddr_un *)sa;
     size_t plen = salen > offsetof(struct sockaddr_un, sun_path)
                       ? (size_t)salen - offsetof(struct sockaddr_un, sun_path)
                       : 0;
-    if (plen > (size_t)outlen - 2) plen = (size_t)outlen - 2;
-    *(uint16_t *)b = AF_UNIX;
+    if (plen > sizeof(u->sun_path)) plen = sizeof(u->sun_path);
     memcpy(b + 2, u->sun_path, plen);
-    return (long)(plen + 2);
+    n = plen + 2;
+  } else {
+    n = salen < sizeof(b) ? (size_t)salen : sizeof(b);
+    memcpy(b, sa, n);
   }
-  size_t n = salen < outlen ? salen : (size_t)outlen;
-  memcpy(out, sa, n);
+  memcpy(b, &family, sizeof(family));
+  if (out && outlen) memcpy(out, b, (size_t)outlen < n ? (size_t)outlen : n);
   return (long)n;
 }
 
 long hook_connect(int fd, const void *sa, long salen) {
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  if (!sl) return fail(sa ? 22 : 14);
   sl = map_unix_sockaddr(&ss, sl);
   if (!net_dst_allowed((struct sockaddr *)&ss, sl)) return fail(101);
   long r = RET(connect(fd, (struct sockaddr *)&ss, sl));
@@ -4161,6 +4167,7 @@ long hook_bind(int fd, const void *sa, long salen) {
   if (nl_is_fd(fd)) return 0;
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  if (!sl) return fail(sa ? 22 : 14);
   sl = map_unix_sockaddr(&ss, sl);
   if (!net_bind_allowed((struct sockaddr *)&ss)) return fail(99); /* EADDRNOTAVAIL */
   return RET(bind(fd, (struct sockaddr *)&ss, sl));
@@ -4211,6 +4218,7 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
   if (nl_is_fd(fd)) return nl_sendto(fd, buf, len);
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  if (sa && !sl) return fail(22);
   if (sl && !net_dst_allowed((struct sockaddr *)&ss, sl)) return fail(101);
   long r;
   /* ping: guarda o id ICMP enviado -- o kernel do macOS reescreve o id
@@ -4221,9 +4229,9 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
       g_icmp_id[fd] = (uint16_t)((b[4] << 8) | b[5]);
   }
   if (!sl)
-    r = RET(send(fd, buf, len, flags));
+    r = RET(send(fd, buf, len, eom_host_msg_flags(flags)));
   else
-    r = RET(sendto(fd, buf, len, flags, (struct sockaddr *)&ss, sl));
+    r = RET(sendto(fd, buf, len, eom_host_msg_flags(flags), (struct sockaddr *)&ss, sl));
   if (elf_debug()) {
     const unsigned char *b = (const unsigned char *)buf;
     fprintf(stderr,
@@ -4237,23 +4245,6 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
 }
 /* Flags de mensagem: Linux e Darwin usam bits diferentes para os mesmos
  * conceitos (DONTWAIT 0x40/0x80, WAITALL 0x100/0x40, TRUNC 0x20/0x10...). */
-static int lin_to_mac_msg_flags(int f) {
-  int m = 0;
-  if (f & 0x1) m |= MSG_OOB;
-  if (f & 0x2) m |= MSG_PEEK;
-  if (f & 0x4) m |= MSG_DONTROUTE;
-  if (f & 0x20) m |= MSG_TRUNC;    /* 0x20 -> 0x10 */
-  if (f & 0x40) m |= MSG_DONTWAIT; /* 0x40 -> 0x80 */
-  if (f & 0x80) m |= MSG_EOR;      /* 0x80 -> 0x8 */
-  if (f & 0x100) m |= MSG_WAITALL; /* 0x100 -> 0x40 */
-#ifdef MSG_NOSIGNAL
-  if (f & 0x4000) m |= MSG_NOSIGNAL;
-#endif
-#ifdef MSG_MORE
-  if (f & 0x8000) m |= MSG_MORE;
-#endif
-  return m;
-}
 long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
                    void *salenp) {
   if (nl_is_fd(fd)) {
@@ -4286,7 +4277,7 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
   /* Sem timeout curto: no Linux um recvfrom bloqueante so sai por dados
    * ou por sinal (EINTR). O handler do convidado roda no bridge; quando
    * isso acontece devolvemos EINTR como o kernel Linux faria. */
-  int mflags = lin_to_mac_msg_flags(flags);
+  int mflags = eom_host_msg_flags(flags);
   int nowait = (mflags & MSG_DONTWAIT) != 0;
   if (!nowait) {
     /* O_NONBLOCK vem do fcntl (o c-ares faz assim), nao de MSG_DONTWAIT:
@@ -4358,8 +4349,13 @@ long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
     uint64_t iovlen = *(uint64_t *)(p + 24);
     struct sockaddr_storage ss;
     socklen_t sl = 0;
-    if (name && namelen >= 2)
+    if (name) {
       sl = lin_to_mac_sockaddr((void *)(uintptr_t)name, namelen, &ss);
+      if (!sl) { last = fail(22); break; }
+      if (!net_dst_allowed((struct sockaddr *)&ss, sl)) {
+        last = fail(101); break;
+      }
+    }
     struct msghdr dm;
     memset(&dm, 0, sizeof(dm));
     dm.msg_iov = (struct iovec *)(uintptr_t)iov;
@@ -4368,7 +4364,7 @@ long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
       dm.msg_name = &ss;
       dm.msg_namelen = sl;
     }
-    long r = RET(sendmsg(fd, &dm, flags));
+    long r = RET(sendmsg(fd, &dm, eom_host_msg_flags(flags)));
     if (r < 0) { last = r; break; }
     *(uint32_t *)(p + 56) = (uint32_t)r;
     sent++;
@@ -4442,15 +4438,6 @@ static size_t cmsg_mac_to_lin(const void *mac, size_t maclen, void *lin,
 }
 
 /* Flags de saida do recvmsg: os bits de truncamento/EOR diferem. */
-static int mac_to_lin_msg_flags(int f) {
-  int l = f & 0x7;             /* OOB, PEEK, DONTROUTE iguais */
-  if (f & 0x8) l |= 0x80;      /* EOR */
-  if (f & 0x10) l |= 0x20;     /* TRUNC */
-  if (f & 0x20) l |= 0x8;      /* CTRUNC */
-  if (f & 0x40) l |= 0x100;    /* WAITALL */
-  return l;
-}
-
 long hook_sendmsg(int fd, const void *msg, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   const struct linux_msghdr *m = (const struct linux_msghdr *)msg;
@@ -4471,8 +4458,9 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
   mm.msg_iov = m->msg_iov;
   mm.msg_iovlen = (int)m->msg_iovlen;
   struct sockaddr_storage ss;
-  if (m->msg_name && m->msg_namelen >= 2) {
+  if (m->msg_name) {
     mm.msg_namelen = lin_to_mac_sockaddr(m->msg_name, m->msg_namelen, &ss);
+    if (!mm.msg_namelen) return fail(22);
     mm.msg_name = &ss;
     if (!net_dst_allowed((struct sockaddr *)&ss, mm.msg_namelen))
       return fail(101);
@@ -4486,7 +4474,7 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
       mm.msg_controllen = (socklen_t)n;
     }
   }
-  return RET(sendmsg(fd, &mm, flags));
+  return RET(sendmsg(fd, &mm, eom_host_msg_flags(flags)));
 }
 long hook_recvmsg(int fd, void *msg, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -4517,7 +4505,7 @@ long hook_recvmsg(int fd, void *msg, int flags) {
       struct pollfd wp = {fd, POLLIN, 0};
       if (poll(&wp, 1, 50) <= 0) return fail(11);
     }
-    long r = RET(recvmsg(fd, &mm, flags));
+    long r = RET(recvmsg(fd, &mm, eom_host_msg_flags(flags)));
     if (r > 0 && !(flags & 2)) nl_consumed(fd, (size_t)r);
     if (elf_debug())
       fprintf(stderr, "[DBG] nl recvmsg -> %ld\n", r);
@@ -4536,7 +4524,7 @@ long hook_recvmsg(int fd, void *msg, int flags) {
     mm.msg_controllen = guest_ctrl < sizeof(cbuf) ? (socklen_t)guest_ctrl
                                                   : (socklen_t)sizeof(cbuf);
   }
-  long r = RET(recvmsg(fd, &mm, flags));
+  long r = RET(recvmsg(fd, &mm, eom_host_msg_flags(flags)));
   if (r >= 0) {
     if (m->msg_name)
       m->msg_namelen = (unsigned int)mac_to_lin_sockaddr(
@@ -4544,7 +4532,7 @@ long hook_recvmsg(int fd, void *msg, int flags) {
     if (m->msg_control)
       m->msg_controllen =
           cmsg_mac_to_lin(cbuf, mm.msg_controllen, m->msg_control, guest_ctrl);
-    m->msg_flags = mac_to_lin_msg_flags(mm.msg_flags);
+    m->msg_flags = eom_guest_msg_flags(mm.msg_flags);
   }
   return r;
 }

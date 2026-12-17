@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/socket.h>
 
 int eom_host_fd_flags(int fd, int flags) {
   if (flags & ~(O_CLOEXEC | O_NONBLOCK)) {
@@ -55,4 +56,39 @@ fail: {
     return -1;
   }
 #endif
+}
+
+int eom_host_msg_flags(int f) {
+  int m = 0;
+  if (f & 0x1) m |= MSG_OOB;
+  if (f & 0x2) m |= MSG_PEEK;
+  if (f & 0x4) m |= MSG_DONTROUTE;
+  if (f & 0x8) m |= MSG_CTRUNC;
+  if (f & 0x20) m |= MSG_TRUNC;
+  if (f & 0x40) m |= MSG_DONTWAIT;
+  if (f & 0x80) m |= MSG_EOR;
+  if (f & 0x100) m |= MSG_WAITALL;
+#ifdef MSG_NOSIGNAL
+  if (f & 0x4000) m |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_MORE
+  if (f & 0x8000) m |= MSG_MORE;
+#endif
+#ifdef MSG_CMSG_CLOEXEC
+  if (f & 0x40000000) m |= MSG_CMSG_CLOEXEC;
+#endif
+  return m;
+}
+
+int eom_guest_msg_flags(int f) {
+  int l = 0;
+  if (f & MSG_OOB) l |= 0x1;
+  if (f & MSG_PEEK) l |= 0x2;
+  if (f & MSG_DONTROUTE) l |= 0x4;
+  if (f & MSG_CTRUNC) l |= 0x8;
+  if (f & MSG_TRUNC) l |= 0x20;
+  if (f & MSG_DONTWAIT) l |= 0x40;
+  if (f & MSG_EOR) l |= 0x80;
+  if (f & MSG_WAITALL) l |= 0x100;
+  return l;
 }
