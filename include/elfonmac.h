@@ -243,6 +243,7 @@ long hook_shutdown(int fd, int how);
 long hook_connect(int fd, const void *sa, long salen);
 long hook_bind(int fd, const void *sa, long salen);
 long hook_accept(int fd, void *sa, void *salenp);
+long hook_accept4(int fd, void *sa, void *salenp, int flags);
 long hook_listen(int fd, int backlog);
 long hook_getsockname(int fd, void *sa, void *salenp);
 long hook_getpeername(int fd, void *sa, void *salenp);
@@ -332,6 +333,19 @@ long hook_mkdirat(int dirfd, const char *path, int mode);
 long hook_unlinkat(int dirfd, const char *path, int flags);
 long hook_renameat(int olddir, const char *oldpath, int newdir,
                    const char *newpath);
+long hook_renameat2(int olddir, const char *oldpath, int newdir,
+                    const char *newpath, unsigned flags);
+long hook_fadvise64(int fd, long long off, long long len, int advice);
+long hook_syncfs(int fd);
+long hook_mlock(const void *addr, size_t len);
+long hook_mlock2(const void *addr, size_t len, int flags);
+long hook_munlock(const void *addr, size_t len);
+long hook_mlockall(int flags);
+long hook_munlockall(void);
+long hook_membarrier(int cmd, unsigned flags, int cpu);
+long hook_pkey_mprotect(void *addr, size_t len, int prot, int pkey);
+long hook_pkey_alloc(unsigned flags, unsigned long init_val);
+long hook_pkey_free(int pkey);
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath);
 long hook_linkat(int olddir, const char *oldpath, int newdir,
                  const char *newpath, int flags);
@@ -345,6 +359,29 @@ long hook_fstatfs(int fd, struct linux_statfs *buf);
 long hook_utimensat(int dirfd, const char *path, const struct timespec *ts,
                     int flags);
 long hook_sync(void);
+long hook_setxattr(const char *path, const char *name, const void *value,
+                   size_t size, int flags);
+long hook_lsetxattr(const char *path, const char *name, const void *value,
+                    size_t size, int flags);
+long hook_fsetxattr(int fd, const char *name, const void *value, size_t size,
+                    int flags);
+long hook_getxattr(const char *path, const char *name, void *value,
+                   size_t size);
+long hook_lgetxattr(const char *path, const char *name, void *value,
+                    size_t size);
+long hook_fgetxattr(int fd, const char *name, void *value, size_t size);
+long hook_listxattr(const char *path, char *list, size_t size);
+long hook_llistxattr(const char *path, char *list, size_t size);
+long hook_flistxattr(int fd, char *list, size_t size);
+long hook_removexattr(const char *path, const char *name);
+long hook_lremovexattr(const char *path, const char *name);
+long hook_fremovexattr(int fd, const char *name);
+long hook_splice(int fd_in, long *off_in, int fd_out, long *off_out,
+                 size_t len, unsigned flags);
+long hook_vmsplice(int fd, const void *iov, unsigned long nr,
+                   unsigned flags);
+long hook_seccomp(unsigned op, unsigned flags, const void *args);
+long hook_waitid(int idtype, int id, void *infop, int options);
 long hook_fsync(int fd);
 long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);

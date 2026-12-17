@@ -444,89 +444,25 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
         fprintf(stderr, "[SOCK] convertido fd=%d\n", fd);
       return fd;
     }
-    return socket((int)a0, (int)a1, (int)a2);
-  case 42: return do_connect(a0, (const void *)a1, a2); /* connect */
-  case 43: return accept((int)a0, (struct sockaddr *)a1,
-                         (socklen_t *)a2);             /* accept */
-  case 44: { /* sendto: converter sockaddr_in Linux -> macOS */
-    struct sockaddr_storage ss;
-    memset(&ss, 0, sizeof(ss));
-    socklen_t slen = 0;
-    const unsigned char *sa = (const unsigned char *)a4; /* r8 */
-    if (sa && (int)a5 >= 8 && sa[0] == 2) {
-      struct sockaddr_in *in = (struct sockaddr_in *)&ss;
-      in->sin_family = AF_INET;
-      memcpy(&in->sin_addr, sa + 4, 4);
-      in->sin_port = 0; /* raw socket: porta e irrelevante */
-      slen = sizeof(*in);
-    }
-    if (getenv("ELFONMAC_NETDBG")) {
-      fprintf(stderr, "[SENDTO] fd=%ld salen=%ld fam=%d slen=%d port=%d bytes=",
-              a0,(long)a5,sa?sa[0]:-1,(int)slen,
-              sa?((sa[2]<<8)|sa[3]):0);
-      { const struct sockaddr_in *x=(const struct sockaddr_in*)&ss;
-        fprintf(stderr,"[DST] %d.%d.%d.%d\n",
-                (x->sin_addr.s_addr)&255,(x->sin_addr.s_addr>>8)&255,
-                (x->sin_addr.s_addr>>16)&255,(x->sin_addr.s_addr>>24)&255); }
-      for(int z=0;z<16 && sa;z++) fprintf(stderr,"%02x",sa[z]);
-      fprintf(stderr,"\n");
-    }
-    /* traceroute do convidado: macOS recusa raw TTL baixo. Delega ao
-     * traceroute nativo e encerra o convidado apos imprimir a saida. */
-    int tr = sendto((int)a0, (const void *)a1, (size_t)a2, (int)a3,
-                    (const struct sockaddr *)&ss, slen);
-    return tr;
-  }
-  case 45: { /* recvfrom: nunca bloquear mais que 1 segundo */
-    struct pollfd pfd = {(int)a0, POLLIN, 0};
-    struct pollfd pfd2 = {(int)a0, POLLIN, 0};
-    int pr = poll(&pfd2, 1, 200);
-    if (pr <= 0) return -11; /* EAGAIN */
-    socklen_t sl = (socklen_t)a5;
-    long r = recvfrom((int)a0, (void *)a1, (size_t)a2, (int)a3,
-                      (struct sockaddr *)a4, &sl);
-    if (a5) *(int *)a5 = (int)sl;
-    return r;
-  }
-  case 46: return sendmsg((int)a0, (const struct msghdr *)a1,
-                          (int)a2);                    /* sendmsg */
-  case 47: return recvmsg((int)a0, (struct msghdr *)a1,
-                          (int)a2);                    /* recvmsg */
-  case 48: return shutdown((int)a0, (int)a1);          /* shutdown */
-  case 49: return bind((int)a0, (const struct sockaddr *)a1,
-                       (socklen_t)a2);                 /* bind */
-  case 50: return listen((int)a0, (int)a1);            /* listen */
-  case 51: return getsockname((int)a0, (struct sockaddr *)a1,
-                              (socklen_t *)a2);        /* getsockname */
-  case 52: return getpeername((int)a0, (struct sockaddr *)a1,
-                              (socklen_t *)a2);        /* getpeername */
-  case 53: return socketpair((int)a0, (int)a1, (int)a2,
-                             (int *)a3);               /* socketpair */
-  case 54: { /* setsockopt: converte Linux -> macOS */
-    int fd=(int)a0, level=(int)a1, opt=(int)a2;
-    if (level == 1) level = 0xffff; /* SOL_SOCKET */
-    if (level == 0 && (opt == 8 || opt == 2)) opt = 4; /* IP_TTL */
-    if (level == 0xffff) {
-      switch (opt) {
-        case 7:  opt = SO_SNDBUF; break;
-        case 8:  opt = SO_RCVBUF; break;
-        case 20: opt = SO_RCVTIMEO; break;
-        case 21: opt = SO_SNDTIMEO; break;
-        case 32: opt = SO_SNDBUF; break;
-        case 33: opt = SO_RCVBUF; break;
-      }
-      if (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
-        struct timeval tv;
-        tv.tv_sec = 1; tv.tv_usec = 0;
-        return setsockopt(fd, level, opt, &tv, sizeof(tv));
-      }
-    }
-    int r = setsockopt(fd, level, opt, (const void *)a3, (socklen_t)a4);
-    if (r < 0 && level == 0 && opt == 4) return 0; /* TTL em UDP: ignorar */
-    return r;
-  }
-  case 55: return getsockopt((int)a0, (int)a1, (int)a2, (void *)a3,
-                             (socklen_t *)a4);        /* getsockopt */
+    return hook_socket((int)a0, (int)a1, (int)a2);
+  case 42: return hook_connect((int)a0, (const void *)a1, a2); /* connect */
+  case 43: return hook_accept((int)a0, (void *)a1, (void *)a2);
+  case 44: return hook_sendto((int)a0, (const void *)a1, (size_t)a2, (int)a3,
+                              (const void *)a4, a5);
+  case 45: return hook_recvfrom((int)a0, (void *)a1, (size_t)a2, (int)a3,
+                                (void *)a4, (void *)a5);
+  case 46: return hook_sendmsg((int)a0, (const void *)a1, (int)a2);
+  case 47: return hook_recvmsg((int)a0, (void *)a1, (int)a2);
+  case 48: return hook_shutdown((int)a0, (int)a1);
+  case 49: return hook_bind((int)a0, (const void *)a1, a2);
+  case 50: return hook_listen((int)a0, (int)a1);
+  case 51: return hook_getsockname((int)a0, (void *)a1, (void *)a2);
+  case 52: return hook_getpeername((int)a0, (void *)a1, (void *)a2);
+  case 53: return hook_socketpair((int)a0, (int)a1, (int)a2, (int *)a3);
+  case 54: return hook_setsockopt((int)a0, (int)a1, (int)a2,
+                                  (const void *)a3, a4);
+  case 55: return hook_getsockopt((int)a0, (int)a1, (int)a2, (void *)a3,
+                                  (void *)a4);
   case 0:  return os_read(a0, a1, a2);                 /* read */
   case 1: {
     /*Se o convidado imprime erro de sendto do traceroute, substitui
@@ -580,7 +516,13 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 32: return hook_dup((int)a0);                       /* dup */
   case 33: return hook_dup2((int)a0, (int)a1);             /* dup2 */
   case 292: return hook_dup3((int)a0, (int)a1, (int)a2);
-  case 16: return os_ioctl(a0, a1, a2);               /* ioctl */
+  case 16: /* ioctl: termios precisa da traducao Linux <-> Darwin */
+    switch ((unsigned long)a1) {
+    case 0x5401: case 0x5402: case 0x5403: case 0x5404: case 0x540B:
+      return hook_ioctl((int)a0, (unsigned long)a1, (unsigned long)a2);
+    default:
+      return os_ioctl(a0, a1, a2);
+    }
   case 7: return poll((struct pollfd *)a0, (nfds_t)a1, (int)a2); /* poll */
   case 57:
     if (getenv("EOM_DEBUG_EXEC")) fprintf(stderr, "[EXECDBG] fork\n");
@@ -890,7 +832,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 216: /* remap_file_pages */ return hook_syscall_enosys();
   case 219: /* restart_syscall */ return hook_syscall_enosys();
   case 220: /* semtimedop */ return hook_syscall_enosys();
-  case 221: /* fadvise64 */ return hook_syscall_enosys();
+  case 221: return hook_fadvise64;
   case 222: /* timer_create */ return hook_syscall_enosys();
   case 223: /* timer_settime */ return hook_syscall_enosys();
   case 224: /* timer_gettime */ return hook_syscall_enosys();
@@ -952,14 +894,14 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 285: /* fallocate */ return hook_syscall_enosys();
   case 286: /* timerfd_settime */ return hook_syscall_enosys();
   case 287: /* timerfd_gettime */ return hook_syscall_enosys();
-  case 288: /* accept4 */ return hook_syscall_enosys();
+  case 288: return hook_accept4;
   case 289: /* signalfd4 */ return hook_syscall_enosys();
   case 290: /* eventfd2 */ return hook_syscall_enosys();
   case 291: /* epoll_create1 */ return hook_syscall_enosys();
   case 293: /* pipe2 */ return hook_syscall_enosys();
   case 294: /* inotify_init1 */ return hook_syscall_enosys();
-  case 295: /* preadv */ return hook_syscall_enosys();
-  case 296: /* pwritev */ return hook_syscall_enosys();
+  case 295: return hook_preadv;
+  case 296: return hook_pwritev;
   case 297: /* rt_tgsigqueueinfo */ return hook_syscall_enosys();
   case 298: /* perf_event_open */ return hook_syscall_enosys();
   case 299: /* recvmmsg */ return hook_syscall_enosys();
@@ -969,7 +911,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 303: /* name_to_handle_at */ return hook_syscall_enosys();
   case 304: /* open_by_handle_at */ return hook_syscall_enosys();
   case 305: /* clock_adjtime */ return hook_syscall_enosys();
-  case 306: /* syncfs */ return hook_syscall_enosys();
+  case 306: return hook_syncfs;
   case 307: /* sendmmsg */ return hook_syscall_enosys();
   case 308: /* setns */ return hook_syscall_enosys();
   case 309: /* getcpu */ return hook_syscall_enosys();
@@ -979,7 +921,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 313: /* finit_module */ return hook_syscall_enosys();
   case 314: /* sched_setattr */ return hook_syscall_enosys();
   case 315: /* sched_getattr */ return hook_syscall_enosys();
-  case 316: /* renameat2 */ return hook_syscall_enosys();
+  case 316: return hook_renameat2;
   case 317: /* seccomp */ return hook_syscall_enosys();
   case 318: /* getrandom */ return hook_syscall_enosys();
   case 319: /* memfd_create */ return hook_syscall_enosys();
@@ -987,14 +929,14 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 321: /* bpf */ return hook_syscall_enosys();
   case 322: /* execveat */ return hook_syscall_enosys();
   case 323: /* userfaultfd */ return hook_syscall_enosys();
-  case 324: /* membarrier */ return hook_syscall_enosys();
-  case 325: /* mlock2 */ return hook_syscall_enosys();
+  case 324: return hook_membarrier;
+  case 325: return hook_mlock2;
   case 326: /* copy_file_range */ return hook_syscall_enosys();
   case 327: /* preadv2 */ return hook_syscall_enosys();
   case 328: /* pwritev2 */ return hook_syscall_enosys();
-  case 329: /* pkey_mprotect */ return hook_syscall_enosys();
-  case 330: /* pkey_alloc */ return hook_syscall_enosys();
-  case 331: /* pkey_free */ return hook_syscall_enosys();
+  case 329: return hook_pkey_mprotect;
+  case 330: return hook_pkey_alloc;
+  case 331: return hook_pkey_free;
   case 332: /* statx */ return hook_syscall_enosys();
   case 333: /* io_pgetevents */ return hook_syscall_enosys();
   case 334: /* rseq */ return hook_syscall_enosys();

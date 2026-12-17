@@ -348,6 +348,13 @@ void init_proc_fs(void) {
       free(data);
     }
   }
+  /* /proc/sys completo no disco: sysctl -a e ferramentas que fazem readdir
+   * precisam ver a arvore, nao apenas abrir caminhos conhecidos. */
+  {
+    char proc_sys_host[512];
+    snprintf(proc_sys_host, sizeof(proc_sys_host), "%s/sys", g_proc_root);
+    materialize_sys_tree("/proc/sys", proc_sys_host, 0);
+  }
   char sys_tmpl[] = "/tmp/eom.sys.XXXXXX";
   if (mkdtemp(sys_tmpl)) {
     snprintf(g_sys_root, sizeof(g_sys_root), "%s", sys_tmpl);
@@ -785,7 +792,7 @@ static void proc_refresh(const char *guest_path) {
   char *data = NULL;
   size_t len = 0;
   int is_dir = 0;
-  if (lfs_generate(pathbuf, &data, &len, &is_dir) < 0 || is_dir) {
+  if (lfs_generate(pathbuf, &data, &len, &is_dir) < 0) {
     free(data);
     return;
   }
@@ -808,6 +815,27 @@ static void proc_refresh(const char *guest_path) {
       }
     }
     mkdir(parent, 0755);
+  }
+  if (is_dir) {
+    mkdir(target, 0755);
+    /* Materializa os filhos listados: readdir do convidado enxerga o
+     * diretorio real, nao a lista virtual. Conteudo e regenerado no open. */
+    char *save = NULL;
+    for (char *name = strtok_r(data, "\n", &save); name;
+         name = strtok_r(NULL, "\n", &save)) {
+      if (!*name || strchr(name, '/'))
+        continue;
+      char child[1400];
+      snprintf(child, sizeof(child), "%s/%s", target, name);
+      struct stat st;
+      if (lstat(child, &st) != 0) {
+        FILE *cf = fopen(child, "w");
+        if (cf)
+          fclose(cf);
+      }
+    }
+    free(data);
+    return;
   }
   FILE *f = fopen(target, "w");
   if (getenv("ELFONMAC_DEBUG"))
@@ -1275,10 +1303,11 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
     const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
     const char *amod = eom_module_name((uintptr_t)uaddr, &aoff);
     fprintf(stderr,
-            "[DBG] futex tid=%ld addr=%p op=%d val=%d cur=%u timeout=%p at=%s+%#llx\n",
+            "[DBG] futex tid=%ld addr=%p op=%d val=%d cur=%u timeout=%p at=%s+%#llx base=%#llx\n",
             hook_gettid(), uaddr, op, val,
             uaddr ? *(volatile uint32_t *)uaddr : 0u, timeout,
-            mod ? mod : "?", (unsigned long long)off);
+            mod ? mod : "?", (unsigned long long)off,
+            (unsigned long long)(lr ? lr - 4 - off : 0));
     {
       uintptr_t rlo=0,rhi=0;int rprot=0,rshared=0,ranon=0;
       int reg=eom_vm_query(uaddr,&rlo,&rhi,&rprot,&rshared,&ranon);
@@ -3579,6 +3608,16 @@ long hook_accept(int fd, void *sa, void *salenp) {
                                               *(int *)salenp);
   return r;
 }
+long hook_accept4(int fd, void *sa, void *salenp, int flags) {
+  long r = hook_accept(fd, sa, salenp);
+  if (r >= 0) {
+    if (flags & 0x800) /* SOCK_NONBLOCK */
+      fcntl((int)r, F_SETFL, fcntl((int)r, F_GETFL) | O_NONBLOCK);
+    if (flags & 0x80000) /* SOCK_CLOEXEC */
+      fcntl((int)r, F_SETFD, FD_CLOEXEC);
+  }
+  return r;
+}
 long hook_listen(int fd, int backlog) { return RET(listen(fd, backlog)); }
 long hook_getsockname(int fd, void *sa, void *salenp) {
   if (nl_is_fd(fd))
@@ -4328,8 +4367,12 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
       }
     }
   }
-  /* Virtual files see the original guest name. */
-  if (!was_proc && !proc_relative_path[0]) {
+  /* Virtual files see the original guest name. /sys vem da arvore real
+   * materializada: fds virtuais nao suportam dup/fcntl que ferramentas
+   * como lsblk usam ao abrir diretorios. */
+  int is_sys = path[0] == '/' && !strncmp(path, "/sys", 4) &&
+               (path[4] == 0 || path[4] == '/');
+  if (!was_proc && !proc_relative_path[0] && !is_sys) {
     int vfd = lfs_open(path, flags);
     if (vfd >= 0) return vfd;
   }
@@ -5214,6 +5257,55 @@ long hook_renameat(int olddir, const char *oldpath, int newdir,
   if (!newpath) return RET(-1);
   return RET(renameat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath));
 }
+long hook_renameat2(int olddir, const char *oldpath, int newdir,
+                    const char *newpath, unsigned flags) {
+  char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
+  oldpath = map_guest_path_at(olddir, oldpath, 0, m1, sizeof(m1));
+  if (!oldpath) return RET(-1);
+  newpath = map_guest_path_at(newdir, newpath, 0, m2, sizeof(m2));
+  if (!newpath) return RET(-1);
+  if (!flags)
+    return RET(renameat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath));
+#ifdef RENAME_EXCL
+  if (flags == 1) /* RENAME_NOREPLACE */
+    return RET(renamex_np(oldpath, newpath, RENAME_EXCL));
+  if (flags == 2) /* RENAME_EXCHANGE */
+    return RET(renamex_np(oldpath, newpath, RENAME_SWAP));
+#endif
+  return fail(22); /* EINVAL: RENAME_WHITEOUT nao existe no Darwin */
+}
+long hook_fadvise64(int fd, long long off, long long len, int advice) {
+  (void)fd; (void)off; (void)len; (void)advice;
+  /* Darwin nao tem posix_fadvise; a dica nao pode virar erro. */
+  return 0;
+}
+long hook_syncfs(int fd) { (void)fd; sync(); return 0; }
+long hook_mlock(const void *addr, size_t len) { return RET(mlock(addr, len)); }
+long hook_mlock2(const void *addr, size_t len, int flags) {
+  (void)flags; /* MLOCK_ONFAULT: o Darwin trava tudo, semantica mais forte */
+  return RET(mlock(addr, len));
+}
+long hook_munlock(const void *addr, size_t len) { return RET(munlock(addr, len)); }
+long hook_mlockall(int flags) {
+  (void)flags; /* nao trava as paginas do loader inteiro */
+  return 0;
+}
+long hook_munlockall(void) { return 0; }
+long hook_membarrier(int cmd, unsigned flags, int cpu) {
+  (void)cmd; (void)flags; (void)cpu;
+  /* Barreiras de memoria sao dicas de desempenho: o Darwin ja garante a
+   * coerencia. QUERY responde "nenhum comando" e os demais viram no-op. */
+  return 0;
+}
+long hook_pkey_mprotect(void *addr, size_t len, int prot, int pkey) {
+  (void)pkey;
+  return RET(mprotect(addr, len, prot));
+}
+long hook_pkey_alloc(unsigned flags, unsigned long init_val) {
+  (void)flags; (void)init_val;
+  return 1; /* chave ficticia; pkey_free aceita qualquer valor */
+}
+long hook_pkey_free(int pkey) { (void)pkey; return 0; }
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   char mapped[EOM_PATH_CAP];
   linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));

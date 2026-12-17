@@ -359,6 +359,7 @@ static long long boottime_sec(void) {
 typedef struct {
   uint64_t ibytes, ipackets, ierrors, iqdrops, imcasts;
   uint64_t obytes, opackets, oerrors, collisions, omcasts;
+  uint64_t baudrate;
   int mtu, flags;
 } ifstat_t;
 
@@ -411,6 +412,7 @@ static int ifstat_get(const char *name, ifstat_t *st) {
           st->oerrors = m2->ifm_data.ifi_oerrors;
           st->collisions = m2->ifm_data.ifi_collisions;
           st->omcasts = m2->ifm_data.ifi_omcasts;
+          st->baudrate = m2->ifm_data.ifi_baudrate;
           st->mtu = m2->ifm_data.ifi_mtu;
           found = 0;
           break;
@@ -426,6 +428,7 @@ static int ifstat_get(const char *name, ifstat_t *st) {
         st->oerrors = m->ifm_data.ifi_oerrors;
         st->collisions = m->ifm_data.ifi_collisions;
         st->omcasts = m->ifm_data.ifi_omcasts;
+        st->baudrate = m->ifm_data.ifi_baudrate;
         st->mtu = m->ifm_data.ifi_mtu;
         found = 0;
         break;
@@ -545,12 +548,18 @@ static int eom_block_list(eom_block_t *out, int max) {
       if (tl < 0) continue;
       target[tl] = 0;
       unsigned long long sectors = 0;
-      for (int i = 0; n > 0 && i < n; i++)
-        if (!strncmp(mnt[i].f_mntfromname, target, strlen(target))) {
+      const char *tb = strrchr(target, '/');
+      tb = tb ? tb + 1 : target;
+      for (int i = 0; n > 0 && i < n; i++) {
+        const char *mb = strrchr(mnt[i].f_mntfromname, '/');
+        mb = mb ? mb + 1 : mnt[i].f_mntfromname;
+        /* /dev/disk3s3 e o disco; /dev/disk3s3s1 e a fatia montada. */
+        if (!strncmp(mb, tb, strlen(tb))) {
           sectors = ((unsigned long long)mnt[i].f_blocks *
                      (unsigned long long)mnt[i].f_bsize) / 512;
           break;
         }
+      }
       snprintf(out[count].name, sizeof(out[count].name), "%s", e->d_name);
       out[count].maj = 8; /* SCSI block no Linux */
       out[count].min = count;
@@ -928,6 +937,25 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       *len = strlen(*out);
       return 0;
     }
+  }
+  if (!strcmp(p, "/sys/kernel/mm") ||
+      !strcmp(p, "/sys/kernel/mm/transparent_hugepage")) {
+    *is_dir = 1;
+    *out = strdup(!strcmp(p, "/sys/kernel/mm")
+                      ? "transparent_hugepage\n"
+                      : "enabled\ndefrag\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/kernel/mm/transparent_hugepage/enabled")) {
+    *out = strdup("always madvise [never]\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/kernel/mm/transparent_hugepage/defrag")) {
+    *out = strdup("[always] madvise never\n");
+    *len = strlen(*out);
+    return 0;
   }
   if (!strcmp(p, "/proc/sys/kernel/hostname")) {
     if (gethostname(buf, sizeof(buf) - 2) < 0)
@@ -1311,6 +1339,58 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     *len = strlen(*out);
     return 0;
   }
+  if (!strcmp(p, "/proc/swaps")) {
+    *out = strdup("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/devices")) {
+    *out = strdup(
+        "Character devices:\n"
+        "  1 mem\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n"
+        " 10 misc\n 13 input\n 29 fb\n128 ptm\n136 pts\n180 usb\n\n"
+        "Block devices:\n  1 ramdisk\n  7 loop\n 14 sd\n 65 sd\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/misc")) {
+    *out = strdup(" 55 fuse\n 63 device-mapper\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/execdomains")) {
+    *out = strdup("0-0\tLinux\t\t[kernel]\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/tty/drivers")) {
+    *out = strdup("/dev/tty            /dev/tty        5       0 system:/dev/tty\n"
+                  "/dev/console        /dev/console    5       1 system:console\n"
+                  "/dev/ptmx           /dev/ptmx       5       2 system\n"
+                  "/dev/pts            /dev/pts      136 0-1048575 pty:slave\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/consoles")) {
+    *out = strdup("tty0                 -WU (ECp)    4:0\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/pressure") || !strcmp(p, "/proc/pressure/cpu") ||
+      !strcmp(p, "/proc/pressure/io") || !strcmp(p, "/proc/pressure/memory")) {
+    if (!strcmp(p, "/proc/pressure")) {
+      *is_dir = 1;
+      *out = strdup("cpu\nio\nmemory\n");
+      *len = strlen(*out);
+      return 0;
+    }
+    *out = strdup(!strcmp(p, "/proc/pressure/cpu")
+                      ? "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+                      : "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+                        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+    *len = strlen(*out);
+    return 0;
+  }
   if (!strcmp(p, "/proc/version")) {
     *out = strdup("Linux version 6.1.0-elfonmac (ElfOnMac) #1 SMP\n");
     *len = strlen(*out);
@@ -1491,9 +1571,18 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     snprintf(rest, sizeof(rest), "%s", p + 6);
     char *slash = strchr(rest, '/');
     if (slash) {
-      int pid = atoi(rest);
+      int pid = 0;
       const char *what = slash + 1;
       while (*what == '/') what++;
+      if (!strncmp(rest, "self/", 5)) {
+        pid = getpid();
+        what = rest + 5;
+      } else if (!strncmp(rest, "thread-self/", 12)) {
+        pid = getpid();
+        what = rest + 12;
+      } else {
+        pid = atoi(rest);
+      }
       if (pid > 0) {
         char name[32];
         host_proc_comm(pid, name, sizeof(name));
@@ -1807,12 +1896,24 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   }
 
   if (!strcmp(p, "/sys/devices/system/cpu/online") ||
-      !strcmp(p, "/sys/devices/system/cpu/present")) {
+      !strcmp(p, "/sys/devices/system/cpu/present") ||
+      !strcmp(p, "/sys/devices/system/cpu/possible")) {
     if (ncpu <= 1)
       *out = strdup("0\n");
     else
       *out = xasprintf("0-%d\n", ncpu - 1);
     *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/devices/system/cpu/kernel_max")) {
+    *out = xasprintf("%d\n", ncpu - 1);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/devices/system/cpu/isolated") ||
+      !strcmp(p, "/sys/devices/system/cpu/nohz_full")) {
+    *out = strdup("\n");
+    *len = 1;
     return 0;
   }
   if (!strcmp(p, "/sys/devices/system/cpu/offline")) {
@@ -1824,10 +1925,35 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       !strcmp(p, "/sys/devices/system/cpu/cpu0/online")) {
     if (!strcmp(p, "/sys/devices/system/cpu/cpu0")) {
       *is_dir = 1;
-      *out = strdup("online\n");
+      *out = strdup("online\ntopology\n");
     } else {
       *out = strdup("1\n");
     }
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/devices/system/cpu/cpu0/topology")) {
+    *is_dir = 1;
+    *out = strdup("core_id\nphysical_package_id\ncore_siblings\n"
+                  "core_siblings_list\nthread_siblings\nthread_siblings_list\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strncmp(p, "/sys/devices/system/cpu/cpu0/topology/", 38)) {
+    const char *attr = p + 38;
+    unsigned long long mask = ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1);
+    if (!strcmp(attr, "core_id") || !strcmp(attr, "physical_package_id"))
+      *out = strdup("0\n");
+    else if (!strcmp(attr, "core_siblings"))
+      *out = xasprintf("%llx\n", mask);
+    else if (!strcmp(attr, "core_siblings_list"))
+      *out = xasprintf("0-%d\n", ncpu - 1);
+    else if (!strcmp(attr, "thread_siblings"))
+      *out = strdup("1\n");
+    else if (!strcmp(attr, "thread_siblings_list"))
+      *out = strdup("0\n");
+    else
+      return -1;
     *len = strlen(*out);
     return 0;
   }
@@ -1837,7 +1963,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       !strcmp(p, "/sys/dev")) {
     *is_dir = 1;
     const char *names = !strcmp(p, "/sys/kernel")
-                            ? "ostype\nosrelease\nhostname\n"
+                            ? "ostype\nosrelease\nhostname\nmm\n"
                             : !strcmp(p, "/sys/devices")
                                   ? "system\n"
                                   : !strcmp(p, "/sys/devices/system")
@@ -1970,7 +2096,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     if (!slash) {
       *is_dir = 1;
       *out = strdup("address\nbroadcast\nmtu\nflags\noperstate\ntype\n"
-                    "statistics\n");
+                    "ifindex\niflink\ncarrier\nspeed\nduplex\nstatistics\n");
       *len = strlen(*out);
       return 0;
     }
@@ -2024,6 +2150,33 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     }
     if (!strcmp(attr, "type")) {
       *out = xasprintf("%d\n", sdl_type == 24 /* IFT_LOOP */ ? 772 : 1);
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(attr, "ifindex") || !strcmp(attr, "iflink")) {
+      *out = xasprintf("%u\n", idx);
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(attr, "carrier")) {
+      unsigned fl = 0;
+      struct ifaddrs *ia = lfs_ifaddrs();
+      if (ia) {
+        for (struct ifaddrs *i = ia; i; i = i->ifa_next)
+          if (!strcmp(i->ifa_name, name)) { fl = i->ifa_flags; break; }
+      }
+      *out = strdup((fl & IFF_UP) && (fl & IFF_RUNNING) ? "1\n" : "0\n");
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(attr, "speed") || !strcmp(attr, "duplex")) {
+      ifstat_t st;
+      if (ifstat_get(name, &st) < 0)
+        memset(&st, 0, sizeof(st));
+      if (!strcmp(attr, "speed"))
+        *out = xasprintf("%lld\n", st.baudrate ? (long long)(st.baudrate / 1000000) : -1LL);
+      else
+        *out = strdup("full\n");
       *len = strlen(*out);
       return 0;
     }

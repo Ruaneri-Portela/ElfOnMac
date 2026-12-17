@@ -1646,9 +1646,19 @@ int main(int argc, const char **argv) {
           fprintf(stderr, "[!] large image (%llu MB) mapped outside arena\n",
                   (unsigned long long)((hi - lo) >> 20));
       } else {
-        arm_arena = mmap(NULL, arm_arena_size, PROT_NONE,
-                         MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        const char *fixed_arena = getenv("EOM_FIXED_LAYOUT");
+        if (fixed_arena && fixed_arena[0] == '1')
+          /* Deterministic anchor for debugging guest layouts: the hint is
+           * honoured only when the range is free, and we verify it. */
+          arm_arena = mmap((void *)(uintptr_t)0x140000000ULL, arm_arena_size,
+                           PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        else
+          arm_arena = mmap(NULL, arm_arena_size, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         if (arm_arena == MAP_FAILED) die("mmap arena");
+        if (fixed_arena && fixed_arena[0] == '1' &&
+            (uintptr_t)arm_arena != 0x140000000ULL)
+          die("EOM_FIXED_LAYOUT: arena hint not honoured");
         desired = (uint8_t *)arm_arena + 0x100000;
         if (mprotect(desired, hi - lo, PROT_READ | PROT_WRITE) != 0)
           die("mprotect load image");

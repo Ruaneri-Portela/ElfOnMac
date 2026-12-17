@@ -92,6 +92,27 @@ int eom_vm_register_image(void *addr,size_t len){
   else insert((region){lo,hi,1,0,0,0});
   pthread_mutex_unlock(&lock);return rc;
 }
+/* Deterministic bump allocator for debugging (EOM_FIXED_LAYOUT=1): mmap at
+ * explicit addresses so a debugger can use fixed breakpoint addresses. */
+static uintptr_t g_fixed_next;
+static int fixed_layout(void){
+  static int v=-1;
+  if(v<0)v=getenv("EOM_FIXED_LAYOUT")&&getenv("EOM_FIXED_LAYOUT")[0]=='1';
+  return v;
+}
+static void *fixed_alloc(size_t n,int prot,int flags,int fd,off_t off){
+  if(!g_fixed_next)g_fixed_next=0x150000000ULL;
+  for(int t=0;t<4096;t++){
+    uintptr_t hint=g_fixed_next;
+    void *p=mmap((void *)hint,n,prot,flags,fd,off);
+    if(p==(void *)hint){g_fixed_next=(hint+n+0xffff)&~0xffffULL;return p;}
+    if(p!=MAP_FAILED)munmap(p,n);
+    g_fixed_next=(hint+n+0xffff)&~0xffffULL;
+  }
+  errno=ENOMEM;
+  return MAP_FAILED;
+}
+
 void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace){
   pthread_once(&once,init_once);
   uintptr_t lo,hi;
@@ -110,7 +131,10 @@ void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int n
     if(!covered(lo,hi,1,0,0)){errno=EPERM;goto done;}
   }
   if(!fixed&&n>budget-used){errno=ENOMEM;goto done;}
-  p=mmap(addr,n,prot,flags,fd,off);
+  if(!fixed&&!noreplace&&fixed_layout())
+    p=fixed_alloc(n,prot,flags,fd,off);
+  else
+    p=mmap(addr,n,prot,flags,fd,off);
   if(p==MAP_FAILED)goto done;
   if(noreplace&&p!=addr){munmap(p,n);p=MAP_FAILED;errno=EEXIST;goto done;}
   lo=(uintptr_t)p;hi=lo+n;

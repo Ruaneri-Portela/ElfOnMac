@@ -176,6 +176,14 @@ int eom_dev_init(const char *root) {
     if (d) closedir(d);
     chmod(pts, 0555);
   }
+  /* /dev/fd segue os descritores do processo (o host tem fdesc); /dev/shm e
+   * /dev/mqueue precisam ser diretorios graváveis para shm_open/mq_open. */
+  dev_node(g_dev_root, "fd", "/dev/fd");
+  char sub[EOM_PATH_CAP];
+  snprintf(sub, sizeof(sub), "%s/shm", g_dev_root);
+  if ((mkdir(sub, 01777) && errno != EEXIST) || chmod(sub, 01777)) return -1;
+  snprintf(sub, sizeof(sub), "%s/mqueue", g_dev_root);
+  if ((mkdir(sub, 01777) && errno != EEXIST) || chmod(sub, 01777)) return -1;
   chmod(g_dev_root, 0555);
   return 0;
 }
