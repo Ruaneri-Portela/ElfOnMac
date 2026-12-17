@@ -1,0 +1,17 @@
+# Experimental ARM64 HVF engine
+
+Run on an Apple Silicon Mac with hardware virtualization enabled:
+
+```sh
+cmake -S . -B build -DEOM_ENABLE_HVF=ON
+cmake --build build
+./build/ElfOnMac --backend=hvf /path/to/static-arm64.elf
+python3 tests/hvf_smoke.py build/ElfOnMac
+```
+
+The default engine is unchanged. The HVF runner accepts static little-endian ET_EXEC images within a bounded 64 MiB identity-mapped address space, with non-overlapping RX/RW ELF pages. It builds a Linux-style initial stack with arguments (no inherited environment), runs EL0 on a single vCPU, and forwards SVC through an EL1 vector and HVC. It handles write to stdout/stderr, getpid/gettid and exit/exit_group; other syscall numbers return Linux ENOSYS. It does not patch guest code. Unsupported exceptions terminate the runner.
+
+This is an experimental proof of the trap mechanism, not a compatible replacement for the native engine and not a security sandbox. Dynamic linking, VFS and general file descriptors, shared syscall dispatch, memory syscalls, TLS system-instruction traps, threads, signals and process lifecycle are not integrated. The common stack builder is reused, with its pointer values rebased into guest memory. The stage-1 tables restrict EL0 permissions; the stage-2 RAM mapping is broad. Hardware runtime testing is required before claiming support. Do not use untrusted guests.
+
+API reference: https://developer.apple.com/documentation/hypervisor
+Design reference (independent implementation): https://github.com/sysprog21/elfuse/blob/main/docs/internals.md

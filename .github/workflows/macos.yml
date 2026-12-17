@@ -42,6 +42,14 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$(brew --prefix);$(brew --prefix capstone)" -DX11_INCLUDE_DIR="$(brew --prefix libx11)/include" -DX11_LIBRARY="$(brew --prefix libx11)/lib/libX11.dylib" -DX11_PROTO_INCLUDE_DIR="$(brew --prefix xorgproto)/include"
       - name: Build
         run: cmake --build build --parallel 4
+      - name: Exercise experimental ARM64 HVF when available
+        if: matrix.arch == 'arm64'
+        run: |
+          if [ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" = 1 ]; then
+            python3 tests/hvf_smoke.py build/ElfOnMac
+          else
+            echo "::notice::HVF unavailable on this runner; runtime test not executed"
+          fi
       - name: Test host code and malformed ELF handling
         run: |
           ctest --test-dir build --output-on-failure
