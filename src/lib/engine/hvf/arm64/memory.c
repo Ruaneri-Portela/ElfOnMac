@@ -1,4 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include "memory.h"
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <string.h>
 
 #define PAGE HVF_PAGE
@@ -54,9 +58,8 @@ static int page_range(uint64_t a, uint64_t len, uint64_t lo, uint64_t hi,
     return 1;
 }
 
-/* Data-only mappings in this first implementation: no executable mmap,
- * no file backing, no replacement of ELF/stack/shim/heap mappings.
- * ARM page tables cannot express write-only user memory. */
+/* Data-only mappings: private file snapshots or anonymous pages.
+ * No executable mappings or destructive MAP_FIXED. */
 static int data_prot(uint64_t prot)
 {
     if (prot > 3) return -1;
@@ -64,15 +67,12 @@ static int data_prot(uint64_t prot)
            (prot & 2 ? HVF_PAGE_R | HVF_PAGE_W : 0);
 }
 
-int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t len,
-                 uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset)
+static int64_t allocate(struct hvf_memory *m, uint64_t hint, uint64_t len,
+                        uint64_t prot, int fd, uint64_t offset, uint64_t file_size)
 {
-    (void)fd; /* Linux ignores fd for MAP_ANONYMOUS. */
-    if (flags != 0x22 || offset || data_prot(prot) < 0) return -22;
-    if (!len || len > LIMIT) return -22;
+    if (data_prot(prot) < 0 || !len || len > LIMIT) return -22;
     uint64_t n = up(len), start = m->heap_limit;
     if (start >= LIMIT || n > LIMIT - start) return -12;
-    /* Treat hint as a hint: try it if the entire range is available. */
     uint64_t end;
     if (page_range(hint, len, start, LIMIT, &end)) {
         uint64_t a;
@@ -84,14 +84,51 @@ int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t len,
         if (m->flags[a / PAGE]) { run = 0; continue; }
         if (!run) base = a;
         run += PAGE;
-        if (run == n) {
-            memset(m->ram + base, 0, (size_t)n);
-            for (uint64_t p = base; p < base + n; p += PAGE)
-                set_page(m, p, HVF_PAGE_DYNAMIC | (unsigned)data_prot(prot));
-            return (int64_t)base;
+        if (run != n) continue;
+        memset(m->ram + base, 0, (size_t)n);
+        if (fd >= 0) {
+            uint64_t available = file_size - offset;
+            uint64_t count = available < n ? available : n;
+            uint64_t done = 0;
+            while (done < count) {
+                ssize_t r = pread(fd, m->ram + base + done,
+                                  (size_t)(count - done), (off_t)(offset + done));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) {
+                    memset(m->ram + base, 0, (size_t)n);
+                    return -5;
+                }
+                done += (uint64_t)r;
+            }
         }
+        for (uint64_t p = base; p < base + n; p += PAGE)
+            set_page(m, p, HVF_PAGE_DYNAMIC | (unsigned)data_prot(prot));
+        return (int64_t)base;
     }
     return -12;
+}
+
+int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t len,
+                 uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset)
+{
+    (void)fd;
+    if (flags != 0x22 || offset) return -22;
+    return allocate(m, hint, len, prot, -1, 0, 0);
+}
+
+int64_t hvf_mmap_file(struct hvf_memory *m, uint64_t hint, uint64_t len,
+                     uint64_t prot, uint64_t flags, int fd, uint64_t offset)
+{
+    if (flags != 2 || (offset & (PAGE - 1)) || offset > INT64_MAX ||
+        !len || len > LIMIT || data_prot(prot) < 0) return -22;
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) return -9;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return -19;
+    uint64_t size = (uint64_t)st.st_size;
+    /* A private snapshot cannot model SIGBUS on whole pages past EOF.
+     * Reject such ranges rather than silently exposing zero pages. */
+    if (offset >= size || up(len) > up(size - offset)) return -22;
+    return allocate(m, hint, len, prot, fd, offset, size);
 }
 
 int64_t hvf_mprotect(struct hvf_memory *m, uint64_t a, uint64_t len,

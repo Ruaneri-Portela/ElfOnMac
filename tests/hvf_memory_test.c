@@ -1,7 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
 #include "src/lib/engine/hvf/arm64/memory.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <unistd.h>
+#include <fcntl.h>
 
 int main(void)
 {
@@ -35,6 +38,21 @@ int main(void)
     assert(!hvf_access(m, a, 1, HVF_PAGE_R));
     assert(hvf_mmap(m, a, 8192, 3, 0x22, -1, 0) == a);
     assert(m->ram[a] == 0);
+    char path[] = "/tmp/eom-hvf-map-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(unlink(path) == 0);
+    assert(write(fd, "abc", 3) == 3);
+    int64_t f = hvf_mmap_file(m, 0, 4096, 3, 2, fd, 0);
+    assert(f > 0 && m->ram[f] == 'a' && m->ram[f+2] == 'c');
+    assert(m->ram[f+3] == 0);
+    m->ram[f] = 'z';
+    char c;
+    assert(lseek(fd, 0, SEEK_SET) == 0 && read(fd, &c, 1) == 1 && c == 'a');
+    assert(hvf_mmap_file(m, 0, 8192, 1, 2, fd, 0) == -22);
+    assert(hvf_mmap_file(m, 0, 4096, 5, 2, fd, 0) == -22);
+    assert(hvf_munmap(m, f, 4096) == 0);
+    close(fd);
     hvf_memory_init(m, HVF_STACK_BASE);
     assert(hvf_mmap(m, 0, 4096, 3, 0x22, -1, 0) == -12);
     free(m->ram);

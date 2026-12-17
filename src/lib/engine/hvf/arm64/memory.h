@@ -27,6 +27,8 @@ uint64_t hvf_user_descriptor(uint64_t address, unsigned flags);
 void hvf_memory_init(struct hvf_memory *m, uint64_t image_end);
 int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t length,
                  uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset);
+int64_t hvf_mmap_file(struct hvf_memory *m, uint64_t hint, uint64_t length,
+                     uint64_t prot, uint64_t flags, int fd, uint64_t offset);
 int64_t hvf_mprotect(struct hvf_memory *m, uint64_t address, uint64_t length,
                      uint64_t prot);
 int64_t hvf_munmap(struct hvf_memory *m, uint64_t address, uint64_t length);
