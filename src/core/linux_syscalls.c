@@ -1255,6 +1255,9 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
 /* Use one futex backend for both guest ISAs and CHILD_CLEARTID. The
  * backend supports wait/wake, bitsets and requeue within this process.
  * Cross-process shared futexes are not implemented. */
+/* Field address recorded from a futex call site (diagnostic): lets the
+ * bridge phases report when the TopicMonitor sem_t pointer changes. */
+static uintptr_t g_sem_field_addr;
 long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (elf_debug()) {
@@ -1273,6 +1276,14 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
       int reg=eom_vm_query(uaddr,&rlo,&rhi,&rprot,&rshared,&ranon);
       fprintf(stderr,"[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d anon=%d\n",
               reg,(unsigned long long)rlo,(unsigned long long)rhi,rprot,rshared,ranon);
+      if (fr && (op & 0x7f) == 0) {
+        uint64_t x22 = fr[432 / 8], x23 = fr[440 / 8];
+        g_sem_field_addr = (uintptr_t)x22 + 8;
+        fprintf(stderr, "[DBG]   caller x22=%#llx field[+8]=%#llx x23=%#llx\n",
+                (unsigned long long)x22,
+                (unsigned long long)*(uint64_t *)(uintptr_t)(x22 + 8),
+                (unsigned long long)x23);
+      }
     }
     int opbase = op & 0x7f;
     if (fr && (opbase == 0 || opbase == 8 || opbase == 9)) {
@@ -2024,6 +2035,10 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (getenv("ELFONMAC_DEBUG")) {
     stack_t sa;
     sigaltstack(NULL, &sa);
+    if (g_sem_field_addr)
+      fprintf(stderr, "[BRIDGE] sem field %#llx = %#llx\n",
+              (unsigned long long)g_sem_field_addr,
+              (unsigned long long)*(uint64_t *)g_sem_field_addr);
     uintptr_t cursp = 0;
     EOM_READ_SP(cursp);
     fprintf(stderr,

@@ -258,34 +258,71 @@ static struct kinfo_proc *find_proc(pid_t pid) {
   return NULL;
 }
 
+/* Copia o argv visivel do processo (NUL-separado) via KERN_PROCARGS2.
+ * Reentradas do loader carregam "--exec-argv0 <alvo> <argv do convidado>";
+ * nesse caso devolve so o argv do convidado, nao as opcoes do loader. */
+static size_t host_proc_argv(int pid, char *out, size_t cap) {
+  int argmax = 0;
+  size_t am = sizeof(argmax);
+  int mib2[2] = {CTL_KERN, KERN_ARGMAX};
+  if (sysctl(mib2, 2, &argmax, &am, NULL, 0) < 0 || argmax <= 4)
+    return 0;
+  char *args = malloc((size_t)argmax);
+  if (!args)
+    return 0;
+  int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+  size_t len = (size_t)argmax, outlen = 0;
+  if (sysctl(mib, 3, args, &len, NULL, 0) == 0 && len > sizeof(int)) {
+    int argc = *(int *)args;
+    char *p = args + sizeof(int), *end = args + len;
+    while (p < end && *p) p++;  /* caminho do executavel */
+    while (p < end && !*p) p++; /* padding */
+    char **av = argc > 0 ? malloc((size_t)argc * sizeof(*av)) : NULL;
+    int n = 0;
+    while (av && n < argc && p < end) {
+      av[n++] = p;
+      p += strnlen(p, (size_t)(end - p)) + 1;
+    }
+    int start = 0;
+    for (int i = 0; av && i + 1 < n; i++)
+      if (!strcmp(av[i], "--exec-argv0")) {
+        start = i + 2; /* pula o alvo; o argv do convidado vem depois */
+        break;
+      }
+    if (start >= n)
+      start = 0;
+    for (int i = start; av && i < n && outlen < cap; i++) {
+      size_t l = strlen(av[i]) + 1;
+      if (outlen + l > cap)
+        break;
+      memcpy(out + outlen, av[i], l);
+      outlen += l;
+    }
+    free(av);
+  }
+  free(args);
+  return outlen;
+}
+
 static const char *host_proc_comm(int pid, char *buf, size_t n) {
   if (g_chroot_dir && *g_chroot_dir && pid == 1) {
     /* O pid 1 do convidado e o init virtual, nao o launchd do host. */
     snprintf(buf, n, "init");
     return buf;
   }
-  /* argv[0] atual: o loader renomeia o processo para o binario do convidado
-   * (p_comm do kernel continua sendo o do exec do loader). */
-  int argmax = 0;
-  size_t am = sizeof(argmax);
-  int mib2[2] = {CTL_KERN, KERN_ARGMAX};
-  if (sysctl(mib2, 2, &argmax, &am, NULL, 0) == 0 && argmax > 4) {
-    char *args = malloc((size_t)argmax);
-    if (args) {
-      int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
-      size_t len = (size_t)argmax;
-      if (sysctl(mib, 3, args, &len, NULL, 0) == 0 && len > 4) {
-        char *p = args + sizeof(int), *end = args + len;
-        while (p < end && *p) p++;  /* caminho do executavel */
-        while (p < end && !*p) p++; /* padding */
-        if (p < end) {
-          snprintf(buf, n, "%.15s", p);
-          free(args);
-          return buf;
-        }
-      }
-      free(args);
-    }
+  /* Nome do programa do convidado: para o proprio processo vem do argv do
+   * convidado; para os filhos, do argv recuperado apos --exec-argv0. */
+  if (pid == getpid() && g_argc > 0 && g_argv && g_argv[0]) {
+    const char *bn = strrchr(g_argv[0], '/');
+    snprintf(buf, n, "%.15s", bn ? bn + 1 : g_argv[0]);
+    return buf;
+  }
+  char av[2048];
+  size_t alen = host_proc_argv(pid, av, sizeof(av));
+  if (alen) {
+    const char *bn = strrchr(av, '/');
+    snprintf(buf, n, "%.15s", bn ? bn + 1 : av);
+    return buf;
   }
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
   struct kinfo_proc k;
