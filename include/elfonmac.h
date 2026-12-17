@@ -392,6 +392,24 @@ long hook_execveat(int dirfd, const char *path, const char **argv,
 long hook_openat2(int dirfd, const char *path, const void *how, size_t size);
 long hook_eperm(void);
 long hook_noop(void);
+long hook_close_range(unsigned first, unsigned last, unsigned flags);
+long hook_name_to_handle_at(int dirfd, const char *path, void *handle,
+                            int *mount_id, int flags);
+long hook_open_by_handle_at(int mount_fd, void *handle, int flags);
+long hook_process_vm_readv(int pid, const struct iovec *liov,
+                           unsigned long liovcnt, const struct iovec *riov,
+                           unsigned long riovcnt, unsigned long flags);
+long hook_process_vm_writev(int pid, const struct iovec *liov,
+                            unsigned long liovcnt, const struct iovec *riov,
+                            unsigned long riovcnt, unsigned long flags);
+long hook_get_mempolicy(int *mode, unsigned long *nodemask,
+                        unsigned long maxnode, void *addr,
+                        unsigned long flags);
+long hook_sched_getattr(int pid, void *attr, unsigned size, unsigned flags);
+long hook_sched_setattr(int pid, void *attr, unsigned flags);
+long hook_pidfd_open(int pid, unsigned flags);
+long hook_pidfd_send_signal(int pidfd, int sig, void *info, unsigned flags);
+long hook_pidfd_getfd(int pidfd, int targetfd, unsigned flags);
 long hook_fsync(int fd);
 long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);

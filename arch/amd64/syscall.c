@@ -298,6 +298,12 @@ static void *clone_child(void *arg) {
                      .flags=start->flags};
   pthread_mutex_destroy(&start->gate);free(start);
   clone_ctx_t *c=&saved;
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr,
+            "[THRDBG] child tid=%d rip=%#llx stack=%#llx tls=%#llx flags=%#lx\n",
+            c->tid, (unsigned long long)c->regs.rip,
+            (unsigned long long)c->stack, (unsigned long long)c->tls,
+            c->flags);
   g_in_guest_thread=1;g_guest_tid=c->tid;
   if(c->flags&0x00200000UL)g_clear_child_tid=c->ctid;
   if((c->flags&0x01000000UL)&&c->ctid)
@@ -317,6 +323,12 @@ static void *clone_child(void *arg) {
                        c->regs.r13, c->regs.r14, c->regs.r15};
   for (int i = 14; i >= 0; i--)
     *--sp = regs[i];
+  if (getenv("EOM_DEBUG_EXEC")) {
+    fprintf(stderr, "[THRDBG] sp=%p:", (void *)sp);
+    for (int i = 0; i < 16; i++)
+      fprintf(stderr, " %#llx", (unsigned long long)sp[i]);
+    fprintf(stderr, "\n");
+  }
   __asm__ volatile(
       "mov %0, %%rsp\n\t"
       "pop %%rax\n\tpop %%rbx\n\tpop %%rcx\n\tpop %%rdx\n\t"
@@ -851,7 +863,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 236: /* vserver */ return hook_syscall_enosys();
   case 237: /* mbind */ return hook_syscall_enosys();
   case 238: /* set_mempolicy */ return hook_syscall_enosys();
-  case 239: /* get_mempolicy */ return hook_syscall_enosys();
+  case 239: return hook_get_mempolicy;
   case 240: /* mq_open */ return hook_syscall_enosys();
   case 241: /* mq_unlink */ return hook_syscall_enosys();
   case 242: /* mq_timedsend */ return hook_syscall_enosys();
@@ -911,19 +923,19 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 300: /* fanotify_init */ return hook_syscall_enosys();
   case 301: /* fanotify_mark */ return hook_syscall_enosys();
   case 302: /* prlimit64 */ return hook_syscall_enosys();
-  case 303: /* name_to_handle_at */ return hook_syscall_enosys();
-  case 304: /* open_by_handle_at */ return hook_syscall_enosys();
+  case 303: return hook_name_to_handle_at;
+  case 304: return hook_open_by_handle_at;
   case 305: /* clock_adjtime */ return hook_syscall_enosys();
   case 306: return hook_syncfs;
   case 307: /* sendmmsg */ return hook_syscall_enosys();
   case 308: /* setns */ return hook_syscall_enosys();
   case 309: /* getcpu */ return hook_syscall_enosys();
-  case 310: /* process_vm_readv */ return hook_syscall_enosys();
-  case 311: /* process_vm_writev */ return hook_syscall_enosys();
+  case 310: return hook_process_vm_readv;
+  case 311: return hook_process_vm_writev;
   case 312: /* kcmp */ return hook_syscall_enosys();
   case 313: return hook_eperm;
-  case 314: /* sched_setattr */ return hook_syscall_enosys();
-  case 315: /* sched_getattr */ return hook_syscall_enosys();
+  case 314: return hook_sched_setattr;
+  case 315: return hook_sched_getattr;
   case 316: return hook_renameat2;
   case 317: return hook_seccomp;
   case 318: /* getrandom */ return hook_syscall_enosys();
@@ -945,7 +957,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 334: /* rseq */ return hook_syscall_enosys();
   case 335: /* uretprobe */ return hook_syscall_enosys();
   case 336: /* uprobe */ return hook_syscall_enosys();
-  case 424: /* pidfd_send_signal */ return hook_syscall_enosys();
+  case 424: return hook_pidfd_send_signal;
   case 425: /* io_uring_setup */ return hook_syscall_enosys();
   case 426: /* io_uring_enter */ return hook_syscall_enosys();
   case 427: /* io_uring_register */ return hook_syscall_enosys();
@@ -955,11 +967,11 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 431: /* fsconfig */ return hook_syscall_enosys();
   case 432: /* fsmount */ return hook_syscall_enosys();
   case 433: /* fspick */ return hook_syscall_enosys();
-  case 434: /* pidfd_open */ return hook_syscall_enosys();
+  case 434: return hook_pidfd_open;
   case 435: /* clone3 */ return hook_syscall_enosys();
-  case 436: /* close_range */ return hook_syscall_enosys();
+  case 436: return hook_close_range;
   case 437: return hook_openat2;
-  case 438: /* pidfd_getfd */ return hook_syscall_enosys();
+  case 438: return hook_pidfd_getfd;
   case 439: /* faccessat2 */ return hook_syscall_enosys();
   case 440: /* process_madvise */ return hook_syscall_enosys();
   case 441: /* epoll_pwait2 */ return hook_syscall_enosys();

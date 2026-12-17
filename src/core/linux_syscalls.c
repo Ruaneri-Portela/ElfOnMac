@@ -1316,6 +1316,10 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
     {
       uintptr_t mo = 0;
       const char *mm = msr_lr ? eom_module_name(msr_lr - 4, &mo) : NULL;
+      fprintf(stderr, "[DBG] heap base=%#llx cur=%#llx tp_in_heap=%d\n",
+              (unsigned long long)(uintptr_t)guest_heap_base,
+              (unsigned long long)(uintptr_t)guest_brk_cur,
+              gt >= (uintptr_t)guest_heap_base && gt < (uintptr_t)guest_brk_cur);
       fprintf(stderr,
               "[DBG] guest_tp=%#llx registered=%d [%#llx,%#llx) prot=%d anon=%d last_msr=%s+%#llx guest_sp=%#llx\n",
               (unsigned long long)gt, reg, (unsigned long long)rlo,
@@ -4901,12 +4905,24 @@ long hook_write_g(int fd, const void *buf, size_t n) {
             nl_is_fd(fd));
   return r;
 }
+/* ---- pidfd sobre kqueue (EVFILT_PROC/NOTE_EXIT) --------------------- */
+#define EOM_PIDFD_MAX 1024
+static int g_pidfd_pid[EOM_PIDFD_MAX];
+static unsigned char g_pidfd_valid[EOM_PIDFD_MAX];
+static void pidfd_close(int fd) {
+  if (fd >= 0 && fd < EOM_PIDFD_MAX) g_pidfd_valid[fd] = 0;
+}
+static int pidfd_pid(int fd) {
+  return fd >= 0 && fd < EOM_PIDFD_MAX && g_pidfd_valid[fd] ? g_pidfd_pid[fd]
+                                                           : -1;
+}
 long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
   if (fd == eom_session_fd()) return fail(9);
   if (eom_is_full_fd(fd)) g_eom_full_fds[fd] = 0;
   timerfd_close(fd);
+  pidfd_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;
@@ -5712,6 +5728,12 @@ long hook_waitid(int idtype, int id, void *infop, int options) {
   case 0: pid = -1; break;  /* P_ALL */
   case 1: pid = id; break;   /* P_PID */
   case 2: pid = -id; break;  /* P_PGID */
+  case 3: {                 /* P_PIDFD */
+    int p = pidfd_pid(id);
+    if (p < 0) return fail(9);
+    pid = p;
+    break;
+  }
   default: return fail(22);
   }
   int wopt = 0;
@@ -5775,6 +5797,181 @@ long hook_openat2(int dirfd, const char *path, const void *how, size_t size) {
 }
 long hook_eperm(void) { return fail(1); }
 long hook_noop(void) { return 0; }
+
+/* ---- close_range ----------------------------------------------------- */
+long hook_close_range(unsigned first, unsigned last, unsigned flags) {
+  if (first > last) return fail(22);
+  if (flags & ~(2u | 4u)) return fail(22);
+  int maxfd = getdtablesize();
+  if (maxfd < 0) maxfd = 1024;
+  if (last >= (unsigned)maxfd) last = (unsigned)maxfd - 1;
+  for (unsigned fd = first; fd <= last; fd++) {
+    if (flags & 4) { /* CLOSE_RANGE_CLOEXEC */
+      fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+    } else {
+      if ((int)fd == eom_session_fd()) continue;
+      hook_close_fd((int)fd);
+    }
+  }
+  return 0;
+}
+
+/* ---- name_to_handle_at / open_by_handle_at ---------------------------
+ * O "file handle" guarda o caminho do convidado; open_by_handle_at reabre
+ * pelo mesmo mapeamento de root/binds. mount_id e sempre 1. */
+#define EOM_HANDLE_MAGIC 0x454f4d48 /* EOMH */
+struct linux_file_handle {
+  unsigned int handle_bytes;
+  int handle_type;
+  unsigned char f_handle[];
+};
+long hook_name_to_handle_at(int dirfd, const char *path, void *handle,
+                            int *mount_id, int flags) {
+  if (!handle) return fail(14);
+  struct linux_file_handle *fh = handle;
+  char hp[EOM_PATH_CAP], gp[EOM_PATH_CAP];
+  const char *host;
+  if (path && !*path && (flags & 0x1000)) { /* AT_EMPTY_PATH */
+    if (fcntl(dirfd, F_GETPATH, hp) < 0) return RET(-1);
+    host = hp;
+  } else {
+    host = map_guest_path_at(dirfd, path, !(flags & 0x100), hp, sizeof(hp));
+    if (!host) return RET(-1);
+  }
+  if (eom_path_reverse(g_chroot_dir, g_proc_root, host, gp, sizeof(gp)))
+    snprintf(gp, sizeof(gp), "%s", host);
+  size_t need = strlen(gp) + 1;
+  if (fh->handle_bytes < need) {
+    fh->handle_bytes = (unsigned)need;
+    return fail(75); /* EOVERFLOW */
+  }
+  memcpy(fh->f_handle, gp, need);
+  fh->handle_bytes = (unsigned)need;
+  fh->handle_type = EOM_HANDLE_MAGIC;
+  if (mount_id) *mount_id = 1;
+  return 0;
+}
+long hook_open_by_handle_at(int mount_fd, void *handle, int flags) {
+  (void)mount_fd;
+  struct linux_file_handle *fh = handle;
+  if (!fh || fh->handle_type != EOM_HANDLE_MAGIC) return fail(22);
+  const char *p = (const char *)fh->f_handle;
+  if (!memchr(p, 0, fh->handle_bytes)) return fail(22);
+  return hook_openat(-100, p, flags, 0);
+}
+
+/* ---- process_vm_readv/writev ---------------------------------------- */
+static long process_vm_copy(int pid, const struct iovec *liov,
+                            unsigned long liovcnt, const struct iovec *riov,
+                            unsigned long riovcnt, int to_remote) {
+  if (pid != 0 && pid != getpid()) return fail(1); /* sem task port */
+  size_t done = 0;
+  unsigned long li = 0, ri = 0;
+  size_t loff = 0, roff = 0;
+  while (li < liovcnt && ri < riovcnt) {
+    size_t lrem = liov[li].iov_len - loff;
+    size_t rrem = riov[ri].iov_len - roff;
+    size_t n = lrem < rrem ? lrem : rrem;
+    char *l = (char *)liov[li].iov_base + loff;
+    char *r = (char *)riov[ri].iov_base + roff;
+    if (to_remote) memcpy(r, l, n);
+    else memcpy(l, r, n);
+    done += n;
+    loff += n;
+    roff += n;
+    if (loff == liov[li].iov_len) { li++; loff = 0; }
+    if (roff == riov[ri].iov_len) { ri++; roff = 0; }
+  }
+  return (long)done;
+}
+long hook_process_vm_readv(int pid, const struct iovec *liov,
+                           unsigned long liovcnt, const struct iovec *riov,
+                           unsigned long riovcnt, unsigned long flags) {
+  (void)flags;
+  return process_vm_copy(pid, liov, liovcnt, riov, riovcnt, 0);
+}
+long hook_process_vm_writev(int pid, const struct iovec *liov,
+                            unsigned long liovcnt, const struct iovec *riov,
+                            unsigned long riovcnt, unsigned long flags) {
+  (void)flags;
+  return process_vm_copy(pid, liov, liovcnt, riov, riovcnt, 1);
+}
+
+/* ---- get_mempolicy (NUMA nao existe no Darwin: default) -------------- */
+long hook_get_mempolicy(int *mode, unsigned long *nodemask,
+                        unsigned long maxnode, void *addr,
+                        unsigned long flags) {
+  (void)addr; (void)flags;
+  if (mode) *mode = 0; /* MPOL_DEFAULT */
+  if (nodemask && maxnode) {
+    unsigned long bytes = (maxnode + 7) / 8;
+    if (bytes > 128) bytes = 128;
+    memset(nodemask, 0, bytes);
+  }
+  return 0;
+}
+
+/* ---- sched_getattr/setattr ------------------------------------------ */
+struct linux_sched_attr {
+  uint32_t size, sched_policy;
+  uint64_t sched_flags;
+  int32_t sched_nice;
+  uint32_t sched_priority;
+  uint64_t sched_runtime, sched_deadline, sched_period;
+  uint64_t sched_util_min, sched_util_max;
+};
+long hook_sched_getattr(int pid, void *attr, unsigned size, unsigned flags) {
+  (void)flags;
+  if (!attr || size < 48) return fail(22);
+  struct linux_sched_attr *a = attr;
+  unsigned copy = size < sizeof(*a) ? size : (unsigned)sizeof(*a);
+  memset(a, 0, copy);
+  a->size = copy;
+  a->sched_policy = 0; /* SCHED_OTHER */
+  a->sched_nice = getpriority(PRIO_PROCESS, pid);
+  return 0;
+}
+long hook_sched_setattr(int pid, void *attr, unsigned flags) {
+  (void)flags;
+  if (!attr) return fail(14);
+  struct linux_sched_attr *a = attr;
+  if (a->size < 48) return fail(22);
+  setpriority(PRIO_PROCESS, pid, a->sched_nice);
+  return 0;
+}
+
+/* ---- pidfd ----------------------------------------------------------- */
+long hook_pidfd_open(int pid, unsigned flags) {
+  if (flags) return fail(22);
+  if (pid <= 0) return fail(22);
+  if (kill(pid, 0) < 0 && errno != EPERM) return RET(-1);
+  int kq = kqueue();
+  if (kq < 0) return RET(-1);
+  if (kq >= EOM_PIDFD_MAX) { close(kq); return fail(24); }
+  struct kevent ev;
+  EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ENABLE, NOTE_EXIT, 0, 0);
+  if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
+    int e = errno;
+    close(kq);
+    errno = e;
+    return RET(-1);
+  }
+  g_pidfd_pid[kq] = pid;
+  g_pidfd_valid[kq] = 1;
+  return kq;
+}
+long hook_pidfd_send_signal(int pidfd, int sig, void *info, unsigned flags) {
+  (void)info;
+  int pid = pidfd_pid(pidfd);
+  if (pid < 0) return fail(9);
+  if (flags) return fail(22);
+  return RET(kill(pid, sig));
+}
+long hook_pidfd_getfd(int pidfd, int targetfd, unsigned flags) {
+  (void)targetfd; (void)flags;
+  if (pidfd_pid(pidfd) < 0) return fail(9);
+  return fail(1); /* sem task port para duplicar fd de outro processo */
+}
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   char mapped[EOM_PATH_CAP];
   linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));
