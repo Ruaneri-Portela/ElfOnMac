@@ -1354,7 +1354,14 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
             for (size_t h = 0; h < nh; h++)
               fprintf(stderr, " %#llx", (unsigned long long)hits[h]);
             fprintf(stderr, "\n");
-            if (nh && getenv("EOM_GUARD_SEM")) {
+            if (nh && getenv("EOM_HW_WATCH")) {
+              int rc = eom_hw_watch(hits[0]);
+              fprintf(stderr, "[HW-WATCH] arm %#llx rc=%d\n",
+                      (unsigned long long)hits[0], rc);
+              if (rc == 0)
+                armed = 1;
+            }
+            if (0 && nh && getenv("EOM_GUARD_SEM")) {
               size_t pg = (size_t)sysconf(_SC_PAGESIZE);
               uintptr_t page = hits[0] & ~(uintptr_t)(pg - 1);
               if (mprotect((void *)page, pg, PROT_READ) == 0) {

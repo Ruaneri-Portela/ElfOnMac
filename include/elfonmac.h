@@ -35,6 +35,7 @@ void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias);
 void arch_add_exec_range(uint64_t addr, size_t size);
 void arch_reset_exec_ranges(void);
 int arch_is_exec_addr(uint64_t vaddr);
+int eom_hw_watch(uintptr_t addr);
 void arch_add_imm_addr(uint64_t vaddr);
 void arch_add_fs_addr(uint64_t vaddr);
 void arch_reset_isa_lists(void);

@@ -3,6 +3,7 @@
 #include "elf/libc_stub.h"
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <mach/arm/thread_status.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <errno.h>
@@ -802,28 +803,28 @@ void *get_syscall_function(int nr) {
   case 85: /* timerfd_create */ return hook_syscall_enosys;
   case 86: /* timerfd_settime */ return hook_syscall_enosys;
   case 87: /* timerfd_gettime */ return hook_syscall_enosys;
-  case 89: /* acct */ return hook_syscall_enosys;
+  case 89: return hook_eperm;
   case 92: /* personality */ return hook_personality;
   case 95: return hook_waitid;
-  case 104: /* kexec_load */ return hook_syscall_enosys;
-  case 105: /* init_module */ return hook_syscall_enosys;
-  case 106: /* delete_module */ return hook_syscall_enosys;
+  case 104: return hook_eperm;
+  case 105: return hook_eperm;
+  case 106: return hook_eperm;
   case 107: /* timer_create */ return hook_syscall_enosys;
   case 108: /* timer_gettime */ return hook_syscall_enosys;
   case 109: /* timer_getoverrun */ return hook_syscall_enosys;
   case 110: /* timer_settime */ return hook_syscall_enosys;
   case 111: /* timer_delete */ return hook_syscall_enosys;
-  case 112: /* clock_settime */ return hook_syscall_enosys;
+  case 112: return hook_eperm;
   case 116: /* syslog */ return hook_syscall_enosys;
   case 117: /* ptrace */ return hook_syscall_enosys;
   case 118: /* sched_setparam */ return hook_syscall_enosys;
-  case 122: /* sched_setaffinity */ return hook_syscall_enosys;
+  case 122: return hook_noop;
   case 127: /* sched_rr_get_interval */ return hook_syscall_enosys;
   case 128: /* restart_syscall */ return hook_syscall_enosys;
   case 137: /* rt_sigtimedwait */ return hook_syscall_enosys;
   case 138: /* rt_sigqueueinfo */ return hook_syscall_enosys;
   case 162: /* setdomainname */ return hook_syscall_enosys;
-  case 170: /* settimeofday */ return hook_syscall_enosys;
+  case 170: return hook_eperm;
   case 171: /* adjtimex */ return hook_syscall_enosys;
   case 180: /* mq_open */ return hook_syscall_enosys;
   case 181: /* mq_unlink */ return hook_syscall_enosys;
@@ -848,8 +849,8 @@ void *get_syscall_function(int nr) {
   case 218: /* request_key */ return hook_syscall_enosys;
   case 219: /* keyctl */ return hook_syscall_enosys;
   case 223: return hook_fadvise64;
-  case 224: /* swapon */ return hook_syscall_enosys;
-  case 225: /* swapoff */ return hook_syscall_enosys;
+  case 224: return hook_eperm;
+  case 225: return hook_eperm;
   case 228: return hook_mlock;
   case 229: return hook_munlock;
   case 230: return hook_mlockall;
@@ -874,7 +875,7 @@ void *get_syscall_function(int nr) {
   case 270: /* process_vm_readv */ return hook_syscall_enosys;
   case 271: /* process_vm_writev */ return hook_syscall_enosys;
   case 272: /* kcmp */ return hook_syscall_enosys;
-  case 273: /* finit_module */ return hook_syscall_enosys;
+  case 273: return hook_eperm;
   case 274: /* sched_setattr */ return hook_syscall_enosys;
   case 275: /* sched_getattr */ return hook_syscall_enosys;
   case 276: return hook_renameat2;
@@ -906,7 +907,7 @@ void *get_syscall_function(int nr) {
   case 434: /* pidfd_open */ return hook_syscall_enosys;
   case 435: /* clone3 */ return hook_syscall_enosys;
   case 436: /* close_range */ return hook_syscall_enosys;
-  case 437: /* openat2 */ return hook_syscall_enosys;
+  case 437: return hook_openat2;
   case 438: /* pidfd_getfd */ return hook_syscall_enosys;
   case 439: /* faccessat2 */ return hook_syscall_enosys;
   case 440: /* process_madvise */ return hook_syscall_enosys;
@@ -1512,6 +1513,26 @@ uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10) {
   __builtin___clear_cache((char *)s, (char *)s + 24);
   x18_stub_used += 24;
   return (uintptr_t)s;
+}
+
+/* Hardware write watchpoint on one 8-byte address via the ARM64 debug
+ * registers (mprotect is page-granular and lldb cannot install breakpoints
+ * in loader-mapped guest memory). Returns 0 on success. */
+int eom_hw_watch(uintptr_t addr) {
+  arm_debug_state64_t ds;
+  mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
+  thread_t th = mach_thread_self();
+  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
+      KERN_SUCCESS)
+    return -1;
+  ds.__wvr[0] = addr & ~7ULL;
+  /* E | PAC=EL0+EL1 | store-only | BAS covering all 8 bytes */
+  ds.__wcr[0] = 1ULL | (3ULL << 1) | (2ULL << 3) | (0xffULL << 5);
+  ds.__mdscr_el1 |= (1ULL << 15); /* KDE: also match EL1 (kernel) accesses */
+  cnt = ARM_DEBUG_STATE64_COUNT;
+  int rc = thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt);
+  mach_port_deallocate(mach_task_self(), th);
+  return rc == KERN_SUCCESS ? 0 : -1;
 }
 
 int arch_restore_x18_on_resume(void *uctx) {
