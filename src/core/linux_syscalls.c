@@ -1106,11 +1106,13 @@ long hook_set_tid_address(void *tidptr) {
     const char *wo = getenv("EOM_HW_WATCH_TPOFF");
     extern uintptr_t eom_shadow_tp(uint64_t *);
     if (wo && !g_hw_watch_active) {
-      uintptr_t addr = eom_shadow_tp(NULL) + strtoull(wo, NULL, 0);
+      uintptr_t addr =
+          eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
       if (eom_hw_watch(addr) == 0) {
         g_hw_watch_active = 1;
-        fprintf(stderr, "[HW-WATCH] armed %#llx (tp+%s)\n",
-                (unsigned long long)addr, wo);
+        g_hw_watch_addr = addr;
+        fprintf(stderr, "[HW-WATCH] armed %#llx (tp%+lld) at tid-address\n",
+                (unsigned long long)addr, (long long)strtoll(wo, NULL, 0));
       }
     }
   }
@@ -6732,12 +6734,13 @@ static int mq_host_path(const char *name, char *out, size_t n) {
     errno = ENOENT;
     return -1;
   }
-  if (snprintf(out, n, "%s/mqueue%s", dev, name) >= (int)n) {
+  char qdir[EOM_PATH_CAP];
+  snprintf(qdir, sizeof(qdir), "%s/mqueue", dev);
+  if (mkdir(qdir, 01777) && errno != EEXIST) return -1;
+  if (snprintf(out, n, "%s%s", qdir, name) >= (int)n) {
     errno = ENAMETOOLONG;
     return -1;
   }
-  if (getenv("LFS_DEBUG"))
-    fprintf(stderr, "[MQ] dev=%s path=%s\n", dev, out);
   return 0;
 }
 static int mq_init_file(int fd, const void *attr) {
@@ -6790,37 +6793,36 @@ long hook_mq_open(const char *name, int oflag, int mode, void *attr) {
   int acc = oflag & 3;
   int nbf = (oflag & 0x800) ? O_NONBLOCK : 0;
   int cef = (oflag & 0x80000) ? O_CLOEXEC : 0;
-  int fd = -1;
+  int fd;
   if (oflag & 0x40) { /* O_CREAT */
     /* O dono real e o usuario do host: garante rw para ele mesmo quando o
      * convidado pede modo 0 (la ele seria root). */
     mode_t cmode = (mode_t)(((unsigned)mode & 0777u) | 0600u);
-    fd = open(path, O_RDWR | ((oflag & 0x80) ? O_EXCL : 0), cmode);
+    fd = open(path, O_RDWR | O_CREAT | ((oflag & 0x80) ? O_EXCL : 0), cmode);
     if (fd < 0 && errno == EEXIST && !(oflag & 0x80))
       fd = open(path, O_RDWR);
-    if (fd < 0) return RET(-1);
-    if (flock(fd, LOCK_EX) == 0) {
-      struct stat st;
-      if (fstat(fd, &st) == 0 && st.st_size == 0 &&
-          mq_init_file(fd, attr) < 0) {
-        int e = errno;
-        flock(fd, LOCK_UN);
-        close(fd);
-        errno = e;
-        return RET(-1);
-      }
-      flock(fd, LOCK_UN);
-    }
-    if (acc != O_RDWR) {
-      int nf = open(path, acc | nbf | cef);
-      close(fd);
-      fd = nf;
-    } else {
-      if (nbf) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-      if (cef) fcntl(fd, F_SETFD, FD_CLOEXEC);
-    }
   } else {
-    fd = open(path, acc | nbf | cef);
+    return RET(open(path, acc | nbf | cef));
+  }
+  if (fd < 0) return RET(-1);
+  if (flock(fd, LOCK_EX) == 0) {
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size == 0 && mq_init_file(fd, attr) < 0) {
+      int e = errno;
+      flock(fd, LOCK_UN);
+      close(fd);
+      errno = e;
+      return RET(-1);
+    }
+    flock(fd, LOCK_UN);
+  }
+  if (acc != O_RDWR) {
+    int nf = open(path, acc | nbf | cef);
+    close(fd);
+    fd = nf;
+  } else {
+    if (nbf) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    if (cef) fcntl(fd, F_SETFD, FD_CLOEXEC);
   }
   return RET(fd);
 }
@@ -6852,14 +6854,23 @@ long hook_mq_timedsend(int mqd, const char *msg, size_t len, unsigned prio,
         flock(mqd, LOCK_UN);
         return RET(-1);
       }
+      /* mq_notify: avisa uma vez quando a mensagem entra em fila vazia. */
+      int was_empty = h.count == 0;
+      int notify_pid = was_empty ? (int)h.pad[0] : 0;
+      int notify_sig = was_empty ? (int)h.pad[1] : 0;
+      if (notify_pid) h.pad[0] = h.pad[1] = 0;
       h.tail = (h.tail + 1) % h.maxmsg;
       h.count++;
       pwrite(mqd, &h, sizeof(h), 0);
       flock(mqd, LOCK_UN);
+      if (notify_pid) {
+        int hs = lin_to_mac_sig(notify_sig);
+        if (hs > 0) kill(notify_pid, hs);
+      }
       return 0;
     }
     flock(mqd, LOCK_UN);
-    if (nonblock) return fail(11); /* EAGAIN */
+    if (nonblock || mq_expired(abs)) return fail(11); /* EAGAIN */
     usleep(1000);
   }
 }
@@ -6895,9 +6906,41 @@ long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
       return (long)rh[1];
     }
     flock(mqd, LOCK_UN);
-    if (nonblock) return fail(11);
+    if (nonblock || mq_expired(abs)) return fail(11);
     usleep(1000);
   }
+}
+long hook_mq_notify(int mqd, const void *sevp) {
+  if (mq_lock(mqd, NULL, 0) < 0) return RET(-1);
+  eom_mq_hdr_t h;
+  if (mq_read_hdr(mqd, &h) < 0) {
+    flock(mqd, LOCK_UN);
+    return RET(-1);
+  }
+  if (!sevp) { /* cancela o registro */
+    h.pad[0] = h.pad[1] = 0;
+    pwrite(mqd, &h, sizeof(h), 0);
+    flock(mqd, LOCK_UN);
+    return 0;
+  }
+  /* sigevent do Linux (64-bit): sigev_value@0, sigev_signo@8, notify@12. */
+  const unsigned char *se = sevp;
+  int32_t signo = 0, notify = 0;
+  memcpy(&signo, se + 8, 4);
+  memcpy(&notify, se + 12, 4);
+  if (notify != 0 && notify != 1) { /* so SIGEV_SIGNAL/SIGEV_NONE */
+    flock(mqd, LOCK_UN);
+    return fail(22);
+  }
+  if (h.pad[0]) { /* ja registrado (qualquer processo) */
+    flock(mqd, LOCK_UN);
+    return fail(16); /* EBUSY */
+  }
+  h.pad[0] = (uint32_t)getpid();
+  h.pad[1] = notify == 0 ? (uint32_t)signo : 0;
+  pwrite(mqd, &h, sizeof(h), 0);
+  flock(mqd, LOCK_UN);
+  return 0;
 }
 long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr) {
   if (mq_lock(mqd, NULL, 0) < 0) return RET(-1);
@@ -7953,10 +7996,13 @@ long hook_uname(void *buf) {
   struct utsname u;
   memset(&u, 0, sizeof(u));
   uname(&u);
-  const char *machine = getenv("EOM_LINUX_PERSONALITY") &&
-                                strtoul(getenv("EOM_LINUX_PERSONALITY"), NULL, 0) == 8
-                            ? "armv8l"
-                            : "aarch64";
+  int p32 = getenv("EOM_LINUX_PERSONALITY") &&
+            strtoul(getenv("EOM_LINUX_PERSONALITY"), NULL, 0) == 8;
+#if defined(__x86_64__)
+  const char *machine = p32 ? "i686" : "x86_64";
+#else
+  const char *machine = p32 ? "armv8l" : "aarch64";
+#endif
   const char *fields[6] = {"Linux", u.nodename, "6.6.0",
                            "#1 SMP ElfOnMac", machine, ""};
   for (int i = 0; i < 6; i++) {

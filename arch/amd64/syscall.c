@@ -515,7 +515,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                                   (const void *)a3, a4);
   case 55: return hook_getsockopt((int)a0, (int)a1, (int)a2, (void *)a3,
                                   (void *)a4);
-  case 0:  return os_read(a0, a1, a2);                 /* read */
+  case 0:  return hook_read_g((int)a0, (void *)a1, (size_t)a2); /* read */
   case 1: {
     /*Se o convidado imprime erro de sendto do traceroute, substitui
      * pela saida do traceroute nativo do macOS. */
@@ -537,7 +537,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
         }
       }
     }
-    return os_write(a0, a1, a2);
+    return hook_write_g((int)a0, (const void *)a1, (size_t)a2);
   }
   case 2:  return os_open(-100, a0, a1, a2);           /* open */
 case 3:  return hook_close_fd((int)a0);                /* close */
@@ -546,9 +546,9 @@ case 5:  return hook_fstat((int)a0, (struct linux_stat *)(uintptr_t)a1); /* fsta
   case 6:  return os_fstatat(-100, a0, a1, 0x100);     /* lstat */
 case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
   case 9:  return (long)os_mmap(a0, a1, a2, a3, a4, a5); /* mmap */
-  case 10: return os_mprotect(a0, a1, a2);             /* mprotect */
-  case 11: return os_munmap(a0, a1);                   /* munmap */
-  case 12: return (long)os_brk(a0);                    /* brk */
+  case 10: return hook_mprotect_g((void *)a0, (size_t)a1, (int)a2); /* mprotect */
+  case 11: return hook_munmap_g((void *)a0, (size_t)a1); /* munmap */
+  case 12: return (long)hook_brk_g((void *)a0);        /* brk */
   case 17: return hook_pread64((int)a0, (void *)a1, (size_t)a2, a3);
   case 18: return hook_pwrite64((int)a0, (const void *)a1, (size_t)a2, a3);
   case 21: return hook_faccessat(-100, (const char *)a0, (int)a1, 0);
@@ -568,13 +568,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
   case 32: return hook_dup((int)a0);                       /* dup */
   case 33: return hook_dup2((int)a0, (int)a1);             /* dup2 */
   case 292: return hook_dup3((int)a0, (int)a1, (int)a2);
-  case 16: /* ioctl: termios precisa da traducao Linux <-> Darwin */
-    switch ((unsigned long)a1) {
-    case 0x5401: case 0x5402: case 0x5403: case 0x5404: case 0x540B:
-      return hook_ioctl((int)a0, (unsigned long)a1, (unsigned long)a2);
-    default:
-      return os_ioctl(a0, a1, a2);
-    }
+  case 16: return hook_ioctl((int)a0, (unsigned long)a1, (unsigned long)a2);
   case 7: return poll((struct pollfd *)a0, (nfds_t)a1, (int)a2); /* poll */
   case 57:
     if (getenv("EOM_DEBUG_EXEC")) fprintf(stderr, "[EXECDBG] fork\n");
@@ -903,7 +897,7 @@ case 233: return hook_epoll_ctl((int)a0, (int)a1, (int)a2, (void *)(uintptr_t)a3
   case 241: return hook_mq_unlink;
   case 242: return hook_mq_timedsend;
   case 243: return hook_mq_timedreceive;
-  case 244: /* mq_notify */ return hook_syscall_enosys();
+  case 244: return hook_mq_notify;
   case 245: return hook_mq_getsetattr;
   case 246: return hook_eperm;
   case 247: return hook_waitid;

@@ -620,9 +620,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             fprintf(stderr, "[HW-WATCH]   (previous pc x%d)\n", suppressed);
           suppressed = 0;
           last_pc = wpc;
-          fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx\n", hits,
-                  (unsigned long long)wpc, wmod ? wmod : "?",
-                  (unsigned long long)woff);
+          fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx val=%#llx\n",
+                  hits, (unsigned long long)wpc, wmod ? wmod : "?",
+                  (unsigned long long)woff,
+                  (unsigned long long)*(volatile uint64_t *)g_hw_watch_addr);
         }
         ss_pending = 1;
         eom_hw_watch_clear();   /* arm the single step without the watchpoint */
@@ -3043,8 +3044,8 @@ int main(int argc, const char **argv) {
 
   /* Guest shell input must not be interpreted by a host shell. */
 
-  /* Heap e TLS emulados para o convidado arm64 */
-  if (eh.e_machine == EM_AARCH64) {
+  /* Heap e TLS emulados para o convidado arm64 e x86-64 */
+  if (eh.e_machine == EM_AARCH64 || eh.e_machine == EM_X86_64) {
     guest_heap_base = mmap(NULL, GUEST_HEAP_SIZE, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANON, -1, 0);
     if (guest_heap_base == MAP_FAILED) die("guest heap");
@@ -3180,6 +3181,19 @@ int main(int argc, const char **argv) {
     pthread_jit_write_protect_np(0);
   void *entry = has_interp ? (void *)interp_entry
                            : (void *)((uint8_t *)base + (eh.e_entry - lo));
+  /* Diagnostic: hardware watchpoint on an absolute guest address from the
+   * very start of the guest lifetime. */
+  if (getenv("EOM_HW_WATCH_ADDR")) {
+    extern int g_hw_watch_active;
+    extern uintptr_t g_hw_watch_addr;
+    uintptr_t wa = (uintptr_t)strtoull(getenv("EOM_HW_WATCH_ADDR"), NULL, 0);
+    if (wa && eom_hw_watch(wa) == 0) {
+      g_hw_watch_active = 1;
+      g_hw_watch_addr = wa;
+      fprintf(stderr, "[HW-WATCH] armed %#llx from start\n",
+              (unsigned long long)wa);
+    }
+  }
   /* Diagnostic: keep the sem_t pointer field page read-only for the whole
    * guest lifetime, so the first write (wherever it happens) faults. */
   if (getenv("EOM_GUARD_SEM_ADDR")) {

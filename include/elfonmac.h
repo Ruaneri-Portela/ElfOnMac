@@ -336,6 +336,7 @@ extern size_t jit_region_external_size;
 #define LINUX_O_NOFOLLOW 0x20000
 /* x86-64 has no JIT save-frame cursor; returns NULL. */
 void *eom_cur_frame(void);
+void *hook_brk_g(void *addr);
 #else
 #define LINUX_O_DIRECTORY 0x4000
 #define LINUX_O_NOFOLLOW 0x8000
@@ -460,6 +461,7 @@ long hook_mq_timedsend(int mqd, const char *msg, size_t len, unsigned prio,
 long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
                          const struct timespec *abs);
 long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr);
+long hook_mq_notify(int mqd, const void *sevp);
 long hook_fsync(int fd);
 long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);

@@ -830,7 +830,7 @@ void *get_syscall_function(int nr) {
   case 181: return hook_mq_unlink;
   case 182: return hook_mq_timedsend;
   case 183: return hook_mq_timedreceive;
-  case 184: /* mq_notify */ return hook_syscall_enosys;
+  case 184: return hook_mq_notify;
   case 185: return hook_mq_getsetattr;
   case 186: /* msgget */ return hook_syscall_enosys;
   case 187: /* msgctl */ return hook_syscall_enosys;
