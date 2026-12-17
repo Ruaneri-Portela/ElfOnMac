@@ -2369,6 +2369,7 @@ static void jit_reserve_below_sp(uintptr_t isp) {
             (unsigned long long)isp);
 }
 
+static void rseq_abort_pc(void *uctx);
 void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
@@ -2380,6 +2381,24 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       fprintf(stderr, "[BRIDGE] sem field %#llx = %#llx\n",
               (unsigned long long)g_sem_field_addr,
               (unsigned long long)*(uint64_t *)g_sem_field_addr);
+    {
+      /* Track the word at TP-0x4b8: log every change with the signal
+       * context that observed it. */
+      extern uintptr_t eom_shadow_tp(uint64_t *);
+      static __thread uint32_t last_word;
+      uintptr_t tpv = eom_shadow_tp(NULL);
+      if (tpv > 0x10000) {
+        uint32_t word = *(volatile uint32_t *)(tpv - 0x4b8);
+        if (word != last_word) {
+          fprintf(stderr,
+                  "[TPWORD] %#x -> %#x sig=%d intpc=%#llx depth=%d\n",
+                  last_word, word, sig,
+                  (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc,
+                  bridge_depth);
+          last_word = word;
+        }
+      }
+    }
     uintptr_t cursp = 0;
     EOM_READ_SP(cursp);
     fprintf(stderr,
@@ -2452,6 +2471,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rip);
   jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp);
 #endif
+  /* rseq: sinal entregue dentro de uma secao critica desvia para abort_ip. */
+  rseq_abort_pc(uctx);
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
@@ -5925,6 +5946,7 @@ long hook_close_fd(int fd) {
   peek_close(fd);
   sfd_close(fd);
   aio_ctx_close(fd);
+  io_uring_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;
@@ -6455,7 +6477,7 @@ long hook_chdir(const char *path) {
 long hook_chroot(const char *path) {
   char mapped[EOM_PATH_CAP];
   char real[PATH_MAX];
-  if (eom_hard_mode()) {
+  if (eom_hard_mode() == EOM_HARD_MACOS) {
     /* Ja estamos num chroot(2) nativo: o pedido do convidado vira um
      * chroot real relativo a raiz atual (o processo roda como root). */
     if (!path) return fail(14);
@@ -8123,6 +8145,9 @@ static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len,
 }
 
 
+static int io_uring_is_ring(int fd);
+static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off);
+static void io_uring_close(int fd);
 void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
                  off_t off) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -8151,6 +8176,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
 
   /* Linux ignora o endereço sugerido quando MAP_FIXED não foi pedido. */
   if (!fixed && !noreplace) addr = NULL;
+  if (fd >= 0 && io_uring_is_ring(fd))
+    return io_uring_mmap(fd, addr, len, prot, off);
 
   /* The brk image cannot be replaced by guest MAP_FIXED. A legitimate
    * anonymous guard request may only change permissions inside that image. */
@@ -9841,3 +9868,270 @@ long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig) {
   return 0;
 }
 long hook_eopnotsupp(void) { return fail(95); }
+
+/* struct rseq_cs do Linux (ABI): o convidado a publica em area->rseq_cs
+ * antes de entrar na secao critica. No sinal, o kernel desvia para abort_ip
+ * se o PC interrompido estiver entre start_ip e start_ip+post_commit. */
+struct eom_rseq_cs {
+  uint32_t version;
+  uint32_t flags;
+  uint64_t start_ip;
+  uint64_t post_commit_offset;
+  uint64_t abort_ip;
+};
+static void rseq_abort_pc(void *uctx) {
+  if (!g_rseq_area || !uctx) return;
+  struct eom_rseq *r = g_rseq_area;
+  uint64_t cs = r->rseq_cs;
+  if (!cs) return;
+  ucontext_t *uc = uctx;
+#if defined(__aarch64__) || defined(__arm64__)
+  /* No arm64 os enderecos do convidado sao os do host. */
+  struct eom_rseq_cs *c = (struct eom_rseq_cs *)(uintptr_t)cs;
+  uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
+  if (c->version != 0) return;
+  if (pc < c->start_ip || pc - c->start_ip >= c->post_commit_offset) return;
+  r->rseq_cs = 0;
+  uc->uc_mcontext->__ss.__pc = (uintptr_t)c->abort_ip;
+#else
+  /* No x86-64 a imagem e rebaseada: traduz os enderecos do convidado. */
+  int64_t bias = guest_bias();
+  struct eom_rseq_cs *c =
+      (struct eom_rseq_cs *)(uintptr_t)(cs + (uint64_t)bias);
+  uint64_t start = c->start_ip + (uint64_t)bias;
+  uint64_t abort_ip = c->abort_ip + (uint64_t)bias;
+  uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__rip;
+  if (c->version != 0) return;
+  if (pc < start || pc - start >= c->post_commit_offset) return;
+  r->rseq_cs = 0;
+  uc->uc_mcontext->__ss.__rip = (uintptr_t)abort_ip;
+#endif
+}
+
+/* ---- io_uring: subconjunto sincrono (NOP/READV/WRITEV/READ/WRITE) ----
+ * O ring fd e um arquivo esparso em <tmp>; o convidado mapeia as regioes
+ * pelos offsets magicos (SQ_RING/CQ_RING/SQES), traduzidos aqui para o
+ * layout compacto do arquivo. io_uring_enter processa os SQEs na hora e
+ * publica os CQEs. */
+#define EOM_URING_MAX 64
+#define EOM_URING_SQ_OFF 0
+#define EOM_URING_CQ_OFF 0x10000
+#define EOM_URING_SQE_OFF 0x30000
+typedef struct {
+  int valid;
+  unsigned entries, sq_entries, cq_entries;
+  uint32_t sq_mask, cq_mask;
+  void *sq, *cq, *sqes;
+} eom_uring_t;
+static eom_uring_t g_uring[EOM_URING_MAX];
+static unsigned g_uring_seq;
+
+static int io_uring_is_ring(int fd) {
+  return fd >= 0 && fd < EOM_URING_MAX && g_uring[fd].valid;
+}
+static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off) {
+  off_t base;
+  if (off == 0) base = EOM_URING_SQ_OFF;
+  else if (off == (off_t)0x8000000) base = EOM_URING_CQ_OFF;
+  else if (off == (off_t)0x10000000) base = EOM_URING_SQE_OFF;
+  else {
+    errno = EINVAL;
+    return (void *)(long)-to_linux_errno(errno);
+  }
+  void *r = mmap(addr, len, prot, MAP_SHARED, fd, base);
+  return r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
+}
+static void io_uring_close(int fd) {
+  if (!io_uring_is_ring(fd)) return;
+  eom_uring_t *u = &g_uring[fd];
+  munmap(u->sq, 0x10000);
+  munmap(u->cq, 0x20000);
+  munmap(u->sqes, (size_t)u->entries * 64);
+  memset(u, 0, sizeof(*u));
+}
+
+struct eom_uring_params {
+  uint32_t sq_entries, cq_entries, flags, sq_thread_cpu, sq_thread_idle;
+  uint32_t features, wq_fd, resv[3];
+  struct {
+    uint32_t head, tail, ring_mask, ring_entries, flags, dropped, array, resv1;
+    uint64_t resv2;
+  } sq_off;
+  struct {
+    uint32_t head, tail, ring_mask, ring_entries, overflow, cqes, flags, resv1;
+    uint64_t resv2;
+  } cq_off;
+};
+typedef struct {
+  uint8_t opcode, flags;
+  uint16_t ioprio;
+  int32_t fd;
+  uint64_t off, addr;
+  uint32_t len, rw_flags;
+  uint64_t user_data;
+} eom_uring_sqe_t;
+typedef struct {
+  uint64_t user_data;
+  int32_t res;
+  uint32_t flags;
+} eom_uring_cqe_t;
+
+long hook_io_uring_setup(unsigned entries, void *params) {
+  if (!params) return fail(14);
+  if (!entries) return fail(22);
+  if (entries > 1024) entries = 1024;
+  unsigned e = 1;
+  while (e < entries) e <<= 1;
+  entries = e;
+  unsigned cqe = entries * 2;
+  const char *tmp = eom_tmp_root();
+  if (!tmp || !*tmp) return fail(2);
+  char path[EOM_PATH_CAP];
+  snprintf(path, sizeof(path), "%s/uring.%d.%u", tmp, getpid(), g_uring_seq++);
+  int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+  if (fd < 0) return RET(-1);
+  unlink(path);
+  if (fd >= EOM_URING_MAX) {
+    close(fd);
+    return fail(24);
+  }
+  if (ftruncate(fd, EOM_URING_SQE_OFF + (off_t)entries * 64) < 0) {
+    int er = errno;
+    close(fd);
+    errno = er;
+    return RET(-1);
+  }
+  void *sq = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                  EOM_URING_SQ_OFF);
+  void *cq = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                  EOM_URING_CQ_OFF);
+  void *sqes = mmap(NULL, (size_t)entries * 64, PROT_READ | PROT_WRITE,
+                    MAP_SHARED, fd, EOM_URING_SQE_OFF);
+  if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED) {
+    int er = errno;
+    if (sq != MAP_FAILED) munmap(sq, 0x10000);
+    if (cq != MAP_FAILED) munmap(cq, 0x20000);
+    if (sqes != MAP_FAILED) munmap(sqes, (size_t)entries * 64);
+    close(fd);
+    errno = er;
+    return RET(-1);
+  }
+  eom_uring_t *u = &g_uring[fd];
+  memset(u, 0, sizeof(*u));
+  u->valid = 1;
+  u->entries = entries;
+  u->sq_entries = entries;
+  u->cq_entries = cqe;
+  u->sq_mask = entries - 1;
+  u->cq_mask = cqe - 1;
+  u->sq = sq;
+  u->cq = cq;
+  u->sqes = sqes;
+  uint32_t *s32 = sq, *c32 = cq;
+  s32[0] = s32[1] = 0;
+  s32[2] = u->sq_mask;
+  s32[3] = entries;
+  s32[4] = s32[5] = 0;
+  for (unsigned i = 0; i < entries; i++) s32[6 + i] = i; /* sq_array */
+  c32[0] = c32[1] = 0;
+  c32[2] = u->cq_mask;
+  c32[3] = cqe;
+  c32[4] = c32[5] = 0;
+  struct eom_uring_params *p = params;
+  memset(p, 0, sizeof(*p));
+  p->sq_entries = entries;
+  p->cq_entries = cqe;
+  p->sq_off.head = 0;
+  p->sq_off.tail = 4;
+  p->sq_off.ring_mask = 8;
+  p->sq_off.ring_entries = 12;
+  p->sq_off.flags = 16;
+  p->sq_off.dropped = 20;
+  p->sq_off.array = 24;
+  p->cq_off.head = 0;
+  p->cq_off.tail = 4;
+  p->cq_off.ring_mask = 8;
+  p->cq_off.ring_entries = 12;
+  p->cq_off.overflow = 16;
+  p->cq_off.flags = 20;
+  p->cq_off.cqes = 24;
+  return fd;
+}
+static int64_t uring_exec(eom_uring_sqe_t *s) {
+  ssize_t r;
+  switch (s->opcode) {
+  case 0: /* NOP */
+    return 0;
+  case 1: /* READV */
+    r = s->off == (uint64_t)-1
+            ? readv(s->fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len)
+            : preadv(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+                     (int)s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 2: /* WRITEV */
+    r = s->off == (uint64_t)-1
+            ? writev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+                     (int)s->len)
+            : pwritev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+                      (int)s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 22: /* READ */
+    r = s->off == (uint64_t)-1
+            ? read(s->fd, (void *)(uintptr_t)s->addr, s->len)
+            : pread(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 23: /* WRITE */
+    r = s->off == (uint64_t)-1
+            ? write(s->fd, (void *)(uintptr_t)s->addr, s->len)
+            : pwrite(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  default:
+    return -22; /* EINVAL */
+  }
+}
+long hook_io_uring_enter(unsigned fd, unsigned to_submit,
+                         unsigned min_complete, unsigned flags, const void *sig,
+                         size_t sigsz) {
+  (void)sig;
+  (void)sigsz;
+  if (!io_uring_is_ring((int)fd)) return fail(9);
+  eom_uring_t *u = &g_uring[fd];
+  uint32_t *sq = u->sq, *cq = u->cq;
+  uint32_t *sq_array = (uint32_t *)((char *)u->sq + 24);
+  eom_uring_cqe_t *cqes = (eom_uring_cqe_t *)((char *)u->cq + 24);
+  unsigned done = 0;
+  for (unsigned n = 0; n < to_submit; n++) {
+    uint32_t head = __atomic_load_n(&sq[0], __ATOMIC_ACQUIRE);
+    uint32_t tail = __atomic_load_n(&sq[1], __ATOMIC_ACQUIRE);
+    if (head == tail) break;
+    uint32_t idx = __atomic_load_n(&sq_array[head & u->sq_mask], __ATOMIC_RELAXED);
+    eom_uring_sqe_t *sqe = (eom_uring_sqe_t *)((char *)u->sqes + (size_t)idx * 64);
+    int64_t res = uring_exec(sqe);
+    uint32_t ct = __atomic_load_n(&cq[1], __ATOMIC_RELAXED);
+    eom_uring_cqe_t *cqe = &cqes[ct & u->cq_mask];
+    cqe->user_data = sqe->user_data;
+    cqe->res = (int32_t)res;
+    cqe->flags = 0;
+    __atomic_store_n(&cq[1], ct + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&sq[0], head + 1, __ATOMIC_RELEASE);
+    done++;
+  }
+  if ((flags & 1) && min_complete) { /* IORING_ENTER_GETEVENTS */
+    uint32_t ct = __atomic_load_n(&cq[1], __ATOMIC_ACQUIRE);
+    uint32_t ch = __atomic_load_n(&cq[0], __ATOMIC_ACQUIRE);
+    if (ct - ch < min_complete) return fail(11); /* EAGAIN: nada assincrono */
+  }
+  return done;
+}
+long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
+                            unsigned nr_args) {
+  if (!io_uring_is_ring((int)fd)) return fail(9);
+  (void)arg;
+  (void)nr_args;
+  switch (opcode) {
+  case 0: case 1: case 2: case 3: case 4: case 5: case 13:
+    return 0; /* buffers/files/eventfd: o subconjunto sincrono nao usa */
+  default:
+    return fail(22);
+  }
+}

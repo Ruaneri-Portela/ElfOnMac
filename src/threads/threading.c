@@ -311,8 +311,11 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     return r;
   }
   if (base == FUTEX_WAKE || base == FUTEX_WAKE_BITSET) {
-    if (val > INT32_MAX)
-      return -22;
+    /* The kernel takes an int: a negative count wakes everyone (musl's
+     * __wake passes -1 for "all"). */
+    int wake_count = (int32_t)val;
+    if (wake_count < 0)
+      wake_count = INT32_MAX;
     if (getenv("EOM_SKIP_FUTEX_WAKE"))
       return 0; /* diagnostic: wake without touching the queue */
     if (queue_depth) {
@@ -321,13 +324,13 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
        * of deadlocking. */
       if (pthread_mutex_trylock(&queue_lock))
         return 0;
-      int n = wake_locked(uaddr, (int)val, mask);
+      int n = wake_locked(uaddr, wake_count, mask);
       pthread_mutex_unlock(&queue_lock);
       return n;
     }
     pthread_mutex_lock(&queue_lock);
     queue_depth = 1;
-    int n = wake_locked(uaddr, (int)val, mask);
+    int n = wake_locked(uaddr, wake_count, mask);
     queue_depth = 0;
     pthread_mutex_unlock(&queue_lock);
     return n;

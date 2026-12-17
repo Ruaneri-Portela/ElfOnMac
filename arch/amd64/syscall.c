@@ -100,28 +100,19 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
   }
   /* Unknown traps must not become guest syscalls or skip instructions. */
   if (g_hw_watch_addr) {
+    static int whits;
     uintptr_t hoff = 0;
     const char *hm = eom_module_name((uintptr_t)sc->__rip, &hoff);
     uint64_t val = 0;
     memcpy(&val, (void *)g_hw_watch_addr, sizeof(val));
     fprintf(stderr,
-            "[HW-WATCH] writer rip=%s+%#llx addr=%#llx value=%#llx\n",
-            hm ? hm : "?", (unsigned long long)hoff,
+            "[HW-WATCH] #%d writer rip=%s+%#llx addr=%#llx value=%#llx\n",
+            whits, hm ? hm : "?", (unsigned long long)hoff,
             (unsigned long long)g_hw_watch_addr, (unsigned long long)val);
-    uint64_t sw[12] = {0};
-    mach_vm_size_t sg = 0;
-    if (mach_vm_read_overwrite(mach_task_self(),
-                               (mach_vm_address_t)sc->__rsp, sizeof(sw),
-                               (mach_vm_address_t)(uintptr_t)sw,
-                               &sg) == KERN_SUCCESS)
-      for (int k = 0; k < (int)(sg / sizeof(sw[0])); k++) {
-        uintptr_t soff = 0;
-        const char *sm = eom_module_name(sw[k], &soff);
-        if (sm)
-          fprintf(stderr, "[HW-WATCH] stk[%d]=%s+%#llx\n", k, sm,
-                  (unsigned long long)soff);
-      }
-    eom_hw_watch_clear();
+    if (whits++ < 40)
+      eom_hw_watch(g_hw_watch_addr);
+    else
+      eom_hw_watch_clear();
     return;
   }
   struct sigaction sa={0};
@@ -205,6 +196,7 @@ int eom_hw_watch(uintptr_t addr) {
     return -1;
   }
   ds.__dr0 = addr & ~7ULL;
+  ds.__dr6 = 0;
   ds.__dr7 &= ~0xF0001ULL;                    /* L0 | RW0 | LEN0 */
   ds.__dr7 |= 0x1ULL | (0x1ULL << 16) | (0x2ULL << 18); /* enable, write, 8B */
   cnt = x86_DEBUG_STATE64_COUNT;

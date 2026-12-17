@@ -30,7 +30,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 | `--bind /absolute/path` | Map the same path in host and guest |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
 | `--block DEV[,DEV...]` | Expose only these block devices in the guest `/dev` (`all`, `none`; repeatable). Default inside `--root`: none |
-| `--chroot-hard MODE` | Use a real macOS `chroot(2)` (requires root): `one-shot`, `userland` or `macos` |
+| `--chroot-hard MODE` | Isolation mode: `one-shot` (no chroot), `userland` (emulated chroot inside the process) or `macos` (native macOS `chroot(2)`, requires root) |
 | `--tmp DIR`, `--tmp_path DIR` | Force the guest `/tmp` directory (created if needed); also applies inside `--root` |
 | `--libc-stub` / `--no-libc-stub` | Force / disable the automatic fallback bridge |
 | `-h`, `--help` | Print the full option and environment summary |
@@ -53,7 +53,7 @@ Inside `--root`, `/dev` contains no disk nodes by default. `--block all` exposes
 
 ## Native chroot (chroot-hard)
 
-`--chroot-hard MODE` calls the real macOS `chroot(2)` on `--root` instead of emulating paths (requires root). Modes: `one-shot` runs a single ELF command with the rootfs's own `/dev`, `/proc` and `/tmp`; `userland` additionally sets up the emulated Linux environment (device nodes, `/proc`, `/sys`, private `/tmp`) inside the root before running the ELF; `macos` does not load an ELF at all - it `execv`s a native Mach-O command (default `/bin/sh`) inside the root, which is useful to enter a macOS userland chroot. `--bind` cannot be combined with a hard chroot.
+`--chroot-hard MODE` selects how the guest filesystem is presented. `one-shot` runs without any chroot (host paths, no `--root`); `userland` is the emulated chroot inside the process (the normal `--root` path translation); `macos` uses the real macOS `chroot(2)` (requires root and `--root`, and cannot be combined with `--bind`). In `macos` mode the target may be a native Mach-O command instead of an ELF: it is `execv`ed inside the root (default `/bin/sh`).
 
 ## Root filesystem and libc
 

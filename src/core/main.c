@@ -1319,8 +1319,9 @@ static void print_help(const char *prog) {
 "                            (all, none; default: none inside --root)\n"
 "  --block DEV[,DEV...]      expose only these block devices in /dev\n"
 "                            (all, none; default: none inside --root)\n"
-"  --chroot-hard MODE        use native macOS chroot(2) (requires root):\n"
-"                            one-shot, userland or macos\n"
+"  --chroot-hard MODE        isolation mode: one-shot (no chroot),\n"
+"                            userland (emulated chroot) or macos (native\n"
+"                            macOS chroot(2), requires root)\n"
 "  --tmp DIR, --tmp_path DIR  force DIR as the guest /tmp (created if needed)\n"
 "  --libc-stub                force the libc bridge\n"
 "  --no-libc-stub             disable the libc bridge\n"
@@ -1501,32 +1502,43 @@ int main(int argc, const char **argv) {
    * /tmp, mounts, pids e rede do host. No chroot, /dev e /tmp passam a ser
    * mapeados (--tmp/--tmp_path forcam um diretorio fixo). */
   int hard = eom_hard_mode();
-  if (hard && exec_mode) {
-    fprintf(stderr, "[-] --chroot-hard cannot be combined with --exec\n");
-    return 1;
-  }
-  if (hard && eom_bind_count()) {
-    fprintf(stderr, "[-] --chroot-hard cannot be combined with --bind\n");
-    return 1;
-  }
-  if (hard && (!g_chroot_dir || !*g_chroot_dir)) {
-    fprintf(stderr, "[-] --chroot-hard requires --root DIR\n");
-    return 1;
-  }
-  if (hard) {
+  if (hard == EOM_HARD_MACOS) {
+    if (exec_mode) {
+      fprintf(stderr, "[-] --chroot-hard macos cannot be combined with --exec\n");
+      return 1;
+    }
+    if (eom_bind_count()) {
+      fprintf(stderr, "[-] --chroot-hard macos cannot be combined with --bind\n");
+      return 1;
+    }
+    if (!g_chroot_dir || !*g_chroot_dir) {
+      fprintf(stderr, "[-] --chroot-hard macos requires --root DIR\n");
+      return 1;
+    }
     /* chroot(2) nativo: depois dele o /dev do host deixa de existir, por
      * isso preparamos device nodes reais dentro da raiz. */
     if (eom_hard_prepare(g_chroot_dir, hard)) {
-      fprintf(stderr, "[-] chroot-hard (%s) prepare: %s\n",
-              eom_hard_mode_name(), strerror(errno));
+      fprintf(stderr, "[-] chroot-hard (macos) prepare: %s\n",
+              strerror(errno));
       return 1;
     }
     if (eom_hard_enter(g_chroot_dir)) {
-      fprintf(stderr, "[-] chroot-hard (%s) enter: %s\n",
-              eom_hard_mode_name(), strerror(errno));
+      fprintf(stderr, "[-] chroot-hard (macos) enter: %s\n", strerror(errno));
       return 1;
     }
     g_chroot_dir = "/"; /* daqui em diante a traducao e identidade */
+  } else if (hard == EOM_HARD_USERLAND) {
+    if (!g_chroot_dir || !*g_chroot_dir) {
+      fprintf(stderr, "[-] --chroot-hard userland requires --root DIR\n");
+      return 1;
+    }
+  } else if (hard == EOM_HARD_ONESHOT) {
+    if (g_chroot_dir && *g_chroot_dir) {
+      fprintf(stderr,
+              "[-] --chroot-hard one-shot runs without a chroot; remove "
+              "--root\n");
+      return 1;
+    }
   }
   int rooted = g_chroot_dir && *g_chroot_dir;
   if (hard == EOM_HARD_MACOS) {
@@ -1542,10 +1554,10 @@ int main(int argc, const char **argv) {
             strerror(errno));
     return 1;
   }
-  if (hard != EOM_HARD_ONESHOT &&
-      (rooted || tmp_dir || getenv("EOM_TMP_DIR")) && eom_tmp_init(tmp_dir))
+  if ((rooted || tmp_dir || getenv("EOM_TMP_DIR")) && eom_tmp_init(tmp_dir))
     die("init /tmp");
-  if (!hard && rooted && eom_dev_init(g_chroot_dir)) die("init /dev");
+  if (rooted && hard != EOM_HARD_MACOS && eom_dev_init(g_chroot_dir))
+    die("init /dev");
   if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
     die("chdir root");
   /* Nao alterar o grupo de processo do terminal: isso faz o zsh suspender
@@ -1580,8 +1592,7 @@ int main(int argc, const char **argv) {
     if (realpath(g_guest_elf, guest_real))
       g_guest_elf = strdup(guest_real);
   }
-  if (hard != EOM_HARD_ONESHOT)
-    init_proc_fs();
+  init_proc_fs();
   /* Applets de dump de bytes: implementacao nativa no host (o caminho
    * readv/TLS do musl nao e suportado pelo Darwin). */
   if (argc > 2 && getenv("EOM_NATIVE_HELPERS") && !g_chroot_dir && !eom_bind_count()) {

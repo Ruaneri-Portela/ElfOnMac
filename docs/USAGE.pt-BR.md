@@ -30,7 +30,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
-| `--chroot-hard MODE` | Usa `chroot(2)` nativo do macOS (exige root): `one-shot`, `userland` ou `macos` |
+| `--chroot-hard MODE` | Modo de isolamento: `one-shot` (sem chroot), `userland` (chroot emulado no processo) ou `macos` (`chroot(2)` nativo do macOS, exige root) |
 | `--tmp DIR`, `--tmp_path DIR` | Força o diretório `/tmp` do convidado (criado se preciso); vale também dentro de `--root` |
 | `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
 | `-h`, `--help` | Mostra o resumo completo de opções e ambiente |
@@ -53,7 +53,7 @@ Dentro de `--root`, o `/dev` não tem nós de disco por padrão. `--block all` e
 
 ## Chroot nativo (chroot-hard)
 
-`--chroot-hard MODE` chama o `chroot(2)` real do macOS em `--root` em vez de emular caminhos (exige root). Modos: `one-shot` roda um único comando ELF com o `/dev`, `/proc` e `/tmp` do próprio rootfs; `userland` monta também o ambiente Linux emulado (device nodes, `/proc`, `/sys`, `/tmp` privado) dentro da raiz antes de rodar o ELF; `macos` não carrega ELF nenhum - faz `execv` de um comando Mach-O nativo (padrão `/bin/sh`) dentro da raiz, útil para entrar num userland macOS. `--bind` não pode ser combinado com chroot nativo.
+`--chroot-hard MODE` escolhe como o sistema de arquivos do convidado é apresentado. `one-shot` roda sem chroot nenhum (caminhos do host, sem `--root`); `userland` é o chroot emulado dentro do processo (a tradução de caminhos normal do `--root`); `macos` usa o `chroot(2)` real do macOS (exige root e `--root`, e não pode ser combinado com `--bind`). No modo `macos` o alvo pode ser um comando Mach-O nativo em vez de ELF: ele é executado com `execv` dentro da raiz (padrão `/bin/sh`).
 
 ## Rootfs e libc
 
