@@ -136,6 +136,7 @@ void eom_fault_summary(void) {
 static char g_proc_root[128];
 static char g_sys_root[128];
 static int g_sys_materialized;
+static char g_sys_done_root[128];
 
 static int materialize_sys_tree(const char *guest, const char *host,
                                 unsigned depth);
@@ -145,14 +146,17 @@ static int materialize_sys_tree(const char *guest, const char *host,
 static void materialize_sys_tree_lazy(void) {
   /* Nao usar pthread_once: uma chamada antes de g_sys_root existir marcaria o
    * once como consumido e a arvore nunca seria construida. */
-  if (!g_sys_root[0] || g_sys_materialized) return;
-  /* So marca sucesso: a primeira tentativa pode correr cedo demais e falhar;
-   * uma chamada posterior (antes de entrar no convidado) tenta de novo. */
+  if (!g_sys_root[0]) return;
+  /* Exec em processo chama main() de novo e init_proc_fs cria outra raiz:
+   * materializa de novo quando o diretorio muda. */
+  if (g_sys_materialized && !strcmp(g_sys_done_root, g_sys_root)) return;
   int rc = materialize_sys_tree("/sys", g_sys_root, 0);
   if (getenv("EOM_DEBUG_SYS"))
     fprintf(stderr, "[SYS] materialize root=%s rc=%d\n", g_sys_root, rc);
-  if (rc == 0)
+  if (rc == 0) {
     g_sys_materialized = 1;
+    snprintf(g_sys_done_root, sizeof(g_sys_done_root), "%s", g_sys_root);
+  }
 }
 void eom_sys_materialize(void) { materialize_sys_tree_lazy(); }
 
@@ -365,15 +369,20 @@ void init_proc_fs(void) {
     snprintf(proc_sys_host, sizeof(proc_sys_host), "%s/sys", g_proc_root);
     materialize_sys_tree("/proc/sys", proc_sys_host, 0);
   }
-  char sys_tmpl[] = "/tmp/eom.sys.XXXXXX";
-  if (mkdtemp(sys_tmpl)) {
-    snprintf(g_sys_root, sizeof(g_sys_root), "%s", sys_tmpl);
-    /* Materializing /sys lazily on first access saves ~20 ms per startup,
-     * but building it later from a hook has been observed to crash inside
-     * Darwin's malloc (e.g. brctl), so eager is the default and
-     * EOM_SYS_LAZY=1 opts into the fast path. */
-    if (!getenv("EOM_SYS_LAZY"))
-      materialize_sys_tree_lazy();
+  /* Reusa a raiz /sys quando main() reentra no mesmo processo (exec em
+   * processo): um cwd herdado dentro da arvore antiga deixaria de bater
+   * certo com a nova raiz. */
+  if (!g_sys_root[0]) {
+    char sys_tmpl[] = "/tmp/eom.sys.XXXXXX";
+    if (mkdtemp(sys_tmpl)) {
+      snprintf(g_sys_root, sizeof(g_sys_root), "%s", sys_tmpl);
+      /* Materializing /sys lazily on first access saves ~20 ms per startup,
+       * but building it later from a hook has been observed to crash inside
+       * Darwin's malloc (e.g. brctl), so eager is the default and
+       * EOM_SYS_LAZY=1 opts into the fast path. */
+      if (!getenv("EOM_SYS_LAZY"))
+        materialize_sys_tree_lazy();
+    }
   }
 
   char path[256];
@@ -4901,7 +4910,7 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
                           strncmp(path, "/proc/", 6) == 0);
   if (was_proc && (flags & 0x3) == 0) /* O_RDONLY: renova conteudo real */
     proc_refresh(path);
-  else if (path && path[0] != '/' && g_proc_root[0] &&
+  else if (path && path[0] != '/' && (g_proc_root[0] || g_sys_root[0]) &&
            (flags & 0x3) == 0) {
     /* relativo a um diretorio /proc (dirfd ou chdir previo do convidado) */
     char hostdir[1024];
@@ -4936,6 +4945,17 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
         proc_refresh(guest);
         snprintf(proc_relative_path, sizeof(proc_relative_path), "%s%s",
                  g_proc_root, guest + 5);
+      } else if (g_sys_root[0] && realpath(g_sys_root, root_real) &&
+                 !strncmp(hd, root_real, strlen(root_real))) {
+        /* relativo a um diretorio /sys: reconstroi o caminho do convidado */
+        char guest[1200];
+        size_t rl = strlen(root_real);
+        if (!strcmp(path, "."))
+          snprintf(guest, sizeof(guest), "/sys%s", hd + rl);
+        else
+          snprintf(guest, sizeof(guest), "/sys%s/%s", hd + rl, path);
+        snprintf(proc_relative_path, sizeof(proc_relative_path), "%s%s",
+                 g_sys_root, guest + 4);
       } else if (elf_debug()) {
         fprintf(stderr, "[PROC] relative open outside proc hd=%s root=%s\n",
                 hd, root);
@@ -11503,6 +11523,18 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
       }
       if (jop == 0x80) { /* CALL */
         switch (in.imm) {
+        case 26: { /* skb_load_bytes: le do "pacote" (data_in) */
+          uint32_t boff = (uint32_t)reg[1];
+          void *bdst = (void *)(uintptr_t)reg[2];
+          uint32_t blen = (uint32_t)reg[3];
+          if (!bdst || (uint64_t)boff + blen > data_len) {
+            reg[0] = (uint64_t)(int64_t)-14; /* EFAULT */
+            break;
+          }
+          memcpy(bdst, data + boff, blen);
+          reg[0] = 0;
+          break;
+        }
         case 28: { /* csum_diff(from, from_size, to, to_size, seed) */
           const void *fp = (const void *)(uintptr_t)reg[1];
           unsigned fl = (unsigned)reg[2];
