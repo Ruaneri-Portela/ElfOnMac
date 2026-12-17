@@ -798,7 +798,7 @@ void *get_syscall_function(int nr) {
   case 74: /* signalfd4 */ return hook_syscall_enosys;
   case 75: return hook_vmsplice;
   case 76: return hook_splice;
-  case 77: /* tee */ return hook_syscall_enosys;
+  case 77: return hook_tee;
   case 84: return hook_sync_file_range;
   case 85: return hook_timerfd_create;
   case 86: return hook_timerfd_settime;

@@ -588,21 +588,21 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       }
     }
     {
-      extern int g_hw_watch_active;
+      extern __thread int g_hw_watch_on;
+      extern __thread uintptr_t g_hw_watch_at;
       static int ss_pending, hits;
-      if (sig == SIGTRAP && g_hw_watch_active) {
+      if (sig == SIGTRAP && g_hw_watch_on) {
         static uintptr_t last_pc;
         static int suppressed;
-        extern uintptr_t g_hw_watch_addr;
         if (ss_pending) {
           /* The watched store executed with the watchpoint disarmed:
            * re-arm it and drop single step. */
           ss_pending = 0;
           eom_hw_singlestep(0);
-          eom_hw_watch(g_hw_watch_addr);
+          eom_hw_watch(g_hw_watch_at);
           if (++hits >= 20000) {
             eom_hw_watch_clear();
-            g_hw_watch_active = 0;
+            g_hw_watch_on = 0;
           }
           return;
         }
@@ -623,7 +623,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx val=%#llx\n",
                   hits, (unsigned long long)wpc, wmod ? wmod : "?",
                   (unsigned long long)woff,
-                  (unsigned long long)*(volatile uint64_t *)g_hw_watch_addr);
+                  (unsigned long long)*(volatile uint64_t *)g_hw_watch_at);
         }
         ss_pending = 1;
         eom_hw_watch_clear();   /* arm the single step without the watchpoint */
@@ -3184,12 +3184,12 @@ int main(int argc, const char **argv) {
   /* Diagnostic: hardware watchpoint on an absolute guest address from the
    * very start of the guest lifetime. */
   if (getenv("EOM_HW_WATCH_ADDR")) {
-    extern int g_hw_watch_active;
-    extern uintptr_t g_hw_watch_addr;
+    extern __thread int g_hw_watch_on;
+    extern __thread uintptr_t g_hw_watch_at;
     uintptr_t wa = (uintptr_t)strtoull(getenv("EOM_HW_WATCH_ADDR"), NULL, 0);
     if (wa && eom_hw_watch(wa) == 0) {
-      g_hw_watch_active = 1;
-      g_hw_watch_addr = wa;
+      g_hw_watch_on = 1;
+      g_hw_watch_at = wa;
       fprintf(stderr, "[HW-WATCH] armed %#llx from start\n",
               (unsigned long long)wa);
     }

@@ -397,6 +397,7 @@ long hook_lremovexattr(const char *path, const char *name);
 long hook_fremovexattr(int fd, const char *name);
 long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out,
                  size_t len, unsigned flags);
+long hook_tee(int fd_in, int fd_out, size_t len, unsigned flags);
 long hook_vmsplice(int fd, const void *iov, unsigned long nr,
                    unsigned flags);
 long hook_seccomp(unsigned op, unsigned flags, const void *args);

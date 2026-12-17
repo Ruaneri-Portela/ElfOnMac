@@ -1097,22 +1097,26 @@ long hook_exit_group(int code) {
   _exit(code); /* exit_group terminates all host threads, not just caller */
 }
 extern __thread int *g_clear_child_tid;
-int g_hw_watch_active;
-uintptr_t g_hw_watch_addr;
+__thread int g_hw_watch_on;
+__thread uintptr_t g_hw_watch_at;
 long hook_set_tid_address(void *tidptr) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   {
-    extern int g_hw_watch_active;
-    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
     extern uintptr_t eom_shadow_tp(uint64_t *);
-    if (wo && !g_hw_watch_active) {
+    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
+    if (wo && !g_hw_watch_on) {
       uintptr_t addr =
           eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
-      if (eom_hw_watch(addr) == 0) {
-        g_hw_watch_active = 1;
-        g_hw_watch_addr = addr;
-        fprintf(stderr, "[HW-WATCH] armed %#llx (tp%+lld) at tid-address\n",
-                (unsigned long long)addr, (long long)strtoll(wo, NULL, 0));
+      int wrc = eom_hw_watch(addr);
+      if (wrc == 0) {
+        g_hw_watch_on = 1;
+        g_hw_watch_at = addr;
+        fprintf(stderr, "[HW-WATCH] armed %#llx (tp%+lld) thread=%d\n",
+                (unsigned long long)addr, (long long)strtoll(wo, NULL, 0),
+                getpid());
+      } else {
+        fprintf(stderr, "[HW-WATCH] arm failed %#llx rc=%d\n",
+                (unsigned long long)addr, wrc);
       }
     }
   }
@@ -2225,16 +2229,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   {
     extern int g_hw_watch_active;
     extern uintptr_t eom_shadow_tp(uint64_t *);
-    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
-    if (wo && !g_hw_watch_active) {
-      uintptr_t addr = eom_shadow_tp(NULL) + strtoull(wo, NULL, 0);
-      if (eom_hw_watch(addr) == 0) {
-        g_hw_watch_active = 1;
-        g_hw_watch_addr = addr;
-        fprintf(stderr, "[HW-WATCH] armed %#llx (tp+%s) at signal\n",
-                (unsigned long long)addr, wo);
-      }
-    }
+
   }
   bridge_depth++;
   /* A corrupt signal frame cannot be interpreted as a ucontext: bail out
@@ -3365,6 +3360,19 @@ static void *thread_starter(void *arg) {
   }
   extern void arch_register_tp(uintptr_t);
   arch_register_tp(t.tls);
+  {
+    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
+    if (wo && t.tls && !g_hw_watch_on) {
+      uintptr_t addr = t.tls + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
+      int wrc = eom_hw_watch(addr);
+      fprintf(stderr, "[HW-WATCH] thread arm %#llx (tls%+lld) rc=%d\n",
+              (unsigned long long)addr, (long long)strtoll(wo, NULL, 0), wrc);
+      if (wrc == 0) {
+        g_hw_watch_on = 1;
+        g_hw_watch_at = addr;
+      }
+    }
+  }
   run_guest_thread(t.stack, t.tls, t.regs);
   return NULL; /* nao deve acontecer */
 }
@@ -4990,8 +4998,98 @@ static long inotify_duplicate(int src, long dst) {
   return dst;
 }
 
+/* ---- tee: duplica dados de um pipe sem consumir --------------------
+ * O Darwin nao tem MSG_PEEK em pipes, entao o tee le do pipe de entrada e
+ * guarda o que leu num buffer de "devolucao" consultado por read/readv/
+ * splice antes do fd real. */
+#define EOM_PEEK_MAX 1024
+typedef struct {
+  unsigned char *buf;
+  size_t len, off;
+} eom_peek_t;
+static eom_peek_t g_peek[EOM_PEEK_MAX];
+static pthread_mutex_t g_peek_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* -2 = sem buffer de devolucao; senao devolve o que copiou. */
+static ssize_t peek_take(int fd, void *buf, size_t n) {
+  if (fd < 0 || fd >= EOM_PEEK_MAX) return -2;
+  pthread_mutex_lock(&g_peek_lock);
+  eom_peek_t *p = &g_peek[fd];
+  if (!p->buf) {
+    pthread_mutex_unlock(&g_peek_lock);
+    return -2;
+  }
+  size_t avail = p->len - p->off;
+  size_t c = n < avail ? n : avail;
+  if (buf && c) memcpy(buf, p->buf + p->off, c);
+  p->off += c;
+  if (p->off == p->len) {
+    free(p->buf);
+    memset(p, 0, sizeof(*p));
+  }
+  pthread_mutex_unlock(&g_peek_lock);
+  return (ssize_t)c;
+}
+static void peek_close(int fd) {
+  if (fd < 0 || fd >= EOM_PEEK_MAX) return;
+  pthread_mutex_lock(&g_peek_lock);
+  free(g_peek[fd].buf);
+  memset(&g_peek[fd], 0, sizeof(g_peek[fd]));
+  pthread_mutex_unlock(&g_peek_lock);
+}
+static ssize_t write_nonblock(int fd, const void *b, size_t n) {
+  int fl = fcntl(fd, F_GETFL);
+  if (fl < 0) return -1;
+  int nb = fl & O_NONBLOCK;
+  if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  ssize_t w = write(fd, b, n);
+  int e = errno;
+  if (!nb) fcntl(fd, F_SETFL, fl);
+  errno = e;
+  return w;
+}
+long hook_tee(int fd_in, int fd_out, size_t len, unsigned flags) {
+  (void)flags;
+  struct stat si, so;
+  if (fstat(fd_in, &si) < 0 || fstat(fd_out, &so) < 0) return RET(-1);
+  if (!S_ISFIFO(si.st_mode) || !S_ISFIFO(so.st_mode)) return fail(22);
+  if (!len) return 0;
+  if (len > (1u << 20)) len = 1u << 20;
+  pthread_mutex_lock(&g_peek_lock);
+  eom_peek_t *p = &g_peek[fd_in];
+  long ret;
+  if (p->buf) {
+    size_t avail = p->len - p->off;
+    size_t c = len < avail ? len : avail;
+    ssize_t w = write_nonblock(fd_out, p->buf + p->off, c);
+    ret = w < 0 ? RET(-1) : (long)w;
+  } else {
+    unsigned char *tmp = malloc(len);
+    if (!tmp) {
+      pthread_mutex_unlock(&g_peek_lock);
+      return fail(12);
+    }
+    ssize_t r = read(fd_in, tmp, len);
+    if (r <= 0) {
+      free(tmp);
+      pthread_mutex_unlock(&g_peek_lock);
+      return r == 0 ? 0 : RET(-1);
+    }
+    ssize_t w = write_nonblock(fd_out, tmp, (size_t)r);
+    if (w < 0) w = 0;
+    p->buf = tmp;
+    p->len = (size_t)r;
+    p->off = 0;
+    ret = (long)w;
+  }
+  pthread_mutex_unlock(&g_peek_lock);
+  return ret;
+}
+
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
+  ssize_t pk = peek_take(fd, buf, n);
+  if (pk != -2) return (long)pk;
   if (timerfd_entry(fd)) return timerfd_read(fd, buf, n);
   if (inotify_get(fd)) return inotify_read(fd, buf, n);
   if (fd >= LFS_FD_BASE) return RET(lfs_read(fd, buf, n));
@@ -5475,6 +5573,7 @@ long hook_close_fd(int fd) {
   timerfd_close(fd);
   pidfd_close(fd);
   inotify_close(fd);
+  peek_close(fd);
   aio_ctx_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
@@ -5499,6 +5598,17 @@ long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
   if (fd == eom_session_fd()) return fail(9);
+  ssize_t pk = iovcnt > 0 ? peek_take(fd, iov[0].iov_base, iov[0].iov_len) : -2;
+  if (pk >= 0) {
+    size_t total = (size_t)pk;
+    for (int i = 1; i < iovcnt && (size_t)pk == iov[i - 1].iov_len; i++) {
+      ssize_t k = peek_take(fd, iov[i].iov_base, iov[i].iov_len);
+      if (k <= 0) break;
+      total += (size_t)k;
+      pk = k;
+    }
+    return (long)total;
+  }
   return RET(readv(fd, iov, iovcnt));
 }
 static int g_writev_dbg;
@@ -6229,8 +6339,13 @@ long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out,
   if (len > (1u << 20)) len = 1u << 20;
   char *b = malloc(len ? len : 1);
   if (!b) return fail(12);
-  ssize_t r = off_in ? pread(fd_in, b, len, (off_t)*off_in)
-                    : read(fd_in, b, len);
+  ssize_t r;
+  if (!off_in) {
+    ssize_t pk = peek_take(fd_in, b, len);
+    r = pk >= 0 ? pk : read(fd_in, b, len);
+  } else {
+    r = pread(fd_in, b, len, (off_t)*off_in);
+  }
   if (r <= 0) {
     free(b);
     return r == 0 ? 0 : RET(-1);

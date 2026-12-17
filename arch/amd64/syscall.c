@@ -352,7 +352,10 @@ static void *clone_child(void *arg) {
   if(hs==MAP_FAILED)os_exit(127);
   tls_hook_stack = (uint64_t)hs + 64 * 1024 - 256;
   uint64_t stack = guest_to_host(c->stack);
-  uint64_t *sp = (uint64_t *)(uintptr_t)(stack & ~0xFULL);
+  /* Linux deixa o filho com rsp = stack (o __clone da musl ja gravou o
+   * argumento no topo). Nao realinhe: o `pop %rdi' seguinte espera esse
+   * endereco exato. */
+  uint64_t *sp = (uint64_t *)(uintptr_t)stack;
   *--sp = c->regs.rip; /* `ret` apos os pops */
   uint64_t regs[15] = {0, c->regs.rbx, c->regs.rcx, c->regs.rdx,
                        c->regs.rsi, c->regs.rdi, c->regs.rbp, c->regs.r8,
@@ -382,9 +385,9 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
             (unsigned long)flags, (unsigned long)stack, (unsigned long)ptid,
             (unsigned long)ctid, (unsigned long)tls);
   if (!(flags & 0x10000)) return hook_fork_safe();
-  /* The new per-thread trampoline/FS paths need native Darwin testing.
-   * Keep experimental opt-in until nested signals, TLS and joins pass. */
-  if(!getenv("EOM_EXPERIMENTAL_INTEL_THREADS"))return -38;
+  /* Threads are enabled by default; EOM_NO_THREADS is a diagnostic opt-out
+   * (mirrors the arm64 hook_clone). */
+  if (getenv("EOM_NO_THREADS")) return -11; /* EAGAIN */
   if (!stack) return -22;
   if((flags&0x00100000UL)&&!ptid)return -14;
   if((flags&0x01200000UL)&&!ctid)return -14;
@@ -926,7 +929,7 @@ case 270: return hook_pselect6((int)a0, (void *)(uintptr_t)a1, (void *)(uintptr_
 case 271: return hook_ppoll((void *)(uintptr_t)a0, (unsigned)a1, (const struct timespec *)(uintptr_t)a2, (void *)(uintptr_t)a3, (size_t)a4); /* ppoll */
 case 272: return hook_unshare((int)a0); /* unshare */
   case 275: return hook_splice;
-  case 276: /* tee */ return hook_syscall_enosys();
+  case 276: return hook_tee;
   case 277: return hook_sync_file_range;
   case 278: return hook_vmsplice;
   case 279: /* move_pages */ return hook_syscall_enosys();
