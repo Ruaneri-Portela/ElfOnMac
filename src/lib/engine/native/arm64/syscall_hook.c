@@ -161,59 +161,80 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
     return NULL;
   }
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
-  for (unsigned i=0; i<pool_count; i++) {
+  for (unsigned i = 0; i < pool_count; i++) {
     if (arena_pool[i].left < size) continue;
     uintptr_t p = arena_pool[i].start + arena_pool[i].left - size;
-    uintptr_t dist = p > anchor ? p-anchor : anchor-p;
+    uintptr_t dist = p > anchor ? p - anchor : anchor - p;
     if (dist < 0x7800000 &&
-        !mprotect((void *)p, size, PROT_READ|PROT_WRITE) &&
-        !mprotect((void *)p, page, PROT_READ|PROT_EXEC)) {
+        !mprotect((void *)p, size, PROT_READ | PROT_WRITE) &&
+        !mprotect((void *)p, page, PROT_READ | PROT_EXEC)) {
       arena_pool[i].left -= size;
       jit_total_bytes += size;
       *plain = 1;
       return (void *)p;
     }
   }
+  int dbg = getenv("ELFONMAC_DEBUG") != NULL;
+  int mm_far = 0, mv_fail = 0, mv_far = 0, mprot_fail = 0;
   uintptr_t origin = anchor & ~(uintptr_t)(page - 1);
-  /* Match the 120 MiB pool window. AArch64 B has a +/-128 MiB range,
-   * so retain headroom while searching most of the available branch range. */
-  for (unsigned t = 1; t <= 30; t++) {
-    uintptr_t delta = (uintptr_t)t * JIT_REGION_SIZE;
-    for (int dir = 0; dir < 2; dir++) {
-      if ((!dir && origin > UINTPTR_MAX - delta) ||
-          (dir && origin < delta)) continue;
-      uintptr_t hint = dir ? origin - delta : origin + delta;
-      void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-      if (p != MAP_FAILED) {
-        uintptr_t addr = (uintptr_t)p;
-        uintptr_t dist = addr > anchor ? addr - anchor : anchor - addr;
-        if (dist < 0x7800000) {
-          *plain = 0; jit_total_bytes += size; return p;
+  /* Duas passadas: primeiro a janela de 16 MiB (mmap e mach_vm), depois uma
+   * varredura fina de 256 KiB so com mach_vm para achar buracos pequenos
+   * quando o espaco ao redor do site esta fragmentado. */
+  for (int pass = 0; pass < 2; pass++) {
+    uintptr_t step = pass ? (uintptr_t)0x40000 : (uintptr_t)JIT_REGION_SIZE;
+    for (uintptr_t delta = step; delta < 0x7800000; delta += step) {
+      if (pass && !(delta % JIT_REGION_SIZE)) continue; /* ja tentado */
+      for (int dir = 0; dir < 2; dir++) {
+        if ((!dir && origin > UINTPTR_MAX - delta) ||
+            (dir && origin < delta))
+          continue;
+        uintptr_t hint = dir ? origin - delta : origin + delta;
+        if (!pass) {
+          void *p = mmap((void *)hint, size,
+                         PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+          if (p != MAP_FAILED) {
+            uintptr_t addr = (uintptr_t)p;
+            uintptr_t dist = addr > anchor ? addr - anchor : anchor - addr;
+            if (dist < 0x7800000) {
+              *plain = 0;
+              jit_total_bytes += size;
+              return p;
+            }
+            mm_far++;
+            munmap(p, size);
+          }
         }
-        munmap(p, size);
-      }
-      mach_vm_address_t addr = hint;
-      /* VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE fails on collisions. */
-      if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) != KERN_SUCCESS)
-        continue;
-      p = (void *)(uintptr_t)addr;
-      /* The hint may be far outside the branch range: reject it like the
-       * mmap path above, or the trampoline's return branch cannot encode. */
-      int64_t dist = (int64_t)addr - (int64_t)anchor;
-      if (dist <= -0x7800000 || dist >= 0x7800000) {
+        mach_vm_address_t addr = hint;
+        if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) !=
+            KERN_SUCCESS) {
+          mv_fail++;
+          continue;
+        }
+        int64_t dist = (int64_t)addr - (int64_t)anchor;
+        if (dist <= -0x7800000 || dist >= 0x7800000) {
+          mv_far++;
+          mach_vm_deallocate(mach_task_self(), addr, size);
+          continue;
+        }
+        if (mprotect((void *)(uintptr_t)addr, page, PROT_READ | PROT_EXEC) == 0) {
+          *plain = 1;
+          jit_total_bytes += size;
+          return (void *)(uintptr_t)addr;
+        }
+        mprot_fail++;
         mach_vm_deallocate(mach_task_self(), addr, size);
-        continue;
       }
-      if (mprotect(p, page, PROT_READ | PROT_EXEC) == 0) {
-        *plain = 1;
-        jit_total_bytes += size;
-        return p;
-      }
-      mach_vm_deallocate(mach_task_self(), addr, size);
     }
   }
-  return carve_from_arena(anchor, size, plain);
+  void *carved = carve_from_arena(anchor, size, plain);
+  if (dbg)
+    fprintf(stderr,
+            "[NEAR] anchor=%#lx size=%zu mm_far=%d mv_fail=%d mv_far=%d "
+            "mprot_fail=%d arena=%p+%zu carved=%p\n",
+            (unsigned long)anchor, size, mm_far, mv_fail, mv_far,
+            mprot_fail, (void *)g_arena_base, g_arena_size, carved);
+  return carved;
 }
 
 static void init_jit_region(size_t size) {
@@ -940,7 +961,7 @@ void *get_syscall_function(int nr) {
   case 468: /* file_getattr */ return hook_syscall_enosys;
   case 469: /* file_setattr */ return hook_syscall_enosys;
   case 470: /* listns */ return hook_syscall_enosys;
-  case 471: /* rseq_slice_yield */ return hook_syscall_enosys;
+  case 471: return hook_noop;
   case 472: /* fchroot */ return hook_syscall_enosys;
   default:
     if (getenv("ELFONMAC_DEBUG"))
@@ -1000,6 +1021,18 @@ static int near_pool_n = -1;
 /* Set while patching one module: its first pool allocation is dedicated to
  * that module so images at distant addresses do not compete for pools. */
 static int near_force_new;
+/* Reentrada de exec em processo: a regiao JIT da imagem anterior nao serve
+ * para a nova (o loader ja reservou jit_region_external perto dela). */
+void arch_reset_jit_region(void) {
+  jit_region = NULL;
+  jit_region_size = 0;
+  jit_region_used = 0;
+  jit_region_plain = 0;
+  jit_total_bytes = 0;
+  near_pool_n = -1;
+  near_force_new = 0;
+  g_arena_carve = 0;
+}
 /* Per-module trampoline region reserved adjacent to the image being patched. */
 static void *module_jit_region;
 static size_t module_jit_size;
@@ -1262,6 +1295,20 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
         fprintf(stderr,
                 "[-] cannot allocate ARM64 JIT near syscall site %p "
                 "(total=%zu errno=%d)\n", p, jit_total_bytes, errno);
+        if (getenv("ELFONMAC_DEBUG")) {
+          fprintf(stderr,
+                  "[JITDBG] need=%zu jit=%p+%zu/%zu arena=%p+%zu "
+                  "img=[%#llx,%#llx) bias=%#llx near_n=%d\n",
+                  needed, jit_region, jit_region_used, jit_region_size,
+                  (void *)g_arena_base, g_arena_size,
+                  (unsigned long long)img_vmin,
+                  (unsigned long long)img_vmax, (unsigned long long)img_bias,
+                  near_pool_n);
+          for (int i = 0; i <= near_pool_n; i++)
+            fprintf(stderr, "  near[%d]=%p size=%zu used=%zu plain=%d\n", i,
+                    near_pool[i].region, near_pool[i].size, near_pool[i].used,
+                    near_pool[i].plain);
+        }
         abort();
       }
       jit_region = near_pool[idx].region;

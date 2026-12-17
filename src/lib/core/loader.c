@@ -1980,6 +1980,12 @@ int eom_main(int argc, const char **argv) {
   /* Reserve JIT pages without replacing arbitrary host mappings. MAP_FIXED
    * is used only inside the PROT_NONE arena owned by this loader. */
   if (eh.e_machine == EM_AARCH64) {
+    /* Cada imagem tem a sua reserva JIT: em reentrada de exec a anterior
+     * nao esta mais ao alcance dos novos sites de syscall. */
+    arch_reset_jit_region();
+    jit_region_external = NULL;
+    jit_region_external_size = 0;
+    jit_region_external_plain = 0;
     size_t span = (size_t)(hi - lo);
     jit_region_external_size = 16ULL * 1024 * 1024;
     uintptr_t image_end = (uintptr_t)base + span;
@@ -2778,8 +2784,12 @@ int eom_main(int argc, const char **argv) {
             }
           }
           /* Packed, NUL-padded literals can numerically resemble a low
-           * ET_EXEC address (for example the qword "GiB"). */
-          if (!neighbor_ptr && !writable && !strncmp(name, ".rodata", 7)) {
+           * ET_EXEC address (for example the qword "GiB"). Isso vale
+           * tambem quando ha vizinhos-ponteiro: so um alvo executavel
+           * pode ser um ponteiro de verdade nesse caso (uma string como
+           * "FLT\\0" aponta para .rodata e nao pode ser endereco de codigo). */
+          if ((!neighbor_ptr || !arch_is_exec_addr(v)) && !writable &&
+              !strncmp(name, ".rodata", 7)) {
             const unsigned char *bytes = (const unsigned char *)&v;
             size_t n = 0;
             while (n < sizeof(v) && bytes[n] >= 0x20 && bytes[n] <= 0x7e)
@@ -2801,6 +2811,12 @@ int eom_main(int argc, const char **argv) {
           if (has_interp) {
             int ptr_section =
                 !strncmp(name, ".data.rel.ro", 12) || !strncmp(name, ".got", 4);
+            /* Um alvo executavel desalinhado nunca e ponteiro de codigo:
+             * instrucoes sao 4-alinhadas. Campos empacotados em tabelas de
+             * .data.rel.ro (ex.: flags|len da tabela de diretivas do libcpp)
+             * caem na faixa de .text e seriam biasados por engano. */
+            if (ptr_section && arch_is_exec_addr(v) && (v & 3))
+              continue;
             /* Ponteiro exato para simbolo definido, ou valor inicial de
              * um objeto global de 8 bytes (variavel ponteiro em .data):
              * so nesses casos biasamos em secoes gravaveis genericas. */

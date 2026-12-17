@@ -8,7 +8,7 @@ The tree is split between the emulation library and the executable entry:
 | --- | --- |
 | `bin/` | Executable entry (`main.c` only forwards to the public `eom_main` API) |
 | `lib/` | Everything else, built as `ElfOnMacCore` |
-| `lib/core/` | ELF loader, dynamic linking, relocations, initial stack, JIT, trampolines and instruction rewriting (`arch/arm64`, `arch/amd64`) |
+| `lib/core/` | ELF loader, dynamic linking, relocations, initial stack, JIT, trampolines and instruction rewriting (`../engine/native/arm64`, `../engine/native/amd64`) |
 | `lib/bind/` | Linux library ABI bridges, fallback libc, X11/GL shims and host graphics |
 | `lib/syscall/` | Shared Linux syscall translation and Darwin dispatch |
 | `lib/fs/` | Virtual filesystem, path resolution and descriptor flags |

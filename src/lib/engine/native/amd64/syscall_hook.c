@@ -644,17 +644,6 @@ static long do_connect(long fd, const void *sa, long salen) {
 /* ------------------------------------------------------------------ */
 /*  Dispatch: numeros de syscall do Linux x86_64                       */
 /* ------------------------------------------------------------------ */
-static int contains_bytes(const void *buf, size_t n, const char *needle,
-                          size_t m) {
-  const unsigned char *b = buf;
-  if (n < m)
-    return 0;
-  for (size_t i = 0; i + m <= n; i++)
-    if (!memcmp(b + i, needle, m))
-      return 1;
-  return 0;
-}
-
 static long hook_syscall_dispatch(amd64_regs_t *r) {
   long a0 = (long)r->rdi, a1 = (long)r->rsi, a2 = (long)r->rdx;
   long a3 = (long)r->r10, a4 = (long)r->r8, a5 = (long)r->r9;
@@ -742,16 +731,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
       fprintf(stderr, "[EXECDBG] wait4 pid=%ld options=%d\n", a0, (int)a2);
     return hook_wait4((int)a0, (int *)a1, (int)a2, (void *)a3);
   }
-  case 22: { /* pipe */
-    if (getenv("EOM_DEBUG_EXEC"))
-      fprintf(stderr, "[EXECDBG] pipe %p\n", (void *)a0);
-    int fds[2];
-    if (pipe(fds) < 0)
-      return -5;
-    ((int *)a0)[0] = fds[0];
-    ((int *)a0)[1] = fds[1];
-    return 0;
-  }
+  case 22: return hook_pipe2((int *)(uintptr_t)a0, 0); /* pipe */
   case 19: { /* readv: converte cada iov_base para o host */
 
     struct iovec *v = (struct iovec *)(uintptr_t)guest_to_host((uint64_t)a1);
@@ -789,42 +769,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
 
     return r;
   }
-  case 20: { /* writev */
-    if (a0 == eom_session_fd()) return -9;
-    if (a2 < 0 || a2 > 1024) return -22;
-    static char jc_prefix[8];
-    static size_t jc_prefix_len;
-    if (a0 == 2) {
-      struct iovec *v = (struct iovec *)a1;
-      size_t total = 0;
-      int has_jc = 0, content = 0;
-      int only_prefix = 0;
-      for (int i = 0; i < (int)a2; i++)
-        if (v[i].iov_len == 4 && !memcmp(v[i].iov_base, "sh: ", 4))
-          only_prefix = 1;
-      for (int i = 0; i < (int)a2; i++) {
-        if (contains_bytes(v[i].iov_base, v[i].iov_len > 256 ? 256 : v[i].iov_len,
-                           "job control turned off", 22))
-          has_jc = 1;
-        if (v[i].iov_len)
-          content = 1;
-        if (v[i].iov_len > (size_t)LONG_MAX - total) return -22;
-        total += v[i].iov_len;
-      }
-      if (only_prefix)
-        return 4; /* prefixo do aviso de job control: omitir */
-      if (has_jc) {
-        jc_prefix_len = 0;
-        return (long)total;
-      }
-      if (jc_prefix_len && content) {
-        write(2, jc_prefix, jc_prefix_len);
-        jc_prefix_len = 0;
-      }
-    }
-    ssize_t r = writev((int)a0, (const struct iovec *)a1, (int)a2);
-    return r < 0 ? -5 : r;
-  }
+  case 20: return hook_writev((int)a0, (const struct iovec *)a1, (int)a2);
   case 13: return hook_rt_sigaction((int)a0,(const struct linux_sigaction *)a1,(struct linux_sigaction *)a2,(size_t)a3);
   case 14: return hook_rt_sigprocmask((int)a0,(const uint64_t *)a1,(uint64_t *)a2,(size_t)a3);
   case 35: return hook_nanosleep((const struct timespec *)(uintptr_t)a0, (struct timespec *)(uintptr_t)a1); /* nanosleep */
@@ -969,11 +914,7 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
     return hook_personality((unsigned long)a0);
   case 136: /* ustat */ return hook_syscall_enosys();
   case 139: /* sysfs */ return hook_syscall_enosys();
-  case 142: { /* sched_setparam(pid, sched_param*) */
-    int policy = (int)hook_sched_getscheduler((int)a0);
-    return policy < 0 ? policy : hook_sched_setscheduler((int)a0, policy,
-                                                          (void *)a1);
-  }
+  case 142: return hook_sched_setparam((int)a0, (const void *)a1);
   case 143: return hook_sched_getparam((int)a0, (void *)a1);
   case 144: return hook_sched_setscheduler((int)a0, (int)a1, (void *)a2);
   case 145: return hook_sched_getscheduler((int)a0);
@@ -1199,7 +1140,7 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
   case 468: /* file_getattr */ return hook_syscall_enosys();
   case 469: /* file_setattr */ return hook_syscall_enosys();
   case 470: /* listns */ return hook_syscall_enosys();
-  case 471: /* rseq_slice_yield */ return hook_syscall_enosys();
+  case 471: return hook_noop();
   case 472: /* fchroot */ return hook_syscall_enosys();
   default:
     if (elfonmac_verbose)
@@ -1911,3 +1852,6 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   n_exec_ranges = nrange;
   memcpy(exec_ranges, saved, (size_t)nrange * sizeof(exec_ranges[0]));
 }
+
+/* Sem estado JIT por imagem a resetar nesta metade. */
+void arch_reset_jit_region(void) {}

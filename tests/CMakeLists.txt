@@ -42,7 +42,7 @@ eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocatio
 eom_regression(dynload dynload_test.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
 
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
-  eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/core/arch/amd64/emitter.c)
+  eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/emitter.c)
 endif()
 
 find_program(EOM_PYTHON3 python3)
@@ -51,3 +51,7 @@ if(EOM_PYTHON3)
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/supervisor_test.py")
   set_tests_properties(guest_supervisor_regression PROPERTIES TIMEOUT 30)
 endif()
+
+eom_regression(hvf_memory hvf_memory_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/memory.c)
+
+eom_regression(hvf_descriptors hvf_descriptors_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/descriptors.c ${EOM_ROOT}/src/lib/sys/host_compat.c)

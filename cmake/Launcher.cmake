@@ -23,7 +23,7 @@ set(COMMON_SOURCES
   src/lib/proc/credentials.c
   src/lib/proc/credentials_wire.c
   src/lib/core/stack.c
-  src/lib/core/arch/arm64/x18_rewrite.c
+  src/lib/engine/native/arm64/x18_rewrite.c
   src/lib/sys/mach_demand.c
   src/lib/fs/fcntl_flags.c
   src/lib/bind/libc/allocator.c
@@ -38,15 +38,15 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
-  set(ARCH_SOURCES src/lib/core/arch/amd64/syscall_hook.c
-                   src/lib/core/arch/amd64/emitter.c
-                   src/lib/core/arch/amd64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/engine/native/amd64/syscall_hook.c
+                   src/lib/engine/native/amd64/emitter.c
+                   src/lib/engine/native/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
   enable_language(ASM)
-  set(ARCH_SOURCES src/lib/core/arch/arm64/syscall_hook.c
-                   src/lib/core/arch/arm64/trampoline.s
-                   src/lib/core/arch/arm64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/engine/native/arm64/syscall_hook.c
+                   src/lib/engine/native/arm64/trampoline.s
+                   src/lib/engine/native/arm64/libc_jump.s)
 else()
   message(FATAL_ERROR "Unsupported architecture: ${EOM_ARCH}")
 endif()
@@ -127,3 +127,23 @@ add_custom_command(TARGET ElfOnMac POST_BUILD
   COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:ElfOnMac>
   COMMENT "Adjusting dylib install names for @loader_path"
   VERBATIM)
+
+# Alternate execution engine, supported on Apple Silicon only.
+option(EOM_ENABLE_HVF "Build experimental ARM64 HVF runner" ON)
+if(EOM_ENABLE_HVF AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+  find_library(EOM_HYPERVISOR_FRAMEWORK Hypervisor)
+  if(NOT EOM_HYPERVISOR_FRAMEWORK)
+    message(FATAL_ERROR "Hypervisor.framework not found")
+  endif()
+  target_sources(ElfOnMacCore PRIVATE src/lib/engine/hvf/arm64/runtime.c
+    src/lib/engine/hvf/arm64/memory.c
+    src/lib/engine/hvf/arm64/descriptors.c)
+  target_compile_definitions(ElfOnMac PRIVATE EOM_ENABLE_HVF=1)
+  target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(ElfOnMacCore PRIVATE ${EOM_HYPERVISOR_FRAMEWORK})
+  add_custom_command(TARGET ElfOnMac POST_BUILD
+    COMMAND codesign --force --sign - --entitlements
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/engine/hvf/arm64/entitlements.plist"
+      "$<TARGET_FILE:ElfOnMac>"
+    VERBATIM)
+endif()

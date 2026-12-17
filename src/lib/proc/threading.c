@@ -162,8 +162,8 @@ void eom_futex_interrupt(void) {
 static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
   int n = 0;
   if (getenv("EOM_FUTEX_DEBUG"))
-    fprintf(stderr, "[WF] wake addr=%p count=%d mask=%#x\n", (void *)addr,
-            count, mask);
+    fprintf(stderr, "[WF] wake addr=%p count=%d mask=%#x word=%u\n",
+            (void *)addr, count, mask, addr ? *addr : 0);
   for (waiter_t *w = waiters; w && n < count; w = w->next) {
     if (getenv("EOM_FUTEX_DEBUG"))
       fprintf(stderr, "[WF]   waiter %p addr=%p mask=%#x woken=%d\n",
