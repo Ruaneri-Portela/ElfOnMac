@@ -138,6 +138,25 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                     (unsigned long long)soff);
         }
       }
+      /* Memory around the pointer being freed: the corruption pattern
+       * (zeros / ASCII / pointers) hints at the overflowing writer. */
+      uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__rdi;
+      if (fp > 0x10000) {
+        uint8_t mb[64] = {0};
+        mach_vm_size_t mg = 0;
+        uintptr_t mbase = fp - 32;
+        if (mach_vm_read_overwrite(mach_task_self(),
+                                   (mach_vm_address_t)mbase, sizeof(mb),
+                                   (mach_vm_address_t)(uintptr_t)mb,
+                                   &mg) == KERN_SUCCESS && mg == sizeof(mb)) {
+          for (int row = 0; row < 64; row += 16) {
+            fprintf(stderr, "[CRASH] mem%+#x=", row - 32);
+            for (int c = 0; c < 16; c++)
+              fprintf(stderr, " %02x", mb[row + c]);
+            fprintf(stderr, "\n");
+          }
+        }
+      }
     }
     uint8_t cb[16] = {0};
     mach_vm_size_t cg = 0;
@@ -1556,7 +1575,7 @@ int main(int argc, const char **argv) {
   }
   if ((rooted || tmp_dir || getenv("EOM_TMP_DIR")) && eom_tmp_init(tmp_dir))
     die("init /tmp");
-  if (rooted && hard != EOM_HARD_MACOS && eom_dev_init(g_chroot_dir))
+  if (rooted && eom_dev_init(g_chroot_dir))
     die("init /dev");
   if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
     die("chdir root");

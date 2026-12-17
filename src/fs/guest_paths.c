@@ -201,12 +201,15 @@ int eom_hard_prepare(const char *root, int mode) {
       snprintf(tmp, sizeof(tmp), "%s/tmp", root) >= (int)sizeof(tmp))
     return error(ENAMETOOLONG);
   if ((mkdir(dev, 0755) && errno != EEXIST) ||
-      (mkdir(pts, 0755) && errno != EEXIST) ||
-      (mkdir(shm, 01777) && errno != EEXIST) ||
       (mkdir(tmp, 01777) && errno != EEXIST))
     return -1;
-  chmod(shm, 01777);
   chmod(tmp, 01777);
+  /* /dev/pts e /dev/shm podem nao existir (ou estar montados) no devfs do
+   * macOS: sao auxiliares, nao impedem o chroot. */
+  if (mkdir(pts, 0755) == 0)
+    chmod(pts, 0555);
+  if (mkdir(shm, 01777) == 0)
+    chmod(shm, 01777);
   static const char *const names[] = {"null", "zero", "random", "urandom",
                                      "tty", "ptmx"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -216,8 +219,10 @@ int eom_hard_prepare(const char *root, int mode) {
     struct stat st, cur;
     if (stat(host, &st)) continue;
     if (lstat(node, &cur) == 0) continue;
-    if (mknod(node, S_IFCHR | 0666, st.st_rdev) && errno != EEXIST)
-      return -1;
+    if (mknod(node, S_IFCHR | 0666, st.st_rdev) && errno != EEXIST) {
+      if (!i) return -1; /* /dev/null e essencial */
+      break;            /* devfs pode recusar; segue com o que existe */
+    }
   }
   /* Slaves de pty: o kernel do macOS cria /dev/ttysNNN; o convidado espera
    * /dev/pts/N -> /dev/ttysNNN (ver os hooks de pty). */

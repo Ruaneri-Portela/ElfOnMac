@@ -488,7 +488,16 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
 long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
                       const struct timespec *timeout, int clkid);
 long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig);
+long hook_ptrace(int request, int pid, void *addr, void *data,
+                 unsigned long unused_x4, unsigned long unused_x5,
+                 unsigned long resume_pc, void *frame);
 long hook_eopnotsupp(void);
+long hook_io_uring_setup(unsigned entries, void *params);
+long hook_io_uring_enter(unsigned fd, unsigned to_submit,
+                         unsigned min_complete, unsigned flags,
+                         const void *sig, size_t sigsz);
+long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
+                            unsigned nr_args);
 long hook_rt_sigtimedwait(const uint64_t *set, void *info,
                           const struct timespec *timeout,
                           size_t sigsetsize);

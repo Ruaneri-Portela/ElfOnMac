@@ -479,6 +479,54 @@ static long do_keyctl(long op, long a2, long a3, long a4, long a5) {
                        (unsigned long)a4, (unsigned long)a5);
   }
 }
+/* ptrace: traduz ponteiros por requisicao e implementa GETREGS/SETREGS a
+ * partir do frame de registradores x86-64. */
+static long do_ptrace(amd64_regs_t *r, long req, long pid, long addr,
+                      long data) {
+  switch (req) {
+  case 0: /* TRACEME */
+    return hook_ptrace(0, (int)pid, NULL, NULL, 0, 0, 0, NULL);
+  case 1: case 2: case 3: /* PEEK* */
+    return hook_ptrace((int)req, (int)pid,
+                       (void *)guest_to_host((uint64_t)addr), NULL, 0, 0, 0,
+                       NULL);
+  case 4: case 5: case 6: /* POKE* */
+    return hook_ptrace((int)req, (int)pid,
+                       (void *)guest_to_host((uint64_t)addr), (void *)data, 0,
+                       0, 0, NULL);
+  case 12: { /* GETREGS: struct user_regs_struct x86_64 */
+    if (!data) return -14;
+    uint64_t *u = (uint64_t *)(uintptr_t)guest_to_host((uint64_t)data);
+    u[0] = r->r15; u[1] = r->r14; u[2] = r->r13; u[3] = r->r12;
+    u[4] = r->rbp; u[5] = r->rbx; u[6] = r->r11; u[7] = r->r10;
+    u[8] = r->r9; u[9] = r->r8; u[10] = r->rax; u[11] = r->rcx;
+    u[12] = r->rdx; u[13] = r->rsi; u[14] = r->rdi; u[15] = 0;
+    u[16] = r->rip; u[17] = 0; u[18] = r->rflags; u[19] = r->rsp;
+    u[20] = 0; u[21] = 0; u[22] = 0; u[23] = 0; u[24] = 0; u[25] = 0; u[26] = 0;
+    return 0;
+  }
+  case 13: { /* SETREGS */
+    if (!data) return -14;
+    uint64_t *u = (uint64_t *)(uintptr_t)guest_to_host((uint64_t)data);
+    r->r15 = u[0]; r->r14 = u[1]; r->r13 = u[2]; r->r12 = u[3];
+    r->rbp = u[4]; r->rbx = u[5]; r->r11 = u[6]; r->r10 = u[7];
+    r->r9 = u[8]; r->r8 = u[9]; r->rax = u[10]; r->rcx = u[11];
+    r->rdx = u[12]; r->rsi = u[13]; r->rdi = u[14]; r->rip = u[16];
+    r->rflags = u[18]; r->rsp = u[19];
+    return 0;
+  }
+  case 0x4204: case 0x4205: { /* GETREGSET/SETREGSET */
+    struct iovec *iov =
+        (struct iovec *)(uintptr_t)guest_to_host((uint64_t)data);
+    if (!iov || !iov->iov_base || iov->iov_len < 27 * 8) return -22;
+    return do_ptrace(r, req == 0x4204 ? 12 : 13, pid, 0,
+                     (long)(uintptr_t)iov->iov_base);
+  }
+  default:
+    return -1; /* EPERM */
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /*  Sockets: Linux e macOS usam os mesmos numeros AF_/SOCK_, mas o
  *  sockaddr_un tem o caminho em offset 2 (Linux) ou 1 (macOS).         */
@@ -859,7 +907,7 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 70: return hook_msgrcv((int)a0, (void *)a1, (size_t)a2, (long)a3, (int)a4);
   case 71: return hook_msgctl((int)a0, (int)a1, (void *)a2);
   case 78: /* getdents */ return hook_syscall_enosys();
-  case 101: return hook_eperm();
+  case 101: return do_ptrace(r, a0, a1, a2, a3);
   case 103: /* syslog */ return hook_syscall_enosys();
   case 128: return hook_rt_sigtimedwait((const uint64_t *)a0, (void *)a1, (const struct timespec *)a2, (size_t)a3);
   case 129: /* rt_sigqueueinfo */ return hook_syscall_enosys();
@@ -976,15 +1024,15 @@ case 233: return hook_epoll_ctl((int)a0, (int)a1, (int)a2, (void *)(uintptr_t)a3
   case 254: return hook_inotify_add_watch((int)a0, (const char *)a1, (uint32_t)a2);
   case 255: return hook_inotify_rm_watch((int)a0, (int)a1);
   case 256: return hook_noop();
-  case 258: /* mkdirat */ return hook_syscall_enosys();
-  case 259: /* mknodat */ return hook_syscall_enosys();
-  case 260: /* fchownat */ return hook_syscall_enosys();
+  case 258: return hook_mkdirat((int)a0, (const char *)(uintptr_t)a1, (int)a2); /* mkdirat */
+  case 259: return hook_mknodat((int)a0, (const char *)(uintptr_t)a1, (int)a2, (unsigned)a3); /* mknodat */
+  case 260: return hook_fchownat((int)a0, (const char *)(uintptr_t)a1, (int)a2, (int)a3, (int)a4); /* fchownat */
   case 261: /* futimesat */ return hook_syscall_enosys();
-  case 264: /* renameat */ return hook_syscall_enosys();
-  case 265: /* linkat */ return hook_syscall_enosys();
-  case 266: /* symlinkat */ return hook_syscall_enosys();
+  case 264: return hook_renameat((int)a0, (const char *)(uintptr_t)a1, (int)a2, (const char *)(uintptr_t)a3); /* renameat */
+  case 265: return hook_linkat((int)a0, (const char *)(uintptr_t)a1, (int)a2, (const char *)(uintptr_t)a3, (int)a4); /* linkat */
+  case 266: return hook_symlinkat((const char *)(uintptr_t)a0, (int)a1, (const char *)(uintptr_t)a2); /* symlinkat */
   case 267: return hook_readlinkat((int)a0, (const char *)a1, (char *)a2, (size_t)a3);
-  case 268: /* fchmodat */ return hook_syscall_enosys();
+  case 268: return hook_fchmodat((int)a0, (const char *)(uintptr_t)a1, (int)a2, 0); /* fchmodat */
   case 269: return hook_faccessat((int)a0, (const char *)a1, (int)a2, 0);
 case 270: return hook_pselect6((int)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, (void *)(uintptr_t)a4, (void *)(uintptr_t)a5); /* pselect6 */
 case 271: return hook_ppoll((void *)(uintptr_t)a0, (unsigned)a1, (const struct timespec *)(uintptr_t)a2, (void *)(uintptr_t)a3, (size_t)a4); /* ppoll */
@@ -1051,9 +1099,9 @@ case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /
   case 335: /* uretprobe */ return hook_syscall_enosys();
   case 336: /* uprobe */ return hook_syscall_enosys();
   case 424: return hook_pidfd_send_signal((int)a0, (int)a1, (void *)a2, (unsigned)a3);
-  case 425: return hook_eopnotsupp();
-  case 426: return hook_eopnotsupp();
-  case 427: return hook_eopnotsupp();
+  case 425: return hook_io_uring_setup((unsigned)a0, (void *)guest_to_host(a1));
+  case 426: return hook_io_uring_enter((unsigned)a0, (unsigned)a1, (unsigned)a2, (unsigned)a3, (const void *)a4, (size_t)a5);
+  case 427: return hook_io_uring_register((unsigned)a0, (unsigned)a1, (void *)guest_to_host(a2), (unsigned)a3);
   case 428: /* open_tree */ return hook_syscall_enosys();
   case 429: /* move_mount */ return hook_syscall_enosys();
   case 430: /* fsopen */ return hook_syscall_enosys();

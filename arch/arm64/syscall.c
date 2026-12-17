@@ -816,7 +816,7 @@ void *get_syscall_function(int nr) {
   case 111: /* timer_delete */ return hook_syscall_enosys;
   case 112: return hook_eperm;
   case 116: /* syslog */ return hook_syscall_enosys;
-  case 117: return hook_eperm;
+  case 117: return hook_ptrace;
   case 118: return hook_sched_setparam;
   case 122: return hook_noop;
   case 127: return hook_sched_rr_get_interval;
@@ -895,9 +895,9 @@ void *get_syscall_function(int nr) {
   case 293: return hook_rseq;
   case 294: /* kexec_file_load */ return hook_syscall_enosys;
   case 424: return hook_pidfd_send_signal;
-  case 425: return hook_eopnotsupp;
-  case 426: return hook_eopnotsupp;
-  case 427: return hook_eopnotsupp;
+  case 425: return hook_io_uring_setup;
+  case 426: return hook_io_uring_enter;
+  case 427: return hook_io_uring_register;
   case 428: /* open_tree */ return hook_syscall_enosys;
   case 429: /* move_mount */ return hook_syscall_enosys;
   case 430: /* fsopen */ return hook_syscall_enosys;

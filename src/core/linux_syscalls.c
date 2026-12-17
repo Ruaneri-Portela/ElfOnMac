@@ -1336,6 +1336,13 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
     uintptr_t rlo = 0, rhi = 0;
     int rprot = 0, rsh = 0, ran = 0;
     int reg = eom_vm_query((void *)gt, &rlo, &rhi, &rprot, &rsh, &ran);
+    {
+      sigset_t cur;
+      sigprocmask(0, NULL, &cur);
+      fprintf(stderr, "[DBG]   blocked sigchld=%d sigsegv=%d sigtrap=%d\n",
+              sigismember(&cur, SIGCHLD), sigismember(&cur, SIGSEGV),
+              sigismember(&cur, SIGTRAP));
+    }
     uint64_t *fr = cur_save_frame();
     {
       uintptr_t mo = 0;
@@ -2393,7 +2400,11 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
           fprintf(stderr,
                   "[TPWORD] %#x -> %#x sig=%d intpc=%#llx depth=%d\n",
                   last_word, word, sig,
+#if defined(__aarch64__) || defined(__arm64__)
                   (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc,
+#else
+                  (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__rip,
+#endif
                   bridge_depth);
           last_word = word;
         }
@@ -2978,6 +2989,9 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
       sigdelset(&ms, SIGTRAP);
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
+  if (elf_debug())
+    fprintf(stderr, "[MASK] how=%d set=%#llx r=%d\n", how,
+            set ? (unsigned long long)*set : 0ULL, r);
   if (getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] sigprocmask how=%d set=%#llx -> %d\n", how,
             set ? (unsigned long long)*set : 0, r);
@@ -5935,6 +5949,7 @@ int eom_pidfd_make(int pid) {
   g_pidfd_valid[kq] = 1;
   return kq;
 }
+static void io_uring_close(int fd);
 long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
@@ -9908,26 +9923,46 @@ static void rseq_abort_pc(void *uctx) {
 #endif
 }
 
-/* ---- io_uring: subconjunto sincrono (NOP/READV/WRITEV/READ/WRITE) ----
+/* ---- io_uring: aneis SQ/CQ reais com worker assincrono --------------
  * O ring fd e um arquivo esparso em <tmp>; o convidado mapeia as regioes
  * pelos offsets magicos (SQ_RING/CQ_RING/SQES), traduzidos aqui para o
- * layout compacto do arquivo. io_uring_enter processa os SQEs na hora e
- * publica os CQEs. */
+ * layout compacto do arquivo. io_uring_enter copia os SQEs para a fila do
+ * worker e retorna; o worker executa as operacoes (inclusive as que
+ * bloqueiam) e publica os CQEs. GETEVENTS espera as completions. */
 #define EOM_URING_MAX 64
+#define EOM_URING_JOBS 256
 #define EOM_URING_SQ_OFF 0
 #define EOM_URING_CQ_OFF 0x10000
 #define EOM_URING_SQE_OFF 0x30000
 typedef struct {
-  int valid;
+  uint8_t opcode, flags;
+  uint16_t ioprio;
+  int32_t fd;
+  uint64_t off, addr;
+  uint32_t len, rw_flags;
+  uint64_t user_data;
+} eom_uring_sqe_t;
+typedef struct {
+  uint64_t user_data;
+  int32_t res;
+  uint32_t flags;
+} eom_uring_cqe_t;
+typedef struct eom_uring {
   unsigned entries, sq_entries, cq_entries;
   uint32_t sq_mask, cq_mask;
   void *sq, *cq, *sqes;
+  int refs, stop;
+  pthread_t worker;
+  pthread_mutex_t lock;
+  pthread_cond_t cond;
+  eom_uring_sqe_t jobs[EOM_URING_JOBS];
+  unsigned jhead, jcount;
 } eom_uring_t;
-static eom_uring_t g_uring[EOM_URING_MAX];
+static eom_uring_t *g_uring[EOM_URING_MAX];
 static unsigned g_uring_seq;
 
 static int io_uring_is_ring(int fd) {
-  return fd >= 0 && fd < EOM_URING_MAX && g_uring[fd].valid;
+  return fd >= 0 && fd < EOM_URING_MAX && g_uring[fd] != NULL;
 }
 static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off) {
   off_t base;
@@ -9941,13 +9976,28 @@ static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off) 
   void *r = mmap(addr, len, prot, MAP_SHARED, fd, base);
   return r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
 }
-static void io_uring_close(int fd) {
-  if (!io_uring_is_ring(fd)) return;
-  eom_uring_t *u = &g_uring[fd];
+/* Solta uma referencia (fd ou worker); o ultimo desfaz mapeamentos. */
+static void uring_release(eom_uring_t *u) {
+  pthread_mutex_lock(&u->lock);
+  int last = --u->refs <= 0;
+  pthread_mutex_unlock(&u->lock);
+  if (!last) return;
   munmap(u->sq, 0x10000);
   munmap(u->cq, 0x20000);
   munmap(u->sqes, (size_t)u->entries * 64);
-  memset(u, 0, sizeof(*u));
+  pthread_mutex_destroy(&u->lock);
+  pthread_cond_destroy(&u->cond);
+  free(u);
+}
+static void io_uring_close(int fd) {
+  if (!io_uring_is_ring(fd)) return;
+  eom_uring_t *u = g_uring[fd];
+  g_uring[fd] = NULL;
+  pthread_mutex_lock(&u->lock);
+  u->stop = 1;
+  pthread_cond_broadcast(&u->cond);
+  pthread_mutex_unlock(&u->lock);
+  uring_release(u);
 }
 
 struct eom_uring_params {
@@ -9962,20 +10012,125 @@ struct eom_uring_params {
     uint64_t resv2;
   } cq_off;
 };
-typedef struct {
-  uint8_t opcode, flags;
-  uint16_t ioprio;
-  int32_t fd;
-  uint64_t off, addr;
-  uint32_t len, rw_flags;
-  uint64_t user_data;
-} eom_uring_sqe_t;
-typedef struct {
-  uint64_t user_data;
-  int32_t res;
-  uint32_t flags;
-} eom_uring_cqe_t;
 
+static int64_t uring_exec(eom_uring_sqe_t *s) {
+  ssize_t r;
+  switch (s->opcode) {
+  case 0: /* NOP */
+    return 0;
+  case 1: /* READV */
+    r = s->off == (uint64_t)-1
+            ? readv(s->fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len)
+            : preadv(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+                     (int)s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 2: /* WRITEV */
+    r = s->off == (uint64_t)-1
+            ? writev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+                     (int)s->len)
+            : pwritev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+                      (int)s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 3: { /* FSYNC */
+    int rc = (s->rw_flags & 1) ? fdatasync(s->fd) : fsync(s->fd);
+    return rc < 0 ? -to_linux_errno(errno) : 0;
+  }
+  case 8: /* SYNC_FILE_RANGE */
+    return hook_sync_file_range(s->fd, (long long)s->off, (long long)s->len,
+                                s->rw_flags);
+  case 9: /* SENDMSG */
+    return hook_sendmsg(s->fd, (const void *)(uintptr_t)s->addr,
+                        (int)s->rw_flags);
+  case 10: /* RECVMSG */
+    return hook_recvmsg(s->fd, (void *)(uintptr_t)s->addr, (int)s->rw_flags);
+  case 13: /* ACCEPT */
+    return s->rw_flags
+               ? hook_accept4(s->fd, (void *)(uintptr_t)s->addr,
+                              (void *)(uintptr_t)s->off, (int)s->rw_flags)
+               : hook_accept(s->fd, (void *)(uintptr_t)s->addr,
+                             (void *)(uintptr_t)s->off);
+  case 16: /* CONNECT */
+    return hook_connect(s->fd, (const void *)(uintptr_t)s->addr, (long)s->len);
+  case 17: { /* FALLOCATE */
+    struct stat st;
+    if (fstat(s->fd, &st) < 0) return -to_linux_errno(errno);
+    off_t end = (off_t)s->off + (off_t)s->len;
+    if (end > st.st_size && ftruncate(s->fd, end) < 0)
+      return -to_linux_errno(errno);
+    return 0;
+  }
+  case 18: /* OPENAT */
+    return hook_openat(s->fd, (const char *)(uintptr_t)s->addr,
+                       (int)s->rw_flags, (int)s->len);
+  case 19: /* CLOSE */
+    return hook_close_fd(s->fd);
+  case 21: /* STATX */
+    return hook_statx(s->fd, (const char *)(uintptr_t)s->addr, (int)s->rw_flags,
+                      (unsigned)s->len, (void *)(uintptr_t)s->off);
+  case 22: /* READ */
+    r = s->off == (uint64_t)-1
+            ? read(s->fd, (void *)(uintptr_t)s->addr, s->len)
+            : pread(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 23: /* WRITE */
+    r = s->off == (uint64_t)-1
+            ? write(s->fd, (void *)(uintptr_t)s->addr, s->len)
+            : pwrite(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 24: /* FADVISE */
+    return hook_fadvise64(s->fd, (long)s->off, (long)s->len, (int)s->rw_flags);
+  case 25: /* MADVISE */
+    return madvise((void *)(uintptr_t)s->addr, (size_t)s->len,
+                   (int)s->rw_flags) < 0
+               ? -to_linux_errno(errno)
+               : 0;
+  case 26: /* SEND */
+    r = send(s->fd, (const void *)(uintptr_t)s->addr, (size_t)s->len,
+             (int)s->rw_flags);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  case 27: /* RECV */
+    r = recv(s->fd, (void *)(uintptr_t)s->addr, (size_t)s->len,
+             (int)s->rw_flags);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  default:
+    return -22; /* EINVAL */
+  }
+}
+static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s,
+                           int64_t res) {
+  pthread_mutex_lock(&u->lock);
+  uint32_t *tail = (uint32_t *)((char *)u->cq + 4);
+  uint32_t ct = __atomic_load_n(tail, __ATOMIC_RELAXED);
+  eom_uring_cqe_t *cqe =
+      (eom_uring_cqe_t *)((char *)u->cq + 24) + (ct & u->cq_mask);
+  cqe->user_data = s->user_data;
+  cqe->res = (int32_t)res;
+  cqe->flags = 0;
+  __atomic_store_n(tail, ct + 1, __ATOMIC_RELEASE);
+  pthread_cond_broadcast(&u->cond);
+  pthread_mutex_unlock(&u->lock);
+}
+static void *uring_worker(void *arg) {
+  eom_uring_t *u = arg;
+  for (;;) {
+    pthread_mutex_lock(&u->lock);
+    while (!u->jcount && !u->stop)
+      pthread_cond_wait(&u->cond, &u->lock);
+    if (!u->jcount && u->stop) {
+      pthread_mutex_unlock(&u->lock);
+      break;
+    }
+    eom_uring_sqe_t s = u->jobs[u->jhead];
+    u->jhead = (u->jhead + 1) % EOM_URING_JOBS;
+    u->jcount--;
+    pthread_cond_broadcast(&u->cond);
+    pthread_mutex_unlock(&u->lock);
+    int64_t res = uring_exec(&s);
+    uring_post_cqe(u, &s, res);
+  }
+  uring_release(u);
+  return NULL;
+}
 long hook_io_uring_setup(unsigned entries, void *params) {
   if (!params) return fail(14);
   if (!entries) return fail(22);
@@ -10001,33 +10156,37 @@ long hook_io_uring_setup(unsigned entries, void *params) {
     errno = er;
     return RET(-1);
   }
-  void *sq = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-                  EOM_URING_SQ_OFF);
-  void *cq = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-                  EOM_URING_CQ_OFF);
-  void *sqes = mmap(NULL, (size_t)entries * 64, PROT_READ | PROT_WRITE,
-                    MAP_SHARED, fd, EOM_URING_SQE_OFF);
-  if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED) {
-    int er = errno;
-    if (sq != MAP_FAILED) munmap(sq, 0x10000);
-    if (cq != MAP_FAILED) munmap(cq, 0x20000);
-    if (sqes != MAP_FAILED) munmap(sqes, (size_t)entries * 64);
+  eom_uring_t *u = calloc(1, sizeof(*u));
+  if (!u) {
     close(fd);
-    errno = er;
-    return RET(-1);
+    return fail(12);
   }
-  eom_uring_t *u = &g_uring[fd];
-  memset(u, 0, sizeof(*u));
-  u->valid = 1;
+  pthread_mutex_init(&u->lock, NULL);
+  pthread_cond_init(&u->cond, NULL);
   u->entries = entries;
   u->sq_entries = entries;
   u->cq_entries = cqe;
   u->sq_mask = entries - 1;
   u->cq_mask = cqe - 1;
-  u->sq = sq;
-  u->cq = cq;
-  u->sqes = sqes;
-  uint32_t *s32 = sq, *c32 = cq;
+  u->sq = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+               EOM_URING_SQ_OFF);
+  u->cq = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+               EOM_URING_CQ_OFF);
+  u->sqes = mmap(NULL, (size_t)entries * 64, PROT_READ | PROT_WRITE, MAP_SHARED,
+                 fd, EOM_URING_SQE_OFF);
+  if (u->sq == MAP_FAILED || u->cq == MAP_FAILED || u->sqes == MAP_FAILED) {
+    int er = errno;
+    if (u->sq != MAP_FAILED) munmap(u->sq, 0x10000);
+    if (u->cq != MAP_FAILED) munmap(u->cq, 0x20000);
+    if (u->sqes != MAP_FAILED) munmap(u->sqes, (size_t)entries * 64);
+    pthread_mutex_destroy(&u->lock);
+    pthread_cond_destroy(&u->cond);
+    free(u);
+    close(fd);
+    errno = er;
+    return RET(-1);
+  }
+  uint32_t *s32 = u->sq, *c32 = u->cq;
   s32[0] = s32[1] = 0;
   s32[2] = u->sq_mask;
   s32[3] = entries;
@@ -10037,6 +10196,16 @@ long hook_io_uring_setup(unsigned entries, void *params) {
   c32[2] = u->cq_mask;
   c32[3] = cqe;
   c32[4] = c32[5] = 0;
+  u->refs = 2; /* fd + worker */
+  g_uring[fd] = u;
+  if (pthread_create(&u->worker, NULL, uring_worker, u) != 0) {
+    g_uring[fd] = NULL;
+    u->refs = 1;
+    uring_release(u);
+    close(fd);
+    return fail(11);
+  }
+  pthread_detach(u->worker);
   struct eom_uring_params *p = params;
   memset(p, 0, sizeof(*p));
   p->sq_entries = entries;
@@ -10057,69 +10226,49 @@ long hook_io_uring_setup(unsigned entries, void *params) {
   p->cq_off.cqes = 24;
   return fd;
 }
-static int64_t uring_exec(eom_uring_sqe_t *s) {
-  ssize_t r;
-  switch (s->opcode) {
-  case 0: /* NOP */
-    return 0;
-  case 1: /* READV */
-    r = s->off == (uint64_t)-1
-            ? readv(s->fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len)
-            : preadv(s->fd, (const struct iovec *)(uintptr_t)s->addr,
-                     (int)s->len, (off_t)s->off);
-    return r < 0 ? -to_linux_errno(errno) : r;
-  case 2: /* WRITEV */
-    r = s->off == (uint64_t)-1
-            ? writev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
-                     (int)s->len)
-            : pwritev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
-                      (int)s->len, (off_t)s->off);
-    return r < 0 ? -to_linux_errno(errno) : r;
-  case 22: /* READ */
-    r = s->off == (uint64_t)-1
-            ? read(s->fd, (void *)(uintptr_t)s->addr, s->len)
-            : pread(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
-    return r < 0 ? -to_linux_errno(errno) : r;
-  case 23: /* WRITE */
-    r = s->off == (uint64_t)-1
-            ? write(s->fd, (void *)(uintptr_t)s->addr, s->len)
-            : pwrite(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
-    return r < 0 ? -to_linux_errno(errno) : r;
-  default:
-    return -22; /* EINVAL */
-  }
-}
 long hook_io_uring_enter(unsigned fd, unsigned to_submit,
                          unsigned min_complete, unsigned flags, const void *sig,
                          size_t sigsz) {
   (void)sig;
   (void)sigsz;
   if (!io_uring_is_ring((int)fd)) return fail(9);
-  eom_uring_t *u = &g_uring[fd];
-  uint32_t *sq = u->sq, *cq = u->cq;
+  eom_uring_t *u = g_uring[fd];
+  uint32_t *sq = u->sq;
   uint32_t *sq_array = (uint32_t *)((char *)u->sq + 24);
-  eom_uring_cqe_t *cqes = (eom_uring_cqe_t *)((char *)u->cq + 24);
   unsigned done = 0;
   for (unsigned n = 0; n < to_submit; n++) {
     uint32_t head = __atomic_load_n(&sq[0], __ATOMIC_ACQUIRE);
     uint32_t tail = __atomic_load_n(&sq[1], __ATOMIC_ACQUIRE);
     if (head == tail) break;
     uint32_t idx = __atomic_load_n(&sq_array[head & u->sq_mask], __ATOMIC_RELAXED);
-    eom_uring_sqe_t *sqe = (eom_uring_sqe_t *)((char *)u->sqes + (size_t)idx * 64);
-    int64_t res = uring_exec(sqe);
-    uint32_t ct = __atomic_load_n(&cq[1], __ATOMIC_RELAXED);
-    eom_uring_cqe_t *cqe = &cqes[ct & u->cq_mask];
-    cqe->user_data = sqe->user_data;
-    cqe->res = (int32_t)res;
-    cqe->flags = 0;
-    __atomic_store_n(&cq[1], ct + 1, __ATOMIC_RELEASE);
+    eom_uring_sqe_t s;
+    memcpy(&s, (char *)u->sqes + (size_t)idx * 64, sizeof(s));
+    for (;;) {
+      pthread_mutex_lock(&u->lock);
+      if (u->jcount < EOM_URING_JOBS) {
+        unsigned pos = (u->jhead + u->jcount) % EOM_URING_JOBS;
+        u->jobs[pos] = s;
+        u->jcount++;
+        pthread_cond_broadcast(&u->cond);
+        pthread_mutex_unlock(&u->lock);
+        break;
+      }
+      pthread_mutex_unlock(&u->lock);
+      usleep(1000); /* fila cheia: o worker esta ocupado */
+    }
     __atomic_store_n(&sq[0], head + 1, __ATOMIC_RELEASE);
     done++;
   }
   if ((flags & 1) && min_complete) { /* IORING_ENTER_GETEVENTS */
-    uint32_t ct = __atomic_load_n(&cq[1], __ATOMIC_ACQUIRE);
-    uint32_t ch = __atomic_load_n(&cq[0], __ATOMIC_ACQUIRE);
-    if (ct - ch < min_complete) return fail(11); /* EAGAIN: nada assincrono */
+    uint32_t *cq = u->cq;
+    pthread_mutex_lock(&u->lock);
+    for (;;) {
+      uint32_t ct = __atomic_load_n(&cq[1], __ATOMIC_ACQUIRE);
+      uint32_t ch = __atomic_load_n(&cq[0], __ATOMIC_ACQUIRE);
+      if (ct - ch >= min_complete) break;
+      pthread_cond_wait(&u->cond, &u->lock);
+    }
+    pthread_mutex_unlock(&u->lock);
   }
   return done;
 }
@@ -10130,8 +10279,83 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
   (void)nr_args;
   switch (opcode) {
   case 0: case 1: case 2: case 3: case 4: case 5: case 13:
-    return 0; /* buffers/files/eventfd: o subconjunto sincrono nao usa */
+    return 0; /* buffers/files/eventfd: o worker sincrono nao usa */
   default:
     return fail(22);
+  }
+}
+
+/* ---- ptrace: subconjunto para o proprio processo --------------------
+ * TRACEME, PEEK/POKE e GETREGS/SETREGS (arm64) a partir da save frame da
+ * trampoline. Attach/detach/cont em outros processos exigem task port. */
+long hook_ptrace(int request, int pid, void *addr, void *data,
+                 unsigned long unused_x4, unsigned long unused_x5,
+                 unsigned long resume_pc, void *frame) {
+  (void)unused_x4;
+  (void)unused_x5;
+  if (pid != 0 && pid != getpid()) return fail(1); /* EPERM */
+  switch (request) {
+  case 0: /* PTRACE_TRACEME */
+    return 0;
+  case 1: case 2: case 3: { /* PEEKTEXT/PEEKDATA/PEEKUSER */
+    uintptr_t lo = 0, hi = 0;
+    int prot = 0, sh = 0, an = 0;
+    if (!addr || !eom_vm_query(addr, &lo, &hi, &prot, &sh, &an) ||
+        !(prot & 1) || (uintptr_t)addr + sizeof(long) > hi)
+      return fail(5); /* EIO */
+    long v;
+    memcpy(&v, addr, sizeof(v));
+    return v;
+  }
+  case 4: case 5: case 6: { /* POKETEXT/POKEDATA/POKEUSER */
+    uintptr_t lo = 0, hi = 0;
+    int prot = 0, sh = 0, an = 0;
+    if (!addr || !eom_vm_query(addr, &lo, &hi, &prot, &sh, &an) ||
+        !(prot & 2) || (uintptr_t)addr + sizeof(long) > hi)
+      return fail(5);
+    long v = (long)data;
+    memcpy(addr, &v, sizeof(v));
+    return 0;
+  }
+  case 12: case 13: { /* GETREGS/SETREGS */
+    if (!data) return fail(14);
+#if defined(__aarch64__) || defined(__arm64__)
+    uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
+    if (!sa) return fail(3);
+    uint64_t *r = data; /* struct user_regs_struct: x0..x30, sp, pc, pstate */
+    if (request == 12) {
+      r[0] = 0; /* x0 nao e preservado pela trampoline */
+      r[1] = sa[256 / 8];
+      for (int i = 2; i <= 27; i++) r[i] = sa[(272 + (i - 2) * 8) / 8];
+      r[28] = sa[480 / 8] ? *(uint64_t *)(uintptr_t)sa[480 / 8] : 0;
+      r[29] = sa[488 / 8];
+      r[30] = sa[496 / 8];
+      r[31] = sa[536 / 8];
+      r[32] = resume_pc;
+      r[33] = 0; /* pstate */
+    } else {
+      sa[256 / 8] = r[1];
+      for (int i = 2; i <= 27; i++) sa[(272 + (i - 2) * 8) / 8] = r[i];
+      if (sa[480 / 8]) *(uint64_t *)(uintptr_t)sa[480 / 8] = r[28];
+      sa[488 / 8] = r[29];
+      sa[496 / 8] = r[30];
+      sa[536 / 8] = r[31];
+      /* x0, pc e pstate nao sao aplicaveis pela trampoline. */
+    }
+    return 0;
+#else
+    (void)resume_pc; (void)frame;
+    return fail(3); /* ESRCH: sem frame de registradores nesta metade */
+#endif
+  }
+  case 0x4204: case 0x4205: { /* GETREGSET/SETREGSET (NT_PRSTATUS) */
+    if (!data) return fail(14);
+    struct iovec *iov = data;
+    if (!iov->iov_base || iov->iov_len < 27 * 8) return fail(22);
+    return hook_ptrace(request == 0x4204 ? 12 : 13, pid, NULL, iov->iov_base,
+                       0, 0, resume_pc, frame);
+  }
+  default:
+    return fail(1); /* EPERM */
   }
 }

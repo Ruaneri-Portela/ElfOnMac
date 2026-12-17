@@ -7,7 +7,7 @@
 /tests/linux_amd64/busybox-linux-x64
 /typescript
 /build2
-
+/assets
 /dist/
 __pycache__/
 *.pyc
