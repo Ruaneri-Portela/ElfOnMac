@@ -10,6 +10,10 @@
 #include "lfs_cursor.h"
 #include <pthread.h>
 
+/* Raiz do chroot emulado (definida em linux_syscalls.c): quando presente,
+ * /proc/mounts e /proc/partitions mostram so o que o convidado enxerga. */
+extern const char *g_chroot_dir;
+
 #include <errno.h>
 #include <ctype.h>
 #include <stdarg.h>
@@ -286,6 +290,85 @@ static size_t mount_field_escape(char *dst, size_t cap, const char *src) {
   return n;
 }
 
+/* Lista os dispositivos de bloco por tras dos filesystems montados.
+ * /sys/block, /sys/class/block e /sys/dev/block sao derivados daqui para
+ * lsblk/blkid. major/minor vem de st_rdev do noh do host (numeracao Darwin;
+ * o convidado so precisa de consistencia). */
+typedef struct {
+  char name[64];
+  int maj, min;
+  unsigned long long sectors;
+} eom_block_t;
+
+static int eom_block_list(eom_block_t *out, int max) {
+  struct statfs *mnt = NULL;
+  int n = getmntinfo(&mnt, MNT_NOWAIT), count = 0;
+  for (int i = 0; n > 0 && i < n && count < max; i++) {
+    const char *src = mnt[i].f_mntfromname;
+    if (strncmp(src, "/dev/", 5))
+      continue;
+    const char *name = src + 5;
+    int dup = 0;
+    for (int j = 0; j < count; j++)
+      if (!strcmp(out[j].name, name)) {
+        dup = 1;
+        break;
+      }
+    if (dup)
+      continue;
+    char host[300];
+    struct stat st;
+    snprintf(host, sizeof(host), "/dev/%s", name);
+    int maj = 1, min = count;
+    if (stat(host, &st) == 0) {
+      maj = (int)major(st.st_rdev);
+      min = (int)minor(st.st_rdev);
+    }
+    snprintf(out[count].name, sizeof(out[count].name), "%s", name);
+    out[count].maj = maj;
+    out[count].min = min;
+    out[count].sectors = ((unsigned long long)mnt[i].f_blocks *
+                          (unsigned long long)mnt[i].f_bsize) /
+                         512;
+    count++;
+  }
+  return count;
+}
+
+static eom_block_t *eom_block_find(eom_block_t *bl, int nb, const char *name) {
+  for (int i = 0; i < nb; i++)
+    if (!strcmp(bl[i].name, name))
+      return &bl[i];
+  return NULL;
+}
+
+static eom_block_t *eom_block_find_dev(eom_block_t *bl, int nb, int maj,
+                                       int min) {
+  for (int i = 0; i < nb; i++)
+    if (bl[i].maj == maj && bl[i].min == min)
+      return &bl[i];
+  return NULL;
+}
+
+/* Atributos de /sys/{block,class/block,dev/block}/<id>/<sub>. */
+static int block_attr(eom_block_t *b, const char *sub, char **out, size_t *len,
+                      int *is_dir) {
+  if (!*sub) {
+    *is_dir = 1;
+    *out = strdup("dev\nsize\nremovable\nro\n");
+  } else if (!strcmp(sub, "dev")) {
+    *out = xasprintf("%d:%d\n", b->maj, b->min);
+  } else if (!strcmp(sub, "size")) {
+    *out = xasprintf("%llu\n", b->sectors);
+  } else if (!strcmp(sub, "removable") || !strcmp(sub, "ro")) {
+    *out = strdup("0\n");
+  } else {
+    return 0;
+  }
+  *len = strlen(*out);
+  return 1;
+}
+
 /* Classifica /proc[/self|/<pid>[/task/<tid>]]/{mounts,mountinfo}.
  * 1 = mounts, 2 = mountinfo, 0 = outro. Programas como o df do coreutils
  * usam /proc/<getpid()>/mountinfo e /proc/<getpid()>/mounts, nao "self". */
@@ -420,12 +503,15 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     int n = getmntinfo(&mnt, MNT_NOWAIT);
     char *data = calloc(1, 8192);
     size_t k = snprintf(data, 8192, "major minor  #blocks  name\n");
-    for (int i = 0; n > 0 && i < n && k < 7000; i++) {
-      const char *d = mnt[i].f_mntfromname;
-      if (strncmp(d, "/dev/disk", 9))
-        continue;
-      k += snprintf(data + k, 8192 - k, "%8d %2d %12llu %s\n", 1, i,
-                    (unsigned long long)(mnt[i].f_blocks / 2), d + 5);
+    /* No chroot nao vaza os discos do host; /dev mostra o mapeamento sd*. */
+    if (!(g_chroot_dir && *g_chroot_dir)) {
+      for (int i = 0; n > 0 && i < n && k < 7000; i++) {
+        const char *d = mnt[i].f_mntfromname;
+        if (strncmp(d, "/dev/disk", 9))
+          continue;
+        k += snprintf(data + k, 8192 - k, "%8d %2d %12llu %s\n", 1, i,
+                      (unsigned long long)(mnt[i].f_blocks / 2), d + 5);
+      }
     }
     *out = data;
     *len = strlen(data);
@@ -437,21 +523,31 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     int n = getmntinfo(&mnt, MNT_NOWAIT);
     char *data = calloc(1, 8192);
     size_t k = 0;
-    for (int i = 0; n > 0 && i < n; i++) {
-      const char *fs = mnt[i].f_fstypename;
-      if (!strcmp(fs, "msdos")) fs = "vfat";
-      const char *src = mnt[i].f_mntfromname[0] ? mnt[i].f_mntfromname : "none";
-      char esrc[EOM_PATH_CAP], emp[EOM_PATH_CAP];
-      mount_field_escape(esrc, sizeof(esrc), src);
-      mount_field_escape(emp, sizeof(emp), mnt[i].f_mntonname);
+    if (g_chroot_dir && *g_chroot_dir) {
+      /* Chroot: so a raiz emulada e os binds, nada do host. */
       if (mount_kind == 1)
-        k += snprintf(data + k, 8192 - k, "%s %s %s rw,relatime 0 0\n", esrc,
-                      emp, fs);
+        k += (size_t)snprintf(data + k, 8192 - k,
+                             "rootfs / rootfs rw,relatime 0 0\n");
       else
-        k += snprintf(data + k, 8192 - k, "%d %d 0:%d / %s rw - %s %s rw\n",
-                      i + 1, 0, i + 1, emp, fs, esrc);
-      if (k > 7000)
-        break;
+        k += (size_t)snprintf(data + k, 8192 - k,
+                             "1 0 0:1 / / rw - rootfs rootfs rw\n");
+    } else {
+      for (int i = 0; n > 0 && i < n; i++) {
+        const char *fs = mnt[i].f_fstypename;
+        if (!strcmp(fs, "msdos")) fs = "vfat";
+        const char *src = mnt[i].f_mntfromname[0] ? mnt[i].f_mntfromname : "none";
+        char esrc[EOM_PATH_CAP], emp[EOM_PATH_CAP];
+        mount_field_escape(esrc, sizeof(esrc), src);
+        mount_field_escape(emp, sizeof(emp), mnt[i].f_mntonname);
+        if (mount_kind == 1)
+          k += snprintf(data + k, 8192 - k, "%s %s %s rw,relatime 0 0\n", esrc,
+                        emp, fs);
+        else
+          k += snprintf(data + k, 8192 - k, "%d %d 0:%d / %s rw - %s %s rw\n",
+                        i + 1, 0, i + 1, emp, fs, esrc);
+        if (k > 7000)
+          break;
+      }
     }
     /* binds do chroot: /proc/mounts e regenerado a cada open, entao eles
      * precisam vir daqui (nao apenas do arquivo inicial em init_proc_fs). */
@@ -1032,8 +1128,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   if (!strcmp(p, "/sys/bus/usb/devices") ||
       !strcmp(p, "/sys/kernel") || !strcmp(p, "/sys/devices") ||
       !strcmp(p, "/sys/devices/system") || !strcmp(p, "/sys/class") ||
-      !strcmp(p, "/sys/dev") || !strcmp(p, "/sys/dev/block") ||
-      !strcmp(p, "/sys/dev/char")) {
+      !strcmp(p, "/sys/dev")) {
     *is_dir = 1;
     const char *names = !strcmp(p, "/sys/kernel")
                             ? "ostype\nosrelease\nhostname\n"
@@ -1042,13 +1137,71 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                                   : !strcmp(p, "/sys/devices/system")
                                         ? "cpu\n"
                                         : !strcmp(p, "/sys/class")
-                                              ? "net\n"
+                                              ? "block\nnet\n"
                                               : !strcmp(p, "/sys/dev")
                                                     ? "block\nchar\n"
                                                     : "";
     *out = strdup(names);
     *len = strlen(*out);
     return 0;
+  }
+  if (!strcmp(p, "/sys/dev/char")) {
+    *is_dir = 1;
+    *out = strdup("");
+    *len = 0;
+    return 0;
+  }
+  if (!strcmp(p, "/sys/block") || !strcmp(p, "/sys/class/block")) {
+    eom_block_t bl[64];
+    int nb = eom_block_list(bl, 64);
+    char *data = calloc(1, 4096);
+    size_t k = 0;
+    for (int i = 0; i < nb; i++)
+      k += (size_t)snprintf(data + k, 4096 - k, "%s\n", bl[i].name);
+    *is_dir = 1;
+    *out = data;
+    *len = k;
+    return 0;
+  }
+  if (!strncmp(p, "/sys/block/", 11) || !strncmp(p, "/sys/class/block/", 17)) {
+    const char *rest = p + (!strncmp(p, "/sys/block/", 11) ? 11 : 17);
+    const char *slash = strchr(rest, '/');
+    size_t nl = slash ? (size_t)(slash - rest) : strlen(rest);
+    char name[64];
+    if (nl && nl < sizeof(name)) {
+      memcpy(name, rest, nl);
+      name[nl] = 0;
+      eom_block_t bl[64];
+      int nb = eom_block_list(bl, 64);
+      eom_block_t *b = eom_block_find(bl, nb, name);
+      if (b && block_attr(b, slash ? slash + 1 : "", out, len, is_dir))
+        return 0;
+    }
+  }
+  if (!strcmp(p, "/sys/dev/block")) {
+    eom_block_t bl[64];
+    int nb = eom_block_list(bl, 64);
+    char *data = calloc(1, 4096);
+    size_t k = 0;
+    for (int i = 0; i < nb; i++)
+      k += (size_t)snprintf(data + k, 4096 - k, "%d:%d\n", bl[i].maj,
+                            bl[i].min);
+    *is_dir = 1;
+    *out = data;
+    *len = k;
+    return 0;
+  }
+  if (!strncmp(p, "/sys/dev/block/", 15)) {
+    const char *rest = p + 15;
+    int maj = 0, min = 0;
+    if (sscanf(rest, "%d:%d", &maj, &min) == 2) {
+      const char *slash = strchr(rest, '/');
+      eom_block_t bl[64];
+      int nb = eom_block_list(bl, 64);
+      eom_block_t *b = eom_block_find_dev(bl, nb, maj, min);
+      if (b && block_attr(b, slash ? slash + 1 : "", out, len, is_dir))
+        return 0;
+    }
   }
   if (!strcmp(p, "/sys/kernel/ostype")) {
     *out = strdup("Linux\n");
@@ -1352,8 +1505,23 @@ typedef struct {
   long f_namelen, f_frsize, f_flags, f_spare[4];
 } linux_statfs_t;
 
-int lfs_statfs(const char *path, void *buf) {
-  struct statfs st;
+int lfs_fstatfs(int fd, void *buf) {
+  LFS_GUARD;
+  vfile_t *f = get_file(fd);
+  if (!f) { errno = EBADF; return -1; }
+  linux_statfs_t *ls = buf;
+  memset(ls, 0, sizeof(*ls));
+  /* Magias do Linux: sem elas ferramentas como lsblk descartam /sys. */
+  ls->f_type = !strncmp(f->path, "/sys", 4)  ? 0x62656572UL
+               : !strncmp(f->path, "/proc", 5) ? 0x9fa0UL
+                                              : 0xEF53UL;
+  ls->f_bsize = 4096;
+  ls->f_namelen = 255;
+  ls->f_frsize = 4096;
+  return 0;
+}
+
+int lfs_statfs(const char *path, void *buf) {  struct statfs st;
   if (statfs(path, &st) < 0)
     return -1;
   linux_statfs_t *ls = buf;
@@ -1371,13 +1539,30 @@ int lfs_statfs(const char *path, void *buf) {
 }
 
 int lfs_readlink(const char *path, char *buf, size_t bufsiz) {
-  if (!path || strcmp(path, "/proc/self/exe"))
+  if (!path)
     return -1;
-  size_t n = strlen(g_elf_path);
-  if (n > bufsiz)
-    n = bufsiz;
-  memcpy(buf, g_elf_path, n);
-  return (int)n;
+  if (!strcmp(path, "/proc/self/exe")) {
+    size_t n = strlen(g_elf_path);
+    if (n > bufsiz)
+      n = bufsiz;
+    memcpy(buf, g_elf_path, n);
+    return (int)n;
+  }
+  /* /sys/dev/block/<maj>:<min> e um symlink para ../../block/<nome>. */
+  if (!strncmp(path, "/sys/dev/block/", 15)) {
+    int maj = 0, min = 0;
+    if (sscanf(path + 15, "%d:%d", &maj, &min) == 2) {
+      eom_block_t bl[64];
+      int nb = eom_block_list(bl, 64);
+      eom_block_t *b = eom_block_find_dev(bl, nb, maj, min);
+      if (b) {
+        int n = snprintf(buf, bufsiz, "../../block/%s", b->name);
+        if (n >= 0 && (size_t)n < bufsiz)
+          return n;
+      }
+    }
+  }
+  return -1;
 }
 
 long lfs_getdents(int fd, void *buf, long count) {
@@ -1388,15 +1573,22 @@ long lfs_getdents(int fd, void *buf, long count) {
   if(count<0){errno=EINVAL;return -1;}
   if(!buf&&count){errno=EFAULT;return -1;}
   long used=0;
+  int all_dirs=!strcmp(f->path,"/sys/block")||
+               !strcmp(f->path,"/sys/class/block")||
+               !strcmp(f->path,"/sys/dev/block");
+  if (getenv("LFS_DEBUG"))
+    fprintf(stderr, "[LFS] getdents %s pos=%zu len=%zu\n", f->path, f->pos,
+            f->len);
   while(f->pos<f->len){
     const char *p=f->data+f->pos,*e=memchr(p,'\n',f->len-f->pos);
     size_t n=e?(size_t)(e-p):f->len-f->pos;
-    int isdir=(n==4&&!memcmp(p,"self",4))||(n&&p[0]>='0'&&p[0]<='9');
+    int isdir=all_dirs||(n==4&&!memcmp(p,"self",4))||(n&&p[0]>='0'&&p[0]<='9');
     static const char *dirs[]={"devices","kernel","class","dev","system","cpu","cpu0","net","block","char","task","fd"};
     for(size_t k=0;k<sizeof(dirs)/sizeof(*dirs);k++)
       if(strlen(dirs[k])==n&&!memcmp(p,dirs[k],n))isdir=1;
     long rc=eom_lfs_dirent(f->data,f->len,&f->pos,
-                           buf?(unsigned char *)buf+used:NULL,(size_t)(count-used),isdir?4:0);
+                           buf?(unsigned char *)buf+used:NULL,(size_t)(count-used),
+                           all_dirs?10:(isdir?4:0));
     if(rc<0)return used?used:-1;
     if(!rc)break;
     used+=rc;

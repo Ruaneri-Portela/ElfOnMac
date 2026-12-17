@@ -662,3 +662,49 @@ _run_linux_entry:
     // e reentraria em _start no exit.
     mov x0, #0
     br x25
+
+/* ============================================================================
+ * Retomada de contexto do convidado sem __sigreturn do Darwin
+ * ============================================================================
+ * x0 = state: { x0..x30, sp, pc, cpsr } (34 u64)
+ * x1 = stub de 24 bytes:  ldr x10, [pc, #8]; b pc; .quad x10_do_convidado
+ * O ultimo registrador (x10) e restaurado pelo stub, pois nao ha mais
+ * nenhum registrador livre para carregar o PC.
+ */
+.global _eom_guest_sigresume
+_eom_guest_sigresume:
+    mov     x16, x0
+    ldr     x9, [x16, #248]              // sp do convidado
+    sub     x9, x9, #48
+    str     x1,  [x9, #32]               // stub
+    ldr     x10, [x16, #0]
+    str     x10, [x9, #0]                // x0
+    ldr     x10, [x16, #72]
+    str     x10, [x9, #8]                // x9
+    ldr     x10, [x16, #80]
+    str     x10, [x9, #16]               // x10
+    ldr     x10, [x16, #128]
+    str     x10, [x9, #24]               // x16
+    ldr     x10, [x16, #264]             // cpsr
+    msr     nzcv, x10
+    ldp     x1,  x2,  [x16, #8]
+    ldp     x3,  x4,  [x16, #24]
+    ldp     x5,  x6,  [x16, #40]
+    ldp     x7,  x8,  [x16, #56]
+    ldp     x11, x12, [x16, #88]
+    ldp     x13, x14, [x16, #104]
+    ldp     x15, x17, [x16, #120]
+    ldp     x18, x19, [x16, #144]
+    ldp     x20, x21, [x16, #160]
+    ldp     x22, x23, [x16, #176]
+    ldp     x24, x25, [x16, #192]
+    ldp     x26, x27, [x16, #208]
+    ldp     x28, x29, [x16, #224]
+    ldr     x30, [x16, #240]
+    mov     sp, x9
+    ldr     x10, [sp, #32]
+    ldr     x0,  [sp, #0]
+    ldr     x9,  [sp, #8]
+    ldr     x16, [sp, #24]
+    add     sp, sp, #48
+    br      x10

@@ -281,20 +281,20 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
 
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final,
                               char *tmp, size_t n) {
+  /* /sys e sempre virtual (o rootfs em disco nao tem sysfs): resolve para a
+   * arvore materializada do host em qualquer hook, nao so no open. */
+  if (path && path[0] == '/' && g_sys_root[0] &&
+      (!strcmp(path, "/sys") || !strncmp(path, "/sys/", 5))) {
+    materialize_sys_tree_lazy();
+    snprintf(tmp, n, "%s%s", g_sys_root, path + 4);
+    return tmp;
+  }
   if (eom_path_map(g_chroot_dir, g_proc_root, dirfd, path, follow_final, tmp, n))
     return NULL;
   return tmp;
 }
 const char *map_guest_path(const char *path, char *tmp, size_t n) {
   if (!path) return path;
-  /* /sys e sempre virtual (o rootfs em disco nao tem sysfs): mesmo dentro
-   * do chroot, resolve para a arvore materializada do host. */
-  if (g_sys_root[0] &&
-      (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0)) {
-    materialize_sys_tree_lazy();
-    snprintf(tmp, n, "%s%s", g_sys_root, path + 4);
-    return tmp;
-  }
   return map_guest_path_at(-100, path, 1, tmp, n);
 }
 
@@ -1867,6 +1867,41 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
   uc->uc_mcontext->__ss.__pc = mc->pc;
   uc->uc_mcontext->__ss.__cpsr = (uint32_t)mc->pstate;
 }
+
+extern uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10);
+extern void eom_guest_sigresume(const uint64_t *state, uintptr_t stub)
+    __attribute__((noreturn));
+
+/* Resume the saved guest context directly instead of returning to Darwin's
+ * sigtramp. The kernel may reuse the signal frame while the bridged handler
+ * runs, and then __sigreturn restores the wrong context or fails. Returns 0
+ * when no resume stub can be placed (the caller then keeps the old path). */
+static int eom_guest_resume_ctx(const eom_linux_ucontext_t *lu) {
+  const struct eom_linux_sigcontext *mc = &lu->uc_mcontext;
+  if (!mc->pc || (mc->pc & 3))
+    return 0;
+  uintptr_t stub = eom_resume_stub((uintptr_t)mc->pc, mc->regs[10]);
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[BRIDGE] resume_ctx pc=%#llx sp=%#llx stub=%p\n",
+            (unsigned long long)mc->pc, (unsigned long long)mc->sp,
+            (void *)stub);
+  if (!stub)
+    return 0;
+  uint64_t state[34];
+  for (int i = 0; i < 31; i++)
+    state[i] = mc->regs[i];
+  state[31] = mc->sp;
+  state[32] = mc->pc;
+  state[33] = mc->pstate;
+  /* We leave the kernel's handler state without __sigreturn: clear the
+   * altstack SS_ONSTACK flag it would have cleared. */
+  stack_t sa;
+  if (sigaltstack(NULL, &sa) == 0 && (sa.ss_flags & 1)) {
+    stack_t clear = {sa.ss_sp, sa.ss_size, 0};
+    sigaltstack(&clear, NULL);
+  }
+  eom_guest_sigresume(state, stub);
+}
 #elif defined(__x86_64__)
 /* Layout ABI do ucontext_t do Linux x86-64 (sigcontext do kernel). */
 struct eom_linux_sigcontext_x86 {
@@ -1947,7 +1982,11 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
             bridge_depth, sa.ss_sp, sa.ss_flags,
             bridge_depth ? (void *)bridge_uctx[0] : NULL,
             (unsigned long long)cursp,
+#if defined(__aarch64__) || defined(__arm64__)
             uctx ? (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp : 0ULL);
+#else
+            uctx ? (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp : 0ULL);
+#endif
   }
   if (bridge_depth < 8) bridge_uctx[bridge_depth] = (uintptr_t)uctx;
   bridge_depth++;
@@ -2225,6 +2264,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
    * freely clobbers FP caller-saved registers. */
   {
     uint64_t fpbuf[64] __attribute__((aligned(16)));
+    eom_linux_ucontext_t lu;
 #if defined(__aarch64__) || defined(__arm64__)
     __asm__ volatile(
         "stp q0, q1, [%0]; stp q2, q3, [%0, #32]; stp q4, q5, [%0, #64];"
@@ -2267,22 +2307,24 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         guard_page = NULL;
     }
     {
-      eom_linux_ucontext_t lu;
+      eom_fill_linux_ucontext(&lu, (ucontext_t *)uctx, info);
       if (s.flags & 0x4UL) {
         void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
-        eom_fill_linux_ucontext(&lu, (ucontext_t *)uctx, info);
         fn(lsig, fake, &lu);
         if (guard_page) {
           mprotect(guard_page, guard_len, PROT_READ | PROT_WRITE);
           guard_page = NULL;
         }
-        eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
       } else {
         void (*fn)(int) = (void (*)(int))s.handler;
         fn(lsig);
       }
     }
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    /* Prefer resuming the private context over returning to the sigtramp:
+     * the kernel may have rewritten the frame during the handler. */
+    if (!eom_guest_resume_ctx(&lu))
+      eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
     if (getenv("ELFONMAC_DEBUG")) {
       uintptr_t cursp = 0;
       EOM_READ_SP(cursp);
@@ -3754,7 +3796,11 @@ static const char *eom_pty_lookup(unsigned int n) {
           return g_eom_ptys[i].path;
     }
   }
-  return NULL;
+  /* Sem fd aberto (ex.: o processo fechou o slave antes de stat), o nome
+   * Darwin segue a numeracao do minor: /dev/ttysNNN. */
+  static char fallback[32];
+  snprintf(fallback, sizeof(fallback), "/dev/ttys%03u", n);
+  return fallback;
 }
 /* Descobre o numero do pty de um fd (master via TIOCPTYGNAME, slave pelo
  * minor de st_rdev) e registra o caminho Darwin correspondente. */
@@ -3852,8 +3898,7 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
     int vfd = eom_open_virtual_etc(path, flags);
     if (vfd >= 0) return vfd;
   }
-  if (path && !strcmp(path, "/dev/full") &&
-      !(g_chroot_dir && g_chroot_dir[0])) {
+  if (path && !strcmp(path, "/dev/full")) {
     int fd = open("/dev/zero", linux_to_mac_open_flags(flags) & 0x3);
     if (fd >= 0 && fd < 1024)
       g_eom_full_fds[fd] = 1;
@@ -4816,6 +4861,7 @@ static void fill_statfs(struct linux_statfs *ls, const struct statfs *ms) {
 long hook_statfs(const char *path, struct linux_statfs *buf) {
   char mapped[EOM_PATH_CAP];
   if (!path) return fail(14);
+  const char *original = path;
   if (lfs_statfs(path, buf) == 0) return 0;
   path = map_guest_path(path, mapped, sizeof(mapped));
   if (!path) return RET(-1);
@@ -4823,9 +4869,14 @@ long hook_statfs(const char *path, struct linux_statfs *buf) {
   long r = RET(statfs(path, &st));
   if (r == -1) return r;
   fill_statfs(buf, &st);
+  /* Ferramentas (lsblk/udev) validam a magia do fs de /sys e /proc. */
+  if (!strncmp(original, "/sys", 4)) buf->f_type = 0x62656572UL;
+  else if (!strncmp(original, "/proc", 5)) buf->f_type = 0x9fa0UL;
   return 0;
 }
 long hook_fstatfs(int fd, struct linux_statfs *buf) {
+  if (!buf) return fail(14);
+  if (fd >= LFS_FD_BASE) return RET(lfs_fstatfs(fd, buf));
   struct statfs st;
   long r = RET(fstatfs(fd, &st));
   if (r == -1) return r;
@@ -4974,6 +5025,10 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
   }
   char mapped[EOM_PATH_CAP];
   if (!path) return fail(14);
+  /* AT_EMPTY_PATH sobre um fd virtual (/proc, /sys): o fstat do Darwin nao
+   * conhece estes fds, que vivem na tabela do lfs. */
+  if (!path[0] && (flags & LINUX_AT_EMPTY_PATH) && dirfd >= LFS_FD_BASE)
+    return RET(lfs_fstat(dirfd, (linux_stat_t *)buf));
   /* Empty paths are fd-relative stats (AT_EMPTY_PATH): the normal path below
    * handles them with fstat; intercepting them here dropped the flag and
    * returned ENOTDIR. */

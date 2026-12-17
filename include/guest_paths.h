@@ -14,4 +14,7 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
                  const char *path, int follow_final, char *out, size_t cap);
 int eom_path_reverse(const char *root, const char *proc, const char *host,
                      char *out, size_t cap);
+/* Arvore sintetica de /dev para o chroot (devices do host com nomes Linux). */
+int eom_dev_init(const char *root);
+const char *eom_dev_root(void);
 #endif

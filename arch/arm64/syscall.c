@@ -1447,6 +1447,42 @@ uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
   return (uintptr_t)s;
 }
 
+/* Stub de retomada: devolve x10 do convidado e salta para pc.
+ * Layout: ldr x10,[pc,#8]; b pc; .quad x10 */
+uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10) {
+  if (!pc)
+    return 0;
+  int reusable =
+      x18_stub_page && x18_stub_used + 24 <= x18_stub_len &&
+      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
+      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
+  if (!reusable) {
+    /* Never spend a JIT slot on a PC outside the branch range: host code
+     * (dyld shared cache, libsystem) can be far beyond +/-128 MiB. */
+    uintptr_t jit = (uintptr_t)jit_region;
+    if (!jit || pc <= jit - (120ULL << 20) || pc >= jit + (120ULL << 20))
+      return 0;
+    uint8_t *page = x18_page_near(pc);
+    if (!page)
+      return 0;
+    x18_stub_page = page;
+    x18_stub_used = 0;
+  }
+  uint32_t *s = (uint32_t *)(x18_stub_page + x18_stub_used);
+  int64_t delta = (int64_t)pc - (int64_t)((uintptr_t)s + 4);
+  if (delta < -(120LL << 20) || delta >= (120LL << 20))
+    return 0;
+  int toggle = pthread_jit_write_protect_supported_np();
+  if (toggle)
+    pthread_jit_write_protect_np(0);
+  s[0] = 0x5800004au; /* ldr x10, [pc, #8] */
+  s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
+  memcpy(&s[2], &x10, sizeof(x10));
+  __builtin___clear_cache((char *)s, (char *)s + 24);
+  x18_stub_used += 24;
+  return (uintptr_t)s;
+}
+
 int arch_restore_x18_on_resume(void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;

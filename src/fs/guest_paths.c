@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #include "guest_paths.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -97,6 +98,92 @@ const char *eom_bind_spec(size_t i) { return i < nbind ? binds[i].spec : NULL; }
 const char *eom_bind_source(size_t i) { return i < nbind ? binds[i].source : NULL; }
 const char *eom_bind_target(size_t i) { return i < nbind ? binds[i].target : NULL; }
 
+/* ---- /dev sintetico do chroot ------------------------------------
+ * O rootfs extraido nao tem device nodes. Em vez de listar/abrir /dev do
+ * rootfs, montamos uma arvore de symlinks em /tmp/eom.dev.<hash do root>,
+ * apontando para os devices do host com nomes Linux (null, urandom, sda...).
+ * A arvore e somente leitura para o convidado; o kernel do host resolve os
+ * symlinks, por isso o caminho /dev/* nao passa pela resolucao componente a
+ * componente (que os interpretaria no espaco de nomes do convidado). */
+static char g_dev_root[EOM_PATH_CAP];
+const char *eom_dev_root(void) { return g_dev_root; }
+
+static unsigned dev_hash(const char *s) {
+  unsigned h = 2166136261u;
+  while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+  return h;
+}
+static int dev_node(const char *dir, const char *name, const char *target) {
+  char p[EOM_PATH_CAP];
+  if (snprintf(p, sizeof(p), "%s/%s", dir, name) >= (int)sizeof(p))
+    return -1;
+  struct stat st;
+  if (lstat(p, &st) == 0) return S_ISLNK(st.st_mode) ? 0 : -1;
+  return symlink(target, p);
+}
+int eom_dev_init(const char *root) {
+  if (!root || !*root || g_dev_root[0]) return 0;
+  char path[EOM_PATH_CAP], real[EOM_PATH_CAP];
+  snprintf(path, sizeof(path), "/tmp/eom.dev.%08x", dev_hash(root));
+  struct stat st;
+  if (lstat(path, &st) == 0) {
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return -1;
+    chmod(path, 0755); /* reabre para a populacao idempotente */
+  } else if (mkdir(path, 0755) && errno != EEXIST) {
+    return -1;
+  }
+  if (!realpath(path, real)) return -1;
+  snprintf(g_dev_root, sizeof(g_dev_root), "%s", real);
+  static const char *const nodes[][2] = {
+      {"null", "/dev/null"},      {"zero", "/dev/zero"},
+      {"full", "/dev/zero"},      {"random", "/dev/urandom"},
+      {"urandom", "/dev/urandom"}, {"tty", "/dev/tty"},
+      {"console", "/dev/tty"},    {"ptmx", "/dev/ptmx"},
+      {"stdin", "/dev/fd/0"},     {"stdout", "/dev/fd/1"},
+      {"stderr", "/dev/fd/2"},
+  };
+  for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++)
+    dev_node(g_dev_root, nodes[i][0], nodes[i][1]);
+  /* Discos: sd[a-z] e sd[a-z]<particao>, o mesmo mapeamento de os.c. */
+  for (int n = 0; n < 26; n++) {
+    char host[64], name[16];
+    snprintf(host, sizeof(host), "/dev/disk%d", n);
+    if (access(host, F_OK)) continue;
+    snprintf(name, sizeof(name), "sd%c", 'a' + n);
+    dev_node(g_dev_root, name, host);
+    for (int m = 1; m < 16; m++) {
+      snprintf(host, sizeof(host), "/dev/disk%ds%d", n, m);
+      if (access(host, F_OK)) continue;
+      snprintf(name, sizeof(name), "sd%c%d", 'a' + n, m);
+      dev_node(g_dev_root, name, host);
+    }
+  }
+  /* /dev/pts/N -> ttysNNN existentes no host. */
+  char pts[EOM_PATH_CAP];
+  snprintf(pts, sizeof(pts), "%s/pts", g_dev_root);
+  if ((mkdir(pts, 0755) == 0 || errno == EEXIST)) {
+    DIR *d = opendir("/dev");
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+      int n;
+      if (sscanf(de->d_name, "ttys%d", &n) != 1) continue;
+      char host[64], name[16];
+      snprintf(host, sizeof(host), "/dev/%s", de->d_name);
+      snprintf(name, sizeof(name), "%d", n);
+      dev_node(pts, name, host);
+    }
+    if (d) closedir(d);
+    chmod(pts, 0555);
+  }
+  chmod(g_dev_root, 0555);
+  return 0;
+}
+static int bind_covers(const char *path) {
+  for (size_t i = 0; i < nbind; i++)
+    if (prefix(path, binds[i].target)) return 1;
+  return 0;
+}
+
 static int guest_to_host_path(const char *root, const char *proc, const char *guest,
                                char *out, size_t cap) {
   if (proc && *proc && prefix(guest, "/proc"))
@@ -116,6 +203,8 @@ int eom_path_reverse(const char *root, const char *proc, const char *host,
   if (!host || host[0] != '/') return error(EINVAL);
   if (proc && *proc && prefix(host, proc))
     return join(out, cap, "/proc", host + strlen(proc));
+  if (g_dev_root[0] && prefix(host, g_dev_root))
+    return join(out, cap, "/dev", host + strlen(g_dev_root));
   const binding *best = NULL;
   for (size_t i = 0; i < nbind; i++)
     if (prefix(host, binds[i].source) &&
@@ -162,6 +251,25 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
   if ((!root || !*root) && !nbind &&
       !(proc && *proc && prefix(path, "/proc")))
     return copy(out, cap, path); /* preserve native relative-dirfd semantics */
+  if (root && *root && g_dev_root[0]) {
+    /* /dev do chroot: mapeia direto para a arvore sintetica. Normaliza antes
+     * para que ".." nunca escape dela e deixa binds sob /dev terem vez. */
+    char full[EOM_PATH_CAP], norm[EOM_PATH_CAP];
+    if (*path == '/') {
+      if (copy(full, sizeof(full), path)) return -1;
+    } else {
+      char base[EOM_PATH_CAP], guestbase[EOM_PATH_CAP];
+      if (fd_path(dirfd, base, sizeof(base))) return -1;
+      if (eom_path_reverse(root, proc, base, guestbase, sizeof(guestbase)))
+        return -1;
+      if (join(full, sizeof(full), guestbase, path)) return -1;
+    }
+    if (!normalize(full, norm, sizeof(norm)) && prefix(norm, "/dev") &&
+        !bind_covers(norm)) {
+      if (!strcmp(norm, "/dev")) return copy(out, cap, g_dev_root);
+      return join(out, cap, g_dev_root, norm + 4);
+    }
+  }
   char pending[EOM_PATH_CAP], cur[EOM_PATH_CAP] = "/", host[EOM_PATH_CAP];
   if (*path != '/') {
     if (fd_path(dirfd, host, sizeof(host))) return -1;

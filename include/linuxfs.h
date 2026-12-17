@@ -52,7 +52,7 @@ long lfs_getdents(int fd, void *buf, long count);
 int lfs_guest_is_applet(const char *name);
 int lfs_generate(const char *path, char **out, size_t *len, int *is_dir);
 int lfs_fstat(int fd, linux_stat_t *st);
-
+int lfs_fstatfs(int fd, void *buf);
 /* Configuracao vinda do loader */
 void lfs_set_context(const char *elf_path, const char **argv, int argc,
                      uint64_t image_base, uint64_t image_size);

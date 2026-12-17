@@ -1200,11 +1200,20 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         continue;
       cs_insn *ins = NULL;
       size_t c = cs_disasm(h, (uint8_t *)(uintptr_t)va, 16, va, 1, &ins);
-      if (getenv("ELFONMAC_DEBUG") && i < 3)
-        fprintf(stderr, "[FS-DBG] i=%d va=%#llx c=%zu id=%d size=%u inc=%d\n",
-                i, (unsigned long long)va, c, c ? ins[0].id : -1,
-                c ? ins[0].size : 0, (int)has_incoming_branch(va));
-      if (!c || !ins || ins[0].id != X86_INS_MOV || !ins[0].detail ||
+      int fsop = -1;
+      if (c && ins)
+        switch (ins[0].id) {
+        case X86_INS_MOV: fsop = 0; break;
+        case X86_INS_ADD: fsop = 1; break;
+        case X86_INS_SUB: fsop = 2; break;
+        case X86_INS_AND: fsop = 3; break;
+        case X86_INS_OR:  fsop = 4; break;
+        case X86_INS_XOR: fsop = 5; break;
+        case X86_INS_CMP: fsop = 6; break;
+        case X86_INS_TEST: fsop = 7; break;
+        default: break;
+        }
+      if (!c || !ins || fsop < 0 || !ins[0].detail ||
           has_incoming_branch(va)) {
         if (c) cs_free(ins, c);
         continue;
@@ -1221,6 +1230,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           fsout[*nfs].off = (size_t)(va - (uint64_t)seg);
           fsout[*nfs].len = ins[0].size;
           fsout[*nfs].reg = r;
+          fsout[*nfs].op = fsop;
           fsout[*nfs].disp = x->operands[1].mem.disp;
           (*nfs)++;
         }
@@ -1280,6 +1290,9 @@ static uint64_t read_guest_fs(amd64_regs_t *r,uint64_t displacement){
             (unsigned long long)displacement);
   uint64_t value;
   memcpy(&value,(void *)(uintptr_t)(guest_fs_base+displacement),sizeof(value));
+  if (getenv("ELFONMAC_DEBUG") && displacement == 0x28)
+    fprintf(stderr, "[FS-MOV] base=%#llx val=%#llx\n",
+            (unsigned long long)guest_fs_base, (unsigned long long)value);
   return value;
 }
 static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret){
@@ -1290,6 +1303,48 @@ static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret){
                         (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)read_guest_fs,
                         (uint64_t)disp,slot[reg],ret,NULL,0,NULL);
   if(!n)die("FS trampoline capacity");
+  jit_cur+=n;return start;
+}
+
+/* `op %fs:disp,%reg' (canary checks usam sub/cmp): le o TLS do convidado,
+ * aplica a operacao no registrador de destino e devolve as flags. */
+static uint64_t apply_guest_fs_arith(amd64_regs_t *r, uint64_t ctx) {
+  unsigned s = (unsigned)((ctx >> 32) & 0xf);
+  int op = (int)((ctx >> 40) & 7);
+  uint64_t disp = (uint32_t)ctx;
+  uint64_t v;
+  memcpy(&v, (void *)(uintptr_t)(guest_fs_base + disp), sizeof(v));
+  uint64_t *d = (uint64_t *)r + s;
+  uint64_t a = *d, res = a, fl = r->rflags;
+  switch (op) {
+  case 1: __asm__ volatile("subq $0x80, %%rsp\n\taddq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(res), "+r"(v) : : "cc"); fl = v; break;
+  case 2: __asm__ volatile("subq $0x80, %%rsp\n\tsubq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(res), "+r"(v) : : "cc"); fl = v; break;
+  case 3: __asm__ volatile("subq $0x80, %%rsp\n\tandq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(res), "+r"(v) : : "cc"); fl = v; break;
+  case 4: __asm__ volatile("subq $0x80, %%rsp\n\torq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(res), "+r"(v) : : "cc"); fl = v; break;
+  case 5: __asm__ volatile("subq $0x80, %%rsp\n\txorq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(res), "+r"(v) : : "cc"); fl = v; break;
+  case 6: __asm__ volatile("subq $0x80, %%rsp\n\tcmpq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(a), "+r"(v) : : "cc"); fl = v; res = *d; break;
+  case 7: __asm__ volatile("subq $0x80, %%rsp\n\ttestq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(a), "+r"(v) : : "cc"); fl = v; res = *d; break;
+  }
+  r->rflags = fl;
+  if (getenv("ELFONMAC_DEBUG") && disp == 0x28)
+    fprintf(stderr, "[FS-ARITH] op=%d base=%#llx val=%#llx a=%#llx res=%#llx fl=%#llx\n",
+            op, (unsigned long long)guest_fs_base, (unsigned long long)v,
+            (unsigned long long)a, (unsigned long long)res,
+            (unsigned long long)fl);
+  return res;
+}
+
+static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret){
+  static const unsigned slot[16]={0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
+  if(reg<0||reg>=16||reg==4)die("unsupported FS destination");
+  uint64_t ctx=(uint64_t)(uint32_t)disp|((uint64_t)slot[reg]<<32)|
+               ((uint64_t)(op&7)<<40);
+  uint8_t *start=jit_cur;
+  size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
+                        (uintptr_t)elfonmac_get_hook_stack,
+                        (uintptr_t)apply_guest_fs_arith,ctx,slot[reg],ret,
+                        NULL,0,NULL);
+  if(!n)die("FS arith trampoline capacity");
   jit_cur+=n;return start;
 }
 
@@ -1506,10 +1561,12 @@ void arch_patch_segment(void *seg, size_t size) {
     imm_patch_t *m = &fsimms[i];
     uint8_t *site = (uint8_t *)seg + m->off;
     if (getenv("ELFONMAC_DEBUG") && m->disp == 0x28)
-      fprintf(stderr, "[FS-PATCH] site=%p disp=%#llx\n", site,
+      fprintf(stderr, "[FS-PATCH] va=%#llx disp=%#llx\n",
+              (unsigned long long)((uint64_t)site - (uint64_t)img_bias),
               (unsigned long long)m->disp);
     uint64_t ret = (uint64_t)(site + m->len);
-    void *h = emit_fs_helper(m->reg, m->disp, ret);
+    void *h = m->op ? emit_fs_arith_helper(m->reg, m->disp, m->op, ret)
+                   : emit_fs_helper(m->reg, m->disp, ret);
     int64_t delta=(int64_t)h-((int64_t)site+5);
     if(delta<INT32_MIN||delta>INT32_MAX)die("x86 FS helper out of range");
     int32_t rel=(int32_t)delta;
