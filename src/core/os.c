@@ -253,6 +253,7 @@ int os_ioctl(long fd, long cmd, long arg) {
     int used = 0;
     for (struct ifaddrs *i = ifap; i && used + 40 <= cap; i = i->ifa_next) {
       if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+      if (!lfs_iface_allowed(i->ifa_name)) continue;
       memset(base + used, 0, 40);
       strncpy(base + used, i->ifa_name, 15);
       struct sockaddr_in *sa = (struct sockaddr_in *)(base + used + 16);

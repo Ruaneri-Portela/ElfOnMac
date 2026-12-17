@@ -2,6 +2,7 @@
 #include "elfonmac.h"
 #include "elf.h"
 #include "linuxfs.h"
+#include "lfs_cursor.h"
 #include "x18_rewrite.h"
 #include "host_compat.h"
 #include "guest_paths.h"
@@ -494,14 +495,18 @@ void init_proc_fs(void) {
   snprintf(path, sizeof(path), "%s/net", g_proc_root);
   mkdir(path, 0755);
   snprintf(path, sizeof(path), "%s/net/dev", g_proc_root);
-  f = fopen(path, "w");
-  if (f) {
-    fprintf(f,
-            "Inter-|   Receive                                                |  Transmit\n"
-            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
-            "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
-            "  en0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
-    fclose(f);
+  {
+    char *data = NULL;
+    size_t len = 0;
+    int is_dir = 0;
+    if (lfs_generate("/proc/net/dev", &data, &len, &is_dir) == 0 && !is_dir) {
+      f = fopen(path, "w");
+      if (f) {
+        if (len) fwrite(data, 1, len, f);
+        fclose(f);
+      }
+    }
+    free(data);
   }
   snprintf(path, sizeof(path), "%s/net/route", g_proc_root);
   f = fopen(path, "w");
@@ -4577,12 +4582,33 @@ static void mac2lin_termios(const struct termios *m, struct linux_termios *l) {
     l->c_cc[cc[i].lin] = m->c_cc[cc[i].mac];
 }
 
+/* --net: nega ifreq de interfaces que o chroot nao expoe. */
+static int ioctl_iface_allowed(unsigned long req, unsigned long arg) {
+  switch (req) {
+  case 0x8913: case 0x8915: case 0x8917: case 0x8919: case 0x891b:
+  case 0x891d: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
+    break;
+  default:
+    return 1;
+  }
+  if (!arg)
+    return 1;
+  char name[IFNAMSIZ + 1];
+  memcpy(name, (void *)arg, IFNAMSIZ);
+  name[IFNAMSIZ] = 0;
+  if (!strcmp(name, "lo")) /* nome Linux do loopback; o host usa lo0 */
+    snprintf(name, sizeof(name), "lo0");
+  return lfs_iface_allowed(name);
+}
+
 long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   unsigned long r;
   struct termios mt;
   struct linux_termios *lt = (struct linux_termios *)arg;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long out;
+  if (!ioctl_iface_allowed(req, arg))
+    return fail(19); /* ENODEV */
   switch (req) {
   case 0xffffffff80086601UL: /* FS_IOC_GETFLAGS sign-extended by AArch64. */
     if (!arg)
@@ -4916,7 +4942,12 @@ long hook_statfs(const char *path, struct linux_statfs *buf) {
   char mapped[EOM_PATH_CAP];
   if (!path) return fail(14);
   const char *original = path;
-  if (lfs_statfs(path, buf) == 0) return 0;
+  /* Com chroot, mapeia antes de statfs: statfs("/") no host responderia pelo
+   * volume do sistema, nao pelo volume que hospeda o chroot. /proc e /sys
+   * continuam no lfs (arquivos virtuais). */
+  if (!(g_chroot_dir && *g_chroot_dir) || eom_lfs_namespace(path)) {
+    if (lfs_statfs(path, buf) == 0) return 0;
+  }
   path = map_guest_path(path, mapped, sizeof(mapped));
   if (!path) return RET(-1);
   struct statfs st;

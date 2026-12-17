@@ -139,6 +139,8 @@ pid_t eom_guest_fork(void){
   }
   pid_t pid=fork();
   int saved=errno;
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] eom_guest_fork pid=%d ret=%d\n", getpid(), (int)pid);
   if(pid==0)memset(children,0,sizeof(children));
   else if(pid>0){children[slot]=pid;guest_pid_add(pid);}
   else __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);

@@ -207,6 +207,8 @@ static void gen_links(nlbuf *o, uint32_t seq, uint32_t pid) {
         dup = 1;
     if (dup)
       continue;
+    if (!lfs_iface_allowed(i->ifa_name))
+      continue;
     if (nseen < 64 && i->ifa_name) {
       snprintf(seen[nseen], sizeof(seen[nseen]), "%s", i->ifa_name);
       nseen++;
@@ -264,6 +266,8 @@ static void gen_addrs(nlbuf *o, uint32_t seq, uint32_t pid) {
     return;
   for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
     if (!i->ifa_addr || !i->ifa_netmask)
+      continue;
+    if (!lfs_iface_allowed(i->ifa_name))
       continue;
     int fam = i->ifa_addr->sa_family;
     if (fam != AF_INET && fam != AF_INET6)
@@ -342,6 +346,11 @@ static void gen_routes(nlbuf *o, uint32_t seq, uint32_t pid) {
     p += rtm->rtm_msglen;
     int fam = dst ? dst->sa_family : AF_UNSPEC;
     if (fam != AF_INET && fam != AF_INET6)
+      continue;
+    char ifname[IFNAMSIZ] = {0};
+    if (rtm->rtm_index)
+      if_indextoname(rtm->rtm_index, ifname);
+    if (!lfs_iface_allowed(ifname))
       continue;
     int alen = fam == AF_INET ? 4 : 16;
     size_t at = nl_put_hdr(o, RTM_NEWROUTE, NLM_F_MULTI, seq, pid);

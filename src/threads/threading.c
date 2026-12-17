@@ -204,6 +204,8 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
   if (base == FUTEX_WAKE || base == FUTEX_WAKE_BITSET) {
     if (val > INT32_MAX)
       return -22;
+    if (getenv("EOM_SKIP_FUTEX_WAKE"))
+      return 0; /* diagnostic: wake without touching the queue */
     if (queue_depth) {
       /* Reentrant wake: only possible from the outer wait's cond_wait,
        * where the lock is free. If it is not free, skip the wake instead

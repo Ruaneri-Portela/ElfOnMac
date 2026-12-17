@@ -1218,6 +1218,8 @@ static void print_help(const char *prog) {
 "Options:\n"
 "  --root DIR, --chroot DIR   emulate a chroot: DIR becomes the guest /\n"
 "  --bind HOST:GUEST          mount HOST at GUEST inside the root (repeatable)\n"
+"  --net IFACE[,IFACE...]     expose only these host interfaces to the guest\n"
+"                            (all, none; default: none inside --root)\n"
 "  --tmp DIR, --tmp_path DIR  force DIR as the guest /tmp (created if needed)\n"
 "  --libc-stub                force the libc bridge\n"
 "  --no-libc-stub             disable the libc bridge\n"
@@ -1324,8 +1326,8 @@ int main(int argc, const char **argv) {
       return 0;
     }
     if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot") ||
-        !strcmp(opt, "--bind") || !strcmp(opt, "--tmp") ||
-        !strcmp(opt, "--tmp_path")) {
+        !strcmp(opt, "--bind") || !strcmp(opt, "--net") ||
+        !strcmp(opt, "--tmp") || !strcmp(opt, "--tmp_path")) {
       const char *val = inline_val;
       if (!val) {
         if (argc < 3) {
@@ -1352,6 +1354,8 @@ int main(int argc, const char **argv) {
         g_chroot_dir = real;
       } else if (!strcmp(opt, "--bind")) {
         if (eom_bind_add(val)) { perror("--bind HOST:GUEST"); return 1; }
+      } else if (!strcmp(opt, "--net")) {
+        lfs_net_config(val);
       } else {
         tmp_dir = val;
       }
