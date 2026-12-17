@@ -65,8 +65,13 @@ int main(void) {
   assert(!eom_hard_mode_set("macos") && eom_hard_mode() == EOM_HARD_MACOS);
   assert(eom_hard_mode_set("bogus") == -1 && errno == EINVAL);
   assert(!eom_hard_mode_set("none") && eom_hard_mode() == EOM_HARD_NONE);
-  if (geteuid() != 0)
+  if (geteuid() != 0) {
     assert(eom_hard_prepare(root, EOM_HARD_ONESHOT) == -1 && errno == EPERM);
+    assert(!eom_hard_entered());
+    errno = 0;
+    assert(eom_hard_enter(root) == -1 && errno == EPERM);
+    assert(!eom_hard_entered());
+  }
   unlink(probe); unlink(link); rmdir(mount); rmdir(root); rmdir(src);
   rmdir(nested); rmdir(base); free(base);
   puts("guest path and bind regression tests passed");

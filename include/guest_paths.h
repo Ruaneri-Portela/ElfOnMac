@@ -36,10 +36,6 @@ const char *eom_hard_mode_name(void);
 int eom_hard_prepare(const char *root, int mode);
 int eom_hard_enter(const char *root);
 int eom_hard_entered(void);
-/* fd da raiz do host aberto antes do chroot(2), usado para escapar no
- * execve e reexecutar o loader fora do chroot (modo macos). */
-int eom_hard_escape_fd(void);
-const char *eom_hard_root_path(void);
 /* /tmp privado (gerado em /tmp ou fixado por --tmp/--tmp_path, estavel
  * entre execs). force != NULL tambem vale dentro do chroot. */
 int eom_tmp_init(const char *force);
