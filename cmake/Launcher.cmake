@@ -23,6 +23,8 @@ set(COMMON_SOURCES
   src/core/guest_cred.c
   src/core/guest_cred_wire.c
   src/core/guest_stack.c
+  src/core/x18_rewrite.c
+  src/core/mach_demand.c
   src/core/guest_fcntl.c
   elf/stub_alloc.c
   elf/libc_stub_link.c
@@ -40,7 +42,8 @@ if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
   enable_language(ASM)
-  set(ARCH_SOURCES arch/arm64/syscall.c arch/arm64/hooks.s)
+  set(ARCH_SOURCES arch/arm64/syscall.c arch/arm64/hooks.s
+                   arch/arm64/libc_jump.s)
 else()
   message(FATAL_ERROR "Unsupported architecture: ${EOM_ARCH}")
 endif()
@@ -53,15 +56,14 @@ if(EOM_HAVE_PIPE2)
   target_compile_definitions(ElfOnMac PRIVATE EOM_HAVE_PIPE2=1)
 endif()
 
-if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
-  find_path(CAPSTONE_INCLUDE_DIR capstone/capstone.h PATHS /opt/local/include /opt/homebrew/include /usr/local/include)
-  find_library(CAPSTONE_LIBRARY capstone PATHS /opt/local/lib /opt/homebrew/lib /usr/local/lib)
-  if(NOT CAPSTONE_INCLUDE_DIR OR NOT CAPSTONE_LIBRARY)
-    message(FATAL_ERROR "Capstone not found (brew install capstone or sudo port install capstone)")
-  endif()
-  target_include_directories(ElfOnMac PRIVATE ${CAPSTONE_INCLUDE_DIR})
-  target_link_libraries(ElfOnMac PRIVATE ${CAPSTONE_LIBRARY})
+# Capstone is used by the x86-64 JIT and by the arm64 x18 rewriter.
+find_path(CAPSTONE_INCLUDE_DIR capstone/capstone.h PATHS /opt/local/include /opt/homebrew/include /usr/local/include)
+find_library(CAPSTONE_LIBRARY capstone PATHS /opt/local/lib /opt/homebrew/lib /usr/local/lib)
+if(NOT CAPSTONE_INCLUDE_DIR OR NOT CAPSTONE_LIBRARY)
+  message(FATAL_ERROR "Capstone not found (brew install capstone or sudo port install capstone)")
 endif()
+target_include_directories(ElfOnMac PRIVATE ${CAPSTONE_INCLUDE_DIR})
+target_link_libraries(ElfOnMac PRIVATE ${CAPSTONE_LIBRARY})
 
 
 target_compile_options(ElfOnMac PRIVATE

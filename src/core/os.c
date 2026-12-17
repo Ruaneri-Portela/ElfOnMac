@@ -239,7 +239,7 @@ int os_ioctl(long fd, long cmd, long arg) {
     arg = (long)(uintptr_t)guest_to_host((uint64_t)arg);
     /* Preenche diretamente com os dados das interfaces do host. */
     struct ifaddrs *ifap = NULL;
-    if (getifaddrs(&ifap) != 0) return -1;
+    if (!(ifap = lfs_ifaddrs())) return -1;
     /* struct ifconf: int len (off 0) + padding (off 4) + ponteiro (off 8) */
     char *base = (char *)(uintptr_t)guest_to_host((uint64_t)*(uint64_t *)(arg + 8));
     int cap = *(int *)arg;
@@ -262,7 +262,6 @@ int os_ioctl(long fd, long cmd, long arg) {
              &((struct sockaddr_in *)i->ifa_addr)->sin_addr, 4);
       used += 40;
     }
-    freeifaddrs(ifap);
     *(int *)arg = used;
     return 0;
   }

@@ -66,6 +66,9 @@ case('md5sum', ['in.txt'], expect='423f33d355be10041d1af95b4ede7953')
 case('sha1sum', ['in.txt'], expect='78e5e5dc9c5149735b1515e4b4f3961a2d295d2a')
 case('sha256sum', ['in.txt'],
      expect='c6a3b676c3be1d630d9920a87a3405e283f793f85cd00d66dd3487804ce87917')
+case('sha384sum', ['in.txt'], rc=0,
+     exact=hashlib.sha384(b"hello world\nfoo bar baz\nHELLO\n").hexdigest()
+           + "  in.txt\n")
 case('sha3sum', ['in.txt'], rc=0,
      exact=hashlib.sha3_224(b"hello world\nfoo bar baz\nHELLO\n").hexdigest()
            + "  in.txt\n")
@@ -120,7 +123,7 @@ case('groups',
      expect=('unknown ID' if os.environ.get('EOM_BB_ROOT') else 'staff'),
      rc=(1 if os.environ.get('EOM_BB_ROOT') else 0))
 case('hostname', expect='MBP', rc=0)
-# Chroot resolv.conf may point to an external resolver; skip in rooted runs.
+# Rooted runs resolve the reported hostname through a temporary local hosts entry.
 case('dnsdomainname', rc=0, exact='lan\n')
 case('arch', expect='aarch64', rc=0)
 case('uname', ['-a'], expect='Linux', rc=0)
@@ -131,6 +134,11 @@ case('hostid', rc=0, exact='00000000\n')
 case('ps', expect='PID', rc=0)
 case('pstree')
 case('top', ['-n', '1', '-b'], expect='PID')
+case('lsblk', expect="can't read '/proc/self/mountinfo'", rc=1)
+case('vmstat', expect="can't open '/proc/vmstat'", rc=1)
+case('uuidgen', match=r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\n', rc=0)
+case('cttyhack', ['sh', '-c', 'echo cttyhack-ok'], to=4,
+     expect='cttyhack-ok', rc=0, pty_mode=True)
 case('free', expect='Mem:')
 case('uptime', expect='up')
 case('df', expect='Filesystem')
@@ -147,7 +155,7 @@ case('findfs', ['LABEL=x'], rc=1)
 case('blkid', ['-p', 'in.txt'], rc=0, exact='')
 case('lsmod', to=3, expect='Module', rc=0)
 case('sysctl', ['-a'], to=6,
-     expect="error reading key '/': Is a directory", rc=1)
+     expect='kernel.hostname = MBP-de-Nero.lan', rc=0)
 case('dmesg', to=3, expect='klogctl: Function not implemented', rc=1)
 case('ifconfig', expect='inet')
 case('ifconfig', ['lo0'], expect='inet addr:127.0.0.1', rc=0)
@@ -300,7 +308,7 @@ case('add-shell', ['--help'], to=3, expect='Usage: add-shell', rc=0)
 case('remove-shell', ['--help'], to=3, expect='Usage: remove-shell', rc=0)
 case('chpasswd', to=3, expect='permission denied', rc=1)
 case('cryptpw', ['-m', 'sha512', '-S', 'eomtest', 'pw'], rc=0,
-     match=r'\$6\$eomtest\$[./A-Za-z0-9]+\n?')
+     exact='$6$eomtest$p/Q5M1zyPdTSSoyzY1IGKw24aFmFnw4vREPww.DPtvTnMUL.n9AS/HwUB96m5SsTrS/uoqKZ8OXxAZB6AWwTo/\n')
 case('getty', to=3, expect='Usage: getty', rc=1)
 case('microcom', ['/dev/null'], to=3, expect='Not a tty', rc=1)
 case('bbconfig', expect='CONFIG_HAVE_DOT_CONFIG=y', rc=0)
@@ -940,18 +948,36 @@ def main():
     nfail = 0
     nskip = 0
     for a, test_case in selected:
-        if os.environ.get('EOM_BB_ROOT') and a == 'dnsdomainname':
-            print('skip dnsdomainname: guest resolv.conf may use external DNS',
-                  flush=True)
-            nskip += 1
-            continue
         if os.environ.get('EOM_BB_ROOT') == 'alpine' and a == 'ssl_client':
             print('skip ssl_client: applet is not enabled in Alpine BusyBox',
                   flush=True)
             nskip += 1
             continue
-        (rc, out, err, args, inp, to, expect, exprc, postcondition_error,
-         exact, match) = run_one(a, test_case)
+        hosts_path = None
+        original_hosts = None
+        hosts_mode = None
+        root_name = os.environ.get('EOM_BB_ROOT')
+        if root_name and a == 'dnsdomainname':
+            hosts_path = os.path.join(ROOTS[root_name][0], 'etc', 'hosts')
+            hosts_mode = stat.S_IMODE(os.stat(hosts_path).st_mode)
+            with open(hosts_path, 'rb') as hosts_file:
+                original_hosts = hosts_file.read()
+            # Resolve only the guest's reported hostname through its local
+            # hosts file; never depend on or contact an external DNS server.
+            with open(hosts_path, 'wb') as hosts_file:
+                hosts_file.write(original_hosts)
+                if original_hosts and not original_hosts.endswith(b'\n'):
+                    hosts_file.write(b'\n')
+                hosts_file.write(
+                    b'127.0.0.1 MBP-de-Nero.lan MBP-de-Nero\n')
+        try:
+            (rc, out, err, args, inp, to, expect, exprc, postcondition_error,
+             exact, match) = run_one(a, test_case)
+        finally:
+            if hosts_path:
+                with open(hosts_path, 'wb') as hosts_file:
+                    hosts_file.write(original_hosts)
+                os.chmod(hosts_path, hosts_mode)
         combined = out + err
         crashed = rc in CRASH_RC
         if a in DAEMON_OK and rc == 124:

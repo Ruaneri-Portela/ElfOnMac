@@ -17,6 +17,18 @@
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <ifaddrs.h>
+
+/* One interface snapshot per process: getifaddrs() must not run later from a
+ * syscall hook (its large malloc has been observed to crash there), so it is
+ * taken once at startup and shared read-only by every consumer. */
+static struct ifaddrs *g_ifaddrs_snapshot;
+static int g_ifaddrs_state; /* 0 unset, 1 ready, -1 unavailable */
+struct ifaddrs *lfs_ifaddrs(void) {
+  if (!g_ifaddrs_state)
+    g_ifaddrs_state = getifaddrs(&g_ifaddrs_snapshot) == 0 ? 1 : -1;
+  return g_ifaddrs_state == 1 ? g_ifaddrs_snapshot : NULL;
+}
+void lfs_ifaddrs_warm(void) { (void)lfs_ifaddrs(); }
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/user.h>
@@ -510,6 +522,13 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     *len = strlen(*out);
     return 0;
   }
+  if (!strcmp(p, "/proc/filesystems")) {
+    /* Used by dpkg to learn the available filesystem types. */
+    *out = strdup("nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n"
+                  "nodev\tdevpts\nnodev\tmqueue\nnodev\tfuse\n\tapfs\n\text4\n");
+    *len = strlen(*out);
+    return 0;
+  }
   if (!strcmp(p, "/proc/self/maps")) {
     *out = xasprintf("%llx-%llx rw-p 00000000 00:00 0  [elfonmac-image]\n",
                      (unsigned long long)g_img_base,
@@ -638,10 +657,10 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n";
     char *data = calloc(1, 8192);
     size_t n = (size_t)snprintf(data, 8192, "%s", hdr);
-    struct ifaddrs *ifap = NULL;
+    struct ifaddrs *ifap = lfs_ifaddrs();
     char seen[32][16];
     int nseen = 0;
-    if (getifaddrs(&ifap) == 0) {
+    if (ifap) {
       for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
         if (!i->ifa_addr) continue;
         int dup = 0;
@@ -658,7 +677,6 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                               (unsigned long long)ip, (unsigned long long)ob,
                               (unsigned long long)op);
       }
-      freeifaddrs(ifap);
     }
     if (nseen == 0)
       n += (size_t)snprintf(data + n, 8192 - n, "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
@@ -811,7 +829,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                   "Anonymous:            1168 kB\n"
                   "Swap:                    0 kB\n"
                   "VmFlags: rd wr mr mw me\n";
-              size_t cap = strlen(pid1_maps) + 3 * strlen(stats) + 1;
+              /* The loop appends maps+stats three times. */
+              size_t cap = 3 * (strlen(pid1_maps) + strlen(stats)) + 1;
               *out = calloc(1, cap);
               for (int i = 0; i < 3; i++) {
                 strcat(*out, pid1_maps);
@@ -976,8 +995,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     size_t n = 0;
     char seen[32][16];
     int nseen = 0;
-    struct ifaddrs *ifap = NULL;
-    if (getifaddrs(&ifap) == 0) {
+    struct ifaddrs *ifap = lfs_ifaddrs();
+    if (ifap) {
       for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
         int dup = 0;
         for (int k = 0; k < nseen; k++)
@@ -986,7 +1005,6 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         snprintf(seen[nseen++], 16, "%s", i->ifa_name);
         n += (size_t)snprintf(data + n, 4096 - n, "%s\n", i->ifa_name);
       }
-      freeifaddrs(ifap);
     }
     *out = data;
     *len = n;
@@ -1020,8 +1038,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     const char *attr = slash + 1;
     unsigned char mac[6] = {0};
     int alen = 0, sdl_type = 1;
-    struct ifaddrs *ifap = NULL;
-    if (getifaddrs(&ifap) == 0) {
+    struct ifaddrs *ifap = lfs_ifaddrs();
+    if (ifap) {
       for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
         if (!strcmp(i->ifa_name, name) && i->ifa_addr &&
             i->ifa_addr->sa_family == AF_LINK) {
@@ -1033,7 +1051,6 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           break;
         }
       }
-      freeifaddrs(ifap);
     }
     if (!strcmp(attr, "address") || !strcmp(attr, "broadcast")) {
       *out = xasprintf("%02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1],
@@ -1057,11 +1074,10 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     }
     if (!strcmp(attr, "operstate")) {
       unsigned fl = 0;
-      struct ifaddrs *ia = NULL;
-      if (getifaddrs(&ia) == 0) {
+      struct ifaddrs *ia = lfs_ifaddrs();
+      if (ia) {
         for (struct ifaddrs *i = ia; i; i = i->ifa_next)
           if (!strcmp(i->ifa_name, name)) { fl = i->ifa_flags; break; }
-        freeifaddrs(ia);
       }
       *out = strdup((fl & IFF_UP) && (fl & IFF_RUNNING) ? "up\n" : "down\n");
       *len = strlen(*out);

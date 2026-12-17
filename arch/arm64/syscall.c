@@ -108,10 +108,43 @@ static size_t jit_region_used = 0;
 extern void *jit_region_external;
 extern size_t jit_region_external_size;
 
-#define JIT_REGION_SIZE (4ULL * 1024 * 1024)
+#define JIT_REGION_SIZE (16ULL * 1024 * 1024)
 #define EOM_JIT_MAX_BYTES (64ULL * 1024 * 1024)
 static size_t jit_total_bytes;
 
+
+/* The loader's own arena is a PROT_NONE reservation we own; once the free
+ * address space around a site is exhausted, near JIT pools are carved from
+ * its upper part (keeping the lower part for image and interpreter). */
+static uint64_t g_arena_base, g_arena_size;
+static uintptr_t g_arena_carve;
+void arch_set_arena_range(uint64_t base, uint64_t size) {
+  g_arena_base = base;
+  g_arena_size = size;
+}
+static void *carve_from_arena(uintptr_t anchor, size_t size, int *plain) {
+  if (!g_arena_base || !g_arena_size)
+    return NULL;
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  uintptr_t top = (uintptr_t)(g_arena_base + g_arena_size);
+  uintptr_t floor = (uintptr_t)(g_arena_base + g_arena_size / 4 * 3);
+  if (!g_arena_carve)
+    g_arena_carve = top;
+  uintptr_t cand = (g_arena_carve - size) & ~(uintptr_t)(page - 1);
+  for (int tries = 0; tries < 64 && cand >= floor && cand + size <= top;
+       tries++, cand = (cand - size) & ~(uintptr_t)(page - 1)) {
+    int64_t dist = (int64_t)cand - (int64_t)anchor;
+    if (dist <= -0x7800000 || dist >= 0x7800000)
+      continue;
+    if (mprotect((void *)cand, size, PROT_READ | PROT_WRITE) != 0)
+      continue;
+    g_arena_carve = cand;
+    *plain = 0; /* MAP_JIT arena: writes toggle the thread jit state */
+    jit_total_bytes += size;
+    return (void *)cand;
+  }
+  return NULL;
+}
 
 /* MAP_JIT placement hints may be ignored by Darwin. In a non-hardened
  * executable, allocate an unused virtual range without overwrite and
@@ -146,6 +179,13 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) != KERN_SUCCESS)
         continue;
       p = (void *)(uintptr_t)addr;
+      /* The hint may be far outside the branch range: reject it like the
+       * mmap path above, or the trampoline's return branch cannot encode. */
+      int64_t dist = (int64_t)addr - (int64_t)anchor;
+      if (dist <= -0x7800000 || dist >= 0x7800000) {
+        mach_vm_deallocate(mach_task_self(), addr, size);
+        continue;
+      }
       if (mprotect(p, page, PROT_READ | PROT_EXEC) == 0) {
         *plain = 1;
         jit_total_bytes += size;
@@ -154,7 +194,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       mach_vm_deallocate(mach_task_self(), addr, size);
     }
   }
-  return NULL;
+  return carve_from_arena(anchor, size, plain);
 }
 
 static void init_jit_region(size_t size) {
@@ -200,6 +240,15 @@ static void patch_load_imm64(void *ptr, int reg, uint64_t value) {
   __builtin___clear_cache((char *)p, (char *)(p + 4));
 }
 
+static int encode_branch(uintptr_t from, uintptr_t to, uint32_t *instruction) {
+  int64_t delta = (int64_t)to - (int64_t)from;
+  if ((delta & 3) || delta < -(1LL << 27) || delta >= (1LL << 27))
+    return -1;
+  *instruction = 0x14000000u |
+                 ((uint32_t)(delta / 4) & 0x03ffffffu); /* B imm26 */
+  return 0;
+}
+
 // ============================================================
 //  JIT CALLBACK (allowlist)
 // ============================================================
@@ -224,16 +273,37 @@ static int jit_write_callback(void *context) {
   struct jit_code *code = (struct jit_code *)context;
   if (!code || !code->instructions)
     return -1;
-  if (code->length > jit_region_size - code->offset)
+  if (code->length > jit_region_size - code->offset) {
+    if (getenv("EOM_JITDBG"))
+      fprintf(stderr, "[JITDBG] region overflow len=%#zx off=%#zx size=%#zx\n",
+              code->length, code->offset, jit_region_size);
     return -1;
+  }
 
   uint8_t *dst = (uint8_t *)jit_region + code->offset;
+  uint32_t return_branch = 0;
+  if (code->patch_offset_retaddr &&
+      encode_branch((uintptr_t)(dst + code->patch_offset_retaddr),
+                    code->patch_retaddr, &return_branch)) {
+    if (getenv("EOM_JITDBG"))
+      fprintf(stderr,
+              "[JITDBG] branch out of range from=%p to=%p delta=%lld\n",
+              (void *)(dst + code->patch_offset_retaddr),
+              (void *)code->patch_retaddr,
+              (long long)((int64_t)code->patch_retaddr -
+                          (int64_t)(uintptr_t)(dst + code->patch_offset_retaddr)));
+    return -1;
+  }
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
   uintptr_t begin = (uintptr_t)dst & ~(uintptr_t)(page - 1);
   uintptr_t end = ((uintptr_t)dst + code->length + page - 1) & ~(uintptr_t)(page - 1);
   if (jit_region_plain) {
-    if (mprotect((void *)begin, end - begin, PROT_READ | PROT_WRITE))
+    if (mprotect((void *)begin, end - begin, PROT_READ | PROT_WRITE)) {
+      if (getenv("EOM_JITDBG"))
+        fprintf(stderr, "[JITDBG] mprotect RW failed @%p errno=%d\n",
+                (void *)begin, errno);
       return -1;
+    }
   } else if (pthread_jit_write_protect_supported_np()) {
     pthread_jit_write_protect_np(0);
   }
@@ -260,10 +330,13 @@ static int jit_write_callback(void *context) {
   if (code->patch_offset_handler)
     patch_load_imm64(dst + code->patch_offset_handler, 16,
                      code->patch_handler);
-  // patch x27 = return_addr
-  if (code->patch_offset_retaddr)
-    patch_load_imm64(dst + code->patch_offset_retaddr, 16,
-                     code->patch_retaddr);
+  // Return with a direct branch so restoring x16 does not consume a scratch reg.
+  if (code->patch_offset_retaddr) {
+    uint32_t *ret = (uint32_t *)(dst + code->patch_offset_retaddr);
+    ret[0] = return_branch;
+    for (unsigned i = 1; i < 5; i++)
+      ret[i] = 0xd503201f; /* NOP */
+  }
 
 
   if (jit_region_plain) {
@@ -355,8 +428,8 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   if (jit_write_callback(&code)) {
-    perror("JIT page protection");
-    abort();
+    free(tr);
+    return NULL; /* caller retries with a fresh near region */
   }
   sys_icache_invalidate((uint8_t *)jit_region + code.offset, tramp_size);
   free(tr);
@@ -391,8 +464,8 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   if (jit_write_callback(&code)) {
-    perror("JIT page protection");
-    abort();
+    free(tr);
+    return NULL; /* caller retries with a fresh near region */
   }
   sys_icache_invalidate((uint8_t *)jit_region + code.offset, tramp_size);
   free(tr);
@@ -898,15 +971,28 @@ int arch_is_exec_addr(uint64_t vaddr) { return is_exec_addr(vaddr); }
 /* Regioes JIT proximas custam 4MB cada e o total tem teto: reusa a
  * mesma regiao para sites dentro do alcance em vez de alocar outra a
  * cada patch de modulo (o jit_region e restaurado ao fim do patch). */
-#define EOM_NEAR_MAX 16
+#define EOM_NEAR_MAX 32
 /* Cada trampoline tem ~0x264 bytes; 1MB por regiao proxima da ~4000 slots
  * e multiplica por 4 o numero de regioes dentro do teto de 64MB. */
 #define EOM_NEAR_REGION_SIZE (1ULL << 20)
 static struct { void *region; size_t size, used; int plain; } near_pool[EOM_NEAR_MAX];
 static int near_pool_n = -1;
+/* Set while patching one module: its first pool allocation is dedicated to
+ * that module so images at distant addresses do not compete for pools. */
+static int near_force_new;
+/* Per-module trampoline region reserved adjacent to the image being patched. */
+static void *module_jit_region;
+static size_t module_jit_size;
+void arch_set_module_jit(void *region, size_t size) {
+  module_jit_region = region;
+  module_jit_size = size;
+}
 
-static int near_pool_get(uintptr_t site, size_t need, int *plain) {
+static int near_pool_get(uintptr_t site, size_t need, int *plain,
+                         int force_new) {
   for (int i = 0; i <= near_pool_n; i++) {
+    if (force_new || near_force_new)
+      break;
     int64_t d = (int64_t)site - (int64_t)(uintptr_t)near_pool[i].region;
     if (d > -0x7800000 && d < 0x7800000 &&
         near_pool[i].size - near_pool[i].used >= need) {
@@ -917,10 +1003,22 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain) {
   if (near_pool_n + 1 >= EOM_NEAR_MAX)
     return -1;
   int p = 0;
-  void *m = allocate_near_jit(site, EOM_NEAR_REGION_SIZE, &p);
+  void *m = NULL;
+  size_t got = 0;
+  /* A full region is 1 MiB but a trampoline is a few hundred bytes: shrink
+   * the reservation until the address space accepts one. */
+  static const size_t tries[] = {EOM_NEAR_REGION_SIZE, 256 * 1024, 64 * 1024,
+                                 16 * 1024};
+  for (size_t t = 0; t < sizeof(tries) / sizeof(tries[0]) && !m; t++) {
+    if (tries[t] < need)
+      continue;
+    m = allocate_near_jit(site, tries[t], &p);
+    got = tries[t];
+  }
   if (!m)
     return -1;
-  near_pool[++near_pool_n] = (typeof(near_pool[0])){m, EOM_NEAR_REGION_SIZE, 0, p};
+  near_pool[++near_pool_n] = (typeof(near_pool[0])){m, got, 0, p};
+  near_force_new = 0;
   *plain = p;
   return near_pool_n;
 }
@@ -961,7 +1059,7 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     size_t needed = (size_t)(trampoline_undefined_syscall_end - trampoline_undefined_syscall) + 16;
     if (distance >= 0x7800000 || needed > jit_region_size - jit_region_used) {
       int plain = 0;
-      int idx = near_pool_get(site, needed, &plain);
+      int idx = near_pool_get(site, needed, &plain, 0);
       if (idx < 0) {
         fprintf(stderr,
                 "[-] cannot allocate ARM64 JIT near syscall site %p "
@@ -976,6 +1074,24 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     if (getenv("ELFONMAC_DEBUG"))
       printf("[HOOK] syscall %d @ %p (dispatch dinâmico)\n", nr, p);
     trampoline = build_undefined_trampoline(return_addr, stack);
+    for (int attempt = 0; !trampoline && attempt < 4; attempt++) {
+      /* Fresh near region: the previous placement may sit at the edge of the
+       * branch range or on a page that cannot be written right now. */
+      int plain = 0;
+      int idx = near_pool_get(site, needed, &plain, 1);
+      if (idx < 0)
+        break;
+      jit_region = near_pool[idx].region;
+      jit_region_size = near_pool[idx].size;
+      jit_region_used = near_pool[idx].used;
+      jit_region_plain = plain;
+      trampoline = build_undefined_trampoline(return_addr, stack);
+    }
+    if (!trampoline) {
+      fprintf(stderr,
+              "[-] cannot build ARM64 JIT trampoline for syscall site %p\n", p);
+      abort();
+    }
 
     patch_to_b(p, trampoline);
     for (int i = 0; i <= near_pool_n; i++)
@@ -1017,6 +1133,14 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   img_vmin = vaddr_lo;
   img_vmax = vaddr_lo + size;
   img_bias = (int64_t)(uintptr_t)base - (int64_t)vaddr_lo;
+  near_force_new = 1; /* dedicate this module's first pool */
+  if (module_jit_region && module_jit_size) {
+    /* Dedicated region adjacent to this image: every site is in B range. */
+    jit_region = module_jit_region;
+    jit_region_size = module_jit_size;
+    jit_region_used = 0;
+    jit_region_plain = 0; /* MAP_JIT arena: W^X toggled around writes */
+  }
   n_exec_ranges = 0;
   arch_add_exec_range(vaddr_lo, size);
   arch_patch_segment(base, size);
@@ -1083,58 +1207,70 @@ static uint8_t *x18_page_near(uintptr_t pc) {
   uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
   if (!page || (page & (page - 1)))
     page = 16384;
-  size_t len = (size_t)page;
-  uintptr_t hint = pc & ~(uintptr_t)(page - 1);
-  for (int t = 1; t <= 64; t++) {
-    int64_t step = (int64_t)(t & 1 ? t : -t) * (int64_t)page * 16;
-    void *m = mmap((void *)((int64_t)hint + step), len,
-                   PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    if (m == MAP_FAILED)
-      continue;
-    int64_t d = (int64_t)(uintptr_t)m - (int64_t)pc;
-    if (d > -(1LL << 25) && d < (1LL << 25)) {
-      x18_stub_len = len;
-      return m;
-    }
-    munmap(m, len);
+  /* The address space around a guest PC is dominated by the loader's own
+   * arena, so free-space scans fail. The JIT region is allocated next to the
+   * guest image and already executable: carve the stub page from it. */
+  if (!jit_region || jit_region_size < page * 2)
+    return NULL;
+  size_t off = alloc_jit_slot((size_t)page * 2);
+  uint8_t *aligned = (uint8_t *)(((uintptr_t)jit_region + off + page - 1) &
+                                ~(uintptr_t)(page - 1));
+  if ((uintptr_t)aligned + page > (uintptr_t)jit_region + jit_region_size)
+    return NULL;
+  if (mprotect(aligned, (size_t)page, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+    return NULL;
+  int64_t d = (int64_t)(uintptr_t)aligned - (int64_t)pc;
+  if (d <= -(120LL << 20) || d >= (120LL << 20))
+    return NULL;
+  x18_stub_len = (size_t)page;
+  return aligned;
+}
+
+/* Write a stub near @pc that reloads @x18 and branches back to @pc.
+ * Returns the stub address, or 0 when no nearby page is available. */
+uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
+  if (!pc || !x18)
+    return 0;
+  if (!x18_stub_page || x18_stub_used + EOM_X18_STUB_SIZE > x18_stub_len) {
+    uint8_t *page = x18_page_near(pc);
+    if (!page)
+      return 0;
+    x18_stub_page = page;
+    x18_stub_used = 0;
   }
-  return NULL;
+  uint32_t *s = (uint32_t *)(x18_stub_page + x18_stub_used);
+  int64_t delta = (int64_t)pc - (int64_t)((uintptr_t)s + 4);
+  if (delta < -(120LL << 20) || delta >= (120LL << 20))
+    return 0;
+  if (getenv("EOM_DEBUG_X18"))
+    fprintf(stderr,
+            "[X18-STUB] pc=%#llx x18=%#llx stub=%p delta=%lld\n",
+            (unsigned long long)pc, (unsigned long long)x18, (void *)s,
+            (long long)delta);
+  /* The stub page may live in a MAP_JIT arena: the writing thread must be in
+   * "write" mode for the store to be allowed. */
+  int toggle = pthread_jit_write_protect_supported_np();
+  if (toggle)
+    pthread_jit_write_protect_np(0);
+  s[0] = 0x58000052u; /* ldr x18, [pc, #8] */
+  s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
+  memcpy(&s[2], &x18, sizeof(x18));
+  __builtin___clear_cache((char *)s, (char *)s + EOM_X18_STUB_SIZE);
+  x18_stub_used += EOM_X18_STUB_SIZE;
+  return (uintptr_t)s;
 }
 
 int arch_restore_x18_on_resume(void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
   uint64_t x18 = (uint64_t)uc->uc_mcontext->__ss.__x[18];
-  if (!pc || !x18) {
+  uintptr_t stub = eom_x18_stub(pc, x18);
+  if (!stub) {
     if (getenv("EOM_DEBUG_X18"))
       fprintf(stderr, "[X18-STUB] skip pc=%#llx x18=%#llx\n",
               (unsigned long long)pc, (unsigned long long)x18);
     return 0;
   }
-  if (!x18_stub_page || x18_stub_used + EOM_X18_STUB_SIZE > x18_stub_len) {
-    uint8_t *page = x18_page_near(pc);
-    if (!page) {
-      if (getenv("EOM_DEBUG_X18"))
-        fprintf(stderr, "[X18-STUB] no page near pc=%#llx (x18=%#llx)\n",
-                (unsigned long long)pc, (unsigned long long)x18);
-      return 0;
-    }
-    x18_stub_page = page;
-    x18_stub_used = 0;
-  }
-  uint32_t *s = (uint32_t *)(x18_stub_page + x18_stub_used);
-  int64_t delta = (int64_t)pc - (int64_t)((uintptr_t)s + 4);
-  if (delta < -(1LL << 25) || delta >= (1LL << 25))
-    return 0;
-  if (getenv("EOM_DEBUG_X18"))
-    fprintf(stderr, "[X18-STUB] pc=%#llx x18=%#llx stub=%p\n",
-            (unsigned long long)pc, (unsigned long long)x18, (void *)s);
-  s[0] = 0x58000052u; /* ldr x18, [pc, #8] */
-  s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
-  memcpy(&s[2], &x18, sizeof(x18));
-  __builtin___clear_cache((char *)s, (char *)s + EOM_X18_STUB_SIZE);
-  uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)s;
-  x18_stub_used += EOM_X18_STUB_SIZE;
+  uc->uc_mcontext->__ss.__pc = (uint64_t)stub;
   return 1;
 }

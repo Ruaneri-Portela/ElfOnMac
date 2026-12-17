@@ -6,6 +6,7 @@
  * e da tabela de rotas do kernel.
  */
 #include "elfonmac.h"
+#include "linuxfs.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -195,7 +196,7 @@ static void put_u32_attr(nlbuf *o, uint16_t type, uint32_t v) {
 /* ------------------------------------------------------------------ */
 static void gen_links(nlbuf *o, uint32_t seq, uint32_t pid) {
   struct ifaddrs *ifap = NULL;
-  if (getifaddrs(&ifap) < 0)
+  if (!(ifap = lfs_ifaddrs()))
     return;
   char seen[64][32];
   int nseen = 0;
@@ -255,12 +256,11 @@ static void gen_links(nlbuf *o, uint32_t seq, uint32_t pid) {
     }
     nl_finish(o, at);
   }
-  freeifaddrs(ifap);
 }
 
 static void gen_addrs(nlbuf *o, uint32_t seq, uint32_t pid) {
   struct ifaddrs *ifap = NULL;
-  if (getifaddrs(&ifap) < 0)
+  if (!(ifap = lfs_ifaddrs()))
     return;
   for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
     if (!i->ifa_addr || !i->ifa_netmask)
@@ -301,7 +301,6 @@ static void gen_addrs(nlbuf *o, uint32_t seq, uint32_t pid) {
                &((struct sockaddr_in *)i->ifa_broadaddr)->sin_addr, 4);
     nl_finish(o, at);
   }
-  freeifaddrs(ifap);
 }
 
 #define EOM_SA_ALIGN(x) (((x) + 3u) & ~3u)

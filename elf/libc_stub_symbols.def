@@ -6,6 +6,7 @@ X(malloc) X(calloc) X(realloc) X(free) X(malloc_usable_size)
 X(memcpy) X(memmove) X(memset) X(memcmp)
 X(strlen) X(strnlen) X(strcmp) X(strncmp) X(strcpy) X(strncpy)
 X(strchr) X(strrchr) X(strdup) X(strtol) X(strtoul) X(atoi)
+X(strtoimax) X(strtoumax)
 X(getenv) X(__errno_location) X(getpid) X(getuid) X(getgid) X(syscall)
 X(geteuid) X(getegid) X(exit) X(_exit) X(_Exit) X(abort) X(__stack_chk_fail)
 

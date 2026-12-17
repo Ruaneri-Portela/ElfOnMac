@@ -32,6 +32,11 @@ typedef struct {
 /* Base dos descritores virtuais (/proc e /sys). Nao colide com fds reais. */
 #define LFS_FD_BASE 0x40000000
 
+struct ifaddrs;
+/* Snapshot unico de interfaces (getifaddrs roda uma vez, no inicio). */
+struct ifaddrs *lfs_ifaddrs(void);
+void lfs_ifaddrs_warm(void);
+
 /* Retorna um fd virtual, -1 se o caminho nao e /proc ou /sys. */
 int lfs_open(const char *path, int flags);
 ssize_t lfs_read(int fd, void *buf, size_t count);

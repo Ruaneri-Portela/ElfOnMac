@@ -61,6 +61,16 @@ static int libc_name(const char *s) {
          !strcmp(s,"linux.so") || !strncmp(s,"libc.musl-",10) ||
          !strncmp(s,"ld-linux",8) || !strncmp(s,"ld-musl",7);
 }
+/* Dependencies whose entry points the stub provides itself. A guest may
+ * still fail later on an unimplemented symbol, but the library itself does
+ * not have to be loaded: none of its Linux ABI structures reach Darwin. */
+static int shimmed_name(const char *s) {
+  const char *slash = strrchr(s, '/');
+  if (slash) s = slash + 1;
+  return !strncmp(s,"libselinux.so",13) || !strncmp(s,"libpcre2-8.so",13) ||
+         !strncmp(s,"libpthread.so",13) || !strncmp(s,"libdl.so",8) ||
+         !strncmp(s,"librt.so",8);
+}
 static int file_exists(const char *guest) {
   char host[EOM_PATH_CAP];
   const char *p=map_guest_path(guest,host,sizeof(host));
@@ -198,7 +208,10 @@ int eom_libc_missing(int fd,const void *header,const char *interp,const char *el
   }
   free(ph);return use;
 }
-extern void eom_libc_set_startup(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+extern const char **g_guest_envp;
+extern void eom_libc_set_startup(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,char **);
+extern void eom_libc_set_env(char **);
+extern void eom_libc_note_copy(const char *,void *);
 
 static void *stub_relr_slot(void *ctx,uint64_t va){
   return ptr(ctx,va,8,PF_W);
@@ -233,6 +246,9 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
         return -1;
       }
       memcpy(dst,(const void *)(uintptr_t)source,sym.st_size);
+      /* Globals that the stub keeps updating (getopt state) need the guest's
+       * own storage address, not a one-time value copy. */
+      eom_libc_note_copy(name,dst);
       continue;
     }
     void *slot=ptr(im,r.r_offset,8,PF_W);
@@ -273,6 +289,8 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
 }
 int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t hi){
   image_t im={.eh=header,.base=base,.lo=lo,.hi=hi};
+  /* R_AARCH64_COPY may initialize the guest's __environ object below. */
+  eom_libc_set_env((char **)g_guest_envp);
   if(phdrs(fd,im.eh,&im.ph))return -1;
   int rc=-1;
   const char *failure="unsupported ELF dynamic metadata";
@@ -343,6 +361,7 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     }
     const char *name=str+k;
     if(libc_name(name))continue;
+    if(shimmed_name(name))continue;
     if(im.eh->e_machine==EM_X86_64 && !strchr(name,'/')){
       const char *dir=getenv("ELFONMAC_LIB_PATH");if(!dir)dir="/tmp/elfonmac_lib";
       char path[EOM_PATH_CAP];
@@ -383,7 +402,8 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
       }
     }
   }
-  eom_libc_set_startup(init,ia,d.iasz/8,fini,fa,d.fasz/8);
+  eom_libc_set_startup(init,ia,d.iasz/8,fini,fa,d.fasz/8,
+                       (char **)g_guest_envp);
   rc=0;
 done:
   free(im.ph);

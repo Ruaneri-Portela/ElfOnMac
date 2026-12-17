@@ -366,6 +366,11 @@ void run_linux_entry(void (*entry)(void), int argc, const char **argv,
                      void *stack_top)
     __attribute__((noreturn));
 void scan_for_syscalls(void *seg, size_t size, void *stack);
+/* Register the loader's PROT_NONE arena so near JIT pools can be carved
+ * from it when no free address space exists around a syscall site. */
+void arch_set_arena_range(uint64_t base, uint64_t size);
+/* Reserve trampoline space adjacent to the module being patched. */
+void arch_set_module_jit(void *region, size_t size);
 
 extern uint8_t trampoline_defined_syscall[];
 extern uint8_t trampoline_defined_syscall_patch_stack[];

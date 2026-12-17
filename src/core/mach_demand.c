@@ -1,0 +1,208 @@
+/* User-space demand paging via Mach exception handling (Darwin arm64).
+ *
+ * Rationale: Darwin reserves x18 as the platform register and, on some
+ * exception returns, restores it from the thread's platform state instead of
+ * the interrupted value. Linux AArch64 guest code uses x18 as an ordinary
+ * callee-saved register, so a kernel-handled page fault can silently corrupt
+ * a guest computation. When this process owns the fault as a Mach exception,
+ * the kernel hands over the interrupted thread state and resumes from the
+ * new_state returned in the reply, so the guest's x18 can be preserved.
+ *
+ * The server only maps pages for explicitly guarded ranges; every other
+ * exception is replied with KERN_FAILURE so the kernel raises the usual
+ * signal and the existing crash handler still sees it. */
+#define _DARWIN_C_SOURCE
+#include "mach_demand.h"
+#include <errno.h>
+#include <stdio.h>
+#include <mach/mach.h>
+#include <mach/thread_act.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define EOM_DEMAND_MAX_RANGES 16
+/* mach_exc.defs (64-bit codes), state-identity variant. */
+#define EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY 2407
+
+typedef struct {
+  uintptr_t addr, end;
+  int prot;
+} demand_range;
+
+static demand_range ranges[EOM_DEMAND_MAX_RANGES];
+static unsigned nranges;
+static mach_port_t exception_port;
+static pthread_mutex_t range_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Field layout matches what MIG actually sends: descriptors follow the body
+ * without padding and the 64-bit codes are 4-byte aligned. */
+typedef struct {
+  mach_msg_header_t Head;
+  mach_msg_body_t msgh_body;
+  mach_msg_port_descriptor_t thread;
+  mach_msg_port_descriptor_t task;
+  NDR_record_t NDR;
+  exception_type_t exception;
+  mach_msg_type_number_t codeCnt;
+  uint32_t code[4];
+  thread_state_flavor_t flavor;
+  mach_msg_type_number_t old_stateCnt;
+  natural_t old_state[ARM_THREAD_STATE64_COUNT];
+} exc_state_request_t;
+
+typedef struct {
+  mach_msg_header_t Head;
+  NDR_record_t NDR;
+  kern_return_t RetCode;
+  thread_state_flavor_t flavor;
+  mach_msg_type_number_t new_stateCnt;
+  natural_t new_state[ARM_THREAD_STATE64_COUNT];
+} exc_state_reply_t;
+
+static int guarded_page(uintptr_t page, int *prot) {
+  int found = 0;
+  pthread_mutex_lock(&range_lock);
+  for (unsigned i = 0; i < nranges; i++) {
+    if (page >= ranges[i].addr && page < ranges[i].end) {
+      *prot = ranges[i].prot;
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&range_lock);
+  return found;
+}
+
+static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
+  kern_return_t rc = KERN_FAILURE;
+  uint64_t code0 = 0, code1 = 0;
+  if (req->Head.msgh_id == EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY &&
+      req->codeCnt >= 2) {
+    code0 = req->code[0] | ((uint64_t)req->code[1] << 32);
+    code1 = req->code[2] | ((uint64_t)req->code[3] << 32);
+  }
+  if (req->Head.msgh_id == EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY &&
+      req->exception == EXC_BAD_ACCESS && req->codeCnt >= 2 &&
+      req->flavor == ARM_THREAD_STATE64 &&
+      req->old_stateCnt >= ARM_THREAD_STATE64_COUNT) {
+    /* code0 is the kern error, code1 the faulting address. */
+    uintptr_t fault = (uintptr_t)code1;
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    uintptr_t page = fault & ~(uintptr_t)(page_size - 1);
+    int prot = 0;
+    if (guarded_page(page, &prot) &&
+        mprotect((void *)page, page_size, prot) == 0)
+      rc = KERN_SUCCESS;
+  }
+  rep->RetCode = rc;
+  if (rc == KERN_SUCCESS) {
+    rep->flavor = ARM_THREAD_STATE64;
+    rep->new_stateCnt = ARM_THREAD_STATE64_COUNT;
+    memcpy(rep->new_state, req->old_state,
+           ARM_THREAD_STATE64_COUNT * sizeof(natural_t));
+    /* x18 cannot be restored directly (the kernel always resumes with the
+     * platform value), but pc changes are honored. Redirect to a stub that
+     * reloads x18 in user mode and branches back to the faulting insn. */
+    uint64_t x18 = 0, pc = 0;
+    memcpy(&x18, &rep->new_state[18 * 2], sizeof(x18));
+    memcpy(&pc, &rep->new_state[64], sizeof(pc));
+    extern uintptr_t eom_x18_stub(uintptr_t, uint64_t);
+    uintptr_t stub = eom_x18_stub((uintptr_t)pc, x18);
+    if (stub)
+      memcpy(&rep->new_state[64], &stub, sizeof(stub));
+  }
+  if (getenv("EOM_DEMAND_DEBUG"))
+    fprintf(stderr,
+            "[DEMAND] id=%u exc=%d code=%llu/%#llx flavor=%d stateCnt=%u -> %d\n",
+            req->Head.msgh_id, (int)req->exception,
+            (unsigned long long)code0, (unsigned long long)code1,
+            (int)req->flavor, req->old_stateCnt, (int)rc);
+}
+
+static void *server_main(void *unused) {
+  (void)unused;
+  for (;;) {
+    union {
+      exc_state_request_t req;
+      uint8_t raw[8192];
+    } msg;
+    memset(&msg, 0, sizeof(msg));
+    mach_msg_return_t kr =
+        mach_msg(&msg.req.Head, MACH_RCV_MSG | MACH_RCV_LARGE, 0, sizeof(msg),
+                 exception_port, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+    if (kr != MACH_MSG_SUCCESS) {
+      if (getenv("EOM_DEMAND_DEBUG"))
+        fprintf(stderr, "[DEMAND] receive failed kr=%#x\n", kr);
+      continue;
+    }
+    exc_state_reply_t rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.Head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+    rep.Head.msgh_remote_port = msg.req.Head.msgh_remote_port;
+    rep.Head.msgh_local_port = MACH_PORT_NULL;
+    rep.Head.msgh_id = msg.req.Head.msgh_id + 100;
+    rep.NDR = msg.req.NDR;
+    handle_request(&msg.req, &rep);
+    mach_msg_size_t send_size = offsetof(exc_state_reply_t, new_state);
+    if (rep.RetCode == KERN_SUCCESS)
+      send_size += ARM_THREAD_STATE64_COUNT * sizeof(natural_t);
+    kr = mach_msg(&rep.Head, MACH_SEND_MSG, send_size, 0, MACH_PORT_NULL,
+                  MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+    if (kr != MACH_MSG_SUCCESS && getenv("EOM_DEMAND_DEBUG"))
+      fprintf(stderr, "[DEMAND] reply failed kr=%#x\n", kr);
+  }
+  return NULL;
+}
+
+int eom_demand_start(void) {
+  if (exception_port)
+    return 0;
+  kern_return_t kr;
+  kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE,
+                          &exception_port);
+  if (kr != KERN_SUCCESS)
+    goto fail;
+  kr = mach_port_insert_right(mach_task_self(), exception_port,
+                              exception_port, MACH_MSG_TYPE_MAKE_SEND);
+  if (kr != KERN_SUCCESS)
+    goto fail;
+  kr = task_set_exception_ports(mach_task_self(),
+                                EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
+                                exception_port,
+                                EXCEPTION_STATE_IDENTITY | MACH_EXCEPTION_CODES,
+                                ARM_THREAD_STATE64);
+  if (kr != KERN_SUCCESS)
+    goto fail;
+  pthread_t th;
+  if (pthread_create(&th, NULL, server_main, NULL))
+    goto fail;
+  pthread_detach(th);
+  if (getenv("EOM_DEMAND_DEBUG"))
+    fprintf(stderr, "[DEMAND] server up port=%u\n", exception_port);
+  return 0;
+fail:
+  if (getenv("EOM_DEMAND_DEBUG"))
+    fprintf(stderr, "[DEMAND] setup failed kr=%d errno=%d\n", (int)kr, errno);
+  return -1;
+}
+
+int eom_demand_guard(void *addr, size_t len, int prot) {
+  if (!exception_port || !addr || !len)
+    return -1;
+  uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  uintptr_t start = (uintptr_t)addr & ~(page - 1);
+  uintptr_t end = ((uintptr_t)addr + len + page - 1) & ~(page - 1);
+  if (mprotect((void *)start, end - start, PROT_NONE) != 0)
+    return -1;
+  pthread_mutex_lock(&range_lock);
+  if (nranges == EOM_DEMAND_MAX_RANGES) {
+    pthread_mutex_unlock(&range_lock);
+    return -1;
+  }
+  ranges[nranges++] = (demand_range){start, end, prot};
+  pthread_mutex_unlock(&range_lock);
+  return 0;
+}

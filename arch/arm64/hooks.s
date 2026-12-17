@@ -213,7 +213,9 @@ _hook_syscall_dispatch:
  * ============================================================================
  */
 _trampoline_undefined_syscall:
-    str     x28, [sp, #-8]!               // guarda x28 do convidado
+    /* SP must stay 16-byte aligned for any memory access using it as base:
+     * one 16-byte push keeps that invariant while saving both registers. */
+    stp     x28, x16, [sp, #-16]!         // guarda x28 do convidado e x16
     mov     x28, sp                      // salva SP original
 
 _trampoline_undefined_syscall_patch_stack:
@@ -391,15 +393,16 @@ _trampoline_undefined_syscall_patch_exit_tp:
     mov     x16, x28
     ldr     x16, [x16]
     mov     sp, x28
-    add     sp, sp, #8
+    add     sp, sp, #16
     mov     x28, x16                    // restaura SP original
+    ldr     x16, [sp, #-8]              // restaura x16 sem scratch adicional
 
 _trampoline_undefined_syscall_patch_point:
-    movz    x16, #0
-    movk    x16, #0, lsl #16
-    movk    x16, #0, lsl #32
-    movk    x16, #0, lsl #48
-    br      x16
+    nop                                 // patched to B svc+4 (preserves x16)
+    nop
+    nop
+    nop
+    nop
 
 _trampoline_undefined_syscall_end:
 
@@ -410,7 +413,8 @@ _trampoline_undefined_syscall_end:
  */
 
 _trampoline_defined_syscall:
-    str     x28, [sp, #-8]!               // guarda x28 do convidado
+    /* One 16-byte push: keeps SP 16-byte aligned for later SP-based stores. */
+    stp     x28, x16, [sp, #-16]!         // guarda x28 do convidado e x16
     mov     x28, sp
 
 _trampoline_defined_syscall_patch_point_stack:
@@ -585,15 +589,16 @@ _trampoline_defined_syscall_patch_exit_tp:
     mov     x16, x28
     ldr     x16, [x16]
     mov     sp, x28
-    add     sp, sp, #8
+    add     sp, sp, #16
     mov     x28, x16
+    ldr     x16, [sp, #-8]              // restaura x16 sem scratch adicional
 
 _trampoline_defined_syscall_patch_point_retaddr:
-    movz    x16, #0
-    movk    x16, #0, lsl #16
-    movk    x16, #0, lsl #32
-    movk    x16, #0, lsl #48
-    br      x16
+    nop                                 // patched to B svc+4 (preserves x16)
+    nop
+    nop
+    nop
+    nop
 
 _trampoline_defined_syscall_end:
 

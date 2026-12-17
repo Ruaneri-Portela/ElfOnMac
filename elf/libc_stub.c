@@ -8,6 +8,7 @@
 #include "elfonmac.h"
 #include "elf.h"
 #include <errno.h>
+#include <stdarg.h>
 #include <limits.h>
 #include <math.h>
 #include <ctype.h>
@@ -16,6 +17,7 @@
 #include <ifaddrs.h>
 #include <net/if_dl.h>
 #include <pwd.h>
+#include <grp.h>
 #include <fnmatch.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -28,6 +30,8 @@ _Static_assert(offsetof(struct tm,tm_gmtoff)==40,"struct tm tm_gmtoff ABI");
 _Static_assert(offsetof(struct tm,tm_zone)==48,"struct tm tm_zone ABI");
 #endif
 #include <sys/stat.h>
+#include <sys/times.h>
+#include <sys/utsname.h>
 #include <time.h>
 
 enum {
@@ -58,6 +62,8 @@ static uint8_t *stub_code;
 static struct { uint64_t init, init_array, init_count, fini, fini_array, fini_count;
                 char **env; } startup;
 static uintptr_t stack_guard;
+static char *program_invocation_name;
+static char *program_invocation_short_name;
 typedef struct {
   uint64_t magic;
   int fd;
@@ -165,6 +171,13 @@ static long result(long r);
 static void host_sincosf(float value,float *sine,float *cosine) {
   if(sine)*sine=sinf(value);
   if(cosine)*cosine=cosf(value);
+}
+static double guest_strtod(const char *text,char **end) {
+  LIBC_HOST_TLS_GUARD;
+  errno=0;
+  double value=strtod(text,end);
+  if(errno)guest_errno=errno;
+  return value;
 }
 typedef struct guest_addrinfo {
   int flags,family,socktype,protocol;
@@ -439,6 +452,58 @@ static void guest_if_freenameindex(guest_if_nameindex *root) {
 static int guest_kill(int pid,int sig) {
   return (int)result(hook_kill(pid,sig));
 }
+static int guest_killpg(int pgrp,int sig) {
+  if(pgrp<=0){guest_errno=22;return -1;}
+  return (int)result(hook_kill(-pgrp,sig));
+}
+static char *guest_strerror(int error) {
+  LIBC_HOST_TLS_GUARD;
+  static _Thread_local char buffer[128];
+  static const struct { int number; const char *text; } messages[] = {
+    {1,"Operation not permitted"},{2,"No such file or directory"},
+    {3,"No such process"},{4,"Interrupted system call"},{5,"I/O error"},
+    {6,"No such device or address"},{7,"Argument list too long"},
+    {8,"Exec format error"},{9,"Bad file descriptor"},
+    {10,"No child processes"},{11,"Resource temporarily unavailable"},
+    {12,"Cannot allocate memory"},{13,"Permission denied"},
+    {14,"Bad address"},{16,"Device or resource busy"},{17,"File exists"},
+    {18,"Invalid cross-device link"},{19,"No such device"},
+    {20,"Not a directory"},{21,"Is a directory"},{22,"Invalid argument"},
+    {23,"Too many open files in system"},{24,"Too many open files"},
+    {25,"Inappropriate ioctl for device"},{26,"Text file busy"},
+    {27,"File too large"},{28,"No space left on device"},
+    {30,"Read-only file system"},{32,"Broken pipe"},{33,"Numerical argument out of domain"},
+    {34,"Numerical result out of range"},{36,"File name too long"},
+    {38,"Function not implemented"},{39,"Directory not empty"},
+  };
+  if(error==0)return (char *)"Success";
+  for(size_t i=0;i<sizeof(messages)/sizeof(messages[0]);i++)
+    if(messages[i].number==error)return (char *)messages[i].text;
+  snprintf(buffer,sizeof(buffer),"Unknown error %d",error);
+  return buffer;
+}
+static char *guest_strsignal(int sig) {
+  LIBC_HOST_TLS_GUARD;
+  static _Thread_local char buffer[64];
+  static const char *const names[] = {
+    NULL,"Hangup","Interrupt","Quit","Illegal instruction","Trace/breakpoint trap",
+    "Aborted","Bus error","Floating point exception","Killed",
+    "User defined signal 1","Segmentation fault","User defined signal 2",
+    "Broken pipe","Alarm clock","Terminated","Stack fault",
+    "Child status changed","Continued","Stopped (signal)","Stopped",
+    "Stopped (tty input)","Stopped (tty output)","Urgent I/O condition",
+    "CPU time limit exceeded","File size limit exceeded",
+    "Virtual timer expired","Profiling timer expired",
+    "Window changed","I/O possible","Power failure","Bad system call",
+  };
+  if(sig>0&&sig<(int)(sizeof(names)/sizeof(names[0]))&&names[sig])
+    return (char *)names[sig];
+  snprintf(buffer,sizeof(buffer),"Real-time signal %d",sig);
+  return buffer;
+}
+static int guest_raise(int sig) {
+  return guest_kill((int)hook_getpid(),sig);
+}
 static pid_t guest_getppid(void) {
   return (pid_t)hook_getppid();
 }
@@ -677,6 +742,7 @@ static int guest_poll(guest_pollfd *guest_fds,unsigned long count,int timeout_ms
   return (int)result(rc);
 }
 static guest_passwd_aarch64 *guest_getpwuid(uint32_t uid) {
+  LIBC_HOST_TLS_GUARD;
   struct passwd *host=getpwuid((uid_t)uid);
   if(!host){guest_errno=2;return NULL;}
   guest_passwd=(guest_passwd_aarch64){
@@ -685,6 +751,41 @@ static guest_passwd_aarch64 *guest_getpwuid(uint32_t uid) {
     .gecos=host->pw_gecos,.home=host->pw_dir,.shell=host->pw_shell
   };
   return &guest_passwd;
+}
+static void *guest_getpwnam(const char *name) {
+  LIBC_HOST_TLS_GUARD;
+  if(!name){guest_errno=22;return NULL;}
+  struct passwd *host=getpwnam(name);
+  if(!host){guest_errno=2;return NULL;}
+  guest_passwd=(guest_passwd_aarch64){
+    .name=host->pw_name,.password=host->pw_passwd,
+    .uid=(uint32_t)host->pw_uid,.gid=(uint32_t)host->pw_gid,
+    .gecos=host->pw_gecos,.home=host->pw_dir,.shell=host->pw_shell
+  };
+  return &guest_passwd;
+}
+typedef struct {
+  char *name,*password;
+  uint32_t gid,padding;
+  char **members;
+} guest_group_aarch64;
+static _Thread_local guest_group_aarch64 guest_group;
+static guest_group_aarch64 *guest_getgrnam(const char *name) {
+  LIBC_HOST_TLS_GUARD;
+  if(!name){guest_errno=22;return NULL;}
+  struct group *host=getgrnam(name);
+  if(!host){guest_errno=2;return NULL;}
+  guest_group=(guest_group_aarch64){host->gr_name,host->gr_passwd,
+                                     (uint32_t)host->gr_gid,0,host->gr_mem};
+  return &guest_group;
+}
+static guest_group_aarch64 *guest_getgrgid(uint32_t gid) {
+  LIBC_HOST_TLS_GUARD;
+  struct group *host=getgrgid((gid_t)gid);
+  if(!host){guest_errno=2;return NULL;}
+  guest_group=(guest_group_aarch64){host->gr_name,host->gr_passwd,
+                                     (uint32_t)host->gr_gid,0,host->gr_mem};
+  return &guest_group;
 }
 static void guest_setutxent(void) {}
 static void guest_endutxent(void) {}
@@ -749,6 +850,7 @@ static const int32_t **guest_ctype_toupper_loc(void) {
   return &guest_ctype_toupper_pointer;
 }
 static guest_DIR *guest_fdopendir(int fd) {
+  LIBC_HOST_TLS_GUARD;
   if(fd<0){guest_errno=9;return NULL;}
   guest_DIR *dir=eom_stub_calloc(1,sizeof(*dir));
   if(!dir){guest_errno=12;return NULL;}
@@ -764,6 +866,7 @@ static guest_DIR *guest_fdopendir(int fd) {
   return dir;
 }
 static guest_DIR *guest_opendir(const char *path) {
+  LIBC_HOST_TLS_GUARD;
   long fd=hook_openat(-100,path,0x10000|0x80000,0); /* DIRECTORY|CLOEXEC */
   if(fd<0){guest_errno=(int)-fd;return NULL;}
   guest_DIR *dir=guest_fdopendir((int)fd);
@@ -789,6 +892,7 @@ static guest_dirent64 *guest_readdir64(guest_DIR *dir) {
   return entry;
 }
 static int guest_closedir(guest_DIR *dir) {
+  LIBC_HOST_TLS_GUARD;
   if(!dir||dir->magic!=GUEST_DIR_MAGIC){guest_errno=9;return -1;}
   int fd=dir->fd;
   dir->magic=0;
@@ -817,6 +921,7 @@ static guest_FILE *guest_file_new(int fd) {
   return NULL;
 }
 static guest_FILE *guest_fopen(const char *path,const char *mode) {
+  LIBC_HOST_TLS_GUARD;
   if(!path||!mode||!*mode){guest_errno=22;return NULL;}
   int flags=0,access_mode;
   if(mode[0]=='r')access_mode=0;
@@ -853,7 +958,8 @@ static size_t guest_fwrite(const void *buffer,size_t size,size_t count,
   if(!file)return 0;
   if(!size||!count)return 0;
   if(count>SIZE_MAX/size){guest_errno=75;file->error=1;return 0;}
-  long n=result(hook_write_g(file->fd,buffer,size*count));
+  size_t bytes=size*count;
+  long n=result(hook_write_g(file->fd,buffer,bytes));
   if(n<0){file->error=1;return 0;}
   return (size_t)n/size;
 }
@@ -885,6 +991,7 @@ static int guest_fputs(const char *string,void *stream) {
 }
 static ssize_t guest_getdelim(char **line_pointer,size_t *capacity,
                               int delimiter,void *stream) {
+  LIBC_HOST_TLS_GUARD;
   if(!line_pointer||!capacity){guest_errno=22;return -1;}
   char *line=*line_pointer;
   size_t allocated=*capacity,used=0;
@@ -913,6 +1020,14 @@ static ssize_t guest_getdelim(char **line_pointer,size_t *capacity,
   line[used]=0;
   return (ssize_t)used;
 }
+static ssize_t guest_getline(char **line_pointer,size_t *capacity,void *stream) {
+  return guest_getdelim(line_pointer,capacity,'\n',stream);
+}
+static int guest_fgetc(void *stream) {
+  unsigned char byte;
+  if(guest_fread(&byte,1,1,stream)!=1)return -1; /* EOF or error */
+  return byte;
+}
 typedef struct {
   char *name,*directory,*type,*options;
   int frequency,passno;
@@ -926,6 +1041,7 @@ static guest_FILE *guest_setmntent(const char *path,const char *type) {
   return guest_fopen(path,type);
 }
 static guest_mntent *guest_getmntent(guest_FILE *stream) {
+  LIBC_HOST_TLS_GUARD;
   ssize_t n=guest_getdelim(&guest_mount_line,&guest_mount_capacity,'\n',stream);
   if(n<0)return NULL;
   char *fields[6],*p=guest_mount_line;
@@ -968,6 +1084,7 @@ static int guest_fflush(void *stream) {
   return stream&&!guest_file_get(stream)?-1:0;
 }
 static int guest_fclose(void *stream) {
+  LIBC_HOST_TLS_GUARD;
   guest_FILE *file=guest_file_get(stream);
   if(!file)return -1;
   int fd=file->fd,owned=file->owned;
@@ -1004,6 +1121,707 @@ static int guest_pipe2(int fds[2],int flags) {
 static int guest_waitpid(int pid,int *status,int options) {
   return (int)result(hook_wait4(pid,status,options,NULL));
 }
+static int guest_wait3(int *status,int options,void *rusage) {
+  return (int)result(hook_wait4(-1,status,options,rusage));
+}
+static int guest_fork(void) {
+  return (int)result(hook_fork_safe());
+}
+static int guest_vfork(void) {
+  /* The guest fork duplicates the whole guest state; vfork's shared-address
+   * space suspension is not reproduced, but the child still execs safely. */
+  return guest_fork();
+}
+static long guest_times(void *buf) {
+  LIBC_HOST_TLS_GUARD;
+  struct tms host;
+  clock_t ticks=times(&host);
+  if(ticks==(clock_t)-1)return -1;
+  if(buf){
+    /* Linux exposes CLK_TCK=100 through sysconf; Darwin counts 1e6/s. */
+    long *out=buf;
+    out[0]=(long)((uint64_t)host.tms_utime*100/CLOCKS_PER_SEC);
+    out[1]=(long)((uint64_t)host.tms_stime*100/CLOCKS_PER_SEC);
+    out[2]=(long)((uint64_t)host.tms_cutime*100/CLOCKS_PER_SEC);
+    out[3]=(long)((uint64_t)host.tms_cstime*100/CLOCKS_PER_SEC);
+  }
+  return (long)((uint64_t)ticks*100/CLOCKS_PER_SEC);
+}
+/* ---- GNU userland support ------------------------------------------------
+ * These helpers follow glibc semantics on the AArch64 SysV ABI. Darwin and
+ * Linux share the AAPCS64 hardware convention, so scalar arguments and the
+ * variadic save area are interchangeable; structures are translated below. */
+static int guest_optind_value=1, guest_opterr_value=1, guest_optopt_value;
+static char *guest_optarg_value;
+/* COPY relocations give the guest its own storage for these globals. getopt
+ * must update that storage, so record the guest addresses during linking. */
+static int *guest_optind_ref=&guest_optind_value;
+static int *guest_opterr_ref=&guest_opterr_value;
+static int *guest_optopt_ref=&guest_optopt_value;
+static char **guest_optarg_ref=&guest_optarg_value;
+void eom_libc_note_copy(const char *name,void *dst) {
+  if(!name||!dst)return;
+  if(!strcmp(name,"optind"))guest_optind_ref=dst;
+  else if(!strcmp(name,"opterr"))guest_opterr_ref=dst;
+  else if(!strcmp(name,"optopt"))guest_optopt_ref=dst;
+  else if(!strcmp(name,"optarg"))guest_optarg_ref=dst;
+}
+typedef struct { const char *name; int has_arg; int *flag; int val; } guest_option;
+static char *guest_getopt_next;
+static int guest_getopt(int argc,char *const argv[],const char *optstring,
+                        const guest_option *longopts,int *longindex){
+  LIBC_HOST_TLS_GUARD;
+  if(argc<0||!argv||!optstring){guest_errno=22;return -1;}
+  /* glibc permutes the vector in place despite the const signature. */
+  char **args=(char **)(void *)argv;
+  if(*guest_optind_ref==0)*guest_optind_ref=1;
+  *guest_optarg_ref=NULL;
+  if(argc==0)return -1; /* glibc: scanning an empty vector yields -1 */
+  if(!guest_getopt_next||!*guest_getopt_next){
+    if(*guest_optind_ref>=argc)return -1;
+    char *arg=args[*guest_optind_ref];
+    if(!arg||arg[0]!='-'||!arg[1]){
+      /* Permute non-options to the end unless POSIXLY_CORRECT or '+'
+       * is requested, matching glibc's default behavior. */
+      if(getenv("POSIXLY_CORRECT")||optstring[0]=='+')return -1;
+      int next=*guest_optind_ref+1;
+      while(next<argc&&(!args[next]||args[next][0]!='-'||!args[next][1]))
+        next++;
+      if(next>=argc)return -1;
+      char *option=args[next];
+      for(int k=next;k>*guest_optind_ref;k--)args[k]=args[k-1];
+      args[*guest_optind_ref]=option;
+      arg=option;
+    }
+    if(!strcmp(arg,"--")){
+      (*guest_optind_ref)++;
+      return -1;
+    }
+    if(arg[1]=='-'){
+      /* long option */
+      const char *name=arg+2;
+      const char *eq=strchr(name,'=');
+      size_t length=eq?(size_t)(eq-name):strlen(name);
+      int found=-1,ambiguous=0;
+      for(int i=0;longopts&&longopts[i].name;i++){
+        if(strncmp(longopts[i].name,name,length))continue;
+        if(strlen(longopts[i].name)==length){found=i;ambiguous=0;break;}
+        if(found<0)found=i;
+        else ambiguous=1;
+      }
+      if(found<0||ambiguous){
+        (*guest_optind_ref)++;
+        if(*guest_opterr_ref)
+          fprintf(stderr,"%s: %s option '--%s'\n",
+                  program_invocation_name?program_invocation_name:"?",
+                  ambiguous?"ambiguous":"unrecognized",name);
+        return '?';
+      }
+      (*guest_optind_ref)++;
+      if(longopts[found].has_arg==0){
+        if(eq){
+          if(*guest_opterr_ref)
+            fprintf(stderr,"%s: option '--%s' doesn't allow an argument\n",
+                    program_invocation_name?program_invocation_name:"?",
+                    longopts[found].name);
+          return '?';
+        }
+        *guest_optarg_ref=NULL;
+      }else if(longopts[found].has_arg==1){
+        if(eq)*guest_optarg_ref=(char *)eq+1;
+        else if(*guest_optind_ref<argc)*guest_optarg_ref=argv[(*guest_optind_ref)++];
+        else{
+          if(*guest_opterr_ref)
+            fprintf(stderr,"%s: option '--%s' requires an argument\n",
+                    program_invocation_name?program_invocation_name:"?",
+                    longopts[found].name);
+          return optstring[0]==':'?':':'?';
+        }
+      }else{
+        *guest_optarg_ref=eq?(char *)eq+1:NULL;
+      }
+      if(longindex)*longindex=found;
+      if(longopts[found].flag){
+        *longopts[found].flag=longopts[found].val;
+        return 0;
+      }
+      return longopts[found].val;
+    }
+    /* short option cluster */
+    guest_getopt_next=arg+1;
+  }
+  int c=(unsigned char)*guest_getopt_next++;
+  const char *spec=strchr(optstring,c);
+  if(!spec||c==':'){
+    *guest_optopt_ref=c;
+    if(!*guest_getopt_next)(*guest_optind_ref)++;
+    if(*guest_opterr_ref)
+      fprintf(stderr,"%s: invalid option -- '%c'\n",
+              program_invocation_name?program_invocation_name:"?",c);
+    return '?';
+  }
+  if(spec[1]==':'){
+    if(*guest_getopt_next){
+      *guest_optarg_ref=guest_getopt_next;
+      guest_getopt_next=NULL;
+      (*guest_optind_ref)++;
+    }else if(*guest_optind_ref+1<argc){
+      *guest_optarg_ref=argv[(*guest_optind_ref)+1];
+      (*guest_optind_ref)+=2;
+      guest_getopt_next=NULL;
+    }else{
+      (*guest_optind_ref)++;
+      guest_getopt_next=NULL;
+      *guest_optopt_ref=c;
+      if(*guest_opterr_ref)
+        fprintf(stderr,"%s: option requires an argument -- '%c'\n",
+                program_invocation_name?program_invocation_name:"?",c);
+      return optstring[0]==':'?':':'?';
+    }
+  }else{
+    *guest_optarg_ref=NULL;
+    if(!*guest_getopt_next)(*guest_optind_ref)++;
+  }
+  return c;
+}
+static int guest_getopt_long(int argc,char *const argv[],const char *optstring,
+                             const guest_option *longopts,int *longindex){
+  return guest_getopt(argc,argv,optstring,longopts,longindex);
+}
+static int guest_getopt_short(int argc,char *const argv[],const char *optstring){
+  return guest_getopt(argc,argv,optstring,NULL,NULL);
+}
+static int guest_fileno(void *stream) {
+  guest_FILE *file=guest_file_get(stream);
+  return file?file->fd:-1;
+}
+static int guest_fseeko(void *stream,long long offset,int whence) {
+  guest_FILE *file=guest_file_get(stream);
+  if(!file){guest_errno=9;return -1;}
+  return (int)result(hook_lseek(file->fd,(off_t)offset,whence));
+}
+static int guest_fputc_unlocked(int c,void *stream) { return guest_fputc(c,stream); }
+static int guest_fputs_unlocked(const char *s,void *stream) { return guest_fputs(s,stream); }
+static int guest_overflow(void *stream,int c) { return guest_fputc(c,stream); }
+static size_t guest_fpending(void *stream) {
+  /* guest_FILE is unbuffered: no pending output bytes. */
+  (void)stream;
+  return 0;
+}
+static int guest_freading(void *stream) {
+  guest_FILE *file=guest_file_get(stream);
+  return file&&!file->eof&&!file->error?0:0;
+}
+static void *guest_aligned_alloc(size_t alignment,size_t size) {
+  LIBC_HOST_TLS_GUARD;
+  if(!alignment||(alignment&(alignment-1))){guest_errno=22;return NULL;}
+  return eom_stub_aligned_alloc(alignment,size);
+}
+static int guest_getpagesize(void) { return (int)g_guest_page_size; }
+static size_t guest_mb_cur_max(void) {
+  /* setlocale only supports C: one byte per character. */
+  return 1;
+}
+static int guest_mbsinit(const void *state) { (void)state; return 1; }
+static uint32_t guest_btowc(int c) {
+  if(c==-1||(unsigned)c>=0x80)return 0xffffffffu; /* WEOF */
+  return (uint32_t)(unsigned char)c;
+}
+static size_t guest_mbrtowc(uint32_t *wc,const char *s,size_t n,void *state) {
+  (void)state;
+  if(!s){if(wc)*wc=0;return 0;}
+  if(!n)return (size_t)-2;
+  unsigned char c=(unsigned char)s[0];
+  if(!c){if(wc)*wc=0;return 0;}
+  if(c>=0x80){guest_errno=84;return (size_t)-1;} /* EILSEQ in the C locale */
+  if(wc)*wc=c;
+  return 1;
+}
+static size_t guest_mbstowcs(uint32_t *dst,const char *src,size_t n) {
+  if(!src){guest_errno=14;return (size_t)-1;}
+  size_t count=0;
+  for(;;){
+    unsigned char c=(unsigned char)src[count];
+    if(c>=0x80){guest_errno=84;return (size_t)-1;}
+    if(dst){
+      if(n&&count>=n)return count;
+      dst[count]=c;
+    }
+    if(!c)return count;
+    count++;
+  }
+}
+static size_t guest_wcstombs(char *dst,const uint32_t *src,size_t n) {
+  if(!src){guest_errno=14;return (size_t)-1;}
+  size_t count=0;
+  for(;;){
+    uint32_t c=src[count];
+    if(c>0x7f){guest_errno=84;return (size_t)-1;}
+    if(dst){
+      if(n&&count>=n)return count;
+      dst[count]=(char)c;
+    }
+    if(!c)return count;
+    count++;
+  }
+}
+static int guest_iswprint(uint32_t wc) {
+  return wc>=0x20&&wc<0x7f;
+}
+/* C-locale wide character classification: ASCII only. */
+static int guest_iswcntrl(uint32_t c) { return c<0x20||c==0x7f; }
+static int guest_iswspace(uint32_t c) { return c==' '||(c>=0x09&&c<=0x0d); }
+static int guest_iswupper(uint32_t c) { return c>='A'&&c<='Z'; }
+static int guest_iswlower(uint32_t c) { return c>='a'&&c<='z'; }
+static int guest_iswalpha(uint32_t c) { return guest_iswupper(c)||guest_iswlower(c); }
+static int guest_iswdigit(uint32_t c) { return c>='0'&&c<='9'; }
+static int guest_iswxdigit(uint32_t c) {
+  return guest_iswdigit(c)||(c>='A'&&c<='F')||(c>='a'&&c<='f');
+}
+static int guest_iswblank(uint32_t c) { return c==' '||c=='\t'; }
+static int guest_iswgraph(uint32_t c) { return c>0x20&&c<0x7f; }
+static int guest_iswpunct(uint32_t c) {
+  return guest_iswgraph(c)&&!guest_iswalpha(c)&&!guest_iswdigit(c);
+}
+static uint32_t guest_towupper(uint32_t c) { return c>='a'&&c<='z'?c-32:c; }
+static uint32_t guest_towlower(uint32_t c) { return c>='A'&&c<='Z'?c+32:c; }
+static int guest_wcwidth(uint32_t wc) {
+  if(wc==0)return 0;
+  if(wc<0x20||(wc>=0x7f&&wc<0xa0))return -1;
+  return wc<0x7f?1:-1; /* C locale: only ASCII is printable */
+}
+static int guest_wcswidth(const uint32_t *s,size_t n) {
+  int total=0;
+  if(!s)return 0;
+  for(size_t i=0;i<n;i++){
+    int w=guest_wcwidth(s[i]);
+    if(w<0)return -1;
+    total+=w;
+  }
+  return total;
+}
+static int guest_rpmatch(const char *response) {
+  /* C locale: glibc accepts yesexpr ^[yY] and noexpr ^[nN]. */
+  if(!response)return -1;
+  if(*response=='y'||*response=='Y')return 1;
+  if(*response=='n'||*response=='N')return 0;
+  return -1;
+}
+/* SELinux is not enforced on macOS. Report "disabled"/"no context" with
+ * Linux errno values instead of forwarding Darwin objects to the guest. */
+static int guest_selinux_enabled(void) { return 0; }
+static int guest_selinux_getcon(char **con) {
+  if(con)*con=NULL;
+  guest_errno=61; /* ENODATA */
+  return -1;
+}
+static void guest_selinux_freecon(char *con) { (void)con; }
+static int guest_selinux_setcon(const char *con) {
+  (void)con;
+  guest_errno=95; /* EOPNOTSUPP */
+  return -1;
+}
+static int guest_selinux_set_callback(int type,void *callback) {
+  (void)type;(void)callback;
+  return 0;
+}
+static int guest_security_check_context(const char *con) {
+  (void)con;
+  return -1;
+}
+static int guest_security_compute_av(const char *scon,const char *tcon,
+                                     uint32_t tclass,uint32_t requested,
+                                     void *decision) {
+  (void)scon;(void)tcon;(void)tclass;(void)requested;(void)decision;
+  return -1;
+}
+static int guest_security_compute_create(const char *scon,const char *tcon,
+                                         uint32_t tclass,char **newcon) {
+  (void)scon;(void)tcon;(void)tclass;
+  if(newcon)*newcon=NULL;
+  return -1;
+}
+static int guest_security_deny_unknown(void) { return 0; }
+static int guest_security_get_initial_context(const char *name,char **con) {
+  (void)name;
+  if(con)*con=NULL;
+  return -1;
+}
+static int guest_security_getenforce(void) { return 0; }
+static int guest_selinux_check_access(const char *scon,const char *tcon,
+                                      const char *tclass,const char *perm,
+                                      void *auditdata) {
+  (void)scon;(void)tcon;(void)tclass;(void)perm;(void)auditdata;
+  return 0; /* permissive: no SELinux policy on the host */
+}
+static int guest_selinux_file_context_cmp(const char *a,const char *b) {
+  if(!a)return b?1:0;
+  if(!b)return 1;
+  return strcmp(a,b);
+}
+static int guest_selinux_status_open(int fallback) {
+  (void)fallback;
+  return -1;
+}
+static int guest_selinux_status_getenforce(void) { return 0; }
+static int guest_selinux_status_policyload(void) { return 0; }
+static int guest_selinux_status_updated(void) { return 0; }
+static void guest_selinux_status_close(void) {}
+typedef struct { char *text; char *type; } guest_selinux_context;
+static void *guest_selinux_context_new(const char *text) {
+  guest_selinux_context *context=eom_stub_calloc(1,sizeof(*context));
+  if(!context)return NULL;
+  context->text=eom_stub_strdup(text?text:"unconfined_u:object_r:unlabeled_t:s0");
+  context->type=eom_stub_strdup("unlabeled_t");
+  if(!context->text||!context->type){eom_stub_free(context->text);eom_stub_free(context->type);eom_stub_free(context);return NULL;}
+  return context;
+}
+static char *guest_selinux_context_str(guest_selinux_context *context) {
+  return context?context->text:NULL;
+}
+static void guest_selinux_context_free(guest_selinux_context *context) {
+  if(!context)return;
+  eom_stub_free(context->text);eom_stub_free(context->type);eom_stub_free(context);
+}
+static int guest_selinux_context_type_get(guest_selinux_context *context,
+                                          char **type) {
+  if(!context||!type)return -1;
+  *type=context->type;
+  return 0;
+}
+static int guest_selinux_context_type_set(guest_selinux_context *context,
+                                          const char *type) {
+  if(!context||!type)return -1;
+  char *copy=eom_stub_strdup(type);
+  if(!copy)return -1;
+  eom_stub_free(context->type);
+  context->type=copy;
+  return 0;
+}
+static unsigned guest_selinux_mode_to_class(unsigned mode) {
+  (void)mode;
+  return 0; /* SECCLASS_NULL */
+}
+static void *guest_selinux_label_open(unsigned backend,const void *options,
+                                      unsigned count) {
+  (void)backend;(void)options;(void)count;
+  guest_errno=95;
+  return NULL;
+}
+static int guest_selinux_label_lookup(void *handle,char **con,const char *key,
+                                      int type) {
+  (void)handle;(void)key;(void)type;
+  if(con)*con=NULL;
+  guest_errno=95;
+  return -1;
+}
+static int guest_setenv(const char *name,const char *value,int overwrite) {
+  LIBC_HOST_TLS_GUARD;
+  if(!name||!*name||strchr(name,'=')||!value){guest_errno=22;return -1;}
+  if(!overwrite&&getenv(name))return 0;
+  if(setenv(name,value,1)<0){guest_errno=errno;return -1;}
+  extern char **environ;
+  startup.env=environ;
+  return 0;
+}
+static int guest_unsetenv(const char *name) {
+  LIBC_HOST_TLS_GUARD;
+  if(!name||!*name||strchr(name,'=')){guest_errno=22;return -1;}
+  if(unsetenv(name)<0){guest_errno=errno;return -1;}
+  extern char **environ;
+  startup.env=environ;
+  return 0;
+}
+static int guest_putenv(char *string) {
+  LIBC_HOST_TLS_GUARD;
+  if(!string||!strchr(string,'=')){guest_errno=22;return -1;}
+  if(putenv(string)<0){guest_errno=errno;return -1;}
+  extern char **environ;
+  startup.env=environ;
+  return 0;
+}
+static long guest_xattr_unsupported(const char *path,const char *name,
+                                    void *value,size_t size) {
+  (void)path;(void)name;(void)value;(void)size;
+  guest_errno=95; /* EOPNOTSUPP: no Linux extended-attribute namespace */
+  return -1;
+}
+static int guest_strcoll(const char *a,const char *b) {
+  /* C locale: collation is byte order. */
+  return strcmp(a?a:"",b?b:"");
+}
+static size_t guest_strxfrm(char *dst,const char *src,size_t n) {
+  size_t length=src?strlen(src):0;
+  if(dst&&n){
+    size_t copy=length<n-1?length:n-1;
+    memcpy(dst,src,copy);
+    dst[copy]=0;
+  }
+  return length;
+}
+static int guest_gethostname(char *name,size_t len) {
+  LIBC_HOST_TLS_GUARD;
+  if(!name||!len){guest_errno=22;return -1;}
+  struct utsname u;
+  memset(&u,0,sizeof(u));
+  if(uname(&u)<0){guest_errno=errno;return -1;}
+  size_t n=strnlen(u.nodename,len-1);
+  memcpy(name,u.nodename,n);
+  name[n]=0;
+  if(n==len-1&&u.nodename[n]){guest_errno=36;return -1;} /* ENAMETOOLONG */
+  return 0;
+}
+static int guest_clock_settime(int id,const void *tp) {
+  (void)id;(void)tp;
+  guest_errno=1; /* EPERM: the guest cannot change the host clock */
+  return -1;
+}
+static int guest_settimeofday(const void *tv,const void *tz) {
+  (void)tv;(void)tz;
+  guest_errno=1;
+  return -1;
+}
+static void guest_tzset(void) {
+  LIBC_HOST_TLS_GUARD;
+  tzset();
+}
+static void *guest_host_gmtime_r(const void *clock,void *out) {
+  LIBC_HOST_TLS_GUARD;
+  return gmtime_r((const time_t *)clock,(struct tm *)out);
+}
+static void *guest_host_localtime(const void *clock) {
+  LIBC_HOST_TLS_GUARD;
+  return localtime((const time_t *)clock);
+}
+static long guest_host_mktime(void *tm) {
+  LIBC_HOST_TLS_GUARD;
+  return (long)mktime((struct tm *)tm);
+}
+static void guest_host_qsort(void *base,size_t count,size_t size,
+                             int (*compare)(const void *,const void *)) {
+  LIBC_HOST_TLS_GUARD;
+  qsort(base,count,size,compare);
+}
+static char *guest_host_strcasestr(const char *haystack,const char *needle) {
+  LIBC_HOST_TLS_GUARD;
+  return strcasestr(haystack,needle);
+}
+static void *guest_host_memmem(const void *haystack,size_t haystack_len,
+                               const void *needle,size_t needle_len) {
+  LIBC_HOST_TLS_GUARD;
+  return memmem(haystack,haystack_len,needle,needle_len);
+}
+static void *guest_host_memchr(const void *s,int c,size_t n) {
+  LIBC_HOST_TLS_GUARD;
+  return memchr(s,c,n);
+}
+static char *guest_host_strstr(const char *haystack,const char *needle) {
+  LIBC_HOST_TLS_GUARD;
+  return strstr(haystack,needle);
+}
+static void *guest_host_localtime_r(const void *clock,void *out) {
+  LIBC_HOST_TLS_GUARD;
+  return localtime_r((const time_t *)clock,(struct tm *)out);
+}
+static size_t guest_host_strftime(char *buffer,size_t capacity,
+                                  const char *format,const void *tm) {
+  LIBC_HOST_TLS_GUARD;
+  return strftime(buffer,capacity,format,(const struct tm *)tm);
+}
+static char *guest_nl_langinfo(int item) {
+  /* glibc encodes items as (category << 16) | index; values below come from
+   * the C locale tables. Category numbers match glibc's <locale.h>. */
+  static const char *const abdays[7]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+  static const char *const days[7]={"Sunday","Monday","Tuesday","Wednesday",
+                                   "Thursday","Friday","Saturday"};
+  static const char abmonth_storage[12][16]={"Jan","Feb","Mar","Apr","May","Jun",
+                                             "Jul","Aug","Sep","Oct","Nov","Dec"};
+  static const char *const abmonths[12]={abmonth_storage[0],abmonth_storage[1],
+    abmonth_storage[2],abmonth_storage[3],abmonth_storage[4],abmonth_storage[5],
+    abmonth_storage[6],abmonth_storage[7],abmonth_storage[8],abmonth_storage[9],
+    abmonth_storage[10],abmonth_storage[11]};
+  static const char *const months[12]={"January","February","March","April",
+                                      "May","June","July","August",
+                                      "September","October","November","December"};
+  int category=item>>16, index=item&0xffff;
+  if(category==2){ /* LC_TIME */
+    if(index<7)return (char *)abdays[index];
+    if(index<14)return (char *)days[index-7];
+    if(index<26)return (char *)abmonths[index-14];
+    if(index<38)return (char *)months[index-26];
+    switch(index){
+    case 38:return (char *)"AM";
+    case 39:return (char *)"PM";
+    case 40:return (char *)"%a %b %e %H:%M:%S %Y";
+    case 41:return (char *)"%m/%d/%y";
+    case 42:return (char *)"%H:%M:%S";
+    case 43:return (char *)"%I:%M:%S %p";
+    default:return (char *)"";
+    }
+  }
+  if(category==0)return index==14?(char *)"ANSI_X3.4-1968":(char *)"";
+  if(category==1)return index==0?(char *)".":(char *)"";
+  if(category==5){ /* LC_MESSAGES */
+    switch(index){
+    case 0:return (char *)"^[yY]";
+    case 1:return (char *)"^[nN]";
+    case 2:return (char *)"yes";
+    case 3:return (char *)"no";
+    default:return (char *)"";
+    }
+  }
+  return (char *)"";
+}
+/* glibc's struct lconv layout, filled with C-locale values. Darwin's struct
+ * has a different field order, so it is never handed to the guest. */
+typedef struct {
+  char *decimal_point,*thousands_sep,*grouping;
+  char *int_curr_symbol,*currency_symbol;
+  char *mon_decimal_point,*mon_thousands_sep,*mon_grouping;
+  char *positive_sign,*negative_sign;
+  char int_frac_digits,frac_digits;
+  char p_cs_precedes,p_sep_by_space,n_cs_precedes,n_sep_by_space;
+  char p_sign_posn,n_sign_posn;
+  char int_p_cs_precedes,int_p_sep_by_space;
+  char int_n_cs_precedes,int_n_sep_by_space;
+  char int_p_sign_posn,int_n_sign_posn;
+} guest_lconv;
+static guest_lconv guest_lconv_data;
+static int guest_lconv_ready;
+static guest_lconv *guest_localeconv(void) {
+  if(!guest_lconv_ready){
+    static char empty[]="", dot[]=".";
+    guest_lconv_data.decimal_point=dot;
+    guest_lconv_data.thousands_sep=empty;
+    guest_lconv_data.grouping=empty;
+    guest_lconv_data.int_curr_symbol=empty;
+    guest_lconv_data.currency_symbol=empty;
+    guest_lconv_data.mon_decimal_point=empty;
+    guest_lconv_data.mon_thousands_sep=empty;
+    guest_lconv_data.mon_grouping=empty;
+    guest_lconv_data.positive_sign=empty;
+    guest_lconv_data.negative_sign=empty;
+    guest_lconv_data.int_frac_digits=127; /* CHAR_MAX */
+    guest_lconv_data.frac_digits=127;
+    guest_lconv_data.p_cs_precedes=127;
+    guest_lconv_data.p_sep_by_space=127;
+    guest_lconv_data.n_cs_precedes=127;
+    guest_lconv_data.n_sep_by_space=127;
+    guest_lconv_data.p_sign_posn=127;
+    guest_lconv_data.n_sign_posn=127;
+    guest_lconv_data.int_p_cs_precedes=127;
+    guest_lconv_data.int_p_sep_by_space=127;
+    guest_lconv_data.int_n_cs_precedes=127;
+    guest_lconv_data.int_n_sep_by_space=127;
+    guest_lconv_data.int_p_sign_posn=127;
+    guest_lconv_data.int_n_sign_posn=127;
+    guest_lconv_ready=1;
+  }
+  return &guest_lconv_data;
+}
+static char *guest_bindtextdomain(const char *domain,const char *directory) {
+  (void)domain;
+  return (char *)directory;
+}
+static char *guest_textdomain(const char *domain) {
+  (void)domain;
+  return (char *)"messages";
+}
+static char *guest_dcgettext(const char *domain,const char *message,int category) {
+  (void)domain;(void)category;
+  return (char *)message;
+}
+static char *guest_dcngettext(const char *domain,const char *singular,
+                              const char *plural,unsigned long count,
+                              int category) {
+  (void)domain;(void)category;
+  return (char *)(count==1?singular:plural);
+}
+static char *guest_gettext(const char *message) { return (char *)message; }
+static char *guest_dgettext(const char *domain,const char *message) {
+  (void)domain;
+  return (char *)message;
+}
+static char *guest_ngettext(const char *singular,const char *plural,
+                            unsigned long count) {
+  return (char *)(count==1?singular:plural);
+}
+static void guest_error(int status,int errnum,const char *format,...) {
+  LIBC_HOST_TLS_GUARD;
+  char buffer[1024];
+  va_list ap;
+  va_start(ap,format);
+  vsnprintf(buffer,sizeof(buffer),format?format:"",ap);
+  va_end(ap);
+  if(errnum)
+    fprintf(stderr,"%s: %s: %s\n",
+            program_invocation_name?program_invocation_name:"?",buffer,
+            guest_strerror(errnum));
+  else
+    fprintf(stderr,"%s: %s\n",
+            program_invocation_name?program_invocation_name:"?",buffer);
+  if(status)_exit(status);
+}
+static void guest_assert_fail(const char *assertion,const char *file,
+                              unsigned line,const char *function) {
+  LIBC_HOST_TLS_GUARD;
+  fprintf(stderr,"%s: %s:%u: %s: Assertion `%s' failed.\n",
+          program_invocation_short_name?program_invocation_short_name:"?",
+          file?file:"?",line,function?function:"?",
+          assertion?assertion:"?");
+  _exit(134);
+}
+static int guest_posix_fadvise(int fd,long long offset,long long length,
+                               int advice) {
+  (void)fd;(void)offset;(void)length;(void)advice;
+  return 0; /* advice only */
+}
+static long guest_copy_file_range(int fd_in,long long *off_in,int fd_out,
+                                  long long *off_out,size_t length,
+                                  unsigned flags) {
+  if(flags){guest_errno=22;return -1;}
+  size_t done=0;
+  char buffer[65536];
+  while(done<length){
+    size_t chunk=length-done<sizeof(buffer)?length-done:sizeof(buffer);
+    long r;
+    if(off_in){
+      long pos=hook_lseek(fd_in,(off_t)*off_in,0);
+      if(pos<0)return done?(long)done:result(pos);
+      r=hook_read_g(fd_in,buffer,chunk);
+      if(r>0)*off_in+=r;
+    }else r=hook_read_g(fd_in,buffer,chunk);
+    if(r<0)return done?(long)done:result(r);
+    if(!r)break;
+    size_t written=0;
+    while(written<(size_t)r){
+      long k;
+      if(off_out){
+        long pos=hook_lseek(fd_out,(off_t)*off_out,0);
+        if(pos<0)return done?(long)done:result(pos);
+        k=hook_write_g(fd_out,buffer+written,(size_t)r-written);
+      }else k=hook_write_g(fd_out,buffer+written,(size_t)r-written);
+      if(k<0)return done?(long)done:result(k);
+      if(!k)return done?(long)done:-1;
+      written+=(size_t)k;
+      if(off_out)*off_out+=k;
+    }
+    done+=(size_t)r;
+    if((size_t)r<chunk)break;
+  }
+  return (long)done;
+}
+static void *guest_rawmemchr(const void *s,int c) {
+  const unsigned char *p=(const unsigned char *)s;
+  if(!s)return NULL;
+  if(c==0){while(*p)p++;return (void *)p;}
+  while(*p!=(unsigned char)c)p++;
+  return (void *)p;
+}
+static int guest_open_2(const char *path,int flags) {
+  if(flags&0x40){guest_errno=22;return -1;} /* O_CREAT needs a mode */
+  return (int)result(hook_openat(-100,path,flags,0));
+}
 static int guest_isatty(int fd) {
   if(fd<0){guest_errno=9;return 0;}
   if(fd>2){guest_errno=25;return 0;}
@@ -1019,6 +1837,15 @@ static char *guest_ttyname(int fd) {
 }
 static int guest_ioctl(int fd,unsigned long request,unsigned long argument) {
   return (int)result(hook_ioctl(fd,request,argument));
+}
+static pid_t guest_tcgetpgrp(int fd) {
+  int pgrp=0;
+  long rc=hook_ioctl(fd,0x540f,(unsigned long)(uintptr_t)&pgrp);
+  return rc<0?(pid_t)result(rc):(pid_t)pgrp;
+}
+static int guest_tcsetpgrp(int fd,pid_t pgrp) {
+  int value=(int)pgrp;
+  return (int)result(hook_ioctl(fd,0x5410,(unsigned long)(uintptr_t)&value));
 }
 typedef struct {
   uint32_t iflag,oflag,cflag,lflag;
@@ -1081,12 +1908,35 @@ static int guest_cxa_atexit(void (*destructor)(void *),void *argument,
 static int guest_stat64(const char *path,struct linux_stat *buffer) {
   return (int)result(hook_newfstatat(-100,path,buffer,0));
 }
+static int guest_lstat64(const char *path,struct linux_stat *buffer) {
+  return (int)result(hook_newfstatat(-100,path,buffer,0x100)); /* AT_SYMLINK_NOFOLLOW */
+}
+static int guest_lchmod(const char *path,int mode) {
+  return (int)result(hook_fchmodat(-100,path,mode,0x100));
+}
+static int guest_chown(const char *path,int uid,int gid) {
+  return (int)result(hook_fchownat(-100,path,uid,gid,0));
+}
+static int guest_lchown(const char *path,int uid,int gid) {
+  return (int)result(hook_fchownat(-100,path,uid,gid,0x100));
+}
+static int guest_fchown(int fd,int uid,int gid) {
+  return (int)result(hook_fchown(fd,uid,gid));
+}
 static int guest_fstat64(int fd,struct linux_stat *buffer) {
   return (int)result(hook_fstat(fd,buffer));
 }
 static int guest_fstatat64(int dirfd,const char *path,
                            struct linux_stat *buffer,int flags) {
   return (int)result(hook_newfstatat(dirfd,path,buffer,flags));
+}
+static int guest_statfs_fn(const char *path,struct linux_statfs *buffer) {
+  if(!buffer){guest_errno=14;return -1;}
+  return (int)result(hook_statfs(path,buffer));
+}
+static int guest_fstatfs_fn(int fd,struct linux_statfs *buffer) {
+  if(!buffer){guest_errno=14;return -1;}
+  return (int)result(hook_fstatfs(fd,buffer));
 }
 static void guest_statvfs_from_statfs(guest_statvfs64 *out,
                                       const struct linux_statfs *in) {
@@ -1172,6 +2022,30 @@ static int guest_sigprocmask(int how,const uint64_t *set,uint64_t *old_set) {
     memcpy(old_set,&linux_old,sizeof(linux_old));
   }
   return 0;
+}
+static int guest_sigfillset(uint64_t *set) {
+  if(!set){guest_errno=22;return -1;}
+  memset(set,0,128);
+  set[0]=~UINT64_C(0);
+  set[1]=~UINT64_C(0);
+  return 0;
+}
+static int guest_sigsuspend(const uint64_t *set) {
+  if(!set){guest_errno=14;return -1;}
+  return (int)result(hook_rt_sigsuspend(set,sizeof(uint64_t)));
+}
+static void *guest_signal(int signal_number,void *handler) {
+  struct linux_sigaction action={0},old={0};
+  action.handler=handler;
+  long rc=hook_rt_sigaction(signal_number,&action,&old,sizeof(uint64_t));
+  if(rc<0){guest_errno=(int)-rc;return (void *)(intptr_t)-1;}
+  return old.handler;
+}
+static int guest_sigsetmask(int mask) {
+  uint64_t set=(uint32_t)mask,old=0;
+  long rc=hook_rt_sigprocmask(2,&set,&old,sizeof(uint64_t)); /* SIG_SETMASK */
+  if(rc<0)return (int)result(rc);
+  return (int)old;
 }
 static char guest_locale_name[]="C";
 static char *guest_setlocale(int category,const char *locale) {
@@ -1442,6 +2316,7 @@ static int guest_vsscanf(const char *input,const char *format,
 static int guest_vsnprintf_chk(char *dst,size_t capacity,int flag,
                                size_t object_size,const char *format,
                                guest_aarch64_va_list *ap) {
+  LIBC_HOST_TLS_GUARD;
   if(!format||(!dst&&capacity)){guest_errno=22;return -1;}
   if(flag&&capacity>object_size){guest_errno=75;return -1;}
   size_t total=0;
@@ -1514,7 +2389,8 @@ static int guest_vsnprintf_chk(char *dst,size_t capacity,int flag,
       else n=snprintf(out,avail,spec,(unsigned int)v);
     }else if(strchr("aAeEfFgG",conv)){
       if(length[0]=='L'){guest_errno=38;return -1;}
-      double v=guest_va_fp(ap);n=snprintf(out,avail,spec,v);
+      double v=guest_va_fp(ap);
+      n=snprintf(out,avail,spec,v);
     }else if(conv=='n'){
       void *v=(void *)(uintptr_t)guest_va_gp(ap);
       if(!v){guest_errno=14;return -1;}
@@ -1534,6 +2410,7 @@ static int guest_vsnprintf_chk(char *dst,size_t capacity,int flag,
 }
 static int guest_vfprintf_chk(void *stream,int flag,const char *format,
                               const guest_aarch64_va_list *guest_ap) {
+  LIBC_HOST_TLS_GUARD;
   guest_FILE *file=guest_file_get(stream);
   if(!file||!format||!guest_ap){guest_errno=22;return -1;}
   guest_aarch64_va_list ap;
@@ -1578,7 +2455,9 @@ static long output(const char *s, size_t n) {
 static int guest_vsnprintf_chk(char *dst,size_t capacity,int flag,
                                size_t object_size,const char *format,
                                guest_aarch64_va_list *ap);
-/* Limited integer/string printf; no host variadic ABI is exposed to guests. */
+/* Limited integer/string printf; no host variadic ABI is exposed to guests.
+ * The conversion spec is rebuilt and each field is formatted by the host
+ * snprintf, so flags, '*', width and precision behave like glibc's. */
 static long format(const char *fmt, const long *args, unsigned count) {
   long total = 0;
   unsigned index = 0;
@@ -1594,32 +2473,94 @@ static long format(const char *fmt, const long *args, unsigned count) {
       if (output("%", 1) < 0) return -1;
       total++; p++; continue;
     }
-    int wide = 0;
-    if (*p == 'l') { wide = 1; p++; if (*p == 'l') p++; }
-    else if (*p == 'z' || *p == 't' || *p == 'j') { wide = 1; p++; }
-    if (!*p || index == count) { guest_errno = 38; return -1; }
+    char spec[96]; size_t used = 0;
+    spec[used++] = '%';
+    while (*p && strchr("-+ #0'", *p) && used + 2 < sizeof(spec))
+      spec[used++] = *p++;
+    if (*p == '*') {
+      if (index == count) { guest_errno = 38; return -1; }
+      int width = (int)args[index++]; p++;
+      int n = snprintf(spec + used, sizeof(spec) - used, "%d", width);
+      if (n < 0 || (size_t)n >= sizeof(spec) - used) { guest_errno = 75; return -1; }
+      used += (size_t)n;
+    } else while (*p >= '0' && *p <= '9' && used + 2 < sizeof(spec))
+      spec[used++] = *p++;
+    if (*p == '.') {
+      spec[used++] = *p++;
+      if (*p == '*') {
+        if (index == count) { guest_errno = 38; return -1; }
+        int precision = (int)args[index++]; p++;
+        int n = snprintf(spec + used, sizeof(spec) - used, "%d", precision);
+        if (n < 0 || (size_t)n >= sizeof(spec) - used) { guest_errno = 75; return -1; }
+        used += (size_t)n;
+      } else while (*p >= '0' && *p <= '9' && used + 2 < sizeof(spec))
+        spec[used++] = *p++;
+    }
+    char length[3] = {0}; size_t llen = 0;
+    if (*p && strchr("hlzjtL", *p)) {
+      length[llen++] = *p++;
+      if ((length[0] == 'h' || length[0] == 'l') && *p == length[0] && llen < 2)
+        length[llen++] = *p++;
+    }
+    if (!*p || used + llen + 2 >= sizeof(spec)) { guest_errno = 22; return -1; }
+    char conv = *p++;
+    memcpy(spec + used, length, llen); used += llen;
+    spec[used++] = conv; spec[used] = 0;
+    if (index == count) { guest_errno = 38; return -1; }
     long a = args[index++];
-    char buf[96];
-    const char *s = buf;
-    int n;
-    switch (*p++) {
-    case 's': s = a ? (const char *)a : "(null)"; n = (int)strlen(s); break;
-    case 'c': buf[0] = (char)a; n = 1; break;
-    case 'd': case 'i': n = snprintf(buf, sizeof(buf), "%lld", (long long)(wide ? a : (int)a)); break;
-    case 'u': n = snprintf(buf, sizeof(buf), "%llu", wide ? (unsigned long long)a : (unsigned long long)(unsigned int)a); break;
-    case 'x': n = snprintf(buf, sizeof(buf), "%llx", wide ? (unsigned long long)a : (unsigned long long)(unsigned int)a); break;
-    case 'X': n = snprintf(buf, sizeof(buf), "%llX", wide ? (unsigned long long)a : (unsigned long long)(unsigned int)a); break;
-    case 'o': n = snprintf(buf, sizeof(buf), "%llo", wide ? (unsigned long long)a : (unsigned long long)(unsigned int)a); break;
-    case 'p': n = snprintf(buf, sizeof(buf), "%p", (void *)a); break;
+    char buf[256];
+    int n = -1;
+    switch (conv) {
+    case 's': n = snprintf(buf, sizeof(buf), spec, a ? (const char *)a : "(null)"); break;
+    case 'c': n = snprintf(buf, sizeof(buf), spec, (int)a); break;
+    case 'p': n = snprintf(buf, sizeof(buf), spec, (void *)a); break;
+    case 'd': case 'i':
+      if (length[0] == 'l' || length[0] == 'z' || length[0] == 't' || length[0] == 'j')
+        n = snprintf(buf, sizeof(buf), spec, (long)a);
+      else n = snprintf(buf, sizeof(buf), spec, (int)a);
+      break;
+    case 'u': case 'o': case 'x': case 'X':
+      if (length[0] == 'l' || length[0] == 'z' || length[0] == 't' || length[0] == 'j')
+        n = snprintf(buf, sizeof(buf), spec, (unsigned long)a);
+      else n = snprintf(buf, sizeof(buf), spec, (unsigned int)a);
+      break;
     default: guest_errno = 38; return -1;
     }
-    if (n < 0 || output(s, (size_t)n) < 0) return -1;
+    if (n < 0) return -1;
+    if ((size_t)n >= sizeof(buf)) { guest_errno = 75; return -1; }
+    if (output(buf, (size_t)n) < 0) return -1;
     total += n;
   }
   if (total > INT_MAX) { guest_errno = 75; return -1; }
   return total;
 }
+static int guest_snprintf(char *dst,size_t capacity,const char *format,...) {
+  /* Variadic arguments follow AAPCS64; read them from the JIT save frame
+   * rather than exposing a host va_list to the guest. */
+#if defined(__aarch64__) || defined(__arm64__)
+  extern void *eom_cur_frame(void);
+  uint8_t *frame=eom_cur_frame();
+  if(!frame){guest_errno=38;return -1;}
+  uint64_t gp[5],fp[8][2];
+  for(unsigned i=0;i<5;i++)
+    memcpy(&gp[i],frame+280+i*8,sizeof(gp[i])); /* x3..x7 */
+  for(unsigned i=0;i<8;i++)memcpy(fp[i],frame+i*16,sizeof(fp[i]));
+  uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
+  guest_aarch64_va_list ap={
+    .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
+    .gr_top=(uint8_t *)(gp+5),.vr_top=(uint8_t *)(fp+8),
+    .gr_offs=-40,.vr_offs=-128
+  };
+  return guest_vsnprintf_chk(dst,capacity,0,SIZE_MAX,format,&ap);
+#else
+  (void)dst;(void)capacity;(void)format;
+  guest_errno=38;return -1;
+#endif
+}
 static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f) {
+  /* Direct guest libc calls bypass syscall trampolines; keep Darwin libc and
+   * allocator calls on the host TLS even when dispatch was entered with guest TP. */
+  LIBC_HOST_TLS_GUARD;
   switch (id) {
   case EOM_LC_syscall: {
 #if defined(__aarch64__) || defined(__arm64__)
@@ -1727,34 +2668,20 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC___vasprintf_chk: {
 #if defined(__aarch64__) || defined(__arm64__)
-    extern void *eom_cur_frame(void);
-    uint8_t *frame=eom_cur_frame();
     char **output_ptr=(char **)(uintptr_t)a;
-    if(!frame||!output_ptr){guest_errno=22;return -1;}
+    const guest_aarch64_va_list *guest_ap=
+        (const guest_aarch64_va_list *)(uintptr_t)d;
+    if(!output_ptr||!guest_ap){guest_errno=22;return -1;}
     *output_ptr=NULL;
-    uint64_t gp[5],fp[8][2];
-    for(unsigned i=0;i<5;i++)
-      memcpy(&gp[i],frame+280+i*8,sizeof(gp[i])); /* x3..x7 */
-    for(unsigned i=0;i<8;i++)
-      memcpy(fp[i],frame+i*16,sizeof(fp[i]));
-    uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
-    guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
-      .gr_top=(uint8_t *)(gp+5),.vr_top=(uint8_t *)(fp+8),
-      .gr_offs=-40,.vr_offs=-128
-    };
+    guest_aarch64_va_list ap;
+    memcpy(&ap,guest_ap,sizeof(ap));
     int required=guest_vsnprintf_chk(NULL,0,(int)b,SIZE_MAX,
                                      (const char *)c,&ap);
     if(required<0)return -1;
     if((size_t)required==SIZE_MAX){guest_errno=75;return -1;}
     char *buffer=eom_stub_malloc((size_t)required+1);
     if(!buffer){guest_errno=12;return -1;}
-    /* Rebuild the variadic cursor; the sizing pass consumed it. */
-    ap=(guest_aarch64_va_list){
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
-      .gr_top=(uint8_t *)(gp+5),.vr_top=(uint8_t *)(fp+8),
-      .gr_offs=-40,.vr_offs=-128
-    };
+    memcpy(&ap,guest_ap,sizeof(ap));
     int written=guest_vsnprintf_chk(buffer,(size_t)required+1,(int)b,
                                     (size_t)required+1,(const char *)c,&ap);
     if(written<0){eom_stub_free(buffer);return -1;}
@@ -1851,6 +2778,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_strdup: return alloc_result(eom_stub_strdup((const char *)a),1);
   case EOM_LC_strtol: { errno=0; long v=strtol((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return v; }
   case EOM_LC_strtoul: { errno=0; unsigned long v=strtoul((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return (long)v; }
+  case EOM_LC_strtoimax: { errno=0; intmax_t v=strtoimax((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return (long)v; }
+  case EOM_LC_strtoumax: { errno=0; uintmax_t v=strtoumax((const char *)a,(char **)b,(int)c); if(errno) guest_errno=errno; return (long)v; }
   case EOM_LC_atoi: return atoi((const char *)a);
   case EOM_LC_getenv: {
     const char *key=(const char *)a; size_t n=strlen(key);
@@ -2086,6 +3015,8 @@ int eom_libc_prepare(void *storage, size_t size) {
   return 0;
 }
 uint64_t eom_libc_resolve(const char *name) {
+  extern int eom_guest_setjmp(void *);
+  extern void eom_guest_longjmp(void *, int) __attribute__((noreturn));
   if (!stub_code || !name) return 0;
   if (!strcmp(name,"dlopen")) return (uintptr_t)&guest_dlopen;
   if (!strcmp(name,"dlsym")) return (uintptr_t)&guest_dlsym;
@@ -2100,6 +3031,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"getifaddrs")) return (uintptr_t)&guest_getifaddrs;
   if (!strcmp(name,"freeifaddrs")) return (uintptr_t)&guest_freeifaddrs;
   if (!strcmp(name,"kill")) return (uintptr_t)&guest_kill;
+  if (!strcmp(name,"raise")) return (uintptr_t)&guest_raise;
   if (!strcmp(name,"getppid")) return (uintptr_t)&guest_getppid;
   if (!strcmp(name,"nanosleep")) return (uintptr_t)&guest_nanosleep;
   if (!strcmp(name,"pthread_join"))
@@ -2125,17 +3057,19 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"recvfrom")) return (uintptr_t)&guest_recvfrom;
   if (!strcmp(name,"recv")) return (uintptr_t)&guest_recv;
   if (!strcmp(name,"send")) return (uintptr_t)&guest_send;
-  /* Darwin and Linux AArch64 share the public struct tm layout. */
-  if (!strcmp(name,"localtime")) return (uintptr_t)&localtime;
-  if (!strcmp(name,"localtime_r")) return (uintptr_t)&localtime_r;
-  if (!strcmp(name,"mktime")) return (uintptr_t)&mktime;
-  if (!strcmp(name,"strftime")) return (uintptr_t)&strftime;
-  if (!strcmp(name,"strtod")) return (uintptr_t)&strtod;
-  if (!strcmp(name,"qsort")) return (uintptr_t)&qsort;
-  if (!strcmp(name,"strcasestr")) return (uintptr_t)&strcasestr;
-  if (!strcmp(name,"memmem")) return (uintptr_t)&memmem;
-  if (!strcmp(name,"memchr")) return (uintptr_t)&memchr;
-  if (!strcmp(name,"strstr")) return (uintptr_t)&strstr;
+  /* Darwin and Linux AArch64 share the public struct tm layout. Every host
+   * call goes through a guarded wrapper: these routines lazily initialize
+   * libc state through Darwin TLS and malloc. */
+  if (!strcmp(name,"localtime")) return (uintptr_t)&guest_host_localtime;
+  if (!strcmp(name,"localtime_r")) return (uintptr_t)&guest_host_localtime_r;
+  if (!strcmp(name,"mktime")) return (uintptr_t)&guest_host_mktime;
+  if (!strcmp(name,"strftime")) return (uintptr_t)&guest_host_strftime;
+  if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
+  if (!strcmp(name,"qsort")) return (uintptr_t)&guest_host_qsort;
+  if (!strcmp(name,"strcasestr")) return (uintptr_t)&guest_host_strcasestr;
+  if (!strcmp(name,"memmem")) return (uintptr_t)&guest_host_memmem;
+  if (!strcmp(name,"memchr")) return (uintptr_t)&guest_host_memchr;
+  if (!strcmp(name,"strstr")) return (uintptr_t)&guest_host_strstr;
   if (!strcmp(name,"strpbrk")) return (uintptr_t)&strpbrk;
   if (!strcmp(name,"isspace")) return (uintptr_t)&isspace;
   if (!strcmp(name,"fnmatch")) return (uintptr_t)&fnmatch;
@@ -2150,6 +3084,141 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"sendmsg")) return (uintptr_t)&guest_sendmsg;
   if (!strcmp(name,"poll")) return (uintptr_t)&guest_poll;
   if (!strcmp(name,"getpwuid")) return (uintptr_t)&guest_getpwuid;
+  if (!strcmp(name,"getpwnam")) return (uintptr_t)&guest_getpwnam;
+  if (!strcmp(name,"getgrnam")) return (uintptr_t)&guest_getgrnam;
+  if (!strcmp(name,"getgrgid")) return (uintptr_t)&guest_getgrgid;
+  if (!strcmp(name,"__open_2")) return (uintptr_t)&guest_open_2;
+  if (!strcmp(name,"__open64_2")) return (uintptr_t)&guest_open_2;
+  if (!strcmp(name,"snprintf")) return (uintptr_t)&guest_snprintf;
+  if (!strcmp(name,"optind")) return (uintptr_t)&guest_optind_value;
+  if (!strcmp(name,"opterr")) return (uintptr_t)&guest_opterr_value;
+  if (!strcmp(name,"optopt")) return (uintptr_t)&guest_optopt_value;
+  if (!strcmp(name,"optarg")) return (uintptr_t)&guest_optarg_value;
+  if (!strcmp(name,"getopt")) return (uintptr_t)&guest_getopt_short;
+  if (!strcmp(name,"getopt_long")) return (uintptr_t)&guest_getopt_long;
+  if (!strcmp(name,"fileno")) return (uintptr_t)&guest_fileno;
+  if (!strcmp(name,"fseeko")) return (uintptr_t)&guest_fseeko;
+  if (!strcmp(name,"fstat")) return (uintptr_t)&guest_fstat64;
+  if (!strcmp(name,"fputc_unlocked")) return (uintptr_t)&guest_fputc_unlocked;
+  if (!strcmp(name,"fputs_unlocked")) return (uintptr_t)&guest_fputs_unlocked;
+  if (!strcmp(name,"__overflow")) return (uintptr_t)&guest_overflow;
+  if (!strcmp(name,"__fpending")) return (uintptr_t)&guest_fpending;
+  if (!strcmp(name,"__freading")) return (uintptr_t)&guest_freading;
+  if (!strcmp(name,"aligned_alloc")) return (uintptr_t)&guest_aligned_alloc;
+  if (!strcmp(name,"getpagesize")) return (uintptr_t)&guest_getpagesize;
+  if (!strcmp(name,"__ctype_get_mb_cur_max")) return (uintptr_t)&guest_mb_cur_max;
+  if (!strcmp(name,"mbsinit")) return (uintptr_t)&guest_mbsinit;
+  if (!strcmp(name,"btowc")) return (uintptr_t)&guest_btowc;
+  if (!strcmp(name,"mbrtowc")) return (uintptr_t)&guest_mbrtowc;
+  if (!strcmp(name,"mbstowcs")) return (uintptr_t)&guest_mbstowcs;
+  if (!strcmp(name,"wcstombs")) return (uintptr_t)&guest_wcstombs;
+  if (!strcmp(name,"iswprint")) return (uintptr_t)&guest_iswprint;
+  if (!strcmp(name,"iswcntrl")) return (uintptr_t)&guest_iswcntrl;
+  if (!strcmp(name,"iswspace")) return (uintptr_t)&guest_iswspace;
+  if (!strcmp(name,"iswupper")) return (uintptr_t)&guest_iswupper;
+  if (!strcmp(name,"iswlower")) return (uintptr_t)&guest_iswlower;
+  if (!strcmp(name,"iswalpha")) return (uintptr_t)&guest_iswalpha;
+  if (!strcmp(name,"iswdigit")) return (uintptr_t)&guest_iswdigit;
+  if (!strcmp(name,"iswxdigit")) return (uintptr_t)&guest_iswxdigit;
+  if (!strcmp(name,"iswblank")) return (uintptr_t)&guest_iswblank;
+  if (!strcmp(name,"iswgraph")) return (uintptr_t)&guest_iswgraph;
+  if (!strcmp(name,"iswpunct")) return (uintptr_t)&guest_iswpunct;
+  if (!strcmp(name,"towupper")) return (uintptr_t)&guest_towupper;
+  if (!strcmp(name,"towlower")) return (uintptr_t)&guest_towlower;
+  if (!strcmp(name,"rpmatch")) return (uintptr_t)&guest_rpmatch;
+  if (!strcmp(name,"is_selinux_enabled")) return (uintptr_t)&guest_selinux_enabled;
+  if (!strcmp(name,"getfilecon") || !strcmp(name,"getfilecon_raw") ||
+      !strcmp(name,"lgetfilecon") || !strcmp(name,"lgetfilecon_raw"))
+    return (uintptr_t)&guest_selinux_getcon;
+  if (!strcmp(name,"fgetfilecon") || !strcmp(name,"fgetfilecon_raw"))
+    return (uintptr_t)&guest_selinux_getcon;
+  if (!strcmp(name,"getfscreatecon") || !strcmp(name,"getfscreatecon_raw"))
+    return (uintptr_t)&guest_selinux_getcon;
+  if (!strcmp(name,"freecon")) return (uintptr_t)&guest_selinux_freecon;
+  if (!strcmp(name,"freeconary")) return (uintptr_t)&guest_selinux_freecon;
+  if (!strcmp(name,"setfilecon") || !strcmp(name,"setfilecon_raw") ||
+      !strcmp(name,"setfscreatecon") || !strcmp(name,"setfscreatecon_raw"))
+    return (uintptr_t)&guest_selinux_setcon;
+  if (!strcmp(name,"selinux_set_callback")) return (uintptr_t)&guest_selinux_set_callback;
+  if (!strcmp(name,"security_check_context")) return (uintptr_t)&guest_security_check_context;
+  if (!strcmp(name,"security_compute_av")) return (uintptr_t)&guest_security_compute_av;
+  if (!strcmp(name,"security_compute_create")) return (uintptr_t)&guest_security_compute_create;
+  if (!strcmp(name,"security_deny_unknown")) return (uintptr_t)&guest_security_deny_unknown;
+  if (!strcmp(name,"security_get_initial_context")) return (uintptr_t)&guest_security_get_initial_context;
+  if (!strcmp(name,"security_getenforce")) return (uintptr_t)&guest_security_getenforce;
+  if (!strcmp(name,"selinux_check_access")) return (uintptr_t)&guest_selinux_check_access;
+  if (!strcmp(name,"selinux_file_context_cmp")) return (uintptr_t)&guest_selinux_file_context_cmp;
+  if (!strcmp(name,"selinux_status_open")) return (uintptr_t)&guest_selinux_status_open;
+  if (!strcmp(name,"selinux_status_getenforce")) return (uintptr_t)&guest_selinux_status_getenforce;
+  if (!strcmp(name,"selinux_status_policyload")) return (uintptr_t)&guest_selinux_status_policyload;
+  if (!strcmp(name,"selinux_status_updated")) return (uintptr_t)&guest_selinux_status_updated;
+  if (!strcmp(name,"selinux_status_close")) return (uintptr_t)&guest_selinux_status_close;
+  if (!strcmp(name,"context_new")) return (uintptr_t)&guest_selinux_context_new;
+  if (!strcmp(name,"context_str")) return (uintptr_t)&guest_selinux_context_str;
+  if (!strcmp(name,"context_free")) return (uintptr_t)&guest_selinux_context_free;
+  if (!strcmp(name,"context_type_get")) return (uintptr_t)&guest_selinux_context_type_get;
+  if (!strcmp(name,"context_type_set")) return (uintptr_t)&guest_selinux_context_type_set;
+  if (!strcmp(name,"mode_to_security_class")) return (uintptr_t)&guest_selinux_mode_to_class;
+  if (!strcmp(name,"selabel_open")) return (uintptr_t)&guest_selinux_label_open;
+  if (!strcmp(name,"selabel_lookup")) return (uintptr_t)&guest_selinux_label_lookup;
+  if (!strcmp(name,"getcon") || !strcmp(name,"getcon_raw"))
+    return (uintptr_t)&guest_selinux_getcon;
+  if (!strcmp(name,"fsetfilecon") || !strcmp(name,"fsetfilecon_raw") ||
+      !strcmp(name,"lsetfilecon") || !strcmp(name,"lsetfilecon_raw"))
+    return (uintptr_t)&guest_selinux_setcon;
+  if (!strcmp(name,"gmtime_r")) return (uintptr_t)&guest_host_gmtime_r;
+  if (!strcmp(name,"tzset")) return (uintptr_t)&guest_tzset;
+  if (!strcmp(name,"clock_settime")) return (uintptr_t)&guest_clock_settime;
+  if (!strcmp(name,"settimeofday")) return (uintptr_t)&guest_settimeofday;
+  if (!strcmp(name,"gethostname")) return (uintptr_t)&guest_gethostname;
+  if (!strcmp(name,"strcoll")) return (uintptr_t)&guest_strcoll;
+  if (!strcmp(name,"strxfrm")) return (uintptr_t)&guest_strxfrm;
+  if (!strcmp(name,"getxattr") || !strcmp(name,"lgetxattr") ||
+      !strcmp(name,"fgetxattr") || !strcmp(name,"listxattr") ||
+      !strcmp(name,"llistxattr") || !strcmp(name,"flistxattr") ||
+      !strcmp(name,"setxattr") || !strcmp(name,"lsetxattr") ||
+      !strcmp(name,"fsetxattr") || !strcmp(name,"removexattr") ||
+      !strcmp(name,"lremovexattr") || !strcmp(name,"fremovexattr"))
+    return (uintptr_t)&guest_xattr_unsupported;
+  if (!strcmp(name,"setenv")) return (uintptr_t)&guest_setenv;
+  if (!strcmp(name,"unsetenv")) return (uintptr_t)&guest_unsetenv;
+  if (!strcmp(name,"putenv")) return (uintptr_t)&guest_putenv;
+  if (!strcmp(name,"chown")) return (uintptr_t)&guest_chown;
+  if (!strcmp(name,"lchown")) return (uintptr_t)&guest_lchown;
+  if (!strcmp(name,"fchown")) return (uintptr_t)&guest_fchown;
+  if (!strcmp(name,"wcwidth")) return (uintptr_t)&guest_wcwidth;
+  if (!strcmp(name,"wcswidth")) return (uintptr_t)&guest_wcswidth;
+  if (!strcmp(name,"fstatfs")) return (uintptr_t)&guest_fstatfs_fn;
+  if (!strcmp(name,"statfs")) return (uintptr_t)&guest_statfs_fn;
+  if (!strcmp(name,"statx")) return (uintptr_t)&hook_statx;
+  if (!strcmp(name,"fwrite_unlocked")) return (uintptr_t)&guest_fwrite;
+  if (!strcmp(name,"nl_langinfo")) return (uintptr_t)&guest_nl_langinfo;
+  if (!strcmp(name,"localeconv")) return (uintptr_t)&guest_localeconv;
+  if (!strcmp(name,"bindtextdomain")) return (uintptr_t)&guest_bindtextdomain;
+  if (!strcmp(name,"textdomain")) return (uintptr_t)&guest_textdomain;
+  if (!strcmp(name,"dcgettext")) return (uintptr_t)&guest_dcgettext;
+  if (!strcmp(name,"dcngettext")) return (uintptr_t)&guest_dcngettext;
+  if (!strcmp(name,"gettext")) return (uintptr_t)&guest_gettext;
+  if (!strcmp(name,"dgettext")) return (uintptr_t)&guest_dgettext;
+  if (!strcmp(name,"ngettext")) return (uintptr_t)&guest_ngettext;
+  if (!strcmp(name,"error")) return (uintptr_t)&guest_error;
+  if (!strcmp(name,"__assert_fail")) return (uintptr_t)&guest_assert_fail;
+  if (!strcmp(name,"posix_fadvise")) return (uintptr_t)&guest_posix_fadvise;
+  if (!strcmp(name,"copy_file_range")) return (uintptr_t)&guest_copy_file_range;
+  if (!strcmp(name,"__progname")) return (uintptr_t)&program_invocation_short_name;
+  if (!strcmp(name,"__progname_full")) return (uintptr_t)&program_invocation_name;
+  if (!strcmp(name,"strerror")) return (uintptr_t)&guest_strerror;
+  if (!strcmp(name,"strsignal")) return (uintptr_t)&guest_strsignal;
+  if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
+  if (!strcmp(name,"fork")) return (uintptr_t)&guest_fork;
+  if (!strcmp(name,"vfork")) return (uintptr_t)&guest_vfork;
+  if (!strcmp(name,"wait3")) return (uintptr_t)&guest_wait3;
+  if (!strcmp(name,"times")) return (uintptr_t)&guest_times;
+  if (!strcmp(name,"killpg")) return (uintptr_t)&guest_killpg;
+  if (!strcmp(name,"signal")) return (uintptr_t)&guest_signal;
+  if (!strcmp(name,"sigfillset")) return (uintptr_t)&guest_sigfillset;
+  if (!strcmp(name,"sigsuspend")) return (uintptr_t)&guest_sigsuspend;
+  if (!strcmp(name,"sigsetmask")) return (uintptr_t)&guest_sigsetmask;
   if (!strcmp(name,"setmntent")) return (uintptr_t)&guest_setmntent;
   if (!strcmp(name,"getmntent")) return (uintptr_t)&guest_getmntent;
   if (!strcmp(name,"endmntent")) return (uintptr_t)&guest_endmntent;
@@ -2165,6 +3234,11 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"fdopendir")) return (uintptr_t)&guest_fdopendir;
   if (!strcmp(name,"opendir")) return (uintptr_t)&guest_opendir;
   if (!strcmp(name,"readdir64")) return (uintptr_t)&guest_readdir64;
+  if (!strcmp(name,"readdir")) return (uintptr_t)&guest_readdir64;
+  if (!strcmp(name,"fgetc")) return (uintptr_t)&guest_fgetc;
+  if (!strcmp(name,"getc")) return (uintptr_t)&guest_fgetc;
+  if (!strcmp(name,"fgetc_unlocked")) return (uintptr_t)&guest_fgetc;
+  if (!strcmp(name,"getc_unlocked")) return (uintptr_t)&guest_fgetc;
   if (!strcmp(name,"closedir")) return (uintptr_t)&guest_closedir;
   if (!strcmp(name,"dirfd")) return (uintptr_t)&guest_dirfd;
   if (!strcmp(name,"fread")) return (uintptr_t)&guest_fread;
@@ -2178,6 +3252,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"ferror")) return (uintptr_t)&guest_ferror;
   if (!strcmp(name,"feof")) return (uintptr_t)&guest_feof;
   if (!strcmp(name,"fflush")) return (uintptr_t)&guest_fflush;
+  if (!strcmp(name,"fflush_unlocked")) return (uintptr_t)&guest_fflush;
   if (!strcmp(name,"fclose")) return (uintptr_t)&guest_fclose;
   if (!strcmp(name,"fseek")) return (uintptr_t)&guest_fseek;
   if (!strcmp(name,"ftell")) return (uintptr_t)&guest_ftell;
@@ -2192,15 +3267,25 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"ioctl")) return (uintptr_t)&guest_ioctl;
   if (!strcmp(name,"tcgetattr")) return (uintptr_t)&guest_tcgetattr;
   if (!strcmp(name,"tcsetattr")) return (uintptr_t)&guest_tcsetattr;
+  if (!strcmp(name,"tcgetpgrp")) return (uintptr_t)&guest_tcgetpgrp;
+  if (!strcmp(name,"tcsetpgrp")) return (uintptr_t)&guest_tcsetpgrp;
   if (!strcmp(name,"__memcpy_chk")) return (uintptr_t)&guest_memcpy_chk;
   if (!strcmp(name,"__strcpy_chk")) return (uintptr_t)&guest_strcpy_chk;
   if (!strcmp(name,"memrchr")) return (uintptr_t)&guest_memrchr;
+  if (!strcmp(name,"rawmemchr")) return (uintptr_t)&guest_rawmemchr;
   if (!strcmp(name,"faccessat")) return (uintptr_t)&guest_faccessat;
   if (!strcmp(name,"__cxa_atexit")) return (uintptr_t)&guest_cxa_atexit;
   if (!strcmp(name,"shutdown")) return (uintptr_t)&guest_shutdown;
   if (!strcmp(name,"stat64")) return (uintptr_t)&guest_stat64;
+  if (!strcmp(name,"stat")) return (uintptr_t)&guest_stat64;
+  if (!strcmp(name,"lstat64")) return (uintptr_t)&guest_lstat64;
+  if (!strcmp(name,"lstat")) return (uintptr_t)&guest_lstat64;
+  if (!strcmp(name,"lchmod")) return (uintptr_t)&guest_lchmod;
+  if (!strcmp(name,"getdelim")) return (uintptr_t)&guest_getdelim;
+  if (!strcmp(name,"getline")) return (uintptr_t)&guest_getline;
   if (!strcmp(name,"fstat64")) return (uintptr_t)&guest_fstat64;
   if (!strcmp(name,"fstatat64")) return (uintptr_t)&guest_fstatat64;
+  if (!strcmp(name,"fstatat")) return (uintptr_t)&guest_fstatat64;
   if (!strcmp(name,"statvfs64")||!strcmp(name,"statvfs"))
     return (uintptr_t)&guest_statvfs64_fn;
   if (!strcmp(name,"fstatvfs64")||!strcmp(name,"fstatvfs"))
@@ -2230,6 +3315,11 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"posix_spawn_file_actions_adddup2"))
     return (uintptr_t)&guest_spawn_actions_adddup2;
   if (!strcmp(name,"posix_spawnp")) return (uintptr_t)&guest_posix_spawnp;
+  if (!strcmp(name,"_setjmp") || !strcmp(name,"setjmp"))
+    return (uintptr_t)&eom_guest_setjmp;
+  if (!strcmp(name,"longjmp") || !strcmp(name,"_longjmp") ||
+      !strcmp(name,"__longjmp_chk"))
+    return (uintptr_t)&eom_guest_longjmp;
   /* FILE is opaque at the ABI boundary here: these are guest tokens, not
    * Darwin FILE objects. Stream operations must use the translated hooks. */
   if (!strcmp(name,"stdin")) return (uintptr_t)&guest_stdin;
@@ -2243,13 +3333,26 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"__libc_start_main")) return (uintptr_t)(stub_code+START_OFFSET);
   if (!strcmp(name,"environ") || !strcmp(name,"__environ") || !strcmp(name,"_environ"))
     return (uintptr_t)&startup.env;
+  if (!strcmp(name,"program_invocation_name"))
+    return (uintptr_t)&program_invocation_name;
+  if (!strcmp(name,"program_invocation_short_name"))
+    return (uintptr_t)&program_invocation_short_name;
   if (!strcmp(name,"__stack_chk_guard")) return (uintptr_t)&stack_guard;
   for(unsigned i=0;i<EOM_LC_COUNT;i++)
     if(!strcmp(name,names[i])) return (uintptr_t)(stub_code+i*SLOT);
   return 0;
 }
 void eom_libc_set_startup(uint64_t init,uint64_t ia,uint64_t ic,
-                          uint64_t fini,uint64_t fa,uint64_t fc) {
+                          uint64_t fini,uint64_t fa,uint64_t fc,char **env) {
   startup.init=init; startup.init_array=ia; startup.init_count=ic;
   startup.fini=fini; startup.fini_array=fa; startup.fini_count=fc;
+  startup.env=env;
+}
+void eom_libc_set_env(char **env) {
+  startup.env=env;
+}
+void eom_libc_set_invocation(char *name) {
+  program_invocation_name=name;
+  const char *slash=name?strrchr(name,'/'):NULL;
+  program_invocation_short_name=slash?(char *)(slash+1):name;
 }

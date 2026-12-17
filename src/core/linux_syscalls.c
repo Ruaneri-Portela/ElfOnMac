@@ -2,6 +2,7 @@
 #include "elfonmac.h"
 #include "elf.h"
 #include "linuxfs.h"
+#include "x18_rewrite.h"
 #include "host_compat.h"
 #include "guest_paths.h"
 #include "guest_vm.h"
@@ -125,6 +126,19 @@ void eom_fault_summary(void) {
 
 static char g_proc_root[128];
 static char g_sys_root[128];
+static pthread_once_t g_sys_once = PTHREAD_ONCE_INIT;
+
+static int materialize_sys_tree(const char *guest, const char *host,
+                                unsigned depth);
+
+/* /sys is a read-only virtual tree that most applets never touch; building it
+ * eagerly cost ~20 ms of every process startup. Materialize on first access. */
+static void ensure_sys_tree(void) {
+  if (g_sys_root[0]) materialize_sys_tree("/sys", g_sys_root, 0);
+}
+static void materialize_sys_tree_lazy(void) {
+  pthread_once(&g_sys_once, ensure_sys_tree);
+}
 
 static int materialize_sys_tree(const char *guest, const char *host,
                                 unsigned depth) {
@@ -275,6 +289,7 @@ const char *map_guest_path(const char *path, char *tmp, size_t n) {
    * do chroot, resolve para a arvore materializada do host. */
   if (g_sys_root[0] &&
       (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0)) {
+    materialize_sys_tree_lazy();
     snprintf(tmp, n, "%s%s", g_sys_root, path + 4);
     return tmp;
   }
@@ -328,7 +343,12 @@ void init_proc_fs(void) {
   char sys_tmpl[] = "/tmp/eom.sys.XXXXXX";
   if (mkdtemp(sys_tmpl)) {
     snprintf(g_sys_root, sizeof(g_sys_root), "%s", sys_tmpl);
-    materialize_sys_tree("/sys", g_sys_root, 0);
+    /* Materializing /sys lazily on first access saves ~20 ms per startup,
+     * but building it later from a hook has been observed to crash inside
+     * Darwin's malloc (e.g. brctl), so eager is the default and
+     * EOM_SYS_LAZY=1 opts into the fast path. */
+    if (!getenv("EOM_SYS_LAZY"))
+      materialize_sys_tree_lazy();
   }
 
   char path[256];
@@ -2718,8 +2738,22 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
   }
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] clone fork flags=%#lx stack=%p\n", flags, stack);
+  /* vfork (CLONE_VFORK|CLONE_VM): the parent must not resume until the child
+   * execs or exits, because the child is expected to have updated state the
+   * parent reads afterwards. A CLOEXEC pipe gives exactly that signal: the
+   * child holds the write end, which closes on exec or exit. */
+  int is_vfork = (flags & 0x4000UL) != 0;
+  int vf_pipe[2] = {-1, -1};
+  if (is_vfork && pipe(vf_pipe) != 0)
+    vf_pipe[0] = vf_pipe[1] = -1;
   pid_t p = eom_guest_fork();
   if (p == 0) {
+    if (vf_pipe[0] >= 0) {
+      close(vf_pipe[0]);
+      int high = fcntl(vf_pipe[1], F_DUPFD_CLOEXEC, 900);
+      close(vf_pipe[1]);
+      (void)high;
+    }
     EOM_WRITE_TP(g_guest_tp);
     /* Linux clone installs the requested child stack before returning to
      * userspace. fork() does not, so reproduce that part of the ABI in the
@@ -2730,15 +2764,27 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       uint64_t *saved = (uint64_t *)frame;
       uint64_t marker = saved[480 / sizeof(uint64_t)];
       uintptr_t child_sp = (uintptr_t)stack;
-      if (marker && child_sp >= 8) {
-        uint64_t *child_marker = (uint64_t *)(child_sp - 8);
-        *child_marker = *(uint64_t *)(uintptr_t)marker;
+      /* The trampoline stores { x28, x16 } at marker and resumes with
+       * SP = marker + 16: place both slots below the child stack. */
+      if (marker && child_sp >= 16) {
+        uint64_t *child_marker = (uint64_t *)(child_sp - 16);
+        child_marker[0] = *(uint64_t *)(uintptr_t)marker;
+        child_marker[1] = *(uint64_t *)(uintptr_t)(marker + 8);
         saved[480 / sizeof(uint64_t)] = (uint64_t)(uintptr_t)child_marker;
       }
     }
     if (getenv("EOM_DEBUG_EXEC"))
       fprintf(stderr, "[EXECDBG] fork child pid=%d stack=%p frame=%p\n",
               getpid(), stack, frame);
+  } else if (p > 0 && vf_pipe[1] >= 0) {
+    close(vf_pipe[1]);
+    char c;
+    while (read(vf_pipe[0], &c, 1) < 0 && errno == EINTR)
+      ;
+    close(vf_pipe[0]);
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[EXECDBG] vfork parent resumed pid=%d child=%d\n",
+              getpid(), (int)p);
   }
   return p == -1 ? RET(p) : (long)p;
 }
@@ -3768,7 +3814,7 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     if (!strcmp(name, "lo")) strcpy(name, "lo0"); /* nome Linux -> Darwin */
     unsigned char mac[6] = {0};
     unsigned short hwtype = 1; /* ARPHRD_ETHER */
-    if (getifaddrs(&ifap) == 0) {
+    if ((ifap = lfs_ifaddrs())) {
       for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
         if (strcmp(i->ifa_name, name) || !i->ifa_addr ||
             i->ifa_addr->sa_family != AF_LINK)
@@ -3779,7 +3825,6 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
           memcpy(mac, LLADDR(dl), 6);
         break;
       }
-      freeifaddrs(ifap);
     }
     unsigned char *out = (unsigned char *)arg;
     *(unsigned short *)(out + 16) = hwtype;
@@ -3877,9 +3922,19 @@ long hook_getcwd(char *buf, size_t size) {
 }
 long hook_mkdirat(int dirfd, const char *path, int mode) {
   char mapped[EOM_PATH_CAP];
+  const char *guest = path;
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
-  if (!path) return RET(-1);
-  return RET(mkdirat(mac_dirfd(dirfd), path, (mode_t)mode));
+  if (!path) {
+    if (elf_debug())
+      fprintf(stderr, "[DBG] mkdirat(dir=%d,'%s') map failed errno=%d\n",
+              dirfd, guest ? guest : "?", errno);
+    return RET(-1);
+  }
+  long rc = RET(mkdirat(mac_dirfd(dirfd), path, (mode_t)mode));
+  if (elf_debug())
+    fprintf(stderr, "[DBG] mkdirat(dir=%d,'%s'->'%s') -> %ld\n", dirfd,
+            guest ? guest : "?", path, rc);
+  return rc;
 }
 long hook_unlinkat(int dirfd, const char *path, int flags) {
   int mflags = (flags & LINUX_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
@@ -4077,6 +4132,34 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
   }
   char mapped[EOM_PATH_CAP];
   if (!path) return fail(14);
+  /* Empty paths are fd-relative stats (AT_EMPTY_PATH): the normal path below
+   * handles them with fstat; intercepting them here dropped the flag and
+   * returned ENOTDIR. */
+  if (path[0] && path[0] != '/' && g_proc_root[0]) {
+    char hostdir[1024], root_real[1024];
+    const char *hd = NULL;
+    if (dirfd >= 0 && fcntl(dirfd, F_GETPATH, hostdir) == 0)
+      hd = hostdir;
+    else if (dirfd == -100 && getcwd(hostdir, sizeof(hostdir)))
+      hd = hostdir;
+    const char *root = g_proc_root;
+    size_t rootlen = strlen(root);
+    if (realpath(g_proc_root, root_real)) {
+      root = root_real;
+      rootlen = strlen(root);
+    }
+    if (hd && !strncmp(hd, root, rootlen) &&
+        (hd[rootlen] == '/' || hd[rootlen] == 0)) {
+      char guest[1200];
+      snprintf(guest, sizeof(guest), "/proc%s/%s", hd + rootlen, path);
+      proc_refresh(guest);
+      struct stat st;
+      long r = RET(fstatat(mac_dirfd(dirfd), path, &st, 0));
+      if (r < 0) return r;
+      fill_linux_stat(buf, &st);
+      return 0;
+    }
+  }
   if (lfs_stat(path, (linux_stat_t *)buf) == 0) return 0;
   path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
   if (!path) return RET(-1);
@@ -4508,6 +4591,12 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
             continue;
           if ((iph.p_offset & ~0xfffULL) == (uint64_t)off) {
             arch_patch_module(r, iph.p_vaddr & ~0xfffULL, len);
+            /* Sandbox the x18 rewrite to libraries too: Darwin restores the
+             * platform x18 on exception returns and libraries mapped by the
+             * guest's ld.so never pass through the main load path. */
+            if (!getenv("EOM_X18_REWRITE_LIBS") ||
+                strcmp(getenv("EOM_X18_REWRITE_LIBS"), "0"))
+              (void)eom_x18_rewrite_mapping(fd, &ieh, r, (uint64_t)off, len);
             break;
           }
         }

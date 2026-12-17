@@ -47,12 +47,23 @@ def positive(value):
     return number
 
 
-def stop_group(pgid, grace):
+def stop_group(child, grace):
+    pgid = child.pid
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pgid, sig)
         except ProcessLookupError:
             return
+        except PermissionError:
+            # On macOS a group containing only an unreaped zombie leader may
+            # report EPERM. Reap an exited leader, then retry: ESRCH means the
+            # group is gone, while a remaining descendant is still signaled.
+            if child.poll() is None:
+                raise
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                return
         if sig == signal.SIGTERM:
             time.sleep(grace)
 
@@ -118,7 +129,7 @@ def main():
         # Only the newly created session's process group is targeted.
         # Even a successful leader exit must not leave guest descendants.
         try:
-            stop_group(child.pid, args.grace)
+            stop_group(child, args.grace)
             # Retain the leader PID until the whole group has been signaled.
             rc = child.wait(timeout=5)
             if normal_exit:
