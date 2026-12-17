@@ -969,7 +969,7 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 101: return do_ptrace(r, a0, a1, a2, a3);
   case 103: /* syslog */ return hook_syscall_enosys();
   case 128: return hook_rt_sigtimedwait((const uint64_t *)a0, (void *)a1, (const struct timespec *)a2, (size_t)a3);
-  case 129: /* rt_sigqueueinfo */ return hook_syscall_enosys();
+  case 129: return hook_rt_sigqueueinfo((int)a0, (int)a1, (void *)guest_to_host(a2));
   case 132: return hook_utime((const char *)a0, (const void *)a1);
   case 134: /* uselib */ return hook_syscall_enosys();
   case 135: /* personality */
@@ -987,7 +987,7 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 146: return hook_sched_get_priority_max((int)a0);
   case 147: return hook_sched_get_priority_min((int)a0);
   case 148: return hook_sched_rr_get_interval((int)a0, (struct timespec *)a1);
-  case 153: /* vhangup */ return hook_syscall_enosys();
+  case 153: return hook_vhangup();
   case 154: /* modify_ldt */ return hook_syscall_enosys();
   case 155: /* pivot_root */ return hook_syscall_enosys();
   case 156: /* _sysctl */ return hook_syscall_enosys();
@@ -1045,7 +1045,7 @@ case 207: return hook_io_destroy((unsigned long)a0); /* io_destroy */
   case 214: /* epoll_ctl_old */ return hook_syscall_enosys();
   case 215: /* epoll_wait_old */ return hook_syscall_enosys();
   case 216: return hook_remap_file_pages((void *)a0, (size_t)a1, (int)a2, (size_t)a3, (int)a4);
-  case 219: /* restart_syscall */ return hook_syscall_enosys();
+  case 219: return hook_restart_syscall();
   case 220: return hook_semtimedop((int)a0, (void *)a1, (size_t)a2, (const struct timespec *)a3);
   case 221: return hook_fadvise64((int)a0, (long)a1, (long)a2, (int)a3);
   case 222: /* timer_create */ return hook_syscall_enosys();
@@ -1117,7 +1117,7 @@ case 293: return hook_pipe2((int *)(uintptr_t)a0, (int)a1); /* pipe2 */
   case 294: return hook_inotify_init1((int)a0);
   case 295: return hook_preadv((int)a0, (const struct iovec *)a1, (int)a2, (long)a3);
   case 296: return hook_pwritev((int)a0, (const struct iovec *)a1, (int)a2, (long)a3);
-  case 297: /* rt_tgsigqueueinfo */ return hook_syscall_enosys();
+  case 297: return hook_rt_tgsigqueueinfo((int)a0, (int)a1, (int)a2, (void *)guest_to_host(a3));
   case 298: return hook_perf_event_open((void *)guest_to_host(a0), (int)a1, (int)a2, (int)a3, (unsigned long)a4);
   case 299: return hook_recvmmsg((int)a0, (void *)a1, (unsigned)a2, (unsigned)a3, (struct timespec *)a4);
   case 300: /* fanotify_init */ return hook_syscall_enosys();
@@ -1187,9 +1187,9 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
   case 451: return hook_cachestat((int)a0, (unsigned long)a1, (unsigned long)a2, (void *)a3, (unsigned)a4);
   case 452: return hook_fchmodat2((int)a0, (const char *)a1, (int)a2, (int)a3);
   case 453: /* map_shadow_stack */ return hook_syscall_enosys();
-  case 454: /* futex_wake */ return hook_syscall_enosys();
-  case 455: /* futex_wait */ return hook_syscall_enosys();
-  case 456: /* futex_requeue */ return hook_syscall_enosys();
+  case 454: return hook_futex_wake((void *)guest_to_host(a0), (unsigned)a1, (int)a2, (unsigned long)a3);
+  case 455: return hook_futex_wait((void *)guest_to_host(a0), (unsigned long)a1, (unsigned long)a2, (unsigned)a3, (const struct timespec *)guest_to_host(a4), (int)a5);
+  case 456: return hook_futex_requeue((void *)guest_to_host(a0), (unsigned)a1, (int)a2, (int)a3, (void *)guest_to_host(a4), (unsigned long)a5);
   case 457: /* statmount */ return hook_syscall_enosys();
   case 458: /* listmount */ return hook_syscall_enosys();
   case 459: /* lsm_get_self_attr */ return hook_syscall_enosys();

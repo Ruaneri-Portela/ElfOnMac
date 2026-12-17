@@ -71,6 +71,8 @@ int nl_socket(void);
 int nl_is_fd(int fd);
 int nl_close(int fd);
 long nl_sendto(int fd, const void *buf, size_t len);
+size_t nl_pending(int fd);
+void nl_consumed(int fd, size_t n);
 long nl_getsockname(void *sa, int *salen);
 
 /* ------------------------------------------------------------------ */
@@ -488,6 +490,17 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
                  unsigned long a5);
 long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
                       const struct timespec *timeout, int clkid);
+long hook_futex_wake(void *uaddr, unsigned int flags, int nr_wake,
+                     unsigned long mask);
+long hook_futex_wait(void *uaddr, unsigned long val, unsigned long mask,
+                     unsigned int flags, const struct timespec *timeout,
+                     int clockid);
+long hook_futex_requeue(void *uaddr, unsigned int flags, int nr_wake,
+                        int nr_requeue, void *uaddr2, unsigned long mask);
+long hook_vhangup(void);
+long hook_restart_syscall(void);
+long hook_rt_sigqueueinfo(int pid, int sig, void *info);
+long hook_rt_tgsigqueueinfo(int tgid, int tid, int sig, void *info);
 long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig);
 long hook_bpf(int cmd, void *attr, unsigned int size);
 long hook_perf_event_open(void *attr_ptr, int pid, int cpu, int group_fd,

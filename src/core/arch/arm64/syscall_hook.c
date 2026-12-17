@@ -793,7 +793,7 @@ void *get_syscall_function(int nr) {
   case 42: /* nfsservctl */ return hook_syscall_enosys;
   case 45: return hook_truncate;
   case 46: return hook_ftruncate;
-  case 58: /* vhangup */ return hook_syscall_enosys;
+  case 58: return hook_vhangup;
   case 60: /* quotactl */ return hook_syscall_enosys;
   case 74: return hook_signalfd4;
   case 75: return hook_vmsplice;
@@ -820,9 +820,9 @@ void *get_syscall_function(int nr) {
   case 118: return hook_sched_setparam;
   case 122: return hook_noop;
   case 127: return hook_sched_rr_get_interval;
-  case 128: /* restart_syscall */ return hook_syscall_enosys;
+  case 128: return hook_restart_syscall;
   case 137: return hook_rt_sigtimedwait;
-  case 138: /* rt_sigqueueinfo */ return hook_syscall_enosys;
+  case 138: return hook_rt_sigqueueinfo;
   case 162: return hook_noop;
   case 170: return hook_eperm;
   case 171: /* adjtimex */ return hook_syscall_enosys;
@@ -861,7 +861,7 @@ void *get_syscall_function(int nr) {
   case 237: return hook_set_mempolicy;
   case 238: return hook_noop;
   case 239: /* move_pages */ return hook_syscall_enosys;
-  case 240: /* rt_tgsigqueueinfo */ return hook_syscall_enosys;
+  case 240: return hook_rt_tgsigqueueinfo;
   case 241: return hook_perf_event_open;
   case 242: return hook_accept4;
   case 243: return hook_recvmmsg;
@@ -923,9 +923,9 @@ void *get_syscall_function(int nr) {
   case 451: return hook_cachestat;
   case 452: return hook_fchmodat2;
   case 453: /* map_shadow_stack */ return hook_syscall_enosys;
-  case 454: /* futex_wake */ return hook_syscall_enosys;
-  case 455: /* futex_wait */ return hook_syscall_enosys;
-  case 456: /* futex_requeue */ return hook_syscall_enosys;
+  case 454: return hook_futex_wake;
+  case 455: return hook_futex_wait;
+  case 456: return hook_futex_requeue;
   case 457: /* statmount */ return hook_syscall_enosys;
   case 458: /* listmount */ return hook_syscall_enosys;
   case 459: /* lsm_get_self_attr */ return hook_syscall_enosys;

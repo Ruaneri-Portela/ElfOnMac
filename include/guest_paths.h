@@ -36,6 +36,9 @@ const char *eom_hard_mode_name(void);
 int eom_hard_prepare(const char *root, int mode);
 int eom_hard_enter(const char *root);
 int eom_hard_entered(void);
+/* uid/gid do dono original do rootfs (mapeados para 0 no chroot nativo). */
+int eom_hard_owner_uid(void);
+int eom_hard_owner_gid(void);
 /* /tmp privado (gerado em /tmp ou fixado por --tmp/--tmp_path, estavel
  * entre execs). force != NULL tambem vale dentro do chroot. */
 int eom_tmp_init(const char *force);

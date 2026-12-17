@@ -1566,6 +1566,27 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     *len = strlen(*out);
     return 0;
   }
+  if (!strcmp(p, "/proc/sysvipc")) {
+    *is_dir = 1;
+    *out = strdup("shm\nmsg\nsem\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strncmp(p, "/proc/sysvipc/", 14)) {
+    const char *kind = p + 14;
+    if (!strcmp(kind, "shm") || !strcmp(kind, "msg") || !strcmp(kind, "sem")) {
+      char *d = calloc(1, 65536);
+      if (!d) return -1;
+      int n = eom_ipc_dump(kind, d, 65536);
+      if (n < 0) {
+        free(d);
+        return -1;
+      }
+      *out = d;
+      *len = (size_t)n;
+      return 0;
+    }
+  }
   if (!strncmp(p, "/proc/", 6)) {
     char rest[64];
     snprintf(rest, sizeof(rest), "%s", p + 6);

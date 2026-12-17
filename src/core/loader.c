@@ -2671,9 +2671,23 @@ int main(int argc, const char **argv) {
             continue; /* ld.so (ou nos) ja tratou este slot */
         }
         if (v >= vmin && v < vmax) {
+          /* Densidade de ponteiros na vizinhanca do slot: distingue uma
+           * tabela de ponteiros de bytes empacotados que apenas parecem um
+           * endereco. */
+          int neighbor_ptr = 0;
+          if (!writable) {
+            for (int q = -2; q <= 2; q++) {
+              if (q == 0) continue;
+              int64_t no = (int64_t)off + (int64_t)q * 8;
+              if (no < 0 || (uint64_t)no + 8 > sh.sh_size) continue;
+              uint64_t nv;
+              memcpy(&nv, seg + no, 8);
+              if (nv >= vmin && nv < vmax) { neighbor_ptr = 1; break; }
+            }
+          }
           /* Packed, NUL-padded literals can numerically resemble a low
            * ET_EXEC address (for example the qword "GiB"). */
-          if (!writable && !strncmp(name, ".rodata", 7)) {
+          if (!neighbor_ptr && !writable && !strncmp(name, ".rodata", 7)) {
             const unsigned char *bytes = (const unsigned char *)&v;
             size_t n = 0;
             while (n < sizeof(v) && bytes[n] >= 0x20 && bytes[n] <= 0x7e)
@@ -2751,21 +2765,6 @@ int main(int argc, const char **argv) {
              * keep it opt-in; symbol and instruction-referenced slots above
              * remain the default targeted fixups. */
             int data_all = getenv("EOM_SCAN_DATA_ALL") != NULL;
-            /* Valor que cai em .text só é ponteiro de código se estiver
-             * alinhado e rodeado por outros ponteiros da imagem: tabelas de
-             * bytes empacotados (mode_class_start, insn_data) produzem
-             * qwords isolados que caem na faixa de .text. */
-            int neighbor_ptr = 0;
-            if (!writable) {
-              for (int q = -2; q <= 2; q++) {
-                if (q == 0) continue;
-                int64_t no = (int64_t)off + (int64_t)q * 8;
-                if (no < 0 || (uint64_t)no + 8 > sh.sh_size) continue;
-                uint64_t nv;
-                memcpy(&nv, seg + no, 8);
-                if (nv >= vmin && nv < vmax) { neighbor_ptr = 1; break; }
-              }
-            }
             /* Tabelas de ponteiros em .rodata (const com enderecos
              * absolutos, ex.: static_spec_functions): o alvo e 8-alinhado,
              * ao contrario das strings - literais empacotados ja foram
@@ -3390,6 +3389,12 @@ int main(int argc, const char **argv) {
 #endif
       }
     }
+  }
+  {
+    extern void eom_sys_materialize(void);
+    /* /sys ja com todo o estado do loader inicializado: a materializacao no
+     * inicio de init_proc_fs pode falhar por depender desse estado. */
+    eom_sys_materialize();
   }
   arch_enter(entry, guest_argc, guest_argv);
   return 0;

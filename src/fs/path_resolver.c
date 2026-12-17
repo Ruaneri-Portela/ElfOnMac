@@ -155,8 +155,11 @@ int eom_block_allowed(const char *name) {
 /* ---- chroot nativo do macOS (--chroot-hard) ---------------------- */
 static int g_hard_mode = EOM_HARD_NONE;
 static int g_hard_entered;
+static int g_hard_owner_uid = -1, g_hard_owner_gid = -1;
 int eom_hard_mode(void) { return g_hard_mode; }
 int eom_hard_entered(void) { return g_hard_entered; }
+int eom_hard_owner_uid(void) { return g_hard_owner_uid; }
+int eom_hard_owner_gid(void) { return g_hard_owner_gid; }
 const char *eom_hard_mode_name(void) {
   switch (g_hard_mode) {
   case EOM_HARD_ONESHOT: return "one-shot";
@@ -196,6 +199,19 @@ static int dev_link(const char *dir, const char *name, const char *target) {
 int eom_hard_prepare(const char *root, int mode) {
   if (!root || !*root) return error(EINVAL);
   if (geteuid() != 0) return error(EPERM); /* chroot(2) exige root */
+  /* Depois do chroot(2) o dono real do rootfs (quem o extraiu) deve
+   * aparecer como root para o userland; guardamos esse uid/gid. */
+  {
+    struct stat rst;
+    uid_t ou = getuid();
+    gid_t og = getgid();
+    if (ou == 0 && stat(root, &rst) == 0) {
+      ou = rst.st_uid;
+      og = rst.st_gid;
+    }
+    g_hard_owner_uid = (int)ou;
+    g_hard_owner_gid = (int)og;
+  }
   char dev[EOM_PATH_CAP], pts[EOM_PATH_CAP], shm[EOM_PATH_CAP], tmp[EOM_PATH_CAP];
   if (snprintf(dev, sizeof(dev), "%s/dev", root) >= (int)sizeof(dev) ||
       snprintf(pts, sizeof(pts), "%s/pts", dev) >= (int)sizeof(pts) ||

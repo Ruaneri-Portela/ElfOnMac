@@ -67,5 +67,7 @@ int lfs_fstatfs(int fd, void *buf);
 void lfs_set_context(const char *elf_path, const char **argv, int argc,
                      uint64_t image_base, uint64_t image_size);
 void lfs_setcwd(const char *path);
+/* Conteudo de /proc/sysvipc/<kind> (shm/msg/sem) para o ipcs. */
+int eom_ipc_dump(const char *kind, char *buf, size_t cap);
 
 #endif

@@ -25,6 +25,17 @@
 
 #define NL_TABLE 1024
 static int g_nl_peer[NL_TABLE]; /* fd do convidado -> fd par */
+/* Bytes de resposta escritos no par e ainda nao consumidos pelo convidado:
+ * o "peek+trunc" do libnetlink usa isso (o Darwin devolve 0 no recvmsg). */
+static size_t g_nl_pending[NL_TABLE];
+size_t nl_pending(int fd) {
+  return fd >= 0 && fd < NL_TABLE ? g_nl_pending[fd] : 0;
+}
+void nl_consumed(int fd, size_t n) {
+  if (fd < 0 || fd >= NL_TABLE) return;
+  if (n <= g_nl_pending[fd]) g_nl_pending[fd] -= n;
+  else g_nl_pending[fd] = 0;
+}
 
 int nl_is_fd(int fd) {
   return fd >= 0 && fd < NL_TABLE && g_nl_peer[fd] > 0;
@@ -41,6 +52,7 @@ int nl_socket(void) {
 int nl_close(int fd) {
   if (!nl_is_fd(fd))
     return -1;
+  g_nl_pending[fd] = 0;
   close(g_nl_peer[fd]);
   g_nl_peer[fd] = 0;
   return close(fd);
@@ -576,6 +588,10 @@ static int nl_respond(int peer, const struct nlmsghdr *h) {
     nl_finish(&o, at);
   } else {
     size_t at = nl_put_hdr(&o, NLMSG_DONE, NLM_F_MULTI, h->nlmsg_seq, pid);
+    /* O dump do kernel carrega o status final em NLMSG_DONE; o libnetlink
+     * do iproute2 exige esse inteiro ("DONE truncated"). */
+    int done_status = 0;
+    put_raw(&o, &done_status, sizeof(done_status));
     nl_finish(&o, at);
   }
   if (o.n && getenv("ELFONMAC_DEBUG")) {
@@ -599,7 +615,7 @@ static int nl_respond(int peer, const struct nlmsghdr *h) {
     }
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr,"[DBG] nl sent %zu to peer %d\n",o.n,peer);
   }
-  return 0;
+  return (int)o.n;
 }
 
 long nl_sendto(int fd, const void *buf, size_t len) {
@@ -618,6 +634,7 @@ long nl_sendto(int fd, const void *buf, size_t len) {
     int r = nl_respond(peer, h);
     if (r < 0)
       return r;
+    g_nl_pending[fd] += (size_t)r;
     size_t step = NLMSG_ALIGN4(h->nlmsg_len);
     p += step;
     left -= step;
