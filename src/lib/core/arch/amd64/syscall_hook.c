@@ -780,42 +780,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
 
     return r;
   }
-  case 20: { /* writev */
-    if (a0 == eom_session_fd()) return -9;
-    if (a2 < 0 || a2 > 1024) return -22;
-    static char jc_prefix[8];
-    static size_t jc_prefix_len;
-    if (a0 == 2) {
-      struct iovec *v = (struct iovec *)a1;
-      size_t total = 0;
-      int has_jc = 0, content = 0;
-      int only_prefix = 0;
-      for (int i = 0; i < (int)a2; i++)
-        if (v[i].iov_len == 4 && !memcmp(v[i].iov_base, "sh: ", 4))
-          only_prefix = 1;
-      for (int i = 0; i < (int)a2; i++) {
-        if (contains_bytes(v[i].iov_base, v[i].iov_len > 256 ? 256 : v[i].iov_len,
-                           "job control turned off", 22))
-          has_jc = 1;
-        if (v[i].iov_len)
-          content = 1;
-        if (v[i].iov_len > (size_t)LONG_MAX - total) return -22;
-        total += v[i].iov_len;
-      }
-      if (only_prefix)
-        return 4; /* prefixo do aviso de job control: omitir */
-      if (has_jc) {
-        jc_prefix_len = 0;
-        return (long)total;
-      }
-      if (jc_prefix_len && content) {
-        write(2, jc_prefix, jc_prefix_len);
-        jc_prefix_len = 0;
-      }
-    }
-    ssize_t r = writev((int)a0, (const struct iovec *)a1, (int)a2);
-    return r < 0 ? -5 : r;
-  }
+  case 20: return hook_writev((int)a0, (const struct iovec *)a1, (int)a2);
   case 13: return hook_rt_sigaction((int)a0,(const struct linux_sigaction *)a1,(struct linux_sigaction *)a2,(size_t)a3);
   case 14: return hook_rt_sigprocmask((int)a0,(const uint64_t *)a1,(uint64_t *)a2,(size_t)a3);
   case 35: return hook_nanosleep((const struct timespec *)(uintptr_t)a0, (struct timespec *)(uintptr_t)a1); /* nanosleep */
