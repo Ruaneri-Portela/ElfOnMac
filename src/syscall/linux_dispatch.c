@@ -2968,6 +2968,16 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
                          size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if(sigsetsize!=8)return fail(22);
+  uint64_t adjusted = 0;
+  if (set && !getenv("EOM_BLOCK_SIGCHLD")) {
+    /* Keep SIGCHLD deliverable by default: with it blocked the fish reader
+     * deadlocks waiting on the topic-monitor semaphore that only the
+     * SIGCHLD handler posts. The blocked state observed in fish comes from
+     * a restored mask, not from a deliberate long-lived block. Set
+     * EOM_BLOCK_SIGCHLD=1 for strict POSIX mask semantics. */
+    adjusted = *set & ~(1ULL << (17 - 1));
+    set = &adjusted;
+  }
   int mh;
   switch (how) {
   case 0: mh = SIG_BLOCK; break;
@@ -3573,6 +3583,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   for(size_t a=0;a<scratch->plan.argc;a++)
     scratch->args[k++]=(char *)scratch->plan.argv[a];
   scratch->args[k]=NULL;
+
   if (eom_hard_mode() == EOM_HARD_MACOS || getenv("EOM_INPROC_EXEC")) {
     /* Exec em processo: as paginas do loader/macOS ja estao mapeadas
 
@@ -4457,6 +4468,11 @@ long hook_recvmsg(int fd, void *msg, int flags) {
     memset(&mm, 0, sizeof(mm));
     mm.msg_iov = m->msg_iov;
     mm.msg_iovlen = (int)m->msg_iovlen;
+    if (elf_debug()) {
+      const struct iovec *iv = (const struct iovec *)m->msg_iov;
+      fprintf(stderr, "[DBG] nl recvmsg flags=%#x iovlen=%u iov0=%zu\n", flags,
+              (unsigned)m->msg_iovlen, iv ? iv[0].iov_len : 0);
+    }
     long r = RET(recvmsg(fd, &mm, flags));
     if (elf_debug())
       fprintf(stderr, "[DBG] nl recvmsg -> %ld\n", r);
