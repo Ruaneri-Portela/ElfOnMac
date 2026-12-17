@@ -4,6 +4,7 @@
 #include "host_compat.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -91,4 +92,48 @@ int eom_guest_msg_flags(int f) {
   if (f & MSG_EOR) l |= 0x80;
   if (f & MSG_WAITALL) l |= 0x100;
   return l;
+}
+
+#define EOM_NS_PER_SECOND UINT64_C(1000000000)
+
+int eom_deadline_from(uint64_t now, const struct timespec *timeout,
+                      uint64_t *deadline) {
+  if (!timeout || !deadline || timeout->tv_sec < 0 ||
+      timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L) {
+    errno = EINVAL;
+    return -1;
+  }
+  uint64_t sec = (uint64_t)timeout->tv_sec;
+  uint64_t ns = (uint64_t)timeout->tv_nsec;
+  if (sec > (UINT64_MAX - ns) / EOM_NS_PER_SECOND) {
+    *deadline = UINT64_MAX;
+    return 0;
+  }
+  ns += sec * EOM_NS_PER_SECOND;
+  *deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+  return 0;
+}
+
+static int monotonic_ns(uint64_t *now) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return -1;
+  return eom_deadline_from(0, &ts, now);
+}
+
+int eom_deadline_start(const struct timespec *timeout, uint64_t *deadline) {
+  uint64_t now;
+  if (monotonic_ns(&now) < 0) return -1;
+  return eom_deadline_from(now, timeout, deadline);
+}
+
+int eom_deadline_remaining(uint64_t deadline, uint64_t *remaining) {
+  uint64_t now;
+  if (monotonic_ns(&now) < 0) return -1;
+  *remaining = deadline > now ? deadline - now : 0;
+  return 0;
+}
+
+int eom_poll_milliseconds(uint64_t ns) {
+  uint64_t ms = ns / UINT64_C(1000000) + (ns % UINT64_C(1000000) != 0);
+  return ms > INT_MAX ? INT_MAX : (int)ms;
 }

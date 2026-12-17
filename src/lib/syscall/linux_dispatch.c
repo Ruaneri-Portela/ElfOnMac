@@ -1687,6 +1687,7 @@ static void sfd_unref(eom_signalfd_t *c) {
   int last = --c->refs <= 0;
   pthread_mutex_unlock(&g_sfd_table);
   if (last) {
+    close(c->wr);
     pthread_mutex_destroy(&c->lock);
     free(c);
   }
@@ -1797,7 +1798,9 @@ long hook_signalfd(int fd, const uint64_t *mask, size_t sigsetsize) {
 }
 long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize,
                     int flags) {
-  if (!mask || sigsetsize != 8) return fail(22);
+  if (!mask) return fail(14);
+  if (sigsetsize != 8 || (flags & ~(0x800 | 0x80000))) return fail(22);
+  if (fd < -1) return fail(9);
   uint64_t m = *mask;
   if (fd >= 0) {
     eom_signalfd_t *c = sfd_get(fd);
@@ -1814,6 +1817,13 @@ long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize,
     close(p[1]);
     return fail(24);
   }
+  if (!(flags & 0x80000) && fcntl(p[0], F_SETFD, 0) < 0) {
+    int saved = errno; close(p[0]); close(p[1]); return fail(to_linux_errno(saved));
+  }
+  if (eom_host_fd_flags(p[0], flags & 0x800 ? O_NONBLOCK : 0) < 0 ||
+      eom_host_fd_flags(p[1], O_NONBLOCK) < 0) {
+    int saved = errno; close(p[0]); close(p[1]); return fail(to_linux_errno(saved));
+  }
   eom_signalfd_t *c = calloc(1, sizeof(*c));
   if (!c) {
     close(p[0]);
@@ -1828,10 +1838,6 @@ long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize,
   g_sfd[p[0]] = c;
   g_sfd_live++;
   pthread_mutex_unlock(&g_sfd_table);
-  if (flags & 0x800)
-    fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
-  if (flags & 0x80000) fcntl(p[0], F_SETFD, FD_CLOEXEC);
-  fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
   return p[0];
 }
 
@@ -3289,119 +3295,110 @@ long hook_memfd_create(const char *name, unsigned flags) {
   unlink(tmpl);
   return fd;
 }
-/* Linux pselect6/ppoll temporarily REPLACE the thread mask for the call
- * and restore it afterwards. Apply that around the host call. */
+/* Translate Linux signal masks; pselect can install the host mask
+ * atomically. poll/kevent fallback uses a temporary pthread mask. */
 typedef struct {
   int active;
   sigset_t old;
 } tmask_t;
 static void tmask_cleanup(tmask_t *t) {
-  if (t->active) sigprocmask(SIG_SETMASK, &t->old, NULL);
+  if (t->active) pthread_sigmask(SIG_SETMASK, &t->old, NULL);
 }
-static void tmask_begin(tmask_t *t, const void *sigmask, size_t sigsetsize) {
-  if (!sigmask || sigsetsize != 8) return;
-  uint32_t bits = linux_sigset_to_mac(sigmask);
-  sigset_t ms;
-  sigemptyset(&ms);
-  for (int s = 1; s <= 32; s++)
-    if (bits & (1U << (s - 1))) sigaddset(&ms, s);
-  if( sigprocmask(SIG_SETMASK, &ms, &t->old) == 0) t->active = 1;
+static int tmask_convert(const void *mask, size_t size, sigset_t *out) {
+  if (!mask) return 0;
+  if (size != 8) { errno = EINVAL; return -1; }
+  uint32_t bits = linux_sigset_to_mac(mask);
+  sigemptyset(out);
+  for (int s = 1; s <= 31; s++)
+    if (bits & (1U << (s - 1))) sigaddset(out, s);
+  return 1;
+}
+static int tmask_begin(tmask_t *t, const void *mask, size_t size) {
+  sigset_t native;
+  int r = tmask_convert(mask, size, &native);
+  if (r <= 0) return r;
+  int err = pthread_sigmask(SIG_SETMASK, &native, &t->old);
+  if (err) { errno = err; return -1; }
+  t->active = 1;
+  return 0;
 }
 
 long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
-                   const struct timespec *timeout, const void *sigmask) {
-  tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
+                    const struct timespec *timeout, const void *sigmask) {
+  if (nfds < 0 || nfds > FD_SETSIZE) return fail(22);
+  sigset_t native, *mask = NULL;
   if (sigmask) {
     struct { const void *ss; size_t ss_len; } pair;
     memcpy(&pair, sigmask, sizeof(pair));
-    tmask_begin(&tm, pair.ss, pair.ss_len);
+    int r = tmask_convert(pair.ss, pair.ss_len, &native);
+    if (r < 0) return RET(-1);
+    if (r) mask = &native;
   }
-  if (!sfd_any())
-    return RET(pselect(nfds, (fd_set *)readfds, (fd_set *)writefds,
-                       (fd_set *)exceptfds, timeout, NULL));
-  fd_set or_, ow_, oe_;
-  int hr = readfds != NULL, hw = writefds != NULL, he = exceptfds != NULL;
-  if (hr) or_ = *(fd_set *)readfds;
-  if (hw) ow_ = *(fd_set *)writefds;
-  if (he) oe_ = *(fd_set *)exceptfds;
   uint64_t deadline = 0;
-  int has = timeout != NULL;
-  if (has) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
-               (uint64_t)timeout->tv_sec * 1000000000ull +
-               (uint64_t)timeout->tv_nsec;
-  }
+  if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
+  /* Linux ELF64 fd sets contain only ceil(nfds/64) 64-bit words.
+   * Use local host sets to avoid touching memory beyond that extent. */
+  size_t bytes = ((size_t)nfds + 63) / 64 * 8;
+  fd_set originals[3], result[3];
+  void *guest[3] = {readfds, writefds, exceptfds};
+  memset(originals, 0, sizeof(originals));
+  for (int i = 0; i < 3; i++)
+    if (guest[i] && bytes) memcpy(&originals[i], guest[i], bytes);
   for (;;) {
-    sfd_prime_all();
-    if (hr) *(fd_set *)readfds = or_;
-    if (hw) *(fd_set *)writefds = ow_;
-    if (he) *(fd_set *)exceptfds = oe_;
-    struct timespec slice = {0, 10000000}, zero = {0, 0}, *tp = &slice;
-    if (has) {
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-      if (n >= deadline) {
-        tp = &zero;
-      } else {
-        uint64_t rem = deadline - n;
-        slice.tv_sec = (time_t)(rem / 1000000000ull);
-        slice.tv_nsec = (long)(rem % 1000000000ull);
-      }
+    int prime = sfd_any();
+    if (prime) sfd_prime_all();
+    uint64_t rem = UINT64_MAX;
+    if (timeout && eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
+    uint64_t ns = prime && rem > 10000000 ? 10000000 : rem;
+    struct timespec slice = {(time_t)(ns / 1000000000ULL),
+                             (long)(ns % 1000000000ULL)};
+    memcpy(result, originals, sizeof(result));
+    long r = RET(pselect(nfds, readfds ? &result[0] : NULL,
+                        writefds ? &result[1] : NULL,
+                        exceptfds ? &result[2] : NULL,
+                        (timeout || prime) ? &slice : NULL, mask));
+    if (r < 0) return r;
+    if (r == 0 && (prime || timeout)) {
+      if (!timeout) continue;
+      if (eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
+      if (rem) continue;
     }
-    long r = RET(pselect(nfds, (fd_set *)readfds, (fd_set *)writefds,
-                         (fd_set *)exceptfds, tp, NULL));
-    if (r != 0) return r;
+    for (int i = 0; i < 3; i++)
+      if (guest[i] && bytes) memcpy(guest[i], &result[i], bytes);
+    return r;
   }
 }
+
 long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                 const void *sigmask, size_t sigsetsize) {
+  uint64_t deadline = 0;
+  if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
   tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
-  tmask_begin(&tm, sigmask, sigsetsize);
-  int ms = timeout ? (int)(timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000)
-                   : -1;
-  long r;
-  if (!sfd_any()) {
-    r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
-  } else {
-    uint64_t deadline = 0;
-    int has = timeout != NULL;
-    if (has) {
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
-                 (uint64_t)timeout->tv_sec * 1000000000ull +
-                 (uint64_t)timeout->tv_nsec;
+  if (tmask_begin(&tm, sigmask, sigsetsize) < 0) return RET(-1);
+  for (;;) {
+    int prime = sfd_any();
+    if (prime) sfd_prime_all();
+    uint64_t rem = UINT64_MAX;
+    if (timeout && eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
+    int ms = timeout ? eom_poll_milliseconds(rem) : -1;
+    if (prime && (ms < 0 || ms > 10)) ms = 10;
+    long r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+    if (r != 0) return r;
+    if (!timeout) {
+      if (prime) continue;
+      return 0;
     }
-    for (;;) {
-      sfd_prime_all();
-      int slice = 10;
-      if (has) {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-        if (n >= deadline) {
-          r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, 0));
-          break;
-        }
-        int rem = (int)((deadline - n) / 1000000);
-        if (rem < slice) slice = rem;
-      }
-      r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, slice));
-      if (r != 0) break;
-    }
+    if (eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
+    if (!rem) return 0;
   }
-  if (elf_debug() && nfds > 0) {
-    struct pollfd *pf = (struct pollfd *)fds;
-    fprintf(stderr, "[DBG] ppoll thr=%p(n=%u,to=%d) -> %ld", (void *)pthread_self(), nfds, ms, r);
-    for (unsigned i = 0; i < nfds && i < 8; i++)
-      fprintf(stderr, " [fd=%d ev=%x rev=%x]", pf[i].fd, pf[i].events,
-              pf[i].revents);
-    fprintf(stderr, "\n");
+}
+long hook_poll(void *fds, unsigned nfds, int timeout) {
+  struct timespec ts = {0, 0};
+  if (timeout >= 0) {
+    ts.tv_sec = timeout / 1000;
+    ts.tv_nsec = (long)(timeout % 1000) * 1000000L;
   }
-  return r;
+  return hook_ppoll(fds, nfds, timeout < 0 ? NULL : &ts, NULL, 0);
 }
 long hook_rt_sigsuspend(const uint64_t *mask, size_t sz) {
   if(sz!=8)return fail(22);
@@ -6033,60 +6030,33 @@ long hook_epoll_ctl(int epfd, int op, int fd, void *event) {
 static long epoll_wait_common(int epfd, void *events, int maxevents,
                              const struct timespec *timeout) {
   if (maxevents <= 0) return fail(22);
+  if (!events) return fail(14);
   char *out = events;
-  struct timespec zero = {0, 0};
   int total = 0;
   uint64_t deadline = 0;
-  int has = timeout != NULL;
-  if (has) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
-               (uint64_t)timeout->tv_sec * 1000000000ull +
-               (uint64_t)timeout->tv_nsec;
-  }
+  if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
   while (total < maxevents) {
     struct kevent kev[64];
     int want = maxevents - total;
     if (want > 64) want = 64;
-    struct timespec slice = {0, 10000000}, *tp;
-    if (sfd_any()) {
-      sfd_prime_all();
-      if (has) {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-        if (n >= deadline) {
-          tp = &zero;
-        } else {
-          uint64_t rem = deadline - n;
-          slice.tv_sec = (time_t)(rem / 1000000000ull);
-          slice.tv_nsec = (long)(rem % 1000000000ull);
-          tp = &slice;
-        }
-      } else {
-        tp = &slice;
-      }
-    } else {
-      tp = total ? &zero : (struct timespec *)timeout;
-    }
-    int n = kevent(epfd, NULL, 0, kev, want, tp);
+    int prime = sfd_any();
+    if (prime) sfd_prime_all();
+    uint64_t rem = UINT64_MAX;
+    if (total) rem = 0;
+    else if (timeout && eom_deadline_remaining(deadline, &rem) < 0)
+      return RET(-1);
+    uint64_t ns = prime && rem > 10000000 ? 10000000 : rem;
+    struct timespec slice = {(time_t)(ns / 1000000000ULL),
+                             (long)(ns % 1000000000ULL)};
+    int n = kevent(epfd, NULL, 0, kev, want,
+                   (total || timeout || prime) ? &slice : NULL);
     if (n < 0) return total ? total : RET(-1);
     if (n == 0) {
-      int more = 0;
-      if (sfd_any()) {
-        if (!has) {
-          more = 1;
-        } else {
-          struct timespec now;
-          clock_gettime(CLOCK_MONOTONIC, &now);
-          more = (uint64_t)now.tv_sec * 1000000000ull +
-                     (uint64_t)now.tv_nsec <
-                 deadline;
-        }
-      }
-      if (more) continue;
-      return total;
+      if (total) return total;
+      if (!timeout) { if (prime) continue; return 0; }
+      if (eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
+      if (rem) continue;
+      return 0;
     }
     for (int i = 0; i < n; i++) {
       uint32_t ev = 0;
@@ -6107,7 +6077,8 @@ static long epoll_wait_common(int epfd, void *events, int maxevents,
 }
 long hook_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
                       const void *sigmask, size_t sigsetsize) {
-  (void)sigmask; (void)sigsetsize;
+  tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
+  if (tmask_begin(&tm, sigmask, sigsetsize) < 0) return RET(-1);
   struct timespec ts;
   const struct timespec *tsp = NULL;
   if (timeout >= 0) {
@@ -6120,7 +6091,8 @@ long hook_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
 long hook_epoll_pwait2(int epfd, void *events, int maxevents,
                        const struct timespec *timeout, const void *sigmask,
                        size_t sigsetsize) {
-  (void)sigmask; (void)sigsetsize;
+  tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
+  if (tmask_begin(&tm, sigmask, sigsetsize) < 0) return RET(-1);
   return epoll_wait_common(epfd, events, maxevents, timeout);
 }
 long hook_write_g(int fd, const void *buf, size_t n) {

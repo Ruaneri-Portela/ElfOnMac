@@ -22,3 +22,12 @@ P1: complete shared futex semantics, native Intel threading and register preserv
 P2: expand VFS/proc/dev, networking ancillary data and poll semantics, graphics, resource accounting and both-architecture app matrix.
 
 No VM, CPU translation or security containment is provided. Run only trusted guests. See ARCHITECTURE.md and COMPATIBILITY.md for existing scope.
+
+## Follow-up: wait and signal descriptor lifecycle
+
+- Use a shared monotonic deadline helper with saturating arithmetic and rounded-up poll milliseconds; reject invalid timespecs.
+- Bound signalfd polling slices to 10 ms, terminate finite pselect waits, and do not block again after collecting epoll events.
+- Copy only the Linux ELF64 fd_set extent into local host sets; reject nfds above FD_SETSIZE. pselect installs translated masks atomically via the host API.
+- Route legacy Intel poll through the shared path; ppoll/epoll mask replacement remains non-atomic on the current fallback and needs native stress tests.
+- Close the hidden signalfd writer on the last reference; validate creation flags and set both pipe endpoints' flags with checked failures.
+- Add portable tests for invalid timespecs, overflow and rounding. Native event-loop and shell regression results are still pending.

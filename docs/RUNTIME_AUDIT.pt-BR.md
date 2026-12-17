@@ -22,3 +22,12 @@ P1: futex compartilhado, threads e registradores Intel, ELF dinâmico TLS/IFUNC/
 P2: ampliar VFS/proc/dev, mensagens auxiliares de rede e poll, gráficos, recursos e matriz de aplicações nas duas arquiteturas.
 
 Não oferece VM, tradução de CPU nem isolamento de segurança. Use apenas guests confiáveis. Consulte ARCHITECTURE.pt-BR.md e COMPATIBILITY.pt-BR.md.
+
+## Continuação: espera por eventos e ciclo de descritores de sinais
+
+- Helper de deadline monotônico com aritmética saturada e arredondamento de poll para cima; timespec inválido é rejeitado.
+- Slices de signalfd limitados a 10 ms, término de pselect com timeout e ausência de nova espera bloqueante após eventos epoll.
+- Cópia somente da extensão Linux ELF64 de fd_set para conjuntos locais; nfds acima de FD_SETSIZE é rejeitado. pselect usa máscara atômica via API nativa.
+- poll Intel legado usa caminho compartilhado; ppoll/epoll ainda possuem substituição de máscara não atômica no fallback e exigem testes nativos.
+- Fechamento do writer interno na última referência signalfd, validação de flags e checagem de erros na configuração dos pipes.
+- Testes portáveis de timespec inválido, overflow e arredondamento. Resultados nativos de event loop e shell continuam pendentes.

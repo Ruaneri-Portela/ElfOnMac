@@ -733,7 +733,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
   case 33: return hook_dup2((int)a0, (int)a1);             /* dup2 */
   case 292: return hook_dup3((int)a0, (int)a1, (int)a2);
   case 16: return hook_ioctl((int)a0, (unsigned long)a1, (unsigned long)a2);
-  case 7: return poll((struct pollfd *)a0, (nfds_t)a1, (int)a2); /* poll */
+  case 7: return hook_poll((void *)(uintptr_t)a0, (unsigned)a1, (int)a2); /* poll */
   case 57:
     if (getenv("EOM_DEBUG_EXEC")) fprintf(stderr, "[EXECDBG] fork\n");
     return hook_fork_safe();                              /* fork */

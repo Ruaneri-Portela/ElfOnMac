@@ -229,6 +229,7 @@ long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev);
 long hook_memfd_create(const char *name, unsigned flags);
 long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
                    const struct timespec *timeout, const void *sigmask);
+long hook_poll(void *fds, unsigned nfds, int timeout);
 long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                 const void *sigmask, size_t sigsetsize);
 long hook_rt_sigsuspend(const uint64_t *mask, size_t sz);
