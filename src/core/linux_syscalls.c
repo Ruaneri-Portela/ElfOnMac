@@ -1306,6 +1306,21 @@ static volatile int g_guard_active;
 long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (elf_debug()) {
+    extern uintptr_t eom_shadow_tp(uint64_t *);
+    uint64_t msr_lr = 0;
+    uintptr_t gt = eom_shadow_tp(&msr_lr);
+    uintptr_t rlo = 0, rhi = 0;
+    int rprot = 0, rsh = 0, ran = 0;
+    int reg = eom_vm_query((void *)gt, &rlo, &rhi, &rprot, &rsh, &ran);
+    {
+      uintptr_t mo = 0;
+      const char *mm = msr_lr ? eom_module_name(msr_lr - 4, &mo) : NULL;
+      fprintf(stderr,
+              "[DBG] guest_tp=%#llx registered=%d [%#llx,%#llx) prot=%d anon=%d last_msr=%s+%#llx\n",
+              (unsigned long long)gt, reg, (unsigned long long)rlo,
+              (unsigned long long)rhi, rprot, ran, mm ? mm : "?",
+              (unsigned long long)mo);
+    }
     uint64_t *fr = cur_save_frame();
     uint64_t lr = fr ? fr[496 / 8] : 0;
     uintptr_t off = 0, aoff = 0;

@@ -1046,9 +1046,26 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain,
 /* TPIDR_EL0 is not stable across Darwin kernel entries. Key the guest
  * shadow by the opaque host thread identity, never by a TLS offset. */
 static struct { uintptr_t id, tp, x18, reserved; } guest_tp_slots[1025];
+uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
+  uintptr_t id;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
+  for (size_t i = 0; i < 1025; i++)
+    if (guest_tp_slots[i].id == id) {
+      if (last_msr_lr)
+        *last_msr_lr = guest_tp_slots[i].reserved;
+      return guest_tp_slots[i].tp;
+    }
+  if (last_msr_lr)
+    *last_msr_lr = 0;
+  return 0;
+}
+
 void arch_register_tp(uintptr_t tp) {
   uintptr_t id;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[TP] register tpidrro=%#llx tp=%#llx\n",
+            (unsigned long long)id, (unsigned long long)tp);
   for (size_t i = 0; i < 1024; i++) {
     uintptr_t empty = 0;
     if (__atomic_compare_exchange_n(&guest_tp_slots[i].id, &empty, id, 0,
@@ -1111,6 +1128,8 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
     0xd503201f, 0xd503201f, 0xd503201f,
     0xf9400be0 | c, 0xa8c203e0 | b<<10 | a,
   };
+  if (!read_tp)
+    words[9] = 0xf81f8000u | b<<5 | 30u; /* stur x30,[slot+24]: LR do MSR */
   uintptr_t dst = (uintptr_t)jit_region + jit_region_used;
   if (fields) {
     uint32_t op = ins;
