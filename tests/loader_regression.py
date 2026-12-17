@@ -42,8 +42,10 @@ def segment(filesz, memsz, vaddr=0x400000, offset=120):
 
 def malformed(executable):
     machine = {"arm64": 183, "x86_64": 62}[platform.machine()]
+    other_machine = 62 if machine == 183 else 183
     cases = {
         "truncated header": (b"\x7fELF", "header"),
+        "wrong architecture": (make_header(other_machine) + segment(1, 1) + b"A", "architecture"),
         "wrong byte order": (make_header(machine, endian=2), "header"),
         "wrong phentsize": (make_header(machine, phentsize=1), "header"),
         "out-of-file phdr": (make_header(machine, phoff=8192), "header"),
