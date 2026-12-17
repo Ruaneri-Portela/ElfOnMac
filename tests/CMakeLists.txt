@@ -53,3 +53,5 @@ if(EOM_PYTHON3)
 endif()
 
 eom_regression(hvf_memory hvf_memory_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/memory.c)
+
+eom_regression(hvf_descriptors hvf_descriptors_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/descriptors.c ${EOM_ROOT}/src/lib/sys/host_compat.c)

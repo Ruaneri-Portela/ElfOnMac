@@ -2,6 +2,9 @@
  * No guest instruction rewriting. Not yet a general Linux ABI backend. */
 #include "runtime.h"
 #include "memory.h"
+#include "descriptors.h"
+#include "elfonmac.h"
+#include <time.h>
 #include "elf.h"
 #include "guest_stack.h"
 #include <Hypervisor/Hypervisor.h>
@@ -32,6 +35,7 @@
 
 struct guest {
     struct hvf_memory memory;
+    struct hvf_descriptors descriptors;
     uint64_t entry, phdr, phnum, sp;
 };
 
@@ -175,21 +179,53 @@ static void setup_tables(struct guest *g)
     boot[2] = 0xd69f03e0; /* eret */
 }
 
-static int64_t guest_write(struct guest *g, uint64_t fd, uint64_t a, uint64_t n)
+static int64_t host_result(int64_t result)
 {
-    if (fd != 1 && fd != 2) return -9; /* EBADF */
-    if (!hvf_access(&g->memory, a, n, HVF_PAGE_R)) return -14; /* EFAULT */
-    if (!n) return 0;
-    ssize_t r = write((int)fd, g->memory.ram + a, (size_t)n);
-    if (r >= 0) return r;
-    switch (errno) {
-    case EINTR: return -4;
-    case EAGAIN: return -11;
-    case EBADF: return -9;
-    case EPIPE: return -32;
-    case ENOSPC: return -28;
-    default: return -5;
-    }
+    return result < 0 ? -to_linux_errno(errno) : result;
+}
+
+static int64_t guest_io(struct guest *g, uint64_t fd, uint64_t a, uint64_t n,
+                        int writing)
+{
+    int host = hvf_fd_get(&g->descriptors, fd);
+    if (host < 0) return host_result(-1);
+    if (!hvf_access(&g->memory, a, n, writing ? HVF_PAGE_R : HVF_PAGE_W))
+        return -14;
+    /* Never form a host pointer from an unchecked zero-length guest address. */
+    unsigned char *p = n ? g->memory.ram + a : g->memory.ram;
+    return host_result(writing ? write(host, p, (size_t)n) : read(host, p, (size_t)n));
+}
+
+static int64_t guest_pipe(struct guest *g, uint64_t a, uint64_t flags)
+{
+    if (!hvf_access(&g->memory, a, 2 * sizeof(int32_t), HVF_PAGE_W)) return -14;
+    int out[2];
+    if (hvf_fd_pipe(&g->descriptors, out, flags)) return host_result(-1);
+    int32_t wire[2] = {out[0], out[1]};
+    memcpy(g->memory.ram + a, wire, sizeof(wire));
+    return 0;
+}
+
+static int64_t guest_clock(struct guest *g, uint64_t id, uint64_t a, int resolution)
+{
+    if (id > 4) return -22;
+    if (a && !hvf_access(&g->memory, a, 16, HVF_PAGE_W)) return -14;
+    if (!a && !resolution) return -14;
+    struct timespec ts;
+    long r = resolution ? hook_clock_getres((int)id, &ts)
+                        : hook_clock_gettime((int)id, &ts);
+    if (r < 0 || !a) return r;
+    int64_t wire[2] = {ts.tv_sec, ts.tv_nsec};
+    memcpy(g->memory.ram + a, wire, sizeof(wire));
+    return 0;
+}
+
+static int64_t guest_random(struct guest *g, uint64_t a, uint64_t n, uint64_t flags)
+{
+    if (flags & ~3ULL) return -22;
+    if (!hvf_access(&g->memory, a, n, HVF_PAGE_W)) return -14;
+    if (n) arc4random_buf(g->memory.ram + a, (size_t)n);
+    return (int64_t)n;
 }
 
 #define CHECK(call) do { hv_return_t status = (call); if (status != HV_SUCCESS) { \
@@ -203,8 +239,9 @@ int eom_hvf_run(int argc, const char **argv)
     if (argc < 1) { fprintf(stderr, "usage: ElfOnMac --backend=hvf ELF [args...]\n"); return 2; }
     struct guest *g = calloc(1, sizeof(*g));
     if (!g) return 1;
+    hvf_fd_init(&g->descriptors);
     g->memory.ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (g->memory.ram == MAP_FAILED) { perror("mmap"); free(g); return 1; }
+    if (g->memory.ram == MAP_FAILED) { perror("mmap"); hvf_fd_destroy(&g->descriptors); free(g); return 1; }
     int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0;
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *info = NULL;
@@ -264,7 +301,16 @@ int eom_hvf_run(int argc, const char **argv)
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X5, &a5));
         int64_t result = -38; /* ENOSYS */
         switch (nr) {
-        case 64: result = guest_write(g, a0, a1, a2); break;
+        case 23: result = host_result(hvf_fd_dup(&g->descriptors, a0)); break;
+        case 24: result = host_result(hvf_fd_dup3(&g->descriptors, a0, a1, a2)); break;
+        case 57: result = host_result(hvf_fd_close(&g->descriptors, a0)); break;
+        case 59: result = guest_pipe(g, a0, a1); break;
+        case 63: result = guest_io(g, a0, a1, a2, 0); break;
+        case 64: result = guest_io(g, a0, a1, a2, 1); break;
+        case 113: result = guest_clock(g, a0, a1, 0); break;
+        case 114: result = guest_clock(g, a0, a1, 1); break;
+        case 124: result = hook_sched_yield(); break;
+        case 278: result = guest_random(g, a0, a1, a2); break;
         case 93: case 94: rc = (int)(a0 & 255); goto cleanup;
         case 172: case 178: result = 1; break; /* single virtual process/thread */
         case 214: result = (int64_t)hvf_brk(&g->memory, a0); break;
@@ -281,6 +327,7 @@ cleanup:
     if (mapped) hv_vm_unmap(0, RAM);
     if (vm) hv_vm_destroy();
     munmap(g->memory.ram, RAM);
+    hvf_fd_destroy(&g->descriptors);
     free(g);
     return rc;
 }
