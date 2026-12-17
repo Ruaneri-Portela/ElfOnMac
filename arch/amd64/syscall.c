@@ -80,9 +80,9 @@ static uint8_t *build_trampoline(uint64_t hook_stack, uint64_t ret,
 static uint64_t trap_sites[MAX_TRAP_SITES];
 static uint8_t *trap_tramps[MAX_TRAP_SITES];
 static int n_trap_sites;
+static uintptr_t g_hw_watch_addr; /* watchpoint de debug (EOM_HW_WATCH) */
 
-static void trap_handler(int sig, siginfo_t *si, void *ctx) {
-  (void)sig;
+static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
   (void)si;
   ucontext_t *uc = (ucontext_t *)ctx;
   x86_thread_state64_t *sc = &uc->uc_mcontext->__ss;
@@ -98,6 +98,18 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
     }
   }
   /* Unknown traps must not become guest syscalls or skip instructions. */
+  if (g_hw_watch_addr) {
+    uintptr_t hoff = 0;
+    const char *hm = eom_module_name((uintptr_t)sc->__rip, &hoff);
+    uint64_t val = 0;
+    memcpy(&val, (void *)g_hw_watch_addr, sizeof(val));
+    fprintf(stderr,
+            "[HW-WATCH] writer rip=%s+%#llx addr=%#llx value=%#llx\n",
+            hm ? hm : "?", (unsigned long long)hoff,
+            (unsigned long long)g_hw_watch_addr, (unsigned long long)val);
+    eom_hw_watch_clear();
+    return;
+  }
   struct sigaction sa={0};
   sa.sa_handler=SIG_DFL;
   sigemptyset(&sa.sa_mask);
@@ -184,6 +196,7 @@ int eom_hw_watch(uintptr_t addr) {
   cnt = x86_DEBUG_STATE64_COUNT;
   int rc = thread_set_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, cnt);
   mach_port_deallocate(mach_task_self(), th);
+  if (rc == KERN_SUCCESS) g_hw_watch_addr = addr & ~7ULL;
   return rc == KERN_SUCCESS ? 0 : -1;
 }
 int eom_hw_watch_clear(void) {
@@ -197,6 +210,7 @@ int eom_hw_watch_clear(void) {
   }
   ds.__dr0 = 0;
   ds.__dr7 &= ~0xF0001ULL;
+  g_hw_watch_addr = 0;
   cnt = x86_DEBUG_STATE64_COUNT;
   int rc = thread_set_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, cnt);
   mach_port_deallocate(mach_task_self(), th);
@@ -416,6 +430,27 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
   pthread_detach(tid);
   pthread_mutex_unlock(&c->gate);
   return guest_tid;
+}
+/* clone3: struct clone_args -> do_clone (mesma trampoline do clone). */
+static long do_clone3(amd64_regs_t *r, uint64_t uargs, uint64_t size) {
+  if (!uargs) return -14; /* EFAULT */
+  if (size < 64) return -22; /* EINVAL */
+  struct {
+    uint64_t flags, pidfd, child_tid, parent_tid, exit_signal;
+    uint64_t stack, stack_size, tls, set_tid, set_tid_size, cgroup;
+  } ca;
+  memset(&ca, 0, sizeof(ca));
+  const void *src = (const void *)(uintptr_t)guest_to_host(uargs);
+  memcpy(&ca, src, size < sizeof(ca) ? (size_t)size : sizeof(ca));
+  long flags = (long)(ca.flags | (ca.exit_signal & 0xff));
+  long stack = ca.stack ? (long)(ca.stack + ca.stack_size) : 0;
+  long ret = do_clone(r, flags, stack, (long)ca.parent_tid,
+                      (long)ca.child_tid, (long)ca.tls);
+  if (ret > 0 && (ca.flags & 0x1000) && ca.pidfd) { /* CLONE_PIDFD */
+    int pfd = eom_pidfd_make((int)ret);
+    if (pfd >= 0) *(int *)(uintptr_t)guest_to_host(ca.pidfd) = pfd;
+  }
+  return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1000,7 +1035,7 @@ case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /
   case 432: /* fsmount */ return hook_syscall_enosys();
   case 433: /* fspick */ return hook_syscall_enosys();
   case 434: return hook_pidfd_open;
-  case 435: /* clone3 */ return hook_syscall_enosys();
+  case 435: return do_clone3(r, (uint64_t)a0, (uint64_t)a1);
   case 436: return hook_close_range;
   case 437: return hook_openat2;
   case 438: return hook_pidfd_getfd;
