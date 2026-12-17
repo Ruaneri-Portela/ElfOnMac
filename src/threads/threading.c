@@ -196,7 +196,22 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     return -22;
   if (base == FUTEX_WAIT || base == FUTEX_WAIT_BITSET) {
     clockid_t clock = CLOCK_MONOTONIC;
-    struct timespec deadline;
+    struct timespec deadline, poll_deadline;
+    int poll_ms = 0;
+    {
+      const char *pm = getenv("EOM_COND_POLL_MS");
+      if (pm && base == FUTEX_WAIT_BITSET && !timeout)
+        poll_ms = atoi(pm);
+    }
+    if (poll_ms > 0) {
+      clock_gettime(CLOCK_MONOTONIC, &poll_deadline);
+      poll_deadline.tv_sec += poll_ms / 1000;
+      poll_deadline.tv_nsec += (long)(poll_ms % 1000) * 1000000L;
+      if (poll_deadline.tv_nsec >= 1000000000L) {
+        poll_deadline.tv_sec++;
+        poll_deadline.tv_nsec -= 1000000000L;
+      }
+    }
     if (timeout) {
       int r = futex_deadline(base, op, timeout, &clock, &deadline);
       if (r)
@@ -259,7 +274,14 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         if (getenv("EOM_FUTEX_DEBUG"))
           fprintf(stderr, "[WF] sleep th=%#lx addr=%p val=%u mask=%#x\n",
                   (unsigned long)pthread_self(), (void *)uaddr, val, mask);
-        int err = wait_on_deadline(&w, clock, timeout ? &deadline : NULL);
+        int err = wait_on_deadline(
+            &w, clock, timeout ? &deadline : poll_ms > 0 ? &poll_deadline : NULL);
+        if (!w.woken && err == ETIMEDOUT && poll_ms > 0) {
+          /* Condvar waits are idempotent loops: report a spurious wakeup so
+           * a lost notification cannot block the guest forever. */
+          r = 0;
+          break;
+        }
         if (getenv("EOM_FUTEX_DEBUG") && !w.woken)
           fprintf(stderr, "[WF] wait th=%#lx addr=%p val=%u mask=%#x err=%d\n",
                   (unsigned long)pthread_self(), (void *)uaddr, val, mask, err);

@@ -905,7 +905,7 @@ void *get_syscall_function(int nr) {
   case 432: /* fsmount */ return hook_syscall_enosys;
   case 433: /* fspick */ return hook_syscall_enosys;
   case 434: return hook_pidfd_open;
-  case 435: /* clone3 */ return hook_syscall_enosys;
+  case 435: return hook_clone3;
   case 436: return hook_close_range;
   case 437: return hook_openat2;
   case 438: return hook_pidfd_getfd;

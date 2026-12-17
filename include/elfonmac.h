@@ -425,6 +425,9 @@ long hook_sched_setattr(int pid, void *attr, unsigned flags);
 long hook_pidfd_open(int pid, unsigned flags);
 long hook_pidfd_send_signal(int pidfd, int sig, void *info, unsigned flags);
 long hook_pidfd_getfd(int pidfd, int targetfd, unsigned flags);
+int eom_pidfd_make(int pid);
+long hook_clone3(void *uargs, size_t size, unsigned long resume_pc,
+                 void *frame);
 long hook_sync_file_range(int fd, long long off, long long nbytes,
                           unsigned flags);
 long hook_remap_file_pages(void *addr, size_t size, int prot, size_t pgoff,

@@ -2831,6 +2831,13 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   int host_sig=lin_to_mac_sig(sig);
   if(sigsetsize!=8 || host_sig<=0 || (act && (sig==9 || sig==19)))return fail(22);
+  if(sig==17 && act && getenv("EOM_IGNORE_SIGCHLD")){
+    /* Diagnostic: does fish still reap children without its SIGCHLD handler? */
+    struct sigaction ign; memset(&ign,0,sizeof(ign)); ign.sa_handler=SIG_IGN;
+    if(sigaction(host_sig,&ign,old?&((struct sigaction){0}):NULL)<0)return RET(-1);
+    if(old){memset(old,0,sizeof(*old));old->handler=(void*)1;}
+    return 0;
+  }
 #if defined(__x86_64__)
   /* SIGTRAP belongs to the JIT's int3 dispatcher. Never replace it with
    * a guest handler. Full guest trap delivery needs explicit chaining. */
@@ -5870,6 +5877,27 @@ static int pidfd_pid(int fd) {
   return fd >= 0 && fd < EOM_PIDFD_MAX && g_pidfd_valid[fd] ? g_pidfd_pid[fd]
                                                            : -1;
 }
+/* Cria um pidfd (kqueue com EVFILT_PROC/NOTE_EXIT) para pid. */
+int eom_pidfd_make(int pid) {
+  int kq = kqueue();
+  if (kq < 0) return -1;
+  if (kq >= EOM_PIDFD_MAX) {
+    close(kq);
+    errno = EMFILE;
+    return -1;
+  }
+  struct kevent ev;
+  EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ENABLE, NOTE_EXIT, 0, 0);
+  if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
+    int e = errno;
+    close(kq);
+    errno = e;
+    return -1;
+  }
+  g_pidfd_pid[kq] = pid;
+  g_pidfd_valid[kq] = 1;
+  return kq;
+}
 long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
@@ -6930,20 +6958,8 @@ long hook_pidfd_open(int pid, unsigned flags) {
   if (flags) return fail(22);
   if (pid <= 0) return fail(22);
   if (kill(pid, 0) < 0 && errno != EPERM) return RET(-1);
-  int kq = kqueue();
-  if (kq < 0) return RET(-1);
-  if (kq >= EOM_PIDFD_MAX) { close(kq); return fail(24); }
-  struct kevent ev;
-  EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ENABLE, NOTE_EXIT, 0, 0);
-  if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
-    int e = errno;
-    close(kq);
-    errno = e;
-    return RET(-1);
-  }
-  g_pidfd_pid[kq] = pid;
-  g_pidfd_valid[kq] = 1;
-  return kq;
+  int pfd = eom_pidfd_make(pid);
+  return pfd < 0 ? RET(-1) : pfd;
 }
 long hook_pidfd_send_signal(int pidfd, int sig, void *info, unsigned flags) {
   (void)info;
@@ -9440,5 +9456,30 @@ long hook_semctl(int semid, int semnum, int cmd, long arg) {
   }
   flock(reg, LOCK_UN);
   close(reg);
+  return r;
+}
+
+/* ---- clone3: traduz struct clone_args para o clone(2) existente ---- */
+long hook_clone3(void *uargs, size_t size, unsigned long resume_pc,
+                 void *frame) {
+  if (!uargs) return fail(14);
+  if (size < 64) return fail(22);
+  struct {
+    uint64_t flags, pidfd, child_tid, parent_tid, exit_signal;
+    uint64_t stack, stack_size, tls, set_tid, set_tid_size, cgroup;
+  } ca;
+  memset(&ca, 0, sizeof(ca));
+  memcpy(&ca, uargs, size < sizeof(ca) ? size : sizeof(ca));
+  unsigned long flags =
+      (unsigned long)ca.flags | (unsigned long)(ca.exit_signal & 0xff);
+  void *stack =
+      ca.stack ? (void *)(uintptr_t)(ca.stack + ca.stack_size) : NULL;
+  long r = hook_clone(flags, stack, (int *)(uintptr_t)ca.parent_tid,
+                      (unsigned long)ca.tls, (int *)(uintptr_t)ca.child_tid, 0,
+                      resume_pc, frame);
+  if (r > 0 && (ca.flags & 0x1000) && ca.pidfd) { /* CLONE_PIDFD */
+    int pfd = eom_pidfd_make((int)r);
+    if (pfd >= 0) *(int *)(uintptr_t)ca.pidfd = pfd;
+  }
   return r;
 }
