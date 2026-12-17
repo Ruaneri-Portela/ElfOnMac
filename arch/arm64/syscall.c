@@ -778,9 +778,9 @@ void *get_syscall_function(int nr) {
   case 16: /* fremovexattr */ return hook_syscall_enosys;
   case 18: /* lookup_dcookie */ return hook_syscall_enosys;
   case 19: /* eventfd2 */ return hook_eventfd2;
-  case 20: /* epoll_create1 */ return hook_syscall_enosys;
-  case 21: /* epoll_ctl */ return hook_syscall_enosys;
-  case 22: /* epoll_pwait */ return hook_syscall_enosys;
+  case 20: /* epoll_create1 */ return hook_epoll_create1;
+  case 21: /* epoll_ctl */ return hook_epoll_ctl;
+  case 22: /* epoll_pwait */ return hook_epoll_pwait;
   case 26: /* inotify_init1 */ return hook_syscall_enosys;
   case 27: /* inotify_add_watch */ return hook_syscall_enosys;
   case 28: /* inotify_rm_watch */ return hook_syscall_enosys;
@@ -910,7 +910,7 @@ void *get_syscall_function(int nr) {
   case 438: /* pidfd_getfd */ return hook_syscall_enosys;
   case 439: /* faccessat2 */ return hook_syscall_enosys;
   case 440: /* process_madvise */ return hook_syscall_enosys;
-  case 441: /* epoll_pwait2 */ return hook_syscall_enosys;
+  case 441: /* epoll_pwait2 */ return hook_epoll_pwait2;
   case 442: /* mount_setattr */ return hook_syscall_enosys;
   case 443: /* quotactl_fd */ return hook_syscall_enosys;
   case 444: /* landlock_create_ruleset */ return hook_syscall_enosys;

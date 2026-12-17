@@ -963,6 +963,7 @@ static int eom_cmp_u64(const void *a, const void *b) {
  * every core (observed machine freezes with load >80). Each loader
  * process arms its own watchdog from the inherited environment. */
 /* Amostra o PC das threads do proprio processo (sem attach externo). */
+#if defined(__aarch64__) || defined(__arm64__)
 static void eom_sample_threads(void) {
   thread_act_array_t threads = NULL;
   mach_msg_type_number_t n = 0;
@@ -1017,6 +1018,9 @@ static void eom_sample_threads(void) {
   mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)threads,
                      n * sizeof(thread_t));
 }
+#else
+static void eom_sample_threads(void) {}
+#endif
 
 static void *eom_progress_thread(void *arg) {
   long secs = (long)(intptr_t)arg;
@@ -1040,6 +1044,7 @@ static void *eom_progress_thread(void *arg) {
  * (the guest runs natively, so its state is a normal thread state). Useful
  * for spinning guests where a debugger's batch commands cannot read regs. */
 static void *eom_spin_dump_thread(void *arg) {
+#if defined(__aarch64__) || defined(__arm64__)
   long secs = (long)(intptr_t)arg;
   struct timespec remaining = {.tv_sec = secs, .tv_nsec = 0};
   while (nanosleep(&remaining, &remaining) < 0 && errno == EINTR) {}
@@ -1076,6 +1081,10 @@ static void *eom_spin_dump_thread(void *arg) {
   mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)ths,
                      (mach_vm_size_t)nth * sizeof(*ths));
   return NULL;
+#else
+  (void)arg;
+  return NULL;
+#endif
 }
 
 static void *eom_watchdog_thread(void *arg) {
@@ -1884,6 +1893,11 @@ int main(int argc, const char **argv) {
         break;
       sym_tab_val = calloc(cnt, sizeof(uint64_t));
       n_sym_tab = cnt;
+      if (getenv("EOM_DEBUG_SYMS"))
+        fprintf(stderr,
+                "[SYMS] cnt=%zu sym_vas=%p obj8=%p obj=%p sz=%p pid=%d\n", cnt,
+                (void *)sym_vas, (void *)obj8_vas, (void *)obj_va,
+                (void *)obj_sz, getpid());
       for (size_t j = 0; j < cnt; j++) {
         Elf64_Sym sym;
         if (pread(fd, &sym, sizeof(sym), sh.sh_offset + j * sizeof(sym)) !=
@@ -1899,6 +1913,14 @@ int main(int argc, const char **argv) {
           if (sym.st_size == 8)
             obj8_vas[n_obj8_vas++] = sym.st_value;
           if (sym.st_size > 8) {
+            if (n_obj >= cnt || (uintptr_t)obj_va < 0x10000 ||
+                (uintptr_t)obj_sz < 0x10000) {
+              fprintf(stderr,
+                      "[SYMS] reject cnt=%zu n_obj=%zu va=%p sz=%p val=%#llx\n",
+                      cnt, n_obj, (void *)obj_va, (void *)obj_sz,
+                      (unsigned long long)sym.st_value);
+              break;
+            }
             obj_va[n_obj] = sym.st_value;
             obj_sz[n_obj] = sym.st_size;
             n_obj++;

@@ -267,6 +267,13 @@ long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off);
 long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off);
 long hook_pipe2(int fds[2], int flags);
 long hook_eventfd2(unsigned int initval, int flags);
+long hook_epoll_create1(int flags);
+long hook_epoll_ctl(int epfd, int op, int fd, void *event);
+long hook_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
+                      const void *sigmask, size_t sigsetsize);
+long hook_epoll_pwait2(int epfd, void *events, int maxevents,
+                       const struct timespec *timeout, const void *sigmask,
+                       size_t sigsetsize);
 long hook_dup(int fd);
 long hook_dup3(int oldfd, int newfd, int flags);
 long hook_dup2(int oldfd, int newfd);
