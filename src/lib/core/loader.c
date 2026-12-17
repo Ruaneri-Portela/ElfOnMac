@@ -3076,16 +3076,17 @@ int eom_main(int argc, const char **argv) {
         }
       }
       free(array_ptr_slots);
-      if (getenv("ELFONMAC_FIXDBG"))
-        fprintf(stderr, "[FIX] narrow tables=%zu skipped=%zu\n",
-                n_narrow_tables / 2, narrow_skipped);
-      free(narrow_tables);
-      narrow_tables = NULL;
-      n_narrow_tables = cap_narrow_tables = 0;
-      free(ref_slots);
-      ref_slots = NULL;
-      n_ref_slots = cap_ref_slots = 0;
     }
+    if (getenv("ELFONMAC_FIXDBG"))
+      fprintf(stderr, "[FIX] narrow tables=%zu skipped=%zu base=%p bias=%#llx\n",
+              n_narrow_tables / 2, narrow_skipped, base,
+              (unsigned long long)bias);
+    free(narrow_tables);
+    narrow_tables = NULL;
+    n_narrow_tables = cap_narrow_tables = 0;
+    free(ref_slots);
+    ref_slots = NULL;
+    n_ref_slots = cap_ref_slots = 0;
   } else if (do_fixup) {
     for (int i = 0; i < eh.e_phnum; i++) {
       Elf64_Phdr ph;
