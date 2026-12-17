@@ -1,6 +1,6 @@
 #include <limits.h>
 /*
- * arch/amd64/syscall.c
+ * src/core/arch/amd64/syscall_hook.c
  *
  * Camada JIT x86-64.  Cada `syscall' (0F 05) do binario Linux e trocada por
  * um salto de 5 bytes para um trampoline gerado em codigo.  O trampoline:
@@ -22,7 +22,7 @@
 #include "guest_limits.h"
 #include "guest_stack.h"
 #include "guest_x86_emit.h"
-#include "elf/libc_stub.h"
+#include "src/bind/libc/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
 #include "opengl.h"

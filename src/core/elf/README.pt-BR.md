@@ -4,9 +4,9 @@
 
 Esta pasta concentra o código relacionado a **abrir binários ELF**, sejam
 executáveis estáticos ou dinâmicos. O loader principal fica em
-`../src/core/main.c`; esta pasta contém as peças de carregamento dinâmico.
+`../loader.c`; esta pasta contém as peças de carregamento dinâmico.
 
-## `dynload.c` / `dynload.h`
+## `dynamic_loader.c` / `dynload.h`
 
 Loader dinâmico mínimo usado para carregar os **módulos shim** do
 ElfOnMac dentro de um convidado:
@@ -22,34 +22,34 @@ ElfOnMac dentro de um convidado:
 - chama `arch_patch_module()` para transformar os `syscall` dos módulos
   em trampolines JIT (os shims usam syscalls do Linux).
 
-### Módulos (`../modules/`)
+### Módulos (`../../bind/`)
 
 | Arquivo | Biblioteca | Função |
 |---|---|---|
-| `modules/x11shim.c` | `libX11.so.6` | Xlib mínima sobre protocolo X11 cru |
-| `modules/glshim.c` | `libGL.so.1` | GL/GLX → módulo OpenGL do host (`src/graphics/opengl.c`) |
+| `src/bind/x11_shim.c` | `libX11.so.6` | Xlib mínima sobre protocolo X11 cru |
+| `src/bind/gl_shim.c` | `libGL.so.1` | GL/GLX → módulo OpenGL do host (`src/bind/graphics/opengl.c`) |
 
-O OpenGL do host fica em `../src/graphics/opengl.c` e usa o OpenGL.framework do macOS
+O OpenGL do host fica em `../../bind/graphics/opengl.c` e usa o OpenGL.framework do macOS
 (contexto CGL) com apresentação via `XPutImage` no XQuartz; veja também o
-rasterizador de software em `../src/graphics/glsw.c`.
+rasterizador de software em `../../bind/graphics/software_renderer.c`.
 
 ## Fluxo
 
 ```
-src/core/main.c  → lê o ELF, mapeia PT_LOAD, aplica o bias
-        → elf/dynload.c carrega libGL.so.1 e libX11.so.6 (DT_NEEDED)
+src/core/loader.c  → lê o ELF, mapeia PT_LOAD, aplica o bias
+        → src/core/elf/dynamic_loader.c carrega libGL.so.1 e libX11.so.6 (DT_NEEDED)
         → o conector resolve símbolos GL/X para os shims
         → a syscall 0x1000 encaminha GL ao módulo OpenGL do host
         → arch_enter() entra no entry point do convidado
 ```
 
-Build dos módulos: `sh modules/build.sh`
+Build dos módulos: `sh src/bind/build.sh`
 (a saída vai para `${ELFONMAC_LIB_PATH:-/tmp/elfonmac_lib}`).
 
 ## Convidados estáticos
 
 Convidados estaticamente linkados (o caso comum hoje — p. ex. os binários
-BusyBox musl) não passam pelo `dynload.c`: `src/core/main.c` mapeia seus segmentos
+BusyBox musl) não passam pelo `dynamic_loader.c`: `src/core/loader.c` mapeia seus segmentos
 `PT_LOAD`, aplica relocações, faz patch dos pontos de syscall via
 `arch_patch_segment()` e entra no convidado. Veja o checklist completo em
 [`../PROCESS_STARTUP.pt-BR.md`](../PROCESS_STARTUP.pt-BR.md).

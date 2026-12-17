@@ -1,5 +1,5 @@
 /*
- * modules/glshim.c — shim OpenGL (libGL.so.1) do ElfOnMac.
+ * src/bind/gl_shim.c — shim OpenGL (libGL.so.1) do ElfOnMac.
  * Cada chamada GL e enviada ao modulo OpenGL do host com os argumentos
  * diretamente nos registradores da syscall (0x1000 + opcode).
  */

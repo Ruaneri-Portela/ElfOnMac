@@ -1,4 +1,4 @@
-#include "elf/libc_stub_pure.h"
+#include "src/bind/libc/libc_stub_pure.h"
 #include <assert.h>
 #include <stdio.h>
 int main(void){

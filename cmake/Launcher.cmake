@@ -1,33 +1,33 @@
 set(COMMON_SOURCES
-  src/core/main.c
-  src/core/os.c
-  src/core/linux_syscalls.c
-  src/fs/linuxfs.c
-  src/threads/threading.c
-  src/core/guest_shared_futex.c
-  src/graphics/opengl.c
-  elf/dynload.c
-  elf/elf_reloc.c
-  src/graphics/glsw.c
-  src/net/nethelper.c
-  src/helpers/dumphelper.c
+  src/core/loader.c
+  src/syscall/host_dispatch.c
+  src/syscall/linux_dispatch.c
+  src/fs/virtual_fs.c
+  src/proc/threading.c
+  src/proc/shared_futex.c
+  src/bind/graphics/opengl.c
+  src/core/elf/dynamic_loader.c
+  src/core/elf/relocation.c
+  src/bind/graphics/software_renderer.c
+  src/net/network_helper.c
+  src/fs/dump_helper.c
   src/net/netlink.c
-  src/helpers/host_compat.c
-  src/fs/guest_paths.c
-  elf/libc_stub.c
-  elf/libc_stub_start.S
-  src/core/guest_vm.c
-  src/core/guest_limits.c
-  src/core/guest_exec.c
-  src/core/guest_process.c
-  src/core/guest_cred.c
-  src/core/guest_cred_wire.c
-  src/core/guest_stack.c
-  src/core/x18_rewrite.c
-  src/core/mach_demand.c
-  src/core/guest_fcntl.c
-  elf/stub_alloc.c
-  elf/libc_stub_link.c
+  src/sys/host_compat.c
+  src/fs/path_resolver.c
+  src/bind/libc/bridge.c
+  src/bind/libc/startup.S
+  src/sys/virtual_memory.c
+  src/sys/resource_limits.c
+  src/proc/exec.c
+  src/proc/process.c
+  src/proc/credentials.c
+  src/proc/credentials_wire.c
+  src/core/stack.c
+  src/core/arch/arm64/x18_rewrite.c
+  src/sys/mach_demand.c
+  src/fs/fcntl_flags.c
+  src/bind/libc/allocator.c
+  src/bind/libc/linker.c
 )
 
 # Keep bundled dylibs beside the executable in build/lib.
@@ -38,13 +38,13 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
-  set(ARCH_SOURCES arch/amd64/syscall.c src/core/guest_x86_emit.c
-                   arch/amd64/libc_jump.s)
+  set(ARCH_SOURCES src/core/arch/amd64/syscall_hook.c src/core/arch/amd64/emitter.c
+                   src/core/arch/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
   enable_language(ASM)
-  set(ARCH_SOURCES arch/arm64/syscall.c arch/arm64/hooks.s
-                   arch/arm64/libc_jump.s)
+  set(ARCH_SOURCES src/core/arch/arm64/syscall_hook.c src/core/arch/arm64/trampoline.s
+                   src/core/arch/arm64/libc_jump.s)
 else()
   message(FATAL_ERROR "Unsupported architecture: ${EOM_ARCH}")
 endif()
@@ -108,7 +108,7 @@ endif()
 target_include_directories(ElfOnMac PRIVATE ${X11_PROTO_INCLUDE_DIR})
 # Expose guest GL headers to host graphics code, but never shadow real X11 headers.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/modules/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
 target_include_directories(ElfOnMac PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
 target_link_libraries(ElfOnMac PRIVATE "-framework OpenGL")
 target_link_libraries(ElfOnMac PRIVATE ${X11_LIBRARY})

@@ -69,7 +69,7 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
   ./build/ElfOnMac --libc-stub ./program.elf
 ```
 
-The runtime probe considers standard library directories, `LD_LIBRARY_PATH` and RPATH/RUNPATH with `$ORIGIN`; unknown tokens and loader-cache-only paths are not fully modeled. Prefer a matching Linux interpreter/libc for broader support. See [ELF internals](../elf/README.md).
+The runtime probe considers standard library directories, `LD_LIBRARY_PATH` and RPATH/RUNPATH with `$ORIGIN`; unknown tokens and loader-cache-only paths are not fully modeled. Prefer a matching Linux interpreter/libc for broader support. See [ELF internals](../src/core/elf/README.md).
 
 ## Chroot isolation
 
@@ -133,4 +133,4 @@ The optional supervisor creates a new process group, samples RSS/CPU and termina
 
 ## Graphics
 
-With XQuartz running, build the experimental x86-64 guest shims with `ZIG=/path/to/zig sh modules/build.sh`. The default shim output is `/tmp/elfonmac_lib`. See [Testing](TESTING.md) for guest scripts and [Compatibility](COMPATIBILITY.md) for limitations.
+With XQuartz running, build the experimental x86-64 guest shims with `ZIG=/path/to/zig sh src/bind/build.sh`. The default shim output is `/tmp/elfonmac_lib`. See [Testing](TESTING.md) for guest scripts and [Compatibility](COMPATIBILITY.md) for limitations.

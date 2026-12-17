@@ -21,4 +21,4 @@ jobs:
       - name: Test
         run: ctest --test-dir build-portable --output-on-failure
       - name: Syntax check the libc fallback linker
-        run: clang -std=gnu11 -Werror=implicit-function-declaration -I. -Iinclude -fsyntax-only elf/libc_stub_link.c
+        run: clang -std=gnu11 -Werror=implicit-function-declaration -I. -Iinclude -fsyntax-only src/bind/libc/linker.c

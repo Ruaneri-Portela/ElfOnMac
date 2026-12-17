@@ -1,7 +1,7 @@
 /* Minimal ELF64 x86-64 loader for the project's trusted shim modules.
  * This is not a general-purpose ld.so or a sandbox. */
 #define _GNU_SOURCE
-#include "dynload.h"
+#include "dynamic_loader.h"
 #include "elf_reloc.h"
 #include "elf.h"
 #include "elfonmac.h"

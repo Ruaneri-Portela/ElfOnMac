@@ -1,5 +1,5 @@
 /*
- * modules/x11shim.c — shim X11 (libX11.so.6) para binarios Linux no ElfOnMac.
+ * src/bind/x11_shim.c — shim X11 (libX11.so.6) para binarios Linux no ElfOnMac.
  * As operacoes X basics sao encaminhadas ao Xlib do host via syscall 0x1001
  * (ver opengl.c :: elf_x11_call), evitando protocolo X11 cru no convidado.
  */

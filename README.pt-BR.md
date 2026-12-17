@@ -68,13 +68,14 @@ A ausência do interpretador Linux ou da libc pode acionar o fallback de libc in
 
 | Caminho | Responsabilidade |
 | --- | --- |
-| `src/core/` | Entrada ELF, tradução de syscalls, execução, credenciais, memória e recursos |
-| `arch/arm64/`, `arch/amd64/` | JIT, registradores e TLS específicos da arquitetura |
-| `include/` | Interfaces C compartilhadas e definições ELF |
-| `elf/` | Linker dinâmico mínimo, RELR/GNU hash e fallback de libc |
-| `src/fs/`, `src/threads/` | Caminhos convidados, filesystem sintético, futex e threads |
-| `src/net/`, `src/graphics/`, `src/helpers/` | Rede, gráficos e suporte ao host |
-| `modules/` | Bibliotecas shim X11/GL do convidado |
+| `src/core/` | Loader ELF, relocação, JIT, trampolins e reescrita ASM |
+| `src/bind/` | Libc substituta, shims X11/GL e bibliotecas de compatibilidade |
+| `src/syscall/` | Tradução de syscalls independente da arquitetura |
+| `src/fs/` | VFS, caminhos, root/bind e descritores |
+| `src/net/` | Rede e netlink |
+| `src/sys/` | Memória, limites e serviços Mach/Darwin |
+| `src/proc/` | Processos, credenciais, threads e futex |
+| `include/` | Interfaces compartilhadas |
 | `cmake/`, `scripts/` | Build do launcher, empacotamento e supervisão |
 | `tests/`, `assets/` | Regressões, fixtures e resultados históricos de sweeps |
 | `docs/` | Documentação técnica bilíngue |
@@ -88,7 +89,7 @@ A ausência do interpretador Linux ou da libc pode acionar o fallback de libc in
 | Entrada ELF e ABI | [Inicialização](docs/PROCESS_STARTUP.pt-BR.md) | [Process startup](docs/PROCESS_STARTUP.md) |
 | Suporte e limitações | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) | [Compatibility](docs/COMPATIBILITY.md) |
 | Testes host e convidados | [Testes](docs/TESTING.pt-BR.md) | [Testing](docs/TESTING.md) |
-| Implementação do linker | [Loader ELF](elf/README.pt-BR.md) | [ELF loader](elf/README.md) |
+| Implementação do linker | [Loader ELF](src/core/elf/README.pt-BR.md) | [ELF loader](src/core/elf/README.md) |
 | Desenvolvimento e contribuição | [Contribuição](CONTRIBUTING.pt-BR.md) | [Contributing](CONTRIBUTING.md) |
 
 [Índice da documentação](docs/README.pt-BR.md) · [Instruções para agentes](AGENTS.md)

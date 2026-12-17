@@ -7809,7 +7809,7 @@ long hook_readahead(int fd, int64_t offset, size_t count) {
 long hook_fdatasync(int fd) { return RET(fsync(fd)); }
 
 /* ------------------- stat translation ------------------- */
-#include "elf/libc_stat_abi.h"
+#include "src/bind/libc/libc_stat_abi.h"
 static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   memset(ls, 0, sizeof(*ls));
   ls->st_dev = (unsigned long)ms->st_dev;

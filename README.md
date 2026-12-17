@@ -15,12 +15,11 @@ Cross-architecture and 32-bit guests are unsupported. See the [compatibility mat
 
 ## Quick start
 
-Install Xcode Command Line Tools, CMake 3.16+ and X11 development dependencies. On Intel, also install Capstone. For Homebrew:
+Install Xcode Command Line Tools, CMake 3.16+ and X11 development dependencies. Install Capstone on both architectures. For Homebrew:
 
 ```sh
 xcode-select --install
 brew install cmake libx11 xorgproto
-# Intel only:
 brew install capstone
 ```
 
@@ -67,13 +66,14 @@ A missing Linux interpreter or libc can trigger the built-in libc fallback. Use 
 
 | Path | Responsibility |
 | --- | --- |
-| `src/core/` | ELF entry, syscall translation, execution, guest credentials, memory and resource accounting |
-| `arch/arm64/`, `arch/amd64/` | Architecture-specific JIT, register and TLS handling |
-| `include/` | Shared C interfaces and ELF definitions |
-| `elf/` | Minimal dynamic linker, RELR/GNU hash and libc fallback |
-| `src/fs/`, `src/threads/` | Guest paths, synthetic filesystem, futex and threading |
-| `src/net/`, `src/graphics/`, `src/helpers/` | Networking, graphics and host support |
-| `modules/` | Guest-side X11/GL shim libraries |
+| `src/core/` | ELF loader, relocations, JIT, trampolines and instruction rewriting |
+| `src/bind/` | Libc fallback, X11/GL shims and compatibility libraries |
+| `src/syscall/` | Architecture-independent syscall translation |
+| `src/fs/` | VFS, paths, root/bind and descriptors |
+| `src/net/` | Networking and netlink |
+| `src/sys/` | Memory, resource limits and Mach/Darwin services |
+| `src/proc/` | Processes, credentials, threads and futex |
+| `include/` | Shared interfaces |
 | `cmake/`, `scripts/` | Launcher build, bundling and supervision |
 | `tests/`, `assets/` | Regression tests, guest fixtures and historical sweep outputs |
 | `docs/` | Bilingual technical documentation |
@@ -87,7 +87,7 @@ A missing Linux interpreter or libc can trigger the built-in libc fallback. Use 
 | ELF entry and ABI | [Process startup](docs/PROCESS_STARTUP.md) | [Inicialização](docs/PROCESS_STARTUP.pt-BR.md) |
 | Support and limitations | [Compatibility](docs/COMPATIBILITY.md) | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) |
 | Host and native guest tests | [Testing](docs/TESTING.md) | [Testes](docs/TESTING.pt-BR.md) |
-| Linker implementation | [ELF loader](elf/README.md) | [Loader ELF](elf/README.pt-BR.md) |
+| Linker implementation | [ELF loader](src/core/elf/README.md) | [Loader ELF](src/core/elf/README.pt-BR.md) |
 | Development and contribution | [Contributing](CONTRIBUTING.md) | [Contribuição](CONTRIBUTING.pt-BR.md) |
 
 [Documentation index](docs/README.md) · [Agent instructions](AGENTS.md)

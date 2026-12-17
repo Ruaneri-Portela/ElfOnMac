@@ -1,6 +1,6 @@
 #include "elf.h"
 #include "elfonmac.h"
-#include "elf/libc_stub.h"
+#include "src/bind/libc/libc_stub.h"
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/arm/thread_status.h>
