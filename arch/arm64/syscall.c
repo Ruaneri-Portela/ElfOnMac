@@ -840,10 +840,10 @@ void *get_syscall_function(int nr) {
   case 191: /* semctl */ return hook_syscall_enosys;
   case 192: /* semtimedop */ return hook_syscall_enosys;
   case 193: /* semop */ return hook_syscall_enosys;
-  case 194: /* shmget */ return hook_syscall_enosys;
-  case 195: /* shmctl */ return hook_syscall_enosys;
-  case 196: /* shmat */ return hook_syscall_enosys;
-  case 197: /* shmdt */ return hook_syscall_enosys;
+  case 194: return hook_shmget;
+  case 195: return hook_shmctl;
+  case 196: return hook_shmat;
+  case 197: return hook_shmdt;
   case 213: /* readahead */ return hook_readahead;
   case 217: /* add_key */ return hook_syscall_enosys;
   case 218: /* request_key */ return hook_syscall_enosys;

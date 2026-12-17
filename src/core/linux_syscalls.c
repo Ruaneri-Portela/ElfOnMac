@@ -2408,6 +2408,20 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     extern uintptr_t eom_shadow_tp(uint64_t *);
 
   }
+  {
+    extern __thread int g_hw_watch_on;
+    extern __thread uintptr_t g_hw_watch_at;
+    extern uintptr_t eom_shadow_tp(uint64_t *);
+    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
+    if (wo && !g_hw_watch_on) {
+      uintptr_t addr =
+          eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
+      if (eom_hw_watch(addr) == 0) {
+        g_hw_watch_on = 1;
+        g_hw_watch_at = addr;
+      }
+    }
+  }
   bridge_depth++;
   /* A corrupt signal frame cannot be interpreted as a ucontext: bail out
    * instead of faulting again inside the bridge. */
@@ -8486,3 +8500,338 @@ long hook_uname(void *buf) {
   return 0;
 }
 
+
+/* ---- IPC SysV: memoria compartilhada (shmget/shmat/shmdt/shmctl) -----
+ * O registro (id, chave, tamanho) fica em <tmp>/sysvipc/shm/idmap e cada
+ * segmento e um arquivo mmap'avel; flock serializa os processos. */
+#define EOM_SHM_MAX 64
+#define EOM_SHM_ATT 64
+typedef struct {
+  int id;
+  uint32_t key;
+  size_t size;
+  uint32_t mode, uid, gid, cpid;
+} eom_shm_t;
+static struct {
+  void *addr;
+  size_t size;
+  int fd, id;
+} g_shmat[EOM_SHM_ATT];
+static pthread_mutex_t g_shmat_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int shm_dir(char *out, size_t n) {
+  const char *tmp = eom_tmp_root();
+  if (!tmp || !*tmp) {
+    errno = ENOENT;
+    return -1;
+  }
+  char base[EOM_PATH_CAP];
+  if (snprintf(base, sizeof(base), "%s/sysvipc", tmp) >= (int)sizeof(base)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  mkdir(base, 0755);
+  if (snprintf(out, n, "%s/shm", base) >= (int)n) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (mkdir(out, 0755) && errno != EEXIST) return -1;
+  return 0;
+}
+static int shm_reg_open(const char *dir) {
+  char p[EOM_PATH_CAP];
+  snprintf(p, sizeof(p), "%s/idmap", dir);
+  return open(p, O_RDWR | O_CREAT, 0600);
+}
+static int shm_reg_load(int fd, eom_shm_t *v, int max) {
+  char b[8192];
+  ssize_t n = pread(fd, b, sizeof(b) - 1, 0);
+  if (n < 0) return -1;
+  b[n] = 0;
+  int count = 0;
+  for (char *p = b; *p && count < max;) {
+    char *e = strchr(p, '\n');
+    if (e) *e = 0;
+    int id, key, mode, uid, gid, cpid;
+    unsigned long long size;
+    if (sscanf(p, "%d %d %llu %d %d %d %d", &id, &key, &size, &mode, &uid,
+               &gid, &cpid) == 7 &&
+        id > 0) {
+      v[count].id = id;
+      v[count].key = (uint32_t)key;
+      v[count].size = (size_t)size;
+      v[count].mode = (uint32_t)mode;
+      v[count].uid = (uint32_t)uid;
+      v[count].gid = (uint32_t)gid;
+      v[count].cpid = (uint32_t)cpid;
+      count++;
+    }
+    if (!e) break;
+    p = e + 1;
+  }
+  return count;
+}
+static int shm_reg_save(int fd, eom_shm_t *v, int count) {
+  char b[8192];
+  size_t k = 0;
+  for (int i = 0; i < count && k < sizeof(b); i++)
+    k += (size_t)snprintf(b + k, sizeof(b) - k, "%d %u %llu %u %u %u %u\n",
+                         v[i].id, v[i].key, (unsigned long long)v[i].size,
+                         v[i].mode, v[i].uid, v[i].gid, v[i].cpid);
+  if (ftruncate(fd, 0) < 0) return -1;
+  return pwrite(fd, b, k, 0) == (ssize_t)k ? 0 : -1;
+}
+static int shm_find(eom_shm_t *v, int count, int id, uint32_t key,
+                    eom_shm_t *out) {
+  for (int i = 0; i < count; i++)
+    if ((id && v[i].id == id) || (!id && key && v[i].key == key)) {
+      *out = v[i];
+      return 1;
+    }
+  return 0;
+}
+static int ipc_next_id(const char *dir) {
+  char p[EOM_PATH_CAP], b[32], o[32];
+  snprintf(p, sizeof(p), "%s/next_id", dir);
+  int fd = open(p, O_RDWR | O_CREAT, 0600);
+  if (fd < 0) return -1;
+  ssize_t n = pread(fd, b, sizeof(b) - 1, 0);
+  int id = 1;
+  if (n > 0) {
+    b[n] = 0;
+    id = atoi(b);
+    if (id < 1) id = 1;
+  }
+  int l = snprintf(o, sizeof(o), "%d\n", id + 1);
+  ftruncate(fd, 0);
+  if (pwrite(fd, o, (size_t)l, 0) != (ssize_t)l) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
+  return id;
+}
+static uint32_t shm_uid(void) {
+  return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getuid();
+}
+static uint32_t shm_gid(void) {
+  return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getgid();
+}
+long hook_shmget(uint32_t key, size_t size, int shmflg) {
+  if (!size) return fail(22);
+  char dir[EOM_PATH_CAP];
+  if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
+  int reg = shm_reg_open(dir);
+  if (reg < 0) return RET(-1);
+  flock(reg, LOCK_EX);
+  eom_shm_t v[EOM_SHM_MAX], e;
+  int count = shm_reg_load(reg, v, EOM_SHM_MAX);
+  int found = key ? shm_find(v, count, 0, key, &e) : 0;
+  if (found) {
+    if ((shmflg & 0x400) || size > e.size) { /* IPC_EXCL / tamanho maior */
+      flock(reg, LOCK_UN);
+      close(reg);
+      return fail((shmflg & 0x400) ? 17 : 22);
+    }
+    flock(reg, LOCK_UN);
+    close(reg);
+    return e.id;
+  }
+  if (key && !(shmflg & 0x200)) { /* sem IPC_CREAT */
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(2); /* ENOENT */
+  }
+  if (count >= EOM_SHM_MAX) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(28); /* ENOSPC */
+  }
+  int id = ipc_next_id(dir);
+  if (id < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return RET(-1);
+  }
+  char seg[EOM_PATH_CAP];
+  snprintf(seg, sizeof(seg), "%s/%d", dir, id);
+  int fd = open(seg, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0 || ftruncate(fd, (off_t)size) < 0) {
+    int er = errno;
+    if (fd >= 0) close(fd);
+    flock(reg, LOCK_UN);
+    close(reg);
+    errno = er;
+    return RET(-1);
+  }
+  close(fd);
+  e.id = id;
+  e.key = key;
+  e.size = size;
+  e.mode = (uint32_t)(shmflg & 0777);
+  e.uid = shm_uid();
+  e.gid = shm_gid();
+  e.cpid = (uint32_t)getpid();
+  v[count++] = e;
+  int sr = shm_reg_save(reg, v, count);
+  flock(reg, LOCK_UN);
+  close(reg);
+  return sr < 0 ? RET(-1) : id;
+}
+long hook_shmat(int shmid, void *shmaddr, int shmflg) {
+  char dir[EOM_PATH_CAP];
+  if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
+  int reg = shm_reg_open(dir);
+  if (reg < 0) return RET(-1);
+  flock(reg, LOCK_SH);
+  eom_shm_t v[EOM_SHM_MAX], e;
+  int count = shm_reg_load(reg, v, EOM_SHM_MAX);
+  int found = shm_find(v, count, shmid, 0, &e);
+  flock(reg, LOCK_UN);
+  close(reg);
+  if (!found) return fail(22);
+  char seg[EOM_PATH_CAP];
+  snprintf(seg, sizeof(seg), "%s/%d", dir, shmid);
+  int fd = open(seg, O_RDWR);
+  if (fd < 0) return RET(-1);
+  int prot = PROT_READ;
+  if (!(shmflg & 0x1000)) prot |= PROT_WRITE; /* SHM_RDONLY */
+  if (shmflg & 0x8000) prot |= PROT_EXEC;     /* SHM_EXEC */
+  void *addr = mmap(shmaddr, e.size, prot, MAP_SHARED, fd, 0);
+  if (addr == MAP_FAILED) {
+    close(fd);
+    return RET(-1);
+  }
+  pthread_mutex_lock(&g_shmat_lock);
+  int slot = -1;
+  for (int i = 0; i < EOM_SHM_ATT; i++)
+    if (!g_shmat[i].addr) {
+      slot = i;
+      break;
+    }
+  if (slot < 0) {
+    pthread_mutex_unlock(&g_shmat_lock);
+    munmap(addr, e.size);
+    close(fd);
+    return fail(12);
+  }
+  g_shmat[slot].addr = addr;
+  g_shmat[slot].size = e.size;
+  g_shmat[slot].fd = fd;
+  g_shmat[slot].id = shmid;
+  pthread_mutex_unlock(&g_shmat_lock);
+  return (long)(intptr_t)addr;
+}
+long hook_shmdt(void *addr) {
+  pthread_mutex_lock(&g_shmat_lock);
+  for (int i = 0; i < EOM_SHM_ATT; i++)
+    if (g_shmat[i].addr == addr) {
+      size_t size = g_shmat[i].size;
+      int fd = g_shmat[i].fd;
+      memset(&g_shmat[i], 0, sizeof(g_shmat[i]));
+      pthread_mutex_unlock(&g_shmat_lock);
+      munmap(addr, size);
+      close(fd);
+      return 0;
+    }
+  pthread_mutex_unlock(&g_shmat_lock);
+  return fail(22);
+}
+/* struct shmid64_ds do Linux: ipc64_perm (48) + campos abaixo. */
+static void shm_fill_ds(unsigned char *b, const eom_shm_t *e, int id,
+                        unsigned long nattch) {
+  memset(b, 0, 112);
+  int32_t key = (int32_t)e->key;
+  memcpy(b + 0, &key, 4);
+  memcpy(b + 4, &e->uid, 4);   /* uid */
+  memcpy(b + 8, &e->gid, 4);   /* gid */
+  memcpy(b + 12, &e->uid, 4);  /* cuid */
+  memcpy(b + 16, &e->gid, 4);  /* cgid */
+  memcpy(b + 20, &e->mode, 4); /* mode */
+  unsigned short seq = (unsigned short)(id & 0xffff);
+  memcpy(b + 24, &seq, 2);
+  uint64_t size = e->size, now = (uint64_t)time(NULL);
+  memcpy(b + 48, &size, 8);
+  memcpy(b + 56, &now, 8);
+  memcpy(b + 64, &now, 8);
+  memcpy(b + 72, &now, 8);
+  int32_t cpid = (int32_t)e->cpid, lpid = 0;
+  memcpy(b + 80, &cpid, 4);
+  memcpy(b + 84, &lpid, 4);
+  uint64_t at = nattch;
+  memcpy(b + 88, &at, 8);
+}
+long hook_shmctl(int shmid, int cmd, void *buf) {
+  char dir[EOM_PATH_CAP];
+  if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
+  int reg = shm_reg_open(dir);
+  if (reg < 0) return RET(-1);
+  flock(reg, LOCK_EX);
+  if (cmd == 14) { /* SHM_INFO nao depende de um segmento */
+    if (!buf) {
+      flock(reg, LOCK_UN);
+      close(reg);
+      return fail(14);
+    }
+    eom_shm_t iv[EOM_SHM_MAX];
+    int ic = shm_reg_load(reg, iv, EOM_SHM_MAX);
+    unsigned char *b = buf;
+    memset(b, 0, 48);
+    memcpy(b + 0, &ic, 4);
+    unsigned long total = 0;
+    for (int i = 0; i < ic; i++) total += iv[i].size;
+    memcpy(b + 8, &total, 8);
+    flock(reg, LOCK_UN);
+    close(reg);
+    return 0;
+  }
+  eom_shm_t v[EOM_SHM_MAX], e;
+  int count = shm_reg_load(reg, v, EOM_SHM_MAX);
+  int pos = -1;
+  for (int i = 0; i < count; i++)
+    if (v[i].id == shmid) {
+      pos = i;
+      e = v[i];
+      break;
+    }
+  if (pos < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(22);
+  }
+  long r = 0;
+  switch (cmd) {
+  case 0: { /* IPC_RMID */
+    char seg[EOM_PATH_CAP];
+    snprintf(seg, sizeof(seg), "%s/%d", dir, shmid);
+    unlink(seg);
+    memmove(&v[pos], &v[pos + 1], (size_t)(count - pos - 1) * sizeof(v[0]));
+    shm_reg_save(reg, v, count - 1);
+    break;
+  }
+  case 1: { /* IPC_SET */
+    const unsigned char *b = buf;
+    if (b) memcpy(&v[pos].mode, b + 20, 4);
+    shm_reg_save(reg, v, count);
+    break;
+  }
+  case 2: /* IPC_STAT */
+  case 13: /* SHM_STAT */
+    if (!buf) {
+      r = fail(14);
+      break;
+    }
+    shm_fill_ds(buf, &e, shmid, 0);
+    if (cmd == 13) r = shmid;
+    break;
+  case 11: /* SHM_LOCK */
+  case 12: /* SHM_UNLOCK */
+    break;
+  default:
+    r = fail(22);
+    break;
+  }
+  flock(reg, LOCK_UN);
+  close(reg);
+  return r;
+}

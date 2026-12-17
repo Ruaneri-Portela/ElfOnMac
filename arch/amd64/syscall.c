@@ -786,13 +786,13 @@ case 204: return hook_sched_getaffinity((int)a0, (size_t)a1, (void *)(uintptr_t)
   /* Linux ABI calls without a safe Darwin equivalent: deliberate ENOSYS. */
 case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 23: return hook_select;
-  case 29: /* shmget */ return hook_syscall_enosys();
-  case 30: /* shmat */ return hook_syscall_enosys();
-  case 31: /* shmctl */ return hook_syscall_enosys();
+  case 29: return hook_shmget;
+  case 30: return hook_shmat;
+  case 31: return hook_shmctl;
   case 64: /* semget */ return hook_syscall_enosys();
   case 65: /* semop */ return hook_syscall_enosys();
   case 66: /* semctl */ return hook_syscall_enosys();
-  case 67: /* shmdt */ return hook_syscall_enosys();
+  case 67: return hook_shmdt;
   case 68: /* msgget */ return hook_syscall_enosys();
   case 69: /* msgsnd */ return hook_syscall_enosys();
   case 70: /* msgrcv */ return hook_syscall_enosys();

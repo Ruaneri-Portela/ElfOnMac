@@ -610,19 +610,15 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       extern __thread int g_hw_watch_on;
       extern __thread uintptr_t g_hw_watch_at;
       static int ss_pending, hits;
+      static uintptr_t last_pc;
+      static int suppressed;
       if (sig == SIGTRAP && g_hw_watch_on) {
-        static uintptr_t last_pc;
-        static int suppressed;
         if (ss_pending) {
           /* The watched store executed with the watchpoint disarmed:
            * re-arm it and drop single step. */
           ss_pending = 0;
           eom_hw_singlestep(0);
           eom_hw_watch(g_hw_watch_at);
-          if (++hits >= 20000) {
-            eom_hw_watch_clear();
-            g_hw_watch_on = 0;
-          }
           return;
         }
 #if defined(__aarch64__) || defined(__arm64__)
@@ -633,17 +629,21 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         uintptr_t woff = 0;
         const char *wmod = eom_module_name(wpc, &woff);
         if (wpc == last_pc) {
-          suppressed++;
-        } else {
-          if (suppressed)
-            fprintf(stderr, "[HW-WATCH]   (previous pc x%d)\n", suppressed);
-          suppressed = 0;
-          last_pc = wpc;
-          fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx val=%#llx\n",
-                  hits, (unsigned long long)wpc, wmod ? wmod : "?",
-                  (unsigned long long)woff,
-                  (unsigned long long)*(volatile uint64_t *)g_hw_watch_at);
+          /* Same instruction again (TLS-init memset loop): let it run
+           * unwatched and re-arm at the next signal. */
+          if (!suppressed++)
+            fprintf(stderr, "[HW-WATCH] repeat at %s+%#llx, disarmed\n",
+                    wmod ? wmod : "?", (unsigned long long)woff);
+          eom_hw_watch_clear();
+          g_hw_watch_on = 0;
+          return;
         }
+        last_pc = wpc;
+        suppressed = 0;
+        fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx val=%#llx\n",
+                hits++, (unsigned long long)wpc, wmod ? wmod : "?",
+                (unsigned long long)woff,
+                (unsigned long long)*(volatile uint64_t *)g_hw_watch_at);
         ss_pending = 1;
         eom_hw_watch_clear();   /* arm the single step without the watchpoint */
         eom_hw_singlestep(1);
@@ -2652,7 +2652,7 @@ int main(int argc, const char **argv) {
                * imagem (.bss/.data: variavel global estatica nao
                * exportada). Inteiros raramente caem nesse intervalo. */
               int data_ptr = 0;
-              if (writable) {
+              {
                 for (size_t k = 0; k < n_nobits && !data_ptr; k++)
                   if (v >= nobits_va[k] && v < nobits_va[k] + nobits_sz[k])
                     data_ptr = 1;
