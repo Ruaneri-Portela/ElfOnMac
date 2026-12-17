@@ -1418,7 +1418,16 @@ static uint8_t *x18_page_near(uintptr_t pc) {
 uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
   if (!pc || !x18)
     return 0;
-  if (!x18_stub_page || x18_stub_used + EOM_X18_STUB_SIZE > x18_stub_len) {
+  int reusable =
+      x18_stub_page && x18_stub_used + EOM_X18_STUB_SIZE <= x18_stub_len &&
+      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
+      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
+  if (!reusable) {
+    /* Do not spend a JIT slot when the PC is outside the branch range:
+     * host code in the dyld shared cache can be far beyond +/-128 MiB. */
+    uintptr_t jit = (uintptr_t)jit_region;
+    if (!jit || pc <= jit - (120ULL << 20) || pc >= jit + (120ULL << 20))
+      return 0;
     uint8_t *page = x18_page_near(pc);
     if (!page)
       return 0;

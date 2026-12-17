@@ -5,6 +5,8 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 typedef struct waiter {
   uint32_t *addr;
@@ -116,7 +118,13 @@ static int wait_on_deadline(waiter_t *w, clockid_t clock,
 
 static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
   int n = 0;
+  if (getenv("EOM_FUTEX_DEBUG"))
+    fprintf(stderr, "[WF] wake addr=%p count=%d mask=%#x\n", (void *)addr,
+            count, mask);
   for (waiter_t *w = waiters; w && n < count; w = w->next) {
+    if (getenv("EOM_FUTEX_DEBUG"))
+      fprintf(stderr, "[WF]   waiter %p addr=%p mask=%#x woken=%d\n",
+              (void *)w, (void *)w->addr, w->mask, w->woken);
     if (!w->woken && w->addr == addr && (w->mask & mask)) {
       w->woken = 1;
       pthread_cond_signal(&w->cond);

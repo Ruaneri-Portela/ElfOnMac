@@ -1227,7 +1227,12 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
             x->operands[1].mem.segment==X86_REG_FS &&
             x->operands[1].mem.base==X86_REG_INVALID &&
             x->operands[1].mem.index==X86_REG_INVALID) {
-          fsout[*nfs].off = (size_t)(va - (uint64_t)seg);
+          size_t foff = (size_t)(va - (uint64_t)seg);
+          int dup = 0;
+          for (size_t d = 0; d < *nfs; d++)
+            if (fsout[d].off == foff) { dup = 1; break; }
+          if (dup) { cs_free(ins, c); continue; }
+          fsout[*nfs].off = foff;
           fsout[*nfs].len = ins[0].size;
           fsout[*nfs].reg = r;
           fsout[*nfs].op = fsop;

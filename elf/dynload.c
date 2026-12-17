@@ -333,10 +333,16 @@ int elf_dyn_load(const char *path) {
     if (mprotect(so.base + p * page, (end - p) * page, prot)) goto done;
     p = end;
   }
+#if defined(__x86_64__)
+  /* Per-image ISA lists: the shim has its own %fs: sites. */
+  arch_reset_isa_lists();
+  eom_auto_instruction_lists(path, so.lo, so.lo + so.size, 0);
+#endif
   for (unsigned i = 0; i < eh.e_phnum; i++)
-    if (ph[i].p_type == PT_LOAD && ph[i].p_memsz && (ph[i].p_flags & PF_X))
+    if (ph[i].p_type == PT_LOAD && ph[i].p_memsz && (ph[i].p_flags & PF_X)) {
       arch_patch_module(image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz),
                         ph[i].p_vaddr, ph[i].p_memsz);
+    }
   /* Drop temporary write permission from executable pages when possible. */
   for (size_t p = 0; p < pages;) {
     size_t end = p + 1;

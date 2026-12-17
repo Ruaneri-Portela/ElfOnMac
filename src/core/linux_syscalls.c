@@ -689,12 +689,15 @@ static void proc_ensure_pids(void) {
     return;
   }
   int count = (int)(got / sizeof(*k));
+  /* No chroot so aparecem os processos da sessao do convidado (pid 1 e o
+   * init virtual mantido pela arvore /proc). */
+  int rooted = g_chroot_dir && *g_chroot_dir;
   for (int i = 0; i < count; i++) {
     int pid = (int)k[i].kp_proc.p_pid;
-    if (pid > 0) /* pid 0 (swapper) nao existe no /proc do Linux */
+    if (pid > 0 && (!rooted || pid == 1 || eom_guest_pid_visible(pid)))
       proc_ensure_pid_dir(pid);
   }
-  /* remove diretorios de pids mortos */
+  /* remove diretorios de pids mortos (ou fora da sessao, no chroot) */
   DIR *d = opendir(g_proc_root);
   if (d) {
     struct dirent *e;
@@ -705,6 +708,8 @@ static void proc_ensure_pids(void) {
       int alive = 0;
       for (int i = 0; i < count; i++)
         if ((int)k[i].kp_proc.p_pid == pid) { alive = 1; break; }
+      if (alive && rooted && pid != 1 && !eom_guest_pid_visible(pid))
+        alive = 0;
       if (!alive && pid != getpid()) {
         char fp[600];
         snprintf(fp, sizeof(fp), "%s/%s", g_proc_root, e->d_name);
@@ -750,7 +755,8 @@ static void proc_refresh(const char *guest_path) {
     pid = getpid();
   else if (isdigit((unsigned char)rest[0]))
     pid = atoi(rest);
-  if (pid > 0)
+  if (pid > 0 && (!(g_chroot_dir && *g_chroot_dir) || pid == 1 ||
+                  eom_guest_pid_visible(pid)))
     proc_ensure_pid_dir(pid);
   /* symlinks magicos nao sao arquivos regulares */
   size_t bl = strlen(pathbuf);
@@ -2323,8 +2329,12 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
     /* Prefer resuming the private context over returning to the sigtramp:
      * the kernel may have rewritten the frame during the handler. */
+#if defined(__aarch64__) || defined(__arm64__)
     if (!eom_guest_resume_ctx(&lu))
       eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
+#else
+    eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
+#endif
     if (getenv("ELFONMAC_DEBUG")) {
       uintptr_t cursp = 0;
       EOM_READ_SP(cursp);
@@ -2491,6 +2501,8 @@ struct linux_stack_t {
   size_t ss_size;
 };
 long hook_sigaltstack(const void *ss, void *old) {
+  if (getenv("EOM_NO_SIGALTSTACK"))
+    return fail(38); /* ENOSYS: forca o convidado a usar a pilha normal */
   stack_t mac_ss, mac_old;
   const struct linux_stack_t *lin = ss;
   if (lin) {
@@ -3240,6 +3252,25 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
   return (socklen_t)n;
 }
 
+/* Caminhos de sockets AF_UNIX precisam ser resolvidos dentro da raiz do
+ * convidado: o bind/connect do screen, por exemplo, usa /root/.screen/...,
+ * que so existe no chroot. Sockets abstratos (sun_path[0] == 0) ficam como
+ * estao. */
+static socklen_t map_unix_sockaddr(struct sockaddr_storage *ss, socklen_t sl) {
+  struct sockaddr_un *u = (struct sockaddr_un *)ss;
+  if (!sl || u->sun_family != AF_UNIX || !u->sun_path[0]) return sl;
+  char mapped[EOM_PATH_CAP];
+  const char *p =
+      map_guest_path_at(-100, u->sun_path, 0, mapped, sizeof(mapped));
+  if (!p) return sl;
+  size_t n = strlen(p);
+  if (n >= sizeof(u->sun_path)) n = sizeof(u->sun_path) - 1;
+  memcpy(u->sun_path, p, n);
+  u->sun_path[n] = 0;
+  u->sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
+  return (socklen_t)u->sun_len;
+}
+
 static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
                                 void *out, long outlen) {
   if (!sa || !out || outlen < 2) return 0;
@@ -3279,6 +3310,7 @@ static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
 long hook_connect(int fd, const void *sa, long salen) {
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  sl = map_unix_sockaddr(&ss, sl);
   long r = RET(connect(fd, (struct sockaddr *)&ss, sl));
   if (elf_debug())
     fprintf(stderr, "[DBG] connect(fd=%d,fam=%d,salen=%ld) -> %ld\n", fd,
@@ -3289,6 +3321,7 @@ long hook_bind(int fd, const void *sa, long salen) {
   if (nl_is_fd(fd)) return 0;
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  sl = map_unix_sockaddr(&ss, sl);
   return RET(bind(fd, (struct sockaddr *)&ss, sl));
 }
 long hook_accept(int fd, void *sa, void *salenp) {
@@ -4558,9 +4591,18 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
       return RET(out);
   case 0x5402: /* TCSETS */
     lin2mac_termios(lt, &mt);
-    out = ioctl(fd, TIOCSETA, &mt);
-      return RET(out);
-  case 0x540B: r = TIOCSETAF; break;
+    return RET(ioctl(fd, TIOCSETA, &mt));
+  case 0x5403: /* TCSETSW */
+    lin2mac_termios(lt, &mt);
+    return RET(ioctl(fd, TIOCSETAW, &mt));
+  case 0x5404: /* TCSETSF: ncurses usa TCSAFLUSH */
+    lin2mac_termios(lt, &mt);
+    return RET(ioctl(fd, TIOCSETAF, &mt));
+  case 0x540B: { /* TCFLSH */
+    int q = (int)arg;
+    int mq = q == 0 ? 1 : q == 1 ? 2 : 3; /* FREAD/FWRITE */
+    return RET(ioctl(fd, TIOCFLUSH, &mq));
+  }
   case 0x540F: r = TIOCGPGRP; break; /* TCGETPGRP */
   case 0x8913: r = SIOCGIFFLAGS; break;  /* SIOCGIFFLAGS */
   case 0x8915: r = SIOCGIFADDR; break;   /* SIOCGIFADDR */
@@ -4708,6 +4750,12 @@ long hook_lseek(int fd, long offset, int whence) {
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   char mapped[EOM_PATH_CAP];
   if (!path) return fail(14);
+  /* Estes caminhos sao devices (nao symlinks) do ponto de vista do
+   * convidado: readlink deve dar EINVAL, senao o realpath do screen
+   * desiste ao tentar resolver /dev/pts/N. */
+  if (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx") ||
+      !strcmp(path, "/dev/tty") || !strncmp(path, "/dev/pts/", 9))
+    return fail(22);
   /* /proc/self/fd/N: o ttyname compara o stat do alvo com fstat(fd).
    * Para ptys devolvemos /dev/pts/N, que o resto dos hooks resolve. */
   const char *fdp = NULL;
@@ -5512,6 +5560,15 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
           if (iph.p_type != PT_LOAD || !(iph.p_flags & PF_X))
             continue;
           if ((iph.p_offset & ~0xfffULL) == (uint64_t)off) {
+#if defined(__x86_64__)
+            /* Per-image ISA lists: this library has its own %fs: sites. */
+            char modpath[4096];
+            if (fcntl(fd, F_GETPATH, modpath) == 0) {
+              arch_reset_isa_lists();
+              eom_auto_instruction_lists(modpath, iph.p_vaddr & ~0xfffULL,
+                                         (iph.p_vaddr & ~0xfffULL) + len, 0);
+            }
+#endif
             arch_patch_module(r, iph.p_vaddr & ~0xfffULL, len);
             /* Sandbox the x18 rewrite to libraries too: Darwin restores the
              * platform x18 on exception returns and libraries mapped by the

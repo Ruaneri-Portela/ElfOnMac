@@ -13,6 +13,7 @@
 /* Raiz do chroot emulado (definida em linux_syscalls.c): quando presente,
  * /proc/mounts e /proc/partitions mostram so o que o convidado enxerga. */
 extern const char *g_chroot_dir;
+extern int eom_guest_pid_visible(int pid);
 
 #include <errno.h>
 #include <ctype.h>
@@ -421,8 +422,12 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       snprintf(full, cap, "%s", names);
       free(names);
       for (int i = 0; k && i < count; i++) {
+        int pid = (int)k[i].kp_proc.p_pid;
+        /* No chroot so aparecem os processos da sessao do convidado. */
+        if (g_chroot_dir && *g_chroot_dir && !eom_guest_pid_visible(pid))
+          continue;
         char line[32];
-        snprintf(line, sizeof(line), "%d\n", (int)k[i].kp_proc.p_pid);
+        snprintf(line, sizeof(line), "%d\n", pid);
         strlcat(full, line, cap);
       }
       free(k);

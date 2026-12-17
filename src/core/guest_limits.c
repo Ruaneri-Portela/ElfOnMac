@@ -158,6 +158,11 @@ void eom_guest_reaped(pid_t pid){
   if(tracked&&session)
     __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);
 }
+int eom_guest_pid_visible(pid_t pid){
+  if(!session)return 1;
+  if(pid==getpid())return 1;
+  return guest_pid_allowed(pid);
+}
 int eom_guest_kill(pid_t pid,int sig){
   int dbg = getenv("ELFONMAC_DEBUG") != NULL;
   if(pid<=0)return fail(EPERM); /* no host process-group or broadcast signals */

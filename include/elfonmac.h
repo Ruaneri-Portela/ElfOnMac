@@ -38,6 +38,9 @@ int arch_is_exec_addr(uint64_t vaddr);
 void arch_add_imm_addr(uint64_t vaddr);
 void arch_add_fs_addr(uint64_t vaddr);
 void arch_reset_isa_lists(void);
+/* Popula as listas de instrucoes %fs:/immediatos a partir do objdump. */
+void eom_auto_instruction_lists(const char *path, uint64_t vmin,
+                                uint64_t vmax, int collect_imm);
 uint64_t guest_to_host(uint64_t a);
 int64_t guest_bias(void);
 void arch_image_range(uint64_t *lo, uint64_t *hi);

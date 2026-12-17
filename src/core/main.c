@@ -113,6 +113,14 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)uc->uc_mcontext->__ss.__r14,
             (unsigned long long)uc->uc_mcontext->__ss.__r15,
             (unsigned long long)uc->uc_mcontext->__ss.__rflags);
+  {
+    uintptr_t moff = 0;
+    const char *mn =
+        eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__rip, &moff);
+    if (mn)
+      fprintf(stderr, "[CRASH] rip in %s+%#llx\n", mn,
+              (unsigned long long)moff);
+  }
 #elif defined(__aarch64__) || defined(__arm64__)
   {
     uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
@@ -650,8 +658,8 @@ static void install_crash_handler(void) {
 /* One disassembly pass for both x86-64 fixup lists. No shell interpolation
  * or shared /tmp cache: neither guest names nor other users can inject
  * patch addresses through those paths. */
-static void auto_instruction_lists(const char *path, uint64_t vmin,
-                                   uint64_t vmax, int collect_imm) {
+void eom_auto_instruction_lists(const char *path, uint64_t vmin,
+                                uint64_t vmax, int collect_imm) {
   int fds[2];
   if (pipe(fds) != 0)
     return;
@@ -1783,7 +1791,7 @@ int main(int argc, const char **argv) {
     /* The interpreter is a separate image: rescan it so `%fs:` sites in
      * the guest loader are patched too (the main image was patched above). */
     arch_reset_isa_lists();
-    auto_instruction_lists(ipath, ilo, ilo + ispan, 0);
+    eom_auto_instruction_lists(ipath, ilo, ilo + ispan, 0);
 #endif
     /* Compat: o resolver de simbolos da musl mantem o nome em x18, mas o
      * Darwin reserva x18 (o kernel o zera na entrega de sinais). Troca os
@@ -2473,27 +2481,29 @@ int main(int argc, const char **argv) {
     while (environ && environ[ne]) ne++;
     g_guest_envp = (const char **)environ;
     g_guest_envc = ne;
-    /* The guest sees only the chroot's file system: a host TMPDIR would be
-     * an unmapped path (dpkg then fails to create its temp dir). */
-    if (g_chroot_dir && g_chroot_dir[0]) {
+    /* TMPDIR do host aponta para fora da visao do convidado (chroot) ou para
+     * um /tmp compartilhado; /tmp do convidado e sempre o diretorio gerado.
+     * HOME em /Users/<user> vira /home/<user> dentro do chroot. */
+    {
       const char *tmpdir = getenv("TMPDIR");
-      int outside = 1;
-      if (tmpdir && !strncmp(tmpdir, g_chroot_dir, strlen(g_chroot_dir)))
-        outside = 0;
-      extern int eom_path_map(const char *, const char *, int, const char *,
-                              int, char *, size_t);
-      char mapped[EOM_PATH_CAP];
-      if (tmpdir && outside &&
-          eom_path_map(g_chroot_dir, NULL, -100, tmpdir, 1, mapped,
-                       sizeof(mapped)) == 0)
-        outside = 0;
-      if (tmpdir && outside) {
+      const char *home = getenv("HOME");
+      int fix_tmp = tmpdir && strcmp(tmpdir, "/tmp") != 0;
+      int fix_home = 0;
+      static char fixed_home[EOM_PATH_CAP];
+      if (g_chroot_dir && g_chroot_dir[0] && home &&
+          !strncmp(home, "/Users", 6) && (!home[6] || home[6] == '/')) {
+        snprintf(fixed_home, sizeof(fixed_home), "HOME=/home%s", home + 6);
+        fix_home = 1;
+      }
+      if (fix_tmp || fix_home) {
         static const char fixed_tmp[] = "TMPDIR=/tmp";
         static const char *patched_env[4096];
         int np = 0;
         for (int i = 0; i < ne && np < 4095; i++) {
-          if (!strncmp(environ[i], "TMPDIR=", 7))
+          if (fix_tmp && !strncmp(environ[i], "TMPDIR=", 7))
             patched_env[np++] = fixed_tmp;
+          else if (fix_home && !strncmp(environ[i], "HOME=", 5))
+            patched_env[np++] = fixed_home;
           else
             patched_env[np++] = environ[i];
         }
@@ -2658,8 +2668,8 @@ int main(int argc, const char **argv) {
   arch_reset_isa_lists();
   {
     const char *list_path = getenv("ELFONMAC_IMM_ADDRS");
-    auto_instruction_lists(elf_path, vmin, vmax,
-                           !list_path && eh.e_type == ET_EXEC);
+    eom_auto_instruction_lists(elf_path, vmin, vmax,
+                               !list_path && eh.e_type == ET_EXEC);
     if (list_path) {
       FILE *f = fopen(list_path, "r");
       if (!f)

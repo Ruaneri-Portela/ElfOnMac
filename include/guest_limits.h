@@ -10,4 +10,7 @@ void eom_thread_refund(void);
 pid_t eom_guest_fork(void);
 void eom_guest_reaped(pid_t pid);
 int eom_guest_kill(pid_t pid,int sig);
+/* 1 se o pid pertence a arvore de processos desta sessao; sem sessao
+ * (execucao nativa isolada) qualquer pid e visivel. */
+int eom_guest_pid_visible(pid_t pid);
 #endif
