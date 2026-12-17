@@ -4476,6 +4476,13 @@ long hook_recvmsg(int fd, void *msg, int flags) {
     /* libnetlink dimensiona o buffer com recvmsg(MSG_PEEK|MSG_TRUNC, iov=0).
      * O Darwin devolve 0 nesse caso; informamos o que esta pendente. */
     if ((flags & 0x22) == 0x22 && iovtot == 0) return (long)nl_pending(fd);
+    /* The synthetic netlink peer can never send more after the generated
+     * reply: a blocking recvmsg would sleep forever. Bound the wait and
+     * report EAGAIN, like a non-blocking socket (same rule as recvfrom). */
+    if (!(flags & 0x40)) { /* !MSG_DONTWAIT */
+      struct pollfd wp = {fd, POLLIN, 0};
+      if (poll(&wp, 1, 50) <= 0) return fail(11);
+    }
     long r = RET(recvmsg(fd, &mm, flags));
     if (r > 0 && !(flags & 2)) nl_consumed(fd, (size_t)r);
     if (elf_debug())
@@ -10078,7 +10085,9 @@ static void rseq_abort_pc(void *uctx) {
   /* No arm64 os enderecos do convidado sao os do host. */
   struct eom_rseq_cs *c = (struct eom_rseq_cs *)(uintptr_t)cs;
   uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
-  if (c->version != 0) return;
+  if (c->version != 0 || c->flags != 0 ||
+      c->start_ip + c->post_commit_offset < c->start_ip)
+    return;
   if (pc < c->start_ip || pc - c->start_ip >= c->post_commit_offset) return;
   r->rseq_cs = 0;
   uc->uc_mcontext->__ss.__pc = (uintptr_t)c->abort_ip;
@@ -10090,7 +10099,9 @@ static void rseq_abort_pc(void *uctx) {
   uint64_t start = c->start_ip + (uint64_t)bias;
   uint64_t abort_ip = c->abort_ip + (uint64_t)bias;
   uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__rip;
-  if (c->version != 0) return;
+  if (c->version != 0 || c->flags != 0 ||
+      c->start_ip + c->post_commit_offset < c->start_ip)
+    return;
   if (pc < start || pc - start >= c->post_commit_offset) return;
   r->rseq_cs = 0;
   uc->uc_mcontext->__ss.__rip = (uintptr_t)abort_ip;
@@ -10199,6 +10210,8 @@ struct eom_uring_params {
   } cq_off;
 };
 
+static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s,
+                           int64_t res);
 static int uring_op_supported(unsigned op) {
   switch (op) {
   case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 8: case 9:
@@ -10420,8 +10433,6 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     uring_post_cqe(t, &tmp, (int64_t)s->len);
     return 0;
   }
-  case 45: /* SOCKET */
-    return hook_socket((int)s->fd, (int)s->off, (int)s->len);
   case 4: /* READ_FIXED */ {
     if (s->buf_index >= u->n_bufs) return -22;
     struct iovec *b = &u->reg_bufs[s->buf_index];
@@ -10895,10 +10906,42 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     return fail(3); /* ESRCH: sem frame de registradores nesta metade */
 #endif
   }
-  case 0x4204: case 0x4205: { /* GETREGSET/SETREGSET (NT_PRSTATUS) */
+  case 0x4204: case 0x4205: { /* GETREGSET/SETREGSET */
     if (!data) return fail(14);
     struct iovec *iov = data;
-    if (!iov->iov_base || iov->iov_len < 27 * 8) return fail(22);
+    if (!iov->iov_base) return fail(14);
+    if ((int)addr == 2) { /* NT_PRFPREG: fpsimd do aarch64 */
+#if defined(__aarch64__) || defined(__arm64__)
+      if (iov->iov_len < 520) return fail(22);
+      uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
+      if (!sa) return fail(3);
+      unsigned char *fp = iov->iov_base;
+      if (request == 0x4204) {
+        memcpy(fp, sa, 128);                      /* q0-q7  @0 */
+        memcpy(fp + 128, (char *)sa + 768, 384);  /* q8-q31 @768 */
+        uint64_t fpsr = 0, fpcr = 0;
+        __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr));
+        __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+        memcpy(fp + 512, &fpsr, 4);
+        memcpy(fp + 516, &fpcr, 4);
+      } else {
+        memcpy(sa, fp, 128);
+        memcpy((char *)sa + 768, fp + 128, 384);
+        uint32_t fpsr = 0, fpcr = 0;
+        memcpy(&fpsr, fp + 512, 4);
+        memcpy(&fpcr, fp + 516, 4);
+        __asm__ volatile("msr fpsr, %0" ::"r"((uint64_t)fpsr));
+        __asm__ volatile("msr fpcr, %0" ::"r"((uint64_t)fpcr));
+      }
+      iov->iov_len = 520;
+      return 0;
+#else
+      (void)resume_pc; (void)frame;
+      return fail(3);
+#endif
+    }
+    if ((int)addr != 1) return fail(22); /* so NT_PRSTATUS/NT_PRFPREG */
+    if (iov->iov_len < 27 * 8) return fail(22);
     return hook_ptrace(request == 0x4204 ? 12 : 13, pid, NULL, iov->iov_base,
                        0, 0, resume_pc, frame);
   }
@@ -11331,12 +11374,29 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           reg[0] = (uint64_t)(int64_t)rc;
           break;
         }
-        case 4: { /* probe_read(dst, size, src) */
+        case 4:   /* probe_read */
+        case 112: /* probe_read_user */
+        case 113: { /* probe_read_kernel */
           void *dp = (void *)(uintptr_t)reg[1];
           size_t n = (size_t)reg[2];
           const void *sp = (const void *)(uintptr_t)reg[3];
           if (dp && sp && n) memcpy(dp, sp, n);
           reg[0] = 0;
+          break;
+        }
+        case 114: /* probe_read_user_str */
+        case 115: { /* probe_read_kernel_str */
+          char *dp = (char *)(uintptr_t)reg[1];
+          size_t n = (size_t)reg[2];
+          const char *sp = (const char *)(uintptr_t)reg[3];
+          if (!dp || !sp || !n) {
+            reg[0] = (uint64_t)(int64_t)-14;
+            break;
+          }
+          size_t l = strnlen(sp, n - 1);
+          memcpy(dp, sp, l);
+          dp[l] = 0;
+          reg[0] = l + 1;
           break;
         }
         case 5: { /* ktime_get_ns */
@@ -11423,6 +11483,43 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
   }
   *status = -22;
   return -1;
+}
+
+/* Verificador minimo de PROG_LOAD: registradores validos, saltos dentro do
+ * programa, LD_IMM64 com segunda metade, r10 somente leitura, divisao por
+ * zero imediata e EXIT final. Tipos/pilha ficam para o interpretador. */
+static int bpf_verify(const struct eom_bpf_insn *ins, uint32_t cnt) {
+  if (!cnt) return -22;
+  for (uint32_t pc = 0; pc < cnt; pc++) {
+    const struct eom_bpf_insn *in = &ins[pc];
+    int dst = in->dst_src & 0xf, src = in->dst_src >> 4;
+    uint8_t cls = in->code & 0x07;
+    if (dst > 10 || src > 10) return -22;
+    if (cls == 0x00) { /* LD */
+      if (in->code == 0x18) {
+        if (pc + 1 >= cnt || ins[pc + 1].code != 0) return -22;
+        pc++;
+      } else if ((in->code & 0xe0) != 0x20 && (in->code & 0xe0) != 0x40) {
+        return -22;
+      }
+      continue;
+    }
+    if (cls == 0x05 || cls == 0x06) { /* JMP/JMP32 */
+      uint8_t jop = in->code & 0xf0;
+      if (jop == 0x90) continue; /* EXIT (pode haver mais de um) */
+      if (jop == 0x80) continue; /* CALL */
+      long tgt = (long)pc + 1 + in->off;
+      if (tgt < 0 || tgt >= (long)cnt) return -22;
+      continue;
+    }
+    /* r10 e somente leitura, exceto como base de ST/STX. */
+    if (dst == 10 && cls != 0x02 && cls != 0x03) return -22;
+    if ((cls == 0x07 || cls == 0x04) && (in->code & 0x08) == 0 &&
+        ((in->code & 0xf0) == 0x30 || (in->code & 0xf0) == 0x90) &&
+        in->imm == 0)
+      return -22; /* divisao/modulo por zero imediato */
+  }
+  return ins[cnt - 1].code == 0x95 ? 0 : -22; /* ultima instrucao EXIT */
 }
 
 long hook_bpf(int cmd, void *attr, unsigned int size) {
@@ -11525,6 +11622,8 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     uint64_t insns = bpf_attr_u64(attr, 8), lic = bpf_attr_u64(attr, 16);
     if (!insns || !lic) return fail(14);
     if (!cnt || cnt > EOM_BPF_INSNS) return fail(22);
+    if (bpf_verify((const struct eom_bpf_insn *)(uintptr_t)insns, cnt) < 0)
+      return fail(22);
     eom_bpf_prog_t *p = calloc(1, sizeof(*p));
     if (!p) return fail(12);
     p->type = type;
