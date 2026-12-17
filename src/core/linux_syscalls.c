@@ -50,6 +50,7 @@
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/event.h>
+#include <sys/xattr.h>
 #include <sys/times.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -969,6 +970,9 @@ int to_linux_errno(int e) {
   case ECANCELED: return 125;
   case EBADMSG: return 74;
   case ENODATA: return 61;
+#if defined(ENOATTR) && ENOATTR != ENODATA
+  case ENOATTR: return 61; /* atributo ausente: Linux usa ENODATA */
+#endif
   case ENOSR: return 63;
   case ENOSTR: return 60;
   case ETIME: return 62;
@@ -1338,6 +1342,7 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
             fprintf(stderr, "[DBG]   self candidate slot %#x = %#llx\n",
                     k * 8, (unsigned long long)v);
         }
+        int armed = 0;
         {
           static int scanned;
           if (!scanned) {
@@ -1349,7 +1354,26 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
             for (size_t h = 0; h < nh; h++)
               fprintf(stderr, " %#llx", (unsigned long long)hits[h]);
             fprintf(stderr, "\n");
+            if (nh && getenv("EOM_GUARD_SEM")) {
+              size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+              uintptr_t page = hits[0] & ~(uintptr_t)(pg - 1);
+              if (mprotect((void *)page, pg, PROT_READ) == 0) {
+                g_guard_page = page;
+                g_guard_active = 1;
+                armed = 1;
+                fprintf(stderr, "[GUARD] armed dynamically at %#llx\n",
+                        (unsigned long long)hits[0]);
+              } else {
+                fprintf(stderr, "[GUARD] mprotect failed page=%#llx errno=%d\n",
+                        (unsigned long long)page, errno);
+              }
+            }
           }
+        }
+        if (armed) {
+          /* Let the guest continue instead of sleeping on the broken wait so
+           * the guarded page can catch the next writer. */
+          return fail(22);
         }
         uint64_t x22 = fr[432 / 8], x23 = fr[440 / 8];
         g_sem_field_addr = (uintptr_t)x22 + 8;
@@ -2135,7 +2159,11 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       (uintptr_t)info->si_addr < g_guard_page + 0x8000) {
     size_t pg = (size_t)sysconf(_SC_PAGESIZE);
     ucontext_t *guc = (ucontext_t *)uctx;
+#if defined(__aarch64__) || defined(__arm64__)
     uintptr_t gpc = guc ? (uintptr_t)guc->uc_mcontext->__ss.__pc : 0;
+#else
+    uintptr_t gpc = guc ? (uintptr_t)guc->uc_mcontext->__ss.__rip : 0;
+#endif
     uintptr_t goff = 0;
     const char *gmod = gpc ? eom_module_name(gpc, &goff) : NULL;
     fprintf(stderr,
@@ -2144,7 +2172,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
             (unsigned long long)goff,
             (unsigned long long)(uintptr_t)info->si_addr,
             (unsigned long long)((uintptr_t)info->si_addr - g_guard_page));
-    mprotect((void *)g_guard_page, 2 * pg, PROT_READ | PROT_WRITE);
+    mprotect((void *)g_guard_page, (size_t)sysconf(_SC_PAGESIZE), PROT_READ | PROT_WRITE);
     g_guard_active = 0;
     return;
   }
@@ -2497,7 +2525,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     eom_futex_interrupt();
     if (g_guard_active) {
       size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-      mprotect((void *)g_guard_page, 2 * pg, PROT_READ | PROT_WRITE);
+      mprotect((void *)g_guard_page, (size_t)sysconf(_SC_PAGESIZE), PROT_READ | PROT_WRITE);
       g_guard_active = 0;
     }
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
@@ -5334,6 +5362,207 @@ long hook_pkey_alloc(unsigned flags, unsigned long init_val) {
   return 1; /* chave ficticia; pkey_free aceita qualquer valor */
 }
 long hook_pkey_free(int pkey) { (void)pkey; return 0; }
+
+/* ---- xattr: ABI Linux -> API Darwin ---------------------------------- */
+enum { XA_SET, XA_GET, XA_LIST, XA_REMOVE };
+static long xattr_do(int op, int fd, const char *path, const char *name,
+                     void *value, size_t size, int flags, int nofollow) {
+  int mflags = nofollow ? XATTR_NOFOLLOW : 0;
+  char mapped[EOM_PATH_CAP];
+  const char *hp = path;
+  if (fd < 0) {
+    if (!path) return fail(14);
+    hp = map_guest_path_at(-100, path, !nofollow, mapped, sizeof(mapped));
+    if (!hp) return RET(-1);
+  }
+  switch (op) {
+  case XA_SET:
+    if (flags & 1) mflags |= XATTR_CREATE;   /* XATTR_CREATE */
+    if (flags & 2) mflags |= XATTR_REPLACE;  /* XATTR_REPLACE */
+    if (fd >= 0) return RET(fsetxattr(fd, name, value, size, 0, mflags));
+    return RET(setxattr(hp, name, value, size, 0, mflags));
+  case XA_GET:
+    if (fd >= 0) return RET(fgetxattr(fd, name, value, size, 0, mflags));
+    return RET(getxattr(hp, name, value, size, 0, mflags));
+  case XA_LIST:
+    if (fd >= 0) return RET(flistxattr(fd, value, size, mflags));
+    return RET(listxattr(hp, value, size, mflags));
+  default:
+    if (fd >= 0) return RET(fremovexattr(fd, name, mflags));
+    return RET(removexattr(hp, name, mflags));
+  }
+}
+long hook_setxattr(const char *path, const char *name, const void *value,
+                   size_t size, int flags) {
+  return xattr_do(XA_SET, -1, path, name, (void *)value, size, flags, 0);
+}
+long hook_lsetxattr(const char *path, const char *name, const void *value,
+                    size_t size, int flags) {
+  return xattr_do(XA_SET, -1, path, name, (void *)value, size, flags, 1);
+}
+long hook_fsetxattr(int fd, const char *name, const void *value, size_t size,
+                    int flags) {
+  return xattr_do(XA_SET, fd, NULL, name, (void *)value, size, flags, 0);
+}
+long hook_getxattr(const char *path, const char *name, void *value,
+                   size_t size) {
+  return xattr_do(XA_GET, -1, path, name, value, size, 0, 0);
+}
+long hook_lgetxattr(const char *path, const char *name, void *value,
+                    size_t size) {
+  return xattr_do(XA_GET, -1, path, name, value, size, 0, 1);
+}
+long hook_fgetxattr(int fd, const char *name, void *value, size_t size) {
+  return xattr_do(XA_GET, fd, NULL, name, value, size, 0, 0);
+}
+long hook_listxattr(const char *path, char *list, size_t size) {
+  return xattr_do(XA_LIST, -1, path, NULL, list, size, 0, 0);
+}
+long hook_llistxattr(const char *path, char *list, size_t size) {
+  return xattr_do(XA_LIST, -1, path, NULL, list, size, 0, 1);
+}
+long hook_flistxattr(int fd, char *list, size_t size) {
+  return xattr_do(XA_LIST, fd, NULL, NULL, list, size, 0, 0);
+}
+long hook_removexattr(const char *path, const char *name) {
+  return xattr_do(XA_REMOVE, -1, path, name, NULL, 0, 0, 0);
+}
+long hook_lremovexattr(const char *path, const char *name) {
+  return xattr_do(XA_REMOVE, -1, path, name, NULL, 0, 0, 1);
+}
+long hook_fremovexattr(int fd, const char *name) {
+  return xattr_do(XA_REMOVE, fd, NULL, name, NULL, 0, 0, 0);
+}
+
+/* ---- splice/vmsplice: copia entre fds (pipes inclusos) ---------------- */
+long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out,
+                 size_t len, unsigned flags) {
+  (void)flags;
+  if (len > (1u << 20)) len = 1u << 20;
+  char *b = malloc(len ? len : 1);
+  if (!b) return fail(12);
+  ssize_t r = off_in ? pread(fd_in, b, len, (off_t)*off_in)
+                    : read(fd_in, b, len);
+  if (r <= 0) {
+    free(b);
+    return r == 0 ? 0 : RET(-1);
+  }
+  ssize_t w = off_out ? pwrite(fd_out, b, (size_t)r, (off_t)*off_out)
+                     : write(fd_out, b, (size_t)r);
+  if (w > 0) {
+    if (off_in) *off_in += r;
+    if (off_out) *off_out += w;
+  }
+  free(b);
+  return w < 0 ? RET(-1) : (long)w;
+}
+long hook_vmsplice(int fd, const void *iov, unsigned long nr, unsigned flags) {
+  (void)flags;
+  return RET(writev(fd, (const struct iovec *)iov, (int)nr));
+}
+
+/* ---- seccomp: sem sandbox equivalente, aceita o filtro como no-op ---- */
+long hook_seccomp(unsigned op, unsigned flags, const void *args) {
+  (void)flags;
+  switch (op) {
+  case 0: /* SECCOMP_SET_MODE_STRICT */
+  case 1: /* SECCOMP_SET_MODE_FILTER */
+    return 0;
+  case 2: /* SECCOMP_GET_ACTION_AVAIL */
+    return 0;
+  case 3: /* SECCOMP_GET_NOTIF_SIZES */
+    if (args) {
+      unsigned short *s = (unsigned short *)args;
+      s[0] = 80; /* seccomp_notif */
+      s[1] = 32; /* seccomp_notif_resp */
+      s[2] = 64; /* seccomp_data */
+    }
+    return 0;
+  }
+  return fail(22);
+}
+
+/* ---- waitid: siginfo_t do Linux preenchido via waitpid ---------------- */
+typedef struct {
+  int si_signo, si_errno, si_code, __pad0;
+  int si_pid;
+  unsigned si_uid;
+  int si_status, __pad1;
+  long si_utime, si_stime;
+  char __rest[128 - 48];
+} linux_siginfo_t;
+long hook_waitid(int idtype, int id, void *infop, int options) {
+  if (!infop) return fail(14);
+  linux_siginfo_t *si = (linux_siginfo_t *)infop;
+  memset(si, 0, sizeof(*si));
+  int pid;
+  switch (idtype) {
+  case 0: pid = -1; break;  /* P_ALL */
+  case 1: pid = id; break;   /* P_PID */
+  case 2: pid = -id; break;  /* P_PGID */
+  default: return fail(22);
+  }
+  int wopt = 0;
+  if (options & 1) wopt |= WNOHANG;      /* WNOHANG */
+  if (options & 2) wopt |= WUNTRACED;    /* WSTOPPED */
+  int status = 0;
+  pid_t r = waitpid(pid, &status, wopt);
+  if (r < 0) return RET(-1);
+  if (r == 0) return 0;
+  si->si_signo = 17; /* SIGCHLD */
+  if (WIFEXITED(status)) { si->si_code = 1; si->si_status = WEXITSTATUS(status); }
+  else if (WIFSIGNALED(status)) {
+    si->si_code = WCOREDUMP(status) ? 3 : 2;
+    si->si_status = WTERMSIG(status);
+  } else if (WIFSTOPPED(status)) {
+    si->si_code = 5;
+    si->si_status = WSTOPSIG(status);
+  }
+#ifdef WIFCONTINUED
+  else if (WIFCONTINUED(status)) { si->si_code = 6; }
+#endif
+  si->si_pid = (int)r;
+  si->si_uid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
+  return 0;
+}
+
+/* ---- execveat -------------------------------------------------------- */
+long hook_execveat(int dirfd, const char *path, const char **argv,
+                   const char **envp, int flags) {
+  if (!path) return fail(14);
+  char host[EOM_PATH_CAP], guest[EOM_PATH_CAP];
+  if (!*path) {
+    if (!(flags & 0x1000)) return fail(2); /* AT_EMPTY_PATH */
+    if (fcntl(dirfd, F_GETPATH, host) < 0) return RET(-1);
+    if (eom_path_reverse(g_chroot_dir, g_proc_root, host, guest, sizeof(guest)))
+      return fail(2);
+    return hook_execve(guest, argv, envp);
+  }
+  if (dirfd == -100)
+    return hook_execve(path, argv, envp);
+  if (fcntl(dirfd, F_GETPATH, host) < 0) return RET(-1);
+  if (eom_path_reverse(g_chroot_dir, g_proc_root, host, guest, sizeof(guest)))
+    return fail(2);
+  char full[EOM_PATH_CAP];
+  if (snprintf(full, sizeof(full), "%s/%s", guest, path) >=
+      (int)sizeof(full))
+    return fail(36);
+  return hook_execve(full, argv, envp);
+}
+
+typedef struct {
+  uint64_t flags, mode, resolve;
+} linux_open_how_t;
+long hook_openat2(int dirfd, const char *path, const void *how, size_t size) {
+  if (!path) return fail(14);
+  if (!how || size < sizeof(linux_open_how_t)) return fail(22);
+  const linux_open_how_t *h = how;
+  /* RESOLVE_* nao tem equivalente: o mapeamento de caminhos ja resolve
+   * symlinks no namespace do convidado. */
+  return hook_openat(dirfd, path, (int)h->flags, (int)h->mode);
+}
+long hook_eperm(void) { return fail(1); }
+long hook_noop(void) { return 0; }
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   char mapped[EOM_PATH_CAP];
   linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));

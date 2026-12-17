@@ -89,6 +89,8 @@ static int xlate_mmap_flags(int f) {
 /* ------------------------------------------------------------------ */
 ssize_t os_read(long fd, long buf, long len) {
   if (fd == eom_session_fd()) return -9;
+  if (nl_is_fd((int)fd))
+    return (ssize_t)hook_read_g((int)fd, (void *)buf, (size_t)len);
   if (fd >= LFS_FD_BASE)
     return lfs_read((int)fd, (void *)buf, (size_t)len);
   ssize_t r = read((int)fd, (void *)buf, (size_t)len);
@@ -97,6 +99,8 @@ ssize_t os_read(long fd, long buf, long len) {
 
 ssize_t os_write(long fd, long buf, long len) {
   if (fd == eom_session_fd()) return -9;
+  if (nl_is_fd((int)fd))
+    return (ssize_t)hook_write_g((int)fd, (const void *)buf, (size_t)len);
   if (fd == 2 && len == 4 && !memcmp((const void *)buf, "sh: ", 4))
     return len; /* prefixo do aviso de job control (omitido) */
   /* O ash avisa que nao tem job control porque o ElfOnMac nao e lider

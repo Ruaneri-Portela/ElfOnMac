@@ -376,12 +376,17 @@ long hook_flistxattr(int fd, char *list, size_t size);
 long hook_removexattr(const char *path, const char *name);
 long hook_lremovexattr(const char *path, const char *name);
 long hook_fremovexattr(int fd, const char *name);
-long hook_splice(int fd_in, long *off_in, int fd_out, long *off_out,
+long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out,
                  size_t len, unsigned flags);
 long hook_vmsplice(int fd, const void *iov, unsigned long nr,
                    unsigned flags);
 long hook_seccomp(unsigned op, unsigned flags, const void *args);
 long hook_waitid(int idtype, int id, void *infop, int options);
+long hook_execveat(int dirfd, const char *path, const char **argv,
+                   const char **envp, int flags);
+long hook_openat2(int dirfd, const char *path, const void *how, size_t size);
+long hook_eperm(void);
+long hook_noop(void);
 long hook_fsync(int fd);
 long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);
