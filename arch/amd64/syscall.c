@@ -201,8 +201,6 @@ static uint64_t fs_addrs[MAX_FS_ADDRS];
 static int n_fs_addrs;
 
 void arch_add_fs_addr(uint64_t vaddr) {
-  if (getenv("ELFONMAC_DEBUG") && vaddr == 0x12ecb6)
-    fprintf(stderr, "[ISA-ADD] %#llx\n", (unsigned long long)vaddr);
   if (n_fs_addrs < MAX_FS_ADDRS)
     fs_addrs[n_fs_addrs++] = vaddr;
 }
@@ -408,6 +406,10 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   long a0 = (long)r->rdi, a1 = (long)r->rsi, a2 = (long)r->rdx;
   long a3 = (long)r->r10, a4 = (long)r->r8, a5 = (long)r->r9;
   long nr = (long)r->rax;
+  if (getenv("EOM_TRACE_SYSCALL"))
+    fprintf(stderr, "[SYSCALL] nr=%ld a0=%#lx a1=%#lx a2=%#lx rip=%#llx\n",
+            nr, (unsigned long)a0, (unsigned long)a1, (unsigned long)a2,
+            (unsigned long long)r->rip);
   eom_libc_fn libc = eom_libc_hook(nr);
   if (libc) return libc(a0,a1,a2,a3,a4,a5);
   if (getenv("ELFONMAC_ALLDBG"))
@@ -770,10 +772,6 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 274: return hook_get_robust_list((int)a0, (void **)a1,
                                          (size_t *)a2);
   case 158: /* ARCH_SET_FS */
-    if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[ARCH_PRCTL] cmd=%#llx arg=%#llx guest_fs=%#llx\n",
-              (unsigned long long)a0, (unsigned long long)a1,
-              (unsigned long long)guest_fs_base);
     if (a0 == 0x1002) {
       guest_fs_base = guest_to_host((uint64_t)a1);
       return 0;
@@ -1215,9 +1213,6 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
     /* 3) TLS (%fs:...): enderecos exatos do objdump (ver main.c). */
     for (int i = 0; i < n_fs_addrs && nfs && fsout && *nfs < fsmax; i++) {
       uint64_t va = fs_addrs[i] + (uint64_t)img_bias;
-      if (getenv("ELFONMAC_DEBUG") && fs_addrs[i] == 0x12ecb6)
-        fprintf(stderr, "[FS-IDX] i=%d n=%d va=%#llx seg=%p size=%#zx\n", i,
-                n_fs_addrs, (unsigned long long)va, seg, size);
       if (va < (uint64_t)seg || va + 16 > (uint64_t)seg + size)
         continue;
       cs_insn *ins = NULL;
@@ -1236,22 +1231,10 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         default: break;
         }
       if (!c || !ins || fsop < 0 || !ins[0].detail) {
-        if (getenv("ELFONMAC_DEBUG"))
-          fprintf(stderr, "[FS-REJ] va=%#llx c=%zu id=%d\n",
-                  (unsigned long long)va, c, c && ins ? ins[0].id : -1);
         if (c) cs_free(ins, c);
         continue;
       }
       cs_x86 *x = &ins[0].detail->x86;
-      if (getenv("ELFONMAC_DEBUG") && fs_addrs[i] == 0x12ecb6)
-        fprintf(stderr,
-                "[FS-OPS] size=%u opc=%d t0=%d t1=%d r=%d sz0=%d sz1=%d "
-                "seg=%d base=%d idx=%d inc=%d\n",
-                ins[0].size, x->op_count, x->operands[0].type,
-                x->operands[1].type, reg_index(h, x->operands[0].reg),
-                x->operands[0].size, x->operands[1].size,
-                x->operands[1].mem.segment, x->operands[1].mem.base,
-                x->operands[1].mem.index, (int)has_incoming_branch(va));
       if (x->op_count == 2 && x->operands[0].type == X86_OP_REG &&
           x->operands[1].type == X86_OP_MEM) {
         int r = reg_index(h, x->operands[0].reg);
@@ -1264,12 +1247,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           int dup = 0;
           for (size_t d = 0; d < *nfs; d++)
             if (fsout[d].off == foff) { dup = 1; break; }
-          if (dup) {
-            if (getenv("ELFONMAC_DEBUG"))
-              fprintf(stderr, "[FS-DUP] va=%#llx\n", (unsigned long long)(va));
-            cs_free(ins, c);
-            continue;
-          }
+          if (dup) { cs_free(ins, c); continue; }
           fsout[*nfs].off = foff;
           fsout[*nfs].len = ins[0].size;
           fsout[*nfs].reg = r;
@@ -1333,9 +1311,6 @@ static uint64_t read_guest_fs(amd64_regs_t *r,uint64_t displacement){
             (unsigned long long)displacement);
   uint64_t value;
   memcpy(&value,(void *)(uintptr_t)(guest_fs_base+displacement),sizeof(value));
-  if (getenv("ELFONMAC_DEBUG") && displacement == 0x28)
-    fprintf(stderr, "[FS-MOV] base=%#llx val=%#llx\n",
-            (unsigned long long)guest_fs_base, (unsigned long long)value);
   return value;
 }
 static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret){
@@ -1369,11 +1344,6 @@ static uint64_t apply_guest_fs_arith(amd64_regs_t *r, uint64_t ctx) {
   case 7: __asm__ volatile("subq $0x80, %%rsp\n\ttestq %1, %0\n\tpushfq\n\tpopq %1\n\taddq $0x80, %%rsp" : "+r"(a), "+r"(v) : : "cc"); fl = v; res = *d; break;
   }
   r->rflags = fl;
-  if (getenv("ELFONMAC_DEBUG") && disp == 0x28)
-    fprintf(stderr, "[FS-ARITH] op=%d base=%#llx val=%#llx a=%#llx res=%#llx fl=%#llx\n",
-            op, (unsigned long long)guest_fs_base, (unsigned long long)v,
-            (unsigned long long)a, (unsigned long long)res,
-            (unsigned long long)fl);
   return res;
 }
 
@@ -1539,9 +1509,6 @@ void arch_patch_segment(void *seg, size_t size) {
   static uint64_t sites[16384];
   size_t nsites =
       collect_code_info(seg, size, sites, 16384, fsimms, 8192, &nfs);
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[JIT-DBG] seg=%p size=%#zx bias=%lld fs_addrs=%d nfs=%zu\n",
-            seg, size, (long long)img_bias, n_fs_addrs, nfs);
   size_t hooks_here = 0, traps_here = 0;
   for (size_t i = 0; i < nsites; i++) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);

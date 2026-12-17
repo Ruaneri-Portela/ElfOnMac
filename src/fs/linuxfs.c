@@ -98,6 +98,23 @@ int lfs_iface_allowed(const char *name) {
   }
   return !(g_chroot_dir && *g_chroot_dir);
 }
+
+const char *lfs_net_spec(void) {
+  static char spec[LFS_MAX_NET * (IFNAMSIZ + 1)];
+  if (g_net_mode == 1)
+    return "all";
+  if (g_net_mode != 2)
+    return NULL;
+  if (!g_net_allow_count)
+    return "none";
+  spec[0] = 0;
+  for (int i = 0; i < g_net_allow_count; i++) {
+    if (i)
+      strlcat(spec, ",", sizeof(spec));
+    strlcat(spec, g_net_allow[i], sizeof(spec));
+  }
+  return spec;
+}
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/user.h>
@@ -314,47 +331,56 @@ static int ifstat_get(const char *name, ifstat_t *st) {
     return -1;
   }
   int found = -1;
-  for (size_t off = 0; off + sizeof(struct if_msghdr) <= need;) {
+  for (size_t off = 0; off + 4 <= need;) {
     struct if_msghdr *m = (struct if_msghdr *)(buf + off);
-    if (m->ifm_msglen < sizeof(*m) || off + m->ifm_msglen > need)
+    size_t mlen = m->ifm_msglen;
+    if (mlen < 4 || off + mlen > need)
       break;
-    char iname[IFNAMSIZ] = {0};
-    if_indextoname(m->ifm_index, iname);
-    if (!strcmp(iname, name)) {
-      st->flags = m->ifm_flags;
+    int type = m->ifm_type;
+    if (mlen >= sizeof(struct if_msghdr) &&
+        (type == RTM_IFINFO
+#if defined(RTM_IFINFO2)
+         || type == RTM_IFINFO2
+#endif
+         )) {
+      char iname[IFNAMSIZ] = {0};
+      if_indextoname(m->ifm_index, iname);
+      if (!strcmp(iname, name)) {
+        st->flags = m->ifm_flags;
 #if defined(NET_RT_IFLIST2) && defined(RTM_IFINFO2)
-      if (m->ifm_type == RTM_IFINFO2) {
-        struct if_msghdr2 *m2 = (struct if_msghdr2 *)m;
-        st->ibytes = m2->ifm_data.ifi_ibytes;
-        st->ipackets = m2->ifm_data.ifi_ipackets;
-        st->ierrors = m2->ifm_data.ifi_ierrors;
-        st->iqdrops = m2->ifm_data.ifi_iqdrops;
-        st->imcasts = m2->ifm_data.ifi_imcasts;
-        st->obytes = m2->ifm_data.ifi_obytes;
-        st->opackets = m2->ifm_data.ifi_opackets;
-        st->oerrors = m2->ifm_data.ifi_oerrors;
-        st->collisions = m2->ifm_data.ifi_collisions;
-        st->omcasts = m2->ifm_data.ifi_omcasts;
-        st->mtu = m2->ifm_data.ifi_mtu;
+        if (type == RTM_IFINFO2) {
+          struct if_msghdr2 *m2 = (struct if_msghdr2 *)m;
+          st->ibytes = m2->ifm_data.ifi_ibytes;
+          st->ipackets = m2->ifm_data.ifi_ipackets;
+          st->ierrors = m2->ifm_data.ifi_ierrors;
+          st->iqdrops = m2->ifm_data.ifi_iqdrops;
+          st->imcasts = m2->ifm_data.ifi_imcasts;
+          st->obytes = m2->ifm_data.ifi_obytes;
+          st->opackets = m2->ifm_data.ifi_opackets;
+          st->oerrors = m2->ifm_data.ifi_oerrors;
+          st->collisions = m2->ifm_data.ifi_collisions;
+          st->omcasts = m2->ifm_data.ifi_omcasts;
+          st->mtu = m2->ifm_data.ifi_mtu;
+          found = 0;
+          break;
+        }
+#endif
+        st->ibytes = m->ifm_data.ifi_ibytes;
+        st->ipackets = m->ifm_data.ifi_ipackets;
+        st->ierrors = m->ifm_data.ifi_ierrors;
+        st->iqdrops = m->ifm_data.ifi_iqdrops;
+        st->imcasts = m->ifm_data.ifi_imcasts;
+        st->obytes = m->ifm_data.ifi_obytes;
+        st->opackets = m->ifm_data.ifi_opackets;
+        st->oerrors = m->ifm_data.ifi_oerrors;
+        st->collisions = m->ifm_data.ifi_collisions;
+        st->omcasts = m->ifm_data.ifi_omcasts;
+        st->mtu = m->ifm_data.ifi_mtu;
         found = 0;
         break;
       }
-#endif
-      st->ibytes = m->ifm_data.ifi_ibytes;
-      st->ipackets = m->ifm_data.ifi_ipackets;
-      st->ierrors = m->ifm_data.ifi_ierrors;
-      st->iqdrops = m->ifm_data.ifi_iqdrops;
-      st->imcasts = m->ifm_data.ifi_imcasts;
-      st->obytes = m->ifm_data.ifi_obytes;
-      st->opackets = m->ifm_data.ifi_opackets;
-      st->oerrors = m->ifm_data.ifi_oerrors;
-      st->collisions = m->ifm_data.ifi_collisions;
-      st->omcasts = m->ifm_data.ifi_omcasts;
-      st->mtu = m->ifm_data.ifi_mtu;
-      found = 0;
-      break;
     }
-    off += m->ifm_msglen;
+    off += mlen;
   }
   free(buf);
   return found;

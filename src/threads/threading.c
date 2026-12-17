@@ -12,9 +12,13 @@ typedef struct waiter {
   uint32_t *addr;
   uint32_t mask;
   int woken;
+  int interrupted;
   pthread_cond_t cond;
   struct waiter *next;
 } waiter_t;
+/* Innermost futex wait of this thread: a signal handler running nested on
+ * the same thread marks it interrupted, like a Linux futex returns EINTR. */
+static __thread waiter_t *current_waiter;
 
 /* A single queue lock also makes cross-address requeue atomic. The condition
  * belongs to the waiter, not to a hash bucket shared by unrelated addresses. */
@@ -116,6 +120,24 @@ static int wait_on_deadline(waiter_t *w, clockid_t clock,
 #endif
 }
 
+void eom_futex_interrupt(void) {
+  /* Runs on the waiter's own thread, nested in its signal handler, so the
+   * interrupted code cannot run concurrently with us: the flag needs no
+   * lock. Only the condvar signal needs queue_lock, and if it is held we
+   * interrupted elf_futex itself - its loop re-checks the flag before
+   * sleeping. */
+  waiter_t *w = current_waiter;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[INT] interrupt waiter=%p\n", (void *)w);
+  if (!w)
+    return;
+  w->interrupted = 1;
+  if (pthread_mutex_trylock(&queue_lock) == 0) {
+    pthread_cond_signal(&w->cond);
+    pthread_mutex_unlock(&queue_lock);
+  }
+}
+
 static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
   int n = 0;
   if (getenv("EOM_FUTEX_DEBUG"))
@@ -173,8 +195,13 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     } else {
       w.next = waiters;
       waiters = &w;
+      current_waiter = &w;
       int rechecked = 0;
       while (!w.woken) {
+        if (w.interrupted) {
+          r = -4; /* EINTR */
+          break;
+        }
         /* A reentrant signal handler may have consumed the wake between
          * our value check and this sleep; the kernel's wait is atomic
          * against that, so re-check the word once before blocking. */
@@ -186,11 +213,16 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
           }
         }
         int err = wait_on_deadline(&w, clock, timeout ? &deadline : NULL);
+        if (w.interrupted && !w.woken) {
+          r = -4; /* EINTR: a signal handler ran during the wait */
+          break;
+        }
         if (!w.woken && err) {
           r = err == ETIMEDOUT ? -110 : -22;
           break;
         }
       }
+      current_waiter = NULL;
       waiter_t **p = &waiters;
       while (*p != &w)
         p = &(*p)->next;

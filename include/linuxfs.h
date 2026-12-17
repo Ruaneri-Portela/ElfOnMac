@@ -40,6 +40,8 @@ void lfs_ifaddrs_warm(void);
  * chroot nao expoe interface nenhuma e o modo host expoe todas. */
 void lfs_net_config(const char *spec);
 int lfs_iface_allowed(const char *name);
+/* Especificacao canonica para reentrada do loader via execve (NULL = padrao). */
+const char *lfs_net_spec(void);
 
 /* Retorna um fd virtual, -1 se o caminho nao e /proc ou /sys. */
 int lfs_open(const char *path, int flags);

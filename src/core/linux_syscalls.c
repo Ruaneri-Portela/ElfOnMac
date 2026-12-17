@@ -2336,6 +2336,9 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         fn(lsig);
       }
     }
+    /* Like the Linux kernel: a handler ran on this thread, so an
+     * interrupted futex wait reports EINTR instead of staying blocked. */
+    eom_futex_interrupt();
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
     /* Prefer resuming the private context over returning to the sigtramp:
      * the kernel may have rewritten the frame during the handler. */
@@ -2917,6 +2920,10 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   }
   for(size_t b=0;b<eom_bind_count();b++){
     scratch->args[k++]="--bind";scratch->args[k++]=(char *)eom_bind_spec(b);
+  }
+  const char *net_spec = lfs_net_spec();
+  if (net_spec) {
+    scratch->args[k++]="--net";scratch->args[k++]=(char *)net_spec;
   }
   scratch->args[k++]="--exec-argv0";
   scratch->args[k++]=(char *)scratch->plan.target;
@@ -5601,11 +5608,6 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
             /* Per-image ISA lists: this library has its own %fs: sites. */
             char modpath[4096];
             if (fcntl(fd, F_GETPATH, modpath) == 0) {
-              if (getenv("ELFONMAC_DEBUG"))
-                fprintf(stderr, "[JIT-MOD] %s map=%p vaddr_lo=%#llx len=%#zx\n",
-                        modpath, r,
-                        (unsigned long long)(iph.p_vaddr & ~0xfffULL),
-                        (size_t)len);
               arch_reset_isa_lists();
               eom_auto_instruction_lists(modpath, iph.p_vaddr & ~0xfffULL,
                                          (iph.p_vaddr & ~0xfffULL) + len, 0);

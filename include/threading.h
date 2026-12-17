@@ -17,6 +17,8 @@
 #define FUTEX_CLOCK_REALTIME 256
 
 void elf_threading_init(void);
+/* Marca a espera de futex da thread como interrompida por sinal (EINTR). */
+void eom_futex_interrupt(void);
 
 /* Linux futex ABI: WAIT timeout is relative, WAIT_BITSET absolute.
  * For REQUEUE, timeout carries the integer requeue count and val2 the
