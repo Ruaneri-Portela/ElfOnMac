@@ -1193,6 +1193,70 @@ static void title_apply(const char *title) {
   pthread_setname_np(title);
 }
 
+#ifndef EOM_VERSION
+#define EOM_VERSION "0.0.0"
+#endif
+#if defined(__aarch64__) || defined(__arm64__)
+#define EOM_ARCH "arm64/aarch64"
+#elif defined(__x86_64__)
+#define EOM_ARCH "x86_64"
+#else
+#define EOM_ARCH "unknown"
+#endif
+
+static void print_version(void) {
+  printf("ElfOnMac %s (%s)\n", EOM_VERSION, EOM_ARCH);
+}
+
+static void print_help(const char *prog) {
+  printf(
+"ElfOnMac %s (%s) - run Linux ELF binaries natively on macOS\n"
+"\n"
+"Usage:\n"
+"  %s [options] <linux.elf> [args...]\n"
+"\n"
+"Options:\n"
+"  --root DIR, --chroot DIR   emulate a chroot: DIR becomes the guest /\n"
+"  --bind HOST:GUEST          mount HOST at GUEST inside the root (repeatable)\n"
+"  --tmp DIR, --tmp_path DIR  force DIR as the guest /tmp (created if needed)\n"
+"  --libc-stub                force the libc bridge\n"
+"  --no-libc-stub             disable the libc bridge\n"
+"  -h, --help                 show this help\n"
+"  -V, --version              show the version\n"
+"  --                         end of options\n"
+"\n"
+"  --option=value is accepted for options that take a value.\n"
+"\n"
+"Environment:\n"
+"  ELFONMAC_VERBOSE=1        loader/JIT progress, unmapped syscalls\n"
+"  ELFONMAC_DEBUG=1          per-syscall and subsystem traces\n"
+"  ELFONMAC_LIB_PATH=DIR     guest .so shim lookup dir\n"
+"  EOM_DEBUG_EXEC=1          trace clone/execve/pipe2/dispatch\n"
+"  EOM_MAX_FORKS=N           max concurrent child processes (default 32)\n"
+"  EOM_MAX_THREADS=N         max guest threads (default 64)\n"
+"  EOM_CPU_SECONDS=N         per-process CPU ceiling\n"
+"  EOM_NICE=N                niceness applied to guest processes\n"
+"\n"
+"Examples:\n"
+"  %s --root ./rootfs /bin/sh\n"
+"  %s --root ./rootfs --bind /tmp:/data /bin/sh\n"
+"  %s ./busybox.elf uname -a\n",
+      EOM_VERSION, EOM_ARCH, prog, prog, prog, prog);
+}
+
+/* Separa "--opcao=valor": devolve o valor e guarda o nome em name. */
+static const char *opt_inline_value(const char *opt, char *name,
+                                    size_t namesz) {
+  if (opt[0] != '-' || opt[1] != '-') return NULL;
+  const char *eq = strchr(opt, '=');
+  if (!eq || eq == opt + 2) return NULL;
+  size_t n = (size_t)(eq - opt);
+  if (n >= namesz) return NULL;
+  memcpy(name, opt, n);
+  name[n] = 0;
+  return eq + 1;
+}
+
 int main(int argc, const char **argv) {
   title_prepare(argc, argv);
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -1239,60 +1303,80 @@ int main(int argc, const char **argv) {
     if (realpath(argv[0], real)) g_loader_abs = strdup(real);
     else g_loader_abs = argv[0];
   }
-  /* Parse repeatable root and bind options before the guest arguments. */
+  /* Opcoes do loader antes do binario do convidado. */
   int exec_mode = 0;
   int exec_argv0 = 0;
   const char *tmp_dir = NULL;
   while (argc > 1) {
     const char *opt = argv[1];
     if (!strcmp(opt, "--")) { argv++; argc--; break; }
-    if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot")) {
-      if (argc < 3 || g_chroot_dir) {
-        fprintf(stderr, "[-] --root requires one directory\n");
+    if (opt[0] != '-') break;
+    char name[64];
+    const char *inline_val = opt_inline_value(opt, name, sizeof(name));
+    if (inline_val) opt = name;
+
+    if (!strcmp(opt, "-h") || !strcmp(opt, "--help")) {
+      print_help(loader_path_saved);
+      return 0;
+    }
+    if (!strcmp(opt, "-V") || !strcmp(opt, "--version")) {
+      print_version();
+      return 0;
+    }
+    if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot") ||
+        !strcmp(opt, "--bind") || !strcmp(opt, "--tmp") ||
+        !strcmp(opt, "--tmp_path")) {
+      const char *val = inline_val;
+      if (!val) {
+        if (argc < 3) {
+          fprintf(stderr, "[-] %s requires an argument (try --help)\n", opt);
+          return 1;
+        }
+        val = argv[2];
+        argv += 2; argc -= 2;
+      } else {
+        argv++; argc--;
+      }
+      if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot")) {
+        if (g_chroot_dir) {
+          fprintf(stderr, "[-] --root given more than once\n");
+          return 1;
+        }
+        char *real = realpath(val, NULL);
+        struct stat st;
+        if (!real || stat(real, &st) || !S_ISDIR(st.st_mode)) {
+          fprintf(stderr, "[-] invalid root directory: %s\n", val);
+          free(real);
+          return 1;
+        }
+        g_chroot_dir = real;
+      } else if (!strcmp(opt, "--bind")) {
+        if (eom_bind_add(val)) { perror("--bind HOST:GUEST"); return 1; }
+      } else {
+        tmp_dir = val;
+      }
+      continue;
+    }
+    if (!strcmp(opt, "--libc-stub") || !strcmp(opt, "--no-libc-stub")) {
+      if (inline_val) {
+        fprintf(stderr, "[-] %s takes no argument\n", opt);
         return 1;
       }
-      char *real = realpath(argv[2], NULL);
-      struct stat st;
-      if (!real || stat(real, &st) || !S_ISDIR(st.st_mode)) {
-        fprintf(stderr, "[-] invalid root directory: %s\n", argv[2]);
-        free(real);
-        return 1;
-      }
-      g_chroot_dir = real;
-      argv += 2; argc -= 2;
-    } else if (!strcmp(opt, "--bind") || !strncmp(opt, "--bind=", 7)) {
-      int inline_spec = opt[6] == '=';
-      if ((!inline_spec && argc < 3) ||
-          eom_bind_add(inline_spec ? opt + 7 : argv[2])) {
-        perror("--bind HOST:GUEST");
-        return 1;
-      }
-      int count = inline_spec ? 1 : 2;
-      argv += count; argc -= count;
-    } else if (!strcmp(opt, "--tmp") || !strcmp(opt, "--tmp_path")) {
-      if (argc < 3) {
-        fprintf(stderr, "[-] %s requires one directory\n", opt);
-        return 1;
-      }
-      tmp_dir = argv[2];
-      argv += 2; argc -= 2;
-    } else if (!strncmp(opt, "--tmp=", 6) || !strncmp(opt, "--tmp_path=", 11)) {
-      tmp_dir = strchr(opt, '=') + 1;
-      argv++; argc--;
-    } else if (!strcmp(opt, "--libc-stub") || !strcmp(opt, "--no-libc-stub")) {
       setenv("ELFONMAC_LIBC_STUB", !strcmp(opt, "--libc-stub") ? "1" : "0", 1);
       argv++; argc--;
-    } else if (!strcmp(opt, "--exec") || !strcmp(opt, "--exec-argv0")) {
-      if (argc < 4) return 1;
+      continue;
+    }
+    if (!strcmp(opt, "--exec") || !strcmp(opt, "--exec-argv0")) {
+      /* Interno: reentrada do execve do convidado. */
+      if (inline_val || argc < 4) return 1;
       exec_mode = 1;
       exec_argv0 = !strcmp(opt, "--exec-argv0");
       g_guest_elf = argv[2];
       argv += 2; argc -= 2;
       break;
-    } else if (opt[0] == '-') {
-      fprintf(stderr, "[-] unknown loader option: %s\n", opt);
-      return 1;
-    } else break;
+    }
+    fprintf(stderr, "[-] unknown option: %s (try --help)\n", opt);
+    return 1;
   }
   /* /dev sintetico e /tmp privado valem por padrao (com ou sem chroot).
    * --tmp/--tmp_path forca um diretorio fixo e vale tambem no chroot. */
@@ -1348,7 +1432,10 @@ int main(int argc, const char **argv) {
     }
   }
   if (argc < 2) {
-    fprintf(stderr, "usage: %s [--root DIR] [--bind HOST:GUEST] [--tmp DIR] <linux.elf> [args...]\n", loader_path_saved);
+    fprintf(stderr,
+            "usage: %s [options] <linux.elf> [args...]\n"
+            "try '%s --help' for more information\n",
+            loader_path_saved, loader_path_saved);
     return 1;
   }
 

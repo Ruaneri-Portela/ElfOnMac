@@ -2317,7 +2317,9 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     {
       eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
-      if (s.flags & 0x4UL) {
+      if (getenv("EOM_SKIP_HANDLER")) {
+        /* Diagnostic: does the frame corruption need the handler at all? */
+      } else if (s.flags & 0x4UL) {
         void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
         fn(lsig, fake, lu);
         if (guard_page) {

@@ -36,6 +36,10 @@ struct ifaddrs;
 /* Snapshot unico de interfaces (getifaddrs roda uma vez, no inicio). */
 struct ifaddrs *lfs_ifaddrs(void);
 void lfs_ifaddrs_warm(void);
+/* --net: "all", "none" ou lista separada por virgula. Sem configuracao, o
+ * chroot nao expoe interface nenhuma e o modo host expoe todas. */
+void lfs_net_config(const char *spec);
+int lfs_iface_allowed(const char *name);
 
 /* Retorna um fd virtual, -1 se o caminho nao e /proc ou /sys. */
 int lfs_open(const char *path, int flags);

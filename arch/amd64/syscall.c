@@ -572,7 +572,9 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 292: return hook_dup3((int)a0, (int)a1, (int)a2);
   case 16: return os_ioctl(a0, a1, a2);               /* ioctl */
   case 7: return poll((struct pollfd *)a0, (nfds_t)a1, (int)a2); /* poll */
-  case 57: return hook_fork_safe();                              /* fork */
+  case 57:
+    if (getenv("EOM_DEBUG_EXEC")) fprintf(stderr, "[EXECDBG] fork\n");
+    return hook_fork_safe();                              /* fork */
   case 61: {
     if (getenv("EOM_DEBUG_EXEC"))
       fprintf(stderr, "[EXECDBG] wait4 pid=%ld options=%d\n", a0, (int)a2);
@@ -668,8 +670,13 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                             (struct timespec *)a1);    /* nanosleep */
   case 39: return os_getpid();                         /* getpid */
   case 109: return hook_setpgid((int)a0,(int)a1);
-  case 58: return hook_fork_safe();                              /* vfork (aprox.) */
-  case 59: return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
+  case 58:
+    if (getenv("EOM_DEBUG_EXEC")) fprintf(stderr, "[EXECDBG] vfork\n");
+    return hook_fork_safe();                              /* vfork (aprox.) */
+  case 59:
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[EXECDBG] execve path=%s\n", a0 ? (const char *)a0 : "(null)");
+    return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
   case 62: return hook_kill((int)a0, (int)a1);
   case 63: return os_uname(a0);                        /* uname */
   case 74: return hook_fsync((int)a0);

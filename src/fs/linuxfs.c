@@ -25,6 +25,7 @@ extern int eom_guest_pid_visible(int pid);
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 
 /* One interface snapshot per process: getifaddrs() must not run later from a
  * syscall hook (its large malloc has been observed to crash there), so it is
@@ -37,6 +38,66 @@ struct ifaddrs *lfs_ifaddrs(void) {
   return g_ifaddrs_state == 1 ? g_ifaddrs_snapshot : NULL;
 }
 void lfs_ifaddrs_warm(void) { (void)lfs_ifaddrs(); }
+
+/* --net: por padrao o chroot nao expoe nenhuma interface do host; fora dele
+ * tudo continua visivel. "all"/"none" e uma lista separada por virgula
+ * (repetivel no argv) sobrepoem esse padrao. */
+#define LFS_MAX_NET 32
+static char g_net_allow[LFS_MAX_NET][IFNAMSIZ];
+static int g_net_allow_count;
+static int g_net_mode; /* 0 automatico, 1 todas, 2 lista */
+
+void lfs_net_config(const char *spec) {
+  if (!spec || !*spec)
+    return;
+  if (!strcmp(spec, "all")) {
+    g_net_mode = 1;
+    g_net_allow_count = 0;
+    return;
+  }
+  if (!strcmp(spec, "none")) {
+    g_net_mode = 2;
+    g_net_allow_count = 0;
+    return;
+  }
+  g_net_mode = 2;
+  const char *p = spec;
+  while (*p && g_net_allow_count < LFS_MAX_NET) {
+    while (*p == ',' || *p == ' ' || *p == '\t')
+      p++;
+    const char *start = p;
+    while (*p && *p != ',' && *p != ' ' && *p != '\t')
+      p++;
+    size_t n = (size_t)(p - start);
+    if (!n || n >= IFNAMSIZ)
+      continue;
+    char name[IFNAMSIZ];
+    memcpy(name, start, n);
+    name[n] = 0;
+    if (!strcmp(name, "lo")) /* nome Linux do loopback; o host usa lo0 */
+      snprintf(name, sizeof(name), "lo0");
+    int dup = 0;
+    for (int i = 0; i < g_net_allow_count; i++)
+      if (!strcmp(g_net_allow[i], name))
+        dup = 1;
+    if (!dup)
+      snprintf(g_net_allow[g_net_allow_count++], IFNAMSIZ, "%s", name);
+  }
+}
+
+int lfs_iface_allowed(const char *name) {
+  if (!name)
+    name = "";
+  if (g_net_mode == 1)
+    return 1;
+  if (g_net_mode == 2) {
+    for (int i = 0; i < g_net_allow_count; i++)
+      if (!strcmp(g_net_allow[i], name))
+        return 1;
+    return 0;
+  }
+  return !(g_chroot_dir && *g_chroot_dir);
+}
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/user.h>
@@ -225,11 +286,23 @@ static long long boottime_sec(void) {
   return 0;
 }
 
-/* Contadores/MTU/flags por interface via NET_RT_IFLIST. */
-static int iflist_info(const char *name, uint64_t *ibytes, uint64_t *ipackets,
-                       uint64_t *obytes, uint64_t *opackets, int *mtu,
-                       int *flags) {
+/* Contadores/MTU/flags por interface via NET_RT_IFLIST2 (contadores de 64
+ * bits; o dump antigo IFINFO trunca em 32 bits e reinicia a cada 4 GiB). */
+typedef struct {
+  uint64_t ibytes, ipackets, ierrors, iqdrops, imcasts;
+  uint64_t obytes, opackets, oerrors, collisions, omcasts;
+  int mtu, flags;
+} ifstat_t;
+
+static int ifstat_get(const char *name, ifstat_t *st) {
+  if (!name || !st)
+    return -1;
+  memset(st, 0, sizeof(*st));
+#ifdef NET_RT_IFLIST2
+  int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
+#else
   int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0};
+#endif
   size_t need = 0;
   if (sysctl(mib, 6, NULL, &need, NULL, 0) < 0 || !need)
     return -1;
@@ -243,17 +316,41 @@ static int iflist_info(const char *name, uint64_t *ibytes, uint64_t *ipackets,
   int found = -1;
   for (size_t off = 0; off + sizeof(struct if_msghdr) <= need;) {
     struct if_msghdr *m = (struct if_msghdr *)(buf + off);
-    if (m->ifm_msglen < sizeof(*m))
+    if (m->ifm_msglen < sizeof(*m) || off + m->ifm_msglen > need)
       break;
     char iname[IFNAMSIZ] = {0};
     if_indextoname(m->ifm_index, iname);
-    if (name && !strcmp(iname, name)) {
-      if (ibytes) *ibytes = m->ifm_data.ifi_ibytes;
-      if (ipackets) *ipackets = m->ifm_data.ifi_ipackets;
-      if (obytes) *obytes = m->ifm_data.ifi_obytes;
-      if (opackets) *opackets = m->ifm_data.ifi_opackets;
-      if (mtu) *mtu = m->ifm_data.ifi_mtu;
-      if (flags) *flags = m->ifm_flags;
+    if (!strcmp(iname, name)) {
+      st->flags = m->ifm_flags;
+#if defined(NET_RT_IFLIST2) && defined(RTM_IFINFO2)
+      if (m->ifm_type == RTM_IFINFO2) {
+        struct if_msghdr2 *m2 = (struct if_msghdr2 *)m;
+        st->ibytes = m2->ifm_data.ifi_ibytes;
+        st->ipackets = m2->ifm_data.ifi_ipackets;
+        st->ierrors = m2->ifm_data.ifi_ierrors;
+        st->iqdrops = m2->ifm_data.ifi_iqdrops;
+        st->imcasts = m2->ifm_data.ifi_imcasts;
+        st->obytes = m2->ifm_data.ifi_obytes;
+        st->opackets = m2->ifm_data.ifi_opackets;
+        st->oerrors = m2->ifm_data.ifi_oerrors;
+        st->collisions = m2->ifm_data.ifi_collisions;
+        st->omcasts = m2->ifm_data.ifi_omcasts;
+        st->mtu = m2->ifm_data.ifi_mtu;
+        found = 0;
+        break;
+      }
+#endif
+      st->ibytes = m->ifm_data.ifi_ibytes;
+      st->ipackets = m->ifm_data.ifi_ipackets;
+      st->ierrors = m->ifm_data.ifi_ierrors;
+      st->iqdrops = m->ifm_data.ifi_iqdrops;
+      st->imcasts = m->ifm_data.ifi_imcasts;
+      st->obytes = m->ifm_data.ifi_obytes;
+      st->opackets = m->ifm_data.ifi_opackets;
+      st->oerrors = m->ifm_data.ifi_oerrors;
+      st->collisions = m->ifm_data.ifi_collisions;
+      st->omcasts = m->ifm_data.ifi_omcasts;
+      st->mtu = m->ifm_data.ifi_mtu;
       found = 0;
       break;
     }
@@ -261,6 +358,21 @@ static int iflist_info(const char *name, uint64_t *ibytes, uint64_t *ipackets,
   }
   free(buf);
   return found;
+}
+
+static int iflist_info(const char *name, uint64_t *ibytes, uint64_t *ipackets,
+                       uint64_t *obytes, uint64_t *opackets, int *mtu,
+                       int *flags) {
+  ifstat_t st;
+  if (ifstat_get(name, &st) < 0)
+    return -1;
+  if (ibytes) *ibytes = st.ibytes;
+  if (ipackets) *ipackets = st.ipackets;
+  if (obytes) *obytes = st.obytes;
+  if (opackets) *opackets = st.opackets;
+  if (mtu) *mtu = st.mtu;
+  if (flags) *flags = st.flags;
+  return 0;
 }
 
 /* Gera /proc/<pid>/stat real via rusage do host (ticks de 10ms / USER_HZ). */
@@ -566,15 +678,22 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     char *data = calloc(1, 8192);
     size_t k = 0;
     if (g_chroot_dir && *g_chroot_dir) {
-      /* Chroot: so a raiz emulada e os binds, nada do host. */
+      /* Chroot: so a raiz emulada e os binds, nada do host. O tipo real vem
+       * do volume que hospeda o chroot: btop (only_physical) so lista mounts
+       * cujo fstype apareca em /proc/filesystems, e "rootfs" nunca aparece. */
+      struct statfs root_st;
+      const char *root_type = "apfs";
+      if (statfs(g_chroot_dir, &root_st) == 0 && root_st.f_fstypename[0])
+        root_type = root_st.f_fstypename;
       /* /dev/root: o df do busybox pula a entrada chamada "rootfs"
        * (FEATURE_SKIP_ROOTFS), mas mostra o device classico do Linux. */
       if (mount_kind == 1)
         k += (size_t)snprintf(data + k, 8192 - k,
-                             "/dev/root / rootfs rw,relatime 0 0\n");
+                             "/dev/root / %s rw,relatime 0 0\n", root_type);
       else
         k += (size_t)snprintf(data + k, 8192 - k,
-                             "1 0 0:1 / / rw - rootfs /dev/root rw\n");
+                             "1 0 0:1 / / rw - %s /dev/root rw\n",
+                             root_type);
     } else {
       for (int i = 0; n > 0 && i < n; i++) {
         const char *fs = mnt[i].f_fstypename;
@@ -715,9 +834,19 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     return 0;
   }
   if (!strcmp(p, "/proc/filesystems")) {
-    /* Used by dpkg to learn the available filesystem types. */
-    *out = strdup("nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n"
-                  "nodev\tdevpts\nnodev\tmqueue\nnodev\tfuse\n\tapfs\n\text4\n");
+    /* Used by dpkg to learn the available filesystem types, and by btop to
+     * decide which mounts are physical. Include the chroot backing type so
+     * /dev/root is not filtered there. */
+    const char *base = "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\n"
+                       "nodev\tdevtmpfs\nnodev\tdevpts\nnodev\tmqueue\n"
+                       "nodev\tfuse\n\tapfs\n\text4\n";
+    struct statfs root_st;
+    if (g_chroot_dir && *g_chroot_dir && statfs(g_chroot_dir, &root_st) == 0 &&
+        root_st.f_fstypename[0] &&
+        !strstr(base, root_st.f_fstypename))
+      *out = xasprintf("%s\t%s\n", base, root_st.f_fstypename);
+    else
+      *out = strdup(base);
     *len = strlen(*out);
     return 0;
   }
@@ -880,24 +1009,30 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     int nseen = 0;
     if (ifap) {
       for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
-        if (!i->ifa_addr) continue;
+        if (!i->ifa_addr || !lfs_iface_allowed(i->ifa_name)) continue;
         int dup = 0;
         for (int k = 0; k < nseen; k++)
           if (!strcmp(seen[k], i->ifa_name)) dup = 1;
         if (dup) continue;
         if (nseen >= 32) break;
         snprintf(seen[nseen++], 16, "%s", i->ifa_name);
-        uint64_t ib = 0, ip = 0, ob = 0, op = 0;
-        iflist_info(i->ifa_name, &ib, &ip, &ob, &op, NULL, NULL);
+        ifstat_t st;
+        if (ifstat_get(i->ifa_name, &st) < 0)
+          memset(&st, 0, sizeof(st));
         n += (size_t)snprintf(data + n, 8192 - n,
-                              "  %s: %llu %llu 0 0 0 0 0 0 %llu %llu 0 0 0 0 0 0\n",
-                              i->ifa_name, (unsigned long long)ib,
-                              (unsigned long long)ip, (unsigned long long)ob,
-                              (unsigned long long)op);
+                              "  %s: %llu %llu %llu %llu 0 0 0 %llu %llu %llu %llu 0 0 %llu 0 0\n",
+                              i->ifa_name,
+                              (unsigned long long)st.ibytes,
+                              (unsigned long long)st.ipackets,
+                              (unsigned long long)st.ierrors,
+                              (unsigned long long)st.iqdrops,
+                              (unsigned long long)st.imcasts,
+                              (unsigned long long)st.obytes,
+                              (unsigned long long)st.opackets,
+                              (unsigned long long)st.oerrors,
+                              (unsigned long long)st.collisions);
       }
     }
-    if (nseen == 0)
-      n += (size_t)snprintf(data + n, 8192 - n, "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
     *out = data;
     *len = n;
     return 0;
@@ -933,6 +1068,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             continue;
           char ifname[IFNAMSIZ] = {0};
           if_indextoname(rtm->rtm_index, ifname);
+          if (!lfs_iface_allowed(ifname))
+            continue;
           uint32_t d = 0, g = 0, mk = 0xffffffffu;
           memcpy(&d, &((struct sockaddr_in *)dst)->sin_addr, 4);
           if (gw && gw->sa_family == AF_INET)
@@ -1276,6 +1413,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     struct ifaddrs *ifap = lfs_ifaddrs();
     if (ifap) {
       for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
+        if (!lfs_iface_allowed(i->ifa_name)) continue;
         int dup = 0;
         for (int k = 0; k < nseen; k++)
           if (!strcmp(seen[k], i->ifa_name)) dup = 1;
@@ -1305,11 +1443,12 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       snprintf(name, sizeof(name), "%s", ifname);
     }
     unsigned idx = if_nametoindex(name);
-    if (!idx)
+    if (!idx || !lfs_iface_allowed(name))
       return -1;
     if (!slash) {
       *is_dir = 1;
-      *out = strdup("address\nbroadcast\nmtu\nflags\noperstate\ntype\n");
+      *out = strdup("address\nbroadcast\nmtu\nflags\noperstate\ntype\n"
+                    "statistics\n");
       *len = strlen(*out);
       return 0;
     }
@@ -1363,6 +1502,36 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     }
     if (!strcmp(attr, "type")) {
       *out = xasprintf("%d\n", sdl_type == 24 /* IFT_LOOP */ ? 772 : 1);
+      *len = strlen(*out);
+      return 0;
+    }
+    /* btop le rx_bytes/tx_bytes daqui para medir o trafego. */
+    if (!strcmp(attr, "statistics") || !strncmp(attr, "statistics/", 11)) {
+      ifstat_t st;
+      if (ifstat_get(name, &st) < 0)
+        memset(&st, 0, sizeof(st));
+      if (!strcmp(attr, "statistics")) {
+        *is_dir = 1;
+        *out = strdup("rx_bytes\nrx_packets\nrx_errors\nrx_dropped\nmulticast\n"
+                      "tx_bytes\ntx_packets\ntx_errors\ntx_dropped\n"
+                      "collisions\n");
+        *len = strlen(*out);
+        return 0;
+      }
+      const char *key = attr + 11;
+      uint64_t v;
+      if (!strcmp(key, "rx_bytes")) v = st.ibytes;
+      else if (!strcmp(key, "rx_packets")) v = st.ipackets;
+      else if (!strcmp(key, "rx_errors")) v = st.ierrors;
+      else if (!strcmp(key, "rx_dropped")) v = st.iqdrops;
+      else if (!strcmp(key, "multicast")) v = st.imcasts;
+      else if (!strcmp(key, "tx_bytes")) v = st.obytes;
+      else if (!strcmp(key, "tx_packets")) v = st.opackets;
+      else if (!strcmp(key, "tx_errors")) v = st.oerrors;
+      else if (!strcmp(key, "tx_dropped")) v = 0;
+      else if (!strcmp(key, "collisions")) v = st.collisions;
+      else return -1;
+      *out = xasprintf("%llu\n", (unsigned long long)v);
       *len = strlen(*out);
       return 0;
     }
