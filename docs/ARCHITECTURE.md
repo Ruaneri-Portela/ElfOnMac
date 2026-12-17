@@ -33,8 +33,8 @@ flowchart TD
 | Guest execution | `guest_exec.c`, `guest_stack.c` | Bounded shebang and argv/envp preparation; Intel ELF64 initial stack |
 | Process and credentials | `guest_process.c`, `guest_cred*.c`, `guest_limits.c` | Signal/status translation, virtual IDs, exec record and session limits |
 | Memory | `guest_vm.c` | Ownership registry, mapping budget, guest mapping protections and shared flags |
-| JIT Intel | `src/lib/core/arch/amd64/syscall_hook.c`, `src/lib/core/arch/amd64/emitter.c` | Capstone, direct branches or registered SIGTRAP sites, local frames and supported FS loads |
-| JIT ARM64 | `src/lib/core/arch/arm64/syscall_hook.c`, `src/lib/core/arch/arm64/trampoline.s` | Per-site branch slots, saved registers and guest/host TP switching |
+| JIT Intel | `src/lib/engine/arch/native/amd64/syscall_hook.c`, `src/lib/engine/arch/native/amd64/emitter.c` | Capstone, direct branches or registered SIGTRAP sites, local frames and supported FS loads |
+| JIT ARM64 | `src/lib/engine/arch/native/arm64/syscall_hook.c`, `src/lib/engine/arch/native/arm64/trampoline.s` | Per-site branch slots, saved registers and guest/host TP switching |
 | Thread synchronization | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Local wait queues and restricted shared futex adapter |
 | Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Root/bind path translation and synthetic Linux filesystem |
 | Dynamic linking | `src/lib/core/elf/` and `src/lib/bind/libc/` | Trusted x86-64 shims, symbol resolution, RELR/GNU hash and limited libc fallback |

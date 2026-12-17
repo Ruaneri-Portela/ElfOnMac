@@ -23,7 +23,7 @@ set(COMMON_SOURCES
   src/lib/proc/credentials.c
   src/lib/proc/credentials_wire.c
   src/lib/core/stack.c
-  src/lib/core/arch/arm64/x18_rewrite.c
+  src/lib/engine/arch/native/arm64/x18_rewrite.c
   src/lib/sys/mach_demand.c
   src/lib/fs/fcntl_flags.c
   src/lib/bind/libc/allocator.c
@@ -38,15 +38,15 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
-  set(ARCH_SOURCES src/lib/core/arch/amd64/syscall_hook.c
-                   src/lib/core/arch/amd64/emitter.c
-                   src/lib/core/arch/amd64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/engine/arch/native/amd64/syscall_hook.c
+                   src/lib/engine/arch/native/amd64/emitter.c
+                   src/lib/engine/arch/native/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
   enable_language(ASM)
-  set(ARCH_SOURCES src/lib/core/arch/arm64/syscall_hook.c
-                   src/lib/core/arch/arm64/trampoline.s
-                   src/lib/core/arch/arm64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/engine/arch/native/arm64/syscall_hook.c
+                   src/lib/engine/arch/native/arm64/trampoline.s
+                   src/lib/engine/arch/native/arm64/libc_jump.s)
 else()
   message(FATAL_ERROR "Unsupported architecture: ${EOM_ARCH}")
 endif()

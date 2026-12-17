@@ -33,8 +33,8 @@ flowchart TD
 | Execução convidada | `guest_exec.c`, `guest_stack.c` | Shebang e argv/envp limitados; stack ELF64 inicial Intel |
 | Processo e credenciais | `guest_process.c`, `guest_cred*.c`, `guest_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |
 | Memória | `guest_vm.c` | Registro de propriedade, orçamento de mapeamentos, proteções e flags compartilhadas |
-| JIT Intel | `src/lib/core/arch/amd64/syscall_hook.c`, `src/lib/core/arch/amd64/emitter.c` | Capstone, branches diretos ou pontos SIGTRAP registrados, frames locais e loads FS suportados |
-| JIT ARM64 | `src/lib/core/arch/arm64/syscall_hook.c`, `src/lib/core/arch/arm64/trampoline.s` | Slots por ponto, registradores salvos e troca de TP host/convidado |
+| JIT Intel | `src/lib/engine/arch/native/amd64/syscall_hook.c`, `src/lib/engine/arch/native/amd64/emitter.c` | Capstone, branches diretos ou pontos SIGTRAP registrados, frames locais e loads FS suportados |
+| JIT ARM64 | `src/lib/engine/arch/native/arm64/syscall_hook.c`, `src/lib/engine/arch/native/arm64/trampoline.s` | Slots por ponto, registradores salvos e troca de TP host/convidado |
 | Sincronização | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
 | Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Tradução root/bind e filesystem Linux sintético |
 | Linkagem dinâmica | `src/lib/core/elf/` and `src/lib/bind/libc/` | Shims x86-64 confiáveis, símbolos, RELR/GNU hash e fallback libc limitado |
