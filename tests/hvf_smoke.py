@@ -17,14 +17,14 @@ def elf(code):
                      OFFSET + len(code), OFFSET + len(code), 4096)
     return (eh + ph).ljust(OFFSET, b"\0") + code
 
-# getpid() -> 1; exit(getpid()). Both original instructions are SVC #0.
-code = struct.pack("<IIII", 0xd2801588, 0xd4000001, 0xd2800ba8, 0xd4000001)
+# getpid() -> 1; exit(getpid() + 41) -> 42, distinct from runtime failure.
+code = struct.pack("<IIIII", 0xd2801588, 0xd4000001, 0x9100a400, 0xd2800ba8, 0xd4000001)
 exe = str(pathlib.Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory() as tmp:
     guest = pathlib.Path(tmp) / "guest.elf"
     guest.write_bytes(elf(code))
     p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
-    assert p.returncode == 1 and not p.stderr, (p.returncode, p.stdout, p.stderr)
+    assert p.returncode == 42 and not p.stderr, (p.returncode, p.stdout, p.stderr)
     guest.write_bytes(b"\x7fELF")
     p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
     assert p.returncode == 1 and b"malformed" in p.stderr, p
