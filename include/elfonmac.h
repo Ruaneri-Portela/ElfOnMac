@@ -307,6 +307,7 @@ extern size_t jit_region_external_size;
 #define LINUX_O_NOFOLLOW 0x8000
 #endif
 extern uint64_t g_guest_page_size;
+int to_linux_errno(int error);
 /* ARM64: retoma em uc->pc restaurando x18 (perdido no sigreturn do Darwin). */
 int arch_restore_x18_on_resume(void *ucontext);
 extern int jit_region_external_plain;

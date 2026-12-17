@@ -868,7 +868,7 @@ void eom_host_tls_leave(uintptr_t guest_tp) {
 /* ============================================================
  *  ERRNO: Linux numbers != macOS numbers
  * ============================================================ */
-static int to_linux_errno(int e) {
+int to_linux_errno(int e) {
   switch (e) {
   case EAGAIN: return 11;
   case EINPROGRESS: return 115;
@@ -902,8 +902,27 @@ static int to_linux_errno(int e) {
   case EDQUOT: return 122;
   case ESTALE: return 116;
   case ENOSYS: return 38;
-  case ENOTSUP:
+  case ENOTSUP: return 95;
+#if EOPNOTSUPP != ENOTSUP
   case EOPNOTSUPP: return 95;
+#endif
+  case EDEADLK: return 35;
+  case ENOLCK: return 37;
+  case EOVERFLOW: return 75;
+  case EILSEQ: return 84;
+  case ECANCELED: return 125;
+  case EBADMSG: return 74;
+  case ENODATA: return 61;
+  case ENOSR: return 63;
+  case ENOSTR: return 60;
+  case ETIME: return 62;
+  case EPROTO: return 71;
+  case EIDRM: return 43;
+  case ENOMSG: return 42;
+  case EMULTIHOP: return 72;
+  case ENOLINK: return 67;
+  case ESOCKTNOSUPPORT: return 94;
+  case EPFNOSUPPORT: return 96;
   default: return e; /* 1..34 são iguais */
   }
 }
@@ -1037,10 +1056,11 @@ static pthread_mutex_t cred_lock=PTHREAD_MUTEX_INITIALIZER;
 static void cred_prepare(void){pthread_mutex_lock(&cred_lock);}
 static void cred_release(void){pthread_mutex_unlock(&cred_lock);}
 static void cred_init(void){
-  eom_ids_init(&guest_cred.uid,getuid(),geteuid());
-  eom_ids_init(&guest_cred.gid,getgid(),getegid());
+  int rooted = g_chroot_dir && *g_chroot_dir;
+  eom_ids_init(&guest_cred.uid,rooted?0:getuid(),rooted?0:geteuid());
+  eom_ids_init(&guest_cred.gid,rooted?0:getgid(),rooted?0:getegid());
   gid_t native[EOM_GROUP_MAX];
-  int n=getgroups(EOM_GROUP_MAX,native);
+  int n=rooted?0:getgroups(EOM_GROUP_MAX,native);
   if(n>=0){
     guest_cred.ngroups=(size_t)n;
     for(int i=0;i<n;i++)guest_cred.groups[i]=native[i];
@@ -1202,6 +1222,7 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
  * Cross-process shared futexes are not implemented. */
 long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (elf_debug()) fprintf(stderr,"[DBG] futex tid=%ld addr=%p op=%d val=%d timeout=%p\n",hook_gettid(),uaddr,op,val,timeout);
   if(!(op&FUTEX_WAIT_PRIVATE)){
     int shared=eom_vm_futex_shared(uaddr);
     if(shared<0)return fail(14);
@@ -2357,8 +2378,10 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
   long r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
   if (elf_debug() && nfds > 0) {
     struct pollfd *pf = (struct pollfd *)fds;
-    fprintf(stderr, "[DBG] ppoll(n=%u,fd=%d,ev=%x,to=%d) -> %ld rev=%x\n", nfds,
-            pf[0].fd, pf[0].events, ms, r, pf[0].revents);
+    fprintf(stderr, "[DBG] ppoll thr=%p(n=%u,to=%d) -> %ld", (void *)pthread_self(), nfds, ms, r);
+    for (unsigned i = 0; i < nfds && i < 8; i++)
+      fprintf(stderr, " [fd=%d ev=%x rev=%x]", pf[i].fd, pf[i].events, pf[i].revents);
+    fprintf(stderr, "\n");
   }
   return r;
 }
@@ -2438,6 +2461,8 @@ static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path,
  * Scratch is a bounded anonymous mapping rather than the small Intel
  * hook stack or a host malloc arena inherited by a fork child. */
 long hook_execve(const char *path, const char **argv, const char **envp) {
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path?path:"(null)");
   /* The replacement loader starts in this host process; it must inherit the
    * host TP, not the guest TP left installed by the syscall trampoline. */
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -2673,6 +2698,8 @@ static void *thread_starter(void *arg) {
             (unsigned long long)t.regs[30], (unsigned long long)t.regs[0],
             (unsigned long long)pair0, (unsigned long long)pair1);
   }
+  extern void arch_register_tp(uintptr_t);
+  arch_register_tp(t.tls);
   run_guest_thread(t.stack, t.tls, t.regs);
   return NULL; /* nao deve acontecer */
 }
@@ -2710,7 +2737,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       t->regs[0] = sa[256 / 8]; /* x1 */
       for (int i = 2; i <= 27; i++)
         t->regs[i - 1] = sa[(272 + (i - 2) * 8) / 8];
-      t->regs[27] = sa[480 / 8]; /* x28 */
+      t->regs[27] = *(uint64_t *)(uintptr_t)sa[480 / 8]; /* x28 is on the guest stack */
       t->regs[28] = sa[488 / 8]; /* x29 */
       t->regs[29] = sa[496 / 8]; /* x30 */
       t->regs[30] = resume_pc;  /* child entry: svc+4 */
@@ -2988,6 +3015,26 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
 }
 long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
                    void *salenp) {
+  if (nl_is_fd(fd)) {
+    int native = (flags & 2 ? MSG_PEEK : 0) | (flags & 0x40 ? MSG_DONTWAIT : 0);
+    if (elf_debug()) fprintf(stderr,"[DBG] nl recv fd=%d len=%zu flags=%x\n",fd,len,flags);
+    if (!(native & MSG_DONTWAIT)) {
+      /* Responses are generated synchronously by sendto; once the queue is
+       * empty nothing can arrive later. Wait briefly for a signal instead
+       * of blocking the guest forever. */
+      struct pollfd wp = {fd, POLLIN, 0};
+      if (poll(&wp, 1, 50) <= 0) return fail(11); /* EAGAIN */
+    }
+    long n = RET(recv(fd, buf, len, native));
+    if (elf_debug()) fprintf(stderr,"[DBG] nl received %ld\n",n);
+    if (n >= 0 && sa && salenp) {
+      uint32_t *cap = salenp;
+      uint16_t sender[6] = {16}; /* sockaddr_nl: kernel port zero */
+      memcpy(sa, sender, *cap < sizeof(sender) ? *cap : sizeof(sender));
+      *cap = sizeof(sender);
+    }
+    return n;
+  }
   struct sockaddr_storage ss;
   socklen_t sl = sizeof(ss);
   /* Sem timeout curto: no Linux um recvfrom bloqueante so sai por dados
@@ -3285,6 +3332,10 @@ static int eom_open_virtual_etc(const char *path, int flags) {
 }
 
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
+  /* Extracted root filesystems may contain regular placeholders. Never
+   * let redirected output become input to the next guest process. */
+  if (path && !strcmp(path, "/dev/null"))
+    return RET(open("/dev/null", linux_to_mac_open_flags(flags), mode));
   if (path && (dirfd == -100 || path[0] == '/') &&
       !(g_chroot_dir && g_chroot_dir[0])) {
     int vfd = eom_open_virtual_etc(path, flags);
@@ -3393,7 +3444,7 @@ long hook_creat(const char *path, int mode) {
 }
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
-  if (fd >= LFS_FD_BASE) return lfs_read(fd, buf, n);
+  if (fd >= LFS_FD_BASE) return RET(lfs_read(fd, buf, n));
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
     uintptr_t tp;
@@ -3419,6 +3470,27 @@ static int eom_eventfd_write_end(int fd) {
   if (fd < 0 || fd >= EOM_EVENTFD_MAX || !g_eventfd_valid[fd])
     return -1;
   return g_eventfd_wr[fd];
+}
+/* A duplicated eventfd must keep both ends alive after closing the
+ * original. Otherwise its poller sees EOF and writes fail with EBADF. */
+static long eventfd_duplicate(int src, long dst) {
+  if (dst < 0 || dst == src) return dst;
+  int writer = eom_eventfd_write_end(src);
+  int old = eom_eventfd_write_end((int)dst);
+  if (old >= 0) {
+    close(old);
+    g_eventfd_valid[dst] = 0;
+  }
+  if (writer < 0) return dst;
+  int copy = dst < EOM_EVENTFD_MAX ? fcntl(writer,F_DUPFD_CLOEXEC,0) : -1;
+  if (copy < 0) {
+    int err = dst < EOM_EVENTFD_MAX ? errno : EMFILE;
+    close((int)dst);
+    return -to_linux_errno(err);
+  }
+  g_eventfd_wr[dst] = copy;
+  g_eventfd_valid[dst] = 1;
+  return dst;
 }
 long hook_eventfd2(unsigned int initval, int flags) {
   int p[2];
@@ -3456,6 +3528,8 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   return r;
 }
 long hook_close_fd(int fd) {
+  if (elf_debug())
+    fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
   if (fd == eom_session_fd()) return fail(9);
   if (eom_is_full_fd(fd)) g_eom_full_fds[fd] = 0;
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
@@ -3464,7 +3538,7 @@ long hook_close_fd(int fd) {
     g_eventfd_valid[fd] = 0;
   }
   if (nl_is_fd(fd)) return nl_close(fd);
-  if (fd >= LFS_FD_BASE) return lfs_close(fd);
+  if (fd >= LFS_FD_BASE) return RET(lfs_close(fd));
   if (fd >= 0 && fd < MAX_DIRFDS && g_dirs[fd]) {
     closedir(g_dirs[fd]);
     g_dirs[fd] = NULL;
@@ -3522,19 +3596,26 @@ long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off) {
 long hook_pipe2(int fds[2], int flags) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] pipe2 flags=%x\n", flags);
+  if (elf_debug())
+    fprintf(stderr, "[DBG] pipe2 pid=%d flags=%x\n", getpid(), flags);
   if (!fds) return fail(14); /* EFAULT */
   if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC))
     return fail(22); /* EINVAL */
   int mflags = 0;
+  int dbg_pipe = elf_debug();
   if (flags & LINUX_O_NONBLOCK) mflags |= O_NONBLOCK;
   if (flags & LINUX_O_CLOEXEC) mflags |= O_CLOEXEC;
-  return RET(eom_host_pipe2(fds, mflags));
+  long r = RET(eom_host_pipe2(fds, mflags));
+  if (dbg_pipe)
+    fprintf(stderr, "[DBG] pipe2 pid=%d -> %ld fds=%d,%d\n", getpid(), r,
+            r ? -1 : fds[0], r ? -1 : fds[1]);
+  return r;
 }
 long hook_dup(int fd) {
   if (fd == eom_session_fd()) return fail(9);
   long r = RET(dup(fd));
   if (r >= 0 && r < 1024 && eom_is_full_fd(fd)) g_eom_full_fds[r] = 1;
-  return r;
+  return eventfd_duplicate(fd,r);
 }
 long hook_dup3(int oldfd, int newfd, int flags) {
   if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
@@ -3544,15 +3625,17 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   if (r == -1) return RET(r);
   if (newfd >= 0 && newfd < 1024) g_eom_full_fds[newfd] = was_full ? 1 : 0;
   if (flags & LINUX_O_CLOEXEC) fcntl(newfd, F_SETFD, FD_CLOEXEC);
-  return r;
+  return eventfd_duplicate(oldfd,r);
 }
 long hook_dup2(int oldfd, int newfd) {
+  if (elf_debug())
+    fprintf(stderr, "[DBG] dup2(%d,%d) pid=%d\n", oldfd, newfd, getpid());
   if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
   int was_full = eom_is_full_fd(oldfd);
   long r = RET(dup2(oldfd, newfd));
   if (r >= 0 && newfd >= 0 && newfd < 1024)
     g_eom_full_fds[newfd] = was_full ? 1 : 0;
-  return r;
+  return eventfd_duplicate(oldfd,r);
 }
 long hook_fcntl_cmd(int fd,int cmd,long arg){
   if(fd==eom_session_fd())return fail(9);
@@ -3562,6 +3645,7 @@ long hook_fcntl_cmd(int fd,int cmd,long arg){
   errno=0;
   long rc=eom_fcntl(fd,cmd,arg);
   if(rc==-1 && errno)return RET(-1);
+  if(cmd==0 || cmd==1030)return eventfd_duplicate(fd,rc);
   return rc;
 }
 long hook_flock(int fd, int operation) {
@@ -3898,7 +3982,7 @@ long hook_chroot(const char *path) {
 }
 long hook_fchdir(int fd) { return RET(fchdir(fd)); }
 long hook_lseek(int fd, long offset, int whence) {
-  if (fd >= LFS_FD_BASE) return lfs_lseek(fd, offset, whence);
+  if (fd >= LFS_FD_BASE) return RET(lfs_lseek(fd, offset, whence));
   long r = RET(lseek(fd, offset, whence));
   if (elf_debug())
     fprintf(stderr, "[DBG] lseek(%d,%ld,%d) -> %ld\n", fd, offset, whence, r);
@@ -3979,12 +4063,23 @@ long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
   return RET(fchmodat(mac_dirfd(dirfd), path, (mode_t)mode, flags));
 }
 long hook_fchown(int fd, int uid, int gid) {
+  if (g_chroot_dir && *g_chroot_dir) {
+    if (!uid) uid = getuid();
+    if (!gid) gid = getgid();
+  }
   return RET(fchown(fd, (uid_t)uid, (gid_t)gid));
 }
 long hook_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
   char mapped[PATH_MAX];
-  path = map_guest_path(path, mapped, sizeof(mapped));
-  return RET(fchownat(mac_dirfd(dirfd), path, (uid_t)uid, (gid_t)gid, flags));
+  if (g_chroot_dir && *g_chroot_dir) {
+    if (!uid) uid = getuid();
+    if (!gid) gid = getgid();
+  }
+  if (flags & ~LINUX_AT_SYMLINK_NOFOLLOW) return fail(22);
+  path = map_guest_path_at(dirfd,path,!flags,mapped,sizeof(mapped));
+  if (!path) return RET(-1);
+  return RET(fchownat(mac_dirfd(dirfd), path, (uid_t)uid, (gid_t)gid,
+                     flags ? AT_SYMLINK_NOFOLLOW : 0));
 }
 struct linux_statfs {
   unsigned long f_type, f_bsize;
@@ -4085,6 +4180,10 @@ static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   ls->st_nlink = (unsigned int)ms->st_nlink;
   ls->st_uid = ms->st_uid;
   ls->st_gid = ms->st_gid;
+  if (g_chroot_dir && *g_chroot_dir) {
+    if (ms->st_uid == getuid()) ls->st_uid = 0;
+    if (ms->st_gid == getgid()) ls->st_gid = 0;
+  }
   ls->st_rdev = (unsigned long)ms->st_rdev;
   ls->st_size = (long)ms->st_size;
   ls->st_blksize = (int)ms->st_blksize;
@@ -4098,6 +4197,7 @@ static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
 }
 
 long hook_fstat(int fd, struct linux_stat *buf) {
+  if (!buf) return fail(14);
   if (fd >= LFS_FD_BASE) {
     if (lfs_fstat(fd, (linux_stat_t *)buf) == 0) return 0;
     return fail(9); /* EBADF */
@@ -4107,13 +4207,20 @@ long hook_fstat(int fd, struct linux_stat *buf) {
   if (elf_debug())
     fprintf(stderr, "[DBG] fstat(%d) size=%lld -> %p\n", fd,
             (long long)st.st_size, buf);
-  if (r == -1) return r;
+  if (r < 0) return r;
   fill_linux_stat(buf, &st);
   return 0;
 }
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
                      int flags) {
+  if (!buf) return fail(14);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (path && !strcmp(path, "/dev/null")) {
+    struct stat st;
+    if (stat("/dev/null", &st)) return RET(-1);
+    fill_linux_stat(buf, &st);
+    return 0;
+  }
   if (path && dirfd == -100 &&
       (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0))
     proc_refresh(path);
@@ -4260,8 +4367,8 @@ long hook_getdents64(int fd, void *buf, size_t count) {
  * tem de avançar entre chamadas (fdopendir() faz rewind se aberto de novo). */
 long impl_getdents64(int fd, void *buf, size_t count) {
   if (fd >= LFS_FD_BASE) {
-    long r = lfs_getdents(fd, buf, (long)count);
-    return r < 0 ? fail(20) : r; /* ENOTDIR */
+    if(count>LONG_MAX)return fail(22);
+    return RET(lfs_getdents(fd,buf,(long)count));
   }
   if (fd < 0 || fd >= MAX_DIRFDS) return fail(9); /* EBADF */
   DIR *dir = g_dirs[fd];
@@ -4308,6 +4415,23 @@ static int elf_debug(void) {
 /* Destructive VM operations may touch only registered guest memory. */
 long hook_munmap_g(void *addr, size_t len) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+#ifdef __aarch64__
+  /* musl __unmapself unmaps the stack and immediately executes SYS_exit.
+   * Move the trampoline marker to a per-thread landing stack before
+   * dropping the mapping, so the next svc can stage its save frame. */
+  uint64_t *frame = g_in_guest_thread ? eom_cur_frame() : NULL;
+  if (frame && frame[480/8] - (uintptr_t)addr < len) {
+    static __thread _Alignas(16) uint8_t landing[16384];
+    uint8_t *marker = landing + sizeof(landing) - 16;
+    memcpy(marker,(void *)(uintptr_t)frame[480/8],16);
+    long rc = RET(eom_vm_unmap(addr,len));
+    if (!rc) {
+      frame[480/8] = (uintptr_t)marker;
+      if ((uintptr_t)g_clear_child_tid - (uintptr_t)addr < len) g_clear_child_tid = NULL;
+    }
+    return rc;
+  }
+#endif
   return RET(eom_vm_unmap(addr, len));
 }
 long hook_mprotect_g(void *addr, size_t len, int prot) {
@@ -4594,8 +4718,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
             /* Sandbox the x18 rewrite to libraries too: Darwin restores the
              * platform x18 on exception returns and libraries mapped by the
              * guest's ld.so never pass through the main load path. */
-            if (!getenv("EOM_X18_REWRITE_LIBS") ||
-                strcmp(getenv("EOM_X18_REWRITE_LIBS"), "0"))
+            if (getenv("EOM_X18_REWRITE_LIBS") &&
+                !strcmp(getenv("EOM_X18_REWRITE_LIBS"), "1"))
               (void)eom_x18_rewrite_mapping(fd, &ieh, r, (uint64_t)off, len);
             break;
           }

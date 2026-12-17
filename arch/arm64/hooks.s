@@ -127,16 +127,10 @@ _run_guest_thread:
     ldr     x3, [x17, #16]          // x3
     ldr     x10, [x17, #72]         // x10
     ldr     x17, [x17, #128]        // x17
-    /* Dispatch the clone child ourselves (musl/glibc __clone child
-     * protocol): pair {func,arg} is on top of the child stack. This
-     * avoids executing the guest wrapper's pop/call sequence, whose
-     * stack pointer was observed corrupted on entry in zig workers. */
-    ldr     x1, [sp]            // func
-    ldr     x0, [sp, #8]        // arg
-    add     sp, sp, #16
-    mov     x29, xzr
-    add     x30, x16, #0x10     // wrapper exit stub: mov x8,#93; svc
-    br      x1
+    // Linux clone returns zero in the child. Only the guest wrapper
+    // knows whether its function and argument live on the stack or in GPRs.
+    mov     x0, xzr
+    br      x16
 
 _hook_mmap:
     stp x29, x30, [sp, #-16]!

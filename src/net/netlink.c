@@ -431,13 +431,10 @@ static void gen_rules(nlbuf *o, uint32_t seq, uint32_t pid) {
 /* ------------------------------------------------------------------ */
 /*  Processamento do pedido                                            */
 /* ------------------------------------------------------------------ */
-long nl_sendto(int fd, const void *buf, size_t len) {
-  int peer = g_nl_peer[fd];
-  if (peer <= 0)
-    return -9;
-  if (len < sizeof(struct nlmsghdr))
-    return (long)len;
-  struct nlmsghdr *h = (struct nlmsghdr *)(uintptr_t)buf;
+/* One sendto may carry several netlink messages (common in dumps); the
+ * kernel answers each one, so a single response would leave the next
+ * recv blocking forever. */
+static int nl_respond(int peer, const struct nlmsghdr *h) {
   /* O kernel responde com nlmsg_pid = port id do solicitante (o que
    * getsockname devolveu), nao com o valor (0) do pedido. */
   uint32_t pid = (uint32_t)getpid();
@@ -475,13 +472,42 @@ long nl_sendto(int fd, const void *buf, size_t len) {
     nl_finish(&o, at);
   }
   if (o.n) {
-    ssize_t w = write(peer, o.b, o.n);
-    if (w < 0) {
-      if (getenv("ELFONMAC_DEBUG"))
-        fprintf(stderr, "[DBG] nl: write(peer=%d, %zu) falhou errno=%d\n", peer,
-                o.n, errno);
-      return -9;
+    /* SOCK_STREAM may accept only part of a large dump. */
+    size_t off = 0;
+    while (off < o.n) {
+      ssize_t w = write(peer, o.b + off, o.n - off);
+      if (w <= 0) {
+        if (getenv("ELFONMAC_DEBUG") && !w)
+          fprintf(stderr, "[DBG] nl: write(peer=%d, %zu) falhou errno=%d\n", peer,
+                  o.n, errno);
+        return -9;
+      }
+      off += (size_t)w;
     }
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr,"[DBG] nl sent %zu to peer %d\n",o.n,peer);
+  }
+  return 0;
+}
+
+long nl_sendto(int fd, const void *buf, size_t len) {
+  int peer = g_nl_peer[fd];
+  if (peer <= 0)
+    return -9;
+  const uint8_t *p = buf;
+  size_t left = len;
+  while (left >= sizeof(struct nlmsghdr)) {
+    const struct nlmsghdr *h = (const struct nlmsghdr *)p;
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DBG] nl request type=%u len=%u flags=%x left=%zu\n",
+              h->nlmsg_type, h->nlmsg_len, h->nlmsg_flags, left);
+    if (h->nlmsg_len < sizeof(*h) || h->nlmsg_len > left)
+      break;
+    int r = nl_respond(peer, h);
+    if (r < 0)
+      return r;
+    size_t step = NLMSG_ALIGN4(h->nlmsg_len);
+    p += step;
+    left -= step;
   }
   return (long)len;
 }

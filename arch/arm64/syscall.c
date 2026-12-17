@@ -111,6 +111,11 @@ extern size_t jit_region_external_size;
 #define JIT_REGION_SIZE (16ULL * 1024 * 1024)
 #define EOM_JIT_MAX_BYTES (64ULL * 1024 * 1024)
 static size_t jit_total_bytes;
+static struct { uintptr_t start; size_t left; } arena_pool[2];
+static unsigned pool_count;
+void arch_reserve_pool(uintptr_t start, size_t bytes) {
+  if (pool_count < 2) arena_pool[pool_count++] = (typeof(arena_pool[0])){start,bytes};
+}
 
 
 /* The loader's own arena is a PROT_NONE reservation we own; once the free
@@ -155,6 +160,19 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
     return NULL;
   }
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  for (unsigned i=0; i<pool_count; i++) {
+    if (arena_pool[i].left < size) continue;
+    uintptr_t p = arena_pool[i].start + arena_pool[i].left - size;
+    uintptr_t dist = p > anchor ? p-anchor : anchor-p;
+    if (dist < 0x7800000 &&
+        !mprotect((void *)p, size, PROT_READ|PROT_WRITE) &&
+        !mprotect((void *)p, page, PROT_READ|PROT_EXEC)) {
+      arena_pool[i].left -= size;
+      jit_total_bytes += size;
+      *plain = 1;
+      return (void *)p;
+    }
+  }
   uintptr_t origin = anchor & ~(uintptr_t)(page - 1);
   /* Match the 120 MiB pool window. AArch64 B has a +/-128 MiB range,
    * so retain headroom while searching most of the available branch range. */
@@ -1023,20 +1041,177 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain,
   return near_pool_n;
 }
 
+/* TPIDR_EL0 is not stable across Darwin kernel entries. Key the guest
+ * shadow by the opaque host thread identity, never by a TLS offset. */
+static struct { uintptr_t id, tp, x18, reserved; } guest_tp_slots[1025];
+void arch_register_tp(uintptr_t tp) {
+  uintptr_t id;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
+  for (size_t i = 0; i < 1024; i++) {
+    uintptr_t empty = 0;
+    if (__atomic_compare_exchange_n(&guest_tp_slots[i].id, &empty, id, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED) ||
+        empty == id) {
+      guest_tp_slots[i].tp = tp;
+      guest_tp_slots[i].x18 = 0;
+      return;
+    }
+  }
+  abort();
+}
+
+/* Return the bit positions of integer operands, excluding immediates,
+ * vector registers and PC-relative forms. */
+static unsigned x18_fields(uint32_t w) {
+  const unsigned d=1, n=1<<5, m=1<<16, t=1<<10;
+  if ((w & 0x3a000000) == 0x38000000)
+    return n | ((w & (1<<26)) ? 0 : d) |
+           ((w & 0x01200c00) == 0x00200800 ? m : 0);
+  if ((w & 0x3a000000) == 0x28000000)
+    return n | ((w & (1<<26)) ? 0 : d|t);
+  if ((w & 0x1f000000) == 0x10000000 ||
+      (w & 0x1f800000) == 0x12800000 || (w & 0x7c000000) == 0x34000000)
+    return d;
+  if ((w & 0x1f800000) == 0x11000000 || (w & 0x1f800000) == 0x12000000 ||
+      (w & 0x1f800000) == 0x13000000 || (w & 0x7fe00000) == 0x5ac00000)
+    return d|n;
+  if ((w & 0x1e000000) == 0x0a000000 || (w & 0x1f800000) == 0x13800000 ||
+      (w & 0x7fe00000) == 0x1ac00000 || (w & 0x3fe00000) == 0x1a800000 ||
+      (w & 0x1fe00000) == 0x1a000000) return d|n|m;
+  if ((w & 0x1f000000) == 0x1b000000) return d|n|m|t;
+  if ((w & 0x3fe00000) == 0x3a400000) return n | ((w & 0x800) ? 0 : m);
+  return 0;
+}
+
+static uint32_t branch_word(uintptr_t src, uintptr_t dst) {
+  intptr_t delta = dst-src;
+  if ((delta & 3) || delta < -0x8000000 || delta >= 0x8000000) abort();
+  return 0x14000000 | ((delta >> 2) & 0x03ffffff);
+}
+
+static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) {
+  unsigned rt = ins & 31, used = 1u << rt;
+  for (unsigned bits=fields; bits; bits &= bits-1)
+    used |= 1u << ((ins >> __builtin_ctz(bits)) & 31);
+  unsigned a = __builtin_ctz(~used & 0x1fe00);
+  unsigned b = __builtin_ctz(~(used | (1u<<a)) & 0x1fe00);
+  unsigned c = __builtin_ctz(~(used | (1u<<a) | (1u<<b)) & 0x1fe00);
+  int read_tp = !!(ins & 0x200000);
+  uint32_t words[22] = {
+    0xa9be03e0 | b<<10 | a,                 /* stp a,b,[sp,#-32]! */
+    0xf9000be0 | c,                         /* str c,[sp,#16] */
+    0xd53bd060 | a,                         /* mrs a,tpidrro_el0 */
+    0x580001e0 | b,                         /* ldr b, literal @18 */
+    0xf8420400 | b<<5 | c,                  /* ldr c,[b],#32 */
+    0xca000000 | a<<16 | c<<5 | c,          /* eor c,c,a */
+    0xb5ffffc0 | c,                         /* cbnz c, -2 */
+    (read_tp ? 0xf85e8000 : 0xf81e8000) | b<<5 | rt,
+    0xd503201f, read_tp ? 0xd503201f : ins, 0xd503201f,
+    0xf9400be0 | c, 0xa8c203e0 | b<<10 | a,
+  };
+  uintptr_t dst = (uintptr_t)jit_region + jit_region_used;
+  if (fields) {
+    uint32_t op = ins;
+    for (unsigned bits=fields; bits; bits &= bits-1) {
+      unsigned s = __builtin_ctz(bits);
+      if (((ins>>s)&31)==18) op ^= (c^18)<<s;
+    }
+    words[7] = 0xf85f0000 | b<<5 | c; /* ldur c,[b,#-16] */
+    if ((ins & 0x7c000000)==0x34000000) {
+      unsigned width = (ins & (1<<25)) ? 14 : 19;
+      unsigned mask = ((1u<<width)-1)<<5;
+      int32_t offset = (int32_t)((ins & mask) << (27-width)) >> (30-width);
+      words[9] = (op & ~mask) | (5<<5);
+      words[14] = words[11];
+      words[15] = words[12];
+      words[16] = branch_word(dst+64, resume-4+offset);
+    } else {
+      if (((ins>>5)&31)==31 && (fields & 32) &&
+          ((ins & 0x0a000000)==0x08000000 || (ins & 0x1f800000)==0x11000000 ||
+           (ins & 0x1fe00000)==0x0b200000)) {
+        words[8] = 0x910083e0 | a; /* original SP */
+        op ^= (31^a)<<5;
+      }
+      if ((ins & 0x1f000000)==0x10000000) {
+        unsigned imm = ((ins >> 5) & 0x7ffff) << 2 | ((ins >> 29) & 3);
+        int64_t delta = (int32_t)(imm << 11) >> 11;
+        uintptr_t pc = resume-4;
+        uintptr_t target = ins >> 31 ? (pc & ~(uintptr_t)4095) + delta*4096 : pc+delta;
+        memcpy(words+20, &target, sizeof(target));
+        op = 0x58000160 | c;
+      }
+      words[9] = op;
+      words[10] = 0xf81f0000 | b<<5 | c;
+      words[11] = 0xaa0003f2 | c<<16;
+      words[12] = 0xf9400be0 | c;
+      words[13] = 0xa8c203e0 | b<<10 | a;
+    }
+  }
+  unsigned back = fields && (ins & 0x7c000000)!=0x34000000 ? 14 : 13;
+  words[back] = branch_word(dst+4*back, resume);
+  uintptr_t slots = (uintptr_t)guest_tp_slots;
+  memcpy(words+18, &slots, sizeof(slots));
+  struct jit_code code = {.instructions=words, .length=sizeof(words), .offset=jit_region_used};
+  if (jit_write_callback(&code)) abort();
+  sys_icache_invalidate((void *)dst, sizeof(words));
+  jit_region_used += sizeof(words);
+  return (void *)dst;
+}
+
+/* A .text section can include lookup tables (notably digest constants).
+ * For a mapped ELF with a GNU sdata4 unwind index, require a matching
+ * PC-relative FDE before translating an apparent x18 instruction. */
+static const int32_t *unwind_index(const uint8_t *seg, size_t size) {
+  if (size < sizeof(Elf64_Ehdr)) return NULL;
+  const Elf64_Ehdr *eh = (const void *)seg;
+  if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_phentsize != sizeof(Elf64_Phdr) ||
+      eh->e_phoff % 8 || eh->e_phoff > size ||
+      eh->e_phnum > (size-eh->e_phoff)/sizeof(Elf64_Phdr)) return NULL;
+  const Elf64_Phdr *ph = (const void *)(seg+eh->e_phoff);
+  for (unsigned i=0; i<eh->e_phnum; i++) {
+    size_t off = ph[i].p_offset;
+    if (ph[i].p_type != PT_GNU_EH_FRAME || off%4 || off > size-12) continue;
+    const int32_t *h = (const void *)(seg+off);
+    if (h[0]==0x3b031b01 && h[2]>0 && (size_t)h[2] <= (size-off-12)/8) return h;
+  }
+  return NULL;
+}
+
+static int in_function(const uint8_t *seg, size_t size, const int32_t *h, size_t off) {
+  int64_t base = (const uint8_t *)h-seg;
+  size_t lo=0, hi=h[2];
+  while (lo<hi) {
+    size_t mid=lo+(hi-lo)/2;
+    if (base+h[3+2*mid] <= (int64_t)off) lo=mid+1;
+    else hi=mid;
+  }
+  if (!lo) return 0;
+  int64_t start=base+h[1+2*lo], fr=base+h[2+2*lo];
+  if (fr<0 || (fr&3) || (size_t)fr>size-16) return 0;
+  const int32_t *fde=(const void *)(seg+fr);
+  return start>=0 && fr+8+fde[2]==start && fde[3]>0 && off-(size_t)start<(size_t)fde[3];
+}
+
 void scan_for_syscalls(void *seg, size_t size, void *stack) {
   init_jit_region(0x1000 * 16); // 64KB JIT region
 
   uint8_t *p = seg;
   uint8_t *end = p + size;
+  const int32_t *index = unwind_index(seg, size);
 
   for (; p + 4 <= end; p += 4) {
     uint32_t instr;
     memcpy(&instr, p, 4);
 
-    if ((instr & 0xFFE0001F) != 0xD4000001)
+    int tp_op = (instr & 0xffdfffe0) == 0xd51bd040;
+    unsigned fields = x18_fields(instr), shadow = 0;
+    for (unsigned bits=fields; bits; bits &= bits-1)
+      if (((instr >> __builtin_ctz(bits)) & 31)==18) shadow = fields;
+    if (!tp_op && !shadow && (instr & 0xFFE0001F) != 0xD4000001)
       continue; // não SVC
     if (!is_exec_addr((uint64_t)((int64_t)(uintptr_t)p - img_bias)))
       continue;
+    if (shadow && index && !in_function(seg,size,index,p-(uint8_t *)seg)) continue;
 
     int nr = -1;
     if (p != (uint8_t *)seg) {
@@ -1073,7 +1248,8 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     }
     if (getenv("ELFONMAC_DEBUG"))
       printf("[HOOK] syscall %d @ %p (dispatch dinâmico)\n", nr, p);
-    trampoline = build_undefined_trampoline(return_addr, stack);
+    trampoline = (tp_op || shadow) ? shadow_trampoline(instr, (uintptr_t)return_addr, shadow)
+                                   : build_undefined_trampoline(return_addr, stack);
     for (int attempt = 0; !trampoline && attempt < 4; attempt++) {
       /* Fresh near region: the previous placement may sit at the edge of the
        * branch range or on a page that cannot be written right now. */
@@ -1130,10 +1306,15 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
     jit_region_used = (jit_region_used + page - 1) & ~(page - 1);
     if (jit_region_used > jit_region_size) jit_region_used = jit_region_size;
   }
+  if (g_runtime_syscalls) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    for (int i = 0; i <= near_pool_n; i++)
+      if (near_pool[i].plain)
+        near_pool[i].used = (near_pool[i].used + page-1) & ~(page-1);
+  }
   img_vmin = vaddr_lo;
   img_vmax = vaddr_lo + size;
   img_bias = (int64_t)(uintptr_t)base - (int64_t)vaddr_lo;
-  near_force_new = 1; /* dedicate this module's first pool */
   if (module_jit_region && module_jit_size) {
     /* Dedicated region adjacent to this image: every site is in B range. */
     jit_region = module_jit_region;
@@ -1141,8 +1322,7 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
     jit_region_used = 0;
     jit_region_plain = 0; /* MAP_JIT arena: W^X toggled around writes */
   }
-  n_exec_ranges = 0;
-  arch_add_exec_range(vaddr_lo, size);
+  if (!n_exec_ranges) arch_add_exec_range(vaddr_lo, size);
   arch_patch_segment(base, size);
   n_exec_ranges = saved_nranges;
   memcpy(exec_ranges, saved_ranges, sizeof(exec_ranges));
@@ -1187,6 +1367,7 @@ void arch_patch_segment(void *seg, size_t size) {
 }
 
 void arch_enter(void *entry, int argc, const char **argv) {
+  arch_register_tp(g_guest_tp);
   g_runtime_syscalls = 1;
   run_linux_entry((void (*)(void))entry, argc, argv, g_guest_stack_top);
 }

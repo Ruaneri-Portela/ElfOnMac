@@ -72,7 +72,7 @@ static void trace_alloc(const char *what,size_t n,void *tag){
   fprintf(stderr,"[ALLOC] %s(%zu) from %s\n",what,n,
           info.dli_sname?info.dli_sname:"?");
 }
-static void *allocate(size_t n,int zero){
+static void *allocate(size_t n,int zero,size_t alignment){
   pthread_once(&once,setup);
   if(!n)n=1;
   trace_alloc(zero?"calloc":"malloc",n,__builtin_return_address(0));
@@ -82,8 +82,12 @@ static void *allocate(size_t n,int zero){
   if(n>max_one||n>budget-used){errno=ENOMEM;goto done;}
   size_t slot=find(NULL);
   if(slot==SLOTS){errno=ENOMEM;goto done;}
+  if(check_mode()&&n>SIZE_MAX-16){errno=ENOMEM;goto done;}
   size_t bytes=check_mode()?n+16:n;
-  ptr=zero?calloc(1,bytes):malloc(bytes);
+  if(alignment){
+    int e=posix_memalign(&ptr,alignment,bytes);
+    if(e){errno=e;ptr=NULL;}
+  }else ptr=zero?calloc(1,bytes):malloc(bytes);
   if(ptr){
     live[slot]=(allocation){ptr,ptr,n,__builtin_return_address(0)};
     if(check_mode())write_canary(&live[slot]);
@@ -94,34 +98,20 @@ done:
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
   return ptr;
 }
-void *eom_stub_malloc(size_t n){return allocate(n,0);}
 void *eom_stub_aligned_alloc(size_t alignment,size_t n){
-  pthread_once(&once,setup);
-  trace_alloc("aligned_alloc",n,__builtin_return_address(0));
   if(!alignment||(alignment&(alignment-1))){errno=EINVAL;return NULL;}
-  if(!n)n=1;
-  size_t total=n+alignment;
-  if(total<n){errno=ENOMEM;return NULL;}
-  pthread_mutex_lock(&lock);
-  verify_locked();
-  void *ptr=NULL;
-  if(total>max_one||total>budget-used){errno=ENOMEM;goto done;}
-  size_t slot=find(NULL);
-  if(slot==SLOTS){errno=ENOMEM;goto done;}
-  void *raw=malloc(check_mode()?total+16:total);
-  if(raw){
-    ptr=(void *)(((uintptr_t)raw+alignment-1)&~(uintptr_t)(alignment-1));
-    live[slot]=(allocation){ptr,raw,total,__builtin_return_address(0)};
-    if(check_mode())write_canary(&live[slot]);
-    used+=total;
-  }
-done:
-  {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
-  return ptr;
+  return allocate(n,0,alignment<sizeof(void *)?sizeof(void *):alignment);
 }
+void *eom_stub_malloc(size_t n){return allocate(n,0,0);}
 void *eom_stub_calloc(size_t count,size_t n){
   if(count&&n>SIZE_MAX/count){errno=ENOMEM;return NULL;}
-  return allocate(count*n,1);
+  return allocate(count*n,1,0);
+}
+void *eom_stub_memalign(size_t alignment,size_t n){
+  if(alignment<sizeof(void *)||(alignment&(alignment-1))){
+    errno=EINVAL;return NULL;
+  }
+  return allocate(n,0,alignment);
 }
 int eom_stub_free(void *ptr){
   if(!ptr)return 0;
@@ -140,18 +130,13 @@ void *eom_stub_realloc(void *ptr,size_t n){
   verify_locked();
   size_t i=find(ptr);void *next=NULL;
   if(i==SLOTS){errno=EINVAL;goto done;}
-  if(live[i].ptr!=live[i].base){
-    /* Aligned allocation: cannot hand the interior pointer to realloc. */
-    size_t old_size=live[i].size;
-    pthread_mutex_unlock(&lock);
-    next=eom_stub_malloc(n);
-    if(next){memcpy(next,ptr,old_size<n?old_size:n);eom_stub_free(ptr);}
-    return next;
-  }
   if(n>max_one||n>budget-used+live[i].size){errno=ENOMEM;goto done;}
+  if(check_mode()&&n>SIZE_MAX-16){errno=ENOMEM;goto done;}
   size_t bytes=check_mode()?n+16:n;
-  next=realloc(ptr,bytes);
+  next=malloc(bytes);
   if(next){
+    memcpy(next,ptr,n<live[i].size?n:live[i].size);
+    free(ptr);
     used=used-live[i].size+n;
     live[i]=(allocation){next,next,n,__builtin_return_address(0)};
     if(check_mode())write_canary(&live[i]);
@@ -172,6 +157,7 @@ size_t eom_stub_alloc_bytes(void){
   pthread_mutex_lock(&lock);size_t n=used;pthread_mutex_unlock(&lock);return n;
 }
 size_t eom_stub_malloc_usable_size(const void *ptr){
+  if(!ptr)return 0;
   pthread_mutex_lock(&lock);
   size_t i=find((void *)ptr);
   size_t n=i==SLOTS?0:live[i].size;

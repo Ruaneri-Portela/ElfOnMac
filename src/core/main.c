@@ -1086,14 +1086,46 @@ static void *eom_watchdog_thread(void *arg) {
   return NULL;
 }
 
-/* The x18 rewrite is on by default now that its patch list is cached on
- * disk; EOM_X18_REWRITE=0 restores the raw (intermittently corrupting) path. */
+/* Legacy register substitution is opt-in; the JIT uses per-thread shadows. */
 static int x18_rewrite_enabled(void) {
   const char *v = getenv("EOM_X18_REWRITE");
-  return !v || strcmp(v, "0");
+  return v && !strcmp(v, "1");
+}
+
+/* The kernel reports a process's command line from the original argument
+ * strings on the stack. Keep heap copies for the loader and the guest, and
+ * overwrite that stack area with the Linux executable's name so `ps` and
+ * similar listings show the guest program instead of ElfOnMac. */
+static char *g_title_span;
+static size_t g_title_span_len;
+static void title_prepare(int argc, const char **argv) {
+  if (argc <= 0 || !argv[0] || !argv[argc - 1]) return;
+  char *start = (char *)argv[0];
+  char *end = (char *)argv[argc - 1] + strlen(argv[argc - 1]) + 1;
+  if (end <= start) return;
+  for (int i = 0; i < argc; i++) {
+    if (!argv[i] || (char *)argv[i] < start || (char *)argv[i] >= end) return;
+  }
+  g_title_span = start;
+  g_title_span_len = (size_t)(end - start);
+  for (int i = 0; i < argc; i++) {
+    const char *copy = strdup(argv[i]);
+    if (!copy) { g_title_span = NULL; return; }
+    argv[i] = copy;
+  }
+}
+static void title_apply(const char *title) {
+  if (!g_title_span || !title || !*title) return;
+  memset(g_title_span, 0, g_title_span_len);
+  size_t n = strlen(title);
+  if (n >= g_title_span_len) n = g_title_span_len - 1;
+  memcpy(g_title_span, title, n);
+  setprogname(title);
+  pthread_setname_np(title);
 }
 
 int main(int argc, const char **argv) {
+  title_prepare(argc, argv);
   setvbuf(stdout, NULL, _IONBF, 0);
   install_crash_handler();
   if (getenv("EOM_DEMAND_STACK")) eom_demand_start();
@@ -1399,7 +1431,6 @@ int main(int argc, const char **argv) {
         arm_arena = mmap(NULL, arm_arena_size, PROT_NONE,
                          MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         if (arm_arena == MAP_FAILED) die("mmap arena");
-        arch_set_arena_range((uint64_t)(uintptr_t)arm_arena, arm_arena_size);
         desired = (uint8_t *)arm_arena + 0x100000;
         if (mprotect(desired, hi - lo, PROT_READ | PROT_WRITE) != 0)
           die("mprotect load image");
@@ -1483,7 +1514,7 @@ int main(int argc, const char **argv) {
    * is used only inside the PROT_NONE arena owned by this loader. */
   if (eh.e_machine == EM_AARCH64) {
     size_t span = (size_t)(hi - lo);
-    jit_region_external_size = 4ULL * 1024 * 1024;
+    jit_region_external_size = 16ULL * 1024 * 1024;
     uintptr_t image_end = (uintptr_t)base + span;
     if (arm_arena != MAP_FAILED) {
       uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
@@ -1695,6 +1726,20 @@ int main(int argc, const char **argv) {
                 MAP_PRIVATE | MAP_ANON, -1, 0);
     if (ib == MAP_FAILED)
       die("mmap interp");
+#ifdef __aarch64__
+    if (arm_arena != MAP_FAILED) {
+      uintptr_t end = (uintptr_t)arm_arena + arm_arena_size;
+      size_t bytes = 16*1024*1024;
+      for (unsigned i=0; i<2; i++) {
+        uintptr_t pool = end - bytes - i*80ULL*1024*1024;
+        if (image_end <= pool && (jit_end <= pool || jit_start >= pool+bytes) &&
+            ((uintptr_t)ib + ispan <= pool || (uintptr_t)ib >= pool+bytes)) {
+          extern void arch_reserve_pool(uintptr_t, size_t);
+          arch_reserve_pool(pool, bytes);
+        }
+      }
+    }
+#endif
     if (eom_vm_register_image(ib, ispan)) die("register interpreter image");
     for (int i = 0; i < ieh.e_phnum; i++) {
       if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)
@@ -2774,6 +2819,10 @@ int main(int argc, const char **argv) {
     pthread_jit_write_protect_np(0);
   void *entry = has_interp ? (void *)interp_entry
                            : (void *)((uint8_t *)base + (eh.e_entry - lo));
+  {
+    const char *name = strrchr(elf_path, '/');
+    title_apply(name ? name + 1 : elf_path);
+  }
   arch_enter(entry, guest_argc, guest_argv);
   return 0;  arch_enter(entry, guest_argc, guest_argv);
   return 0;

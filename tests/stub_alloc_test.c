@@ -28,6 +28,15 @@ int main(void){
   char *s=eom_stub_strdup("abc");
   assert(s&&!strcmp(s,"abc")&&eom_stub_alloc_bytes()==20);
   assert(!eom_stub_free(a)&&!eom_stub_free(s)&&eom_stub_alloc_bytes()==0);
+  assert(!eom_stub_malloc_usable_size(NULL));
+  assert(!eom_stub_memalign(3,16)&&errno==EINVAL);
+  unsigned char *aligned=eom_stub_memalign(64,16);
+  assert(aligned&&!( (uintptr_t)aligned&63)&&eom_stub_alloc_bytes()==16);
+  aligned[0]=42;
+  unsigned char *grown=eom_stub_realloc(aligned,32);
+  assert(grown&&grown[0]==42&&eom_stub_alloc_bytes()==32);
+  assert(!eom_stub_free(grown)&&eom_stub_alloc_bytes()==0);
+  assert(!eom_stub_memalign(64,33)&&errno==ENOMEM);
   puts("bounded libc stub allocator passed");
   return 0;
 }
