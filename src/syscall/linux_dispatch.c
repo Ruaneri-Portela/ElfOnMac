@@ -4232,7 +4232,9 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
       struct pollfd wp = {fd, POLLIN, 0};
       if (poll(&wp, 1, 50) <= 0) return fail(11); /* EAGAIN */
     }
+    if ((flags & 0x22) == 0x22 && len == 0) return (long)nl_pending(fd);
     long n = RET(recv(fd, buf, len, native));
+    if (n > 0 && !(flags & 2)) nl_consumed(fd, (size_t)n);
     if (elf_debug()) fprintf(stderr,"[DBG] nl received %ld\n",n);
     if (n >= 0 && sa && salenp) {
       uint32_t *cap = salenp;
@@ -4468,12 +4470,14 @@ long hook_recvmsg(int fd, void *msg, int flags) {
     memset(&mm, 0, sizeof(mm));
     mm.msg_iov = m->msg_iov;
     mm.msg_iovlen = (int)m->msg_iovlen;
-    if (elf_debug()) {
-      const struct iovec *iv = (const struct iovec *)m->msg_iov;
-      fprintf(stderr, "[DBG] nl recvmsg flags=%#x iovlen=%u iov0=%zu\n", flags,
-              (unsigned)m->msg_iovlen, iv ? iv[0].iov_len : 0);
-    }
+    const struct iovec *iv = (const struct iovec *)m->msg_iov;
+    size_t iovtot = 0;
+    for (unsigned i = 0; i < m->msg_iovlen && iv; i++) iovtot += iv[i].iov_len;
+    /* libnetlink dimensiona o buffer com recvmsg(MSG_PEEK|MSG_TRUNC, iov=0).
+     * O Darwin devolve 0 nesse caso; informamos o que esta pendente. */
+    if ((flags & 0x22) == 0x22 && iovtot == 0) return (long)nl_pending(fd);
     long r = RET(recvmsg(fd, &mm, flags));
+    if (r > 0 && !(flags & 2)) nl_consumed(fd, (size_t)r);
     if (elf_debug())
       fprintf(stderr, "[DBG] nl recvmsg -> %ld\n", r);
     return r;
@@ -4833,6 +4837,12 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
    * let redirected output become input to the next guest process. */
   if (path && !strcmp(path, "/dev/null"))
     return RET(open("/dev/null", linux_to_mac_open_flags(flags), mode));
+  /* /dev/tty is the process's controlling terminal, not a filesystem
+   * object: resolve it to the host node even inside a chroot (where the
+   * extracted rootfs has no device nodes). Without this an interactive
+   * shell reads EIO from a placeholder and believes it is orphaned. */
+  if (path && !strcmp(path, "/dev/tty"))
+    return RET(open("/dev/tty", linux_to_mac_open_flags(flags), mode));
   /* Rootfs extraidos nao tem device nodes: /dev/urandom e /dev/random
    * leem a entropia do /dev/urandom do host. */
   if (path && (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random"))) {
@@ -10029,6 +10039,7 @@ long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig) {
   (void)sig;
   if (flags & ~1) return fail(22);
   if (flags & 1) { /* RSEQ_FLAG_UNREGISTER */
+    if (area) return fail(22);
     g_rseq_area = NULL;
     return 0;
   }
@@ -10131,7 +10142,7 @@ typedef struct eom_uring {
   int poll_running, poll_cancel;
   uint64_t poll_udata;
   int timeout_running, timeout_cancel;
-  uint64_t timeout_udata;
+  uint64_t timeout_udata, timeout_deadline;
 } eom_uring_t;
 static eom_uring_t *g_uring[EOM_URING_MAX];
 static unsigned g_uring_seq;
@@ -10188,6 +10199,18 @@ struct eom_uring_params {
   } cq_off;
 };
 
+static int uring_op_supported(unsigned op) {
+  switch (op) {
+  case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 8: case 9:
+  case 10: case 11: case 13: case 14: case 16: case 17: case 18: case 19:
+  case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27:
+  case 28: case 29: case 30: case 33: case 34: case 35: case 36: case 37:
+  case 38: case 39: case 40: case 41: case 42: case 43: case 44: case 45:
+    return 1;
+  default:
+    return 0;
+  }
+}
 static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   ssize_t r;
   int fd = s->fd;
@@ -10285,17 +10308,27 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
       return -22;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t deadline = (uint64_t)now.tv_sec * 1000000000ull +
-                        (uint64_t)now.tv_nsec +
-                        (uint64_t)req.tv_sec * 1000000000ull +
-                        (uint64_t)req.tv_nsec;
+    uint64_t nowv =
+        (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+    /* IORING_TIMEOUT_ABS: timespec absoluto em vez de relativo. */
+    uint64_t deadline =
+        (s->rw_flags & 2)
+            ? (uint64_t)req.tv_sec * 1000000000ull + (uint64_t)req.tv_nsec
+            : nowv + (uint64_t)req.tv_sec * 1000000000ull +
+                  (uint64_t)req.tv_nsec;
     pthread_mutex_lock(&u->lock);
     u->timeout_running = 1;
     u->timeout_udata = s->user_data;
     u->timeout_cancel = 0;
+    u->timeout_deadline = deadline;
     pthread_mutex_unlock(&u->lock);
     int canceled = 0;
     for (;;) {
+      pthread_mutex_lock(&u->lock);
+      deadline = u->timeout_deadline;
+      canceled = u->timeout_cancel;
+      pthread_mutex_unlock(&u->lock);
+      if (canceled) break;
       clock_gettime(CLOCK_MONOTONIC, &now);
       uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
       if (n >= deadline) break;
@@ -10307,10 +10340,6 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
         sl.tv_nsec = 10000000L;
       }
       nanosleep(&sl, NULL);
-      pthread_mutex_lock(&u->lock);
-      canceled = u->timeout_cancel;
-      pthread_mutex_unlock(&u->lock);
-      if (canceled) break;
     }
     pthread_mutex_lock(&u->lock);
     u->timeout_running = 0;
@@ -10381,6 +10410,18 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   }
   case 34: /* SHUTDOWN */
     return hook_shutdown(fd, (int)s->len);
+  case 40: { /* MSG_RING: entrega um CQE direto no anel alvo */
+    eom_uring_t *t =
+        (s->fd >= 0 && s->fd < EOM_URING_MAX) ? g_uring[s->fd] : NULL;
+    if (!t) return -9; /* EBADF */
+    eom_uring_sqe_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.user_data = s->off; /* dado transportado */
+    uring_post_cqe(t, &tmp, (int64_t)s->len);
+    return 0;
+  }
+  case 45: /* SOCKET */
+    return hook_socket((int)s->fd, (int)s->off, (int)s->len);
   case 4: /* READ_FIXED */ {
     if (s->buf_index >= u->n_bufs) return -22;
     struct iovec *b = &u->reg_bufs[s->buf_index];
@@ -10515,6 +10556,17 @@ long hook_io_uring_setup(unsigned entries, void *params) {
   while (e < entries) e <<= 1;
   entries = e;
   unsigned cqe = entries * 2;
+  {
+    uint32_t req_flags = 0, req_cqe = 0;
+    memcpy(&req_cqe, (char *)params + 4, 4); /* cq_entries */
+    memcpy(&req_flags, (char *)params + 8, 4); /* flags */
+    if ((req_flags & 8) && req_cqe > cqe) { /* IORING_SETUP_CQSIZE */
+      unsigned c = 1;
+      while (c < req_cqe) c <<= 1;
+      if (c > 4096) c = 4096;
+      cqe = c;
+    }
+  }
   const char *tmp = eom_tmp_root();
   if (!tmp || !*tmp) return fail(2);
   char path[EOM_PATH_CAP];
@@ -10624,8 +10676,25 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
       pthread_mutex_lock(&u->lock);
       if (s.opcode == 12) {
         if (u->timeout_running && u->timeout_udata == s.addr) {
-          u->timeout_cancel = 1;
-          found = 1;
+          if (s.rw_flags & 1) { /* IORING_TIMEOUT_UPDATE */
+            struct timespec *nts = (struct timespec *)(uintptr_t)s.off;
+            if (nts) {
+              struct timespec now;
+              clock_gettime(CLOCK_MONOTONIC, &now);
+              uint64_t nowv = (uint64_t)now.tv_sec * 1000000000ull +
+                              (uint64_t)now.tv_nsec;
+              u->timeout_deadline =
+                  (s.rw_flags & 2)
+                      ? (uint64_t)nts->tv_sec * 1000000000ull +
+                            (uint64_t)nts->tv_nsec
+                      : nowv + (uint64_t)nts->tv_sec * 1000000000ull +
+                            (uint64_t)nts->tv_nsec;
+              found = 1;
+            }
+          } else {
+            u->timeout_cancel = 1;
+            found = 1;
+          }
         }
       } else {
         if (u->poll_running && u->poll_udata == s.addr) {
@@ -10708,11 +10777,43 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
     u->n_files = 0;
     return 0;
   case 4: /* IORING_REGISTER_EVENTFD */
+  case 10: /* IORING_REGISTER_EVENTFD_ASYNC */
     u->eventfd = arg ? *(const int *)arg : -1;
     return 0;
   case 5: /* IORING_UNREGISTER_EVENTFD */
     u->eventfd = -1;
     return 0;
+  case 8: { /* IORING_REGISTER_PROBE */
+    struct eom_uring_probe {
+      uint8_t last_op, ops_len;
+      uint16_t resv;
+      uint32_t resv2[3];
+      struct { uint8_t op, resv; uint16_t flags; uint32_t resv2; } ops[];
+    } *pb = arg;
+    if (!pb) return fail(14);
+    unsigned n = nr_args > 64 ? 64 : nr_args;
+    pb->last_op = 45;
+    pb->ops_len = (uint8_t)n;
+    pb->resv = 0;
+    memset(pb->resv2, 0, sizeof(pb->resv2));
+    for (unsigned i = 0; i < n; i++) {
+      pb->ops[i].op = (uint8_t)i;
+      pb->ops[i].resv = 0;
+      pb->ops[i].flags = (uint16_t)(uring_op_supported(i) ? 1 : 0);
+      pb->ops[i].resv2 = 0;
+    }
+    return 0;
+  }
+  case 9: { /* IORING_REGISTER_FILES_UPDATE */
+    struct { uint32_t offset; int32_t resv; uint64_t fds; } *up = arg;
+    if (!up || !up->fds) return fail(14);
+    const int *fds = (const int *)(uintptr_t)up->fds;
+    for (unsigned i = 0; i < nr_args; i++) {
+      uint64_t idx = up->offset + i;
+      if (idx < u->n_files) u->reg_files[idx] = fds[i];
+    }
+    return 0;
+  }
   case 13: /* IORING_REGISTER_RING_FDS */
     return 0;
   default:
@@ -10732,7 +10833,18 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
   switch (request) {
   case 0: /* PTRACE_TRACEME */
     return 0;
-  case 1: case 2: case 3: { /* PEEKTEXT/PEEKDATA/PEEKUSER */
+  case 3: case 6: { /* PEEKUSER/POKEUSER: offset no struct user */
+    uint64_t regs[34];
+    long r = hook_ptrace(request == 3 ? 12 : 13, pid, NULL, regs, 0, 0,
+                         resume_pc, frame);
+    if (r < 0) return r;
+    if ((unsigned long)addr % 8 || addr >= (void *)(34 * 8)) return fail(5);
+    unsigned idx = (unsigned long)addr / 8;
+    if (request == 3) return (long)regs[idx];
+    regs[idx] = (long)data;
+    return hook_ptrace(13, pid, NULL, regs, 0, 0, resume_pc, frame);
+  }
+  case 1: case 2: { /* PEEKTEXT/PEEKDATA */
     uintptr_t lo = 0, hi = 0;
     int prot = 0, sh = 0, an = 0;
     if (!addr || !eom_vm_query(addr, &lo, &hi, &prot, &sh, &an) ||
@@ -10742,7 +10854,7 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     memcpy(&v, addr, sizeof(v));
     return v;
   }
-  case 4: case 5: case 6: { /* POKETEXT/POKEDATA/POKEUSER */
+  case 4: case 5: { /* POKETEXT/POKEDATA */
     uintptr_t lo = 0, hi = 0;
     int prot = 0, sh = 0, an = 0;
     if (!addr || !eom_vm_query(addr, &lo, &hi, &prot, &sh, &an) ||
@@ -10798,6 +10910,12 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
   case 0x4200: /* PTRACE_SETOPTIONS */
   case 0x4202: /* PTRACE_GETEVENTMSG */
     return 0; /* nao ha parada real: controle vira no-op */
+  case 0x420a: /* PTRACE_GETSIGMASK */
+    if ((size_t)addr != 8 || !data) return fail(22);
+    return hook_rt_sigprocmask(0, NULL, data, 8);
+  case 0x420b: /* PTRACE_SETSIGMASK */
+    if ((size_t)addr != 8 || !data) return fail(22);
+    return hook_rt_sigprocmask(2, data, NULL, 8);
   case 0x4201: /* PTRACE_GETSIGINFO */
   case 0x4203: /* PTRACE_SETSIGINFO */
     return fail(22); /* EINVAL: sem sinal de parada */
@@ -10921,7 +11039,8 @@ static int bpf_map_find(eom_bpf_map_t *m, const void *key) {
   if (m->type == EOM_BPF_MAP_ARRAY) {
     uint32_t idx;
     memcpy(&idx, key, 4);
-    return idx < m->max_entries && m->used[idx] ? (int)idx : -1;
+    /* Arrays sao pre-alocados: qualquer indice valido existe (valor 0). */
+    return idx < m->max_entries ? (int)idx : -1;
   }
   for (unsigned i = 0; i < m->max_entries; i++)
     if (m->used[i] && !memcmp(m->keys + (size_t)i * m->key_size, key,
@@ -11024,6 +11143,44 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         if (src == 1) reg[dst] = (uint32_t)in.imm; /* BPF_PSEUDO_MAP_FD */
         else reg[dst] = imm;
         pc++;
+      } else if ((op & 0xe0) == 0x20 || (op & 0xe0) == 0x40) {
+        /* BPF_LD ABS/IND: leitura do "pacote" (data_in); X = r7. */
+        int is_ind = (op & 0x40) != 0;
+        uint32_t off = (uint32_t)in.imm + (is_ind ? (uint32_t)reg[7] : 0);
+        uint64_t v = 0;
+        int ok = 0;
+        switch (op & 0x18) {
+        case 0x00:
+          if (off + 4 <= data_len) {
+            uint32_t x;
+            memcpy(&x, data + off, 4);
+            v = ntohl(x);
+            ok = 1;
+          }
+          break;
+        case 0x08:
+          if (off + 2 <= data_len) {
+            uint16_t x;
+            memcpy(&x, data + off, 2);
+            v = ntohs(x);
+            ok = 1;
+          }
+          break;
+        case 0x10:
+          if (off < data_len) {
+            v = data[off];
+            ok = 1;
+          }
+          break;
+        default:
+          if (off + 8 <= data_len) {
+            memcpy(&v, data + off, 8);
+            ok = 1;
+          }
+          break;
+        }
+        if (!ok) return 0; /* falha de load: filtro retorna 0 (drop) */
+        reg[0] = v;
       } else {
         *status = -22;
         return -1;
@@ -11033,10 +11190,11 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
       uint64_t addr =
           (cls == 0x01 ? reg[src] : reg[dst]) + (int64_t)in.off;
       if (cls == 0x01) { /* LDX MEM */
+        int memsx = (op & 0xe0) == 0x80; /* BPF_MEMSX: estende o sinal */
         switch (op & 0x18) {
-        case 0x00: { uint32_t v; memcpy(&v, (void *)(uintptr_t)addr, 4); reg[dst] = v; break; }
-        case 0x08: { uint16_t v; memcpy(&v, (void *)(uintptr_t)addr, 2); reg[dst] = v; break; }
-        case 0x10: { uint8_t v; memcpy(&v, (void *)(uintptr_t)addr, 1); reg[dst] = v; break; }
+        case 0x00: { uint32_t v; memcpy(&v, (void *)(uintptr_t)addr, 4); reg[dst] = memsx ? (uint64_t)(int64_t)(int32_t)v : v; break; }
+        case 0x08: { uint16_t v; memcpy(&v, (void *)(uintptr_t)addr, 2); reg[dst] = memsx ? (uint64_t)(int64_t)(int16_t)v : v; break; }
+        case 0x10: { uint8_t v; memcpy(&v, (void *)(uintptr_t)addr, 1); reg[dst] = memsx ? (uint64_t)(int64_t)(int8_t)v : v; break; }
         default: { uint64_t v; memcpy(&v, (void *)(uintptr_t)addr, 8); reg[dst] = v; break; }
         }
       } else if (cls == 0x02) { /* ST IMM */
@@ -11219,8 +11377,17 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         }
         case 17: /* get_cgroup_classid */
         case 35: /* get_current_task */
+        case 43: /* get_numa_node_id */
+        case 45: /* get_socket_cookie */
+        case 60: /* get_current_cgroup_id */
+        case 82: /* get_current_task_btf */
           reg[0] = 0;
           break;
+        case 46: { /* get_socket_uid */
+          int rooted = g_chroot_dir && *g_chroot_dir;
+          reg[0] = rooted ? 0 : (uint32_t)getuid();
+          break;
+        }
         default:
           reg[0] = (uint64_t)(int64_t)-95; /* EOPNOTSUPP */
           break;
@@ -11342,8 +11509,13 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
       start = (unsigned)pos + 1;
     }
     for (unsigned i = start; i < m->max_entries; i++)
-      if (m->used[i]) {
-        memcpy(next, m->keys + (size_t)i * m->key_size, m->key_size);
+      if (m->type == EOM_BPF_MAP_ARRAY || m->used[i]) {
+        if (m->type == EOM_BPF_MAP_ARRAY) {
+          uint32_t idx = i; /* em arrays a chave e o proprio indice */
+          memcpy(next, &idx, sizeof(idx));
+        } else {
+          memcpy(next, m->keys + (size_t)i * m->key_size, m->key_size);
+        }
         return 0;
       }
     return fail(2); /* ENOENT */
