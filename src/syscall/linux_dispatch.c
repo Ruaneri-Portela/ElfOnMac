@@ -3584,7 +3584,13 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     scratch->args[k++]=(char *)scratch->plan.argv[a];
   scratch->args[k]=NULL;
 
-  if (eom_hard_mode() == EOM_HARD_MACOS || getenv("EOM_INPROC_EXEC")) {
+  /* In-process exec is the default inside any chroot: the loader binary
+   * may not exist in the guest namespace (native chroot), and re-entering
+   * the already-mapped loader avoids re-executing it. EOM_NO_INPROC_EXEC=1
+   * restores the subprocess path. */
+  if (!getenv("EOM_NO_INPROC_EXEC") &&
+      (eom_hard_mode() == EOM_HARD_MACOS || g_chroot_dir ||
+       getenv("EOM_INPROC_EXEC"))) {
     /* Exec em processo: as paginas do loader/macOS ja estao mapeadas
 
      * (herdadas do fork), entao reentramos no main carregado em vez de
