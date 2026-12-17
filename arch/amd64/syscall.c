@@ -196,7 +196,7 @@ void arch_add_imm_addr(uint64_t vaddr) {
     imm_addrs[n_imm_addrs++] = vaddr;
 }
 
-#define MAX_FS_ADDRS 1024
+#define MAX_FS_ADDRS 8192
 static uint64_t fs_addrs[MAX_FS_ADDRS];
 static int n_fs_addrs;
 
@@ -751,6 +751,10 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 274: return hook_get_robust_list((int)a0, (void **)a1,
                                          (size_t *)a2);
   case 158: /* ARCH_SET_FS */
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[ARCH_PRCTL] cmd=%#llx arg=%#llx guest_fs=%#llx\n",
+              (unsigned long long)a0, (unsigned long long)a1,
+              (unsigned long long)guest_fs_base);
     if (a0 == 0x1002) {
       guest_fs_base = guest_to_host((uint64_t)a1);
       return 0;
@@ -1271,6 +1275,9 @@ static void *emit_arith_helper(uint64_t addr, int reg, int op, uint64_t ret) {
 /* Helper para `mov %fs:0x0,%reg': le o TLS guardado pelo arch_prctl. */
 static uint64_t read_guest_fs(amd64_regs_t *r,uint64_t displacement){
   (void)r;
+  if (getenv("ELFONMAC_DEBUG") && !guest_fs_base)
+    fprintf(stderr, "[FS-READ] base=0 disp=%#llx\n",
+            (unsigned long long)displacement);
   uint64_t value;
   memcpy(&value,(void *)(uintptr_t)(guest_fs_base+displacement),sizeof(value));
   return value;
@@ -1425,7 +1432,7 @@ void arch_patch_segment(void *seg, size_t size) {
 
 
   /* Capstone: lista de imediatos absolutos antes de qualquer patch */
-  static imm_patch_t imms[16384], fsimms[256];
+  static imm_patch_t imms[16384], fsimms[8192];
   size_t nfs = 0;
   size_t nimms = collect_imm_patches(seg, size, imms, 16384, NULL, 0, NULL);
   if (getenv("ELFONMAC_NO_IMM"))
@@ -1433,7 +1440,7 @@ void arch_patch_segment(void *seg, size_t size) {
 
   static uint64_t sites[16384];
   size_t nsites =
-      collect_code_info(seg, size, sites, 16384, fsimms, 256, &nfs);
+      collect_code_info(seg, size, sites, 16384, fsimms, 8192, &nfs);
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[JIT-DBG] seg=%p size=%#zx bias=%lld fs_addrs=%d nfs=%zu\n",
             seg, size, (long long)img_bias, n_fs_addrs, nfs);
@@ -1498,6 +1505,9 @@ void arch_patch_segment(void *seg, size_t size) {
   for (size_t i = 0; i < nfs; i++) {
     imm_patch_t *m = &fsimms[i];
     uint8_t *site = (uint8_t *)seg + m->off;
+    if (getenv("ELFONMAC_DEBUG") && m->disp == 0x28)
+      fprintf(stderr, "[FS-PATCH] site=%p disp=%#llx\n", site,
+              (unsigned long long)m->disp);
     uint64_t ret = (uint64_t)(site + m->len);
     void *h = emit_fs_helper(m->reg, m->disp, ret);
     int64_t delta=(int64_t)h-((int64_t)site+5);

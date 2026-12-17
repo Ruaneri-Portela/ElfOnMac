@@ -11,6 +11,7 @@
 #include <pthread.h>
 
 #include <errno.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -285,6 +286,34 @@ static size_t mount_field_escape(char *dst, size_t cap, const char *src) {
   return n;
 }
 
+/* Classifica /proc[/self|/<pid>[/task/<tid>]]/{mounts,mountinfo}.
+ * 1 = mounts, 2 = mountinfo, 0 = outro. Programas como o df do coreutils
+ * usam /proc/<getpid()>/mountinfo e /proc/<getpid()>/mounts, nao "self". */
+static int proc_mount_path(const char *p) {
+  if (!p) return 0;
+  if (!strcmp(p, "/proc/mounts")) return 1;
+  if (strncmp(p, "/proc/", 6)) return 0;
+  const char *q = p + 6;
+  if (!strncmp(q, "self/", 5))
+    q += 5;
+  else if (!strncmp(q, "thread-self/", 12))
+    q += 12;
+  else {
+    if (!isdigit((unsigned char)*q)) return 0;
+    while (isdigit((unsigned char)*q)) q++;
+    if (*q == '/') q++;
+    if (!strncmp(q, "task/", 5)) {
+      q += 5;
+      if (!isdigit((unsigned char)*q)) return 0;
+      while (isdigit((unsigned char)*q)) q++;
+      if (*q == '/') q++;
+    }
+  }
+  if (!strcmp(q, "mounts")) return 1;
+  if (!strcmp(q, "mountinfo")) return 2;
+  return 0;
+}
+
 /* Gera o conteudo de um arquivo virtual. */
 static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   *is_dir = 0;
@@ -402,7 +431,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     *len = strlen(data);
     return 0;
   }
-  if (!strcmp(p, "/proc/mounts") || !strcmp(p, "/proc/self/mounts")) {
+  int mount_kind = proc_mount_path(p);
+  if (mount_kind) {
     struct statfs *mnt = NULL;
     int n = getmntinfo(&mnt, MNT_NOWAIT);
     char *data = calloc(1, 8192);
@@ -410,9 +440,16 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     for (int i = 0; n > 0 && i < n; i++) {
       const char *fs = mnt[i].f_fstypename;
       if (!strcmp(fs, "msdos")) fs = "vfat";
-      k += snprintf(data + k, 8192 - k, "%s %s %s rw,relatime 0 0\n",
-                    mnt[i].f_mntfromname[0] ? mnt[i].f_mntfromname : "none",
-                    mnt[i].f_mntonname, fs);
+      const char *src = mnt[i].f_mntfromname[0] ? mnt[i].f_mntfromname : "none";
+      char esrc[EOM_PATH_CAP], emp[EOM_PATH_CAP];
+      mount_field_escape(esrc, sizeof(esrc), src);
+      mount_field_escape(emp, sizeof(emp), mnt[i].f_mntonname);
+      if (mount_kind == 1)
+        k += snprintf(data + k, 8192 - k, "%s %s %s rw,relatime 0 0\n", esrc,
+                      emp, fs);
+      else
+        k += snprintf(data + k, 8192 - k, "%d %d 0:%d / %s rw - %s %s rw\n",
+                      i + 1, 0, i + 1, emp, fs, esrc);
       if (k > 7000)
         break;
     }
@@ -423,8 +460,14 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       if (!mount_field_escape(src, sizeof(src), eom_bind_source(i)) ||
           !mount_field_escape(tgt, sizeof(tgt), eom_bind_target(i)))
         continue;
-      k += (size_t)snprintf(data + k, 8192 - k, "%s %s none rw,bind 0 0\n",
-                           src, tgt);
+      if (mount_kind == 1)
+        k += (size_t)snprintf(data + k, 8192 - k, "%s %s none rw,bind 0 0\n",
+                             src, tgt);
+      else
+        k += (size_t)snprintf(data + k, 8192 - k,
+                             "%d %d 0:%d / %s rw - none %s rw\n",
+                             (int)n + (int)i + 1, 0, (int)n + (int)i + 1, tgt,
+                             src);
     }
     *out = data;
     *len = strlen(data);
@@ -635,6 +678,32 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
              (unsigned long long)0,
              (unsigned long long)(mem / 1024),
              (unsigned long long)((mem - avail) / 1024));
+    *out = strdup(buf);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/proc/vmstat")) {
+    /* Contadores de VM do host no formato chave/valor do Linux: e o que o
+     * vmstat (procps) le para montar a primeira linha. */
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t vc = HOST_VM_INFO64_COUNT;
+    memset(&vs, 0, sizeof(vs));
+    (void)host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                            (host_info64_t)&vs, &vc);
+    snprintf(buf, sizeof(buf),
+             "nr_free_pages %llu\nnr_active_file %llu\n"
+             "nr_inactive_file %llu\nnr_anon_pages %llu\nnr_wired %llu\n"
+             "pgpgin %llu\npgpgout %llu\npswpin 0\npswpout 0\n"
+             "pgfault %llu\npgmajfault %llu\n",
+             (unsigned long long)vs.free_count,
+             (unsigned long long)vs.active_count,
+             (unsigned long long)vs.inactive_count,
+             (unsigned long long)vs.internal_page_count,
+             (unsigned long long)vs.wire_count,
+             (unsigned long long)vs.pageins,
+             (unsigned long long)vs.pageouts,
+             (unsigned long long)vs.faults,
+             (unsigned long long)vs.pageins);
     *out = strdup(buf);
     *len = strlen(*out);
     return 0;

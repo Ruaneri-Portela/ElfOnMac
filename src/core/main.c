@@ -1486,29 +1486,6 @@ int main(int argc, const char **argv) {
     eom_add_module((uintptr_t)base, (size_t)(hi - lo), nm ? nm + 1 : elf_path);
   }
 
-  /* Lista opcional de enderecos de instrucoes (gerada com objdump). */
-  const char *list_path = getenv("ELFONMAC_IMM_ADDRS");
-  if (eh.e_machine == EM_X86_64)
-    auto_instruction_lists(elf_path, vmin, vmax,
-                           !list_path && eh.e_type == ET_EXEC);
-  if (list_path) {
-    FILE *f = fopen(list_path, "r");
-    if (!f)
-      die("open ELFONMAC_IMM_ADDRS");
-    char line[128];
-    size_t added = 0;
-    while (fgets(line, sizeof(line), f)) {
-      uint64_t a = strtoull(line, NULL, 16);
-      if (a) {
-        arch_add_imm_addr(a);
-        added++;
-      }
-    }
-    fclose(f);
-    if (elfonmac_verbose)
-      fprintf(stderr, "[+] %zu enderecos de imediato carregados\n", added);
-  }
-
   /* Secoes executaveis: usadas pelo JIT para nao confundir dados com code */
   if (eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
     for (int i = 0; i < eh.e_shnum; i++) {
@@ -2672,6 +2649,33 @@ int main(int argc, const char **argv) {
 
 
   /* JIT por ultimo: os bytes dos patches nao podem ser alterados depois */
+#if defined(__x86_64__)
+  /* Scan the main image right before patching it: the interpreter pass
+   * above replaces the ISA address lists, which are global per process. */
+  arch_reset_isa_lists();
+  {
+    const char *list_path = getenv("ELFONMAC_IMM_ADDRS");
+    auto_instruction_lists(elf_path, vmin, vmax,
+                           !list_path && eh.e_type == ET_EXEC);
+    if (list_path) {
+      FILE *f = fopen(list_path, "r");
+      if (!f)
+        die("open ELFONMAC_IMM_ADDRS");
+      char line[128];
+      size_t added = 0;
+      while (fgets(line, sizeof(line), f)) {
+        uint64_t a = strtoull(line, NULL, 16);
+        if (a) {
+          arch_add_imm_addr(a);
+          added++;
+        }
+      }
+      fclose(f);
+      if (elfonmac_verbose)
+        fprintf(stderr, "[+] %zu enderecos de imediato carregados\n", added);
+    }
+  }
+#endif
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
     pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));

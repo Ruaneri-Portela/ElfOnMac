@@ -1932,11 +1932,24 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
 
 static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
+  static __thread uintptr_t bridge_uctx[8];
   if (sig < 0 || sig > 64) return;
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[BRIDGE] enter sig=%d uctx=%p mc=%p depth=%d\n", sig, uctx,
+  if (getenv("ELFONMAC_DEBUG")) {
+    stack_t sa;
+    sigaltstack(NULL, &sa);
+    uintptr_t cursp = 0;
+    EOM_READ_SP(cursp);
+    fprintf(stderr,
+            "[BRIDGE] enter sig=%d uctx=%p mc=%p depth=%d altsp=%p altfl=%x"
+            " outer=%p sp=%#llx intsp=%#llx\n",
+            sig, uctx,
             uctx ? (void *)((ucontext_t *)uctx)->uc_mcontext : NULL,
-            bridge_depth);
+            bridge_depth, sa.ss_sp, sa.ss_flags,
+            bridge_depth ? (void *)bridge_uctx[0] : NULL,
+            (unsigned long long)cursp,
+            uctx ? (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp : 0ULL);
+  }
+  if (bridge_depth < 8) bridge_uctx[bridge_depth] = (uintptr_t)uctx;
   bridge_depth++;
   /* A corrupt signal frame cannot be interpreted as a ucontext: bail out
    * instead of faulting again inside the bridge. */
@@ -2228,19 +2241,41 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     /* Keep async signals pending while the guest handler runs: nested
      * delivery on top of a bridged handler reuses a frame we cannot fully
      * describe, and the kernel replays them after sigreturn anyway. */
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[BRIDGE] phase fp-saved mc=%p\n",
+              ((ucontext_t *)uctx)->uc_mcontext);
     sigset_t allsig, oldmask;
     sigfillset(&allsig);
     sigprocmask(SIG_BLOCK, &allsig, &oldmask);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[BRIDGE] phase mask-blocked mc=%p\n",
+              ((ucontext_t *)uctx)->uc_mcontext);
     uint64_t saved_uc[28];
     int debug_uc = getenv("ELFONMAC_DEBUG") != NULL;
     if (debug_uc)
       memcpy(saved_uc, uctx, sizeof(saved_uc));
+    /* Diagnostic: make the ucontext pages read-only while the guest
+     * handler runs. A user-space writer then faults with its exact PC;
+     * the kernel itself ignores page protection. */
+    void *guard_page = NULL;
+    size_t guard_len = 0;
+    if (getenv("EOM_GUARD_UCTX")) {
+      size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+      guard_page = (void *)((uintptr_t)uctx & ~(pg - 1));
+      guard_len = 3 * pg;
+      if (mprotect(guard_page, guard_len, PROT_READ))
+        guard_page = NULL;
+    }
     {
       eom_linux_ucontext_t lu;
       if (s.flags & 0x4UL) {
         void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
         eom_fill_linux_ucontext(&lu, (ucontext_t *)uctx, info);
         fn(lsig, fake, &lu);
+        if (guard_page) {
+          mprotect(guard_page, guard_len, PROT_READ | PROT_WRITE);
+          guard_page = NULL;
+        }
         eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
       } else {
         void (*fn)(int) = (void (*)(int))s.handler;
@@ -4668,7 +4703,18 @@ long hook_getcwd(char *buf, size_t size) {
 }
 long hook_mkdirat(int dirfd, const char *path, int mode) {
   char mapped[EOM_PATH_CAP];
+  char clean[EOM_PATH_CAP];
   const char *guest = path;
+  /* O Linux aceita mkdir("novo/") (barra final no componente que esta sendo
+   * criado); o resolvedor de caminhos trata a barra final como "precisa
+   * existir". Removemos as barras finais so para o mkdir. */
+  if (path) {
+    size_t n = strlen(path);
+    if (n >= sizeof(clean)) return fail(36); /* ENAMETOOLONG */
+    memcpy(clean, path, n + 1);
+    while (n > 1 && clean[n - 1] == '/') clean[--n] = 0;
+    path = clean;
+  }
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
   if (!path) {
     if (elf_debug())
