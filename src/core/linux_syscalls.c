@@ -1312,16 +1312,17 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
     uintptr_t rlo = 0, rhi = 0;
     int rprot = 0, rsh = 0, ran = 0;
     int reg = eom_vm_query((void *)gt, &rlo, &rhi, &rprot, &rsh, &ran);
+    uint64_t *fr = cur_save_frame();
     {
       uintptr_t mo = 0;
       const char *mm = msr_lr ? eom_module_name(msr_lr - 4, &mo) : NULL;
       fprintf(stderr,
-              "[DBG] guest_tp=%#llx registered=%d [%#llx,%#llx) prot=%d anon=%d last_msr=%s+%#llx\n",
+              "[DBG] guest_tp=%#llx registered=%d [%#llx,%#llx) prot=%d anon=%d last_msr=%s+%#llx guest_sp=%#llx\n",
               (unsigned long long)gt, reg, (unsigned long long)rlo,
               (unsigned long long)rhi, rprot, ran, mm ? mm : "?",
-              (unsigned long long)mo);
+              (unsigned long long)mo,
+              (unsigned long long)(fr ? fr[536 / 8] : 0));
     }
-    uint64_t *fr = cur_save_frame();
     uint64_t lr = fr ? fr[496 / 8] : 0;
     uintptr_t off = 0, aoff = 0;
     const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
@@ -2776,7 +2777,23 @@ long hook_clock_getres(int id, struct timespec *tp) {
 }
 long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
                           struct timespec *rem) {
-  (void)flags; /* TIMER_ABSTIME ignoring for now */
+  if (!req) return fail(14);
+  if (flags & 1) { /* TIMER_ABSTIME: o convidado passa um alvo absoluto */
+    clockid_t c = id == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    struct timespec now, rel;
+    if (clock_gettime(c, &now) < 0) return RET(-1);
+    rel.tv_sec = req->tv_sec - now.tv_sec;
+    rel.tv_nsec = req->tv_nsec - now.tv_nsec;
+    if (rel.tv_nsec < 0) {
+      rel.tv_sec--;
+      rel.tv_nsec += 1000000000L;
+    }
+    if (rel.tv_sec < 0) {
+      rel.tv_sec = 0;
+      rel.tv_nsec = 0;
+    }
+    return RET(nanosleep(&rel, rem));
+  }
   return RET(nanosleep(req, rem));
 }
 long hook_nanosleep(const struct timespec *req, struct timespec *rem) {

@@ -220,6 +220,7 @@ _trampoline_undefined_syscall_patch_stack:
     and     x16, x16, #-16
     mov     sp, x16
     sub     sp, sp, #0x500
+    str     x16, [sp, #536]              // SP do convidado no svc (diagnostico)
     stp     q0, q1, [sp, #0]
     stp     q2, q3, [sp, #32]
     stp     q4, q5, [sp, #64]
@@ -419,6 +420,7 @@ _trampoline_defined_syscall_patch_point_stack:
     and     x16, x16, #-16
     mov     sp, x16
     sub     sp, sp, #0x500
+    str     x16, [sp, #536]              // SP do convidado no svc (diagnostico)
     stp     q0, q1, [sp, #0]
     stp     q2, q3, [sp, #32]
     stp     q4, q5, [sp, #64]
