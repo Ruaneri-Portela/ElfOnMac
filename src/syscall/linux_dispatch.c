@@ -2997,8 +2997,8 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
     sigset_t now;
     sigprocmask(0, NULL, &now);
     fprintf(stderr,
-            "[MASK] th=%p how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n",
-            (void *)pthread_self(), how, set ? (unsigned long long)*set : 0ULL,
+            "[MASK] pid=%d th=%p how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n",
+            getpid(), (void *)pthread_self(), how, set ? (unsigned long long)*set : 0ULL,
             r, sigismember(&now, SIGCHLD), mod ? mod : "?",
             (unsigned long long)off);
   }
@@ -10112,6 +10112,10 @@ typedef struct eom_uring {
   int reg_files[64];
   unsigned n_files;
   int eventfd;
+  int poll_running, poll_cancel;
+  uint64_t poll_udata;
+  int timeout_running, timeout_cancel;
+  uint64_t timeout_udata;
 } eom_uring_t;
 static eom_uring_t *g_uring[EOM_URING_MAX];
 static unsigned g_uring_seq;
@@ -10263,8 +10267,39 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     struct timespec req = *ts;
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L)
       return -22;
-    while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
-    return -62; /* ETIME */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t deadline = (uint64_t)now.tv_sec * 1000000000ull +
+                        (uint64_t)now.tv_nsec +
+                        (uint64_t)req.tv_sec * 1000000000ull +
+                        (uint64_t)req.tv_nsec;
+    pthread_mutex_lock(&u->lock);
+    u->timeout_running = 1;
+    u->timeout_udata = s->user_data;
+    u->timeout_cancel = 0;
+    pthread_mutex_unlock(&u->lock);
+    int canceled = 0;
+    for (;;) {
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+      if (n >= deadline) break;
+      uint64_t rem = deadline - n;
+      struct timespec sl = {(time_t)(rem / 1000000000ull),
+                            (long)(rem % 1000000000ull)};
+      if (sl.tv_sec > 0 || sl.tv_nsec > 10000000L) {
+        sl.tv_sec = 0;
+        sl.tv_nsec = 10000000L;
+      }
+      nanosleep(&sl, NULL);
+      pthread_mutex_lock(&u->lock);
+      canceled = u->timeout_cancel;
+      pthread_mutex_unlock(&u->lock);
+      if (canceled) break;
+    }
+    pthread_mutex_lock(&u->lock);
+    u->timeout_running = 0;
+    pthread_mutex_unlock(&u->lock);
+    return canceled ? -125 : -62; /* ECANCELED / ETIME */
   }
   case 12: { /* TIMEOUT_REMOVE: marca timeout ainda nao executado */
     int found = 0;
@@ -10296,6 +10331,37 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     }
     pthread_mutex_unlock(&u->lock);
     return found ? 0 : -2; /* ENOENT */
+  }
+  case 6: { /* POLL_ADD: poll em fatias para aceitar POLL_REMOVE */
+    struct pollfd pf = {fd, (short)s->rw_flags, 0};
+    pthread_mutex_lock(&u->lock);
+    u->poll_running = 1;
+    u->poll_udata = s->user_data;
+    u->poll_cancel = 0;
+    pthread_mutex_unlock(&u->lock);
+    int rc = 0, canceled = 0;
+    for (;;) {
+      rc = poll(&pf, 1, 10);
+      if (rc != 0) break;
+      pthread_mutex_lock(&u->lock);
+      canceled = u->poll_cancel;
+      pthread_mutex_unlock(&u->lock);
+      if (canceled) break;
+    }
+    pthread_mutex_lock(&u->lock);
+    u->poll_running = 0;
+    pthread_mutex_unlock(&u->lock);
+    if (canceled) return -125; /* ECANCELED */
+    return rc < 0 ? -to_linux_errno(errno) : (int64_t)(uint16_t)pf.revents;
+  }
+  case 20: { /* FILES_UPDATE: atualiza a tabela de arquivos fixos */
+    const int *src = (const int *)(uintptr_t)s->addr;
+    if (!src) return -14;
+    for (uint32_t i = 0; i < s->len; i++) {
+      uint64_t idx = s->off + i;
+      if (idx < u->n_files) u->reg_files[idx] = src[i];
+    }
+    return 0;
   }
   case 34: /* SHUTDOWN */
     return hook_shutdown(fd, (int)s->len);
@@ -10537,6 +10603,38 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
     uint32_t idx = __atomic_load_n(&sq_array[head & u->sq_mask], __ATOMIC_RELAXED);
     eom_uring_sqe_t s;
     memcpy(&s, (char *)u->sqes + (size_t)idx * 64, sizeof(s));
+    if (s.opcode == 12 || s.opcode == 7) { /* TIMEOUT_REMOVE / POLL_REMOVE */
+      int found = 0;
+      pthread_mutex_lock(&u->lock);
+      if (s.opcode == 12) {
+        if (u->timeout_running && u->timeout_udata == s.addr) {
+          u->timeout_cancel = 1;
+          found = 1;
+        }
+      } else {
+        if (u->poll_running && u->poll_udata == s.addr) {
+          u->poll_cancel = 1;
+          found = 1;
+        }
+      }
+      if (!found) {
+        for (unsigned i = 0; i < u->jcount; i++) {
+          unsigned pos = (u->jhead + i) % EOM_URING_JOBS;
+          eom_uring_sqe_t *j = &u->jobs[pos];
+          if (j->user_data == s.addr &&
+              j->opcode == (s.opcode == 12 ? 11u : 6u)) {
+            j->opcode = 0xfe;
+            found = 1;
+            break;
+          }
+        }
+      }
+      pthread_mutex_unlock(&u->lock);
+      uring_post_cqe(u, &s, found ? 0 : -2); /* ENOENT se nao achou */
+      __atomic_store_n(&sq[0], head + 1, __ATOMIC_RELEASE);
+      done++;
+      continue;
+    }
     for (;;) {
       pthread_mutex_lock(&u->lock);
       if (u->jcount < EOM_URING_JOBS) {
@@ -10676,6 +10774,17 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     return hook_ptrace(request == 0x4204 ? 12 : 13, pid, NULL, iov->iov_base,
                        0, 0, resume_pc, frame);
   }
+  case 7:  /* PTRACE_CONT */
+  case 9:  /* PTRACE_KILL */
+  case 17: /* PTRACE_DETACH */
+  case 22: /* PTRACE_SYSCALL */
+  case 24: /* PTRACE_SINGLESTEP */
+  case 0x4200: /* PTRACE_SETOPTIONS */
+  case 0x4202: /* PTRACE_GETEVENTMSG */
+    return 0; /* nao ha parada real: controle vira no-op */
+  case 0x4201: /* PTRACE_GETSIGINFO */
+  case 0x4203: /* PTRACE_SETSIGINFO */
+    return fail(22); /* EINVAL: sem sinal de parada */
   default:
     return fail(1); /* EPERM */
   }
