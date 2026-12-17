@@ -1279,7 +1279,11 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
     if((cmd==FUTEX_REQUEUE||cmd==FUTEX_CMP_REQUEUE)&&eom_vm_futex_shared(uaddr2))
       return fail(38);
   }
-  return elf_futex(uaddr,op,(uint32_t)val,timeout,(uintptr_t)uaddr2,val3);
+  long fr = elf_futex(uaddr,op,(uint32_t)val,timeout,(uintptr_t)uaddr2,val3);
+  if (elf_debug())
+    fprintf(stderr, "[DBG] futex result addr=%p op=%d val=%d -> %ld\n", uaddr,
+            op, val, fr);
+  return fr;
 }
 /* Traducao de numeros de sinal Linux<->macOS (definida junto ao bridge). */
 static int lin_to_mac_sig(int sig);
@@ -1298,12 +1302,7 @@ long hook_kill(int pid, int sig) {
             host, r, r < 0 ? errno : 0);
   return r;
 }
-long hook_fork_safe(void) {
-  pid_t p = eom_guest_fork();
-  if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] fork -> %d pid=%d\n", (int)p, getpid());
-  return RET(p);
-}
+long hook_fork_safe(void) { return RET(eom_guest_fork()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 long hook_tkill(int tid, int sig) {
   if (sig == 6 && getenv("EOM_DEBUG_ABORT")) {
@@ -2403,8 +2402,34 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
   return 0;
 }
 long hook_rt_sigreturn(void) { return 0; }
+/* Linux stack_t: { ss_sp; int ss_flags; pad; size_t ss_size; }
+ * Darwin stack_t: { ss_sp; size_t ss_size; int ss_flags; }
+ * Passing the guest layout straight through registers a bogus altstack
+ * size, which lets a nested signal frame overlap the interrupted one. */
+struct linux_stack_t {
+  void *ss_sp;
+  int ss_flags;
+  int __pad;
+  size_t ss_size;
+};
 long hook_sigaltstack(const void *ss, void *old) {
-  return RET(sigaltstack((const stack_t *)ss, (stack_t *)old));
+  stack_t mac_ss, mac_old;
+  const struct linux_stack_t *lin = ss;
+  if (lin) {
+    if (lin->ss_flags & ~2) return fail(22); /* only SS_DISABLE is settable */
+    mac_ss.ss_sp = lin->ss_sp;
+    mac_ss.ss_size = lin->ss_size;
+    mac_ss.ss_flags = lin->ss_flags;
+  }
+  int r = sigaltstack(lin ? &mac_ss : NULL, old ? &mac_old : NULL);
+  if (r == 0 && old) {
+    struct linux_stack_t *lout = old;
+    lout->ss_sp = mac_old.ss_sp;
+    lout->ss_flags = mac_old.ss_flags;
+    lout->__pad = 0;
+    lout->ss_size = mac_old.ss_size;
+  }
+  return r == 0 ? 0 : RET(r);
 }
 
 /* ============================================================
@@ -2945,7 +2970,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
                 unsigned long resume_pc, void *frame) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] clone ENTER flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n",
+    fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n",
             flags, stack, (void *)ptid, tls, (void *)ctid);
   (void)unused_x5;
   /* Linux clone ABI: x0=flags x1=stack x2=ptid x3=tls x4=ctid.
@@ -4277,6 +4302,9 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   struct linux_termios *lt = (struct linux_termios *)arg;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long out;
+  if (elf_debug() && (req == 0x80045430 || req == 0xffffffff80045430UL ||
+                      req == 0x40045431))
+    fprintf(stderr, "[DBG] pty ioctl fd=%d req=%#lx arg=%#lx\n", fd, req, arg);
   switch (req) {
   case 0xffffffff80086601UL: /* FS_IOC_GETFLAGS sign-extended by AArch64. */
     if (!arg)
@@ -4353,7 +4381,9 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     ioctl(fd, TIOCPTYGRANT, 0); /* dono do slave passa a ser o chamador */
     return RET(ioctl(fd, TIOCPTYUNLK, 0));
   }
-  case 0x80045430: { /* TIOCGPTN -> TIOCPTYGNAME */
+  case 0x80045430: /* TIOCGPTN -> TIOCPTYGNAME */
+  case 0xffffffff80045430UL: /* pedido sign-extended pela ABI do convidado */
+  {
     char name[128] = {0};
     if (ioctl(fd, TIOCPTYGNAME, name) < 0) return RET(-1);
     unsigned int n;

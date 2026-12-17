@@ -1605,7 +1605,8 @@ int main(int argc, const char **argv) {
   void *interp_base = NULL;
   int64_t interp_bias = 0;
   uint64_t interp_entry = 0;
-  if (interp_path && !use_libc_stub && eh.e_machine == EM_AARCH64) {
+  if (interp_path && !use_libc_stub &&
+      (eh.e_machine == EM_AARCH64 || eh.e_machine == EM_X86_64)) {
     char ipath[EOM_PATH_CAP];
     const char *root = (g_chroot_dir && g_chroot_dir[0]) ? g_chroot_dir : "";
     const char *interp_host = map_guest_path(interp_path, ipath, sizeof(ipath));
