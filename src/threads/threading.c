@@ -13,7 +13,7 @@ typedef struct waiter {
   uint64_t magic_head;
   uint32_t *addr;
   uint32_t mask;
-  unsigned tid_hint;
+  uintptr_t tid_hint;
   int woken;
   int interrupted;
   unsigned seq;
@@ -171,8 +171,8 @@ static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
     if (!w->woken && w->addr == addr && (w->mask & mask)) {
       w->woken = 1;
       if (getenv("EOM_FUTEX_DEBUG"))
-        fprintf(stderr, "[FW] wake addr=%p -> seq=%u tid=%u\n", (void *)addr,
-                w->seq, w->tid_hint);
+        fprintf(stderr, "[FW] wake addr=%p -> seq=%u th=%p\n", (void *)addr,
+                w->seq, (void *)w->tid_hint);
       pthread_cond_signal(&w->cond);
       n++;
     }
@@ -235,7 +235,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       w.next = waiters;
       waiters = &w;
       w.seq = ++next_waiter_seq;
-      w.tid_hint = (unsigned)getpid();
+      w.tid_hint = (uintptr_t)pthread_self();
       current_waiter = &w;
       if (getenv("EOM_FUTEX_DEBUG"))
         fprintf(stderr, "[FW] wait seq=%u addr=%p val=%u\n", w.seq, (void *)uaddr,

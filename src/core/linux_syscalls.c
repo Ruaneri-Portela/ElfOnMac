@@ -8519,7 +8519,7 @@ static struct {
 } g_shmat[EOM_SHM_ATT];
 static pthread_mutex_t g_shmat_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int shm_dir(char *out, size_t n) {
+static int ipc_dir(const char *kind, char *out, size_t n) {
   const char *tmp = eom_tmp_root();
   if (!tmp || !*tmp) {
     errno = ENOENT;
@@ -8531,19 +8531,20 @@ static int shm_dir(char *out, size_t n) {
     return -1;
   }
   mkdir(base, 0755);
-  if (snprintf(out, n, "%s/shm", base) >= (int)n) {
+  if (snprintf(out, n, "%s/%s", base, kind) >= (int)n) {
     errno = ENAMETOOLONG;
     return -1;
   }
   if (mkdir(out, 0755) && errno != EEXIST) return -1;
   return 0;
 }
-static int shm_reg_open(const char *dir) {
+static int shm_dir(char *out, size_t n) { return ipc_dir("shm", out, n); }
+static int ipc_reg_open(const char *dir) {
   char p[EOM_PATH_CAP];
   snprintf(p, sizeof(p), "%s/idmap", dir);
   return open(p, O_RDWR | O_CREAT, 0600);
 }
-static int shm_reg_load(int fd, eom_shm_t *v, int max) {
+static int ipc_reg_load(int fd, eom_shm_t *v, int max) {
   char b[8192];
   ssize_t n = pread(fd, b, sizeof(b) - 1, 0);
   if (n < 0) return -1;
@@ -8571,7 +8572,7 @@ static int shm_reg_load(int fd, eom_shm_t *v, int max) {
   }
   return count;
 }
-static int shm_reg_save(int fd, eom_shm_t *v, int count) {
+static int ipc_reg_save(int fd, eom_shm_t *v, int count) {
   char b[8192];
   size_t k = 0;
   for (int i = 0; i < count && k < sizeof(b); i++)
@@ -8621,11 +8622,11 @@ long hook_shmget(uint32_t key, size_t size, int shmflg) {
   if (!size) return fail(22);
   char dir[EOM_PATH_CAP];
   if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
-  int reg = shm_reg_open(dir);
+  int reg = ipc_reg_open(dir);
   if (reg < 0) return RET(-1);
   flock(reg, LOCK_EX);
   eom_shm_t v[EOM_SHM_MAX], e;
-  int count = shm_reg_load(reg, v, EOM_SHM_MAX);
+  int count = ipc_reg_load(reg, v, EOM_SHM_MAX);
   int found = key ? shm_find(v, count, 0, key, &e) : 0;
   if (found) {
     if ((shmflg & 0x400) || size > e.size) { /* IPC_EXCL / tamanho maior */
@@ -8673,7 +8674,7 @@ long hook_shmget(uint32_t key, size_t size, int shmflg) {
   e.gid = shm_gid();
   e.cpid = (uint32_t)getpid();
   v[count++] = e;
-  int sr = shm_reg_save(reg, v, count);
+  int sr = ipc_reg_save(reg, v, count);
   flock(reg, LOCK_UN);
   close(reg);
   return sr < 0 ? RET(-1) : id;
@@ -8681,11 +8682,11 @@ long hook_shmget(uint32_t key, size_t size, int shmflg) {
 long hook_shmat(int shmid, void *shmaddr, int shmflg) {
   char dir[EOM_PATH_CAP];
   if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
-  int reg = shm_reg_open(dir);
+  int reg = ipc_reg_open(dir);
   if (reg < 0) return RET(-1);
   flock(reg, LOCK_SH);
   eom_shm_t v[EOM_SHM_MAX], e;
-  int count = shm_reg_load(reg, v, EOM_SHM_MAX);
+  int count = ipc_reg_load(reg, v, EOM_SHM_MAX);
   int found = shm_find(v, count, shmid, 0, &e);
   flock(reg, LOCK_UN);
   close(reg);
@@ -8764,7 +8765,7 @@ static void shm_fill_ds(unsigned char *b, const eom_shm_t *e, int id,
 long hook_shmctl(int shmid, int cmd, void *buf) {
   char dir[EOM_PATH_CAP];
   if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
-  int reg = shm_reg_open(dir);
+  int reg = ipc_reg_open(dir);
   if (reg < 0) return RET(-1);
   flock(reg, LOCK_EX);
   if (cmd == 14) { /* SHM_INFO nao depende de um segmento */
@@ -8774,7 +8775,7 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
       return fail(14);
     }
     eom_shm_t iv[EOM_SHM_MAX];
-    int ic = shm_reg_load(reg, iv, EOM_SHM_MAX);
+    int ic = ipc_reg_load(reg, iv, EOM_SHM_MAX);
     unsigned char *b = buf;
     memset(b, 0, 48);
     memcpy(b + 0, &ic, 4);
@@ -8786,7 +8787,7 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
     return 0;
   }
   eom_shm_t v[EOM_SHM_MAX], e;
-  int count = shm_reg_load(reg, v, EOM_SHM_MAX);
+  int count = ipc_reg_load(reg, v, EOM_SHM_MAX);
   int pos = -1;
   for (int i = 0; i < count; i++)
     if (v[i].id == shmid) {
@@ -8806,13 +8807,13 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
     snprintf(seg, sizeof(seg), "%s/%d", dir, shmid);
     unlink(seg);
     memmove(&v[pos], &v[pos + 1], (size_t)(count - pos - 1) * sizeof(v[0]));
-    shm_reg_save(reg, v, count - 1);
+    ipc_reg_save(reg, v, count - 1);
     break;
   }
   case 1: { /* IPC_SET */
     const unsigned char *b = buf;
     if (b) memcpy(&v[pos].mode, b + 20, 4);
-    shm_reg_save(reg, v, count);
+    ipc_reg_save(reg, v, count);
     break;
   }
   case 2: /* IPC_STAT */
@@ -8830,6 +8831,612 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
   default:
     r = fail(22);
     break;
+  }
+  flock(reg, LOCK_UN);
+  close(reg);
+  return r;
+}
+
+/* ---- IPC SysV: filas de mensagens (msgget/msgsnd/msgrcv/msgctl) ------
+ * Registro em <tmp>/sysvipc/msg/idmap (mesmo formato do shm), fila em
+ * <dir>/<id> como sequencia de { int64 mtype; uint32 len; uint32 pad;
+ * char data[] }. flock serializa e o limite MSGMNB e conferido por byte
+ * de mtext, como no Linux. */
+#define EOM_MSG_MAX 64
+#define EOM_MSGMAX 8192
+#define EOM_MSGMNB 16384
+typedef struct {
+  int64_t mtype;
+  uint32_t len, pad;
+} eom_msgh_t;
+
+long hook_msgget(uint32_t key, int msgflg) {
+  char dir[EOM_PATH_CAP];
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  int reg = ipc_reg_open(dir);
+  if (reg < 0) return RET(-1);
+  flock(reg, LOCK_EX);
+  eom_shm_t v[EOM_MSG_MAX], e;
+  int count = ipc_reg_load(reg, v, EOM_MSG_MAX);
+  int found = key ? shm_find(v, count, 0, key, &e) : 0;
+  if (found) {
+    if (msgflg & 0x400) {
+      flock(reg, LOCK_UN);
+      close(reg);
+      return fail(17);
+    }
+    flock(reg, LOCK_UN);
+    close(reg);
+    return e.id;
+  }
+  if (key && !(msgflg & 0x200)) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(2);
+  }
+  if (count >= EOM_MSG_MAX) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(28);
+  }
+  int id = ipc_next_id(dir);
+  if (id < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return RET(-1);
+  }
+  char q[EOM_PATH_CAP];
+  snprintf(q, sizeof(q), "%s/%d", dir, id);
+  int fd = open(q, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return RET(-1);
+  }
+  close(fd);
+  e.id = id;
+  e.key = key;
+  e.size = 0;
+  e.mode = (uint32_t)(msgflg & 0777);
+  e.uid = shm_uid();
+  e.gid = shm_gid();
+  e.cpid = (uint32_t)getpid();
+  v[count++] = e;
+  int sr = ipc_reg_save(reg, v, count);
+  flock(reg, LOCK_UN);
+  close(reg);
+  return sr < 0 ? RET(-1) : id;
+}
+static int msg_totals(int fd, size_t size, uint64_t *bytes, unsigned *count) {
+  size_t pos = 0;
+  *bytes = 0;
+  *count = 0;
+  while (pos + sizeof(eom_msgh_t) <= size) {
+    eom_msgh_t h;
+    if (pread(fd, &h, sizeof(h), (off_t)pos) != (ssize_t)sizeof(h) ||
+        h.len > EOM_MSGMAX || pos + sizeof(h) + h.len > size)
+      break;
+    *bytes += h.len;
+    (*count)++;
+    pos += sizeof(h) + h.len;
+  }
+  return 0;
+}
+long hook_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
+  if (!msgp) return fail(14);
+  if (msgsz > EOM_MSGMAX) return fail(90); /* EMSGSIZE */
+  int64_t mtype;
+  memcpy(&mtype, msgp, 8);
+  if (mtype <= 0) return fail(22);
+  const char *mtext = (const char *)msgp + 8;
+  char dir[EOM_PATH_CAP], q[EOM_PATH_CAP];
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  snprintf(q, sizeof(q), "%s/%d", dir, msqid);
+  int fd = open(q, O_RDWR);
+  if (fd < 0) return RET(-1);
+  for (;;) {
+    flock(fd, LOCK_EX);
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+      flock(fd, LOCK_UN);
+      close(fd);
+      return RET(-1);
+    }
+    uint64_t bytes;
+    unsigned count;
+    msg_totals(fd, (size_t)st.st_size, &bytes, &count);
+    if (bytes + msgsz <= EOM_MSGMNB) {
+      eom_msgh_t h = {mtype, (uint32_t)msgsz, 0};
+      int ok = pwrite(fd, &h, sizeof(h), st.st_size) == (ssize_t)sizeof(h) &&
+               (!msgsz || pwrite(fd, mtext, msgsz, st.st_size + sizeof(h)) ==
+                                (ssize_t)msgsz);
+      flock(fd, LOCK_UN);
+      close(fd);
+      return ok ? 0 : RET(-1);
+    }
+    flock(fd, LOCK_UN);
+    if (msgflg & 0x800) { /* IPC_NOWAIT */
+      close(fd);
+      return fail(11); /* EAGAIN */
+    }
+    usleep(1000);
+  }
+}
+long hook_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
+  if (!msgp) return fail(14);
+  char dir[EOM_PATH_CAP], q[EOM_PATH_CAP];
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  snprintf(q, sizeof(q), "%s/%d", dir, msqid);
+  int fd = open(q, O_RDWR);
+  if (fd < 0) return RET(-1);
+  for (;;) {
+    flock(fd, LOCK_EX);
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+      flock(fd, LOCK_UN);
+      close(fd);
+      return RET(-1);
+    }
+    size_t size = (size_t)st.st_size;
+    char *b = size ? malloc(size) : NULL;
+    if (size && (!b || pread(fd, b, size, 0) != (ssize_t)size)) {
+      free(b);
+      flock(fd, LOCK_UN);
+      close(fd);
+      return RET(-1);
+    }
+    size_t pos = 0, found = 0;
+    int64_t ftype = 0;
+    uint32_t flen = 0;
+    unsigned index = 0;
+    int any = 0;
+    while (pos + sizeof(eom_msgh_t) <= size) {
+      eom_msgh_t h;
+      memcpy(&h, b + pos, sizeof(h));
+      if (h.len > EOM_MSGMAX || pos + sizeof(h) + h.len > size) break;
+      int match;
+      if (msgflg & 0x4000) /* MSG_COPY: msgtyp e o indice */
+        match = index == (unsigned)msgtyp;
+      else if (msgtyp == 0)
+        match = 1;
+      else if (msgtyp > 0)
+        match = (msgflg & 0x2000) ? (h.mtype != msgtyp)
+                                 : (h.mtype == msgtyp); /* MSG_EXCEPT */
+      else
+        match = h.mtype <= -msgtyp;
+      if (match && !any) {
+        found = pos;
+        ftype = h.mtype;
+        flen = h.len;
+        any = 1;
+        break;
+      }
+      index++;
+      pos += sizeof(h) + h.len;
+    }
+    if (!any) {
+      free(b);
+      flock(fd, LOCK_UN);
+      if (msgflg & 0x800) { /* IPC_NOWAIT */
+        close(fd);
+        return fail(42); /* ENOMSG */
+      }
+      usleep(1000);
+      continue;
+    }
+    if (flen > msgsz && !(msgflg & 0x1000)) { /* MSG_NOERROR */
+      free(b);
+      flock(fd, LOCK_UN);
+      close(fd);
+      return fail(7); /* E2BIG */
+    }
+    size_t copy = flen < msgsz ? flen : msgsz;
+    memcpy(msgp, &ftype, 8);
+    memcpy((char *)msgp + 8, b + found + sizeof(eom_msgh_t), copy);
+    if (!(msgflg & 0x4000)) { /* MSG_COPY nao remove */
+      memmove(b + found, b + found + sizeof(eom_msgh_t) + flen,
+              size - (found + sizeof(eom_msgh_t) + flen));
+      size -= sizeof(eom_msgh_t) + flen;
+      ftruncate(fd, (off_t)size);
+      pwrite(fd, b, size, 0);
+    }
+    free(b);
+    flock(fd, LOCK_UN);
+    close(fd);
+    return (long)copy;
+  }
+}
+long hook_msgctl(int msqid, int cmd, void *buf) {
+  char dir[EOM_PATH_CAP];
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  int reg = ipc_reg_open(dir);
+  if (reg < 0) return RET(-1);
+  flock(reg, LOCK_EX);
+  eom_shm_t v[EOM_MSG_MAX], e;
+  int count = ipc_reg_load(reg, v, EOM_MSG_MAX);
+  int pos = -1;
+  for (int i = 0; i < count; i++)
+    if (v[i].id == msqid) {
+      pos = i;
+      e = v[i];
+      break;
+    }
+  if (cmd == 3 || cmd == 12) { /* IPC_INFO / MSG_INFO */
+    if (!buf) {
+      flock(reg, LOCK_UN);
+      close(reg);
+      return fail(14);
+    }
+    int *mi = buf;
+    memset(mi, 0, 32);
+    mi[0] = EOM_MSG_MAX; /* msgpool */
+    mi[2] = EOM_MSGMAX;
+    mi[3] = EOM_MSGMNB;
+    mi[4] = EOM_MSG_MAX;
+    mi[5] = 8;
+    mi[6] = EOM_MSGMNB / 8;
+    flock(reg, LOCK_UN);
+    close(reg);
+    return cmd == 3 ? EOM_MSG_MAX - 1 : count;
+  }
+  if (pos < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(22);
+  }
+  long r = 0;
+  char q[EOM_PATH_CAP];
+  snprintf(q, sizeof(q), "%s/%d", dir, msqid);
+  if (cmd == 0) { /* IPC_RMID */
+    unlink(q);
+    memmove(&v[pos], &v[pos + 1], (size_t)(count - pos - 1) * sizeof(v[0]));
+    ipc_reg_save(reg, v, count - 1);
+  } else if (cmd == 1) { /* IPC_SET */
+    const unsigned char *b = buf;
+    if (b) memcpy(&v[pos].mode, b + 20, 4);
+    ipc_reg_save(reg, v, count);
+  } else if (cmd == 2 || cmd == 11) { /* IPC_STAT / MSG_STAT */
+    if (!buf) {
+      r = fail(14);
+    } else {
+      unsigned char *b = buf;
+      memset(b, 0, 120);
+      int32_t key = (int32_t)e.key;
+      memcpy(b + 0, &key, 4);
+      memcpy(b + 4, &e.uid, 4);
+      memcpy(b + 8, &e.gid, 4);
+      memcpy(b + 12, &e.uid, 4);
+      memcpy(b + 16, &e.gid, 4);
+      memcpy(b + 20, &e.mode, 4);
+      unsigned short seq = (unsigned short)(msqid & 0xffff);
+      memcpy(b + 24, &seq, 2);
+      uint64_t now = (uint64_t)time(NULL);
+      memcpy(b + 48, &now, 8);
+      memcpy(b + 56, &now, 8);
+      memcpy(b + 64, &now, 8);
+      int qfd = open(q, O_RDONLY);
+      uint64_t bytes = 0;
+      unsigned qnum = 0;
+      if (qfd >= 0) {
+        struct stat st;
+        if (fstat(qfd, &st) == 0)
+          msg_totals(qfd, (size_t)st.st_size, &bytes, &qnum);
+        close(qfd);
+      }
+      uint64_t qb = EOM_MSGMNB, qn = qnum;
+      memcpy(b + 72, &bytes, 8);
+      memcpy(b + 80, &qn, 8);
+      memcpy(b + 88, &qb, 8);
+      if (cmd == 11) r = msqid;
+    }
+  } else {
+    r = fail(22);
+  }
+  flock(reg, LOCK_UN);
+  close(reg);
+  return r;
+}
+
+/* ---- IPC SysV: semaforos (semget/semop/semtimedop/semctl) ------------
+ * Registro em <tmp>/sysvipc/sem/idmap (size = nsems) e valores em
+ * <dir>/<id> como uint16 por semaforo. flock torna a operacao atomica. */
+#define EOM_SEM_MAX 64
+#define EOM_SEM_NSEMS 128
+#define EOM_SEMVMX 32767
+typedef struct {
+  uint16_t num;
+  int16_t op, flg;
+} eom_sembuf_t;
+
+static int sem_state_path(const char *dir, int id, char *out, size_t n) {
+  if (snprintf(out, n, "%s/%d", dir, id) >= (int)n) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  return 0;
+}
+static int sem_read_vals(int fd, uint16_t *v, unsigned nsems) {
+  return pread(fd, v, nsems * sizeof(uint16_t), 0) ==
+                 (ssize_t)(nsems * sizeof(uint16_t))
+             ? 0
+             : -1;
+}
+static int sem_write_vals(int fd, const uint16_t *v, unsigned nsems) {
+  return pwrite(fd, v, nsems * sizeof(uint16_t), 0) ==
+                 (ssize_t)(nsems * sizeof(uint16_t))
+             ? 0
+             : -1;
+}
+long hook_semget(uint32_t key, int nsems, int semflg) {
+  if (nsems < 0 || nsems > EOM_SEM_NSEMS) return fail(22);
+  char dir[EOM_PATH_CAP];
+  if (ipc_dir("sem", dir, sizeof(dir)) < 0) return RET(-1);
+  int reg = ipc_reg_open(dir);
+  if (reg < 0) return RET(-1);
+  flock(reg, LOCK_EX);
+  eom_shm_t v[EOM_SEM_MAX], e;
+  int count = ipc_reg_load(reg, v, EOM_SEM_MAX);
+  int found = key ? shm_find(v, count, 0, key, &e) : 0;
+  if (found) {
+    if ((semflg & 0x400) || (unsigned)nsems > e.size) {
+      flock(reg, LOCK_UN);
+      close(reg);
+      return fail((semflg & 0x400) ? 17 : 22);
+    }
+    flock(reg, LOCK_UN);
+    close(reg);
+    return e.id;
+  }
+  if (key && !(semflg & 0x200)) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(2);
+  }
+  if (nsems <= 0 || count >= EOM_SEM_MAX) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(nsems <= 0 ? 22 : 28);
+  }
+  int id = ipc_next_id(dir);
+  if (id < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return RET(-1);
+  }
+  char q[EOM_PATH_CAP];
+  if (sem_state_path(dir, id, q, sizeof(q)) < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return RET(-1);
+  }
+  int fd = open(q, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0 || ftruncate(fd, (off_t)nsems * 2) < 0) {
+    int er = errno;
+    if (fd >= 0) close(fd);
+    flock(reg, LOCK_UN);
+    close(reg);
+    errno = er;
+    return RET(-1);
+  }
+  close(fd);
+  e.id = id;
+  e.key = key;
+  e.size = (size_t)nsems;
+  e.mode = (uint32_t)(semflg & 0777);
+  e.uid = shm_uid();
+  e.gid = shm_gid();
+  e.cpid = (uint32_t)getpid();
+  v[count++] = e;
+  int sr = ipc_reg_save(reg, v, count);
+  flock(reg, LOCK_UN);
+  close(reg);
+  return sr < 0 ? RET(-1) : id;
+}
+static long sem_op_common(int semid, const eom_sembuf_t *sops, size_t nsops,
+                          const struct timespec *timeout) {
+  if (!sops || !nsops || nsops > 64) return fail(22);
+  char dir[EOM_PATH_CAP], q[EOM_PATH_CAP];
+  if (ipc_dir("sem", dir, sizeof(dir)) < 0) return RET(-1);
+  if (sem_state_path(dir, semid, q, sizeof(q)) < 0) return RET(-1);
+  int fd = open(q, O_RDWR);
+  if (fd < 0) return fail(22);
+  uint64_t deadline = 0;
+  int has = timeout != NULL;
+  if (has) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
+               (uint64_t)timeout->tv_sec * 1000000000ull +
+               (uint64_t)timeout->tv_nsec;
+  }
+  struct stat st;
+  if (fstat(fd, &st) < 0 || st.st_size > (off_t)EOM_SEM_NSEMS * 2) {
+    close(fd);
+    return fail(22);
+  }
+  unsigned nsems = (unsigned)(st.st_size / 2);
+  uint16_t vals[EOM_SEM_NSEMS];
+  for (;;) {
+    flock(fd, LOCK_EX);
+    if (sem_read_vals(fd, vals, nsems) < 0) {
+      flock(fd, LOCK_UN);
+      close(fd);
+      return RET(-1);
+    }
+    int block = 0, bad = 0;
+    for (size_t i = 0; i < nsops; i++) {
+      if (sops[i].num >= nsems) {
+        bad = 22;
+        break;
+      }
+      int v = vals[sops[i].num];
+      int op = sops[i].op;
+      if (op > 0) {
+        if (v + op > EOM_SEMVMX) bad = 34; /* ERANGE */
+      } else if (op == 0) {
+        if (v != 0) block = 1;
+      } else if (v < -op) {
+        block = 1;
+      }
+    }
+    if (bad) {
+      flock(fd, LOCK_UN);
+      close(fd);
+      return fail(bad);
+    }
+    if (!block) {
+      for (size_t i = 0; i < nsops; i++)
+        vals[sops[i].num] = (uint16_t)(vals[sops[i].num] + sops[i].op);
+      int wr = sem_write_vals(fd, vals, nsems);
+      flock(fd, LOCK_UN);
+      close(fd);
+      return wr < 0 ? RET(-1) : 0;
+    }
+    flock(fd, LOCK_UN);
+    for (size_t i = 0; i < nsops; i++)
+      if (sops[i].flg & 0x800) { /* IPC_NOWAIT */
+        close(fd);
+        return fail(11); /* EAGAIN */
+      }
+    if (has) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+      if (n >= deadline) {
+        close(fd);
+        return fail(11);
+      }
+    }
+    usleep(1000);
+  }
+}
+long hook_semop(int semid, const void *sops, size_t nsops) {
+  return sem_op_common(semid, sops, nsops, NULL);
+}
+long hook_semtimedop(int semid, const void *sops, size_t nsops,
+                     const struct timespec *timeout) {
+  return sem_op_common(semid, sops, nsops, timeout);
+}
+long hook_semctl(int semid, int semnum, int cmd, long arg) {
+  char dir[EOM_PATH_CAP];
+  if (ipc_dir("sem", dir, sizeof(dir)) < 0) return RET(-1);
+  int reg = ipc_reg_open(dir);
+  if (reg < 0) return RET(-1);
+  flock(reg, LOCK_EX);
+  eom_shm_t v[EOM_SEM_MAX], e;
+  int count = ipc_reg_load(reg, v, EOM_SEM_MAX);
+  int pos = -1;
+  for (int i = 0; i < count; i++)
+    if (v[i].id == semid) {
+      pos = i;
+      e = v[i];
+      break;
+    }
+  if (cmd == 3 || cmd == 19) { /* IPC_INFO / SEM_INFO */
+    if (!arg) {
+      flock(reg, LOCK_UN);
+      close(reg);
+      return fail(14);
+    }
+    int *si = (int *)arg;
+    memset(si, 0, 40);
+    si[0] = EOM_SEM_MAX;   /* semmap */
+    si[1] = EOM_SEM_MAX;   /* semmni */
+    si[2] = EOM_SEM_MAX * EOM_SEM_NSEMS; /* semmns */
+    si[3] = EOM_SEM_MAX;   /* semmnu */
+    si[4] = EOM_SEM_NSEMS; /* semmsl */
+    si[5] = 64;            /* semopm */
+    si[6] = EOM_SEM_MAX;   /* semume */
+    si[7] = 16;            /* semusz */
+    si[8] = EOM_SEMVMX;    /* semvmx */
+    si[9] = EOM_SEMVMX;    /* semaem */
+    flock(reg, LOCK_UN);
+    close(reg);
+    return cmd == 3 ? EOM_SEM_MAX - 1 : count;
+  }
+  if (pos < 0) {
+    flock(reg, LOCK_UN);
+    close(reg);
+    return fail(22);
+  }
+  long r = 0;
+  char q[EOM_PATH_CAP];
+  sem_state_path(dir, semid, q, sizeof(q));
+  if (cmd == 0) { /* IPC_RMID */
+    unlink(q);
+    memmove(&v[pos], &v[pos + 1], (size_t)(count - pos - 1) * sizeof(v[0]));
+    ipc_reg_save(reg, v, count - 1);
+  } else if (cmd == 1) { /* IPC_SET */
+    const unsigned char *b = (const unsigned char *)arg;
+    if (b) memcpy(&v[pos].mode, b + 20, 4);
+    ipc_reg_save(reg, v, count);
+  } else if (cmd == 2 || cmd == 18) { /* IPC_STAT / SEM_STAT */
+    if (!arg) {
+      r = fail(14);
+    } else {
+      unsigned char *b = (unsigned char *)arg;
+      memset(b, 0, 88);
+      int32_t key = (int32_t)e.key;
+      memcpy(b + 0, &key, 4);
+      memcpy(b + 4, &e.uid, 4);
+      memcpy(b + 8, &e.gid, 4);
+      memcpy(b + 12, &e.uid, 4);
+      memcpy(b + 16, &e.gid, 4);
+      memcpy(b + 20, &e.mode, 4);
+      uint64_t now = (uint64_t)time(NULL);
+      memcpy(b + 48, &now, 8);
+      memcpy(b + 56, &now, 8);
+      memcpy(b + 64, &e.size, 8);
+      if (cmd == 18) r = semid;
+    }
+  } else {
+    int fd = open(q, O_RDWR);
+    if (fd < 0) {
+      r = fail(22);
+    } else {
+      struct stat st;
+      fstat(fd, &st);
+      unsigned nsems = (unsigned)(st.st_size / 2);
+      uint16_t vals[EOM_SEM_NSEMS];
+      if ((unsigned)semnum >= nsems || sem_read_vals(fd, vals, nsems) < 0) {
+        close(fd);
+        flock(reg, LOCK_UN);
+        close(reg);
+        return fail(22);
+      }
+      if (cmd == 12) { /* GETVAL */
+        r = vals[semnum];
+      } else if (cmd == 14 || cmd == 15 || cmd == 11) { /* NCNT/ZCNT/PID */
+        r = 0;
+      } else if (cmd == 16) { /* SETVAL */
+        int nv = (int)arg;
+        if (nv < 0 || nv > EOM_SEMVMX) {
+          r = fail(34);
+        } else {
+          vals[semnum] = (uint16_t)nv;
+          r = sem_write_vals(fd, vals, nsems) < 0 ? RET(-1) : 0;
+        }
+      } else if (cmd == 13) { /* GETALL */
+        unsigned short *ua = (unsigned short *)arg;
+        if (!ua) r = fail(14);
+        else {
+          memcpy(ua, vals, nsems * 2);
+          r = 0;
+        }
+      } else if (cmd == 17) { /* SETALL */
+        unsigned short *ua = (unsigned short *)arg;
+        if (!ua) r = fail(14);
+        else {
+          memcpy(vals, ua, nsems * 2);
+          for (unsigned i = 0; i < nsems; i++)
+            if (vals[i] > EOM_SEMVMX) vals[i] = EOM_SEMVMX;
+          r = sem_write_vals(fd, vals, nsems) < 0 ? RET(-1) : 0;
+        }
+      } else {
+        r = fail(22);
+      }
+      close(fd);
+    }
   }
   flock(reg, LOCK_UN);
   close(reg);

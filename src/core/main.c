@@ -2640,12 +2640,16 @@ int main(int argc, const char **argv) {
               if (lo_i < n_ref_slots && ref_slots[lo_i] == slot_va)
                 sym_ptr = 1;
             }
+            /* Tabelas de ponteiros em .rodata (const com enderecos absolutos,
+             * ex.: static_spec_functions): o alvo e 8-alinhado, ao contrario
+             * das strings. */
+            if (!sym_ptr && !writable && (v & 7) == 0)
+              sym_ptr = 1;
             /* Legacy fallback: bias every in-image qword in .data. This can
              * corrupt integer state that merely resembles an image VA, so
              * keep it opt-in; symbol and instruction-referenced slots above
              * remain the default targeted fixups. */
-            int data_all = !strcmp(name, ".data") &&
-                           getenv("EOM_SCAN_DATA_ALL") != NULL;
+            int data_all = getenv("EOM_SCAN_DATA_ALL") != NULL;
             if (!ptr_section && !sym_ptr && !data_all &&
                 !arch_is_exec_addr(v)) {
               /* Ponteiro em secao gravavel para outro objeto gravavel da

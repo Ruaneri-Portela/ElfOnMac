@@ -467,6 +467,15 @@ long hook_shmget(uint32_t key, size_t size, int shmflg);
 long hook_shmat(int shmid, void *shmaddr, int shmflg);
 long hook_shmdt(void *addr);
 long hook_shmctl(int shmid, int cmd, void *buf);
+long hook_msgget(uint32_t key, int msgflg);
+long hook_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg);
+long hook_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg);
+long hook_msgctl(int msqid, int cmd, void *buf);
+long hook_semget(uint32_t key, int nsems, int semflg);
+long hook_semop(int semid, const void *sops, size_t nsops);
+long hook_semtimedop(int semid, const void *sops, size_t nsops,
+                     const struct timespec *timeout);
+long hook_semctl(int semid, int semnum, int cmd, long arg);
 long hook_rt_sigtimedwait(const uint64_t *set, void *info,
                           const struct timespec *timeout,
                           size_t sigsetsize);
