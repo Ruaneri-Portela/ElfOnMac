@@ -42,6 +42,10 @@ void lfs_net_config(const char *spec);
 int lfs_iface_allowed(const char *name);
 /* Especificacao canonica para reentrada do loader via execve (NULL = padrao). */
 const char *lfs_net_spec(void);
+/* Estado efetivo do filtro: 1 = todas permitidas, N = lista com N nomes. */
+int lfs_net_all(void);
+int lfs_net_count(void);
+const char *lfs_net_iface(int i);
 
 /* Retorna um fd virtual, -1 se o caminho nao e /proc ou /sys. */
 int lfs_open(const char *path, int flags);

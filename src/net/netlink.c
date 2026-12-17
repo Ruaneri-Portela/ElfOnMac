@@ -309,6 +309,15 @@ static void gen_addrs(nlbuf *o, uint32_t seq, uint32_t pid) {
 
 #define EOM_SA_ALIGN(x) (((x) + 3u) & ~3u)
 
+/* O kernel do macOS guarda o ifindex embutido no 2o word dos enderecos
+ * link-local IPv6 (hack KAME); o Linux nao mostra isso. */
+static void clear_embedded_scope(unsigned char *a, int alen) {
+  if (alen == 16 && a[0] == 0xfe && (a[1] & 0xc0) == 0x80) {
+    a[2] = 0;
+    a[3] = 0;
+  }
+}
+
 static void gen_routes(nlbuf *o, uint32_t seq, uint32_t pid) {
   int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_DUMP, 0};
   size_t need = 0;
@@ -368,6 +377,7 @@ static void gen_routes(nlbuf *o, uint32_t seq, uint32_t pid) {
       d = fam == AF_INET
               ? (unsigned char *)&((struct sockaddr_in *)dst)->sin_addr
               : (unsigned char *)&((struct sockaddr_in6 *)dst)->sin6_addr;
+      if (fam == AF_INET6) clear_embedded_scope(d, alen);
       if (fam == AF_INET) {
         /* o netmask vem truncado: sa_len = 4 + bytes significativos */
         plen = mask && mask->sa_len > 4 ? ((int)mask->sa_len - 4) * 8 : 32;
@@ -405,6 +415,7 @@ static void gen_routes(nlbuf *o, uint32_t seq, uint32_t pid) {
           fam == AF_INET
               ? (unsigned char *)&((struct sockaddr_in *)gw)->sin_addr
               : (unsigned char *)&((struct sockaddr_in6 *)gw)->sin6_addr;
+      if (fam == AF_INET6) clear_embedded_scope(g, alen);
       int zero = 1;
       for (int k = 0; k < alen; k++)
         if (g[k]) { zero = 0; break; }

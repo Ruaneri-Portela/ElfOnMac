@@ -3237,13 +3237,99 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
 /* O convidado fala Linux: AF_INET6 e 10; no Darwin e 30. */
 static int lin_domain_to_mac(int d) { return d == 10 ? AF_INET6 : d; }
 
+/* ------------------------------------------------------------------
+ * --net: o acesso IP fica limitado as interfaces permitidas.
+ * Sem nenhuma interface, sockets IP sao negados; com exatamente uma, o
+ * socket e preso a ela (IP_BOUND_IF/IPV6_BOUND_IF). Com varias, bind de
+ * endereco e connect/sendto sao conferidos pela interface de origem.
+ * ------------------------------------------------------------------ */
+static int net_ip_domain(int domain) { return domain == AF_INET || domain == 10; }
+
+static const char *net_addr_iface(const struct sockaddr *sa) {
+  struct ifaddrs *ifap = lfs_ifaddrs();
+  if (!sa || !ifap) return NULL;
+  for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != sa->sa_family) continue;
+    if (sa->sa_family == AF_INET) {
+      if (!memcmp(&((struct sockaddr_in *)i->ifa_addr)->sin_addr,
+                  &((const struct sockaddr_in *)sa)->sin_addr, 4))
+        return i->ifa_name;
+    } else if (sa->sa_family == AF_INET6) {
+      struct sockaddr_in6 *a = (struct sockaddr_in6 *)i->ifa_addr;
+      const struct sockaddr_in6 *b = (const struct sockaddr_in6 *)sa;
+      if (!memcmp(&a->sin6_addr, &b->sin6_addr, 16) &&
+          (!b->sin6_scope_id || a->sin6_scope_id == b->sin6_scope_id))
+        return i->ifa_name;
+    }
+  }
+  return NULL;
+}
+
+/* Interface que o kernel escolheria para dst: connect UDP e olha a origem. */
+static const char *net_dst_iface(const struct sockaddr *dst, socklen_t len) {
+  int fd = socket(dst->sa_family, SOCK_DGRAM, 0);
+  if (fd < 0) return NULL;
+  const char *name = NULL;
+  if (connect(fd, dst, len) == 0) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &sl) == 0)
+      name = net_addr_iface((struct sockaddr *)&ss);
+  }
+  close(fd);
+  return name;
+}
+
+static int net_wildcard(const struct sockaddr *sa) {
+  if (sa->sa_family == AF_INET)
+    return ((const struct sockaddr_in *)sa)->sin_addr.s_addr == 0;
+  if (sa->sa_family == AF_INET6) {
+    static const struct in6_addr zero;
+    return !memcmp(&((const struct sockaddr_in6 *)sa)->sin6_addr, &zero, 16);
+  }
+  return 0;
+}
+
+static int net_bind_allowed(const struct sockaddr *sa) {
+  if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6)) return 1;
+  if (lfs_net_all()) return 1;
+  if (net_wildcard(sa)) return lfs_net_count() > 0;
+  const char *owner = net_addr_iface(sa);
+  if (!owner) return 1; /* endereco inexistente: o kernel recusa depois */
+  return lfs_iface_allowed(owner);
+}
+
+static int net_dst_allowed(const struct sockaddr *sa, socklen_t len) {
+  if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6)) return 1;
+  if (lfs_net_all()) return 1;
+  if (!lfs_net_count()) return 0;
+  const char *iface = net_dst_iface(sa, len);
+  if (!iface) return 1; /* sem rota conhecida: deixa o kernel decidir */
+  return lfs_iface_allowed(iface);
+}
+
+static int net_pin_iface(int fd, int mac_domain) {
+  if (lfs_net_count() != 1) return 0;
+  const char *name = lfs_net_iface(0);
+  unsigned idx = name ? if_nametoindex(name) : 0;
+  if (!idx) return -1;
+  if (mac_domain == AF_INET)
+    return setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
+  if (mac_domain == AF_INET6)
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof(idx));
+  return 0;
+}
+
 long hook_socket(int domain, int type, int protocol) {
   if (domain == 16 /* AF_NETLINK */) {
     int fd = nl_socket();
     if (elf_debug()) fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
     return fd < 0 ? fail(97) : fd;
   }
-  long r = RET(socket(lin_domain_to_mac(domain), type & 0xf, protocol));
+  if (net_ip_domain(domain) && !lfs_net_all() && !lfs_net_count())
+    return fail(13); /* EACCES: chroot sem --net */
+  int mac_domain = lin_domain_to_mac(domain);
+  long r = RET(socket(mac_domain, type & 0xf, protocol));
   if (r >= 0) {
     /* Linux mete SOCK_CLOEXEC (0x80000) e SOCK_NONBLOCK (0x800) no type;
      * o Darwin nao os aceita ali. */
@@ -3252,6 +3338,10 @@ long hook_socket(int domain, int type, int protocol) {
       fcntl((int)r, F_SETFL, fcntl((int)r, F_GETFL) | O_NONBLOCK);
     if (extra & 0x80000)
       fcntl((int)r, F_SETFD, FD_CLOEXEC);
+    if (net_ip_domain(domain) && net_pin_iface((int)r, mac_domain) < 0) {
+      close((int)r);
+      return fail(13);
+    }
   }
   if (elf_debug())
     fprintf(stderr, "[DBG] socket(dom=%d,type=%x,proto=%d) -> %ld\n", domain,
@@ -3370,6 +3460,7 @@ long hook_connect(int fd, const void *sa, long salen) {
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
   sl = map_unix_sockaddr(&ss, sl);
+  if (!net_dst_allowed((struct sockaddr *)&ss, sl)) return fail(101);
   long r = RET(connect(fd, (struct sockaddr *)&ss, sl));
   if (elf_debug())
     fprintf(stderr, "[DBG] connect(fd=%d,fam=%d,salen=%ld) -> %ld\n", fd,
@@ -3381,6 +3472,7 @@ long hook_bind(int fd, const void *sa, long salen) {
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
   sl = map_unix_sockaddr(&ss, sl);
+  if (!net_bind_allowed((struct sockaddr *)&ss)) return fail(99); /* EADDRNOTAVAIL */
   return RET(bind(fd, (struct sockaddr *)&ss, sl));
 }
 long hook_accept(int fd, void *sa, void *salenp) {
@@ -3421,6 +3513,7 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
   if (nl_is_fd(fd)) return nl_sendto(fd, buf, len);
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
+  if (sl && !net_dst_allowed((struct sockaddr *)&ss, sl)) return fail(101);
   long r;
   /* ping: guarda o id ICMP enviado -- o kernel do macOS reescreve o id
    * no wire; no Linux ele e restaurado na recepcao. */
@@ -3738,6 +3831,27 @@ static int map_ip_opt(int opt) {
 
 long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
   if (level == 1) level = SOL_SOCKET;
+  /* SO_BINDTODEVICE (Linux 25): traduz para IP_BOUND_IF/IPV6_BOUND_IF. */
+  if (level == SOL_SOCKET && opt == 25) {
+    char name[IFNAMSIZ] = {0};
+    if (!val || len <= 0) return fail(14);
+    size_t n = (size_t)len < sizeof(name) ? (size_t)len : sizeof(name) - 1;
+    memcpy(name, val, n);
+    name[n] = 0;
+    if (!name[0]) {
+      int zero = 0;
+      setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &zero, sizeof(zero));
+      setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &zero, sizeof(zero));
+      return 0;
+    }
+    if (!strcmp(name, "lo")) snprintf(name, sizeof(name), "lo0");
+    if (!lfs_iface_allowed(name)) return fail(1); /* EPERM */
+    unsigned idx = if_nametoindex(name);
+    if (!idx) return fail(19); /* ENODEV */
+    int ok = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx)) == 0;
+    int ok6 = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof(idx)) == 0;
+    return ok || ok6 ? 0 : RET(-1);
+  }
   if (level == 0) {
     int m = map_ip_opt(opt);
     if (opt == 8) return 0; /* IP_PKTINFO: inexistente no Darwin */
@@ -3778,6 +3892,15 @@ long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
 }
 long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
   if (level == 1) level = SOL_SOCKET;
+  if (level == SOL_SOCKET && opt == 25) { /* SO_BINDTODEVICE */
+    if (!val || !lenp) return fail(14);
+    const char *name = lfs_net_count() == 1 ? lfs_net_iface(0) : "";
+    size_t n = strlen(name) + 1;
+    if (n > *(socklen_t *)lenp) n = *(socklen_t *)lenp;
+    memcpy(val, name, n);
+    *(socklen_t *)lenp = (socklen_t)n;
+    return 0;
+  }
   if (level == 0) {
     int m = map_ip_opt(opt);
     if (m > 0) opt = m;
@@ -4713,8 +4836,13 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   case 0x8914: case 0x8916: case 0x8918: case 0x891a: case 0x891c:
   case 0x8922: case 0x8924:
     return fail(1); /* SIOCS*: EPERM (sem privilegio p/ mudar iface) */
-  case 0x8927: /* SIOCGIFHWADDR (Linux) */
-  case 0x8942: {                    /* SIOCGIFHWADDR (Linux) */
+  case 0x8942: { /* SIOCGIFTXQLEN: o Darwin nao tem equivalente */
+    if (!arg) return fail(14);
+    int qlen = 1000;
+    memcpy((unsigned char *)arg + 16, &qlen, sizeof(qlen)); /* ifr_qlen */
+    return 0;
+  }
+  case 0x8927: { /* SIOCGIFHWADDR (Linux) */
     struct ifaddrs *ifap = NULL;
     char name[IFNAMSIZ + 1];
     memcpy(name, (void *)arg, IFNAMSIZ);
@@ -4728,7 +4856,7 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
             i->ifa_addr->sa_family != AF_LINK)
           continue;
         struct sockaddr_dl *dl = (struct sockaddr_dl *)i->ifa_addr;
-        if (dl->sdl_type == 6 /* IFT_LOOP */) hwtype = 772;
+        if (dl->sdl_type == 24 /* IFT_LOOP; IFT_ETHER e 6 */) hwtype = 772;
         if (dl->sdl_alen >= 6)
           memcpy(mac, LLADDR(dl), 6);
         break;

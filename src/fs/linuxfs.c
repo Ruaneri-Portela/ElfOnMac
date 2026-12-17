@@ -115,6 +115,19 @@ const char *lfs_net_spec(void) {
   }
   return spec;
 }
+
+int lfs_net_all(void) {
+  return g_net_mode == 1 ||
+         (g_net_mode == 0 && !(g_chroot_dir && *g_chroot_dir));
+}
+
+int lfs_net_count(void) {
+  return g_net_mode == 2 ? g_net_allow_count : 0;
+}
+
+const char *lfs_net_iface(int i) {
+  return i >= 0 && i < g_net_allow_count ? g_net_allow[i] : NULL;
+}
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/user.h>
