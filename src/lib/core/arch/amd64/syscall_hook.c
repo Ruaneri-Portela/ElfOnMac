@@ -742,16 +742,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
       fprintf(stderr, "[EXECDBG] wait4 pid=%ld options=%d\n", a0, (int)a2);
     return hook_wait4((int)a0, (int *)a1, (int)a2, (void *)a3);
   }
-  case 22: { /* pipe */
-    if (getenv("EOM_DEBUG_EXEC"))
-      fprintf(stderr, "[EXECDBG] pipe %p\n", (void *)a0);
-    int fds[2];
-    if (pipe(fds) < 0)
-      return -5;
-    ((int *)a0)[0] = fds[0];
-    ((int *)a0)[1] = fds[1];
-    return 0;
-  }
+  case 22: return hook_pipe2((int *)(uintptr_t)a0, 0); /* pipe */
   case 19: { /* readv: converte cada iov_base para o host */
 
     struct iovec *v = (struct iovec *)(uintptr_t)guest_to_host((uint64_t)a1);
@@ -969,11 +960,7 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
     return hook_personality((unsigned long)a0);
   case 136: /* ustat */ return hook_syscall_enosys();
   case 139: /* sysfs */ return hook_syscall_enosys();
-  case 142: { /* sched_setparam(pid, sched_param*) */
-    int policy = (int)hook_sched_getscheduler((int)a0);
-    return policy < 0 ? policy : hook_sched_setscheduler((int)a0, policy,
-                                                          (void *)a1);
-  }
+  case 142: return hook_sched_setparam((int)a0, (const void *)a1);
   case 143: return hook_sched_getparam((int)a0, (void *)a1);
   case 144: return hook_sched_setscheduler((int)a0, (int)a1, (void *)a2);
   case 145: return hook_sched_getscheduler((int)a0);
