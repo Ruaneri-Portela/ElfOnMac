@@ -129,6 +129,16 @@ void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int n
     flags&=~MAP_FIXED;fixed=0;
   }else if(fixed){
     if(!covered(lo,hi,1,0,0)){errno=EPERM;goto done;}
+    if(getenv("ELFONMAC_DEBUG")){
+      for(size_t i=0;i<count;i++){
+        region *r=&regions[i];
+        if(r->hi<=lo||r->lo>=hi)continue;
+        fprintf(stderr,"[VM] fixed %#llx-%#llx replaces %#llx-%#llx prot=%d anon=%d image=%d\n",
+                (unsigned long long)lo,(unsigned long long)hi,
+                (unsigned long long)r->lo,(unsigned long long)r->hi,
+                r->prot,r->anonymous,r->image);
+      }
+    }
   }
   if(!fixed&&n>budget-used){errno=ENOMEM;goto done;}
   if(!fixed&&!noreplace&&fixed_layout())

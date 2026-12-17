@@ -160,6 +160,11 @@ int64_t guest_bias(void) { return img_bias; }
 /* x86-64 uses its own register frame (amd64_regs_t) passed to the hooks;
  * the arm64 JIT-slice cursor has no equivalent here. */
 void *eom_cur_frame(void) { return NULL; }
+/* Debug helper used by hook_futex diagnostics. */
+uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
+  if (last_msr_lr) *last_msr_lr = 0;
+  return guest_fs_base;
+}
 
 uint64_t guest_to_host(uint64_t a) {
   if (!img_bias)
@@ -214,8 +219,6 @@ void arch_add_fs_addr(uint64_t vaddr) {
 }
 
 void arch_reset_isa_lists(void) {
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[ISA-DBG] reset fs=%d imm=%d\n", n_fs_addrs, n_imm_addrs);
   n_fs_addrs = 0;
   n_imm_addrs = 0;
 }
@@ -889,11 +892,11 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 280: /* utimensat */ return hook_syscall_enosys();
   case 281: /* epoll_pwait */ return hook_syscall_enosys();
   case 282: /* signalfd */ return hook_syscall_enosys();
-  case 283: /* timerfd_create */ return hook_syscall_enosys();
+  case 283: return hook_timerfd_create;
   case 284: /* eventfd */ return hook_syscall_enosys();
   case 285: /* fallocate */ return hook_syscall_enosys();
-  case 286: /* timerfd_settime */ return hook_syscall_enosys();
-  case 287: /* timerfd_gettime */ return hook_syscall_enosys();
+  case 286: return hook_timerfd_settime;
+  case 287: return hook_timerfd_gettime;
   case 288: return hook_accept4;
   case 289: /* signalfd4 */ return hook_syscall_enosys();
   case 290: /* eventfd2 */ return hook_syscall_enosys();
@@ -1613,10 +1616,6 @@ void arch_patch_segment(void *seg, size_t size) {
   for (size_t i = 0; i < nfs; i++) {
     imm_patch_t *m = &fsimms[i];
     uint8_t *site = (uint8_t *)seg + m->off;
-    if (getenv("ELFONMAC_DEBUG") && m->disp == 0x28)
-      fprintf(stderr, "[FS-PATCH] va=%#llx disp=%#llx\n",
-              (unsigned long long)((uint64_t)site - (uint64_t)img_bias),
-              (unsigned long long)m->disp);
     uint64_t ret = (uint64_t)(site + m->len);
     void *h = m->op ? emit_fs_arith_helper(m->reg, m->disp, m->op, ret)
                    : emit_fs_helper(m->reg, m->disp, ret);

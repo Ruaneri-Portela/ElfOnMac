@@ -4500,8 +4500,170 @@ long hook_openat(int dirfd, const char *path, int flags, int mode) {
 long hook_creat(const char *path, int mode) {
   return hook_openat(-100, path, LINUX_O_CREAT | LINUX_O_TRUNC | 1, mode);
 }
+/* ---- timerfd sobre kqueue ------------------------------------------
+ * O fd entregue ao convidado e um kqueue do host com um EVFILT_TIMER
+ * one-shot. kqueue e pollable, entao poll/epoll funcionam; read() e
+ * interceptado para esperar a expiracao e devolver o contador de 8 bytes. */
+#define EOM_TIMERFD_MAX 1024
+typedef struct {
+  int kq;
+  int clockid; /* numeracao Linux */
+  uint64_t value_ns, interval_ns, next_ns;
+  int armed;
+} eom_timerfd_t;
+static eom_timerfd_t g_timerfds[EOM_TIMERFD_MAX];
+static unsigned char g_timerfd_valid[EOM_TIMERFD_MAX];
+static pthread_mutex_t g_timerfd_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int timerfd_host_clock(int lin) {
+  return (lin == 0 || lin == 8) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+}
+static uint64_t timerfd_now(int lin) {
+  struct timespec ts;
+  clock_gettime(timerfd_host_clock(lin), &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static uint64_t timespec_ns(const struct timespec *ts) {
+  return ts ? (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec : 0;
+}
+static void ns_timespec(uint64_t ns, struct timespec *ts) {
+  ts->tv_sec = (time_t)(ns / 1000000000ull);
+  ts->tv_nsec = (long)(ns % 1000000000ull);
+}
+static int timerfd_entry(int fd) {
+  return fd >= 0 && fd < EOM_TIMERFD_MAX && g_timerfd_valid[fd];
+}
+long hook_timerfd_create(int clockid, int flags) {
+  if (!(clockid == 0 || clockid == 1 || clockid == 7 || clockid == 8 ||
+        clockid == 9))
+    return fail(22);
+  int kq = kqueue();
+  if (kq < 0) return RET(-1);
+  if (kq >= EOM_TIMERFD_MAX) {
+    close(kq);
+    return fail(24);
+  }
+  pthread_mutex_lock(&g_timerfd_lock);
+  memset(&g_timerfds[kq], 0, sizeof(g_timerfds[kq]));
+  g_timerfds[kq].kq = kq;
+  g_timerfds[kq].clockid = clockid;
+  g_timerfd_valid[kq] = 1;
+  pthread_mutex_unlock(&g_timerfd_lock);
+  if (flags & 0x800) /* TFD_NONBLOCK */
+    fcntl(kq, F_SETFL, fcntl(kq, F_GETFL) | O_NONBLOCK);
+  if (flags & 0x80000) /* TFD_CLOEXEC */
+    fcntl(kq, F_SETFD, FD_CLOEXEC);
+  return kq;
+}
+long hook_timerfd_settime(int fd, int flags, const void *new_value,
+                          void *old_value) {
+  if (!timerfd_entry(fd)) return fail(9);
+  if (!new_value) return fail(14);
+  /* struct itimerspec: it_interval, depois it_value. */
+  const struct timespec *nv = (const struct timespec *)new_value;
+  uint64_t int_ns = timespec_ns(&nv[0]);
+  uint64_t val_ns = timespec_ns(&nv[1]);
+  pthread_mutex_lock(&g_timerfd_lock);
+  eom_timerfd_t *t = &g_timerfds[fd];
+  uint64_t now = timerfd_now(t->clockid);
+  if (old_value) {
+    struct timespec *ov = old_value;
+    ns_timespec(t->armed && t->next_ns > now ? t->next_ns - now : 0, &ov[1]);
+    ns_timespec(t->armed ? t->interval_ns : 0, &ov[0]);
+  }
+  struct kevent ev;
+  long rc = 0;
+  if (!val_ns) {
+    EV_SET(&ev, 1, EVFILT_TIMER, EV_DELETE, 0, 0, 0);
+    kevent(t->kq, &ev, 1, NULL, 0, NULL);
+    t->armed = 0;
+    t->value_ns = t->interval_ns = 0;
+  } else {
+    uint64_t target = (flags & 1) ? val_ns : now + val_ns; /* ABSTIME */
+    if (target < now) target = now;
+    EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
+           NOTE_NSECONDS, (intptr_t)(target - now), 0);
+    if (kevent(t->kq, &ev, 1, NULL, 0, NULL) < 0)
+      rc = -to_linux_errno(errno);
+    else {
+      t->armed = 1;
+      t->value_ns = val_ns;
+      t->interval_ns = int_ns;
+      t->next_ns = target;
+    }
+  }
+  pthread_mutex_unlock(&g_timerfd_lock);
+  return rc;
+}
+long hook_timerfd_gettime(int fd, void *value) {
+  if (!timerfd_entry(fd)) return fail(9);
+  if (!value) return fail(14);
+  struct timespec *ov = value;
+  pthread_mutex_lock(&g_timerfd_lock);
+  eom_timerfd_t *t = &g_timerfds[fd];
+  uint64_t now = timerfd_now(t->clockid);
+  ns_timespec(t->armed && t->next_ns > now ? t->next_ns - now : 0, &ov[1]);
+  ns_timespec(t->armed ? t->interval_ns : 0, &ov[0]);
+  pthread_mutex_unlock(&g_timerfd_lock);
+  return 0;
+}
+static long timerfd_read(int fd, void *buf, size_t n) {
+  if (n < 8) return fail(22);
+  pthread_mutex_lock(&g_timerfd_lock);
+  if (!g_timerfd_valid[fd]) {
+    pthread_mutex_unlock(&g_timerfd_lock);
+    return fail(9);
+  }
+  int kq = g_timerfds[fd].kq;
+  int nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
+  pthread_mutex_unlock(&g_timerfd_lock);
+  struct kevent ev;
+  struct timespec zero = {0, 0};
+  int r = kevent(kq, NULL, 0, &ev, 1, nonblock ? &zero : NULL);
+  if (r < 0) return RET(-1);
+  if (r == 0) {
+    errno = EAGAIN;
+    return RET(-1);
+  }
+  uint64_t count = ev.data > 0 ? (uint64_t)ev.data : 1;
+  pthread_mutex_lock(&g_timerfd_lock);
+  eom_timerfd_t *t = &g_timerfds[fd];
+  if (g_timerfd_valid[fd] && t->armed && t->interval_ns) {
+    uint64_t now = timerfd_now(t->clockid);
+    t->next_ns += t->interval_ns;
+    uint64_t wait = t->next_ns > now ? t->next_ns - now : 0;
+    struct kevent nev;
+    EV_SET(&nev, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
+           NOTE_NSECONDS, (intptr_t)wait, 0);
+    kevent(t->kq, &nev, 1, NULL, 0, NULL);
+  } else if (t->armed) {
+    t->armed = 0;
+  }
+  pthread_mutex_unlock(&g_timerfd_lock);
+  memcpy(buf, &count, 8);
+  return 8;
+}
+static void timerfd_close(int fd) {
+  if (fd < 0 || fd >= EOM_TIMERFD_MAX) return;
+  pthread_mutex_lock(&g_timerfd_lock);
+  g_timerfd_valid[fd] = 0;
+  pthread_mutex_unlock(&g_timerfd_lock);
+}
+/* dup: os dois fds apontam para o mesmo kqueue; a tabela acompanha. */
+static long timerfd_duplicate(int src, long dst) {
+  if (src < 0 || src >= EOM_TIMERFD_MAX || !g_timerfd_valid[src] ||
+      dst < 0 || dst >= EOM_TIMERFD_MAX)
+    return dst;
+  pthread_mutex_lock(&g_timerfd_lock);
+  g_timerfds[dst] = g_timerfds[src];
+  g_timerfd_valid[dst] = 1;
+  pthread_mutex_unlock(&g_timerfd_lock);
+  return dst;
+}
+
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
+  if (timerfd_entry(fd)) return timerfd_read(fd, buf, n);
   if (fd >= LFS_FD_BASE) return RET(lfs_read(fd, buf, n));
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
@@ -4727,6 +4889,7 @@ long hook_close_fd(int fd) {
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
   if (fd == eom_session_fd()) return fail(9);
   if (eom_is_full_fd(fd)) g_eom_full_fds[fd] = 0;
+  timerfd_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;
@@ -4810,7 +4973,9 @@ long hook_dup(int fd) {
   if (fd == eom_session_fd()) return fail(9);
   long r = RET(dup(fd));
   if (r >= 0 && r < 1024 && eom_is_full_fd(fd)) g_eom_full_fds[r] = 1;
-  return eventfd_duplicate(fd,r);
+  long d = eventfd_duplicate(fd,r);
+  timerfd_duplicate(fd,d);
+  return d;
 }
 long hook_dup3(int oldfd, int newfd, int flags) {
   if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
@@ -4820,7 +4985,9 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   if (r == -1) return RET(r);
   if (newfd >= 0 && newfd < 1024) g_eom_full_fds[newfd] = was_full ? 1 : 0;
   if (flags & LINUX_O_CLOEXEC) fcntl(newfd, F_SETFD, FD_CLOEXEC);
-  return eventfd_duplicate(oldfd,r);
+  long d = eventfd_duplicate(oldfd,r);
+  timerfd_duplicate(oldfd,d);
+  return d;
 }
 long hook_dup2(int oldfd, int newfd) {
   if (elf_debug())
@@ -4830,7 +4997,9 @@ long hook_dup2(int oldfd, int newfd) {
   long r = RET(dup2(oldfd, newfd));
   if (r >= 0 && newfd >= 0 && newfd < 1024)
     g_eom_full_fds[newfd] = was_full ? 1 : 0;
-  return eventfd_duplicate(oldfd,r);
+  long d = eventfd_duplicate(oldfd,r);
+  timerfd_duplicate(oldfd,d);
+  return d;
 }
 long hook_fcntl_cmd(int fd,int cmd,long arg){
   if(fd==eom_session_fd())return fail(9);
@@ -4843,7 +5012,11 @@ long hook_fcntl_cmd(int fd,int cmd,long arg){
     fprintf(stderr, "[DBG] fcntl(fd=%d,cmd=%d,arg=%ld) -> %ld errno=%d\n", fd,
             cmd, arg, rc, rc == -1 ? errno : 0);
   if(rc==-1 && errno)return RET(-1);
-  if(cmd==0 || cmd==1030)return eventfd_duplicate(fd,rc);
+  if(cmd==0 || cmd==1030){
+    long d = eventfd_duplicate(fd,rc);
+    timerfd_duplicate(fd,d);
+    return d;
+  }
   return rc;
 }
 long hook_flock(int fd, int operation) {

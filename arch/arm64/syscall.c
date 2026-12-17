@@ -800,9 +800,9 @@ void *get_syscall_function(int nr) {
   case 76: return hook_splice;
   case 77: /* tee */ return hook_syscall_enosys;
   case 84: /* sync_file_range */ return hook_syscall_enosys;
-  case 85: /* timerfd_create */ return hook_syscall_enosys;
-  case 86: /* timerfd_settime */ return hook_syscall_enosys;
-  case 87: /* timerfd_gettime */ return hook_syscall_enosys;
+  case 85: return hook_timerfd_create;
+  case 86: return hook_timerfd_settime;
+  case 87: return hook_timerfd_gettime;
   case 89: return hook_eperm;
   case 92: /* personality */ return hook_personality;
   case 95: return hook_waitid;
