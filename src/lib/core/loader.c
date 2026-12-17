@@ -2883,7 +2883,7 @@ int eom_main(int argc, const char **argv) {
           /* Densidade de ponteiros na vizinhanca do slot: distingue uma
            * tabela de ponteiros de bytes empacotados que apenas parecem um
            * endereco. */
-          int neighbor_ptr = 0;
+          int neighbor_ptr = 0, isolated = 0;
           if (!writable) {
             for (int q = -4; q <= 4; q++) {
               if (q == 0) continue;
@@ -2901,6 +2901,7 @@ int eom_main(int argc, const char **argv) {
                 break;
               }
             }
+            isolated = !neighbor_ptr;
           }
           /* Packed, NUL-padded literals can numerically resemble a low
            * ET_EXEC address (for example the qword "GiB"). Isso vale
@@ -3063,7 +3064,8 @@ int eom_main(int argc, const char **argv) {
             /* Um valor de .text isolado em .rodata (sem vizinhos que sejam
              * ponteiros da imagem) e tipicamente um campo empacotado, nao um
              * ponteiro de codigo. */
-            if (!writable && arch_is_exec_addr(v) && !code_ptr && !dyn_ptr)
+            if (!writable && (isolated || arch_is_exec_addr(v)) &&
+                !code_ptr && !dyn_ptr)
               continue;
           }
           v += (uint64_t)bias;
