@@ -132,9 +132,14 @@ void eom_futex_interrupt(void) {
   if (!w)
     return;
   w->interrupted = 1;
-  if (pthread_mutex_trylock(&queue_lock) == 0) {
-    pthread_cond_signal(&w->cond);
+  int tl = pthread_mutex_trylock(&queue_lock);
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[INT] waiter=%p trylock=%d\n", (void *)w, tl);
+  if (tl == 0) {
+    int sr = pthread_cond_signal(&w->cond);
     pthread_mutex_unlock(&queue_lock);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[INT] signal=%d\n", sr);
   }
 }
 

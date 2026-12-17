@@ -87,8 +87,13 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   x86_thread_state64_t *sc = &uc->uc_mcontext->__ss;
   uint64_t site=(uint64_t)sc->__rip-1;
   int n=__atomic_load_n(&n_trap_sites,__ATOMIC_ACQUIRE);
+  static unsigned long thits;
   for(int i=0;i<n;i++){
     if(trap_sites[i]==site){
+      if(getenv("ELFONMAC_DEBUG") && (thits++ % 1000)==0)
+        fprintf(stderr,"[TRAP] site=%#llx rax=%#llx tramp=%p hit=%lu\n",
+                (unsigned long long)site,(unsigned long long)sc->__rax,
+                (void*)trap_tramps[i],thits);
       sc->__rip=(uint64_t)trap_tramps[i];return;
     }
   }

@@ -13,6 +13,7 @@
 #include "guest_cred.h"
 #include "guest_cred_wire.h"
 #include "guest_fcntl.h"
+#include "nethelper.h"
 #include "threading.h"
 #include "guest_shared_futex.h"
 
@@ -1893,11 +1894,12 @@ static int eom_guest_resume_ctx(const eom_linux_ucontext_t *lu) {
   if (!mc->pc || (mc->pc & 3))
     return 0;
   uintptr_t stub = eom_resume_stub((uintptr_t)mc->pc, mc->regs[10]);
+  int clobber_x16 = getenv("EOM_RESUME_CLOBBER_X16") != NULL;
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[BRIDGE] resume_ctx pc=%#llx sp=%#llx stub=%p\n",
             (unsigned long long)mc->pc, (unsigned long long)mc->sp,
             (void *)stub);
-  if (!stub)
+  if (!stub && !clobber_x16)
     return 0;
   uint64_t state[34];
   for (int i = 0; i < 31; i++)
@@ -1912,7 +1914,13 @@ static int eom_guest_resume_ctx(const eom_linux_ucontext_t *lu) {
     stack_t clear = {sa.ss_sp, sa.ss_size, 0};
     sigaltstack(&clear, NULL);
   }
-  eom_guest_sigresume(state, stub);
+  if (stub)
+    eom_guest_sigresume(state, stub);
+  else {
+    extern void eom_guest_sigresume_x16(const uint64_t *, uintptr_t)
+        __attribute__((noreturn));
+    eom_guest_sigresume_x16(state, (uintptr_t)mc->pc);
+  }
 }
 #elif defined(__x86_64__)
 /* Layout ABI do ucontext_t do Linux x86-64 (sigcontext do kernel). */
@@ -2443,7 +2451,10 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
       sa.sa_sigaction = eom_sig_bridge;
     }
     sa.sa_mask = linux_sigset_to_mac(&act->mask);
-    sa.sa_flags = linux_sa_flags_to_mac(act->flags) | SA_SIGINFO;
+    /* Entrega o frame do kernel na altstack quando houver: o handler do
+     * convidado corre sobre a stack do convidado e pode sobrescrever o
+     * ucontext se o frame ficar no meio dos dados dela (ping -c 3). */
+    sa.sa_flags = linux_sa_flags_to_mac(act->flags) | SA_SIGINFO | SA_ONSTACK;
   }
   if (getenv("ELFONMAC_VERBOSE")) {
     uintptr_t csp, ctp;
@@ -2840,6 +2851,23 @@ static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path,
 long hook_execve(const char *path, const char **argv, const char **envp) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path?path:"(null)");
+  /* traceroute precisa de socket raw, que o macOS so permite a root. Sem
+   * privilegio, executa o traceroute nativo no lugar do convidado (o
+   * processo seria substituido pelo execve de qualquer forma). */
+  const char *ebase = path ? strrchr(path, '/') : NULL;
+  ebase = ebase ? ebase + 1 : path;
+  if (ebase && geteuid() != 0 &&
+      (!strcmp(ebase, "traceroute") || !strcmp(ebase, "traceroute6"))) {
+    const char *args[64];
+    int k = 0;
+    args[k++] = !strcmp(ebase, "traceroute6") ? "/usr/sbin/traceroute6"
+                                              : "/usr/sbin/traceroute";
+    for (int i = 1; argv && argv[i] && k < 63; i++)
+      args[k++] = argv[i];
+    args[k] = NULL;
+    elf_nethelper(1, args);
+    _exit(0);
+  }
   /* The replacement loader starts in this host process; it must inherit the
    * host TP, not the guest TP left installed by the syscall trampoline. */
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -4047,6 +4075,15 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
   }
   path = map_guest_path_at(dirfd, original, !(flags & LINUX_O_NOFOLLOW), mapped, sizeof(mapped));
   if (!path) return RET(-1);
+  /* Um symlink do rootfs pode terminar em /proc (ex.: /etc/mtab ->
+   * ../proc/self/mounts): o open original nao parecia /proc, mas o alvo
+   * materializado precisa ser regenerado antes de abrir. */
+  if (g_proc_root[0] && !strncmp(path, g_proc_root, strlen(g_proc_root))) {
+    char guest_proc[EOM_PATH_CAP];
+    if (!eom_path_reverse(g_chroot_dir, g_proc_root, path, guest_proc,
+                          sizeof(guest_proc)))
+      proc_refresh(guest_proc);
+  }
   int mflags = linux_to_mac_open_flags(flags);
   long r = RET(openat(mac_dirfd(dirfd), path, mflags, (mode_t)mode));
   if (elf_debug())

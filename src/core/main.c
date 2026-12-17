@@ -1998,6 +1998,11 @@ int main(int argc, const char **argv) {
     (void)itramp;
 #endif
     arch_reset_exec_ranges();
+    if (getenv("ELFONMAC_DEBUG")) {
+      uint8_t *q = (uint8_t *)ib + 0x698cc;
+      fprintf(stderr, "[SITE] %02x %02x %02x %02x %02x %02x %02x %02x\n",
+              q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+    }
     free(iph);
     if (getenv("ELFONMAC_FIXDBG")) {
       uint32_t *gh = (uint32_t *)((uint8_t *)ib + 0x1f0);

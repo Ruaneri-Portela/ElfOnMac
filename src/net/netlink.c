@@ -480,6 +480,12 @@ static int nl_respond(int peer, const struct nlmsghdr *h) {
     size_t at = nl_put_hdr(&o, NLMSG_DONE, NLM_F_MULTI, h->nlmsg_seq, pid);
     nl_finish(&o, at);
   }
+  if (o.n && getenv("ELFONMAC_DEBUG")) {
+    fprintf(stderr, "[DBG] nl reply %zu:", o.n);
+    for (size_t i = 0; i < o.n && i < 256; i++)
+      fprintf(stderr, " %02x", o.b[i]);
+    fprintf(stderr, "\n");
+  }
   if (o.n) {
     /* SOCK_STREAM may accept only part of a large dump. */
     size_t off = 0;
