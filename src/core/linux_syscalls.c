@@ -3251,9 +3251,33 @@ long hook_memfd_create(const char *name, unsigned flags) {
   unlink(tmpl);
   return fd;
 }
+/* Linux pselect6/ppoll temporarily REPLACE the thread mask for the call
+ * and restore it afterwards. Apply that around the host call. */
+typedef struct {
+  int active;
+  sigset_t old;
+} tmask_t;
+static void tmask_cleanup(tmask_t *t) {
+  if (t->active) sigprocmask(SIG_SETMASK, &t->old, NULL);
+}
+static void tmask_begin(tmask_t *t, const void *sigmask, size_t sigsetsize) {
+  if (!sigmask || sigsetsize != 8) return;
+  uint32_t bits = linux_sigset_to_mac(sigmask);
+  sigset_t ms;
+  sigemptyset(&ms);
+  for (int s = 1; s <= 32; s++)
+    if (bits & (1U << (s - 1))) sigaddset(&ms, s);
+  if( sigprocmask(SIG_SETMASK, &ms, &t->old) == 0) t->active = 1;
+}
+
 long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
                    const struct timespec *timeout, const void *sigmask) {
-  (void)sigmask;
+  tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
+  if (sigmask) {
+    struct { const void *ss; size_t ss_len; } pair;
+    memcpy(&pair, sigmask, sizeof(pair));
+    tmask_begin(&tm, pair.ss, pair.ss_len);
+  }
   if (!sfd_any())
     return RET(pselect(nfds, (fd_set *)readfds, (fd_set *)writefds,
                        (fd_set *)exceptfds, timeout, NULL));
@@ -3296,7 +3320,8 @@ long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
 }
 long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                 const void *sigmask, size_t sigsetsize) {
-  (void)sigmask; (void)sigsetsize;
+  tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
+  tmask_begin(&tm, sigmask, sigsetsize);
   int ms = timeout ? (int)(timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000)
                    : -1;
   long r;
@@ -5402,8 +5427,85 @@ long hook_tee(int fd_in, int fd_out, size_t len, unsigned flags) {
   return ret;
 }
 
+/* ---- perf_event_open: contadores de software -----------------------
+ * O fd e o read end de um pipe; read() devolve o valor do contador escolhido
+ * (task-clock, page-faults, context-switches...) no formato de leitura do
+ * perf, e ioctl ENABLE/DISABLE controla a coleta. Hardware -> EPERM. */
+#define EOM_PERF_MAX 256
+typedef struct {
+  int valid, enabled;
+  uint32_t type, config;
+  uint64_t read_format, id;
+  int pid, cpu;
+} eom_perf_t;
+static eom_perf_t g_perf[EOM_PERF_MAX];
+static uint64_t g_perf_next_id = 1;
+
+static uint64_t perf_value(const eom_perf_t *p) {
+  struct rusage ru;
+  struct timespec ts;
+  switch (p->config) {
+  case 0: /* PERF_COUNT_SW_CPU_CLOCK */
+  case 1: /* PERF_COUNT_SW_TASK_CLOCK */
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+  case 2: /* PAGE_FAULTS */
+    return getrusage(RUSAGE_SELF, &ru) ? 0 : (uint64_t)(ru.ru_minflt + ru.ru_majflt);
+  case 3: /* CONTEXT_SWITCHES */
+    return getrusage(RUSAGE_SELF, &ru) ? 0 : (uint64_t)(ru.ru_nvcsw + ru.ru_nivcsw);
+  case 5: /* PAGE_FAULTS_MIN */
+    return getrusage(RUSAGE_SELF, &ru) ? 0 : (uint64_t)ru.ru_minflt;
+  case 6: /* PAGE_FAULTS_MAJ */
+    return getrusage(RUSAGE_SELF, &ru) ? 0 : (uint64_t)ru.ru_majflt;
+  default:
+    return 0;
+  }
+}
+static long perf_read(int fd, void *buf, size_t n) {
+  eom_perf_t *p = &g_perf[fd];
+  uint64_t v = p->enabled ? perf_value(p) : 0;
+  uint64_t te = 0, tr = 0;
+  size_t k = 0;
+  if (k + 8 <= n) memcpy((char *)buf + k, &v, 8);
+  k += 8;
+  if (p->read_format & 1) { /* TOTAL_TIME_ENABLED */
+    if (k + 8 <= n) memcpy((char *)buf + k, &te, 8);
+    k += 8;
+  }
+  if (p->read_format & 2) { /* TOTAL_TIME_RUNNING */
+    if (k + 8 <= n) memcpy((char *)buf + k, &tr, 8);
+    k += 8;
+  }
+  if (p->read_format & 4) { /* ID */
+    if (k + 8 <= n) memcpy((char *)buf + k, &p->id, 8);
+    k += 8;
+  }
+  return (long)k;
+}
+/* -2 = nao e um fd de perf; chamado no inicio de hook_ioctl. */
+static long perf_ioctl(int fd, unsigned long req, unsigned long arg) {
+  if (fd < 0 || fd >= EOM_PERF_MAX || !g_perf[fd].valid) return -2;
+  (void)arg;
+  switch (req & 0xffffffffu) {
+  case 0x2400: /* ENABLE */
+    g_perf[fd].enabled = 1;
+    return 0;
+  case 0x2401: /* DISABLE */
+    g_perf[fd].enabled = 0;
+    return 0;
+  case 0x2402: /* REFRESH */
+  case 0x2403: /* RESET */
+  case 0x2404: /* SET_OUTPUT */
+    return 0;
+  default:
+    return fail(25); /* ENOTTY */
+  }
+}
+
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
+  if (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid)
+    return perf_read(fd, buf, n);
   ssize_t pk = peek_take(fd, buf, n);
   if (pk != -2) return (long)pk;
   if (sfd_get(fd)) return sfd_read(fd, buf, n);
@@ -5961,6 +6063,7 @@ long hook_close_fd(int fd) {
   peek_close(fd);
   sfd_close(fd);
   aio_ctx_close(fd);
+  if (fd >= 0 && fd < EOM_PERF_MAX) g_perf[fd].valid = 0;
   io_uring_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
@@ -6332,6 +6435,10 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   struct linux_termios *lt = (struct linux_termios *)arg;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long out;
+  {
+    long pv = perf_ioctl((int)fd, req, arg);
+    if (pv != -2) return pv;
+  }
   if (!ioctl_iface_allowed(req, arg))
     return fail(19); /* ENODEV */
   switch (req) {
@@ -9941,6 +10048,9 @@ typedef struct {
   uint64_t off, addr;
   uint32_t len, rw_flags;
   uint64_t user_data;
+  uint16_t buf_index, personality;
+  int32_t splice_fd_in;
+  uint64_t addr3, pad2;
 } eom_uring_sqe_t;
 typedef struct {
   uint64_t user_data;
@@ -9957,6 +10067,11 @@ typedef struct eom_uring {
   pthread_cond_t cond;
   eom_uring_sqe_t jobs[EOM_URING_JOBS];
   unsigned jhead, jcount;
+  struct iovec reg_bufs[16];
+  unsigned n_bufs;
+  int reg_files[64];
+  unsigned n_files;
+  int eventfd;
 } eom_uring_t;
 static eom_uring_t *g_uring[EOM_URING_MAX];
 static unsigned g_uring_seq;
@@ -10013,91 +10128,165 @@ struct eom_uring_params {
   } cq_off;
 };
 
-static int64_t uring_exec(eom_uring_sqe_t *s) {
+static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   ssize_t r;
+  int fd = s->fd;
+  if (s->flags & 1) { /* IOSQE_FIXED_FILE */
+    if ((unsigned)fd >= u->n_files) return -9; /* EBADF */
+    fd = u->reg_files[fd];
+  }
   switch (s->opcode) {
   case 0: /* NOP */
     return 0;
   case 1: /* READV */
     r = s->off == (uint64_t)-1
-            ? readv(s->fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len)
-            : preadv(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+            ? readv(fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len)
+            : preadv(fd, (const struct iovec *)(uintptr_t)s->addr,
                      (int)s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 2: /* WRITEV */
     r = s->off == (uint64_t)-1
-            ? writev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+            ? writev(fd, (const struct iovec *)(uintptr_t)s->addr,
                      (int)s->len)
-            : pwritev(s->fd, (const struct iovec *)(uintptr_t)s->addr,
+            : pwritev(fd, (const struct iovec *)(uintptr_t)s->addr,
                       (int)s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 3: { /* FSYNC */
-    int rc = (s->rw_flags & 1) ? fdatasync(s->fd) : fsync(s->fd);
+    int rc = (s->rw_flags & 1) ? fdatasync(fd) : fsync(fd);
     return rc < 0 ? -to_linux_errno(errno) : 0;
   }
   case 8: /* SYNC_FILE_RANGE */
-    return hook_sync_file_range(s->fd, (long long)s->off, (long long)s->len,
+    return hook_sync_file_range(fd, (long long)s->off, (long long)s->len,
                                 s->rw_flags);
   case 9: /* SENDMSG */
-    return hook_sendmsg(s->fd, (const void *)(uintptr_t)s->addr,
+    return hook_sendmsg(fd, (const void *)(uintptr_t)s->addr,
                         (int)s->rw_flags);
   case 10: /* RECVMSG */
-    return hook_recvmsg(s->fd, (void *)(uintptr_t)s->addr, (int)s->rw_flags);
+    return hook_recvmsg(fd, (void *)(uintptr_t)s->addr, (int)s->rw_flags);
   case 13: /* ACCEPT */
     return s->rw_flags
-               ? hook_accept4(s->fd, (void *)(uintptr_t)s->addr,
+               ? hook_accept4(fd, (void *)(uintptr_t)s->addr,
                               (void *)(uintptr_t)s->off, (int)s->rw_flags)
-               : hook_accept(s->fd, (void *)(uintptr_t)s->addr,
+               : hook_accept(fd, (void *)(uintptr_t)s->addr,
                              (void *)(uintptr_t)s->off);
   case 16: /* CONNECT */
-    return hook_connect(s->fd, (const void *)(uintptr_t)s->addr, (long)s->len);
+    return hook_connect(fd, (const void *)(uintptr_t)s->addr, (long)s->len);
   case 17: { /* FALLOCATE */
     struct stat st;
-    if (fstat(s->fd, &st) < 0) return -to_linux_errno(errno);
+    if (fstat(fd, &st) < 0) return -to_linux_errno(errno);
     off_t end = (off_t)s->off + (off_t)s->len;
-    if (end > st.st_size && ftruncate(s->fd, end) < 0)
+    if (end > st.st_size && ftruncate(fd, end) < 0)
       return -to_linux_errno(errno);
     return 0;
   }
   case 18: /* OPENAT */
-    return hook_openat(s->fd, (const char *)(uintptr_t)s->addr,
+    return hook_openat(fd, (const char *)(uintptr_t)s->addr,
                        (int)s->rw_flags, (int)s->len);
   case 19: /* CLOSE */
-    return hook_close_fd(s->fd);
+    return hook_close_fd(fd);
   case 21: /* STATX */
-    return hook_statx(s->fd, (const char *)(uintptr_t)s->addr, (int)s->rw_flags,
+    return hook_statx(fd, (const char *)(uintptr_t)s->addr, (int)s->rw_flags,
                       (unsigned)s->len, (void *)(uintptr_t)s->off);
   case 22: /* READ */
     r = s->off == (uint64_t)-1
-            ? read(s->fd, (void *)(uintptr_t)s->addr, s->len)
-            : pread(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
+            ? read(fd, (void *)(uintptr_t)s->addr, s->len)
+            : pread(fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 23: /* WRITE */
     r = s->off == (uint64_t)-1
-            ? write(s->fd, (void *)(uintptr_t)s->addr, s->len)
-            : pwrite(s->fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
+            ? write(fd, (void *)(uintptr_t)s->addr, s->len)
+            : pwrite(fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 24: /* FADVISE */
-    return hook_fadvise64(s->fd, (long)s->off, (long)s->len, (int)s->rw_flags);
+    return hook_fadvise64(fd, (long)s->off, (long)s->len, (int)s->rw_flags);
   case 25: /* MADVISE */
     return madvise((void *)(uintptr_t)s->addr, (size_t)s->len,
                    (int)s->rw_flags) < 0
                ? -to_linux_errno(errno)
                : 0;
   case 26: /* SEND */
-    r = send(s->fd, (const void *)(uintptr_t)s->addr, (size_t)s->len,
+    r = send(fd, (const void *)(uintptr_t)s->addr, (size_t)s->len,
              (int)s->rw_flags);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 27: /* RECV */
-    r = recv(s->fd, (void *)(uintptr_t)s->addr, (size_t)s->len,
+    r = recv(fd, (void *)(uintptr_t)s->addr, (size_t)s->len,
              (int)s->rw_flags);
     return r < 0 ? -to_linux_errno(errno) : r;
+  case 11: { /* TIMEOUT: dorme (worker serial) e respeita count ja pronto */
+    if (!s->addr) return -14;
+    struct timespec *ts = (struct timespec *)(uintptr_t)s->addr;
+    uint32_t *tail = (uint32_t *)((char *)u->cq + 4);
+    uint32_t *chead = (uint32_t *)((char *)u->cq + 0);
+    uint32_t ct = __atomic_load_n(tail, __ATOMIC_ACQUIRE);
+    uint32_t ch = __atomic_load_n(chead, __ATOMIC_ACQUIRE);
+    if (s->len && ct - ch >= s->len) return 0;
+    struct timespec req = *ts;
+    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L)
+      return -22;
+    while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
+    return -62; /* ETIME */
+  }
+  case 12: { /* TIMEOUT_REMOVE: marca timeout ainda nao executado */
+    int found = 0;
+    pthread_mutex_lock(&u->lock);
+    for (unsigned i = 0; i < u->jcount; i++) {
+      unsigned pos = (u->jhead + i) % EOM_URING_JOBS;
+      if (u->jobs[pos].opcode == 11 && u->jobs[pos].user_data == s->addr) {
+        u->jobs[pos].opcode = 0xfe;
+        found = 1;
+        break;
+      }
+    }
+    pthread_mutex_unlock(&u->lock);
+    return found ? 0 : -2; /* ENOENT */
+  }
+  case 14: { /* ASYNC_CANCEL: por user_data ou fd pendente */
+    int by_fd = (s->rw_flags & 2) != 0; /* IORING_ASYNC_CANCEL_FD */
+    int found = 0;
+    pthread_mutex_lock(&u->lock);
+    for (unsigned i = 0; i < u->jcount; i++) {
+      unsigned pos = (u->jhead + i) % EOM_URING_JOBS;
+      eom_uring_sqe_t *j = &u->jobs[pos];
+      if ((by_fd && (uint64_t)j->fd == s->addr) ||
+          (!by_fd && j->user_data == s->addr)) {
+        j->opcode = 0xfe;
+        found = 1;
+        break;
+      }
+    }
+    pthread_mutex_unlock(&u->lock);
+    return found ? 0 : -2; /* ENOENT */
+  }
+  case 34: /* SHUTDOWN */
+    return hook_shutdown(fd, (int)s->len);
+  case 4: /* READ_FIXED */ {
+    if (s->buf_index >= u->n_bufs) return -22;
+    struct iovec *b = &u->reg_bufs[s->buf_index];
+    if ((uint64_t)s->len > b->iov_len || s->addr > b->iov_len - s->len)
+      return -22;
+    void *dst = (char *)b->iov_base + s->addr;
+    r = s->off == (uint64_t)-1 ? read(fd, dst, s->len)
+                              : pread(fd, dst, s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  }
+  case 5: /* WRITE_FIXED */ {
+    if (s->buf_index >= u->n_bufs) return -22;
+    struct iovec *b = &u->reg_bufs[s->buf_index];
+    if ((uint64_t)s->len > b->iov_len || s->addr > b->iov_len - s->len)
+      return -22;
+    void *src = (char *)b->iov_base + s->addr;
+    r = s->off == (uint64_t)-1 ? write(fd, src, s->len)
+                              : pwrite(fd, src, s->len, (off_t)s->off);
+    return r < 0 ? -to_linux_errno(errno) : r;
+  }
   default:
     return -22; /* EINVAL */
   }
 }
 static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s,
                            int64_t res) {
+  if ((s->flags & 0x40) && res >= 0) /* IOSQE_CQE_SKIP_SUCCESS */
+    return;
   pthread_mutex_lock(&u->lock);
   uint32_t *tail = (uint32_t *)((char *)u->cq + 4);
   uint32_t ct = __atomic_load_n(tail, __ATOMIC_RELAXED);
@@ -10108,10 +10297,20 @@ static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s,
   cqe->flags = 0;
   __atomic_store_n(tail, ct + 1, __ATOMIC_RELEASE);
   pthread_cond_broadcast(&u->cond);
+  int efd = u->eventfd;
   pthread_mutex_unlock(&u->lock);
+  if (efd >= 0) { /* IORING_REGISTER_EVENTFD: avisa o eventfd do convidado */
+    int wr = eom_eventfd_write_end(efd);
+    if (wr >= 0) {
+      uint64_t one = 1;
+      ssize_t w = write(wr, &one, sizeof(one));
+      (void)w;
+    }
+  }
 }
 static void *uring_worker(void *arg) {
   eom_uring_t *u = arg;
+  int chain_cancel = 0;
   for (;;) {
     pthread_mutex_lock(&u->lock);
     while (!u->jcount && !u->stop)
@@ -10125,7 +10324,18 @@ static void *uring_worker(void *arg) {
     u->jcount--;
     pthread_cond_broadcast(&u->cond);
     pthread_mutex_unlock(&u->lock);
-    int64_t res = uring_exec(&s);
+    if (s.opcode == 0xfe) { /* marcado por ASYNC_CANCEL/TIMEOUT_REMOVE */
+      uring_post_cqe(u, &s, -125); /* ECANCELED */
+      continue;
+    }
+    if (chain_cancel) { /* IOSQE_IO_LINK: elo seguinte cancelado */
+      int64_t res = -125; /* ECANCELED */
+      if (!(s.flags & 4)) chain_cancel = 0;
+      uring_post_cqe(u, &s, res);
+      continue;
+    }
+    int64_t res = uring_exec(u, &s);
+    if (res < 0 && (s.flags & 4)) chain_cancel = 1;
     uring_post_cqe(u, &s, res);
   }
   uring_release(u);
@@ -10277,9 +10487,36 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
   if (!io_uring_is_ring((int)fd)) return fail(9);
   (void)arg;
   (void)nr_args;
+  eom_uring_t *u = g_uring[fd];
   switch (opcode) {
-  case 0: case 1: case 2: case 3: case 4: case 5: case 13:
-    return 0; /* buffers/files/eventfd: o worker sincrono nao usa */
+  case 0: { /* IORING_REGISTER_BUFFERS */
+    const struct iovec *iov = arg;
+    if (!iov || nr_args > 16) return fail(12);
+    memcpy(u->reg_bufs, iov, nr_args * sizeof(u->reg_bufs[0]));
+    u->n_bufs = nr_args;
+    return 0;
+  }
+  case 1: /* IORING_UNREGISTER_BUFFERS */
+    u->n_bufs = 0;
+    return 0;
+  case 2: { /* IORING_REGISTER_FILES */
+    const int *fds = arg;
+    if (!fds || nr_args > 64) return fail(12);
+    memcpy(u->reg_files, fds, nr_args * sizeof(u->reg_files[0]));
+    u->n_files = nr_args;
+    return 0;
+  }
+  case 3: /* IORING_UNREGISTER_FILES */
+    u->n_files = 0;
+    return 0;
+  case 4: /* IORING_REGISTER_EVENTFD */
+    u->eventfd = arg ? *(const int *)arg : -1;
+    return 0;
+  case 5: /* IORING_UNREGISTER_EVENTFD */
+    u->eventfd = -1;
+    return 0;
+  case 13: /* IORING_REGISTER_RING_FDS */
+    return 0;
   default:
     return fail(22);
   }
@@ -10358,4 +10595,39 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
   default:
     return fail(1); /* EPERM */
   }
+}
+
+/* perf_event_open: so contadores de software tem equivalente no host. */
+long hook_perf_event_open(void *attr_ptr, int pid, int cpu, int group_fd,
+                          unsigned long flags) {
+  (void)group_fd;
+  (void)flags;
+  if (!attr_ptr) return fail(14);
+  const unsigned char *a = attr_ptr;
+  uint32_t type = 0, size = 0;
+  uint64_t config = 0, read_format = 0;
+  memcpy(&type, a + 0, 4);
+  memcpy(&size, a + 4, 4);
+  if (size < 64) return fail(22);
+  memcpy(&config, a + 8, 8);
+  memcpy(&read_format, a + 32, 8);
+  if (type != 1 /* PERF_TYPE_SOFTWARE */) return fail(1); /* EPERM */
+  int p[2];
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return RET(-1);
+  if (p[0] >= EOM_PERF_MAX) {
+    close(p[0]);
+    close(p[1]);
+    return fail(24);
+  }
+  memset(&g_perf[p[0]], 0, sizeof(g_perf[p[0]]));
+  g_perf[p[0]].valid = 1;
+  g_perf[p[0]].enabled = 1;
+  g_perf[p[0]].type = type;
+  g_perf[p[0]].config = (uint32_t)config;
+  g_perf[p[0]].read_format = read_format;
+  g_perf[p[0]].id = g_perf_next_id++;
+  g_perf[p[0]].pid = pid;
+  g_perf[p[0]].cpu = cpu;
+  fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
+  return p[0];
 }
