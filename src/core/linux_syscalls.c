@@ -1064,7 +1064,9 @@ static int linux_to_mac_open_flags(int f) {
   if (f & LINUX_O_APPEND) m |= O_APPEND;
   if (f & LINUX_O_NONBLOCK) m |= O_NONBLOCK;
   if (f & LINUX_O_NOCTTY) m |= O_NOCTTY;
-  /* macOS recusa O_DIRECTORY em symlinks; omitimos o sinalizador */
+  /* Sem O_DIRECTORY um open de arquivo comum "passa" e o mv do convidado
+   * conclui que o destino e um diretorio (ex.: /etc/shells/shells.tmp). */
+  if (f & LINUX_O_DIRECTORY) m |= O_DIRECTORY;
   if (f & LINUX_O_NOFOLLOW) m |= O_NOFOLLOW;
   if (f & LINUX_O_CLOEXEC) m |= O_CLOEXEC;
   if (f & LINUX_O_SYNC) m |= O_FSYNC;
@@ -1099,6 +1101,7 @@ int g_hw_watch_active;
 long hook_set_tid_address(void *tidptr) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   {
+    extern int g_hw_watch_active;
     const char *wo = getenv("EOM_HW_WATCH_TPOFF");
     extern uintptr_t eom_shadow_tp(uint64_t *);
     if (wo && !g_hw_watch_active) {
@@ -5058,24 +5061,261 @@ long hook_eventfd2(unsigned int initval, int flags) {
 }
 /* AIO do Linux emulado sobre um pipe: io_setup devolve o read end (que o
  * nginx registra no epoll) e guarda o write end na tabela do eventfd.
- * Sem aio configurado nada e submetido; io_destroy fecha o par. */
+ * io_submit executa a operacao de forma sincrona e enfileira o io_event;
+ * cada evento deixa um byte no pipe para acordar poll/epoll. */
+#define EOM_AIO_MAX 1024
+typedef struct {
+  uint64_t data, obj;
+  int64_t res, res2;
+} eom_io_event_t;
+typedef struct {
+  unsigned cap, head, count;
+  eom_io_event_t *ring;
+} eom_aio_ctx_t;
+static eom_aio_ctx_t *g_aio[EOM_AIO_MAX];
+static pthread_mutex_t g_aio_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static eom_aio_ctx_t *aio_get(int fd) {
+  return fd >= 0 && fd < EOM_AIO_MAX ? g_aio[fd] : NULL;
+}
+static void aio_ctx_close(int fd) {
+  if (fd < 0 || fd >= EOM_AIO_MAX) return;
+  pthread_mutex_lock(&g_aio_lock);
+  eom_aio_ctx_t *c = g_aio[fd];
+  g_aio[fd] = NULL;
+  pthread_mutex_unlock(&g_aio_lock);
+  if (c) {
+    free(c->ring);
+    free(c);
+  }
+}
+static void aio_push(eom_aio_ctx_t *c, const eom_io_event_t *ev) {
+  if (c->count == c->cap) {
+    unsigned ncap = c->cap ? c->cap * 2 : 64;
+    eom_io_event_t *nr = realloc(c->ring, ncap * sizeof(*nr));
+    if (!nr) return;
+    for (unsigned i = 0; i < c->count; i++)
+      nr[i] = c->ring[(c->head + i) % c->cap];
+    free(c->ring);
+    c->ring = nr;
+    c->cap = ncap;
+    c->head = 0;
+  }
+  c->ring[(c->head + c->count) % c->cap] = *ev;
+  c->count++;
+}
+static int aio_pop(eom_aio_ctx_t *c, eom_io_event_t *ev) {
+  if (!c->count) return 0;
+  *ev = c->ring[c->head];
+  c->head = (c->head + 1) % c->cap;
+  c->count--;
+  return 1;
+}
+static void aio_signal(int ctx) {
+  int wr = eom_eventfd_write_end(ctx);
+  if (wr < 0) return;
+  char b = 0;
+  ssize_t n = write(wr, &b, 1);
+  (void)n;
+}
 long hook_io_setup(unsigned nr_events, void *ctxp) {
-  (void)nr_events;
   if (!ctxp) return fail(14);
+  if (!nr_events || nr_events > 65536) return fail(22);
   int p[2];
   if (eom_host_pipe2(p, O_CLOEXEC) < 0) return RET(-1);
-  if (p[0] >= EOM_EVENTFD_MAX) {
+  if (p[0] >= EOM_EVENTFD_MAX || p[0] >= EOM_AIO_MAX) {
     close(p[0]);
     close(p[1]);
     return fail(24); /* EMFILE */
   }
+  eom_aio_ctx_t *c = calloc(1, sizeof(*c));
+  if (!c) {
+    close(p[0]);
+    close(p[1]);
+    return fail(12);
+  }
+  c->cap = nr_events;
+  c->ring = calloc(c->cap, sizeof(eom_io_event_t));
+  if (!c->ring) {
+    free(c);
+    close(p[0]);
+    close(p[1]);
+    return fail(12);
+  }
+  g_aio[p[0]] = c;
   g_eventfd_wr[p[0]] = p[1];
   g_eventfd_valid[p[0]] = 1;
+  /* O convidado so faz poll/epoll no contexto; leitura/escrita internas
+   * nao podem bloquear. */
+  fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+  fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
   *(unsigned long *)ctxp = (unsigned long)p[0];
   return 0;
 }
 long hook_io_destroy(unsigned long ctx) {
   return hook_close_fd((int)ctx) < 0 ? fail(9) : 0;
+}
+
+struct linux_iocb {
+  uint64_t data;
+  uint32_t key, rw_flags;
+  uint16_t opcode;
+  int16_t reqprio;
+  uint32_t fildes;
+  uint64_t buf, nbytes;
+  int64_t offset;
+  uint64_t reserved2;
+  uint32_t flags, resfd;
+};
+struct linux_io_event {
+  uint64_t data, obj;
+  int64_t res, res2;
+};
+long hook_io_submit(unsigned long ctx, long nr, void *iocbpp) {
+  int cfd = (int)ctx;
+  eom_aio_ctx_t *c = aio_get(cfd);
+  if (!c) return fail(22);
+  if (nr < 0 || (nr && !iocbpp)) return fail(22);
+  struct linux_iocb **ios = iocbpp;
+  long done = 0;
+  for (long i = 0; i < nr; i++) {
+    struct linux_iocb *io = ios[i];
+    if (!io) continue;
+    int fd = (int)io->fildes;
+    int64_t res;
+    int err = 0;
+    switch (io->opcode) {
+    case 0: /* PREAD */
+      res = pread(fd, (void *)(uintptr_t)io->buf, (size_t)io->nbytes,
+                  (off_t)io->offset);
+      err = errno;
+      break;
+    case 1: /* PWRITE */
+      res = pwrite(fd, (void *)(uintptr_t)io->buf, (size_t)io->nbytes,
+                   (off_t)io->offset);
+      err = errno;
+      break;
+    case 2: /* FSYNC */
+    case 3: /* FDSYNC */
+      res = fsync(fd);
+      err = errno;
+      break;
+    case 5: /* POLL */
+    case 6: /* NOOP */
+      res = 0;
+      break;
+    case 7: /* PREADV */
+      res = preadv(fd, (const struct iovec *)(uintptr_t)io->buf,
+                   (int)io->nbytes, (off_t)io->offset);
+      err = errno;
+      break;
+    case 8: /* PWRITEV */
+      res = pwritev(fd, (const struct iovec *)(uintptr_t)io->buf,
+                    (int)io->nbytes, (off_t)io->offset);
+      err = errno;
+      break;
+    default:
+      res = -22;
+      break;
+    }
+    if (res < 0 && io->opcode != 6) res = -to_linux_errno(err);
+    eom_io_event_t ev = {io->data, (uint64_t)(uintptr_t)io, res, 0};
+    pthread_mutex_lock(&g_aio_lock);
+    aio_push(c, &ev);
+    pthread_mutex_unlock(&g_aio_lock);
+    aio_signal(cfd);
+    if ((io->flags & 1) && io->resfd) { /* IOCB_FLAG_RESFD */
+      int wr = eom_eventfd_write_end((int)io->resfd);
+      if (wr >= 0) {
+        uint64_t one = 1;
+        ssize_t n = write(wr, &one, 8);
+        (void)n;
+      }
+    }
+    done++;
+  }
+  return done;
+}
+long hook_io_getevents(unsigned long ctx, long min_nr, long nr, void *events,
+                       struct timespec *timeout) {
+  int cfd = (int)ctx;
+  eom_aio_ctx_t *c = aio_get(cfd);
+  if (!c) return fail(22);
+  if (nr < 0 || (nr && !events)) return fail(22);
+  struct linux_io_event *out = events;
+  long got = 0;
+  if (min_nr < 0) min_nr = 0;
+  if (min_nr > nr) min_nr = nr;
+  uint64_t deadline = 0;
+  int has_deadline = 0;
+  if (timeout) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
+               (uint64_t)timeout->tv_sec * 1000000000ull +
+               (uint64_t)timeout->tv_nsec;
+    has_deadline = 1;
+  }
+  for (;;) {
+    pthread_mutex_lock(&g_aio_lock);
+    while (got < nr) {
+      eom_io_event_t ev;
+      if (!aio_pop(c, &ev)) break;
+      if (out) {
+        out[got].data = ev.data;
+        out[got].obj = ev.obj;
+        out[got].res = ev.res;
+        out[got].res2 = ev.res2;
+      }
+      got++;
+      char tok;
+      ssize_t rd = read(cfd, &tok, 1); /* drena o sinal do pipe */
+      (void)rd;
+    }
+    pthread_mutex_unlock(&g_aio_lock);
+    if (got >= min_nr) return got;
+    int ms = -1;
+    if (has_deadline) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+      if (n >= deadline) return got;
+      ms = (int)((deadline - n) / 1000000);
+    }
+    struct pollfd p = {cfd, POLLIN, 0};
+    int pr = poll(&p, 1, ms);
+    if (pr == 0) return got;
+    if (pr < 0 && errno != EINTR) return got ? got : RET(-1);
+  }
+}
+long hook_io_cancel(unsigned long ctx, void *iocb, void *result) {
+  int cfd = (int)ctx;
+  eom_aio_ctx_t *c = aio_get(cfd);
+  if (!c || !iocb) return fail(22);
+  long rc = 2; /* AIO_ALLDONE */
+  pthread_mutex_lock(&g_aio_lock);
+  for (unsigned i = 0; i < c->count; i++) {
+    unsigned pos = (c->head + i) % c->cap;
+    if (c->ring[pos].obj != (uint64_t)(uintptr_t)iocb) continue;
+    eom_io_event_t ev = c->ring[pos];
+    ev.res = -125; /* ECANCELED */
+    if (result) memcpy(result, &ev, sizeof(ev));
+    for (unsigned j = i; j + 1 < c->count; j++) {
+      unsigned a = (c->head + j) % c->cap;
+      unsigned b = (c->head + j + 1) % c->cap;
+      c->ring[a] = c->ring[b];
+    }
+    c->count--;
+    rc = 0; /* AIO_CANCELED */
+    break;
+  }
+  pthread_mutex_unlock(&g_aio_lock);
+  return rc;
+}
+long hook_io_pgetevents(unsigned long ctx, long min_nr, long nr, void *events,
+                        struct timespec *timeout, void *sigmask) {
+  (void)sigmask;
+  return hook_io_getevents(ctx, min_nr, nr, events, timeout);
 }
 /* epoll emulado sobre kqueue: o fd entregue ao convidado e um kqueue do
  * host e o udata de cada kevent carrega o data do epoll_event. */
@@ -5226,6 +5466,7 @@ long hook_close_fd(int fd) {
   timerfd_close(fd);
   pidfd_close(fd);
   inotify_close(fd);
+  aio_ctx_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;

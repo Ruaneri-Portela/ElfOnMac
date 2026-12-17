@@ -17,6 +17,10 @@ int eom_path_reverse(const char *root, const char *proc, const char *host,
 /* Arvore sintetica de /dev para o chroot (devices do host com nomes Linux). */
 int eom_dev_init(const char *root);
 const char *eom_dev_root(void);
+/* Blocos visiveis no /dev sintetico (--block): nomes Linux (sda, sdb1)
+ * ou "all"/"none". Padrao dentro do chroot: nenhum. */
+int eom_block_add(const char *spec);
+int eom_block_allowed(const char *name);
 /* /tmp privado (gerado em /tmp ou fixado por --tmp/--tmp_path, estavel
  * entre execs). force != NULL tambem vale dentro do chroot. */
 int eom_tmp_init(const char *force);

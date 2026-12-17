@@ -591,11 +591,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       extern int g_hw_watch_active;
       static int ss_pending, hits;
       if (sig == SIGTRAP && g_hw_watch_active) {
+        static uintptr_t last_pc;
+        static int suppressed;
         if (ss_pending) {
           /* The watched store executed; drop single step and keep watching. */
           ss_pending = 0;
           eom_hw_singlestep(0);
-          if (++hits >= 40) {
+          if (++hits >= 20000) {
             eom_hw_watch_clear();
             g_hw_watch_active = 0;
           }
@@ -608,9 +610,17 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
 #endif
         uintptr_t woff = 0;
         const char *wmod = eom_module_name(wpc, &woff);
-        fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx\n", hits,
-                (unsigned long long)wpc, wmod ? wmod : "?",
-                (unsigned long long)woff);
+        if (wpc == last_pc) {
+          suppressed++;
+        } else {
+          if (suppressed)
+            fprintf(stderr, "[HW-WATCH]   (previous pc x%d)\n", suppressed);
+          suppressed = 0;
+          last_pc = wpc;
+          fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx\n", hits,
+                  (unsigned long long)wpc, wmod ? wmod : "?",
+                  (unsigned long long)woff);
+        }
         ss_pending = 1;
         eom_hw_singlestep(1);
         return;
@@ -1283,6 +1293,8 @@ static void print_help(const char *prog) {
 "  --bind HOST:GUEST          mount HOST at GUEST inside the root (repeatable)\n"
 "  --net IFACE[,IFACE...]     expose only these host interfaces to the guest\n"
 "                            (all, none; default: none inside --root)\n"
+"  --block DEV[,DEV...]      expose only these block devices in /dev\n"
+"                            (all, none; default: none inside --root)\n"
 "  --tmp DIR, --tmp_path DIR  force DIR as the guest /tmp (created if needed)\n"
 "  --libc-stub                force the libc bridge\n"
 "  --no-libc-stub             disable the libc bridge\n"
@@ -1390,6 +1402,7 @@ int main(int argc, const char **argv) {
     }
     if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot") ||
         !strcmp(opt, "--bind") || !strcmp(opt, "--net") ||
+        !strcmp(opt, "--block") ||
         !strcmp(opt, "--tmp") || !strcmp(opt, "--tmp_path")) {
       const char *val = inline_val;
       if (!val) {
@@ -1419,6 +1432,11 @@ int main(int argc, const char **argv) {
         if (eom_bind_add(val)) { perror("--bind HOST:GUEST"); return 1; }
       } else if (!strcmp(opt, "--net")) {
         lfs_net_config(val);
+      } else if (!strcmp(opt, "--block")) {
+        if (eom_block_add(val)) {
+          fprintf(stderr, "[-] invalid --block list: %s\n", val);
+          return 1;
+        }
       } else {
         tmp_dir = val;
       }
@@ -1449,9 +1467,9 @@ int main(int argc, const char **argv) {
    * /tmp, mounts, pids e rede do host. No chroot, /dev e /tmp passam a ser
    * mapeados (--tmp/--tmp_path forcam um diretorio fixo). */
   int rooted = g_chroot_dir && *g_chroot_dir;
-  if (rooted && eom_dev_init(g_chroot_dir)) die("init /dev");
   if ((rooted || tmp_dir || getenv("EOM_TMP_DIR")) && eom_tmp_init(tmp_dir))
     die("init /tmp");
+  if (rooted && eom_dev_init(g_chroot_dir)) die("init /dev");
   if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
     die("chdir root");
   /* Nao alterar o grupo de processo do terminal: isso faz o zsh suspender
@@ -2184,7 +2202,7 @@ int main(int argc, const char **argv) {
      * o ld.so as refara depois por cima, mas registrar os r_offsets
      * permite ao scan nao biasar duas vezes slots ja cobertos. */
     {
-      uint64_t rela_va = 0, relasz = 0;
+      uint64_t rela_va = 0, relasz = 0, jmprel_va = 0, pltrelsz = 0;
       for (int i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr ph;
         if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
@@ -2197,24 +2215,32 @@ int main(int argc, const char **argv) {
             break;
           if (dyn.d_tag == DT_RELA) rela_va = dyn.d_un.d_ptr;
           else if (dyn.d_tag == DT_RELASZ) relasz = dyn.d_un.d_val;
+          else if (dyn.d_tag == DT_JMPREL) jmprel_va = dyn.d_un.d_ptr;
+          else if (dyn.d_tag == DT_PLTRELSZ) pltrelsz = dyn.d_un.d_val;
           if (dyn.d_tag == DT_NULL) break;
         }
         break;
       }
-      if (rela_va && relasz) {
+      if ((rela_va && relasz) || (jmprel_va && pltrelsz)) {
         /* VA -> offset no ficheiro via PT_LOAD */
-        int64_t rela_off = -1;
+        int64_t rela_off = -1, plt_off = -1;
         for (int i = 0; i < eh.e_phnum; i++) {
           Elf64_Phdr ph;
           if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
             continue;
-          if (ph.p_type == PT_LOAD && rela_va >= ph.p_vaddr &&
-              rela_va < ph.p_vaddr + ph.p_filesz)
+          if (ph.p_type != PT_LOAD)
+            continue;
+          if (rela_va >= ph.p_vaddr && rela_va < ph.p_vaddr + ph.p_filesz)
             rela_off = (int64_t)(ph.p_offset + (rela_va - ph.p_vaddr));
+          if (jmprel_va >= ph.p_vaddr && jmprel_va < ph.p_vaddr + ph.p_filesz)
+            plt_off = (int64_t)(ph.p_offset + (jmprel_va - ph.p_vaddr));
         }
-        if (rela_off >= 0) {
-          size_t nrel = relasz / sizeof(Elf64_Rela);
-          reloc_slots = malloc(nrel * sizeof(uint64_t));
+        if (rela_off >= 0 || plt_off >= 0) {
+          size_t nrel = rela_off >= 0 ? relasz / sizeof(Elf64_Rela) : 0;
+          /* JUMP_SLOTs do .rela.plt: o ld.so faz *slot += l_addr no lazy
+           * binding, por isso o scan nao pode biasar estes slots antes. */
+          size_t nplt = plt_off >= 0 ? pltrelsz / sizeof(Elf64_Rela) : 0;
+          reloc_slots = malloc((nrel + nplt) * sizeof(uint64_t));
           if (reloc_slots) {
             size_t applied = 0;
             for (size_t j = 0; j < nrel; j++) {
@@ -2239,6 +2265,13 @@ int main(int argc, const char **argv) {
                 }
               }
             }
+            for (size_t j = 0; j < nplt; j++) {
+              Elf64_Rela rel;
+              if (pread(fd, &rel, sizeof(rel), plt_off + j * sizeof(rel)) !=
+                  sizeof(rel))
+                break;
+              reloc_slots[n_reloc_slots++] = rel.r_offset;
+            }
             /* ordena para busca binaria no scan (insercao, n pequeno) */
             for (size_t a = 1; a < n_reloc_slots; a++) {
               uint64_t key = reloc_slots[a];
@@ -2250,8 +2283,8 @@ int main(int argc, const char **argv) {
               reloc_slots[b] = key;
             }
             if (getenv("ELFONMAC_FIXDBG"))
-              fprintf(stderr, "[FIX] DT_RELA applied=%zu slots=%zu\n", applied,
-                      n_reloc_slots);
+              fprintf(stderr, "[FIX] DT_RELA applied=%zu slots=%zu (plt=%zu)\n",
+                      applied, n_reloc_slots, nplt);
           }
         }
       }
@@ -2395,27 +2428,11 @@ int main(int argc, const char **argv) {
         pread(fd, name, sizeof(name) - 1, strsh.sh_offset + sh.sh_name);
       }
       int writable = (sh.sh_flags & SHF_WRITE) != 0;
-      /* ld.so of the guest relocates the main ET_EXEC with load base 0, so
-       * R_AARCH64_RELATIVE writes (0 + addend) undo our bias. Biasing the
-       * addends makes ld.so itself produce correctly biased pointers. */
-      if (has_interp && !strcmp(name, ".rela.dyn") &&
-          sh.sh_size % sizeof(Elf64_Rela) == 0) {
-        Elf64_Rela *rl = (Elf64_Rela *)((uint8_t *)base + (sh.sh_addr - lo));
-        size_t rn = sh.sh_size / sizeof(*rl);
-        size_t fixed = 0;
-        for (size_t k = 0; k < rn; k++) {
-          if (ELF64_R_TYPE(rl[k].r_info) != R_AARCH64_RELATIVE)
-            continue;
-          if (rl[k].r_addend < (int64_t)vmin || rl[k].r_addend >= (int64_t)vmax)
-            continue;
-          rl[k].r_addend += bias;
-          fixed++;
-        }
-        if (fixed && (elfonmac_verbose || getenv("FIXDBG")))
-          fprintf(stderr, "[+] biased %zu RELATIVE addend(s) in .rela.dyn\n",
-                  fixed);
+      /* ld.so of the guest relocates the main image with l_addr = bias, so
+       * R_AARCH64_RELATIVE writes bias + addend. Biasing the addend here
+       * would apply the bias twice. */
+      if (has_interp && !strcmp(name, ".rela.dyn"))
         continue;
-      }
       int is_data = writable || !strncmp(name, ".rodata", 7) ||
                     !strncmp(name, ".data.rel.ro", 12);
       if (!is_data)

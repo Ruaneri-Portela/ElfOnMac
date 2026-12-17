@@ -871,9 +871,9 @@ case 170: return hook_sethostname((const char *)(uintptr_t)a0, (size_t)a1); /* s
   case 205: /* set_thread_area */ return hook_syscall_enosys();
 case 206: return hook_io_setup((unsigned)a0, (void *)a1); /* io_setup */
 case 207: return hook_io_destroy((unsigned long)a0); /* io_destroy */
-  case 208: /* io_getevents */ return hook_syscall_enosys();
-  case 209: /* io_submit */ return hook_syscall_enosys();
-  case 210: /* io_cancel */ return hook_syscall_enosys();
+  case 208: return hook_io_getevents;
+  case 209: return hook_io_submit;
+  case 210: return hook_io_cancel;
   case 211: /* get_thread_area */ return hook_syscall_enosys();
   case 212: /* lookup_dcookie */ return hook_syscall_enosys();
   case 213: /* epoll_create */ return hook_syscall_enosys();
@@ -917,7 +917,7 @@ case 233: return hook_epoll_ctl((int)a0, (int)a1, (int)a2, (void *)(uintptr_t)a3
   case 253: return hook_inotify_init;
   case 254: return hook_inotify_add_watch;
   case 255: return hook_inotify_rm_watch;
-  case 256: /* migrate_pages */ return hook_syscall_enosys();
+  case 256: return hook_noop;
   case 258: /* mkdirat */ return hook_syscall_enosys();
   case 259: /* mknodat */ return hook_syscall_enosys();
   case 260: /* fchownat */ return hook_syscall_enosys();
@@ -954,7 +954,7 @@ case 293: return hook_pipe2((int *)(uintptr_t)a0, (int)a1); /* pipe2 */
   case 296: return hook_pwritev;
   case 297: /* rt_tgsigqueueinfo */ return hook_syscall_enosys();
   case 298: /* perf_event_open */ return hook_syscall_enosys();
-  case 299: /* recvmmsg */ return hook_syscall_enosys();
+  case 299: return hook_recvmmsg;
   case 300: /* fanotify_init */ return hook_syscall_enosys();
   case 301: /* fanotify_mark */ return hook_syscall_enosys();
 case 302: return hook_prlimit64((int)a0, (int)a1, (const struct linux_rlimit *)(uintptr_t)a2, (struct linux_rlimit *)(uintptr_t)a3); /* prlimit64 */
@@ -981,14 +981,14 @@ case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /
   case 323: /* userfaultfd */ return hook_syscall_enosys();
   case 324: return hook_membarrier;
   case 325: return hook_mlock2;
-  case 326: /* copy_file_range */ return hook_syscall_enosys();
-  case 327: /* preadv2 */ return hook_syscall_enosys();
-  case 328: /* pwritev2 */ return hook_syscall_enosys();
+  case 326: return hook_copy_file_range;
+  case 327: return hook_preadv2;
+  case 328: return hook_pwritev2;
   case 329: return hook_pkey_mprotect;
   case 330: return hook_pkey_alloc;
   case 331: return hook_pkey_free;
   case 332: return hook_statx;
-  case 333: /* io_pgetevents */ return hook_syscall_enosys();
+  case 333: return hook_io_pgetevents;
   case 334: /* rseq */ return hook_syscall_enosys();
   case 335: /* uretprobe */ return hook_syscall_enosys();
   case 336: /* uprobe */ return hook_syscall_enosys();
@@ -1008,7 +1008,7 @@ case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /
   case 437: return hook_openat2;
   case 438: return hook_pidfd_getfd;
   case 439: return hook_faccessat2;
-  case 440: /* process_madvise */ return hook_syscall_enosys();
+  case 440: return hook_process_madvise;
 case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (const struct timespec *)(uintptr_t)a3, (void *)(uintptr_t)a4, (size_t)a5); /* epoll_pwait2 */
   case 442: /* mount_setattr */ return hook_syscall_enosys();
   case 443: /* quotactl_fd */ return hook_syscall_enosys();
@@ -1019,8 +1019,8 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
   case 448: /* process_mrelease */ return hook_syscall_enosys();
   case 449: /* futex_waitv */ return hook_syscall_enosys();
   case 450: return hook_noop;
-  case 451: /* cachestat */ return hook_syscall_enosys();
-  case 452: /* fchmodat2 */ return hook_syscall_enosys();
+  case 451: return hook_cachestat;
+  case 452: return hook_fchmodat2;
   case 453: /* map_shadow_stack */ return hook_syscall_enosys();
   case 454: /* futex_wake */ return hook_syscall_enosys();
   case 455: /* futex_wait */ return hook_syscall_enosys();
@@ -1030,7 +1030,7 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
   case 459: /* lsm_get_self_attr */ return hook_syscall_enosys();
   case 460: /* lsm_set_self_attr */ return hook_syscall_enosys();
   case 461: /* lsm_list_modules */ return hook_syscall_enosys();
-  case 462: /* mseal */ return hook_syscall_enosys();
+  case 462: return hook_mseal;
   case 463: /* setxattrat */ return hook_syscall_enosys();
   case 464: /* getxattrat */ return hook_syscall_enosys();
   case 465: /* listxattrat */ return hook_syscall_enosys();

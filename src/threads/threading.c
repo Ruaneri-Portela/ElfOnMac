@@ -245,6 +245,9 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
           }
         }
         int err = wait_on_deadline(&w, clock, timeout ? &deadline : NULL);
+        if (getenv("EOM_FUTEX_DEBUG") && !w.woken)
+          fprintf(stderr, "[WF] wait th=%#lx addr=%p val=%u mask=%#x err=%d\n",
+                  (unsigned long)pthread_self(), (void *)uaddr, val, mask, err);
         waiter_ok(&w);
         if (w.interrupted && !w.woken) {
           r = -4; /* EINTR: a signal handler ran during the wait */

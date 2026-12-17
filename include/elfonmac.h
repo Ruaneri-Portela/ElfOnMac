@@ -285,6 +285,12 @@ long hook_inotify_add_watch(int fd, const char *path, uint32_t mask);
 long hook_inotify_rm_watch(int fd, int wd);
 long hook_io_setup(unsigned nr_events, void *ctxp);
 long hook_io_destroy(unsigned long ctx);
+long hook_io_submit(unsigned long ctx, long nr, void *iocbpp);
+long hook_io_getevents(unsigned long ctx, long min_nr, long nr, void *events,
+                       struct timespec *timeout);
+long hook_io_cancel(unsigned long ctx, void *iocb, void *result);
+long hook_io_pgetevents(unsigned long ctx, long min_nr, long nr, void *events,
+                        struct timespec *timeout, void *sigmask);
 long hook_epoll_create1(int flags);
 long hook_epoll_ctl(int epfd, int op, int fd, void *event);
 long hook_epoll_pwait(int epfd, void *events, int maxevents, int timeout,

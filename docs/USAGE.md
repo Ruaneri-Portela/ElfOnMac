@@ -19,7 +19,8 @@ The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy
 
 ```text
 ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
-         [--tmp DIR] [--libc-stub | --no-libc-stub] [--] ELF [args...]
+         [--block DEV[,DEV...]] [--tmp DIR] [--libc-stub | --no-libc-stub]
+         [--] ELF [args...]
 ```
 
 | Option | Behaviour |
@@ -28,6 +29,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Repeatable directory mapping into an absolute guest path |
 | `--bind /absolute/path` | Map the same path in host and guest |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
+| `--block DEV[,DEV...]` | Expose only these block devices in the guest `/dev` (`all`, `none`; repeatable). Default inside `--root`: none |
 | `--tmp DIR`, `--tmp_path DIR` | Force the guest `/tmp` directory (created if needed); also applies inside `--root` |
 | `--libc-stub` / `--no-libc-stub` | Force / disable the automatic fallback bridge |
 | `-h`, `--help` | Print the full option and environment summary |
@@ -43,6 +45,10 @@ Value options also accept the `--option=value` form.
 Inside `--root`, no host interface is exposed unless `--net` is given; without a root all interfaces remain visible as before. `--net en4` (or a comma-separated list, or repeated options) exposes only the selected interfaces to `/proc/net/dev`, `/proc/net/route`, `/sys/class/net` and the emulated netlink/ioctl calls, including their MAC addresses and traffic counters. `--net all` exposes everything and `--net none` exposes nothing. Loopback uses the Linux name `lo` (`--net lo`).
 
 The same list limits IP socket access: with no interface allowed, IPv4/IPv6 `socket()` fails with `EACCES`; with exactly one interface, sockets are pinned to it with `IP_BOUND_IF`/`IPV6_BOUND_IF`; with several, `bind` of a specific address and `connect`/`sendto` are checked against the address or route interface. Wildcard listeners with several interfaces are not confined to the set; use a single interface for full confinement. `SO_BINDTODEVICE` is translated to the same mechanism and rejected for interfaces outside the list. AF_UNIX sockets are unaffected. This is a guest-visible policy, not a security boundary against the guest process, which still runs with host permissions.
+
+## Block devices
+
+Inside `--root`, `/dev` contains no disk nodes by default. `--block all` exposes every host disk and partition as `sd*`; `--block sdb` (or a comma-separated list, or repeated options) exposes only the named devices, and naming a disk also exposes its partitions. The same filtered list feeds `/proc/partitions`, `/sys/block` and `/sys/class/block`, so `lsblk` and `blkid` only see what was allowed. `/dev/pts` is kept empty: pty slaves are resolved on demand by the pty hooks.
 
 ## Root filesystem and libc
 

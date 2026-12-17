@@ -19,7 +19,8 @@ O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxilia
 
 ```text
 ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
-         [--tmp DIR] [--libc-stub | --no-libc-stub] [--] ELF [args...]
+         [--block DEV[,DEV...]] [--tmp DIR] [--libc-stub | --no-libc-stub]
+         [--] ELF [args...]
 ```
 
 | Opção | Comportamento |
@@ -28,6 +29,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Mapeamento repetível de diretórios para caminho absoluto do convidado |
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
+| `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
 | `--tmp DIR`, `--tmp_path DIR` | Força o diretório `/tmp` do convidado (criado se preciso); vale também dentro de `--root` |
 | `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
 | `-h`, `--help` | Mostra o resumo completo de opções e ambiente |
@@ -43,6 +45,10 @@ Opções com valor também aceitam a forma `--opcao=valor`.
 Dentro de `--root`, nenhuma interface do host é exposta sem `--net`; sem raiz, todas continuam visíveis como antes. `--net en4` (ou uma lista separada por vírgula, ou opções repetidas) expõe apenas as interfaces escolhidas em `/proc/net/dev`, `/proc/net/route`, `/sys/class/net` e nas chamadas emuladas de netlink/ioctl, incluindo endereços MAC e contadores de tráfego. `--net all` expõe tudo e `--net none` não expõe nada. O loopback usa o nome Linux `lo` (`--net lo`).
 
 A mesma lista limita o acesso a sockets IP: sem interface permitida, `socket()` IPv4/IPv6 falha com `EACCES`; com exatamente uma interface, o socket é preso a ela via `IP_BOUND_IF`/`IPV6_BOUND_IF`; com várias, `bind` de endereço específico e `connect`/`sendto` são conferidos pelo endereço ou pela rota. Listeners em wildcard com várias interfaces não ficam confinados ao conjunto; use uma única interface para confinamento total. `SO_BINDTODEVICE` é traduzido para o mesmo mecanismo e recusado para interfaces fora da lista. Sockets AF_UNIX não são afetados. É uma política visível ao convidado, não uma barreira de segurança contra o processo convidado, que ainda roda com as permissões do host.
+
+## Dispositivos de bloco
+
+Dentro de `--root`, o `/dev` não tem nós de disco por padrão. `--block all` expõe todos os discos e partições do host como `sd*`; `--block sdb` (ou uma lista separada por vírgula, ou opções repetidas) expõe apenas os nomes escolhidos, e nomear um disco inclui as suas partições. A mesma lista filtrada alimenta `/proc/partitions`, `/sys/block` e `/sys/class/block`, então `lsblk` e `blkid` só enxergam o que foi permitido. `/dev/pts` fica vazio: os slaves de pty são resolvidos sob demanda pelos hooks de pty.
 
 ## Rootfs e libc
 

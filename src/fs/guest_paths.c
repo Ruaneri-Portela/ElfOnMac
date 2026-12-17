@@ -108,6 +108,47 @@ const char *eom_bind_target(size_t i) { return i < nbind ? binds[i].target : NUL
 static char g_dev_root[EOM_PATH_CAP];
 const char *eom_dev_root(void) { return g_dev_root; }
 
+/* ---- blocos visiveis no /dev sintetico (--block) ------------------ */
+#define EOM_MAX_BLOCKS 64
+static int g_block_all;
+static char g_block_names[EOM_MAX_BLOCKS][32];
+static size_t g_block_count;
+
+int eom_block_add(const char *spec) {
+  if (!spec || !*spec) return error(EINVAL);
+  char buf[1024];
+  if (copy(buf, sizeof(buf), spec)) return -1;
+  char *save = NULL;
+  for (char *p = strtok_r(buf, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
+    while (*p == ' ') p++;
+    if (!strcmp(p, "all")) { g_block_all = 1; continue; }
+    if (!strcmp(p, "none")) { g_block_all = 0; g_block_count = 0; continue; }
+    if (!strncmp(p, "/dev/", 5)) p += 5;
+    if (!*p || strlen(p) >= sizeof(g_block_names[0]))
+      return error(EINVAL);
+    size_t i;
+    for (i = 0; i < g_block_count; i++)
+      if (!strcmp(g_block_names[i], p)) break;
+    if (i < g_block_count) continue;
+    if (g_block_count == EOM_MAX_BLOCKS) return error(ENOSPC);
+    strcpy(g_block_names[g_block_count++], p);
+  }
+  return 0;
+}
+
+int eom_block_allowed(const char *name) {
+  if (g_block_all) return 1;
+  for (size_t i = 0; i < g_block_count; i++) {
+    const char *e = g_block_names[i];
+    if (!strcmp(e, name)) return 1;
+    /* Um disco (termina em letra) inclui as suas particoes (sdb -> sdb1). */
+    size_t n = strlen(e);
+    if (n && e[n - 1] >= 'a' && e[n - 1] <= 'z' && !strncmp(e, name, n) &&
+        name[n] >= '0' && name[n] <= '9')
+      return 1;
+  }
+  return 0;
+}
 static unsigned dev_hash(const char *s) {
   unsigned h = 2166136261u;
   while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
@@ -122,17 +163,15 @@ static int dev_node(const char *dir, const char *name, const char *target) {
   return symlink(target, p);
 }
 int eom_dev_init(const char *root) {
+  (void)root;
   if (g_dev_root[0]) return 0;
-  const char *key = root && *root ? root : "/";
+  /* A arvore fica dentro do /tmp privado da sessao: cada processo do
+   * ElfOnMac tem o seu /dev, sem herdar nodes de outra execucao. */
+  const char *tmproot = eom_tmp_root();
+  if (!tmproot || !*tmproot) return -1;
   char path[EOM_PATH_CAP], real[EOM_PATH_CAP];
-  snprintf(path, sizeof(path), "/tmp/eom.dev.%08x", dev_hash(key));
-  struct stat st;
-  if (lstat(path, &st) == 0) {
-    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return -1;
-    chmod(path, 0755); /* reabre para a populacao idempotente */
-  } else if (mkdir(path, 0755) && errno != EEXIST) {
-    return -1;
-  }
+  snprintf(path, sizeof(path), "%s/dev", tmproot);
+  if (mkdir(path, 0755) && errno != EEXIST) return -1;
   if (!realpath(path, real)) return -1;
   snprintf(g_dev_root, sizeof(g_dev_root), "%s", real);
   static const char *const nodes[][2] = {
@@ -145,37 +184,27 @@ int eom_dev_init(const char *root) {
   };
   for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++)
     dev_node(g_dev_root, nodes[i][0], nodes[i][1]);
-  /* Discos: sd[a-z] e sd[a-z]<particao>, o mesmo mapeamento de os.c. */
+  /* Discos: sd[a-z] e sd[a-z]<particao>, o mesmo mapeamento de os.c.
+   * So aparecem os pedidos em --block (ou todos com --block all). */
   for (int n = 0; n < 26; n++) {
     char host[64], name[16];
     snprintf(host, sizeof(host), "/dev/disk%d", n);
     if (access(host, F_OK)) continue;
     snprintf(name, sizeof(name), "sd%c", 'a' + n);
-    dev_node(g_dev_root, name, host);
+    if (eom_block_allowed(name)) dev_node(g_dev_root, name, host);
     for (int m = 1; m < 16; m++) {
       snprintf(host, sizeof(host), "/dev/disk%ds%d", n, m);
       if (access(host, F_OK)) continue;
       snprintf(name, sizeof(name), "sd%c%d", 'a' + n, m);
-      dev_node(g_dev_root, name, host);
+      if (eom_block_allowed(name)) dev_node(g_dev_root, name, host);
     }
   }
-  /* /dev/pts/N -> ttysNNN existentes no host. */
+  /* /dev/pts fica vazio: os slaves sao resolvidos sob demanda pelos hooks
+   * de pty (/dev/pts/N -> /dev/ttysNNN). Listar os ttys do host aqui
+   * expunha devices que nao existem nesta sessao (blkid/ls davam ENOENT). */
   char pts[EOM_PATH_CAP];
   snprintf(pts, sizeof(pts), "%s/pts", g_dev_root);
-  if ((mkdir(pts, 0755) == 0 || errno == EEXIST)) {
-    DIR *d = opendir("/dev");
-    struct dirent *de;
-    while (d && (de = readdir(d))) {
-      int n;
-      if (sscanf(de->d_name, "ttys%d", &n) != 1) continue;
-      char host[64], name[16];
-      snprintf(host, sizeof(host), "/dev/%s", de->d_name);
-      snprintf(name, sizeof(name), "%d", n);
-      dev_node(pts, name, host);
-    }
-    if (d) closedir(d);
-    chmod(pts, 0555);
-  }
+  if (mkdir(pts, 0755) == 0 || errno == EEXIST) chmod(pts, 0555);
   /* /dev/fd segue os descritores do processo (o host tem fdesc); /dev/shm e
    * /dev/mqueue precisam ser diretorios graváveis para shm_open/mq_open. */
   dev_node(g_dev_root, "fd", "/dev/fd");

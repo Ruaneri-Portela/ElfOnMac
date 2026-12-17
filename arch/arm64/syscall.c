@@ -762,9 +762,9 @@ void *get_syscall_function(int nr) {
   /* Linux ABI calls without a safe Darwin equivalent: deliberate ENOSYS. */
   case 0: /* io_setup */ return hook_io_setup;
   case 1: /* io_destroy */ return hook_io_destroy;
-  case 2: /* io_submit */ return hook_syscall_enosys;
-  case 3: /* io_cancel */ return hook_syscall_enosys;
-  case 4: /* io_getevents */ return hook_syscall_enosys;
+  case 2: return hook_io_submit;
+  case 3: return hook_io_cancel;
+  case 4: return hook_io_getevents;
   case 5: return hook_setxattr;
   case 6: return hook_lsetxattr;
   case 7: return hook_fsetxattr;
@@ -891,7 +891,7 @@ void *get_syscall_function(int nr) {
   case 288: return hook_pkey_mprotect;
   case 289: return hook_pkey_alloc;
   case 290: return hook_pkey_free;
-  case 292: /* io_pgetevents */ return hook_syscall_enosys;
+  case 292: return hook_io_pgetevents;
   case 293: /* rseq */ return hook_syscall_enosys;
   case 294: /* kexec_file_load */ return hook_syscall_enosys;
   case 424: return hook_pidfd_send_signal;
