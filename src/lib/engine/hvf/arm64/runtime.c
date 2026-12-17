@@ -371,7 +371,14 @@ int eom_hvf_run(int argc, const char **argv)
         case 172: case 178: result = 1; break; /* single virtual process/thread */
         case 214: result = (int64_t)hvf_brk(&g->memory, a0); break;
         case 215: result = hvf_munmap(&g->memory, a0, a1); break;
-        case 222: result = hvf_mmap(&g->memory, a0, a1, a2, a3, a4, a5); break;
+        case 222:
+            if (a3 & 0x20) result = hvf_mmap(&g->memory, a0, a1, a2, a3, a4, a5);
+            else {
+                int host = hvf_fd_get(&g->descriptors, a4);
+                result = host < 0 ? -9 :
+                    hvf_mmap_file(&g->memory, a0, a1, a2, a3, host, a5);
+            }
+            break;
         case 226: result = hvf_mprotect(&g->memory, a0, a1, a2); break;
         }
         REG(X0, (uint64_t)result);

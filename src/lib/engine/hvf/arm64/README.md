@@ -16,7 +16,7 @@ This is an experimental proof of the trap mechanism, not a compatible replacemen
 API reference: https://developer.apple.com/documentation/hypervisor
 Design reference (independent implementation): https://github.com/sysprog21/elfuse/blob/main/docs/internals.md
 
-The portable `hvf_memory_regression` test checks address bounds, permissions, allocation, zeroing, heap growth and unmapping. Mapping changes return through an EL1 TLB invalidation sequence. Executable mappings, file-backed mmap and MAP_FIXED are not supported. Hardware testing is still required.
+The portable `hvf_memory_regression` test checks address bounds, permissions, allocation, zeroing, heap growth and unmapping. Mapping changes return through an EL1 TLB invalidation sequence. Executable mappings and MAP_FIXED are not supported. Private data-only file mappings use bounded snapshots, zero-fill the final partial page and reject whole pages past EOF; they do not implement coherent shared mappings or SIGBUS. Hardware testing is still required.
 
 A 256-entry descriptor table owns duplicates of the inherited standard streams and its own pipes. Host descriptors always use close-on-exec. It reuses the common host pipe helper, Linux errno translator and simple clock/scheduler handlers; native handlers that depend on guest TLS or virtual process state are not called directly. The portable descriptor regression checks nonblocking pipes, duplication, EOF and cleanup.
 
@@ -25,3 +25,5 @@ The portable image loader lives in `image.c`, validates program headers and entr
 Set `EOM_HVF_ROOT=/path/to/rootfs` to enable the initial read-only filesystem adapter. It supports rooted `openat` (absolute or AT_FDCWD), `pread64`, `lseek` and `fstat` for virtual descriptors. The root is opt-in; paths never fall back to the host CWD. Symlinks, `..`, nonregular files, write opens and arbitrary directory-relative opens are rejected. This is not the existing full EOM VFS, nor a security sandbox; use trusted root trees and guests only. The portable `hvf_filesystem_regression` checks reads and rejection of traversal and symlinks.
 
 This is interpreter bootstrap support, not verified glibc/musl compatibility. The restricted filesystem rejects symlinks, and shared-library mmap, full RELRO and process initialization remain incomplete. Heap placement after both images is an experimental simplification.
+
+Private file mmap accepts a virtual descriptor and page-aligned offset, and never writes back to the file. Regression coverage checks contents, zero-fill, isolation of changes, and rejection of unsupported ranges/protections.
