@@ -782,9 +782,9 @@ void *get_syscall_function(int nr) {
   case 20: /* epoll_create1 */ return hook_epoll_create1;
   case 21: /* epoll_ctl */ return hook_epoll_ctl;
   case 22: /* epoll_pwait */ return hook_epoll_pwait;
-  case 26: /* inotify_init1 */ return hook_syscall_enosys;
-  case 27: /* inotify_add_watch */ return hook_syscall_enosys;
-  case 28: /* inotify_rm_watch */ return hook_syscall_enosys;
+  case 26: return hook_inotify_init1;
+  case 27: return hook_inotify_add_watch;
+  case 28: return hook_inotify_rm_watch;
   case 30: /* ioprio_set */ return hook_ioprio_set;
   case 31: /* ioprio_get */ return hook_ioprio_get;
   case 39: return hook_eperm;
@@ -799,7 +799,7 @@ void *get_syscall_function(int nr) {
   case 75: return hook_vmsplice;
   case 76: return hook_splice;
   case 77: /* tee */ return hook_syscall_enosys;
-  case 84: /* sync_file_range */ return hook_syscall_enosys;
+  case 84: return hook_sync_file_range;
   case 85: return hook_timerfd_create;
   case 86: return hook_timerfd_settime;
   case 87: return hook_timerfd_gettime;
@@ -819,7 +819,7 @@ void *get_syscall_function(int nr) {
   case 117: /* ptrace */ return hook_syscall_enosys;
   case 118: /* sched_setparam */ return hook_syscall_enosys;
   case 122: return hook_noop;
-  case 127: /* sched_rr_get_interval */ return hook_syscall_enosys;
+  case 127: return hook_sched_rr_get_interval;
   case 128: /* restart_syscall */ return hook_syscall_enosys;
   case 137: /* rt_sigtimedwait */ return hook_syscall_enosys;
   case 138: /* rt_sigqueueinfo */ return hook_syscall_enosys;
@@ -855,10 +855,10 @@ void *get_syscall_function(int nr) {
   case 229: return hook_munlock;
   case 230: return hook_mlockall;
   case 231: return hook_munlockall;
-  case 234: /* remap_file_pages */ return hook_syscall_enosys;
-  case 235: /* mbind */ return hook_syscall_enosys;
+  case 234: return hook_remap_file_pages;
+  case 235: return hook_mbind;
   case 236: return hook_get_mempolicy;
-  case 237: /* set_mempolicy */ return hook_syscall_enosys;
+  case 237: return hook_set_mempolicy;
   case 238: /* migrate_pages */ return hook_syscall_enosys;
   case 239: /* move_pages */ return hook_syscall_enosys;
   case 240: /* rt_tgsigqueueinfo */ return hook_syscall_enosys;
@@ -874,7 +874,7 @@ void *get_syscall_function(int nr) {
   case 268: /* setns */ return hook_syscall_enosys;
   case 270: return hook_process_vm_readv;
   case 271: return hook_process_vm_writev;
-  case 272: /* kcmp */ return hook_syscall_enosys;
+  case 272: return hook_kcmp;
   case 273: return hook_eperm;
   case 274: return hook_sched_setattr;
   case 275: return hook_sched_getattr;
@@ -1548,6 +1548,23 @@ int eom_hw_watch(uintptr_t addr) {
   /* E | PAC=EL0+EL1 | store-only | BAS covering all 8 bytes */
   ds.__wcr[0] = 1ULL | (3ULL << 1) | (2ULL << 3) | (0xffULL << 5);
   ds.__mdscr_el1 |= (1ULL << 15); /* KDE: also match EL1 (kernel) accesses */
+  cnt = ARM_DEBUG_STATE64_COUNT;
+  int rc = thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt);
+  mach_port_deallocate(mach_task_self(), th);
+  return rc == KERN_SUCCESS ? 0 : -1;
+}
+
+int eom_hw_watch_clear(void) {
+  arm_debug_state64_t ds;
+  mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
+  thread_t th = mach_thread_self();
+  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
+      KERN_SUCCESS) {
+    mach_port_deallocate(mach_task_self(), th);
+    return -1;
+  }
+  ds.__wvr[0] = 0;
+  ds.__wcr[0] = 0;
   cnt = ARM_DEBUG_STATE64_COUNT;
   int rc = thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt);
   mach_port_deallocate(mach_task_self(), th);

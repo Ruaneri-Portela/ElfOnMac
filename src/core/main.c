@@ -587,7 +587,25 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         fp = nfp;
       }
     }
-    if (getenv("EOM_CRASH_FULL")) {
+    {
+      extern int g_hw_watch_active;
+      if (sig == SIGTRAP && g_hw_watch_active) {
+        g_hw_watch_active = 0;
+        eom_hw_watch_clear();
+#if defined(__aarch64__) || defined(__arm64__)
+        uintptr_t wpc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+#else
+        uintptr_t wpc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+#endif
+        uintptr_t woff = 0;
+        const char *wmod = eom_module_name(wpc, &woff);
+        fprintf(stderr, "[HW-WATCH] hit pc=%#llx at=%s+%#llx\n",
+                (unsigned long long)wpc, wmod ? wmod : "?",
+                (unsigned long long)woff);
+        return;
+      }
+    }
+  if (getenv("EOM_CRASH_FULL")) {
       /* Full register file: needed to trace a corrupted base register back
        * to the guest pointer it used to hold. Crash path only, opt-in. */
       for (int ri = 0; ri < 31; ri++) {

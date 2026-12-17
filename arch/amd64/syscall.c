@@ -503,11 +503,11 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     return os_write(a0, a1, a2);
   }
   case 2:  return os_open(-100, a0, a1, a2);           /* open */
-  case 3:  return os_close(a0);                        /* close */
+case 3:  return hook_close_fd((int)a0);                /* close */
   case 4:  return os_stat(a0, a1);                     /* stat */
-  case 5:  return os_fstat(a0, a1);                    /* fstat */
+case 5:  return hook_fstat((int)a0, (struct linux_stat *)(uintptr_t)a1); /* fstat */
   case 6:  return os_fstatat(-100, a0, a1, 0x100);     /* lstat */
-  case 8:  return os_lseek(a0, a1, a2);                /* lseek */
+case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
   case 9:  return (long)os_mmap(a0, a1, a2, a3, a4, a5); /* mmap */
   case 10: return os_mprotect(a0, a1, a2);             /* mprotect */
   case 11: return os_munmap(a0, a1);                   /* munmap */
@@ -632,10 +632,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   }
   case 13: return hook_rt_sigaction((int)a0,(const struct linux_sigaction *)a1,(struct linux_sigaction *)a2,(size_t)a3);
   case 14: return hook_rt_sigprocmask((int)a0,(const uint64_t *)a1,(uint64_t *)a2,(size_t)a3);
-  case 35:
-    return nanosleep((const struct timespec *)a0,
-                            (struct timespec *)a1);    /* nanosleep */
-  case 39: return os_getpid();                         /* getpid */
+  case 35: return hook_nanosleep((const struct timespec *)(uintptr_t)a0, (struct timespec *)(uintptr_t)a1); /* nanosleep */
+case 39: return hook_getpid();                         /* getpid */
   case 109: return hook_setpgid((int)a0,(int)a1);
   case 58:
     if (getenv("EOM_DEBUG_EXEC")) fprintf(stderr, "[EXECDBG] vfork\n");
@@ -645,7 +643,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
       fprintf(stderr, "[EXECDBG] execve path=%s\n", a0 ? (const char *)a0 : "(null)");
     return hook_execve((const char *)a0, (const char **)a1, (const char **)a2);
   case 62: return hook_kill((int)a0, (int)a1);
-  case 63: return os_uname(a0);                        /* uname */
+case 63: return hook_uname((void *)a0);                /* uname */
   case 74: return hook_fsync((int)a0);
   case 75: return hook_fdatasync((int)a0);
   case 73: return hook_flock((int)a0, (int)a1);
@@ -682,17 +680,17 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                                 (int)a2, 0x100);        /* lchown */
   case 95: return hook_umask((int)a0);
   case 263: return hook_unlinkat((int)a0, (const char *)a1, (int)a2);
-  case 217: return os_getdents64(a0, a1, a2);          /* getdents64 */
-  case 257: return os_open(a0, a1, a2, a3);            /* openat */
-  case 262: return os_fstatat(a0, a1, a2, a3);         /* newfstatat */
-  case 228: return os_clock_gettime(a0, a1);           /* clock_gettime */
+case 217: return hook_getdents64((int)a0, (void *)(uintptr_t)a1, (size_t)a2); /* getdents64 */
+case 257: return hook_openat((int)a0, (const char *)(uintptr_t)a1, (int)a2, (int)a3); /* openat */
+case 262: return hook_newfstatat((int)a0, (const char *)(uintptr_t)a1, (struct linux_stat *)(uintptr_t)a2, (int)a3); /* newfstatat */
+case 228: return hook_clock_gettime((int)a0, (struct timespec *)(uintptr_t)a1); /* clock_gettime */
   case 105: return hook_setuid((unsigned)a0);
   case 106: return hook_setgid((unsigned)a0);
   case 102: return hook_getuid();
   case 104: return hook_getgid();
   case 107: return hook_geteuid();
   case 108: return hook_getegid();
-  case 110: return getppid();                          /* getppid */
+case 110: return hook_getppid();                       /* getppid */
   case 111: return hook_getpgid(0);                    /* getpgrp */
   case 112: return hook_setsid();                      /* setsid */
   case 113: return hook_setreuid((unsigned)a0,(unsigned)a1);
@@ -716,15 +714,15 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                                 (unsigned)a2);
   case 140: return hook_getpriority((int)a0, (int)a1);
   case 141: return hook_setpriority((int)a0, (int)a1, (int)a2);
-  case 149: return mlock((const void *)a0, (size_t)a1);
-  case 150: return munlock((const void *)a0, (size_t)a1);
-  case 151: return mlockall((int)a0);
-  case 152: return munlockall();
+case 149: return hook_mlock((const void *)a0, (size_t)a1);
+case 150: return hook_munlock((const void *)a0, (size_t)a1);
+case 151: return hook_mlockall((int)a0);
+case 152: return hook_munlockall();
   case 157: return hook_prctl((int)a0, a1, a2, a3, a4);
   case 160: return hook_setrlimit((int)a0, (struct linux_rlimit *)a1);
   case 161: return hook_chroot((const char *)a0);
   case 162: return hook_sync();
-  case 204: /* sched_getaffinity(pid, cpusetsize, mask) */
+case 204: return hook_sched_getaffinity((int)a0, (size_t)a1, (void *)(uintptr_t)a2);
     if (a2 && a1 >= 1) {
       memset((void *)a2, 0, (size_t)a1);
       *(uint8_t *)a2 = 1; /* CPU 0 */
@@ -752,8 +750,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 72: return hook_fcntl_cmd((int)a0,(int)a1,a2);                /* fcntl */
 
   /* Linux ABI calls without a safe Darwin equivalent: deliberate ENOSYS. */
-  case 15: /* rt_sigreturn */ return hook_syscall_enosys();
-  case 23: /* select */ return hook_syscall_enosys();
+case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
+  case 23: return hook_select;
   case 29: /* shmget */ return hook_syscall_enosys();
   case 30: /* shmat */ return hook_syscall_enosys();
   case 31: /* shmctl */ return hook_syscall_enosys();
@@ -770,7 +768,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 103: /* syslog */ return hook_syscall_enosys();
   case 128: /* rt_sigtimedwait */ return hook_syscall_enosys();
   case 129: /* rt_sigqueueinfo */ return hook_syscall_enosys();
-  case 132: /* utime */ return hook_syscall_enosys();
+  case 132: return hook_utime;
   case 134: /* uselib */ return hook_syscall_enosys();
   case 135: /* personality */
     return hook_personality((unsigned long)a0);
@@ -786,7 +784,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 145: return hook_sched_getscheduler((int)a0);
   case 146: return hook_sched_get_priority_max((int)a0);
   case 147: return hook_sched_get_priority_min((int)a0);
-  case 148: /* sched_rr_get_interval */ return hook_syscall_enosys();
+  case 148: return hook_sched_rr_get_interval;
   case 153: /* vhangup */ return hook_syscall_enosys();
   case 154: /* modify_ldt */ return hook_syscall_enosys();
   case 155: /* pivot_root */ return hook_syscall_enosys();
@@ -798,8 +796,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 166: return hook_eperm;
   case 167: return hook_eperm;
   case 168: return hook_eperm;
-  case 169: /* reboot */ return hook_syscall_enosys();
-  case 170: /* sethostname */ return hook_syscall_enosys();
+case 169: return hook_reboot((int)a0, (int)a1, (int)a2, (void *)a3); /* reboot */
+case 170: return hook_sethostname((const char *)(uintptr_t)a0, (size_t)a1); /* sethostname */
   case 171: /* setdomainname */ return hook_syscall_enosys();
   case 172: /* iopl */ return hook_syscall_enosys();
   case 173: /* ioperm */ return hook_syscall_enosys();
@@ -834,8 +832,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 201: return hook_time((long *)a0);
   case 203: return hook_noop;
   case 205: /* set_thread_area */ return hook_syscall_enosys();
-  case 206: /* io_setup */ return hook_syscall_enosys();
-  case 207: /* io_destroy */ return hook_syscall_enosys();
+case 206: return hook_io_setup((unsigned)a0, (void *)a1); /* io_setup */
+case 207: return hook_io_destroy((unsigned long)a0); /* io_destroy */
   case 208: /* io_getevents */ return hook_syscall_enosys();
   case 209: /* io_submit */ return hook_syscall_enosys();
   case 210: /* io_cancel */ return hook_syscall_enosys();
@@ -844,7 +842,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 213: /* epoll_create */ return hook_syscall_enosys();
   case 214: /* epoll_ctl_old */ return hook_syscall_enosys();
   case 215: /* epoll_wait_old */ return hook_syscall_enosys();
-  case 216: /* remap_file_pages */ return hook_syscall_enosys();
+  case 216: return hook_remap_file_pages;
   case 219: /* restart_syscall */ return hook_syscall_enosys();
   case 220: /* semtimedop */ return hook_syscall_enosys();
   case 221: return hook_fadvise64;
@@ -854,15 +852,15 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 225: /* timer_getoverrun */ return hook_syscall_enosys();
   case 226: /* timer_delete */ return hook_syscall_enosys();
   case 227: return hook_eperm;
-  case 229: /* clock_getres */ return hook_syscall_enosys();
-  case 230: /* clock_nanosleep */ return hook_syscall_enosys();
+case 229: return hook_clock_getres((int)a0, (struct timespec *)(uintptr_t)a1); /* clock_getres */
+case 230: return hook_clock_nanosleep((int)a0, (int)a1, (const struct timespec *)(uintptr_t)a2, (struct timespec *)(uintptr_t)a3); /* clock_nanosleep */
   case 232: /* epoll_wait */ return hook_syscall_enosys();
-  case 233: /* epoll_ctl */ return hook_syscall_enosys();
+case 233: return hook_epoll_ctl((int)a0, (int)a1, (int)a2, (void *)(uintptr_t)a3); /* epoll_ctl */
   case 234: return hook_tgkill((int)a0,(int)a1,(int)a2);
   case 235: /* utimes */ return hook_syscall_enosys();
   case 236: /* vserver */ return hook_syscall_enosys();
-  case 237: /* mbind */ return hook_syscall_enosys();
-  case 238: /* set_mempolicy */ return hook_syscall_enosys();
+  case 237: return hook_mbind;
+  case 238: return hook_set_mempolicy;
   case 239: return hook_get_mempolicy;
   case 240: /* mq_open */ return hook_syscall_enosys();
   case 241: /* mq_unlink */ return hook_syscall_enosys();
@@ -879,9 +877,9 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     return hook_ioprio_set((int)a0, (int)a1, (int)a2);
   case 252: /* ioprio_get */
     return hook_ioprio_get((int)a0, (int)a1);
-  case 253: /* inotify_init */ return hook_syscall_enosys();
-  case 254: /* inotify_add_watch */ return hook_syscall_enosys();
-  case 255: /* inotify_rm_watch */ return hook_syscall_enosys();
+  case 253: return hook_inotify_init;
+  case 254: return hook_inotify_add_watch;
+  case 255: return hook_inotify_rm_watch;
   case 256: /* migrate_pages */ return hook_syscall_enosys();
   case 258: /* mkdirat */ return hook_syscall_enosys();
   case 259: /* mknodat */ return hook_syscall_enosys();
@@ -893,28 +891,28 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 267: return hook_readlinkat((int)a0, (const char *)a1, (char *)a2, (size_t)a3);
   case 268: /* fchmodat */ return hook_syscall_enosys();
   case 269: return hook_faccessat((int)a0, (const char *)a1, (int)a2, 0);
-  case 270: /* pselect6 */ return hook_syscall_enosys();
-  case 271: /* ppoll */ return hook_syscall_enosys();
-  case 272: /* unshare */ return hook_syscall_enosys();
+case 270: return hook_pselect6((int)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, (void *)(uintptr_t)a4, (void *)(uintptr_t)a5); /* pselect6 */
+case 271: return hook_ppoll((void *)(uintptr_t)a0, (unsigned)a1, (const struct timespec *)(uintptr_t)a2, (void *)(uintptr_t)a3, (size_t)a4); /* ppoll */
+case 272: return hook_unshare((int)a0); /* unshare */
   case 275: return hook_splice;
   case 276: /* tee */ return hook_syscall_enosys();
-  case 277: /* sync_file_range */ return hook_syscall_enosys();
+  case 277: return hook_sync_file_range;
   case 278: return hook_vmsplice;
   case 279: /* move_pages */ return hook_syscall_enosys();
-  case 280: /* utimensat */ return hook_syscall_enosys();
-  case 281: /* epoll_pwait */ return hook_syscall_enosys();
+case 280: return hook_utimensat((int)a0, (const char *)(uintptr_t)a1, (const struct timespec *)(uintptr_t)a2, (int)a3); /* utimensat */
+case 281: return hook_epoll_pwait((int)a0, (void *)(uintptr_t)a1, (int)a2, (int)a3, (void *)(uintptr_t)a4, (size_t)a5); /* epoll_pwait */
   case 282: /* signalfd */ return hook_syscall_enosys();
   case 283: return hook_timerfd_create;
   case 284: /* eventfd */ return hook_syscall_enosys();
-  case 285: /* fallocate */ return hook_syscall_enosys();
+case 285: return hook_fallocate((int)a0, (int)a1, (long)a2, (long)a3); /* fallocate */
   case 286: return hook_timerfd_settime;
   case 287: return hook_timerfd_gettime;
   case 288: return hook_accept4;
   case 289: /* signalfd4 */ return hook_syscall_enosys();
-  case 290: /* eventfd2 */ return hook_syscall_enosys();
-  case 291: /* epoll_create1 */ return hook_syscall_enosys();
-  case 293: /* pipe2 */ return hook_syscall_enosys();
-  case 294: /* inotify_init1 */ return hook_syscall_enosys();
+case 290: return hook_eventfd2((unsigned)a0, (int)a1); /* eventfd2 */
+case 291: return hook_epoll_create1((int)a0); /* epoll_create1 */
+case 293: return hook_pipe2((int *)(uintptr_t)a0, (int)a1); /* pipe2 */
+  case 294: return hook_inotify_init1;
   case 295: return hook_preadv;
   case 296: return hook_pwritev;
   case 297: /* rt_tgsigqueueinfo */ return hook_syscall_enosys();
@@ -922,24 +920,24 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 299: /* recvmmsg */ return hook_syscall_enosys();
   case 300: /* fanotify_init */ return hook_syscall_enosys();
   case 301: /* fanotify_mark */ return hook_syscall_enosys();
-  case 302: /* prlimit64 */ return hook_syscall_enosys();
+case 302: return hook_prlimit64((int)a0, (int)a1, (const struct linux_rlimit *)(uintptr_t)a2, (struct linux_rlimit *)(uintptr_t)a3); /* prlimit64 */
   case 303: return hook_name_to_handle_at;
   case 304: return hook_open_by_handle_at;
   case 305: /* clock_adjtime */ return hook_syscall_enosys();
   case 306: return hook_syncfs;
-  case 307: /* sendmmsg */ return hook_syscall_enosys();
+case 307: return hook_sendmmsg((int)a0, (void *)(uintptr_t)a1, (unsigned)a2, (int)a3); /* sendmmsg */
   case 308: /* setns */ return hook_syscall_enosys();
-  case 309: /* getcpu */ return hook_syscall_enosys();
+case 309: return hook_getcpu((unsigned *)(uintptr_t)a0, (unsigned *)(uintptr_t)a1, (void *)(uintptr_t)a2); /* getcpu */
   case 310: return hook_process_vm_readv;
   case 311: return hook_process_vm_writev;
-  case 312: /* kcmp */ return hook_syscall_enosys();
+  case 312: return hook_kcmp;
   case 313: return hook_eperm;
   case 314: return hook_sched_setattr;
   case 315: return hook_sched_getattr;
   case 316: return hook_renameat2;
   case 317: return hook_seccomp;
-  case 318: /* getrandom */ return hook_syscall_enosys();
-  case 319: /* memfd_create */ return hook_syscall_enosys();
+case 318: return hook_getrandom((void *)(uintptr_t)a0, (size_t)a1, (unsigned)a2); /* getrandom */
+case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /* memfd_create */
   case 320: /* kexec_file_load */ return hook_syscall_enosys();
   case 321: /* bpf */ return hook_syscall_enosys();
   case 322: return hook_execveat;
@@ -974,7 +972,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   case 438: return hook_pidfd_getfd;
   case 439: /* faccessat2 */ return hook_syscall_enosys();
   case 440: /* process_madvise */ return hook_syscall_enosys();
-  case 441: /* epoll_pwait2 */ return hook_syscall_enosys();
+case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (const struct timespec *)(uintptr_t)a3, (void *)(uintptr_t)a4, (size_t)a5); /* epoll_pwait2 */
   case 442: /* mount_setattr */ return hook_syscall_enosys();
   case 443: /* quotactl_fd */ return hook_syscall_enosys();
   case 444: /* landlock_create_ruleset */ return hook_syscall_enosys();

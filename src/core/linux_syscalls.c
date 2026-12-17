@@ -1095,8 +1095,21 @@ long hook_exit_group(int code) {
   _exit(code); /* exit_group terminates all host threads, not just caller */
 }
 extern __thread int *g_clear_child_tid;
+int g_hw_watch_active;
 long hook_set_tid_address(void *tidptr) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  {
+    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
+    extern uintptr_t eom_shadow_tp(uint64_t *);
+    if (wo && !g_hw_watch_active) {
+      uintptr_t addr = eom_shadow_tp(NULL) + strtoull(wo, NULL, 0);
+      if (eom_hw_watch(addr) == 0) {
+        g_hw_watch_active = 1;
+        fprintf(stderr, "[HW-WATCH] armed %#llx (tp+%s)\n",
+                (unsigned long long)addr, wo);
+      }
+    }
+  }
   g_clear_child_tid=tidptr;
   return hook_gettid();
 }
@@ -2202,6 +2215,19 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     mprotect((void *)g_guard_page, (size_t)sysconf(_SC_PAGESIZE), PROT_READ | PROT_WRITE);
     g_guard_active = 0;
     return;
+  }
+  {
+    extern int g_hw_watch_active;
+    extern uintptr_t eom_shadow_tp(uint64_t *);
+    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
+    if (wo && !g_hw_watch_active) {
+      uintptr_t addr = eom_shadow_tp(NULL) + strtoull(wo, NULL, 0);
+      if (eom_hw_watch(addr) == 0) {
+        g_hw_watch_active = 1;
+        fprintf(stderr, "[HW-WATCH] armed %#llx (tp+%s) at signal\n",
+                (unsigned long long)addr, wo);
+      }
+    }
   }
   bridge_depth++;
   /* A corrupt signal frame cannot be interpreted as a ucontext: bail out
@@ -4682,9 +4708,285 @@ static long timerfd_duplicate(int src, long dst) {
   return dst;
 }
 
+/* ---- inotify sobre kqueue (EVFILT_VNODE) ----------------------------- */
+#define IN_ACCESS 0x00000001u
+#define IN_MODIFY 0x00000002u
+#define IN_ATTRIB 0x00000004u
+#define IN_CLOSE_WRITE 0x00000008u
+#define IN_CLOSE_NOWRITE 0x00000010u
+#define IN_OPEN 0x00000020u
+#define IN_MOVED_FROM 0x00000040u
+#define IN_MOVED_TO 0x00000080u
+#define IN_CREATE 0x00000100u
+#define IN_DELETE 0x00000200u
+#define IN_DELETE_SELF 0x00000400u
+#define IN_MOVE_SELF 0x00000800u
+#define IN_UNMOUNT 0x00002000u
+#define IN_Q_OVERFLOW 0x00004000u
+#define IN_IGNORED 0x00008000u
+#define IN_ONLYDIR 0x01000000u
+#define IN_DONT_FOLLOW 0x02000000u
+#define IN_MASK_CREATE 0x10000000u
+#define IN_MASK_ADD 0x20000000u
+#define IN_ONESHOT 0x80000000u
+#define IN_ALL_EVENTS 0x00000fffu
+
+struct eom_inotify_event {
+  int32_t wd;
+  uint32_t mask, cookie, len;
+};
+
+#define EOM_INOTIFY_MAX 256
+#define EOM_INOTIFY_WATCH 128
+#define EOM_INOTIFY_QCAP 16384
+typedef struct {
+  int wd, ffd, isdir;
+  uint32_t mask, ctl;
+  char host[EOM_PATH_CAP];
+} eom_iwatch_t;
+typedef struct {
+  int refs, kq, next_wd, nw;
+  eom_iwatch_t w[EOM_INOTIFY_WATCH];
+  char q[EOM_INOTIFY_QCAP];
+  size_t qlen;
+} eom_inotify_t;
+static eom_inotify_t *g_inotify[EOM_INOTIFY_MAX];
+static pthread_mutex_t g_inotify_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static eom_inotify_t *inotify_get(int fd) {
+  return fd >= 0 && fd < EOM_INOTIFY_MAX ? g_inotify[fd] : NULL;
+}
+static eom_iwatch_t *inotify_watch_by_wd(eom_inotify_t *c, int wd) {
+  for (int i = 0; i < c->nw; i++)
+    if (c->w[i].wd == wd)
+      return &c->w[i];
+  return NULL;
+}
+static void inotify_queue(eom_inotify_t *c, int wd, uint32_t mask,
+                          uint32_t cookie, const char *name) {
+  uint32_t nlen = name ? (uint32_t)strlen(name) + 1 : 0;
+  uint32_t nlen4 = (nlen + 3) & ~3u;
+  size_t total = 16 + nlen4;
+  if (c->qlen + total > sizeof(c->q)) {
+    if (c->qlen + 16 <= sizeof(c->q)) {
+      struct eom_inotify_event ov = {-1, IN_Q_OVERFLOW, 0, 0};
+      memcpy(c->q + c->qlen, &ov, 16);
+      c->qlen += 16;
+    }
+    return;
+  }
+  struct eom_inotify_event ev = {wd, mask, cookie, nlen4};
+  memcpy(c->q + c->qlen, &ev, 16);
+  c->qlen += 16;
+  if (nlen4) {
+    memset(c->q + c->qlen, 0, nlen4);
+    if (nlen) memcpy(c->q + c->qlen, name, nlen);
+    c->qlen += nlen4;
+  }
+}
+static void inotify_drop(eom_inotify_t *c, eom_iwatch_t *w) {
+  struct kevent del;
+  EV_SET(&del, w->ffd, EVFILT_VNODE, EV_DELETE, 0, 0, 0);
+  kevent(c->kq, &del, 1, NULL, 0, NULL);
+  close(w->ffd);
+  *w = c->w[--c->nw];
+}
+static void inotify_process(eom_inotify_t *c, struct kevent *evs, int n) {
+  for (int i = 0; i < n; i++) {
+    int wd = (int)(intptr_t)evs[i].udata;
+    eom_iwatch_t *w = inotify_watch_by_wd(c, wd);
+    if (!w) continue;
+    uint32_t ff = (uint32_t)evs[i].fflags, m = 0;
+    if (ff & NOTE_WRITE)
+      m |= w->isdir ? (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)
+                    : (IN_MODIFY | IN_CLOSE_WRITE);
+    if (ff & NOTE_EXTEND) m |= IN_MODIFY;
+    if (ff & NOTE_ATTRIB) m |= IN_ATTRIB;
+    if (ff & NOTE_LINK) m |= IN_ATTRIB;
+    if (ff & NOTE_RENAME) m |= IN_MOVE_SELF;
+    if (ff & NOTE_REVOKE) m |= IN_UNMOUNT;
+    m &= w->mask;
+    if (ff & NOTE_DELETE) m |= IN_IGNORED;
+    if (m) inotify_queue(c, wd, m, 0, NULL);
+    if ((ff & NOTE_DELETE) || (w->ctl & IN_ONESHOT)) {
+      if (!(m & IN_IGNORED)) inotify_queue(c, wd, IN_IGNORED, 0, NULL);
+      inotify_drop(c, w);
+    }
+  }
+}
+static long inotify_read(int fd, void *buf, size_t n) {
+  eom_inotify_t *c = inotify_get(fd);
+  if (!c) return fail(9);
+  int nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
+  for (;;) {
+    pthread_mutex_lock(&g_inotify_lock);
+    if (c->qlen) {
+      size_t off = 0;
+      while (off + 16 <= c->qlen) {
+        struct eom_inotify_event ev;
+        memcpy(&ev, c->q + off, 16);
+        size_t esz = 16 + ev.len;
+        if (off + esz > c->qlen || off + esz > n) break;
+        off += esz;
+      }
+      if (!off) {
+        pthread_mutex_unlock(&g_inotify_lock);
+        return fail(22); /* buffer menor que um evento */
+      }
+      memcpy(buf, c->q, off);
+      memmove(c->q, c->q + off, c->qlen - off);
+      c->qlen -= off;
+      pthread_mutex_unlock(&g_inotify_lock);
+      return (long)off;
+    }
+    pthread_mutex_unlock(&g_inotify_lock);
+    struct kevent evs[16];
+    struct timespec zero = {0, 0};
+    int r = kevent(c->kq, NULL, 0, evs, 16, nonblock ? &zero : NULL);
+    if (r < 0) return RET(-1);
+    if (r == 0) {
+      errno = EAGAIN;
+      return RET(-1);
+    }
+    pthread_mutex_lock(&g_inotify_lock);
+    inotify_process(c, evs, r);
+    pthread_mutex_unlock(&g_inotify_lock);
+  }
+}
+long hook_inotify_init1(int flags) {
+  int kq = kqueue();
+  if (kq < 0) return RET(-1);
+  if (kq >= EOM_INOTIFY_MAX) {
+    close(kq);
+    return fail(24);
+  }
+  eom_inotify_t *c = calloc(1, sizeof(*c));
+  if (!c) {
+    close(kq);
+    return fail(12);
+  }
+  c->refs = 1;
+  c->kq = kq;
+  c->next_wd = 1;
+  pthread_mutex_lock(&g_inotify_lock);
+  g_inotify[kq] = c;
+  pthread_mutex_unlock(&g_inotify_lock);
+  if (flags & 0x800) /* IN_NONBLOCK */
+    fcntl(kq, F_SETFL, fcntl(kq, F_GETFL) | O_NONBLOCK);
+  if (flags & 0x80000) /* IN_CLOEXEC */
+    fcntl(kq, F_SETFD, FD_CLOEXEC);
+  return kq;
+}
+long hook_inotify_init(void) { return hook_inotify_init1(0); }
+long hook_inotify_add_watch(int fd, const char *path, uint32_t mask) {
+  eom_inotify_t *c = inotify_get(fd);
+  if (!c) return fail(9);
+  if (!path) return fail(14);
+  if (!mask) return fail(22);
+  char hp[EOM_PATH_CAP];
+  int follow = !(mask & IN_DONT_FOLLOW);
+  const char *host = map_guest_path_at(-100, path, follow, hp, sizeof(hp));
+  if (!host) return RET(-1);
+  struct stat st;
+  if (stat(host, &st) < 0) return RET(-1);
+  if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return fail(20);
+  pthread_mutex_lock(&g_inotify_lock);
+  eom_iwatch_t *w = NULL;
+  for (int i = 0; i < c->nw; i++)
+    if (!strcmp(c->w[i].host, host)) {
+      w = &c->w[i];
+      break;
+    }
+  if (w) {
+    if (mask & IN_MASK_CREATE) {
+      pthread_mutex_unlock(&g_inotify_lock);
+      return fail(17); /* EEXIST */
+    }
+    uint32_t ev = mask & IN_ALL_EVENTS;
+    w->mask = (mask & IN_MASK_ADD) ? (w->mask | ev) : ev;
+    w->ctl = mask & ~IN_ALL_EVENTS;
+    int wd = w->wd;
+    pthread_mutex_unlock(&g_inotify_lock);
+    return wd;
+  }
+  if (c->nw >= EOM_INOTIFY_WATCH) {
+    pthread_mutex_unlock(&g_inotify_lock);
+    return fail(28); /* ENOSPC */
+  }
+  int ffd = open(host, O_EVTONLY);
+  if (ffd < 0) ffd = open(host, O_RDONLY);
+  if (ffd < 0) {
+    pthread_mutex_unlock(&g_inotify_lock);
+    return RET(-1);
+  }
+  w = &c->w[c->nw];
+  memset(w, 0, sizeof(*w));
+  w->wd = c->next_wd++;
+  if (c->next_wd <= 0) c->next_wd = 1;
+  w->ffd = ffd;
+  w->isdir = S_ISDIR(st.st_mode);
+  w->mask = mask & IN_ALL_EVENTS;
+  w->ctl = mask & ~IN_ALL_EVENTS;
+  snprintf(w->host, sizeof(w->host), "%s", host);
+  struct kevent ev;
+  EV_SET(&ev, ffd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR,
+         NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK |
+             NOTE_RENAME | NOTE_REVOKE,
+         0, (void *)(intptr_t)w->wd);
+  if (kevent(c->kq, &ev, 1, NULL, 0, NULL) < 0) {
+    int e = errno;
+    close(ffd);
+    pthread_mutex_unlock(&g_inotify_lock);
+    errno = e;
+    return RET(-1);
+  }
+  c->nw++;
+  int wd = w->wd;
+  pthread_mutex_unlock(&g_inotify_lock);
+  return wd;
+}
+long hook_inotify_rm_watch(int fd, int wd) {
+  eom_inotify_t *c = inotify_get(fd);
+  if (!c) return fail(9);
+  pthread_mutex_lock(&g_inotify_lock);
+  eom_iwatch_t *w = inotify_watch_by_wd(c, wd);
+  if (!w) {
+    pthread_mutex_unlock(&g_inotify_lock);
+    return fail(22);
+  }
+  inotify_queue(c, wd, IN_IGNORED, 0, NULL);
+  inotify_drop(c, w);
+  pthread_mutex_unlock(&g_inotify_lock);
+  return 0;
+}
+static void inotify_close(int fd) {
+  pthread_mutex_lock(&g_inotify_lock);
+  eom_inotify_t *c = inotify_get(fd);
+  if (c) {
+    g_inotify[fd] = NULL;
+    if (--c->refs <= 0) {
+      for (int i = 0; i < c->nw; i++) close(c->w[i].ffd);
+      free(c);
+    }
+  }
+  pthread_mutex_unlock(&g_inotify_lock);
+}
+static long inotify_duplicate(int src, long dst) {
+  if (dst < 0 || dst >= EOM_INOTIFY_MAX || dst == src) return dst;
+  pthread_mutex_lock(&g_inotify_lock);
+  eom_inotify_t *c = inotify_get(src);
+  if (c) {
+    c->refs++;
+    g_inotify[dst] = c;
+  }
+  pthread_mutex_unlock(&g_inotify_lock);
+  return dst;
+}
+
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
   if (timerfd_entry(fd)) return timerfd_read(fd, buf, n);
+  if (inotify_get(fd)) return inotify_read(fd, buf, n);
   if (fd >= LFS_FD_BASE) return RET(lfs_read(fd, buf, n));
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
@@ -4923,6 +5225,7 @@ long hook_close_fd(int fd) {
   if (eom_is_full_fd(fd)) g_eom_full_fds[fd] = 0;
   timerfd_close(fd);
   pidfd_close(fd);
+  inotify_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;
@@ -5008,6 +5311,7 @@ long hook_dup(int fd) {
   if (r >= 0 && r < 1024 && eom_is_full_fd(fd)) g_eom_full_fds[r] = 1;
   long d = eventfd_duplicate(fd,r);
   timerfd_duplicate(fd,d);
+  inotify_duplicate(fd,d);
   return d;
 }
 long hook_dup3(int oldfd, int newfd, int flags) {
@@ -5020,6 +5324,7 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   if (flags & LINUX_O_CLOEXEC) fcntl(newfd, F_SETFD, FD_CLOEXEC);
   long d = eventfd_duplicate(oldfd,r);
   timerfd_duplicate(oldfd,d);
+  inotify_duplicate(oldfd,d);
   return d;
 }
 long hook_dup2(int oldfd, int newfd) {
@@ -5032,6 +5337,7 @@ long hook_dup2(int oldfd, int newfd) {
     g_eom_full_fds[newfd] = was_full ? 1 : 0;
   long d = eventfd_duplicate(oldfd,r);
   timerfd_duplicate(oldfd,d);
+  inotify_duplicate(oldfd,d);
   return d;
 }
 long hook_fcntl_cmd(int fd,int cmd,long arg){
@@ -5048,6 +5354,7 @@ long hook_fcntl_cmd(int fd,int cmd,long arg){
   if(cmd==0 || cmd==1030){
     long d = eventfd_duplicate(fd,rc);
     timerfd_duplicate(fd,d);
+  inotify_duplicate(fd,d);
     return d;
   }
   return rc;
@@ -5413,6 +5720,9 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   }
   if (elf_debug()) fprintf(stderr, "[DBG] ioctl(%d,%#lx) -> %ld\n", fd, req, out);
   return out;
+}
+long hook_faccessat2(int dirfd, const char *path, int mode, int flags) {
+  return hook_faccessat(dirfd, path, mode, flags);
 }
 long hook_faccessat(int dirfd, const char *path, int mode, int flags) {
   int mflags = 0;
@@ -5971,6 +6281,65 @@ long hook_pidfd_getfd(int pidfd, int targetfd, unsigned flags) {
   (void)targetfd; (void)flags;
   if (pidfd_pid(pidfd) < 0) return fail(9);
   return fail(1); /* sem task port para duplicar fd de outro processo */
+}
+long hook_sync_file_range(int fd, long long off, long long nbytes,
+                          unsigned flags) {
+  (void)off; (void)nbytes;
+  if (flags & 4) /* SYNC_FILE_RANGE_WAIT_AFTER */
+    return RET(fsync(fd));
+  return 0;
+}
+long hook_remap_file_pages(void *addr, size_t size, int prot, size_t pgoff,
+                           int flags) {
+  (void)addr; (void)size; (void)prot; (void)pgoff; (void)flags;
+  return 0; /* obsoleto no Linux; o mapeamento atual permanece */
+}
+long hook_sched_rr_get_interval(int pid, struct timespec *tp) {
+  (void)pid;
+  if (!tp) return fail(14);
+  tp->tv_sec = 0;
+  tp->tv_nsec = 1000000; /* fatia round-robin ficticia de 1 ms */
+  return 0;
+}
+long hook_kcmp(int pid1, int pid2, int type, unsigned long idx1,
+               unsigned long idx2) {
+  (void)type; (void)idx1; (void)idx2;
+  if (pid1 == pid2) return 0; /* mesmos recursos */
+  return fail(1);            /* EPERM: sem task port para inspecionar outro */
+}
+long hook_mbind(void *addr, unsigned long len, int mode,
+                unsigned long *nodemask, unsigned long maxnode,
+                unsigned flags) {
+  (void)addr; (void)len; (void)mode; (void)nodemask; (void)maxnode;
+  (void)flags;
+  return 0; /* NUMA nao existe no host: politica e dica */
+}
+long hook_set_mempolicy(int mode, unsigned long *nodemask,
+                        unsigned long maxnode) {
+  (void)mode; (void)nodemask; (void)maxnode;
+  return 0;
+}
+long hook_select(int nfds, void *rfds, void *wfds, void *efds,
+                 struct timeval *tv) {
+  struct timespec ts, *tsp = NULL;
+  if (tv) {
+    if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000)
+      return fail(22);
+    ts.tv_sec = tv->tv_sec;
+    ts.tv_nsec = tv->tv_usec * 1000;
+    tsp = &ts;
+  }
+  return hook_pselect6(nfds, rfds, wfds, efds, tsp, NULL);
+}
+long hook_utime(const char *path, const void *times) {
+  if (!times) return hook_utimensat(-100, path, NULL, 0);
+  const long *t = times; /* struct utimbuf { time_t actime, modtime } */
+  struct timespec ts[2];
+  ts[0].tv_sec = t[0];
+  ts[0].tv_nsec = 0;
+  ts[1].tv_sec = t[1];
+  ts[1].tv_nsec = 0;
+  return hook_utimensat(-100, path, ts, 0);
 }
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   char mapped[EOM_PATH_CAP];
