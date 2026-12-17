@@ -94,17 +94,99 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 
 | Configuração | Finalidade |
 | --- | --- |
-| `ELFONMAC_VERBOSE=1` | Progresso loader/JIT e chamadas não mapeadas |
-| `ELFONMAC_DEBUG=1` | Rastros de syscalls e subsistemas |
+| **Comportamento do convidado** | |
 | `ELFONMAC_LIB_PATH` | Diretório de shims Linux (padrão /tmp/elfonmac_lib) |
 | `ELFONMAC_LIBC_STUB=1` ou `0` | Força ou desativa fallback |
 | `ELFONMAC_GUEST_PAGE_SIZE` | Tamanho de página informado ao convidado, potência de dois entre 4096 e 65536; não muda alinhamento do host |
-| `EOM_NO_PTR_RECOVER=1`, `EOM_NO_TP_RECOVER=1` | Desativa as respectivas recuperações de falha para diagnóstico |
-| `EOM_NO_BRIDGE=1` | Desativa ponte de sinais para diagnóstico |
-| `EOM_DEBUG_EXEC=1`, `EOM_DEBUG_MMAP=1` | Rastros de execução e mapeamentos |
-| `EOM_PROGRESS_REPORT` | Intervalo de relatório em segundos |
-| `EOM_NATIVE_HELPERS=1` | Habilita helpers legados de dump/traceroute fora de root/binds |
-| `EOM_EXPERIMENTAL_INTEL_THREADS=1` | Habilita threads Intel ainda não validadas |
+| `EOM_HWCAP` | Valor de HWCAP informado ao convidado |
+| `EOM_LINUX_PERSONALITY` | Personality Linux (8 = armv8l) |
+| `EOM_GUEST_IOPRIO` | ioprio virtual do processo convidado |
+| `EOM_GUEST_NO_NEW_PRIVS` | Estado virtual de no_new_privs |
+| `EOM_TMP_DIR` | Diretório temporário do convidado compartilhado entre execs |
+| `EOM_NATIVE_HELPERS=1` | Usa helpers legados do host (dump/traceroute) fora de root/binds |
+| `EOM_INPROC_EXEC=1` | Força exec em processo |
+| `EOM_NO_INPROC_EXEC=1` | Desativa exec em processo (é o padrão dentro de chroots) |
+| `EOM_BLOCK_SIGCHLD=1` | Semântica POSIX estrita da máscara de SIGCHLD |
+| `EOM_NO_SIGALTSTACK=1` | Não expõe a pilha alternativa de sinais do convidado |
+| `EOM_SYS_LAZY=1` | Materializa `/sys` sob demanda |
+| `EOM_DEMAND_STACK=1` | Pilhas do convidado crescidas sob demanda |
+| `EOM_JIT_WRITE_OPEN=1` | Mantém a região JIT gravável |
+| `ELFONMAC_NOBRK=1` | Desativa crescimento do heap via brk |
+| `ELFONMAC_FIXADDR` | Força a base da imagem do convidado |
+| `ELFONMAC_DIRECT_PATCH=1` | Patcheia os sites de svc no lugar |
+| `ELFONMAC_NO_IMM=1` | Pula os fixups de endereço absoluto |
+| `ELFONMAC_IMM_ADDRS` | Sites extras de endereço absoluto |
+| `EOM_SCAN_DATA_ALL=1` | Varre todos os segmentos de dados por fixups de ponteiro |
+| **Limites e supervisão** | |
+| `EOM_MAX_FORKS` | 32 tokens vitalícios; 0-256 |
+| `EOM_MAX_THREADS` | 64 tokens vitalícios; 0-1024 |
+| `EOM_CPU_SECONDS` | Teto de CPU por processo |
+| `EOM_WALLCLOCK_LIMIT` | Limite de relógio de parede em segundos |
+| `EOM_NICE` | Niceness aplicada aos processos do convidado |
+| `EOM_PROGRESS_REPORT` | Intervalo de relatório de progresso em segundos |
+| `EOM_SUPERVISED` | Interno: rodando sob o supervisor |
+| `EOM_SESSION_FD` | Interno: descritor de sessão compartilhado |
+| **Logs e diagnóstico** | |
+| `ELFONMAC_VERBOSE=1` | Progresso loader/JIT e chamadas não mapeadas |
+| `ELFONMAC_DEBUG=1` | Rastros de syscalls e subsistemas |
+| `ELFONMAC_ALLDBG=1` | Todas as flags de debug |
+| `ELFONMAC_DYNDBG=1` | Rastros do loader dinâmico |
+| `ELFONMAC_FIXDBG=1` | Rastros de fixup de endereço |
+| `ELFONMAC_IMMDBG=1` | Rastros de fixup de imediatos |
+| `ELFONMAC_RELDBG=1` | Rastros de relocação |
+| `ELFONMAC_NETDBG=1` | Rastros de rede |
+| `ELFONMAC_GLTEST=1` | Clear de teste do OpenGL |
+| `LFS_DEBUG=1` | Rastros do filesystem virtual |
+| `EOM_DEBUG_SYS=1` | Rastros da tabela de syscalls |
+| `EOM_DEBUG_EXEC=1` | Rastreia clone/execve/pipe2/dispatch |
+| `EOM_DEBUG_ABORT=1` | Rastreia o caminho abort() do convidado |
+| `EOM_DEBUG_MMAP=1` | Rastreia execução e mapeamentos |
+| `EOM_DEBUG_REPAIR=1` | Rastros de reparo de ponteiros |
+| `EOM_DEBUG_SYMS=1` | Rastros da tabela de símbolos ELF |
+| `EOM_DEBUG_X18=1` | Rastros do stub de x18 |
+| `EOM_DEBUG_CC1SLOT=1` | Rastros de slots da stack do cc1 |
+| `EOM_DEMAND_DEBUG=1` | Rastros de paginação sob demanda |
+| `EOM_JITDBG=1` | Rastros de slots JIT |
+| `EOM_FUTEX_DEBUG=1` | Rastros de waiter/wake do futex |
+| `EOM_TRACE_SYSCALL=1` | Rastreia todas as syscalls do convidado |
+| `EOM_TRACE_ALLOC=1` | Rastreia alocações do convidado |
+| `EOM_SPIN_DUMP=N` | Despeja registradores em spin após N segundos |
+| `EOM_CRASH_FULL=1` | Dump completo de registradores no crash |
+| `EOM_CRASH_KEEP_SEGV=1` | Mantém o handler do loader para SEGV/BUS/ILL |
+| **Substituições de estabilidade (diagnóstico)** | |
+| `EOM_NO_PTR_RECOVER=1` | Desativa recuperação de ponteiros do crash handler |
+| `EOM_NO_PTR_BOUND_FIXUP=1` | Desativa fixup de ponteiro de imagem delimitado |
+| `EOM_NO_TP_RECOVER=1` | Desativa a recuperação de TP-lixo |
+| `EOM_NO_BRIDGE=1` | Desativa a ponte de sinais do convidado |
+| `EOM_NO_ETEXEC_FIXUP=1` | Desativa fixups de relocação de ET_EXEC |
+| `EOM_PC_STREAK_CAP=N` | Teto de falhas repetidas no mesmo PC |
+| `EOM_NO_X18_STUB=1` | Desativa o stub de retomada de x18 |
+| `EOM_NO_THREADS=1` | Faz a criação de thread falhar com EAGAIN |
+| `EOM_IGNORE_SIGCHLD=1` | Instala SIG_IGN para SIGCHLD |
+| **JIT / x18** | |
+| `EOM_X18_REWRITE=1` | Habilita o rewriter legado de x18 |
+| `EOM_X18_SHADOW=0` | Desativa os trampolins de shadow de x18 |
+| `EOM_X18_REWRITE_LIBS=1` | Aplica o rewriter às bibliotecas |
+| `EOM_X18_REWRITE_DEBUG=1` | Rastros do rewriter |
+| `EOM_X18_NO_CACHE=1` | Desativa o cache da lista de patches do rewriter |
+| **Ferramentas avançadas de layout/debug** | |
+| `EOM_FIXED_LAYOUT=1` | Layout determinístico do convidado |
+| `EOM_GUARD_SEM=1` | Protege a página do campo sem_t (com SEM_ADDR) |
+| `EOM_GUARD_SEM_ADDR` | Endereço absoluto do campo protegido |
+| `EOM_GUARD_UCTX=1` | Protege páginas do ucontext durante handlers |
+| `EOM_HW_WATCH_ADDR` | Arma watchpoint de hardware desde o início |
+| `EOM_HW_WATCH_TPOFF` | Arma em TP+OFF (com sinal) no init da thread |
+| `EOM_HW_WATCH=1` | Arma no endereço do campo localizado |
+| `EOM_HW_WATCH_ABS` | Arma watchpoint no offset OFF da imagem |
+| `EOM_HW_WATCH_EXTRA` | Segundo slot de watchpoint (só x86-64) |
+| `EOM_LOCK_REPAIR=1` | Libera estado impossível de lock INT_MIN |
+| `EOM_COND_POLL_MS=N` | Esperas de condvar retornam wakeup espúrio após N ms |
+| `EOM_RESUME_CLOBBER_X16=1` | Retoma sinais sacrificando x16 |
+| `EOM_SKIP_HANDLER=1` | Pula a execução de handlers do convidado |
+| `EOM_SKIP_FUTEX_WAKE=1` | Ignora chamadas de futex wake |
+| `EOM_ALLOC_CHECK=1` | Canários de alocação |
+
+Variáveis padrão herdam o valor do host: `HOME`, `TMPDIR`, `DISPLAY`, `LD_LIBRARY_PATH`, `LD_BIND_NOW`, `POSIXLY_CORRECT`.
 
 `EOM_SESSION_FD`, `EOM_CRED_STATE`, `EOM_TMP_DIR` e `EOM_SUPERVISED` são controles internos, não configurações de usuário. O adaptador exec reserva `EOM_*`, `ELFONMAC_*` e `DYLD_*` contra substituições no envp convidado. Não é uma barreira de segurança.
 

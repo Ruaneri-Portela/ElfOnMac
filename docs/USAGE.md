@@ -94,17 +94,99 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 
 | Setting | Purpose |
 | --- | --- |
-| `ELFONMAC_VERBOSE=1` | Loader/JIT progress and unmapped calls |
-| `ELFONMAC_DEBUG=1` | Syscall and subsystem traces |
+| **Guest behaviour** | |
 | `ELFONMAC_LIB_PATH` | Linux shim directory (default /tmp/elfonmac_lib) |
 | `ELFONMAC_LIBC_STUB=1` or `0` | Force or disable fallback |
-| `ELFONMAC_GUEST_PAGE_SIZE` | Guest-reported power-of-two page size, 4096–65536; does not change host alignment |
-| `EOM_NO_PTR_RECOVER=1`, `EOM_NO_TP_RECOVER=1` | Disable respective fault recovery paths for diagnosis |
-| `EOM_NO_BRIDGE=1` | Disable guest signal bridge for diagnosis |
-| `EOM_DEBUG_EXEC=1`, `EOM_DEBUG_MMAP=1` | Trace execution and mappings |
-| `EOM_PROGRESS_REPORT` | Periodic diagnostic interval in seconds |
+| `ELFONMAC_GUEST_PAGE_SIZE` | Guest-reported power-of-two page size, 4096-65536; does not change host alignment |
+| `EOM_HWCAP` | HWCAP value reported to the guest |
+| `EOM_LINUX_PERSONALITY` | Linux personality (8 = armv8l) |
+| `EOM_GUEST_IOPRIO` | Virtual ioprio of the guest process |
+| `EOM_GUEST_NO_NEW_PRIVS` | Virtual no_new_privs state |
+| `EOM_TMP_DIR` | Guest temp directory shared across execs |
 | `EOM_NATIVE_HELPERS=1` | Opt into legacy host dump/traceroute helpers outside root/binds |
-| `EOM_EXPERIMENTAL_INTEL_THREADS=1` | Opt into unvalidated Intel guest threading |
+| `EOM_INPROC_EXEC=1` | Force in-process exec |
+| `EOM_NO_INPROC_EXEC=1` | Disable in-process exec (it is the default inside chroots) |
+| `EOM_BLOCK_SIGCHLD=1` | Strict POSIX SIGCHLD mask semantics |
+| `EOM_NO_SIGALTSTACK=1` | Do not expose the guest alternate signal stack |
+| `EOM_SYS_LAZY=1` | Materialize `/sys` lazily |
+| `EOM_DEMAND_STACK=1` | Demand-grown guest stacks |
+| `EOM_JIT_WRITE_OPEN=1` | Keep the JIT region writable |
+| `ELFONMAC_NOBRK=1` | Disable heap growth via brk |
+| `ELFONMAC_FIXADDR` | Force the guest image base |
+| `ELFONMAC_DIRECT_PATCH=1` | Patch svc sites in place |
+| `ELFONMAC_NO_IMM=1` | Skip absolute-address fixups |
+| `ELFONMAC_IMM_ADDRS` | Extra absolute-address sites |
+| `EOM_SCAN_DATA_ALL=1` | Scan all data segments for pointer fixups |
+| **Limits and supervision** | |
+| `EOM_MAX_FORKS` | 32 lifetime tokens; 0-256 |
+| `EOM_MAX_THREADS` | 64 lifetime tokens; 0-1024 |
+| `EOM_CPU_SECONDS` | Per-process CPU ceiling |
+| `EOM_WALLCLOCK_LIMIT` | Wall-clock limit in seconds |
+| `EOM_NICE` | Niceness applied to guest processes |
+| `EOM_PROGRESS_REPORT` | Periodic diagnostic interval in seconds |
+| `EOM_SUPERVISED` | Internal: running under the supervisor |
+| `EOM_SESSION_FD` | Internal: shared session descriptor |
+| **Logs and diagnostics** | |
+| `ELFONMAC_VERBOSE=1` | Loader/JIT progress and unmapped calls |
+| `ELFONMAC_DEBUG=1` | Syscall and subsystem traces |
+| `ELFONMAC_ALLDBG=1` | All debug flags |
+| `ELFONMAC_DYNDBG=1` | Dynamic-loader traces |
+| `ELFONMAC_FIXDBG=1` | Address fixup traces |
+| `ELFONMAC_IMMDBG=1` | Immediate fixup traces |
+| `ELFONMAC_RELDBG=1` | Relocation traces |
+| `ELFONMAC_NETDBG=1` | Network traces |
+| `ELFONMAC_GLTEST=1` | OpenGL test clear |
+| `LFS_DEBUG=1` | Virtual filesystem traces |
+| `EOM_DEBUG_SYS=1` | Syscall table traces |
+| `EOM_DEBUG_EXEC=1` | Trace clone/execve/pipe2/dispatch |
+| `EOM_DEBUG_ABORT=1` | Trace the guest abort() path |
+| `EOM_DEBUG_MMAP=1` | Trace execution and mappings |
+| `EOM_DEBUG_REPAIR=1` | Pointer-repair traces |
+| `EOM_DEBUG_SYMS=1` | ELF symbol-table traces |
+| `EOM_DEBUG_X18=1` | x18 stub traces |
+| `EOM_DEBUG_CC1SLOT=1` | cc1 stack-slot traces |
+| `EOM_DEMAND_DEBUG=1` | Demand-paging traces |
+| `EOM_JITDBG=1` | JIT slot traces |
+| `EOM_FUTEX_DEBUG=1` | Futex waiter/wake traces |
+| `EOM_TRACE_SYSCALL=1` | Trace every guest syscall |
+| `EOM_TRACE_ALLOC=1` | Trace guest allocations |
+| `EOM_SPIN_DUMP=N` | Dump spinning registers after N seconds |
+| `EOM_CRASH_FULL=1` | Full register dump on crash |
+| `EOM_CRASH_KEEP_SEGV=1` | Keep the loader handler for SEGV/BUS/ILL |
+| **Stability overrides (diagnostics)** | |
+| `EOM_NO_PTR_RECOVER=1` | Disable crash-handler pointer recovery |
+| `EOM_NO_PTR_BOUND_FIXUP=1` | Disable bounded image-pointer fixup |
+| `EOM_NO_TP_RECOVER=1` | Disable junk-TP recovery |
+| `EOM_NO_BRIDGE=1` | Disable guest signal bridge |
+| `EOM_NO_ETEXEC_FIXUP=1` | Disable ET_EXEC relocation fixups |
+| `EOM_PC_STREAK_CAP=N` | Cap of repeated faults at one PC |
+| `EOM_NO_X18_STUB=1` | Disable the x18 resume stub |
+| `EOM_NO_THREADS=1` | Make guest thread creation fail with EAGAIN |
+| `EOM_IGNORE_SIGCHLD=1` | Install SIG_IGN for SIGCHLD |
+| **JIT / x18** | |
+| `EOM_X18_REWRITE=1` | Enable the legacy x18 register rewriter |
+| `EOM_X18_SHADOW=0` | Disable x18 shadow trampolines |
+| `EOM_X18_REWRITE_LIBS=1` | Apply the rewriter to libraries |
+| `EOM_X18_REWRITE_DEBUG=1` | Rewriter traces |
+| `EOM_X18_NO_CACHE=1` | Disable the rewriter patch-list cache |
+| **Advanced layout/debug tools** | |
+| `EOM_FIXED_LAYOUT=1` | Deterministic guest address layout |
+| `EOM_GUARD_SEM=1` | Guard the sem_t field page (with SEM_ADDR) |
+| `EOM_GUARD_SEM_ADDR` | Absolute address of the guarded field |
+| `EOM_GUARD_UCTX=1` | Guard ucontext pages during handlers |
+| `EOM_HW_WATCH_ADDR` | Arm a hardware write watchpoint from start |
+| `EOM_HW_WATCH_TPOFF` | Arm it at TP+OFF (signed) at thread init |
+| `EOM_HW_WATCH=1` | Arm it at the scanned field address |
+| `EOM_HW_WATCH_ABS` | Arm a watchpoint at image offset OFF |
+| `EOM_HW_WATCH_EXTRA` | Second watchpoint slot (x86-64 only) |
+| `EOM_LOCK_REPAIR=1` | Release impossible INT_MIN lock state |
+| `EOM_COND_POLL_MS=N` | Condvar waits return a spurious wakeup after N ms |
+| `EOM_RESUME_CLOBBER_X16=1` | Resume signals sacrificing x16 |
+| `EOM_SKIP_HANDLER=1` | Skip running guest signal handlers |
+| `EOM_SKIP_FUTEX_WAKE=1` | Ignore futex wake calls |
+| `EOM_ALLOC_CHECK=1` | Allocation canaries |
+
+Standard variables inherit the host value: `HOME`, `TMPDIR`, `DISPLAY`, `LD_LIBRARY_PATH`, `LD_BIND_NOW`, `POSIXLY_CORRECT`.
 
 `EOM_SESSION_FD`, `EOM_CRED_STATE`, `EOM_TMP_DIR` and `EOM_SUPERVISED` are internal controls, not user configuration. The exec adapter reserves `EOM_*`, `ELFONMAC_*` and `DYLD_*` from guest-supplied envp overrides. This is not a security boundary.
 
