@@ -614,6 +614,16 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)uc->uc_mcontext->__ss.__fp,
             (unsigned long long)uc->uc_mcontext->__ss.__lr);
     if (getenv("ELFONMAC_DEBUG")) {
+      fprintf(stderr,
+              "[CRASH] x22=0x%llx x23=0x%llx x24=0x%llx x25=0x%llx "
+              "x26=0x%llx x27=0x%llx x28=0x%llx\n",
+              (unsigned long long)uc->uc_mcontext->__ss.__x[22],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[23],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[24],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[25],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[26],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[27],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[28]);
       uint64_t fp = (uint64_t)uc->uc_mcontext->__ss.__fp;
       for (int d = 0; d < 16 && fp > 0x10000; d++) {
         uint64_t nfp = 0, nlr = 0;

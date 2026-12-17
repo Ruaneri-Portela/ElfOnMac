@@ -11539,9 +11539,11 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
   reg[1] = (uint64_t)(uintptr_t)data;
   reg[10] = (uint64_t)(uintptr_t)(stack + sizeof(stack));
   unsigned pc = 0;
+  int tail_calls = 0;
+  eom_bpf_prog_t *cur = p;
   *status = 0;
-  for (int steps = 0; steps < 1000000 && pc < p->insn_cnt; steps++) {
-    struct eom_bpf_insn in = p->insns[pc];
+  for (int steps = 0; steps < 1000000 && pc < cur->insn_cnt; steps++) {
+    struct eom_bpf_insn in = cur->insns[pc];
     uint8_t op = in.code;
     int dst = in.dst_src & 0xf, src = in.dst_src >> 4;
     uint8_t cls = op & 0x07;
@@ -11587,7 +11589,7 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
     } else if (cls == 0x00) { /* LD */
       if (op == 0x18) { /* LD IMM64 */
         uint64_t imm = (uint32_t)in.imm |
-                       ((uint64_t)(uint32_t)p->insns[pc + 1].imm << 32);
+                       ((uint64_t)(uint32_t)cur->insns[pc + 1].imm << 32);
         if (src == 1) reg[dst] = (uint32_t)in.imm; /* BPF_PSEUDO_MAP_FD */
         else reg[dst] = imm;
         pc++;
@@ -11873,6 +11875,36 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         case 8: /* get_smp_processor_id */
           reg[0] = 0;
           break;
+        case 12: { /* tail_call(ctx, prog_array, index) */
+          if (tail_calls++ >= 32) {
+            reg[0] = (uint64_t)(int64_t)-22;
+            break;
+          }
+          eom_bpf_map_t *m = bpf_map_from_reg(reg[2]);
+          uint32_t key = (uint32_t)reg[3];
+          int pos = m ? bpf_map_find(m, &key) : -1;
+          int pfd = -1;
+          if (pos >= 0)
+            memcpy(&pfd, m->vals + (size_t)pos * m->stride, sizeof(pfd));
+          eom_bpf_prog_t *np =
+              (pfd >= 0 && pfd < EOM_BPF_MAX) ? g_bpf_progs[pfd] : NULL;
+          if (!np) { /* sem destino: o chamador continua */
+            reg[0] = (uint64_t)(int64_t)-2;
+            break;
+          }
+          uint64_t ctx = reg[1], spv = reg[10];
+          uint64_t keep[4] = {reg[6], reg[7], reg[8], reg[9]};
+          memset(reg, 0, sizeof(reg));
+          reg[1] = ctx;
+          reg[6] = keep[0];
+          reg[7] = keep[1];
+          reg[8] = keep[2];
+          reg[9] = keep[3];
+          reg[10] = spv;
+          cur = np;
+          pc = 0;
+          continue; /* sem pc++ */
+        }
         case 14: /* get_current_pid_tgid */
           reg[0] = (uint64_t)(uint32_t)getpid();
           break;
