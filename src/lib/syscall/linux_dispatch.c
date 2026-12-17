@@ -2395,6 +2395,9 @@ static void jit_reserve_below_sp(uintptr_t isp) {
 }
 
 static void rseq_abort_pc(void *uctx);
+/* Ultimo sinal entregue ao convidado, no layout de siginfo do Linux. */
+static unsigned char g_last_siginfo[128];
+static int g_last_sig_valid;
 void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
@@ -2505,6 +2508,29 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
+  {
+    memset(g_last_siginfo, 0, sizeof(g_last_siginfo));
+    memcpy(g_last_siginfo, &lsig, 4);
+    int code = info ? info->si_code : 0;
+    memcpy(g_last_siginfo + 8, &code, 4);
+    if (info && info->si_code > 0 && info->si_pid) {
+      int cpid = (int)info->si_pid;
+      memcpy(g_last_siginfo + 16, &cpid, 4);
+    } else {
+      int spid = getpid();
+      memcpy(g_last_siginfo + 16, &spid, 4);
+    }
+    unsigned suid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
+    memcpy(g_last_siginfo + 20, &suid, 4);
+    if (info && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL ||
+                 sig == SIGFPE || sig == SIGTRAP)) {
+      uint64_t fa = (uint64_t)(uintptr_t)info->si_addr;
+      memcpy(g_last_siginfo + 16, &fa, 8);
+    }
+    if (info && sig == SIGCHLD)
+      memcpy(g_last_siginfo + 24, &info->si_status, 4);
+    g_last_sig_valid = 1;
+  }
   if(lsig<=0 || lsig>=65)return;
   eom_sigslot_t s = g_sigslots[lsig];
 #if defined(__aarch64__) || defined(__arm64__)
@@ -3478,6 +3504,8 @@ static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path,
 /* Reenter the loader with the Linux argv/envp and all namespace options.
  * Scratch is a bounded anonymous mapping rather than the small Intel
  * hook stack or a host malloc arena inherited by a fork child. */
+/* Write end (alto, CLOEXEC) do pipe do vfork da thread atual. */
+static __thread int g_vfork_wr_fd = -1;
 long hook_execve(const char *path, const char **argv, const char **envp) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path?path:"(null)");
@@ -3624,6 +3652,12 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     for (size_t a = 0; a < scratch->plan.argc; a++)
       inargv[in++] = (char *)scratch->plan.argv[a];
     inargv[in] = NULL;
+    /* Emula o fechamento dos fds CLOEXEC que o exec real faria: sem isso o
+     * pai de um vfork fica preso esperando o pipe fechar. */
+    if (g_vfork_wr_fd >= 0) {
+      close(g_vfork_wr_fd);
+      g_vfork_wr_fd = -1;
+    }
     char **saved_env = environ;
     environ = (char **)scratch->env;
     int irc = eom_main(in, inargv);
@@ -3867,7 +3901,9 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       close(vf_pipe[0]);
       int high = fcntl(vf_pipe[1], F_DUPFD_CLOEXEC, 900);
       close(vf_pipe[1]);
-      (void)high;
+      /* Um exec real fecharia este fd (CLOEXEC); o exec em processo nao,
+       * entao guardamos o numero para fecha-lo na reentrada. */
+      if (high >= 0) g_vfork_wr_fd = high;
     }
     EOM_WRITE_TP(g_host_tp);
     /* Linux clone installs the requested child stack before returning to
@@ -3893,9 +3929,36 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
               getpid(), stack, frame);
   } else if (p > 0 && vf_pipe[1] >= 0) {
     close(vf_pipe[1]);
-    char c;
-    while (read(vf_pipe[0], &c, 1) < 0 && errno == EINTR)
-      ;
+    /* vfork real retorna quando o filho imediato executa ou termina. O
+     * pipe cobre o exec (CLOEXEC), mas um descendente pode herda-lo - no
+     * timeout do BusyBox o neto daemon fica vivo e segurava o pai por
+     * segundos. EVFILT_PROC/NOTE_EXIT avisa a saida do filho imediato. */
+    int kq = kqueue();
+    int watch = 0;
+    if (kq >= 0) {
+      struct kevent ev;
+      EV_SET(&ev, (uintptr_t)p, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT,
+             NOTE_EXIT, 0, 0);
+      if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0)
+        watch = 1;
+      else
+        watch = -1; /* filho ja saiu: nao ha o que esperar */
+    }
+    if (watch != -1) {
+      struct pollfd pf[2];
+      int n = 0;
+      pf[n].fd = vf_pipe[0];
+      pf[n].events = POLLIN;
+      n++;
+      if (watch) {
+        pf[n].fd = kq;
+        pf[n].events = POLLIN;
+        n++;
+      }
+      while (poll(pf, (nfds_t)n, -1) < 0 && errno == EINTR)
+        ;
+    }
+    if (kq >= 0) close(kq);
     close(vf_pipe[0]);
     if (getenv("EOM_DEBUG_EXEC"))
       fprintf(stderr, "[EXECDBG] vfork parent resumed pid=%d child=%d\n",
@@ -10126,16 +10189,23 @@ long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig) {
   (void)sig;
   if (flags & ~1) return fail(22);
   if (flags & 1) { /* RSEQ_FLAG_UNREGISTER */
-    if (area) return fail(22);
+    if (area || !g_rseq_area) return fail(22);
     g_rseq_area = NULL;
     return 0;
   }
   if (!area) return fail(14);
   if (len < 32 || (len & 31)) return fail(22);
   if ((uintptr_t)area & 31) return fail(22);
+  uintptr_t lo = 0, hi = 0;
+  int prot = 0, sh = 0, an = 0;
+  if (!eom_vm_query(area, &lo, &hi, &prot, &sh, &an) || !(prot & 2) ||
+      (uintptr_t)area + len > hi)
+    return fail(14); /* EFAULT: area do convidado invalida */
   struct eom_rseq *r = area;
-  r->cpu_id_start = 0;
-  r->cpu_id = 0;
+  size_t cpu = 0;
+  int have_cpu = pthread_cpu_number_np(&cpu) == 0;
+  r->cpu_id_start = have_cpu ? (uint32_t)cpu : 0;
+  r->cpu_id = have_cpu ? (uint32_t)cpu : 0;
   r->rseq_cs = 0;
   r->flags = 0;
   r->node_id = 0;
@@ -10231,6 +10301,7 @@ typedef struct eom_uring {
   int reg_files[64];
   unsigned n_files;
   int eventfd;
+  int notif_after; /* SEND_ZC: CQE de notificacao apos o principal */
   struct {
     uint64_t addr;
     uint32_t len, bid;
@@ -10239,6 +10310,7 @@ typedef struct eom_uring {
   uint32_t last_cqe_flags;
   int poll_running, poll_cancel;
   uint64_t poll_udata;
+  uint32_t poll_events;
   int timeout_running, timeout_cancel;
   uint64_t timeout_udata, timeout_deadline;
 } eom_uring_t;
@@ -10502,19 +10574,24 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     return found ? 0 : -2; /* ENOENT */
   }
   case 6: { /* POLL_ADD: fatias cancelaveis; len==1 = multishot */
-    struct pollfd pf = {fd, (short)s->rw_flags, 0};
+    struct pollfd pf = {fd, 0, 0};
     int multishot = s->len == 1; /* IORING_POLL_ADD_MULTI */
     pthread_mutex_lock(&u->lock);
     u->poll_running = 1;
     u->poll_udata = s->user_data;
+    u->poll_events = s->rw_flags;
     u->poll_cancel = 0;
     pthread_mutex_unlock(&u->lock);
     int rc = 0, canceled = 0, last = 0;
     int64_t final_res = 0;
     for (;;) {
+      pthread_mutex_lock(&u->lock);
+      pf.events = (short)u->poll_events;
+      pthread_mutex_unlock(&u->lock);
       rc = poll(&pf, 1, 10);
       pthread_mutex_lock(&u->lock);
       canceled = u->poll_cancel;
+      uint64_t cur_udata = u->poll_udata;
       pthread_mutex_unlock(&u->lock);
       if (canceled) { final_res = -125; break; }
       if (rc < 0) { final_res = -to_linux_errno(errno); break; }
@@ -10525,7 +10602,7 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
         break;
       }
       if (rv != last) {
-        uring_post_cqe_flags(u, s->user_data, rv, 2 /* IORING_CQE_F_MORE */);
+        uring_post_cqe_flags(u, cur_udata, rv, 2 /* IORING_CQE_F_MORE */);
         last = rv;
       }
       usleep(10000);
@@ -10533,8 +10610,14 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     pthread_mutex_lock(&u->lock);
     u->poll_running = 0;
     pthread_mutex_unlock(&u->lock);
-    if (!multishot) return final_res;
-    uring_post_cqe_flags(u, s->user_data, final_res, 0); /* CQE final */
+    pthread_mutex_lock(&u->lock);
+    uint64_t end_udata = u->poll_udata;
+    pthread_mutex_unlock(&u->lock);
+    if (!multishot) { /* pode ter sido trocado por POLL_UPDATE_USER_DATA */
+      uring_post_cqe_flags(u, end_udata, final_res, 0);
+      return EOM_URING_NO_CQE;
+    }
+    uring_post_cqe_flags(u, end_udata, final_res, 0); /* CQE final */
     return EOM_URING_NO_CQE;
   }
   case 20: { /* FILES_UPDATE: atualiza a tabela de arquivos fixos */
@@ -10568,12 +10651,22 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   }
   case 34: /* SHUTDOWN */
     return hook_shutdown(fd, (int)s->len);
-  case 47: /* SEND_ZC: sem zerocopy, entrega normal */
+  case 47: /* SEND_ZC: sem zerocopy, entrega normal + CQE de notificacao */
     r = send(fd, (const void *)(uintptr_t)s->addr, (size_t)s->len,
              (int)s->rw_flags);
+    if (r >= 0) {
+      u->last_cqe_flags = 2; /* IORING_CQE_F_MORE */
+      u->notif_after = 1;
+    }
     return r < 0 ? -to_linux_errno(errno) : r;
-  case 48: /* SENDMSG_ZC */
-    return hook_sendmsg(fd, (const void *)(uintptr_t)s->addr, (int)s->rw_flags);
+  case 48: { /* SENDMSG_ZC */
+    long rc = hook_sendmsg(fd, (const void *)(uintptr_t)s->addr, (int)s->rw_flags);
+    if (rc >= 0) {
+      u->last_cqe_flags = 2;
+      u->notif_after = 1;
+    }
+    return rc;
+  }
   case 46: /* URING_CMD: sem driver */
     return -95; /* EOPNOTSUPP */
   case 40: { /* MSG_RING: entrega um CQE direto no anel alvo */
@@ -10716,10 +10809,15 @@ static void *uring_worker(void *arg) {
       continue;
     }
     u->last_cqe_flags = 0;
+    u->notif_after = 0;
     int64_t res = uring_exec(u, &s);
     if (res == EOM_URING_NO_CQE) continue; /* CQE ja publicado pelo hook */
     if (res < 0 && (s.flags & 4)) chain_cancel = 1;
     uring_post_cqe2(u, &s, res, u->last_cqe_flags);
+    if (u->notif_after) { /* par MORE/NOTIF do SEND_ZC */
+      uring_post_cqe_flags(u, s.user_data, 0, 8 /* IORING_CQE_F_NOTIF */);
+      u->notif_after = 0;
+    }
   }
   uring_release(u);
   return NULL;
@@ -10874,8 +10972,14 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
         }
       } else {
         if (u->poll_running && u->poll_udata == s.addr) {
-          u->poll_cancel = 1;
-          found = 1;
+          if (s.len & (2 | 4)) { /* IORING_POLL_UPDATE_* em sqe->len */
+            if (s.len & 4) u->poll_udata = s.off;      /* novo user_data */
+            if (s.len & 2) u->poll_events = (uint32_t)s.rw_flags; /* mascara */
+            found = 1;
+          } else {
+            u->poll_cancel = 1;
+            found = 1;
+          }
         }
       }
       if (!found) {
@@ -11170,6 +11274,24 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     memcpy(b + 16, &sp, 8);
     return (long)n;
   }
+  case 0x4209: { /* PTRACE_PEEKSIGINFO: nao remove da fila */
+    if (!addr || !data) return fail(14);
+    const unsigned char *args = addr;
+    uint64_t off;
+    uint32_t flags;
+    int32_t nr;
+    memcpy(&off, args, 8);
+    memcpy(&flags, args + 8, 4);
+    memcpy(&nr, args + 12, 4);
+    if (flags || off || nr <= 0 || !g_last_sig_valid) return 0;
+    memcpy(data, g_last_siginfo, sizeof(g_last_siginfo));
+    return 1;
+  }
+  case 0x4208: /* PTRACE_LISTEN */
+  case 0x420c: /* PTRACE_SYSEMU */
+  case 0x420d: /* PTRACE_SYSEMU_SINGLESTEP */
+  case 21:     /* PTRACE_OLDSETOPTIONS */
+    return 0; /* sem parada real: no-op */
   case 0x420a: /* PTRACE_GETSIGMASK */
     if ((size_t)addr != 8 || !data) return fail(22);
     return hook_rt_sigprocmask(0, NULL, data, 8);
@@ -11177,8 +11299,12 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     if ((size_t)addr != 8 || !data) return fail(22);
     return hook_rt_sigprocmask(2, data, NULL, 8);
   case 0x4201: /* PTRACE_GETSIGINFO */
+    if (!data) return fail(14);
+    if (!g_last_sig_valid) return fail(22);
+    memcpy(data, g_last_siginfo, sizeof(g_last_siginfo));
+    return 0;
   case 0x4203: /* PTRACE_SETSIGINFO */
-    return fail(22); /* EINVAL: sem sinal de parada */
+    return fail(22); /* EINVAL: sem sinal de parada para substituir */
   default:
     return fail(1); /* EPERM */
   }
@@ -11235,13 +11361,16 @@ struct eom_bpf_insn {
   int32_t imm;
 };
 typedef struct {
+  int refs;
   uint32_t id;
   uint32_t type, key_size, value_size, max_entries;
+  uint32_t stride; /* bytes por elemento guardado (percpu: vs*ncpu) */
   unsigned qcount; /* filas/pilhas: elementos em vals[0..qcount) */
   unsigned evict;  /* LRU: proximo slot a descartar */
   unsigned char *keys, *vals, *used;
 } eom_bpf_map_t;
 typedef struct {
+  int refs;
   uint32_t id;
   uint32_t type, insn_cnt;
   struct eom_bpf_insn *insns;
@@ -11260,17 +11389,21 @@ static void bpf_close(int fd) {
   }
   if (g_bpf_maps[fd]) {
     eom_bpf_map_t *m = g_bpf_maps[fd];
-    free(m->keys);
-    free(m->vals);
-    free(m->used);
-    free(m);
     g_bpf_maps[fd] = NULL;
+    if (--m->refs <= 0) {
+      free(m->keys);
+      free(m->vals);
+      free(m->used);
+      free(m);
+    }
   }
   if (g_bpf_progs[fd]) {
     eom_bpf_prog_t *p = g_bpf_progs[fd];
-    free(p->insns);
-    free(p);
     g_bpf_progs[fd] = NULL;
+    if (--p->refs <= 0) {
+      free(p->insns);
+      free(p);
+    }
   }
 }
 static int bpf_fd_new(void) {
@@ -11300,8 +11433,48 @@ static uint64_t bpf_attr_u64(const void *a, size_t off) {
 static void bpf_attr_set_u32(void *a, size_t off, uint32_t v) {
   memcpy((char *)a + off, &v, 4);
 }
+/* LPM_TRIE: compara os primeiros plen bits de dois blocos de dados. */
+static int lpm_match(const unsigned char *a, const unsigned char *b,
+                     uint32_t plen, uint32_t bytes) {
+  uint32_t full = plen / 8, rem = plen % 8;
+  if (full > bytes) return 0;
+  if (full && memcmp(a, b, full)) return 0;
+  if (rem && full < bytes) {
+    unsigned char mask = (unsigned char)(0xff << (8 - rem));
+    if ((a[full] ^ b[full]) & mask) return 0;
+  }
+  return 1;
+}
+static int bpf_map_find_exact(eom_bpf_map_t *m, const void *key) {
+  for (unsigned i = 0; i < m->max_entries; i++)
+    if (m->used[i] && !memcmp(m->keys + (size_t)i * m->key_size, key,
+                              m->key_size))
+      return (int)i;
+  return -1;
+}
 static int bpf_map_find(eom_bpf_map_t *m, const void *key) {
-  if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 /* PROG_ARRAY */) {
+  if (m->type == 11 /* LPM_TRIE */) {
+    uint32_t lpl;
+    memcpy(&lpl, key, 4);
+    int best = -1;
+    uint32_t bestlen = 0, bytes = m->key_size - 4;
+    for (unsigned i = 0; i < m->max_entries; i++) {
+      if (!m->used[i]) continue;
+      const unsigned char *ek = m->keys + (size_t)i * m->key_size;
+      uint32_t epl;
+      memcpy(&epl, ek, 4);
+      if (epl > lpl) continue;
+      if (best >= 0 && epl <= bestlen) continue;
+      if (!lpm_match(ek + 4, (const unsigned char *)key + 4, epl, bytes))
+        continue;
+      best = (int)i;
+      bestlen = epl;
+    }
+    return best;
+  }
+  if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 /* PROG_ARRAY */ ||
+      m->type == 4 /* PERF_EVENT_ARRAY */ || m->type == 8 /* CGROUP_ARRAY */ ||
+        m->type == 6 /* PERCPU_ARRAY */) {
     uint32_t idx;
     memcpy(&idx, key, 4);
     /* Arrays sao pre-alocados: qualquer indice valido existe (valor 0). */
@@ -11320,8 +11493,9 @@ static int bpf_map_free(eom_bpf_map_t *m) {
 }
 static int bpf_map_update(eom_bpf_map_t *m, const void *key, const void *val,
                           uint64_t flags) {
-  int pos = bpf_map_find(m, key);
-  if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 /* PROG_ARRAY */) {
+  int pos = m->type == 11 ? bpf_map_find_exact(m, key) : bpf_map_find(m, key);
+  if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 /* PROG_ARRAY */ ||
+        m->type == 6 /* PERCPU_ARRAY */) {
     uint32_t idx;
     memcpy(&idx, key, 4);
     if (idx >= m->max_entries) return -2; /* ENOENT */
@@ -11342,7 +11516,7 @@ static int bpf_map_update(eom_bpf_map_t *m, const void *key, const void *val,
       m->used[pos] = 1;
     }
   }
-  memcpy(m->vals + (size_t)pos * m->value_size, val, m->value_size);
+  memcpy(m->vals + (size_t)pos * m->stride, val, m->stride);
   return 0;
 }
 
@@ -11622,7 +11796,7 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           uint64_t ret = 0;
           if (m) {
             int pos = bpf_map_find(m, (void *)(uintptr_t)reg[2]);
-            if (pos >= 0) ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->value_size);
+            if (pos >= 0) ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->stride);
           }
           reg[0] = ret;
           break;
@@ -11770,7 +11944,7 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           if (!m || !val) { reg[0] = (uint64_t)(int64_t)-9; break; }
           if (m->type != 22 && m->type != 23) { reg[0] = (uint64_t)(int64_t)-22; break; }
           if (m->qcount >= m->max_entries) { reg[0] = (uint64_t)(int64_t)-7; break; }
-          memcpy(m->vals + (size_t)m->qcount * m->value_size, val, m->value_size);
+          memcpy(m->vals + (size_t)m->qcount * m->stride, val, m->stride);
           m->qcount++;
           reg[0] = 0;
           break;
@@ -11783,14 +11957,28 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           if (m->type != 22 && m->type != 23) { reg[0] = (uint64_t)(int64_t)-22; break; }
           if (!m->qcount) { reg[0] = (uint64_t)(int64_t)-2; break; }
           unsigned qi = m->type == 22 ? 0 : m->qcount - 1;
-          memcpy(val, m->vals + (size_t)qi * m->value_size, m->value_size);
+          memcpy(val, m->vals + (size_t)qi * m->stride, m->stride);
           if (in.imm == 88) { /* pop remove */
             if (m->type == 22)
-              memmove(m->vals, m->vals + m->value_size,
-                      (size_t)(m->qcount - 1) * m->value_size);
+              memmove(m->vals, m->vals + m->stride,
+                      (size_t)(m->qcount - 1) * m->stride);
             m->qcount--;
           }
           reg[0] = 0;
+          break;
+        }
+        case 195: { /* map_lookup_percpu_elem(map, key, cpu) */
+          eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
+          uint32_t cpu = (uint32_t)reg[3];
+          uint64_t ret = 0;
+          if (m) {
+            int pos = bpf_map_find(m, (void *)(uintptr_t)reg[2]);
+            uint32_t per = (m->value_size + 7u) & ~7u;
+            if (pos >= 0 && per && cpu < m->stride / per)
+              ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->stride +
+                                         (size_t)cpu * per);
+          }
+          reg[0] = ret;
           break;
         }
         case 109: /* send_signal */
@@ -11890,6 +12078,9 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     uint32_t vs = bpf_attr_u32(attr, 8), me = bpf_attr_u32(attr, 12);
     if (type != EOM_BPF_MAP_HASH && type != EOM_BPF_MAP_ARRAY &&
         type != 3 /* PROG_ARRAY */ && type != 9 /* LRU_HASH */ &&
+        type != 5 /* PERCPU_HASH */ && type != 6 /* PERCPU_ARRAY */ &&
+        type != 11 /* LPM_TRIE */ && type != 4 /* PERF_EVENT_ARRAY */ &&
+        type != 8 /* CGROUP_ARRAY */ &&
         type != 22 /* QUEUE */ && type != 23 /* STACK */)
       return fail(22);
     if (type == 22 || type == 23) {
@@ -11899,10 +12090,20 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     }
     eom_bpf_map_t *m = calloc(1, sizeof(*m));
     if (!m) return fail(12);
+    m->refs = 1;
     m->id = g_bpf_next_id++;
     m->type = type;
     m->key_size = ks;
     m->value_size = vs;
+    if (type == 5 || type == 6) { /* percpu: valor arredondado por CPU */
+      int ncpu = 1;
+      size_t ncl = sizeof(ncpu);
+      if (sysctlbyname("hw.ncpu", &ncpu, &ncl, NULL, 0) || ncpu < 1) ncpu = 1;
+      if (ncpu > 128) ncpu = 128;
+      m->stride = ((vs + 7u) & ~7u) * (uint32_t)ncpu;
+    } else {
+      m->stride = vs;
+    }
     m->max_entries = me;
     m->keys = calloc(me, ks);
     m->vals = calloc(me, vs);
@@ -11935,13 +12136,13 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (m->type == 22 || m->type == 23) { /* peek sem remover */
       if (!m->qcount) return fail(2);
       unsigned idx = m->type == 22 ? 0 : m->qcount - 1;
-      memcpy(val, m->vals + (size_t)idx * m->value_size, m->value_size);
+      memcpy(val, m->vals + (size_t)idx * m->stride, m->stride);
       return 0;
     }
     if (!key) return fail(14);
     int pos = bpf_map_find(m, key);
     if (pos < 0) return fail(2); /* ENOENT */
-    memcpy(val, m->vals + (size_t)pos * m->value_size, m->value_size);
+    memcpy(val, m->vals + (size_t)pos * m->stride, m->stride);
     return 0;
   }
   case 2: { /* BPF_MAP_UPDATE_ELEM */
@@ -11954,7 +12155,7 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (!val) return fail(14);
     if (m->type == 22 || m->type == 23) { /* push */
       if (m->qcount >= m->max_entries) return fail(7); /* E2BIG */
-      memcpy(m->vals + (size_t)m->qcount * m->value_size, val, m->value_size);
+      memcpy(m->vals + (size_t)m->qcount * m->stride, val, m->stride);
       m->qcount++;
       return 0;
     }
@@ -11970,13 +12171,13 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (m->type == 22 || m->type == 23) { /* pop */
       if (!m->qcount) return fail(2);
       if (m->type == 22)
-        memmove(m->vals, m->vals + m->value_size,
-                (size_t)(m->qcount - 1) * m->value_size);
+        memmove(m->vals, m->vals + m->stride,
+                (size_t)(m->qcount - 1) * m->stride);
       m->qcount--;
       return 0;
     }
     if (!key) return fail(14);
-    int pos = bpf_map_find(m, key);
+    int pos = m->type == 11 ? bpf_map_find_exact(m, key) : bpf_map_find(m, key);
     if (pos < 0) return fail(2);
     m->used[pos] = 0;
     return 0;
@@ -11990,13 +12191,15 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (m->type == 22 || m->type == 23) return fail(22);
     unsigned start = 0;
     if (key) {
-      int pos = bpf_map_find(m, key);
+      int pos = m->type == 11 ? bpf_map_find_exact(m, key) : bpf_map_find(m, key);
       if (pos < 0) return fail(2);
       start = (unsigned)pos + 1;
     }
     for (unsigned i = start; i < m->max_entries; i++)
-      if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->used[i]) {
-        if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3) {
+      if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
+          m->type == 4 || m->type == 8 || m->used[i]) {
+        if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
+          m->type == 4 || m->type == 8) {
           uint32_t idx = i; /* em arrays a chave e o proprio indice */
           memcpy(next, &idx, sizeof(idx));
         } else {
@@ -12015,6 +12218,7 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
       return fail(22);
     eom_bpf_prog_t *p = calloc(1, sizeof(*p));
     if (!p) return fail(12);
+    p->refs = 1;
     p->id = g_bpf_next_id++;
     p->type = type;
     p->insn_cnt = cnt;
@@ -12042,24 +12246,126 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (m->type == 22 || m->type == 23) { /* fila/pilha */
       if (!m->qcount) return fail(2);
       unsigned idx = m->type == 22 ? 0 : m->qcount - 1;
-      memcpy(val, m->vals + (size_t)idx * m->value_size, m->value_size);
+      memcpy(val, m->vals + (size_t)idx * m->stride, m->stride);
       if (m->type == 22)
-        memmove(m->vals, m->vals + m->value_size,
-                (size_t)(m->qcount - 1) * m->value_size);
+        memmove(m->vals, m->vals + m->stride,
+                (size_t)(m->qcount - 1) * m->stride);
       m->qcount--;
       return 0;
     }
-    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3) return fail(22);
+    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
+          m->type == 4 || m->type == 8) return fail(22);
     void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
     if (!key) return fail(14);
     int pos = bpf_map_find(m, key);
     if (pos < 0) return fail(2);
-    memcpy(val, m->vals + (size_t)pos * m->value_size, m->value_size);
+    memcpy(val, m->vals + (size_t)pos * m->stride, m->stride);
     m->used[pos] = 0;
     return 0;
   }
   case 23: /* BPF_MAP_FREEZE */
     return 0;
+  case 24: case 25: case 26: case 27: { /* batches de mapa */
+    int fd = (int)bpf_attr_u32(attr, 36);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    eom_bpf_map_t *m = g_bpf_maps[fd];
+    if (m->type == 22 || m->type == 23) return fail(22);
+    uint64_t in_batch = bpf_attr_u64(attr, 0);
+    void *out_batch = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
+    void *keys = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
+    void *values = (void *)(uintptr_t)bpf_attr_u64(attr, 24);
+    uint32_t count = bpf_attr_u32(attr, 32);
+    uint64_t elem_flags = bpf_attr_u64(attr, 40);
+    if (!keys || !count || ((cmd == 24 || cmd == 26) && !values))
+      return fail(22);
+    if (cmd == 24 || cmd == 25) { /* LOOKUP[_AND_DELETE]_BATCH */
+      uint32_t start = 0, idx, done = 0;
+      if (in_batch) {
+        uint64_t v = 0;
+        memcpy(&v, (void *)(uintptr_t)in_batch, 8);
+        start = (uint32_t)v;
+      }
+      idx = start;
+      while (idx < m->max_entries && done < count) {
+        int exists = (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
+          m->type == 4 || m->type == 8)
+                         ? 1
+                         : m->used[idx];
+        if (exists) {
+          if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
+          m->type == 4 || m->type == 8) {
+            uint32_t kk = idx;
+            memcpy((char *)keys + (size_t)done * m->key_size, &kk, 4);
+          } else {
+            memcpy((char *)keys + (size_t)done * m->key_size,
+                   m->keys + (size_t)idx * m->key_size, m->key_size);
+          }
+          memcpy((char *)values + (size_t)done * m->stride,
+                 m->vals + (size_t)idx * m->stride, m->stride);
+          if (cmd == 25) m->used[idx] = 0;
+          done++;
+        }
+        idx++;
+      }
+      if (out_batch) {
+        uint64_t ob = idx;
+        memcpy(out_batch, &ob, 8);
+      }
+      return (long)done;
+    }
+    if (cmd == 26) { /* UPDATE_BATCH */
+      for (uint32_t i = 0; i < count; i++) {
+        int rc = bpf_map_update(m, (char *)keys + (size_t)i * m->key_size,
+                                (char *)values + (size_t)i * m->stride,
+                                elem_flags);
+        if (rc < 0) return (long)i;
+      }
+      return (long)count;
+    }
+    /* DELETE_BATCH */
+    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
+          m->type == 4 || m->type == 8) return fail(22);
+    for (uint32_t i = 0; i < count; i++) {
+      int pos = bpf_map_find(m, (char *)keys + (size_t)i * m->key_size);
+      if (pos >= 0) m->used[pos] = 0;
+    }
+    return (long)count;
+  }
+  case 12: case 13: { /* PROG/MAP_GET_NEXT_ID */
+    uint32_t start = bpf_attr_u32(attr, 0), best = 0;
+    for (int i = 0; i < EOM_BPF_MAX; i++) {
+      uint32_t id = 0;
+      if (cmd == 12 && g_bpf_progs[i]) id = g_bpf_progs[i]->id;
+      else if (cmd == 13 && g_bpf_maps[i]) id = g_bpf_maps[i]->id;
+      if (id > start && (!best || id < best)) best = id;
+    }
+    if (!best) return fail(2); /* ENOENT */
+    bpf_attr_set_u32(attr, 4, best);
+    return 0;
+  }
+  case 14: case 15: { /* PROG/MAP_GET_FD_BY_ID */
+    uint32_t id = bpf_attr_u32(attr, 0);
+    for (int i = 0; i < EOM_BPF_MAX; i++) {
+      int match = cmd == 14 ? (g_bpf_progs[i] && g_bpf_progs[i]->id == id)
+                            : (g_bpf_maps[i] && g_bpf_maps[i]->id == id);
+      if (!match) continue;
+      int nfd = fcntl(i, F_DUPFD_CLOEXEC, 0);
+      if (nfd < 0) return RET(-1);
+      if (nfd >= EOM_BPF_MAX) {
+        close(nfd);
+        return fail(24);
+      }
+      if (cmd == 14) {
+        g_bpf_progs[nfd] = g_bpf_progs[i];
+        g_bpf_progs[i]->refs++;
+      } else {
+        g_bpf_maps[nfd] = g_bpf_maps[i];
+        g_bpf_maps[i]->refs++;
+      }
+      return nfd;
+    }
+    return fail(2);
+  }
   case 16: { /* BPF_OBJ_GET_INFO_BY_FD */
     int fd = (int)bpf_attr_u32(attr, 0);
     uint32_t ilen = bpf_attr_u32(attr, 4);

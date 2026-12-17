@@ -1140,7 +1140,7 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
   case 468: /* file_getattr */ return hook_syscall_enosys();
   case 469: /* file_setattr */ return hook_syscall_enosys();
   case 470: /* listns */ return hook_syscall_enosys();
-  case 471: /* rseq_slice_yield */ return hook_syscall_enosys();
+  case 471: return hook_noop();
   case 472: /* fchroot */ return hook_syscall_enosys();
   default:
     if (elfonmac_verbose)
@@ -1852,3 +1852,6 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   n_exec_ranges = nrange;
   memcpy(exec_ranges, saved, (size_t)nrange * sizeof(exec_ranges[0]));
 }
+
+/* Sem estado JIT por imagem a resetar nesta metade. */
+void arch_reset_jit_region(void) {}
