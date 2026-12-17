@@ -8,7 +8,7 @@ A árvore é dividida entre a biblioteca de emulação e a entrada do executáve
 | --- | --- |
 | `bin/` | Entrada do executável (`main.c` só encaminha para a API pública `eom_main`) |
 | `lib/` | Todo o resto, compilado como `ElfOnMacCore` |
-| `lib/core/` | Loader ELF, linkagem dinâmica, relocações, stack, JIT, trampolins e reescrita ASM (`../engine/arch/native/arm64`, `../engine/arch/native/amd64`) |
+| `lib/core/` | Loader ELF, linkagem dinâmica, relocações, stack, JIT, trampolins e reescrita ASM (`../engine/native/arm64`, `../engine/native/amd64`) |
 | `lib/bind/` | Pontes ABI de bibliotecas Linux, libc substituta, shims X11/GL e gráficos do host |
 | `lib/syscall/` | Tradução compartilhada de syscalls Linux para Darwin |
 | `lib/fs/` | Filesystem virtual, resolução de caminhos e flags de descritores |
