@@ -662,7 +662,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     }
     const char *names;
     if (!strcmp(p, "/proc/self"))
-      names = "cmdline\nenviron\nstatus\nstat\nmaps\nexe\nfd\n";
+      names = "cmdline\nenviron\nstatus\nstat\nmaps\nexe\nfd\nio\n";
     else if (!strcmp(p, "/proc/sys"))
       names = "kernel\n";
     else if (!strcmp(p, "/proc/sys/kernel"))
@@ -837,8 +837,15 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     return 0;
   }
   if (!strcmp(p, "/proc/cmdline")) {
-    *out = strdup("");
-    *len = 0;
+    /* Linha de boot sintetica coerente com /proc/mounts (root emulado em
+     * /dev/root). Sem ela, init scripts e fastfetch nao tem o que ler. */
+    struct statfs root_st;
+    const char *type = "apfs";
+    if (g_chroot_dir && *g_chroot_dir && statfs(g_chroot_dir, &root_st) == 0 &&
+        root_st.f_fstypename[0])
+      type = root_st.f_fstypename;
+    *out = xasprintf("root=/dev/root rw rootfstype=%s\n", type);
+    *len = strlen(*out);
     return 0;
   }
   if (!strcmp(p, "/proc/self/status")) {
@@ -1341,6 +1348,36 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           return 0;
         }
         if (!strcmp(what, "cmdline")) {
+          if (pid == getpid() && g_argc > 0) {
+            size_t total = 0;
+            for (int i = 0; i < g_argc; i++)
+              total += strlen(g_argv[i]) + 1;
+            *out = calloc(1, total ? total : 1);
+            if (!*out)
+              return -1;
+            size_t k = 0;
+            for (int i = 0; i < g_argc; i++) {
+              size_t l = strlen(g_argv[i]) + 1;
+              memcpy(*out + k, g_argv[i], l);
+              k += l;
+            }
+            *len = k;
+            return 0;
+          }
+          if (g_chroot_dir && *g_chroot_dir && pid == 1) {
+            *out = strdup("init");
+            *len = 5; /* "init\0" */
+            return 0;
+          }
+          size_t alen = host_proc_argv(pid, buf, sizeof(buf));
+          if (alen) {
+            *out = malloc(alen);
+            if (!*out)
+              return -1;
+            memcpy(*out, buf, alen);
+            *len = alen;
+            return 0;
+          }
           size_t n = strlen(name);
           *out = malloc(n + 1);
           if (!*out)
@@ -1348,6 +1385,29 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           memcpy(*out, name, n);
           (*out)[n] = '\0'; /* Linux cmdline is a NUL-separated byte stream. */
           *len = n + 1;
+          return 0;
+        }
+        if (!strcmp(what, "io")) {
+          /* btop/iotop leem read_bytes/write_bytes daqui. */
+          uint64_t rb = 0, wb = 0, lw = 0;
+          if (!(g_chroot_dir && *g_chroot_dir && pid == 1)) {
+            struct rusage_info_v4 ri;
+            memset(&ri, 0, sizeof(ri));
+            if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+              rb = ri.ri_diskio_bytesread;
+              wb = ri.ri_diskio_byteswritten;
+              lw = ri.ri_logical_writes;
+            }
+          }
+          snprintf(buf, sizeof(buf),
+                   "rchar: %llu\nwchar: %llu\nsyscr: 0\nsyscw: %llu\n"
+                   "read_bytes: %llu\nwrite_bytes: %llu\n"
+                   "cancelled_write_bytes: 0\n",
+                   (unsigned long long)rb, (unsigned long long)wb,
+                   (unsigned long long)lw, (unsigned long long)rb,
+                   (unsigned long long)wb);
+          *out = strdup(buf);
+          *len = strlen(*out);
           return 0;
         }
         if (!strcmp(what, "comm")) {

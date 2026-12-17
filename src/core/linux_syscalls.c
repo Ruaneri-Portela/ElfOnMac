@@ -624,7 +624,7 @@ static void proc_ensure_pid_dir(int pid) {
   snprintf(sub, sizeof(sub), "%s/fd", dir);
   mkdir(sub, 0755);
   static const char *files[] = {"stat",     "status", "cmdline", "comm",
-                                "environ",  "maps",   "statm",   "stat"};
+                                "environ",  "maps",   "statm",   "io"};
   for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
     char fp[600];
     snprintf(fp, sizeof(fp), "%s/%s", dir, files[i]);
@@ -683,6 +683,8 @@ static void proc_ensure_pid_dir(int pid) {
   }
 }
 
+static void proc_update_self_links(void);
+
 static void proc_ensure_pids(void) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
   size_t n = 0;
@@ -729,7 +731,11 @@ static void proc_ensure_pids(void) {
   }
   free(k);
   proc_ensure_pid_dir(getpid());
-  /* self -> pid real; thread-self -> pid/task/pid */
+  proc_update_self_links();
+}
+
+/* self -> pid real; thread-self -> pid/task/pid */
+static void proc_update_self_links(void) {
   char lp[600], tgt[64];
   snprintf(lp, sizeof(lp), "%s/self", g_proc_root);
   unlink(lp);
@@ -760,9 +766,10 @@ static void proc_refresh(const char *guest_path) {
   const char *rest = pathbuf + 6;
   int pid = 0;
   if (!strcmp(rest, "self") || !strncmp(rest, "self/", 5) ||
-      !strcmp(rest, "thread-self") || !strncmp(rest, "thread-self/", 12))
+      !strcmp(rest, "thread-self") || !strncmp(rest, "thread-self/", 12)) {
     pid = getpid();
-  else if (isdigit((unsigned char)rest[0]))
+    proc_update_self_links();
+  } else if (isdigit((unsigned char)rest[0]))
     pid = atoi(rest);
   if (pid > 0 && (!(g_chroot_dir && *g_chroot_dir) || pid == 1 ||
                   eom_guest_pid_visible(pid)))
@@ -1277,6 +1284,25 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
       fprintf(stderr,"[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d anon=%d\n",
               reg,(unsigned long long)rlo,(unsigned long long)rhi,rprot,rshared,ranon);
       if (fr && (op & 0x7f) == 0) {
+        fprintf(stderr, "[DBG]   uaddr slots:");
+        for (int k = 0; k < 0x480 / 8; k++)
+          if (fr[k] == (uint64_t)(uintptr_t)uaddr)
+            fprintf(stderr, " %#x", k * 8);
+        fprintf(stderr, "\n");
+        for (int k = 0; k < 0x480 / 8; k++) {
+          uintptr_t v = fr[k];
+          uintptr_t rlo = 0, rhi = 0;
+          int rprot = 0, rsh = 0, ran = 0;
+          if (v < 0x10000 ||
+              !eom_vm_query((void *)v, &rlo, &rhi, &rprot, &rsh, &ran) ||
+              !(rprot & 1) || v + 8 >= rhi)
+            continue;
+          uint64_t w = 0;
+          memcpy(&w, (void *)(v + 8), 8);
+          if (w == (uint64_t)(uintptr_t)uaddr)
+            fprintf(stderr, "[DBG]   self candidate slot %#x = %#llx\n",
+                    k * 8, (unsigned long long)v);
+        }
         uint64_t x22 = fr[432 / 8], x23 = fr[440 / 8];
         g_sem_field_addr = (uintptr_t)x22 + 8;
         fprintf(stderr, "[DBG]   caller x22=%#llx field[+8]=%#llx x23=%#llx\n",
@@ -2557,10 +2583,16 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
       if (bits & (1U << (s - 1))) sigaddset(&ms, s);
     /* SIGTRAP pertence ao JIT (int3). Se o convidado o bloqueasse, o trap
      * ficaria pendente e a execucao seguiria no meio da instrucao
-     * patcheada; mantemos sempre desbloqueado. */
-    if (how == SIG_BLOCK || how == SIG_SETMASK)
+     * patcheada; mantemos sempre desbloqueado. how: 0=BLOCK 2=SETMASK
+     * na ABI Linux. */
+    if (how == 0 || how == 2)
       sigdelset(&ms, SIGTRAP);
   }
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[SIGMASK] how=%d set=%#llx trap_in=%d trap_after=%d\n",
+            how, set ? (unsigned long long)*set : 0,
+            set ? (int)((*set >> (5 - 1)) & 1) : -1,
+            set ? sigismember(&ms, SIGTRAP) : -1);
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
   if (getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] sigprocmask how=%d set=%#llx -> %d\n", how,

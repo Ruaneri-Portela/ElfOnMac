@@ -501,6 +501,23 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                   (unsigned long long)ra, (unsigned long long)(ra + rsz),
                   ri.protection, ri.max_protection, rpath[0] ? " file=" : "",
                   rpath);
+          {
+            vm_region_extended_info_data_t xi;
+            mach_msg_type_number_t xic = VM_REGION_EXTENDED_INFO_COUNT;
+            mach_vm_address_t xa = ra;
+            mach_vm_size_t xsz = 0;
+            mach_port_t xobj = MACH_PORT_NULL;
+            if (mach_vm_region(mach_task_self(), &xa, &xsz,
+                               VM_REGION_EXTENDED_INFO,
+                               (vm_region_info_t)&xi, &xic,
+                               &xobj) == KERN_SUCCESS) {
+              fprintf(stderr,
+                      "[CRASH]   tag=%d share=%d resident=%d dirty=%d\n",
+                      xi.user_tag, xi.share_mode, xi.pages_resident,
+                      xi.pages_dirtied);
+              mach_port_deallocate(mach_task_self(), xobj);
+            }
+          }
           mach_port_deallocate(mach_task_self(), robj);
         } else {
           fprintf(stderr, "[CRASH] %s %#llx: sem regiao\n", labels[pi],
