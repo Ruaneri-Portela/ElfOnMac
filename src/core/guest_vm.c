@@ -226,7 +226,7 @@ size_t eom_vm_find_word(uint64_t needle,uintptr_t *out,size_t max,size_t budget)
   pthread_mutex_lock(&lock);
   for(size_t i=0;i<count&&n<max&&scanned<budget;i++){
     region *r=&regions[i];
-    if(!r->anonymous||!(r->prot&PROT_READ))continue;
+    if(!(r->prot&PROT_READ))continue;
     for(uintptr_t a=r->lo;a+8<=r->hi&&n<max&&scanned<budget;a+=4096){
       size_t chunk=r->hi-a<4096?r->hi-a:4096;
       unsigned char buf[4096];

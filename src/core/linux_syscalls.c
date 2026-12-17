@@ -1294,6 +1294,11 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
 /* Field address recorded from a futex call site (diagnostic): lets the
  * bridge phases report when the TopicMonitor sem_t pointer changes. */
 static uintptr_t g_sem_field_addr;
+/* Guard page for the sem_t pointer field (diagnostic): while the bridged
+ * handler runs, the page is read-only; a writer faults and the bridge
+ * reports its PC before unprotecting. */
+static uintptr_t g_guard_page;
+static volatile int g_guard_active;
 long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (elf_debug()) {
@@ -2125,6 +2130,24 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
 #endif
   }
   if (bridge_depth < 8) bridge_uctx[bridge_depth] = (uintptr_t)uctx;
+  if (g_guard_active && info &&
+      (uintptr_t)info->si_addr >= g_guard_page &&
+      (uintptr_t)info->si_addr < g_guard_page + 0x8000) {
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    ucontext_t *guc = (ucontext_t *)uctx;
+    uintptr_t gpc = guc ? (uintptr_t)guc->uc_mcontext->__ss.__pc : 0;
+    uintptr_t goff = 0;
+    const char *gmod = gpc ? eom_module_name(gpc, &goff) : NULL;
+    fprintf(stderr,
+            "[GUARD] writer pc=%#llx at=%s+%#llx far=%#llx off_page=%#llx\n",
+            (unsigned long long)gpc, gmod ? gmod : "?",
+            (unsigned long long)goff,
+            (unsigned long long)(uintptr_t)info->si_addr,
+            (unsigned long long)((uintptr_t)info->si_addr - g_guard_page));
+    mprotect((void *)g_guard_page, 2 * pg, PROT_READ | PROT_WRITE);
+    g_guard_active = 0;
+    return;
+  }
   bridge_depth++;
   /* A corrupt signal frame cannot be interpreted as a ucontext: bail out
    * instead of faulting again inside the bridge. */
@@ -2472,6 +2495,11 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     /* Like the Linux kernel: a handler ran on this thread, so an
      * interrupted futex wait reports EINTR instead of staying blocked. */
     eom_futex_interrupt();
+    if (g_guard_active) {
+      size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+      mprotect((void *)g_guard_page, 2 * pg, PROT_READ | PROT_WRITE);
+      g_guard_active = 0;
+    }
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
     /* Prefer resuming the private context over returning to the sigtramp:
      * the kernel may have rewritten the frame during the handler. */

@@ -3090,6 +3090,15 @@ int main(int argc, const char **argv) {
     pthread_jit_write_protect_np(0);
   void *entry = has_interp ? (void *)interp_entry
                            : (void *)((uint8_t *)base + (eh.e_entry - lo));
+  /* Diagnostic: keep the sem_t pointer field page read-only for the whole
+   * guest lifetime, so the first write (wherever it happens) faults. */
+  if (getenv("EOM_GUARD_SEM_ADDR")) {
+    uintptr_t a = (uintptr_t)strtoull(getenv("EOM_GUARD_SEM_ADDR"), NULL, 0);
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (a && mprotect((void *)(a & ~(uintptr_t)(pg - 1)), 2 * pg,
+                      PROT_READ) == 0)
+      fprintf(stderr, "[GUARD] armed at %#llx\n", (unsigned long long)a);
+  }
   title_apply(guest_title);
   arch_enter(entry, guest_argc, guest_argv);
   return 0;  arch_enter(entry, guest_argc, guest_argv);
