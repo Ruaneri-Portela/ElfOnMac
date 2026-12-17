@@ -715,13 +715,22 @@ void eom_auto_instruction_lists(const char *path, uint64_t vmin,
   if (!err) err = posix_spawn_file_actions_addclose(&actions, fds[1]);
   if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
                                                   "/dev/null", O_WRONLY, 0);
-  pid_t pid;
-  char *const args[] = {"x86_64-linux-objdump", "-d", "--", (char *)path, NULL};
+  pid_t pid = 0;
+  /* Prefer the Linux binutils objdump; fall back to the LLVM one that
+   * ships with the Xcode toolchain (same AT&T syntax the parser expects). */
+  char *const v0[] = {"x86_64-linux-objdump", "-d", "--", (char *)path, NULL};
+  char *const v1[] = {"llvm-objdump", "-d", (char *)path, NULL};
+  char *const v2[] = {"objdump", "-d", (char *)path, NULL};
+  char *const v3[] = {"xcrun", "llvm-objdump", "-d", (char *)path, NULL};
+  char *const *variants[] = {v0, v1, v2, v3};
   extern char **environ;
-  if (!err) err = posix_spawnp(&pid, args[0], &actions, NULL, args, environ);
+  for (size_t vi = 0; !err && vi < sizeof(variants) / sizeof(variants[0]); vi++)
+    if (posix_spawnp(&pid, variants[vi][0], &actions, NULL, variants[vi],
+                     environ) != 0)
+      pid = 0;
   posix_spawn_file_actions_destroy(&actions);
   close(fds[1]);
-  if (err) {
+  if (!pid) {
     close(fds[0]);
     return;
   }

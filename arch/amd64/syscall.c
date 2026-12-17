@@ -1096,7 +1096,7 @@ static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
   cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
   size_t pos = (size_t)(site - (uint64_t)seg) + 2;
   size_t consumed = 0;
-  int safe = 1, ret_seen = 0;
+  int safe = 1;
   if (pos >= size) {
     cs_close(&h);
     return 0;
@@ -1109,19 +1109,9 @@ static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
       safe = 0;
       break;
     }
-    /* A `ret' in the tail is fine: the trampoline runs the copied tail on
-     * the guest stack, so it returns exactly like the original code. The
-     * remaining overwritten bytes are unreachable (has_incoming_branch
-     * already rejects branches into the patched window). */
-    if (cs_insn_group(h, &ins[0], CS_GRP_RET)) {
-      pos += ins[0].size;
-      consumed += ins[0].size;
-      cs_free(ins, c);
-      ret_seen = 1;
-      break;
-    }
     if (cs_insn_group(h, &ins[0], CS_GRP_JUMP) ||
-        cs_insn_group(h, &ins[0], CS_GRP_CALL))
+        cs_insn_group(h, &ins[0], CS_GRP_CALL) ||
+        cs_insn_group(h, &ins[0], CS_GRP_RET))
       safe = 0;
     cs_x86 *x = &ins[0].detail->x86;
     for (int i = 0; i < x->op_count; i++)
@@ -1133,10 +1123,11 @@ static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
     cs_free(ins, c);
   }
   cs_close(&h);
-  if (!safe || (!ret_seen && consumed != 3))
+  /* exigimos exatamente 3 bytes: o E9 tem 5 bytes e o ret e site+5 */
+  if (!safe || consumed != 3)
     return 0;
   *tail_len = consumed;
-  *ret_addr = (uint64_t)(site + 2 + consumed);
+  *ret_addr = (uint64_t)(site + 5);
   return 1;
 }
 
@@ -1254,7 +1245,67 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         cs_free(ins, 1);
     }
 
-    /* 3) TLS (%fs:...): enderecos exatos do objdump (ver main.c). */
+    /* 3a) TLS (%fs:...): varredura linear da faixa executavel. */
+    {
+      cs_insn *sins = cs_malloc(h);
+      if (sins) {
+        uint8_t *p = start;
+        size_t rem = rsize;
+        uint64_t a = vaddr;
+        while (rem) {
+          uint8_t *ip = p;
+          const uint8_t *ca = p;
+          size_t crem = rem;
+          uint64_t caddr = a;
+          if (!cs_disasm_iter(h, &ca, &crem, &caddr, sins)) {
+            p++; rem--; a++;
+            continue;
+          }
+          p = (uint8_t *)ca;
+          rem = crem;
+          a = caddr;
+          int fsop = -1;
+          switch (sins->id) {
+          case X86_INS_MOV: fsop = 0; break;
+          case X86_INS_ADD: fsop = 1; break;
+          case X86_INS_SUB: fsop = 2; break;
+          case X86_INS_AND: fsop = 3; break;
+          case X86_INS_OR:  fsop = 4; break;
+          case X86_INS_XOR: fsop = 5; break;
+          case X86_INS_CMP: fsop = 6; break;
+          case X86_INS_TEST: fsop = 7; break;
+          default: break;
+          }
+          if (fsop < 0 || !sins->detail || !nfs || !fsout || *nfs >= fsmax)
+            continue;
+          cs_x86 *fx = &sins->detail->x86;
+          if (fx->op_count != 2 || fx->operands[0].type != X86_OP_REG ||
+              fx->operands[1].type != X86_OP_MEM)
+            continue;
+          int fr = reg_index(h, fx->operands[0].reg);
+          size_t foff = (size_t)(ip - seg);
+          if (fr < 0 || fr == 4 || sins->size < 5 ||
+              fx->operands[0].size != 8 || fx->operands[1].size != 8 ||
+              fx->operands[1].mem.segment != X86_REG_FS ||
+              fx->operands[1].mem.base != X86_REG_INVALID ||
+              fx->operands[1].mem.index != X86_REG_INVALID)
+            continue;
+          int dup = 0;
+          for (size_t d = 0; d < *nfs; d++)
+            if (fsout[d].off == foff) { dup = 1; break; }
+          if (dup)
+            continue;
+          fsout[*nfs].off = foff;
+          fsout[*nfs].len = sins->size;
+          fsout[*nfs].reg = fr;
+          fsout[*nfs].op = fsop;
+          fsout[*nfs].disp = fx->operands[1].mem.disp;
+          (*nfs)++;
+        }
+        cs_free(sins, 1);
+      }
+    }
+    /* 3b) TLS (%fs:...): enderecos exatos do objdump (ver main.c). */
     for (int i = 0; i < n_fs_addrs && nfs && fsout && *nfs < fsmax; i++) {
       uint64_t va = fs_addrs[i] + (uint64_t)img_bias;
       if (va < (uint64_t)seg || va + 16 > (uint64_t)seg + size)

@@ -1269,10 +1269,10 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
             uaddr ? *(volatile uint32_t *)uaddr : 0u, timeout,
             mod ? mod : "?", (unsigned long long)off);
     {
-      uintptr_t rlo=0,rhi=0;int rprot=0,rshared=0;
-      int reg=eom_vm_query(uaddr,&rlo,&rhi,&rprot,&rshared);
-      fprintf(stderr,"[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d\n",
-              reg,(unsigned long long)rlo,(unsigned long long)rhi,rprot,rshared);
+      uintptr_t rlo=0,rhi=0;int rprot=0,rshared=0,ranon=0;
+      int reg=eom_vm_query(uaddr,&rlo,&rhi,&rprot,&rshared,&ranon);
+      fprintf(stderr,"[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d anon=%d\n",
+              reg,(unsigned long long)rlo,(unsigned long long)rhi,rprot,rshared,ranon);
     }
     int opbase = op & 0x7f;
     if (fr && (opbase == 0 || opbase == 8 || opbase == 9)) {
@@ -2365,6 +2365,12 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     {
       eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
+      if (getenv("ELFONMAC_DEBUG")) {
+        uintptr_t hoff = 0;
+        const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
+        fprintf(stderr, "[BRIDGE] call handler=%s+%#llx flags=%#x\n",
+                hm ? hm : "?", (unsigned long long)hoff, (unsigned)s.flags);
+      }
       if (getenv("EOM_SKIP_HANDLER")) {
         /* Diagnostic: does the frame corruption need the handler at all? */
       } else if (s.flags & 0x4UL) {
@@ -2534,6 +2540,11 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
     sigemptyset(&ms);
     for (int s = 1; s <= 32; s++)
       if (bits & (1U << (s - 1))) sigaddset(&ms, s);
+    /* SIGTRAP pertence ao JIT (int3). Se o convidado o bloqueasse, o trap
+     * ficaria pendente e a execucao seguiria no meio da instrucao
+     * patcheada; mantemos sempre desbloqueado. */
+    if (how == SIG_BLOCK || how == SIG_SETMASK)
+      sigdelset(&ms, SIGTRAP);
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
   if (getenv("EOM_DEBUG_ABORT"))
@@ -2684,6 +2695,12 @@ long hook_wait4(int pid,int *status,int options,void *rusage){
   if(r<0)return RET(-1);
   if(!r)return 0; /* WNOHANG: leave output buffers unchanged */
   if(WIFEXITED(st)||WIFSIGNALED(st))eom_guest_reaped(r);
+  if (elf_debug())
+    fprintf(stderr,
+            "[DBG] wait4(pid=%d,opt=%x) -> %d st=%#x exited=%d sig=%d code=%d\n",
+            pid, options, (int)r, st, WIFEXITED(st) ? 1 : 0,
+            WIFSIGNALED(st) ? WTERMSIG(st) : 0,
+            WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   if(status)*status=eom_wait_status(st);
   if(rusage)translate_rusage(rusage,&ru);
   return r;
@@ -3602,11 +3619,20 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
   }
   struct sockaddr_storage ss;
   socklen_t sl = sizeof(ss);
+  if (elf_debug())
+    fprintf(stderr, "[DBG] recvfrom-in fd=%d len=%zu flags=%x\n", fd, len,
+            flags);
   /* Sem timeout curto: no Linux um recvfrom bloqueante so sai por dados
    * ou por sinal (EINTR). O handler do convidado roda no bridge; quando
    * isso acontece devolvemos EINTR como o kernel Linux faria. */
   int mflags = lin_to_mac_msg_flags(flags);
   int nowait = (mflags & MSG_DONTWAIT) != 0;
+  if (!nowait) {
+    /* O_NONBLOCK vem do fcntl (o c-ares faz assim), nao de MSG_DONTWAIT:
+     * nesse caso o poll nao pode esperar nem esconder o EAGAIN. */
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) nowait = 1;
+  }
   struct pollfd pfd = {fd, POLLIN, 0};
   int pr;
   for (;;) {

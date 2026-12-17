@@ -194,13 +194,14 @@ size_t eom_vm_bytes(void){
 
 /* 1 = readable shared mapping, -1 = shared but inaccessible, 0 = local. */
 /* Debug helper: describe the registered region containing addr. */
-int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared){
+int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
   uintptr_t a=(uintptr_t)addr;int r=0;
   pthread_once(&once,init_once);
   pthread_mutex_lock(&lock);
   for(size_t i=0;i<count;i++)if(a>=regions[i].lo&&a<regions[i].hi){
     if(lo)*lo=regions[i].lo;if(hi)*hi=regions[i].hi;
     if(prot)*prot=regions[i].prot;if(shared)*shared=regions[i].shared;
+    if(anon)*anon=regions[i].anonymous;
     r=1;break;
   }
   pthread_mutex_unlock(&lock);

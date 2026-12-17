@@ -85,6 +85,20 @@ int nl_close(int fd) {
 #define IFA_BROADCAST 4
 #define IFA_CACHEINFO 6
 
+#define NDA_DST 1
+#define NDA_LLADDR 2
+
+#define NUD_INCOMPLETE 0x01
+#define NUD_REACHABLE 0x02
+
+struct ndmsg {
+  uint8_t ndm_family, ndm_pad1;
+  uint16_t ndm_pad2;
+  int32_t ndm_ifindex;
+  uint16_t ndm_state;
+  uint8_t ndm_flags, ndm_type;
+};
+
 #define RTA_DST 1
 #define RTA_GATEWAY 5
 #define RTA_OIF 4
@@ -429,6 +443,77 @@ static void gen_routes(nlbuf *o, uint32_t seq, uint32_t pid) {
   free(buf);
 }
 
+static void gen_neigh(nlbuf *o, uint32_t seq, uint32_t pid, uint16_t family) {
+  int fams[2], nfam = 0;
+  if (family == 0 || family == 2) fams[nfam++] = AF_INET;
+  if (family == 0 || family == 10) fams[nfam++] = AF_INET6;
+  for (int fi = 0; fi < nfam; fi++) {
+    int fam = fams[fi];
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, fam, NET_RT_FLAGS, RTF_LLINFO};
+    size_t need = 0;
+    if (sysctl(mib, 6, NULL, &need, NULL, 0) < 0 || !need) continue;
+    char *buf = malloc(need);
+    if (!buf) continue;
+    if (sysctl(mib, 6, buf, &need, NULL, 0) < 0) { free(buf); continue; }
+    char *endbuf = buf + need;
+    for (char *p = buf; p + sizeof(struct rt_msghdr) <= endbuf;) {
+      struct rt_msghdr *rtm = (struct rt_msghdr *)p;
+      if (rtm->rtm_msglen < sizeof(*rtm) || p + rtm->rtm_msglen > endbuf)
+        break;
+      struct sockaddr *dst = NULL, *gw = NULL;
+      char *q = (char *)(rtm + 1);
+      for (int bit = 0; bit < 32; bit++) {
+        if (!(rtm->rtm_addrs & (1 << bit))) continue;
+        struct sockaddr *cur = (struct sockaddr *)q;
+        if (!cur->sa_len) break;
+        if (bit == 0) dst = cur;      /* RTAX_DST */
+        if (bit == 1) gw = cur;       /* RTAX_GATEWAY */
+        q += EOM_SA_ALIGN(cur->sa_len);
+        if (q > p + rtm->rtm_msglen) break;
+      }
+      p += rtm->rtm_msglen;
+      if (!dst || !gw || gw->sa_family != AF_LINK) continue;
+      struct sockaddr_dl *dl = (struct sockaddr_dl *)gw;
+      unsigned alen = dl->sdl_alen > 6 ? 6 : dl->sdl_alen;
+      unsigned char lla[6] = {0};
+      if (alen) memcpy(lla, LLADDR(dl), alen);
+      unsigned idx = (unsigned)rtm->rtm_index;
+      unsigned char addr[16];
+      size_t addrlen;
+      if (fam == AF_INET) {
+        addrlen = 4;
+        memcpy(addr, &((struct sockaddr_in *)dst)->sin_addr, 4);
+      } else {
+        struct sockaddr_in6 *d6 = (struct sockaddr_in6 *)dst;
+        addrlen = 16;
+        memcpy(addr, &d6->sin6_addr, 16);
+        /* O macOS embute o indice da interface nos bytes 2-3 dos
+         * enderecos link-local e costuma marcar rtm_index = lo0. */
+        unsigned scope = d6->sin6_scope_id;
+        if (!scope && addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80) {
+          scope = ((unsigned)addr[2] << 8) | addr[3];
+          addr[2] = addr[3] = 0;
+        }
+        if (scope) idx = scope;
+      }
+      char ifname[IFNAMSIZ] = {0};
+      if (!idx || !if_indextoname(idx, ifname) || !lfs_iface_allowed(ifname))
+        continue;
+      size_t at = nl_put_hdr(o, RTM_NEWNEIGH, NLM_F_MULTI, seq, pid);
+      struct ndmsg nd;
+      memset(&nd, 0, sizeof(nd));
+      nd.ndm_family = (uint8_t)(fam == AF_INET6 ? 10 : 2);
+      nd.ndm_ifindex = (int32_t)idx;
+      nd.ndm_state = alen ? NUD_REACHABLE : NUD_INCOMPLETE;
+      put_raw(o, &nd, sizeof(nd));
+      put_attr(o, NDA_DST, addr, addrlen);
+      if (alen) put_attr(o, NDA_LLADDR, lla, alen);
+      nl_finish(o, at);
+    }
+    free(buf);
+  }
+}
+
 static void gen_rules(nlbuf *o, uint32_t seq, uint32_t pid) {
   static const struct {
     uint32_t priority;
@@ -471,8 +556,10 @@ static int nl_respond(int peer, const struct nlmsghdr *h) {
     gen_routes(&o, h->nlmsg_seq, pid);
     done = 1;
   } else if (h->nlmsg_type == RTM_GETNEIGH) {
-    /* Guest neighbor cache starts empty; do not expose or mutate the host's
-     * ARP/NDP cache through this synthetic NETLINK_ROUTE socket. */
+    uint16_t family = 0;
+    if (h->nlmsg_len >= sizeof(*h) + sizeof(struct ndmsg))
+      family = ((const struct ndmsg *)(h + 1))->ndm_family;
+    gen_neigh(&o, h->nlmsg_seq, pid, family);
     done = 1;
   } else if (h->nlmsg_type == RTM_GETRULE) {
     gen_rules(&o, h->nlmsg_seq, pid);
