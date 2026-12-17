@@ -2673,7 +2673,7 @@ int main(int argc, const char **argv) {
         if (v >= vmin && v < vmax) {
           /* Packed, NUL-padded literals can numerically resemble a low
            * ET_EXEC address (for example the qword "GiB"). */
-          if ((v & 7) && !writable && !strncmp(name, ".rodata", 7)) {
+          if (!writable && !strncmp(name, ".rodata", 7)) {
             const unsigned char *bytes = (const unsigned char *)&v;
             size_t n = 0;
             while (n < sizeof(v) && bytes[n] >= 0x20 && bytes[n] <= 0x7e)
@@ -2746,11 +2746,6 @@ int main(int argc, const char **argv) {
               if (lo_i < n_ref_slots && ref_slots[lo_i] == slot_va)
                 sym_ptr = 1;
             }
-            /* Tabelas de ponteiros em .rodata (const com enderecos absolutos,
-             * ex.: static_spec_functions): o alvo e 8-alinhado, ao contrario
-             * das strings. */
-            if (!sym_ptr && !writable && (v & 7) == 0)
-              sym_ptr = 1;
             /* Legacy fallback: bias every in-image qword in .data. This can
              * corrupt integer state that merely resembles an image VA, so
              * keep it opt-in; symbol and instruction-referenced slots above
@@ -2771,6 +2766,12 @@ int main(int argc, const char **argv) {
                 if (nv >= vmin && nv < vmax) { neighbor_ptr = 1; break; }
               }
             }
+            /* Tabelas de ponteiros em .rodata (const com enderecos
+             * absolutos, ex.: static_spec_functions): o alvo e 8-alinhado,
+             * ao contrario das strings - literais empacotados ja foram
+             * filtrados acima. */
+            if (!sym_ptr && !writable && (v & 7) == 0)
+              sym_ptr = 1;
             int code_ptr = arch_is_exec_addr(v) &&
                            (writable || ((v & 3) == 0 && neighbor_ptr));
             if (!ptr_section && !sym_ptr && !data_all && !code_ptr) {
