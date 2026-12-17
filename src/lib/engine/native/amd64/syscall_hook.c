@@ -692,11 +692,11 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
                                   (void *)a4);
   case 0:  return hook_read_g((int)a0, (void *)a1, (size_t)a2); /* read */
   case 1: return hook_write_g((int)a0, (const void *)a1, (size_t)a2);
-  case 2:  return os_open(-100, a0, a1, a2);           /* open */
+  case 2:  return hook_openat(-100, (const char *)(uintptr_t)a0, (int)a1, (int)a2);           /* open */
 case 3:  return hook_close_fd((int)a0);                /* close */
-  case 4:  return os_stat(a0, a1);                     /* stat */
+  case 4:  return hook_newfstatat(-100, (const char *)(uintptr_t)a0, (struct linux_stat *)(uintptr_t)a1, 0);                     /* stat */
 case 5:  return hook_fstat((int)a0, (struct linux_stat *)(uintptr_t)a1); /* fstat */
-  case 6:  return os_fstatat(-100, a0, a1, 0x100);     /* lstat */
+  case 6:  return hook_newfstatat(-100, (const char *)(uintptr_t)a0, (struct linux_stat *)(uintptr_t)a1, 0x100);     /* lstat */
 case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
   case 9:  return (long)os_mmap(a0, a1, a2, a3, a4, a5); /* mmap */
   case 10: return hook_mprotect_g((void *)a0, (size_t)a1, (int)a2); /* mprotect */
@@ -722,7 +722,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
   case 33: return hook_dup2((int)a0, (int)a1);             /* dup2 */
   case 292: return hook_dup3((int)a0, (int)a1, (int)a2);
   case 16: return hook_ioctl((int)a0, (unsigned long)a1, (unsigned long)a2);
-  case 7: return poll((struct pollfd *)a0, (nfds_t)a1, (int)a2); /* poll */
+  case 7: return hook_poll((void *)(uintptr_t)a0, (unsigned)a1, (int)a2); /* poll */
   case 57:
     if (getenv("EOM_DEBUG_EXEC")) fprintf(stderr, "[EXECDBG] fork\n");
     return hook_fork_safe();                              /* fork */

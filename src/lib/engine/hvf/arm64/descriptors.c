@@ -45,6 +45,17 @@ static int slot(const struct hvf_descriptors *d, int after)
         if (d->host[i] < 0) return i;
     return err(EMFILE);
 }
+/* Adopt a host descriptor only on success, keeping host CLOEXEC independent. */
+int hvf_fd_adopt(struct hvf_descriptors *d, int host, int cloexec)
+{
+    if (host < 0) return err(EBADF);
+    int n = slot(d, 0);
+    if (n < 0) return -1;
+    if (eom_host_fd_flags(host, O_CLOEXEC) < 0) return -1;
+    d->host[n] = host;
+    d->cloexec[n] = cloexec != 0;
+    return n;
+}
 static int duplicate_min(struct hvf_descriptors *d, int old,
                          unsigned long long minimum, int cloexec)
 {

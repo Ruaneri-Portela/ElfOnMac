@@ -48,6 +48,12 @@ int main(void)
     assert(hvf_fd_fcntl(&d, p[1], 1, 0) == 1);
     assert(hvf_fd_close(&d, p[0]) == 0);
     assert(hvf_fd_close(&d, p[1]) == 0);
+    int adopted = open("/dev/null", O_RDONLY);
+    assert(adopted >= 0);
+    int guest = hvf_fd_adopt(&d, adopted, 1);
+    assert(guest >= 0 && hvf_fd_fcntl(&d, guest, 1, 0) == 1);
+    assert(fcntl(adopted, F_GETFD) & FD_CLOEXEC);
+    assert(hvf_fd_close(&d, guest) == 0);
     int stdout_before = fcntl(STDOUT_FILENO, F_GETFD);
     hvf_fd_destroy(&d);
     assert(fcntl(STDOUT_FILENO, F_GETFD) == stdout_before);

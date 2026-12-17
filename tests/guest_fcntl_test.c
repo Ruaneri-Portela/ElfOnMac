@@ -17,6 +17,19 @@ int main(void){
   assert(!(eom_fcntl(p[0],3,0)&0x800));
   int d=(int)eom_fcntl(p[0],1030,0);assert(d>=0);
   assert(eom_fcntl(d,1,0)&1);close(d);close(p[0]);close(p[1]);
+  /* Some hosts do not report O_DIRECTORY/O_NOFOLLOW via F_GETFL.
+   * Check the guest ABI bits whenever the host reports them. */
+  int dir=open(".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);assert(dir>=0);
+  int native=fcntl(dir,F_GETFL);assert(native>=0);
+  long guest=eom_fcntl(dir,3,0);assert(guest>=0);
+#if defined(__aarch64__) || defined(__arm64__)
+  if(native&O_DIRECTORY)assert(guest&0x4000);
+  if(native&O_NOFOLLOW)assert(guest&0x8000);
+#else
+  if(native&O_DIRECTORY)assert(guest&0x10000);
+  if(native&O_NOFOLLOW)assert(guest&0x20000);
+#endif
+  close(dir);
   char path[]="/tmp/eom-lock-XXXXXX";int fd=mkstemp(path);assert(fd>=0);unlink(path);
   eom_flock lk={.type=1,.whence=0,.start=0,.len=1};
   assert(!eom_fcntl(fd,6,(long)(uintptr_t)&lk));

@@ -2817,6 +2817,30 @@ int eom_main(int argc, const char **argv) {
              * caem na faixa de .text e seriam biasados por engano. */
             if (ptr_section && arch_is_exec_addr(v) && (v & 3))
               continue;
+            /* Descritor {nome, flags|len, handler}: o qword anterior aponta
+             * para um identificador curto e os 16 bits baixos de v sao o
+             * comprimento desse identificador. E um campo empacotado (ex.:
+             * 0x1000004 para "else"), nao um ponteiro de codigo. */
+            if (ptr_section && arch_is_exec_addr(v) && off >= 8) {
+              uint64_t prev = 0;
+              memcpy(&prev, seg + off - 8, 8);
+              /* O slot do nome pode ja ter sido biasado nesta varredura. */
+              if (prev >= vmin + (uint64_t)bias &&
+                  prev < vmax + (uint64_t)bias)
+                prev -= (uint64_t)bias;
+              if (prev >= vmin && prev + 24 <= vmax) {
+                const unsigned char *pn =
+                    (const unsigned char *)((uint8_t *)base + (prev - lo));
+                size_t pl = 0;
+                while (pl < 24 && pn[pl] &&
+                       ((pn[pl] >= 'a' && pn[pl] <= 'z') ||
+                        (pn[pl] >= 'A' && pn[pl] <= 'Z') ||
+                        (pn[pl] >= '0' && pn[pl] <= '9') || pn[pl] == '_'))
+                  pl++;
+                if (pl > 0 && pl < 24 && pn[pl] == 0 && (v & 0xffff) == pl)
+                  continue;
+              }
+            }
             /* Ponteiro exato para simbolo definido, ou valor inicial de
              * um objeto global de 8 bytes (variavel ponteiro em .data):
              * so nesses casos biasamos em secoes gravaveis genericas. */

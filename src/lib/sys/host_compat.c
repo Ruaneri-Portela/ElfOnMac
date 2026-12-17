@@ -4,8 +4,28 @@
 #include "host_compat.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/socket.h>
+
+int eom_host_fd_flags(int fd, int flags) {
+  if (flags & ~(O_CLOEXEC | O_NONBLOCK)) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (flags & O_CLOEXEC) {
+    int old = fcntl(fd, F_GETFD);
+    if (old < 0 || fcntl(fd, F_SETFD, old | FD_CLOEXEC) < 0)
+      return -1;
+  }
+  if (flags & O_NONBLOCK) {
+    int old = fcntl(fd, F_GETFL);
+    if (old < 0 || fcntl(fd, F_SETFL, old | O_NONBLOCK) < 0)
+      return -1;
+  }
+  return 0;
+}
 
 int eom_host_pipe2(int fds[2], int flags) {
   if (!fds) {
@@ -23,15 +43,9 @@ int eom_host_pipe2(int fds[2], int flags) {
    * respect to concurrent fork/exec on this fallback. */
   int p[2];
   if (pipe(p) < 0) return -1;
-  for (int i = 0; i < 2; i++) {
-    if ((flags & O_CLOEXEC) && fcntl(p[i], F_SETFD, FD_CLOEXEC) < 0)
+  for (int i = 0; i < 2; i++)
+    if (eom_host_fd_flags(p[i], flags) < 0)
       goto fail;
-    if (flags & O_NONBLOCK) {
-      int status = fcntl(p[i], F_GETFL);
-      if (status < 0 || fcntl(p[i], F_SETFL, status | O_NONBLOCK) < 0)
-        goto fail;
-    }
-  }
   fds[0] = p[0];
   fds[1] = p[1];
   return 0;
@@ -43,4 +57,83 @@ fail: {
     return -1;
   }
 #endif
+}
+
+int eom_host_msg_flags(int f) {
+  int m = 0;
+  if (f & 0x1) m |= MSG_OOB;
+  if (f & 0x2) m |= MSG_PEEK;
+  if (f & 0x4) m |= MSG_DONTROUTE;
+  if (f & 0x8) m |= MSG_CTRUNC;
+  if (f & 0x20) m |= MSG_TRUNC;
+  if (f & 0x40) m |= MSG_DONTWAIT;
+  if (f & 0x80) m |= MSG_EOR;
+  if (f & 0x100) m |= MSG_WAITALL;
+#ifdef MSG_NOSIGNAL
+  if (f & 0x4000) m |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_MORE
+  if (f & 0x8000) m |= MSG_MORE;
+#endif
+#ifdef MSG_CMSG_CLOEXEC
+  if (f & 0x40000000) m |= MSG_CMSG_CLOEXEC;
+#endif
+  return m;
+}
+
+int eom_guest_msg_flags(int f) {
+  int l = 0;
+  if (f & MSG_OOB) l |= 0x1;
+  if (f & MSG_PEEK) l |= 0x2;
+  if (f & MSG_DONTROUTE) l |= 0x4;
+  if (f & MSG_CTRUNC) l |= 0x8;
+  if (f & MSG_TRUNC) l |= 0x20;
+  if (f & MSG_DONTWAIT) l |= 0x40;
+  if (f & MSG_EOR) l |= 0x80;
+  if (f & MSG_WAITALL) l |= 0x100;
+  return l;
+}
+
+#define EOM_NS_PER_SECOND UINT64_C(1000000000)
+
+int eom_deadline_from(uint64_t now, const struct timespec *timeout,
+                      uint64_t *deadline) {
+  if (!timeout || !deadline || timeout->tv_sec < 0 ||
+      timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L) {
+    errno = EINVAL;
+    return -1;
+  }
+  uint64_t sec = (uint64_t)timeout->tv_sec;
+  uint64_t ns = (uint64_t)timeout->tv_nsec;
+  if (sec > (UINT64_MAX - ns) / EOM_NS_PER_SECOND) {
+    *deadline = UINT64_MAX;
+    return 0;
+  }
+  ns += sec * EOM_NS_PER_SECOND;
+  *deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+  return 0;
+}
+
+static int monotonic_ns(uint64_t *now) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return -1;
+  return eom_deadline_from(0, &ts, now);
+}
+
+int eom_deadline_start(const struct timespec *timeout, uint64_t *deadline) {
+  uint64_t now;
+  if (monotonic_ns(&now) < 0) return -1;
+  return eom_deadline_from(now, timeout, deadline);
+}
+
+int eom_deadline_remaining(uint64_t deadline, uint64_t *remaining) {
+  uint64_t now;
+  if (monotonic_ns(&now) < 0) return -1;
+  *remaining = deadline > now ? deadline - now : 0;
+  return 0;
+}
+
+int eom_poll_milliseconds(uint64_t ns) {
+  uint64_t ms = ns / UINT64_C(1000000) + (ns % UINT64_C(1000000) != 0);
+  return ms > INT_MAX ? INT_MAX : (int)ms;
 }
