@@ -1527,10 +1527,6 @@ int main(int argc, const char **argv) {
    * mapeados (--tmp/--tmp_path forcam um diretorio fixo). */
   int hard = eom_hard_mode();
   if (hard == EOM_HARD_MACOS) {
-    if (exec_mode) {
-      fprintf(stderr, "[-] --chroot-hard macos cannot be combined with --exec\n");
-      return 1;
-    }
     if (eom_bind_count()) {
       fprintf(stderr, "[-] --chroot-hard macos cannot be combined with --bind\n");
       return 1;
@@ -1540,15 +1536,19 @@ int main(int argc, const char **argv) {
       return 1;
     }
     /* chroot(2) nativo: depois dele o /dev do host deixa de existir, por
-     * isso preparamos device nodes reais dentro da raiz. */
-    if (eom_hard_prepare(g_chroot_dir, hard)) {
-      fprintf(stderr, "[-] chroot-hard (macos) prepare: %s\n",
-              strerror(errno));
-      return 1;
-    }
-    if (eom_hard_enter(g_chroot_dir)) {
-      fprintf(stderr, "[-] chroot-hard (macos) enter: %s\n", strerror(errno));
-      return 1;
+     * isso preparamos device nodes reais dentro da raiz. Numa reentrada
+     * em processo o chroot ja esta ativo. */
+    if (!eom_hard_entered()) {
+      if (eom_hard_prepare(g_chroot_dir, hard)) {
+        fprintf(stderr, "[-] chroot-hard (macos) prepare: %s\n",
+                strerror(errno));
+        return 1;
+      }
+      if (eom_hard_enter(g_chroot_dir)) {
+        fprintf(stderr, "[-] chroot-hard (macos) enter: %s\n",
+                strerror(errno));
+        return 1;
+      }
     }
     g_chroot_dir = "/"; /* daqui em diante a traducao e identidade */
   } else if (hard == EOM_HARD_USERLAND) {
@@ -1565,18 +1565,29 @@ int main(int argc, const char **argv) {
     }
   }
   int rooted = g_chroot_dir && *g_chroot_dir;
-  if (hard == EOM_HARD_MACOS) {
-    /* Modo macOS: nao carrega ELF; executa o binario nativo da raiz. */
+  if (hard == EOM_HARD_MACOS && !exec_mode) {
+    /* Modo macOS: binario nativo da raiz e execv direto; um ELF segue para
+     * o carregador do ElfOnMac (exec em processo para os filhos). */
     const char *cmd = (argc > 1 && argv[1]) ? argv[1] : "/bin/sh";
-    if (argc > 1)
-      execv(cmd, (char *const *)(argv + 1));
-    else {
-      char *def[] = {"/bin/sh", NULL};
-      execv(def[0], def);
+    int is_elf = 0;
+    if (argc > 1) {
+      int fd = open(cmd, O_RDONLY);
+      unsigned char magic[4] = {0};
+      int n = fd >= 0 ? (int)read(fd, magic, 4) : 0;
+      if (fd >= 0) close(fd);
+      is_elf = n == 4 && !memcmp(magic, ELFMAG, SELFMAG);
     }
-    fprintf(stderr, "[-] chroot-hard macos exec %s: %s\n", cmd,
-            strerror(errno));
-    return 1;
+    if (!is_elf) {
+      if (argc > 1)
+        execv(cmd, (char *const *)(argv + 1));
+      else {
+        char *def[] = {"/bin/sh", NULL};
+        execv(def[0], def);
+      }
+      fprintf(stderr, "[-] chroot-hard macos exec %s: %s\n", cmd,
+              strerror(errno));
+      return 1;
+    }
   }
   if ((rooted || tmp_dir || getenv("EOM_TMP_DIR")) && eom_tmp_init(tmp_dir))
     die("init /tmp");

@@ -154,7 +154,9 @@ int eom_block_allowed(const char *name) {
 
 /* ---- chroot nativo do macOS (--chroot-hard) ---------------------- */
 static int g_hard_mode = EOM_HARD_NONE;
+static int g_hard_entered;
 int eom_hard_mode(void) { return g_hard_mode; }
+int eom_hard_entered(void) { return g_hard_entered; }
 const char *eom_hard_mode_name(void) {
   switch (g_hard_mode) {
   case EOM_HARD_ONESHOT: return "one-shot";
@@ -240,9 +242,12 @@ int eom_hard_prepare(const char *root, int mode) {
 }
 
 int eom_hard_enter(const char *root) {
+  if (g_hard_entered) return 0;
   if (!root || !*root) return error(EINVAL);
   if (chroot(root)) return -1;
-  return chdir("/");
+  if (chdir("/")) return -1;
+  g_hard_entered = 1;
+  return 0;
 }
 static unsigned dev_hash(const char *s) {
   unsigned h = 2166136261u;

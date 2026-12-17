@@ -35,6 +35,7 @@ int eom_hard_mode(void);
 const char *eom_hard_mode_name(void);
 int eom_hard_prepare(const char *root, int mode);
 int eom_hard_enter(const char *root);
+int eom_hard_entered(void);
 /* fd da raiz do host aberto antes do chroot(2), usado para escapar no
  * execve e reexecutar o loader fora do chroot (modo macos). */
 int eom_hard_escape_fd(void);
