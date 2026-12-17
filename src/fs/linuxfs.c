@@ -7,6 +7,8 @@
  */
 #include "linuxfs.h"
 #include "guest_paths.h"
+#include "lfs_cursor.h"
+#include <pthread.h>
 
 #include <errno.h>
 #include <stdarg.h>
@@ -49,6 +51,13 @@ typedef struct {
 
 static vfile_t files[64];
 static int nfiles;
+static pthread_mutex_t file_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t file_once=PTHREAD_ONCE_INIT;
+static void lfs_lock(void){pthread_mutex_lock(&file_lock);}
+static void lfs_unlock(void){pthread_mutex_unlock(&file_lock);}
+static void lfs_setup(void){pthread_atfork(lfs_lock,lfs_unlock,lfs_unlock);}
+static void lfs_guard_release(int *unused){(void)unused;lfs_unlock();}
+#define LFS_GUARD pthread_once(&file_once,lfs_setup); lfs_lock(); int guard __attribute__((cleanup(lfs_guard_release),unused))=0
 
 static const char *g_elf_path = "";
 static const char **g_argv = NULL;
@@ -1078,13 +1087,14 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
 }
 
 static int is_virtual_path(const char *p) {
-  return !strncmp(p, "/proc", 5) || !strncmp(p, "/sys", 4);
+  return eom_lfs_namespace(p);
 }
 
 /* normaliza barra final: "/proc/" == "/proc" */
 static char g_cwd[256] = "/";
 
 void lfs_setcwd(const char *path) {
+  LFS_GUARD;
   if (path && path[0] == '/' && is_virtual_path(path)) {
     snprintf(g_cwd, sizeof(g_cwd), "%s", path);
     size_t n = strlen(g_cwd);
@@ -1095,7 +1105,7 @@ void lfs_setcwd(const char *path) {
 
 /* Resolve caminhos relativos usando o cwd virtual (/proc/...). */
 static const char *resolve_path(const char *p) {
-  static char buf[512];
+  static _Thread_local char buf[512];
   if (!p)
     return p;
   if (p[0] == '/' || !is_virtual_path(g_cwd))
@@ -1104,14 +1114,16 @@ static const char *resolve_path(const char *p) {
     return g_cwd;
   if (!strcmp(p, "stat") && !strncmp(g_cwd, "/proc/", 6))
     return "/proc/stat"; /* do_stats() do top quer estatisticas globais */
-  snprintf(buf, sizeof(buf), "%s/%s", g_cwd, p);
+  int n=snprintf(buf,sizeof(buf),"%s/%s",g_cwd,p);
+  if(n<0||(size_t)n>=sizeof(buf)){errno=ENAMETOOLONG;return NULL;}
   return buf;
 }
 
 static const char *normalize_path(const char *p) {
-  static char buf[256];
+  static _Thread_local char buf[256];
   if (!p)
     return p;
+  if(strlen(p)>=sizeof(buf)){errno=ENAMETOOLONG;return NULL;}
   snprintf(buf, sizeof(buf), "%s", p);
   size_t n = strlen(buf);
   while (n > 1 && buf[n - 1] == '/')
@@ -1120,6 +1132,7 @@ static const char *normalize_path(const char *p) {
 }
 
 int lfs_open(const char *path, int flags) {
+  LFS_GUARD;
   (void)flags;
   if (getenv("LFS_DEBUG"))
     fprintf(stderr, "[LFS] openat %s\n", path ? path : "(null)");
@@ -1139,9 +1152,10 @@ int lfs_open(const char *path, int flags) {
   char *data = NULL;
   size_t len = 0;
   int dir = 0;
-  if (generate(normalize_path(resolve_path(path)), &data, &len, &dir) < 0)
-    return -1;
-  strncpy(files[i].path, path, sizeof(files[i].path) - 1);
+  const char *normalized=normalize_path(path);
+  if(!normalized||generate(normalized,&data,&len,&dir)<0||!data){free(data);return -1;}
+  path=normalized;
+  snprintf(files[i].path,sizeof(files[i].path),"%s",path);
   files[i].data = data;
   files[i].len = len;
   files[i].pos = 0;
@@ -1158,23 +1172,32 @@ int lfs_generate(const char *path, char **out, size_t *len, int *is_dir) {
 static vfile_t *get_file(int fd) {
   if (fd < LFS_FD_BASE || fd >= LFS_FD_BASE + nfiles)
     return NULL;
-  return &files[fd - LFS_FD_BASE];
+  vfile_t *f=&files[fd-LFS_FD_BASE];
+  return f->data?f:NULL;
 }
 
 int lfs_fstat(int fd, linux_stat_t *st) {
-  vfile_t *f = get_file(fd);
-  if (!f || !f->data)
-    return -1;
-  return lfs_stat(f->path, st);
+  LFS_GUARD;
+  vfile_t *f=get_file(fd);
+  if(!f){errno=EBADF;return -1;}
+  if(!st){errno=EFAULT;return -1;}
+  memset(st,0,sizeof(*st));
+  st->mode=f->is_dir?S_IFDIR|0555:S_IFREG|0444;
+  st->nlink=1;st->size=(int64_t)f->len;st->blksize=4096;
+  st->blocks=f->len/512+(f->len%512!=0);
+  return 0;
 }
 
 ssize_t lfs_read(int fd, void *buf, size_t count) {
+  LFS_GUARD;
   vfile_t *f = get_file(fd);
   if (getenv("LFS_DEBUG"))
     fprintf(stderr, "[LFS] read fd=%x count=%zu f=%p data=%p\n", fd, count,
             (void *)f, f ? (void *)f->data : NULL);
-  if (!f || !f->data)
-    return -1;
+  if(!f){errno=EBADF;return -1;}
+  if(f->is_dir){errno=EISDIR;return -1;}
+  if(!buf&&count){errno=EFAULT;return -1;}
+  if(!count)return 0;
   if (f->pos >= f->len)
     return 0;
   size_t n = f->len - f->pos;
@@ -1186,28 +1209,22 @@ ssize_t lfs_read(int fd, void *buf, size_t count) {
 }
 
 off_t lfs_lseek(int fd, off_t off, int whence) {
-  vfile_t *f = get_file(fd);
-  if (!f)
-    return -1;
-  off_t base = whence == 1 ? (off_t)f->pos
-               : whence == 2 ? (off_t)f->len : 0;
-  if (base + off < 0 || base + off > (off_t)f->len)
-    return -1;
-  f->pos = (size_t)(base + off);
+  LFS_GUARD;
+  vfile_t *f=get_file(fd);
+  if(!f){errno=EBADF;return -1;}
+  if(eom_lfs_seek(&f->pos,f->len,off,whence))return -1;
   return (off_t)f->pos;
 }
-
 int lfs_close(int fd) {
-  vfile_t *f = get_file(fd);
-  if (!f)
-    return -1;
-  free(f->data);
-  f->data = NULL;
-  f->len = f->pos = 0;
-  return 0;
+  LFS_GUARD;
+  vfile_t *f=get_file(fd);
+  if(!f){errno=EBADF;return -1;}
+  free(f->data);memset(f,0,sizeof(*f));return 0;
 }
 
 int lfs_stat(const char *path, linux_stat_t *st) {
+  LFS_GUARD;
+  if(!st){errno=EFAULT;return -1;}
   if (getenv("LFS_DEBUG"))
     fprintf(stderr, "[LFS] stat %s\n", path ? path : "(null)");
   path = resolve_path(path);
@@ -1231,8 +1248,8 @@ int lfs_stat(const char *path, linux_stat_t *st) {
   char *data = NULL;
   size_t len = 0;
   int dir = 0;
-  if (generate(normalize_path(resolve_path(path)), &data, &len, &dir) < 0)
-    return -1;
+  const char *normalized=normalize_path(path);
+  if(!normalized||generate(normalized,&data,&len,&dir)<0||!data){free(data);return -1;}
   free(data);
   memset(st, 0, sizeof(*st));
   st->mode = (uint32_t)(dir ? S_IFDIR | 0555 : S_IFREG | 0444);
@@ -1279,53 +1296,25 @@ int lfs_readlink(const char *path, char *buf, size_t bufsiz) {
 }
 
 long lfs_getdents(int fd, void *buf, long count) {
-  vfile_t *f = get_file(fd);
-  if (!f || !f->is_dir || !f->data)
-    return -1;
-  uint8_t *out = buf;
-  long used = 0;
-  const char *p = f->data + f->pos;
-  while (*p && f->pos < f->len) {
-    const char *e = strchr(p, '\n');
-    size_t nl = e ? (size_t)(e - p) : strlen(p);
-    size_t reclen = (19 + nl + 1 + 7) & ~7ULL;
-    if (used + (long)reclen > count)
-      break;
-    uint64_t ino = (uint64_t)(f->pos + 1);
-    uint64_t off = (uint64_t)f->pos;
-    memset(out + used, 0, reclen);
-    memcpy(out + used, &ino, 8);
-    memcpy(out + used + 8, &off, 8);
-    uint16_t rl = (uint16_t)reclen;
-    memcpy(out + used + 16, &rl, 2);
-    int isdir = !strncmp(p, "self", nl) ||
-                (nl > 0 && p[0] >= '0' && p[0] <= '9');
-    if (!isdir) {
-      static const char *dirnames[] = {"devices", "kernel", "class", "dev",
-                                       "system", "cpu",  "cpu0",  "net",
-                                       "block",   "char", "task",  "fd"};
-      for (size_t dn = 0; dn < sizeof(dirnames) / sizeof(dirnames[0]); dn++)
-        if (strlen(dirnames[dn]) == nl && !strncmp(p, dirnames[dn], nl))
-          isdir = 1;
-    }
-    out[used + 18] = isdir ? 4 : 0; /* DT_DIR / DT_UNKNOWN */
-    memcpy(out + used + 19, p, nl);
-    if (getenv("LFS_DEBUG") && nl <= 12)
-      fprintf(stderr, "[LFS] entry '%.*s' type=%d\n", (int)nl, p,
-              out[used + 18]);
-      f->pos += nl + 1;
-    used += reclen;
-    if (!e)
-      break;
-    p = e + 1;
-  }
-  if (getenv("LFS_DEBUG")) {
-    fprintf(stderr, "[LFS] getdents count=%ld used=%ld pos=%zu len=%zu\n",
-            count, used, f->pos, f->len);
-    fprintf(stderr, "[LFS] bytes:");
-    for (long k = 0; k < 96 && k < used; k++)
-      fprintf(stderr, "%02x", ((unsigned char *)buf)[k]);
-    fprintf(stderr, "\n");
+  LFS_GUARD;
+  vfile_t *f=get_file(fd);
+  if(!f){errno=EBADF;return -1;}
+  if(!f->is_dir){errno=ENOTDIR;return -1;}
+  if(count<0){errno=EINVAL;return -1;}
+  if(!buf&&count){errno=EFAULT;return -1;}
+  long used=0;
+  while(f->pos<f->len){
+    const char *p=f->data+f->pos,*e=memchr(p,'\n',f->len-f->pos);
+    size_t n=e?(size_t)(e-p):f->len-f->pos;
+    int isdir=(n==4&&!memcmp(p,"self",4))||(n&&p[0]>='0'&&p[0]<='9');
+    static const char *dirs[]={"devices","kernel","class","dev","system","cpu","cpu0","net","block","char","task","fd"};
+    for(size_t k=0;k<sizeof(dirs)/sizeof(*dirs);k++)
+      if(strlen(dirs[k])==n&&!memcmp(p,dirs[k],n))isdir=1;
+    long rc=eom_lfs_dirent(f->data,f->len,&f->pos,
+                           buf?(unsigned char *)buf+used:NULL,(size_t)(count-used),isdir?4:0);
+    if(rc<0)return used?used:-1;
+    if(!rc)break;
+    used+=rc;
   }
   return used;
 }

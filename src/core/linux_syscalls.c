@@ -3366,7 +3366,7 @@ long hook_creat(const char *path, int mode) {
 }
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
-  if (fd >= LFS_FD_BASE) return lfs_read(fd, buf, n);
+  if (fd >= LFS_FD_BASE) return RET(lfs_read(fd, buf, n));
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
     uintptr_t tp;
@@ -3437,7 +3437,7 @@ long hook_close_fd(int fd) {
     g_eventfd_valid[fd] = 0;
   }
   if (nl_is_fd(fd)) return nl_close(fd);
-  if (fd >= LFS_FD_BASE) return lfs_close(fd);
+  if (fd >= LFS_FD_BASE) return RET(lfs_close(fd));
   if (fd >= 0 && fd < MAX_DIRFDS && g_dirs[fd]) {
     closedir(g_dirs[fd]);
     g_dirs[fd] = NULL;
@@ -3872,7 +3872,7 @@ long hook_chroot(const char *path) {
 }
 long hook_fchdir(int fd) { return RET(fchdir(fd)); }
 long hook_lseek(int fd, long offset, int whence) {
-  if (fd >= LFS_FD_BASE) return lfs_lseek(fd, offset, whence);
+  if (fd >= LFS_FD_BASE) return RET(lfs_lseek(fd, offset, whence));
   long r = RET(lseek(fd, offset, whence));
   if (elf_debug())
     fprintf(stderr, "[DBG] lseek(%d,%ld,%d) -> %ld\n", fd, offset, whence, r);
@@ -4198,8 +4198,8 @@ long hook_getdents64(int fd, void *buf, size_t count) {
  * tem de avançar entre chamadas (fdopendir() faz rewind se aberto de novo). */
 long impl_getdents64(int fd, void *buf, size_t count) {
   if (fd >= LFS_FD_BASE) {
-    long r = lfs_getdents(fd, buf, (long)count);
-    return r < 0 ? fail(20) : r; /* ENOTDIR */
+    if(count>LONG_MAX)return fail(22);
+    return RET(lfs_getdents(fd,buf,(long)count));
   }
   if (fd < 0 || fd >= MAX_DIRFDS) return fail(9); /* EBADF */
   DIR *dir = g_dirs[fd];
