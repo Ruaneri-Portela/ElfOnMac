@@ -438,7 +438,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     else if (!strcmp(p, "/proc/sys/kernel"))
       names = "hostname\nosrelease\nostype\ndomainname\n";
     else if (!strcmp(p, "/sys"))
-      names = "devices\nkernel\nclass\ndev\nbus\nfirmware\n";
+      names = "devices\nkernel\nclass\ndev\nbus\nfirmware\nblock\n";
     else if (!strcmp(p, "/sys/bus"))
       names = "usb\n";
     else if (!strcmp(p, "/sys/bus/usb"))
@@ -525,12 +525,14 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     size_t k = 0;
     if (g_chroot_dir && *g_chroot_dir) {
       /* Chroot: so a raiz emulada e os binds, nada do host. */
+      /* /dev/root: o df do busybox pula a entrada chamada "rootfs"
+       * (FEATURE_SKIP_ROOTFS), mas mostra o device classico do Linux. */
       if (mount_kind == 1)
         k += (size_t)snprintf(data + k, 8192 - k,
-                             "rootfs / rootfs rw,relatime 0 0\n");
+                             "/dev/root / rootfs rw,relatime 0 0\n");
       else
         k += (size_t)snprintf(data + k, 8192 - k,
-                             "1 0 0:1 / / rw - rootfs rootfs rw\n");
+                             "1 0 0:1 / / rw - rootfs /dev/root rw\n");
     } else {
       for (int i = 0; n > 0 && i < n; i++) {
         const char *fs = mnt[i].f_fstypename;
