@@ -848,7 +848,7 @@ void eom_host_tls_leave(uintptr_t guest_tp) {
 /* ============================================================
  *  ERRNO: Linux numbers != macOS numbers
  * ============================================================ */
-static int to_linux_errno(int e) {
+int to_linux_errno(int e) {
   switch (e) {
   case EAGAIN: return 11;
   case EINPROGRESS: return 115;
