@@ -23,8 +23,10 @@ def run(executable, *args):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.communicate()
-        raise AssertionError(f"guest timed out: {args}") from None
+        out, err = proc.communicate()
+        raise AssertionError(
+            f"guest timed out: {args}\nstdout: {out[-4000:]}\nstderr: {err[-8000:]}"
+        ) from None
     return proc.returncode, out, err
 
 
@@ -72,7 +74,10 @@ def smoke(executable, busybox):
     for args, expected in [
         (("echo", "OK"), "OK"),
         (("uname", "-s"), "Linux"),
+        (("sh", "-c", "echo shell-ok"), "shell-ok"),
+        (("sh", "-c", "x=$(echo substitution-ok); echo \"$x\""), "substitution-ok"),
         (("sh", "-c", "echo abc | tr a-z A-Z"), "ABC"),
+        (("sh", "-c", "(exit 7); echo $?"), "7"),
     ]:
         rc, out, err = run(executable, busybox, *args)
         assert rc == 0 and out.strip() == expected, (args, rc, out, err)
