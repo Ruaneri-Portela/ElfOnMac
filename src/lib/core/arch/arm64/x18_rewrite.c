@@ -74,7 +74,7 @@ static insn_t *get_insn(rewriter_t *rw, uint32_t i) {
     size_t left = 4;
     uint64_t addr = rw->text_va + (uint64_t)i * 4;
     if (insn && cs_disasm_iter(rw->cap, &p, &left, &addr, insn)) {
-      uint16_t rr[32], ww[32];
+      cs_regs rr, ww;
       uint8_t nr = 0, nw = 0;
       memcpy(&d.word, insn->bytes, 4);
       d.size = (uint8_t)insn->size;
