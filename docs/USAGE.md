@@ -18,7 +18,8 @@ The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy
 ## Launch interface
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--libc-stub | --no-libc-stub] [--] ELF [args...]
+ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
+         [--tmp DIR] [--libc-stub | --no-libc-stub] [--] ELF [args...]
 ```
 
 | Option | Behaviour |
@@ -27,8 +28,13 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--libc-stub | --no-libc-stub] [--]
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Repeatable directory mapping into an absolute guest path |
 | `--bind /absolute/path` | Map the same path in host and guest |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
+| `--tmp DIR`, `--tmp_path DIR` | Force the guest `/tmp` directory (created if needed); also applies inside `--root` |
 | `--libc-stub` / `--no-libc-stub` | Force / disable the automatic fallback bridge |
+| `-h`, `--help` | Print the full option and environment summary |
+| `-V`, `--version` | Print the version and target architecture |
 | `--` | End loader option parsing |
+
+Value options also accept the `--option=value` form.
 
 `--exec` is an internal re-entry protocol used by guest `execve`, not the public launch interface. Without root/binds, an initial non-ELF target can be passed to Darwin `execv`; guest exec does not use this native fallback. Guest exec resolves bounded shebang chains (one optional argument per interpreter) and carries argv/envp, root and binds. Initial entry expects ELF, not a general script runner.
 
@@ -54,6 +60,23 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
 
 The runtime probe considers standard library directories, `LD_LIBRARY_PATH` and RPATH/RUNPATH with `$ORIGIN`; unknown tokens and loader-cache-only paths are not fully modeled. Prefer a matching Linux interpreter/libc for broader support. See [ELF internals](../elf/README.md).
 
+## Chroot isolation
+
+Without `--root` the guest runs as a normal macOS process: it sees the host `/dev`, `/tmp`, mount table, process list and network interfaces. `/proc` and `/sys` are still synthesized for Linux binaries, and `--tmp`/`--net` can override defaults explicitly.
+
+With `--root DIR` the guest is confined to `DIR` plus the declared binds:
+
+- **Paths**: absolute guest paths resolve under `DIR`; binds win by longest prefix; `/Users/<user>` is translated to `/home/<user>` (and `HOME` is rewritten accordingly).
+- **/dev**: a synthetic directory (stable per root, under `/tmp/eom.dev.<hash>`) exposes host devices under Linux names: `null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`, `pts/N` (mapped to `ttysNNN`), `stdin`/`stdout`/`stderr`, and `sd[a-z][N]` aliases for `/dev/disk*`. The rootfs `/dev` contents are not shown.
+- **/tmp**: the rootfs `DIR/tmp` by default; `--tmp DIR2` forces `DIR2` instead (also in non-chroot runs).
+- **Mounts**: `/proc/mounts`, `/proc/self/mounts` and `/proc/<pid>/mountinfo` list only `/dev/root /` plus the binds, never the host mount table.
+- **Processes**: `/proc` lists only the guest session processes (plus the virtual pid 1), and `/proc/<pid>` for host processes is not materialized.
+- **Blocks**: `/proc/partitions` and `/sys/block` are derived from the mapped `/dev` (`sd*`), not from host disks.
+- **Credentials**: `/proc` status files report uid/gid 0 (root); `id`, `setuid` and friends use the virtual credential layer.
+- **Network**: governed by `--net` (default: none inside `--root`).
+
+This emulation is a convenience layer, not a security boundary: binds and the host user's permissions still apply.
+
 ## Environment and diagnostics
 
 Boolean debug switches are commonly checked by presence; unset them to disable. Do not assume that setting a switch to zero disables it.
@@ -72,7 +95,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_NATIVE_HELPERS=1` | Opt into legacy host dump/traceroute helpers outside root/binds |
 | `EOM_EXPERIMENTAL_INTEL_THREADS=1` | Opt into unvalidated Intel guest threading |
 
-`EOM_SESSION_FD`, `EOM_CRED_STATE` and `EOM_SUPERVISED` are internal controls, not user configuration. The exec adapter reserves `EOM_*`, `ELFONMAC_*` and `DYLD_*` from guest-supplied envp overrides. This is not a security boundary.
+`EOM_SESSION_FD`, `EOM_CRED_STATE`, `EOM_TMP_DIR` and `EOM_SUPERVISED` are internal controls, not user configuration. The exec adapter reserves `EOM_*`, `ELFONMAC_*` and `DYLD_*` from guest-supplied envp overrides. This is not a security boundary.
 
 ## Resource limits and safe testing
 

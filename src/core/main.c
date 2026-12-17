@@ -134,18 +134,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if (cb[0] == 0xE9) {
       int32_t rel;
       memcpy(&rel, cb + 1, sizeof(rel));
-      uint8_t tb[32] = {0};
-      mach_vm_size_t tg = 0;
-      uint64_t taddr = cbase + 5 + (int64_t)rel;
-      if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)taddr,
-                                 sizeof(tb), (mach_vm_address_t)(uintptr_t)tb,
-                                 &tg) == KERN_SUCCESS && tg == sizeof(tb))
-        fprintf(stderr,
-                "[CRASH] tramp=%#llx bytes=%02x %02x %02x %02x %02x %02x %02x "
-                "%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                (unsigned long long)taddr, tb[0], tb[1], tb[2], tb[3], tb[4],
-                tb[5], tb[6], tb[7], tb[8], tb[9], tb[10], tb[11], tb[12],
-                tb[13], tb[14], tb[15]);
+      fprintf(stderr, "[CRASH] e9 tramp=%#llx\n",
+              (unsigned long long)(cbase + 5 + (int64_t)rel));
     }
   }
 #elif defined(__aarch64__) || defined(__arm64__)
@@ -2043,11 +2033,6 @@ int main(int argc, const char **argv) {
     (void)itramp;
 #endif
     arch_reset_exec_ranges();
-    if (getenv("ELFONMAC_DEBUG")) {
-      uint8_t *q = (uint8_t *)ib + 0x698cc;
-      fprintf(stderr, "[SITE] %02x %02x %02x %02x %02x %02x %02x %02x\n",
-              q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
-    }
     free(iph);
     if (getenv("ELFONMAC_FIXDBG")) {
       uint32_t *gh = (uint32_t *)((uint8_t *)ib + 0x1f0);

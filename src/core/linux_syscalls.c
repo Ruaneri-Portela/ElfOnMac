@@ -43,6 +43,7 @@
 #define IPV6_BOUND_IF 125
 #endif
 #include <sys/un.h>
+#include <sys/ucred.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
@@ -2601,11 +2602,6 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
     if (how == 0 || how == 2)
       sigdelset(&ms, SIGTRAP);
   }
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[SIGMASK] how=%d set=%#llx trap_in=%d trap_after=%d\n",
-            how, set ? (unsigned long long)*set : 0,
-            set ? (int)((*set >> (5 - 1)) & 1) : -1,
-            set ? sigismember(&ms, SIGTRAP) : -1);
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
   if (getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] sigprocmask how=%d set=%#llx -> %d\n", how,
@@ -4024,6 +4020,35 @@ long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
 }
 long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
   if (level == 1) level = SOL_SOCKET;
+  if (level == SOL_SOCKET && opt == 17) { /* SO_PEERCRED */
+    /* O Darwin devolve as credenciais do processo host em
+     * SOL_LOCAL/LOCAL_PEERCRED. O convidado espera struct ucred
+     * {pid,uid,gid} e, dentro do chroot, ve os ids virtuais. */
+    if (!val || !lenp) return fail(14);
+    struct xucred xu;
+    socklen_t xl = sizeof(xu);
+    struct {
+      int pid;
+      unsigned int uid, gid;
+    } uc = {0, 0, 0};
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &xu, &xl) == 0) {
+      uc.uid = (unsigned int)xu.cr_uid;
+      uc.gid = (unsigned int)xu.cr_gid;
+    }
+    int pid = 0;
+    socklen_t pl = sizeof(pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pl) == 0)
+      uc.pid = pid;
+    if (g_chroot_dir && *g_chroot_dir) {
+      if (uc.uid == (unsigned int)getuid()) uc.uid = 0;
+      if (uc.gid == (unsigned int)getgid()) uc.gid = 0;
+    }
+    socklen_t want = sizeof(uc);
+    if (*(socklen_t *)lenp < want) want = *(socklen_t *)lenp;
+    memcpy(val, &uc, want);
+    *(socklen_t *)lenp = sizeof(uc);
+    return 0;
+  }
   if (level == SOL_SOCKET && opt == 25) { /* SO_BINDTODEVICE */
     if (!val || !lenp) return fail(14);
     const char *name = lfs_net_count() == 1 ? lfs_net_iface(0) : "";

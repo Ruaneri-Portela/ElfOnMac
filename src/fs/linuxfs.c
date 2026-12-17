@@ -654,6 +654,210 @@ static int proc_mount_path(const char *p) {
   return 0;
 }
 
+/* Diretorios e valores de /proc/sys que o Linux essencial expoe. */
+static const char *proc_sys_dir(const char *p) {
+  if (!strcmp(p, "/proc/sys")) return "kernel\nvm\nnet\nfs\n";
+  if (!strcmp(p, "/proc/sys/kernel"))
+    return "hostname\nosrelease\nostype\ndomainname\npid_max\nthreads-max\n"
+           "shmmax\nshmmni\nshmall\nmsgmax\nmsgmnb\nmsgmni\nsem\n"
+           "random\n";
+  if (!strcmp(p, "/proc/sys/kernel/random"))
+    return "boot_id\nuuid\nentropy_avail\n";
+  if (!strcmp(p, "/proc/sys/vm"))
+    return "overcommit_memory\novercommit_ratio\nmax_map_count\nswappiness\n"
+           "dirty_ratio\ndirty_background_ratio\nvfs_cache_pressure\n";
+  if (!strcmp(p, "/proc/sys/net")) return "core\nipv4\n";
+  if (!strcmp(p, "/proc/sys/net/core"))
+    return "somaxconn\nrmem_max\nwmem_max\nnetdev_max_backlog\n";
+  if (!strcmp(p, "/proc/sys/net/ipv4"))
+    return "ip_local_port_range\nip_forward\ntcp_syncookies\ntcp_fin_timeout\n";
+  if (!strcmp(p, "/proc/sys/fs"))
+    return "file-max\nnr_open\npipe-max-size\naio-max-nr\ninotify\n";
+  if (!strcmp(p, "/proc/sys/fs/inotify"))
+    return "max_user_watches\nmax_user_instances\n";
+  return NULL;
+}
+
+static void uuid_hex(char *out, size_t n, const unsigned char *b) {
+  snprintf(out, n,
+           "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+           "%02x%02x%02x%02x%02x%02x",
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10],
+           b[11], b[12], b[13], b[14], b[15]);
+}
+
+static int proc_sys_file(const char *p, char *buf, size_t n, uint64_t mem,
+                         int ncpu) {
+  (void)ncpu;
+  if (!strcmp(p, "/proc/sys/kernel/pid_max")) {
+    snprintf(buf, n, "4194304\n");
+  } else if (!strcmp(p, "/proc/sys/kernel/threads-max")) {
+    unsigned long long v = mem / 8192;
+    if (v > 4194304) v = 4194304;
+    if (v < 1024) v = 1024;
+    snprintf(buf, n, "%llu\n", v);
+  } else if (!strcmp(p, "/proc/sys/kernel/shmmax")) {
+    snprintf(buf, n, "%llu\n", (unsigned long long)(mem / 2));
+  } else if (!strcmp(p, "/proc/sys/kernel/shmmni")) {
+    snprintf(buf, n, "4096\n");
+  } else if (!strcmp(p, "/proc/sys/kernel/shmall")) {
+    snprintf(buf, n, "%llu\n", (unsigned long long)(mem / 2 / 4096));
+  } else if (!strcmp(p, "/proc/sys/kernel/msgmax")) {
+    snprintf(buf, n, "8192\n");
+  } else if (!strcmp(p, "/proc/sys/kernel/msgmnb")) {
+    snprintf(buf, n, "16384\n");
+  } else if (!strcmp(p, "/proc/sys/kernel/msgmni")) {
+    snprintf(buf, n, "32000\n");
+  } else if (!strcmp(p, "/proc/sys/kernel/sem")) {
+    snprintf(buf, n, "250\t32000\t32\t128\n");
+  } else if (!strcmp(p, "/proc/sys/kernel/random/boot_id")) {
+    /* Estavel durante o boot: deriva do horario de boot + hostname. */
+    unsigned char id[16];
+    uint64_t bt = (uint64_t)boottime_sec();
+    unsigned h = 2166136261u;
+    for (int i = 0; i < 8; i++) {
+      h ^= (unsigned)(bt >> (8 * i)) & 0xff;
+      h *= 16777619u;
+    }
+    for (int i = 0; i < 16; i++) {
+      h ^= h >> 13;
+      h *= 0x5bd1e995u;
+      id[i] = (unsigned char)(h >> 24);
+    }
+    id[6] = (unsigned char)((id[6] & 0x0f) | 0x40);
+    id[8] = (unsigned char)((id[8] & 0x3f) | 0x80);
+    char u[40];
+    uuid_hex(u, sizeof(u), id);
+    snprintf(buf, n, "%s\n", u);
+  } else if (!strcmp(p, "/proc/sys/kernel/random/uuid")) {
+    unsigned char id[16];
+    arc4random_buf(id, sizeof(id));
+    id[6] = (unsigned char)((id[6] & 0x0f) | 0x40);
+    id[8] = (unsigned char)((id[8] & 0x3f) | 0x80);
+    char u[40];
+    uuid_hex(u, sizeof(u), id);
+    snprintf(buf, n, "%s\n", u);
+  } else if (!strcmp(p, "/proc/sys/kernel/random/entropy_avail")) {
+    snprintf(buf, n, "256\n");
+  } else if (!strcmp(p, "/proc/sys/vm/overcommit_memory")) {
+    snprintf(buf, n, "0\n");
+  } else if (!strcmp(p, "/proc/sys/vm/overcommit_ratio")) {
+    snprintf(buf, n, "50\n");
+  } else if (!strcmp(p, "/proc/sys/vm/max_map_count")) {
+    snprintf(buf, n, "65530\n");
+  } else if (!strcmp(p, "/proc/sys/vm/swappiness")) {
+    snprintf(buf, n, "60\n");
+  } else if (!strcmp(p, "/proc/sys/vm/dirty_ratio")) {
+    snprintf(buf, n, "20\n");
+  } else if (!strcmp(p, "/proc/sys/vm/dirty_background_ratio")) {
+    snprintf(buf, n, "10\n");
+  } else if (!strcmp(p, "/proc/sys/vm/vfs_cache_pressure")) {
+    snprintf(buf, n, "100\n");
+  } else if (!strcmp(p, "/proc/sys/net/core/somaxconn")) {
+    int v = sysctl_int("kern.ipc.somaxconn", 128);
+    snprintf(buf, n, "%d\n", v);
+  } else if (!strcmp(p, "/proc/sys/net/core/rmem_max") ||
+             !strcmp(p, "/proc/sys/net/core/wmem_max")) {
+    snprintf(buf, n, "212992\n");
+  } else if (!strcmp(p, "/proc/sys/net/core/netdev_max_backlog")) {
+    snprintf(buf, n, "1000\n");
+  } else if (!strcmp(p, "/proc/sys/net/ipv4/ip_local_port_range")) {
+    snprintf(buf, n, "32768\t60999\n");
+  } else if (!strcmp(p, "/proc/sys/net/ipv4/ip_forward")) {
+    snprintf(buf, n, "0\n");
+  } else if (!strcmp(p, "/proc/sys/net/ipv4/tcp_syncookies")) {
+    snprintf(buf, n, "1\n");
+  } else if (!strcmp(p, "/proc/sys/net/ipv4/tcp_fin_timeout")) {
+    snprintf(buf, n, "60\n");
+  } else if (!strcmp(p, "/proc/sys/fs/file-max")) {
+    int v = sysctl_int("kern.maxfiles", 491520);
+    snprintf(buf, n, "%d\n", v);
+  } else if (!strcmp(p, "/proc/sys/fs/nr_open")) {
+    snprintf(buf, n, "1048576\n");
+  } else if (!strcmp(p, "/proc/sys/fs/pipe-max-size")) {
+    snprintf(buf, n, "1048576\n");
+  } else if (!strcmp(p, "/proc/sys/fs/aio-max-nr")) {
+    snprintf(buf, n, "65536\n");
+  } else if (!strcmp(p, "/proc/sys/fs/inotify/max_user_watches")) {
+    snprintf(buf, n, "524288\n");
+  } else if (!strcmp(p, "/proc/sys/fs/inotify/max_user_instances")) {
+    snprintf(buf, n, "128\n");
+  } else {
+    return 0;
+  }
+  return 1;
+}
+
+/* /proc/<pid>/limits no formato do Linux. O Darwin compartilha os mesmos
+ * limites por processo para todos os pids visiveis, entao getrlimit basta. */
+static const char *rlim_str(rlim_t v, char *b, size_t n) {
+  if (v == RLIM_INFINITY) return "unlimited";
+  snprintf(b, n, "%llu", (unsigned long long)v);
+  return b;
+}
+static void proc_limits_string(char *out, size_t cap) {
+  size_t k = (size_t)snprintf(out, cap, "%-25s %-20s %-20s %s\n", "Limit",
+                             "Soft Limit", "Hard Limit", "Units");
+  static const struct {
+    const char *name;
+    int res;
+    const char *unit;
+  } lim[] = {
+#ifdef RLIMIT_CPU
+      {"Max cpu time", RLIMIT_CPU, "seconds"},
+#endif
+#ifdef RLIMIT_FSIZE
+      {"Max file size", RLIMIT_FSIZE, "bytes"},
+#endif
+#ifdef RLIMIT_DATA
+      {"Max data size", RLIMIT_DATA, "bytes"},
+#endif
+#ifdef RLIMIT_STACK
+      {"Max stack size", RLIMIT_STACK, "bytes"},
+#endif
+#ifdef RLIMIT_CORE
+      {"Max core file size", RLIMIT_CORE, "bytes"},
+#endif
+#ifdef RLIMIT_RSS
+      {"Max resident set", RLIMIT_RSS, "bytes"},
+#endif
+#ifdef RLIMIT_NPROC
+      {"Max processes", RLIMIT_NPROC, "processes"},
+#endif
+#ifdef RLIMIT_NOFILE
+      {"Max open files", RLIMIT_NOFILE, "files"},
+#endif
+#ifdef RLIMIT_MEMLOCK
+      {"Max locked memory", RLIMIT_MEMLOCK, "bytes"},
+#endif
+#ifdef RLIMIT_AS
+      {"Max address space", RLIMIT_AS, "bytes"},
+#endif
+  };
+  for (size_t i = 0; i < sizeof(lim) / sizeof(lim[0]) && k < cap; i++) {
+    struct rlimit rl;
+    if (getrlimit(lim[i].res, &rl) < 0) continue;
+    char sb[32], hb[32];
+    k += (size_t)snprintf(out + k, cap - k, "%-25s %-20s %-20s %s\n",
+                         lim[i].name, rlim_str(rl.rlim_cur, sb, sizeof(sb)),
+                         rlim_str(rl.rlim_max, hb, sizeof(hb)), lim[i].unit);
+  }
+  if (k < cap)
+    k += (size_t)snprintf(out + k, cap - k,
+                         "%-25s %-20s %-20s %s\n"
+                         "%-25s %-20s %-20s %s\n"
+                         "%-25s %-20s %-20s %s\n"
+                         "%-25s %-20s %-20s %s\n"
+                         "%-25s %-20s %-20s %s\n"
+                         "%-25s %-20s %-20s %s\n",
+                         "Max file locks", "unlimited", "unlimited", "locks",
+                         "Max pending signals", "unlimited", "unlimited",
+                         "signals", "Max msgqueue size", "unlimited",
+                         "unlimited", "bytes", "Max nice priority", "0", "0",
+                         "", "Max realtime priority", "0", "0", "",
+                         "Max realtime timeout", "unlimited", "unlimited", "us");
+}
+
 /* Gera o conteudo de um arquivo virtual. */
 static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   *is_dir = 0;
@@ -662,7 +866,6 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   uint64_t mem = sysctl_u64("hw.memsize", 512ULL * 1024 * 1024);
 
   if (!strcmp(p, "/proc") || !strcmp(p, "/proc/self") ||
-      !strcmp(p, "/proc/sys") || !strcmp(p, "/proc/sys/kernel") ||
       !strcmp(p, "/sys") || !strcmp(p, "/sys/bus") ||
       !strcmp(p, "/sys/bus/usb") || !strcmp(p, "/sys/firmware") ||
       !strcmp(p, "/sys/firmware/devicetree") ||
@@ -694,10 +897,6 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     const char *names;
     if (!strcmp(p, "/proc/self"))
       names = "cmdline\nenviron\nstatus\nstat\nmaps\nexe\nfd\nio\n";
-    else if (!strcmp(p, "/proc/sys"))
-      names = "kernel\n";
-    else if (!strcmp(p, "/proc/sys/kernel"))
-      names = "hostname\nosrelease\nostype\ndomainname\n";
     else if (!strcmp(p, "/sys"))
       names = "devices\nkernel\nclass\ndev\nbus\nfirmware\nblock\n";
     else if (!strcmp(p, "/sys/bus"))
@@ -715,6 +914,20 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     *out = strdup(names);
     *len = strlen(*out);
     return 0;
+  }
+  {
+    const char *sd = proc_sys_dir(p);
+    if (sd) {
+      *is_dir = 1;
+      *out = strdup(sd);
+      *len = strlen(*out);
+      return 0;
+    }
+    if (proc_sys_file(p, buf, sizeof(buf), mem, ncpu)) {
+      *out = strdup(buf);
+      *len = strlen(*out);
+      return 0;
+    }
   }
   if (!strcmp(p, "/proc/sys/kernel/hostname")) {
     if (gethostname(buf, sizeof(buf) - 2) < 0)
@@ -1213,6 +1426,56 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     *len = n;
     return 0;
   }
+  if (!strncmp(p, "/proc/net/", 10)) {
+    const char *name = p + 10;
+    const char *data = NULL;
+    if (!strcmp(name, "tcp") || !strcmp(name, "tcp6") ||
+        !strcmp(name, "udp") || !strcmp(name, "udp6") ||
+        !strcmp(name, "raw") || !strcmp(name, "raw6"))
+      data = "  sl  local_address rem_address   st tx_queue rx_queue tr "
+             "tm->when retrnsmt   uid  timeout inode\n";
+    else if (!strcmp(name, "unix"))
+      data = "Num       RefCount Protocol Flags    Type St Inode Path\n";
+    else if (!strcmp(name, "arp"))
+      data = "IP address       HW type     Flags       HW address            "
+             "Mask     Device\n";
+    else if (!strcmp(name, "igmp"))
+      data = "Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n";
+    if (data) {
+      *out = strdup(data);
+      *len = strlen(*out);
+      return 0;
+    }
+    if (!strcmp(name, "if_inet6")) {
+      char *d = calloc(1, 8192);
+      size_t k = 0;
+      struct ifaddrs *ifap = lfs_ifaddrs();
+      for (struct ifaddrs *i = ifap; i && k < 7000; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 ||
+            !lfs_iface_allowed(i->ifa_name))
+          continue;
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)i->ifa_addr;
+        const unsigned char *b = (const unsigned char *)&a6->sin6_addr;
+        for (int j = 0; j < 16; j++)
+          k += (size_t)snprintf(d + k, 8192 - k, "%02x", b[j]);
+        unsigned plen = 0;
+        if (i->ifa_netmask) {
+          const unsigned char *m =
+              (const unsigned char *)&((struct sockaddr_in6 *)i->ifa_netmask)
+                   ->sin6_addr;
+          for (int j = 0; j < 16; j++)
+            for (int bit = 7; bit >= 0; bit--)
+              if (m[j] & (1u << bit)) plen++;
+        }
+        k += (size_t)snprintf(d + k, 8192 - k,
+                             " %02x %02x %02x %02x %s\n", (unsigned)if_nametoindex(i->ifa_name),
+                             plen, 0, 0x80, i->ifa_name);
+      }
+      *out = d;
+      *len = k;
+      return 0;
+    }
+  }
   if (!strcmp(p, "/proc/loadavg")) {
     double l[3] = {0, 0, 0};
     if (getloadavg(l, 3) != 3)
@@ -1235,7 +1498,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         char name[32];
         host_proc_comm(pid, name, sizeof(name));
         if (!strcmp(what, "status")) {
-          int ppid = 1, uid = 501, gid = 20;
+          int ppid = 1, uid = 501, gid = 20, threads = 1;
           struct proc_bsdinfo bi;
           memset(&bi, 0, sizeof(bi));
           if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) ==
@@ -1245,11 +1508,31 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             gid = (int)bi.pbi_gid;
           }
           if (g_chroot_dir && *g_chroot_dir) { uid = 0; gid = 0; }
+          unsigned long long vsize = 0, rss = 0;
+          struct proc_taskinfo ti;
+          memset(&ti, 0, sizeof(ti));
+          if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) ==
+              sizeof(ti)) {
+            vsize = ti.pti_virtual_size / 1024;
+            rss = ti.pti_resident_size / 1024;
+            if (ti.pti_threadnum > 0) threads = ti.pti_threadnum;
+          }
+          unsigned long long cap = uid == 0 ? 0x1ffffffffffULL : 0;
+          unsigned long long mask =
+              ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1);
           snprintf(buf, sizeof(buf),
-                   "Name:\t%s\nState:\tS (sleeping)\nPid:\t%d\n"
-                   "PPid:\t%d\nUid:\t%d\t%d\t%d\t%d\n"
-                   "Gid:\t%d\t%d\t%d\t%d\nThreads:\t1\n",
-                   name, pid, ppid, uid, uid, uid, uid, gid, gid, gid, gid);
+                   "Name:\t%s\nState:\tS (sleeping)\nTgid:\t%d\nPid:\t%d\n"
+                   "PPid:\t%d\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n"
+                   "VmSize:\t%llu kB\nVmRSS:\t%llu kB\n"
+                   "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\n"
+                   "CapBnd:\t%016llx\nCapAmb:\t%016llx\nNoNewPrivs:\t0\n"
+                   "Seccomp:\t0\nCpus_allowed:\t%llx\nCpus_allowed_list:\t0-%d\n"
+                   "Mems_allowed:\t1\nMems_allowed_list:\t0\n"
+                   "voluntary_ctxt_switches:\t0\n"
+                   "nonvoluntary_ctxt_switches:\t0\nThreads:\t%d\n",
+                   name, pid, pid, ppid, uid, uid, uid, uid, gid, gid, gid, gid,
+                   vsize, rss, cap, cap, cap, cap, 0ULL, mask, ncpu - 1,
+                   threads);
           *out = strdup(buf); *len = strlen(*out); return 0;
         }
         if (!strcmp(what, "stat")) {
@@ -1452,6 +1735,71 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           *out = xasprintf("%s\n", name);
           *len = strlen(*out);
           return 0;
+        }
+        if (!strcmp(what, "net") || !strncmp(what, "net/", 4)) {
+          if (!strcmp(what, "net")) {
+            *is_dir = 1;
+            *out = strdup("dev\nroute\narp\ntcp\ntcp6\nudp\nudp6\nraw\nraw6\n"
+                          "unix\nif_inet6\n");
+            *len = strlen(*out);
+            return 0;
+          }
+          char np[512];
+          snprintf(np, sizeof(np), "/proc/net/%s", what + 4);
+          return generate(np, out, len, is_dir);
+        }
+        if (!strcmp(what, "cgroup")) {
+          *out = strdup("0::/\n");
+          *len = strlen(*out);
+          return 0;
+        }
+        if (!strcmp(what, "limits")) {
+          char lb[2048];
+          proc_limits_string(lb, sizeof(lb));
+          *out = strdup(lb);
+          *len = strlen(*out);
+          return 0;
+        }
+        if (!strcmp(what, "oom_score") || !strcmp(what, "oom_score_adj")) {
+          unsigned score = 0;
+          if (!strcmp(what, "oom_score") &&
+              !(g_chroot_dir && *g_chroot_dir && pid == 1)) {
+            struct rusage_info_v4 ri;
+            memset(&ri, 0, sizeof(ri));
+            if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0 &&
+                mem)
+              score = (unsigned)((ri.ri_resident_size * 1000) / mem);
+            if (score > 1000) score = 1000;
+          }
+          *out = xasprintf("%u\n", score);
+          *len = strlen(*out);
+          return 0;
+        }
+        if (!strcmp(what, "ns") || !strncmp(what, "ns/", 3)) {
+          static const char *const ns[] = {
+              "cgroup", "ipc", "mnt", "net", "pid", "pid_for_children",
+              "time", "time_for_children", "user", "uts"};
+          if (!strcmp(what, "ns")) {
+            *is_dir = 1;
+            char *d = calloc(1, 512);
+            size_t k = 0;
+            for (size_t i = 0; i < sizeof(ns) / sizeof(ns[0]); i++)
+              k += (size_t)snprintf(d + k, 512 - k, "%s\n", ns[i]);
+            *out = d;
+            *len = k;
+            return 0;
+          }
+          const char *sub = what + 3;
+          for (size_t i = 0; i < sizeof(ns) / sizeof(ns[0]); i++) {
+            if (strcmp(ns[i], sub)) continue;
+            unsigned ino = 4026531840u;
+            for (const char *q = sub; *q; q++)
+              ino = ino * 131u + (unsigned char)*q;
+            *out = xasprintf("%s:[%u]\n", sub, ino);
+            *len = strlen(*out);
+            return 0;
+          }
+          return -1;
         }
         return -1;
       }

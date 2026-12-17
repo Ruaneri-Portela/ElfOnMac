@@ -18,7 +18,8 @@ O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxilia
 ## Interface de execução
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--libc-stub | --no-libc-stub] [--] ELF [args...]
+ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
+         [--tmp DIR] [--libc-stub | --no-libc-stub] [--] ELF [args...]
 ```
 
 | Opção | Comportamento |
@@ -27,8 +28,13 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--libc-stub | --no-libc-stub] [--]
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Mapeamento repetível de diretórios para caminho absoluto do convidado |
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
+| `--tmp DIR`, `--tmp_path DIR` | Força o diretório `/tmp` do convidado (criado se preciso); vale também dentro de `--root` |
 | `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
+| `-h`, `--help` | Mostra o resumo completo de opções e ambiente |
+| `-V`, `--version` | Mostra a versão e a arquitetura alvo |
 | `--` | Encerra a leitura das opções do loader |
+
+Opções com valor também aceitam a forma `--opcao=valor`.
 
 `--exec` é um protocolo interno de reentrada usado por `execve`, não a interface pública. Sem root/binds, um alvo inicial não ELF pode ser encaminhado ao `execv` Darwin; o exec convidado não usa esse fallback nativo. O exec convidado resolve cadeias limitadas de shebang (um argumento opcional por interpretador) e transporta argv/envp, root e binds. A entrada inicial espera ELF, não é um executor genérico de scripts.
 
@@ -54,6 +60,23 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
 
 A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../elf/README.pt-BR.md).
 
+## Isolamento do chroot
+
+Sem `--root` o convidado roda como um processo macOS normal: enxerga `/dev`, `/tmp`, a tabela de mounts, a lista de processos e as interfaces de rede do host. `/proc` e `/sys` continuam sintetizados para binários Linux, e `--tmp`/`--net` podem sobrepor os padrões explicitamente.
+
+Com `--root DIR` o convidado fica restrito a `DIR` mais os binds declarados:
+
+- **Caminhos**: caminhos absolutos do convidado resolvem sob `DIR`; binds vencem pelo maior prefixo; `/Users/<user>` é traduzido para `/home/<user>` (e `HOME` é reescrito).
+- **/dev**: diretório sintético (estável por raiz, em `/tmp/eom.dev.<hash>`) com os devices do host em nomes Linux: `null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`, `pts/N` (mapeado para `ttysNNN`), `stdin`/`stdout`/`stderr` e aliases `sd[a-z][N]` para `/dev/disk*`. O conteúdo de `/dev` do rootfs não aparece.
+- **/tmp**: o `DIR/tmp` do rootfs por padrão; `--tmp DIR2` força `DIR2` (também fora do chroot).
+- **Mounts**: `/proc/mounts`, `/proc/self/mounts` e `/proc/<pid>/mountinfo` listam apenas `/dev/root /` e os binds, nunca a tabela de mounts do host.
+- **Processos**: `/proc` lista apenas os processos da sessão do convidado (mais o pid 1 virtual), e `/proc/<pid>` de processos do host não é materializado.
+- **Blocks**: `/proc/partitions` e `/sys/block` derivam do `/dev` mapeado (`sd*`), não dos discos do host.
+- **Credenciais**: os arquivos de status do `/proc` reportam uid/gid 0 (root); `id`, `setuid` e afins usam a camada de credenciais virtuais.
+- **Rede**: governada por `--net` (padrão: nenhuma dentro de `--root`).
+
+Essa emulação é uma camada de conveniência, não uma barreira de segurança: binds e permissões do usuário do host continuam valendo.
+
 ## Ambiente e diagnóstico
 
 Flags booleanas de debug geralmente são verificadas pela presença; remova a variável para desativar. Não suponha que definir zero desative a flag.
@@ -72,7 +95,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_NATIVE_HELPERS=1` | Habilita helpers legados de dump/traceroute fora de root/binds |
 | `EOM_EXPERIMENTAL_INTEL_THREADS=1` | Habilita threads Intel ainda não validadas |
 
-`EOM_SESSION_FD`, `EOM_CRED_STATE` e `EOM_SUPERVISED` são controles internos, não configurações de usuário. O adaptador exec reserva `EOM_*`, `ELFONMAC_*` e `DYLD_*` contra substituições no envp convidado. Não é uma barreira de segurança.
+`EOM_SESSION_FD`, `EOM_CRED_STATE`, `EOM_TMP_DIR` e `EOM_SUPERVISED` são controles internos, não configurações de usuário. O adaptador exec reserva `EOM_*`, `ELFONMAC_*` e `DYLD_*` contra substituições no envp convidado. Não é uma barreira de segurança.
 
 ## Limites de recursos e testes seguros
 

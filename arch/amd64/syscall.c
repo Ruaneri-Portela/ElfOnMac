@@ -90,10 +90,9 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   static unsigned long thits;
   for(int i=0;i<n;i++){
     if(trap_sites[i]==site){
-      if(thits++ < 30)
-        fprintf(stderr,"[TRAP] site=%#llx rax=%#llx tramp=%p hit=%lu\n",
-                (unsigned long long)site,(unsigned long long)sc->__rax,
-                (void*)trap_tramps[i],thits);
+      if(getenv("ELFONMAC_DEBUG") && (thits++ % 1000)==0)
+        fprintf(stderr,"[TRAP] site=%#llx rax=%#llx hit=%lu\n",
+                (unsigned long long)site,(unsigned long long)sc->__rax,thits);
       sc->__rip=(uint64_t)trap_tramps[i];return;
     }
   }
@@ -1607,13 +1606,17 @@ void arch_patch_segment(void *seg, size_t size) {
   size_t hooks_here = 0, traps_here = 0;
   for (size_t i = 0; i < nsites; i++) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);
-    if (getenv("ELFONMAC_DEBUG") && (p[0] == 0xE9 || p[0] == 0xCC))
-      fprintf(stderr, "[JIT-ODD] site=%p first=%02x second=%02x\n", p, p[0],
-              p[1]);
+      if (getenv("ELFONMAC_DEBUG") && (p[0] == 0xE9 || p[0] == 0xCC))
+        fprintf(stderr, "[JIT-ODD] site=%p first=%02x second=%02x\n", p, p[0],
+                p[1]);
     size_t tlen = 0;
     uint64_t tret = 0;
     int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
-    int safe_tail = jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
+    /* Int3 is the safe default: the E9 patch overwrites 3 bytes past the
+     * 2-byte syscall and can clobber a following function entry that is
+     * reached indirectly. Opt into it with ELFONMAC_DIRECT_PATCH. */
+    int safe_tail = getenv("ELFONMAC_DIRECT_PATCH") &&
+                    jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
                     p + 5 <= (uint8_t *)seg + size &&
                     !has_incoming_branch(sites[i]) &&
                     trampoline_tail(seg, size, sites[i], &tlen, &tret);
