@@ -1152,6 +1152,44 @@ static int eom_cmp_u64(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
+/* Tamanho aproximado de uma tabela de saltos lida por carga estreita
+ * indexada: usa o limite do `cmp wIndex, #N` que precede o adrp.
+ * Retorna 0 quando nao ha limite identificavel. */
+static size_t eom_jump_table_span(const uint32_t *code, size_t adrp_k,
+                                  uint32_t load_ins) {
+  unsigned rm = (load_ins >> 16) & 31;
+  unsigned size = (load_ins & 0xFFE00000u) == 0x78600000u   ? 2u  /* ldrh */
+                  : (load_ins & 0xFFE00000u) == 0x78A00000u ? 2u  /* ldrsh */
+                  : (load_ins & 0xFFE00000u) == 0xB8A00000u ? 4u  /* ldrsw */
+                                                           : 1u; /* ldrb */
+  unsigned shift = ((load_ins >> 12) & 1) ? (size == 4 ? 2u : size == 2 ? 1u : 0u)
+                                          : 0u;
+  size_t scale = (size_t)1 << shift;
+  for (size_t z = adrp_k; z-- > 0 && adrp_k - z <= 12;) {
+    uint32_t ins = code[z];
+    if ((ins & 0xFFC00000u) == 0x71000000u /* subs imediato */ &&
+        ((ins >> 5) & 31) == rm && (ins & 31) == 31 /* cmp */)
+      return ((size_t)((ins >> 10) & 0xFFFu) + 1) * scale;
+  }
+  return 0;
+}
+
+/* Registra [start, start+span) como regiao lida por cargas estreitas
+ * indexadas (tabela de saltos ou similar). */
+static void eom_note_narrow(uint64_t **arr, size_t *n, size_t *cap,
+                            uint64_t start, size_t span) {
+  if (*n + 2 > *cap) {
+    size_t next = *cap ? *cap * 2 : 256;
+    uint64_t *grown = realloc(*arr, next * sizeof(uint64_t));
+    if (!grown)
+      return;
+    *arr = grown;
+    *cap = next;
+  }
+  (*arr)[(*n)++] = start;
+  (*arr)[(*n)++] = start + span;
+}
+
 /* Wall-clock watchdog (EOM_WALLCLOCK_LIMIT=seconds): self-terminates
  * this loader process after N seconds. Guest subprocesses spawned via
  * execve (zig cc1 workers, gcc cc1) are separate loader processes that
@@ -2547,6 +2585,17 @@ int eom_main(int argc, const char **argv) {
    * heuristicas de valor. */
   uint64_t *ref_slots = NULL;
   size_t n_ref_slots = 0, cap_ref_slots = 0;
+  /* Regioes de dados acessadas por cargas estreitas indexadas (ldrh/ldrsh/
+   * ldrsw). Tabelas de saltos guardam deslocamentos de 16/32 bits, nao
+   * ponteiros: um qword com duas entradas pode parecer um endereco da
+   * imagem e ser biasado por engano. */
+  uint64_t *narrow_tables = NULL;
+  size_t n_narrow_tables = 0, cap_narrow_tables = 0;
+  size_t narrow_skipped = 0;
+#define EOM_NARROW_INDEXED(ins)                                      \
+  ((((ins) & 0xFFE00000u) == 0x78600000u) /* ldrh  reg */            \
+   || (((ins) & 0xFFE00000u) == 0x78A00000u) /* ldrsh reg */         \
+   || (((ins) & 0xFFE00000u) == 0xB8A00000u)) /* ldrsw reg */
   if (has_interp && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr)) {
     for (int i = 0; i < eh.e_shnum; i++) {
       Elf64_Shdr sh;
@@ -2572,6 +2621,18 @@ int eom_main(int argc, const char **argv) {
           uint32_t n2 = code[j];
           uint64_t slot = 0;
           int have = 0;
+          if (EOM_NARROW_INDEXED(n2) && ((n2 >> 5) & 31) == rd && j == k + 1) {
+            int has_br = 0;
+            for (size_t z = j + 1; z < nins && z <= j + 4; z++)
+              if ((code[z] & 0xFFFFFC1Fu) == 0xD61F0000u) {
+                has_br = 1;
+                break;
+              }
+            size_t span = has_br ? eom_jump_table_span(code, k, n2) : 0;
+            if (span)
+              eom_note_narrow(&narrow_tables, &n_narrow_tables,
+                              &cap_narrow_tables, page, span);
+          }
           if ((n2 & 0xFFC00000u) == 0xF9400000u && ((n2 >> 5) & 31) == rd) {
             slot = page + (uint64_t)((n2 >> 10) & 0xFFF) * 8; /* ldr direto */
             have = 1;
@@ -2584,6 +2645,27 @@ int eom_main(int argc, const char **argv) {
             uint64_t tgt = page + imm12;
             for (size_t m = j + 1; m < nins && m <= j + 6; m++) {
               uint32_t n3 = code[m];
+              if (EOM_NARROW_INDEXED(n3) && ((n3 >> 5) & 31) == rd2) {
+                /* So trate como tabela de saltos se o valor lido virar
+                 * alvo de um salto indireto logo em seguida (idioma
+                 * adr/add sbfm/br). */
+                int has_br = 0;
+                for (size_t z = m + 1; z < nins && z <= m + 4; z++)
+                  if ((code[z] & 0xFFFFFC1Fu) == 0xD61F0000u) {
+                    has_br = 1;
+                    break;
+                  }
+                size_t span =
+                    has_br ? eom_jump_table_span(code, k, n3) : 0;
+                if (span)
+                  eom_note_narrow(&narrow_tables, &n_narrow_tables,
+                                  &cap_narrow_tables, tgt, span);
+                if (span && getenv("ELFONMAC_FIXDBG"))
+                  fprintf(stderr,
+                          "[FIX] narrow-mark base=%#llx span=%#zx code=%#llx\n",
+                          (unsigned long long)tgt, span,
+                          (unsigned long long)va);
+              }
               if ((n3 & 0xFFC00000u) == 0xF9400000u &&
                   ((n3 >> 5) & 31) == rd2) {
                 slot = tgt + (uint64_t)((n3 >> 10) & 0xFFF) * 8;
@@ -2784,6 +2866,20 @@ int eom_main(int argc, const char **argv) {
             continue; /* ld.so (ou nos) ja tratou este slot */
         }
         if (v >= vmin && v < vmax) {
+          int narrow = 0;
+          for (size_t k = 0; k + 1 < n_narrow_tables; k += 2)
+            if (sh.sh_addr + off >= narrow_tables[k] &&
+                sh.sh_addr + off < narrow_tables[k + 1]) {
+              narrow = 1;
+              break;
+            }
+          if (narrow) {
+            narrow_skipped++;
+            if (getenv("ELFONMAC_FIXDBG"))
+              fprintf(stderr, "[FIX] narrow-skip %s+%#llx %#llx\n", name, off,
+                      (unsigned long long)v);
+            continue; /* tabela lida em pedacos estreitos: nao e ponteiro */
+          }
           /* Densidade de ponteiros na vizinhanca do slot: distingue uma
            * tabela de ponteiros de bytes empacotados que apenas parecem um
            * endereco. */
@@ -2980,6 +3076,15 @@ int eom_main(int argc, const char **argv) {
         }
       }
       free(array_ptr_slots);
+      if (getenv("ELFONMAC_FIXDBG"))
+        fprintf(stderr, "[FIX] narrow tables=%zu skipped=%zu\n",
+                n_narrow_tables / 2, narrow_skipped);
+      free(narrow_tables);
+      narrow_tables = NULL;
+      n_narrow_tables = cap_narrow_tables = 0;
+      free(ref_slots);
+      ref_slots = NULL;
+      n_ref_slots = cap_ref_slots = 0;
     }
   } else if (do_fixup) {
     for (int i = 0; i < eh.e_phnum; i++) {
