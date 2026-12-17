@@ -2270,7 +2270,10 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
    * freely clobbers FP caller-saved registers. */
   {
     uint64_t fpbuf[64] __attribute__((aligned(16)));
-    eom_linux_ucontext_t lu;
+    /* Heap-free per-depth storage: the Linux ucontext is ~4.4 KB and
+     * nested signal invocations would otherwise multiply it on the stack. */
+    static __thread eom_linux_ucontext_t bridge_lu[4];
+    eom_linux_ucontext_t *lu = &bridge_lu[(unsigned)bridge_depth & 3];
 #if defined(__aarch64__) || defined(__arm64__)
     __asm__ volatile(
         "stp q0, q1, [%0]; stp q2, q3, [%0, #32]; stp q4, q5, [%0, #64];"
@@ -2313,10 +2316,10 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         guard_page = NULL;
     }
     {
-      eom_fill_linux_ucontext(&lu, (ucontext_t *)uctx, info);
+      eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
       if (s.flags & 0x4UL) {
         void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
-        fn(lsig, fake, &lu);
+        fn(lsig, fake, lu);
         if (guard_page) {
           mprotect(guard_page, guard_len, PROT_READ | PROT_WRITE);
           guard_page = NULL;
@@ -2330,10 +2333,10 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     /* Prefer resuming the private context over returning to the sigtramp:
      * the kernel may have rewritten the frame during the handler. */
 #if defined(__aarch64__) || defined(__arm64__)
-    if (!eom_guest_resume_ctx(&lu))
-      eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
+    if (!eom_guest_resume_ctx(lu))
+      eom_apply_linux_ucontext(lu, (ucontext_t *)uctx);
 #else
-    eom_apply_linux_ucontext(&lu, (ucontext_t *)uctx);
+    eom_apply_linux_ucontext(lu, (ucontext_t *)uctx);
 #endif
     if (getenv("ELFONMAC_DEBUG")) {
       uintptr_t cursp = 0;
@@ -2414,12 +2417,7 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     } else if (getenv("EOM_NO_BRIDGE")) {
       sa.sa_handler = (void (*)(int))act->handler;
     } else {
-#if defined(__aarch64__) || defined(__arm64__)
-      extern void eom_sig_bridge_wrap(int, siginfo_t *, void *);
-      sa.sa_sigaction = eom_sig_bridge_wrap;
-#else
       sa.sa_sigaction = eom_sig_bridge;
-#endif
     }
     sa.sa_mask = linux_sigset_to_mac(&act->mask);
     sa.sa_flags = linux_sa_flags_to_mac(act->flags) | SA_SIGINFO;

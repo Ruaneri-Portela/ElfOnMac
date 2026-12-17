@@ -708,13 +708,3 @@ _eom_guest_sigresume:
     ldr     x16, [sp, #24]
     add     sp, sp, #48
     br      x10
-
-/* Wrapper do handler de sinal: o sigtramp do Darwin guarda o ucontext em
- * x19/x20 e os usa no __sigreturn. Salvar/restaurar aqui garante que
- * qualquer clobber do bridge ou do handler do convidado nao os atinja. */
-.global _eom_sig_bridge_wrap
-_eom_sig_bridge_wrap:
-    stp x19, x20, [sp, #-16]!
-    bl  _eom_sig_bridge
-    ldp x19, x20, [sp], #16
-    ret
