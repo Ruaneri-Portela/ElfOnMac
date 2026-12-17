@@ -6341,6 +6341,118 @@ long hook_utime(const char *path, const void *times) {
   ts[1].tv_nsec = 0;
   return hook_utimensat(-100, path, ts, 0);
 }
+long hook_copy_file_range(int fd_in, long long *off_in, int fd_out,
+                          long long *off_out, size_t len, unsigned flags) {
+  (void)flags;
+  char b[65536];
+  size_t total = 0;
+  while (total < len) {
+    size_t want = len - total;
+    if (want > sizeof(b)) want = sizeof(b);
+    ssize_t r = off_in ? pread(fd_in, b, want, (off_t)*off_in)
+                       : read(fd_in, b, want);
+    if (r < 0) {
+      if (!total) return RET(-1);
+      break;
+    }
+    if (r == 0) break;
+    ssize_t w = off_out ? pwrite(fd_out, b, (size_t)r, (off_t)*off_out)
+                        : write(fd_out, b, (size_t)r);
+    if (w < 0) {
+      if (!total) return RET(-1);
+      break;
+    }
+    if (off_in) *off_in += r;
+    if (off_out) *off_out += w;
+    total += (size_t)w;
+    if (w < r) break;
+  }
+  return (long)total;
+}
+long hook_preadv2(int fd, const struct iovec *iov, int iovcnt, long off,
+                  long off_hi, int flags) {
+  (void)off_hi; (void)flags;
+  if (off == -1) return RET(readv(fd, iov, iovcnt));
+  return hook_preadv(fd, iov, iovcnt, off);
+}
+long hook_pwritev2(int fd, const struct iovec *iov, int iovcnt, long off,
+                   long off_hi, int flags) {
+  (void)off_hi; (void)flags;
+  if (off == -1) return RET(writev(fd, iov, iovcnt));
+  return hook_pwritev(fd, iov, iovcnt, off);
+}
+struct linux_mmsghdr {
+  struct linux_msghdr msg_hdr;
+  unsigned int msg_len;
+  unsigned int __pad;
+};
+long hook_recvmmsg(int fd, void *vec, unsigned vlen, unsigned flags,
+                   struct timespec *timeout) {
+  struct linux_mmsghdr *mm = vec;
+  unsigned done = 0;
+  int waitforone = (flags & 0x10000) != 0; /* MSG_WAITFORONE */
+  unsigned gflags = flags & ~(0x10000u | 0x40000000u); /* + MSG_CMSG_CLOEXEC */
+  for (unsigned i = 0; i < vlen; i++) {
+    if (timeout) {
+      int ms = (int)(timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000);
+      struct pollfd p = {fd, POLLIN, 0};
+      int pr = poll(&p, 1, ms);
+      if (pr == 0) {
+        if (!done) return fail(11); /* EAGAIN */
+        break;
+      }
+      if (pr < 0) {
+        if (!done) return RET(-1);
+        break;
+      }
+    }
+    long r = hook_recvmsg(fd, &mm[i].msg_hdr, (int)gflags);
+    if (r < 0) {
+      if (!done) return r;
+      break;
+    }
+    mm[i].msg_len = (unsigned)r;
+    done++;
+    if (waitforone) break;
+  }
+  return (long)done;
+}
+long hook_fchmodat2(int dirfd, const char *path, int mode, int flags) {
+  if (flags & ~0x100) return fail(22);
+  char mapped[EOM_PATH_CAP];
+  path = map_guest_path_at(dirfd, path, !(flags & 0x100), mapped, sizeof(mapped));
+  if (!path) return RET(-1);
+  return RET(fchmodat(mac_dirfd(dirfd), path, (mode_t)mode,
+                      flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0));
+}
+long hook_cachestat(int fd, unsigned long cstart, unsigned long clen,
+                    void *cstat, unsigned flags) {
+  (void)fd; (void)cstart; (void)clen; (void)flags;
+  if (cstat) memset(cstat, 0, 32); /* struct cachestat: hits/misses/evicted/recent */
+  return 0;
+}
+long hook_mseal(void *addr, size_t len, unsigned long flags) {
+  (void)addr; (void)len; (void)flags;
+  return 0; /* selagem e uma protecao extra: nao ha equivalente no Darwin */
+}
+long hook_process_madvise(int pidfd, const struct iovec *iov, size_t vlen,
+                          int advice, unsigned flags) {
+  (void)flags;
+  int pid = pidfd_pid(pidfd);
+  if (pid < 0) return fail(9);
+  if (pid != getpid()) return fail(1);
+  long total = 0;
+  for (size_t i = 0; i < vlen; i++) {
+    if (madvise(iov[i].iov_base, iov[i].iov_len, advice) < 0) return RET(-1);
+    total += (long)iov[i].iov_len;
+  }
+  return total;
+}
+long hook_sched_setparam(int pid, const void *param) {
+  int policy = (int)hook_sched_getscheduler(pid);
+  if (policy < 0) return policy;
+  return hook_sched_setscheduler(pid, policy, param);
+}
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   char mapped[EOM_PATH_CAP];
   linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));

@@ -817,13 +817,13 @@ void *get_syscall_function(int nr) {
   case 112: return hook_eperm;
   case 116: /* syslog */ return hook_syscall_enosys;
   case 117: /* ptrace */ return hook_syscall_enosys;
-  case 118: /* sched_setparam */ return hook_syscall_enosys;
+  case 118: return hook_sched_setparam;
   case 122: return hook_noop;
   case 127: return hook_sched_rr_get_interval;
   case 128: /* restart_syscall */ return hook_syscall_enosys;
   case 137: /* rt_sigtimedwait */ return hook_syscall_enosys;
   case 138: /* rt_sigqueueinfo */ return hook_syscall_enosys;
-  case 162: /* setdomainname */ return hook_syscall_enosys;
+  case 162: return hook_noop;
   case 170: return hook_eperm;
   case 171: /* adjtimex */ return hook_syscall_enosys;
   case 180: /* mq_open */ return hook_syscall_enosys;
@@ -859,12 +859,12 @@ void *get_syscall_function(int nr) {
   case 235: return hook_mbind;
   case 236: return hook_get_mempolicy;
   case 237: return hook_set_mempolicy;
-  case 238: /* migrate_pages */ return hook_syscall_enosys;
+  case 238: return hook_noop;
   case 239: /* move_pages */ return hook_syscall_enosys;
   case 240: /* rt_tgsigqueueinfo */ return hook_syscall_enosys;
   case 241: /* perf_event_open */ return hook_syscall_enosys;
   case 242: return hook_accept4;
-  case 243: /* recvmmsg */ return hook_syscall_enosys;
+  case 243: return hook_recvmmsg;
   case 262: /* fanotify_init */ return hook_syscall_enosys;
   case 263: /* fanotify_mark */ return hook_syscall_enosys;
   case 264: return hook_name_to_handle_at;
@@ -885,9 +885,9 @@ void *get_syscall_function(int nr) {
   case 282: /* userfaultfd */ return hook_syscall_enosys;
   case 283: return hook_membarrier;
   case 284: return hook_mlock2;
-  case 285: /* copy_file_range */ return hook_syscall_enosys;
-  case 286: /* preadv2 */ return hook_syscall_enosys;
-  case 287: /* pwritev2 */ return hook_syscall_enosys;
+  case 285: return hook_copy_file_range;
+  case 286: return hook_preadv2;
+  case 287: return hook_pwritev2;
   case 288: return hook_pkey_mprotect;
   case 289: return hook_pkey_alloc;
   case 290: return hook_pkey_free;
@@ -909,8 +909,8 @@ void *get_syscall_function(int nr) {
   case 436: return hook_close_range;
   case 437: return hook_openat2;
   case 438: return hook_pidfd_getfd;
-  case 439: /* faccessat2 */ return hook_syscall_enosys;
-  case 440: /* process_madvise */ return hook_syscall_enosys;
+  case 439: return hook_faccessat2;
+  case 440: return hook_process_madvise;
   case 441: /* epoll_pwait2 */ return hook_epoll_pwait2;
   case 442: /* mount_setattr */ return hook_syscall_enosys;
   case 443: /* quotactl_fd */ return hook_syscall_enosys;
@@ -919,9 +919,9 @@ void *get_syscall_function(int nr) {
   case 446: /* landlock_restrict_self */ return hook_syscall_enosys;
   case 448: /* process_mrelease */ return hook_syscall_enosys;
   case 449: /* futex_waitv */ return hook_syscall_enosys;
-  case 450: /* set_mempolicy_home_node */ return hook_syscall_enosys;
-  case 451: /* cachestat */ return hook_syscall_enosys;
-  case 452: /* fchmodat2 */ return hook_syscall_enosys;
+  case 450: return hook_noop;
+  case 451: return hook_cachestat;
+  case 452: return hook_fchmodat2;
   case 453: /* map_shadow_stack */ return hook_syscall_enosys;
   case 454: /* futex_wake */ return hook_syscall_enosys;
   case 455: /* futex_wait */ return hook_syscall_enosys;
@@ -931,7 +931,7 @@ void *get_syscall_function(int nr) {
   case 459: /* lsm_get_self_attr */ return hook_syscall_enosys;
   case 460: /* lsm_set_self_attr */ return hook_syscall_enosys;
   case 461: /* lsm_list_modules */ return hook_syscall_enosys;
-  case 462: /* mseal */ return hook_syscall_enosys;
+  case 462: return hook_mseal;
   case 463: /* setxattrat */ return hook_syscall_enosys;
   case 464: /* getxattrat */ return hook_syscall_enosys;
   case 465: /* listxattrat */ return hook_syscall_enosys;
@@ -1548,6 +1548,23 @@ int eom_hw_watch(uintptr_t addr) {
   /* E | PAC=EL0+EL1 | store-only | BAS covering all 8 bytes */
   ds.__wcr[0] = 1ULL | (3ULL << 1) | (2ULL << 3) | (0xffULL << 5);
   ds.__mdscr_el1 |= (1ULL << 15); /* KDE: also match EL1 (kernel) accesses */
+  cnt = ARM_DEBUG_STATE64_COUNT;
+  int rc = thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt);
+  mach_port_deallocate(mach_task_self(), th);
+  return rc == KERN_SUCCESS ? 0 : -1;
+}
+
+int eom_hw_singlestep(int enable) {
+  arm_debug_state64_t ds;
+  mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
+  thread_t th = mach_thread_self();
+  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
+      KERN_SUCCESS) {
+    mach_port_deallocate(mach_task_self(), th);
+    return -1;
+  }
+  if (enable) ds.__mdscr_el1 |= 1ULL;       /* SS: hardware single step */
+  else ds.__mdscr_el1 &= ~1ULL;
   cnt = ARM_DEBUG_STATE64_COUNT;
   int rc = thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt);
   mach_port_deallocate(mach_task_self(), th);

@@ -31,6 +31,7 @@ extern int dumphelper(const char*,int,char**);
 extern int64_t elf_x11_call(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 #include <capstone/capstone.h>
 #include <mach/mach.h>
+#include <mach/thread_act.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -164,6 +165,42 @@ void *eom_cur_frame(void) { return NULL; }
 uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
   if (last_msr_lr) *last_msr_lr = 0;
   return guest_fs_base;
+}
+
+/* Hardware write watchpoint on x86-64 via DR0/DR7 (parity with the arm64
+ * Mach debug-state implementation). */
+int eom_hw_watch(uintptr_t addr) {
+  x86_debug_state64_t ds;
+  mach_msg_type_number_t cnt = x86_DEBUG_STATE64_COUNT;
+  thread_t th = mach_thread_self();
+  if (thread_get_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
+      KERN_SUCCESS) {
+    mach_port_deallocate(mach_task_self(), th);
+    return -1;
+  }
+  ds.__dr0 = addr & ~7ULL;
+  ds.__dr7 &= ~0xF0001ULL;                    /* L0 | RW0 | LEN0 */
+  ds.__dr7 |= 0x1ULL | (0x1ULL << 16) | (0x2ULL << 18); /* enable, write, 8B */
+  cnt = x86_DEBUG_STATE64_COUNT;
+  int rc = thread_set_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, cnt);
+  mach_port_deallocate(mach_task_self(), th);
+  return rc == KERN_SUCCESS ? 0 : -1;
+}
+int eom_hw_watch_clear(void) {
+  x86_debug_state64_t ds;
+  mach_msg_type_number_t cnt = x86_DEBUG_STATE64_COUNT;
+  thread_t th = mach_thread_self();
+  if (thread_get_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
+      KERN_SUCCESS) {
+    mach_port_deallocate(mach_task_self(), th);
+    return -1;
+  }
+  ds.__dr0 = 0;
+  ds.__dr7 &= ~0xF0001ULL;
+  cnt = x86_DEBUG_STATE64_COUNT;
+  int rc = thread_set_state(th, x86_DEBUG_STATE64, (thread_state_t)&ds, cnt);
+  mach_port_deallocate(mach_task_self(), th);
+  return rc == KERN_SUCCESS ? 0 : -1;
 }
 
 uint64_t guest_to_host(uint64_t a) {
@@ -798,7 +835,7 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 168: return hook_eperm;
 case 169: return hook_reboot((int)a0, (int)a1, (int)a2, (void *)a3); /* reboot */
 case 170: return hook_sethostname((const char *)(uintptr_t)a0, (size_t)a1); /* sethostname */
-  case 171: /* setdomainname */ return hook_syscall_enosys();
+  case 171: return hook_noop;
   case 172: /* iopl */ return hook_syscall_enosys();
   case 173: /* ioperm */ return hook_syscall_enosys();
   case 174: /* create_module */ return hook_syscall_enosys();
@@ -970,7 +1007,7 @@ case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /
   case 436: return hook_close_range;
   case 437: return hook_openat2;
   case 438: return hook_pidfd_getfd;
-  case 439: /* faccessat2 */ return hook_syscall_enosys();
+  case 439: return hook_faccessat2;
   case 440: /* process_madvise */ return hook_syscall_enosys();
 case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (const struct timespec *)(uintptr_t)a3, (void *)(uintptr_t)a4, (size_t)a5); /* epoll_pwait2 */
   case 442: /* mount_setattr */ return hook_syscall_enosys();
@@ -981,7 +1018,7 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
   case 447: /* memfd_secret */ return hook_syscall_enosys();
   case 448: /* process_mrelease */ return hook_syscall_enosys();
   case 449: /* futex_waitv */ return hook_syscall_enosys();
-  case 450: /* set_mempolicy_home_node */ return hook_syscall_enosys();
+  case 450: return hook_noop;
   case 451: /* cachestat */ return hook_syscall_enosys();
   case 452: /* fchmodat2 */ return hook_syscall_enosys();
   case 453: /* map_shadow_stack */ return hook_syscall_enosys();

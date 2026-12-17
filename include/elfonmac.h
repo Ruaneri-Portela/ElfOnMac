@@ -37,6 +37,7 @@ void arch_reset_exec_ranges(void);
 int arch_is_exec_addr(uint64_t vaddr);
 int eom_hw_watch(uintptr_t addr);
 int eom_hw_watch_clear(void);
+int eom_hw_singlestep(int enable);
 void arch_add_imm_addr(uint64_t vaddr);
 void arch_add_fs_addr(uint64_t vaddr);
 void arch_reset_isa_lists(void);
@@ -299,6 +300,7 @@ long hook_flock(int fd, int operation);
 long hook_ioctl(int fd, unsigned long req, unsigned long arg);
 long hook_lseek(int fd, long offset, int whence);
 long hook_faccessat(int dirfd, const char *path, int mode, int flags);
+long hook_faccessat2(int dirfd, const char *path, int mode, int flags);
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz);
 long hook_chdir(const char *path);
 long hook_chroot(const char *path);
@@ -430,6 +432,21 @@ long hook_set_mempolicy(int mode, unsigned long *nodemask,
 long hook_select(int nfds, void *rfds, void *wfds, void *efds,
                  struct timeval *tv);
 long hook_utime(const char *path, const void *times);
+long hook_copy_file_range(int fd_in, long long *off_in, int fd_out,
+                          long long *off_out, size_t len, unsigned flags);
+long hook_preadv2(int fd, const struct iovec *iov, int iovcnt, long off,
+                  long off_hi, int flags);
+long hook_pwritev2(int fd, const struct iovec *iov, int iovcnt, long off,
+                   long off_hi, int flags);
+long hook_recvmmsg(int fd, void *vec, unsigned vlen, unsigned flags,
+                   struct timespec *timeout);
+long hook_fchmodat2(int dirfd, const char *path, int mode, int flags);
+long hook_cachestat(int fd, unsigned long cstart, unsigned long clen,
+                    void *cstat, unsigned flags);
+long hook_mseal(void *addr, size_t len, unsigned long flags);
+long hook_process_madvise(int pidfd, const struct iovec *iov, size_t vlen,
+                          int advice, unsigned flags);
+long hook_sched_setparam(int pid, const void *param);
 long hook_fsync(int fd);
 long hook_readahead(int fd, int64_t offset, size_t count);
 long hook_fdatasync(int fd);

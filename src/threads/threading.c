@@ -195,6 +195,20 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       if (r)
         return r;
     }
+    if (getenv("EOM_LOCK_REPAIR") && val == 0x80000000u) {
+      /* INT_MIN alone is an impossible musl lock state: a holder always
+       * stores at least INT_MIN+1. Release it and report a spurious wake. */
+      uint32_t expect = (uint32_t)INT32_MIN;
+      uint32_t before = __atomic_load_n(uaddr, __ATOMIC_RELAXED);
+      int changed = __atomic_compare_exchange_n(uaddr, &expect, 0, 0,
+                                                __ATOMIC_RELEASE,
+                                                __ATOMIC_RELAXED);
+      if (getenv("EOM_FUTEX_DEBUG"))
+        fprintf(stderr, "[REPAIR] before=%#x changed=%d after=%#x expect=%#x\n",
+                before, changed, __atomic_load_n(uaddr, __ATOMIC_RELAXED),
+                expect);
+      return -11;
+    }
     waiter_t w = { .magic_head = WAITER_MAGIC, .addr = uaddr,
                    .mask = mask, .magic_tail = WAITER_MAGIC };
     if (pthread_cond_init(&w.cond, NULL))

@@ -589,9 +589,18 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     }
     {
       extern int g_hw_watch_active;
+      static int ss_pending, hits;
       if (sig == SIGTRAP && g_hw_watch_active) {
-        g_hw_watch_active = 0;
-        eom_hw_watch_clear();
+        if (ss_pending) {
+          /* The watched store executed; drop single step and keep watching. */
+          ss_pending = 0;
+          eom_hw_singlestep(0);
+          if (++hits >= 40) {
+            eom_hw_watch_clear();
+            g_hw_watch_active = 0;
+          }
+          return;
+        }
 #if defined(__aarch64__) || defined(__arm64__)
         uintptr_t wpc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
 #else
@@ -599,9 +608,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
 #endif
         uintptr_t woff = 0;
         const char *wmod = eom_module_name(wpc, &woff);
-        fprintf(stderr, "[HW-WATCH] hit pc=%#llx at=%s+%#llx\n",
+        fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx\n", hits,
                 (unsigned long long)wpc, wmod ? wmod : "?",
                 (unsigned long long)woff);
+        ss_pending = 1;
+        eom_hw_singlestep(1);
         return;
       }
     }
