@@ -58,4 +58,3 @@ eom_regression(hvf_descriptors hvf_descriptors_test.c ${EOM_ROOT}/src/lib/engine
 
 eom_regression(hvf_image hvf_image_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/image.c)
 
-eom_regression(hvf_filesystem hvf_filesystem_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/filesystem.c)

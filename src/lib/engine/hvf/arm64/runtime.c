@@ -7,7 +7,6 @@
 #include "elfonmac.h"
 #include <time.h>
 #include "elf.h"
-#include "filesystem.h"
 #include "guest_stack.h"
 #include <Hypervisor/Hypervisor.h>
 #include <errno.h>
@@ -57,7 +56,8 @@ static int load_elf(struct guest *g, const char *path)
     g->start_pc = image.entry;
     uint64_t end = image.end;
     if (image.interpreter[0]) {
-        int fd = hvf_fs_open(g->root, image.interpreter, 0);
+        /* Mesmo VFS do backend native (g_chroot_dir vem de --root). */
+        int fd = (int)hook_openat(-100 /* AT_FDCWD */, image.interpreter, 0, 0);
         if (fd < 0) {
             fprintf(stderr, "hvf: cannot open guest interpreter %s (configure EOM_HVF_ROOT)\n",
                     image.interpreter);
