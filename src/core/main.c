@@ -1333,7 +1333,7 @@ int main(int argc, const char **argv) {
    * is used only inside the PROT_NONE arena owned by this loader. */
   if (eh.e_machine == EM_AARCH64) {
     size_t span = (size_t)(hi - lo);
-    jit_region_external_size = 4ULL * 1024 * 1024;
+    jit_region_external_size = 16ULL * 1024 * 1024;
     uintptr_t image_end = (uintptr_t)base + span;
     if (arm_arena != MAP_FAILED) {
       uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
@@ -1545,6 +1545,20 @@ int main(int argc, const char **argv) {
                 MAP_PRIVATE | MAP_ANON, -1, 0);
     if (ib == MAP_FAILED)
       die("mmap interp");
+#ifdef __aarch64__
+    if (arm_arena != MAP_FAILED) {
+      uintptr_t end = (uintptr_t)arm_arena + arm_arena_size;
+      size_t bytes = 16*1024*1024;
+      for (unsigned i=0; i<2; i++) {
+        uintptr_t pool = end - bytes - i*80ULL*1024*1024;
+        if (image_end <= pool && (jit_end <= pool || jit_start >= pool+bytes) &&
+            ((uintptr_t)ib + ispan <= pool || (uintptr_t)ib >= pool+bytes)) {
+          extern void arch_reserve_pool(uintptr_t, size_t);
+          arch_reserve_pool(pool, bytes);
+        }
+      }
+    }
+#endif
     if (eom_vm_register_image(ib, ispan)) die("register interpreter image");
     for (int i = 0; i < ieh.e_phnum; i++) {
       if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)

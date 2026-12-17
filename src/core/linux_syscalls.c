@@ -2672,6 +2672,8 @@ static void *thread_starter(void *arg) {
             (unsigned long long)t.regs[30], (unsigned long long)t.regs[0],
             (unsigned long long)pair0, (unsigned long long)pair1);
   }
+  extern void arch_register_tp(uintptr_t);
+  arch_register_tp(t.tls);
   run_guest_thread(t.stack, t.tls, t.regs);
   return NULL; /* nao deve acontecer */
 }
@@ -3258,6 +3260,10 @@ static int eom_open_virtual_etc(const char *path, int flags) {
 }
 
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
+  /* Extracted root filesystems may contain regular placeholders. Never
+   * let redirected output become input to the next guest process. */
+  if (path && !strcmp(path, "/dev/null"))
+    return RET(open("/dev/null", linux_to_mac_open_flags(flags), mode));
   if (path && (dirfd == -100 || path[0] == '/') &&
       !(g_chroot_dir && g_chroot_dir[0])) {
     int vfd = eom_open_virtual_etc(path, flags);
@@ -4080,6 +4086,12 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
                      int flags) {
   if (!buf) return fail(14);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (path && !strcmp(path, "/dev/null")) {
+    struct stat st;
+    if (stat("/dev/null", &st)) return RET(-1);
+    fill_linux_stat(buf, &st);
+    return 0;
+  }
   if (path && dirfd == -100 &&
       (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0))
     proc_refresh(path);
