@@ -30,10 +30,13 @@
   loops e `$status` funcionam após a correção do frame do slice JIT
   (`e46f4b6`), e o shell interativo funciona com prompt customizado.
   Substituição de comando (`set x (uname)`) ainda trava, então o prompt
-  padrão nunca aparece. A espera presa é um `sem_wait` cujo contador em TLS
-  (TP+0x4b8) vale `INT_MIN`; o escritor não foi capturado (watchpoints de
-  hardware só veem o memset de init do TLS, e o lldb não instala breakpoints
-  na memória mapeada pelo loader). Os acessos do convidado ao TP são
+  padrão nunca aparece. A palavra de futex presa vale `INT_MIN` em
+  `TP-0x4b8`; verificou-se que o TP do convidado é `builtin_tls+0x130` na BSS
+  da ld-musl, então essa palavra é uma estática da musl na área do
+  `main_tls`, não um contador de semáforo TLS. O escritor segue não
+  identificado (o lldb não instala breakpoints na memória mapeada pelo
+  loader; watchpoints de hardware funcionam mas só pegaram escritas de
+  inicialização). Os acessos do convidado ao TP são
   virtualizados (`TPIDR_EL0` fica no TP do host) e as heurísticas antigas de
   troca de TP não rodam mais.
 - A entrega de sinais pelo bridge ainda depende de recuperação heurística

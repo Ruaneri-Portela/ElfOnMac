@@ -29,10 +29,12 @@
 - **fish**: external foreground commands, pipelines, redirections, loops and
   `$status` work after the JIT-slice frame fix (`e46f4b6`), and the interactive
   shell works with a custom prompt. Command substitution (`set x (uname)`)
-  still hangs, so the default prompt never appears. The stuck wait is a
-  `sem_wait` whose TLS counter (TP+0x4b8) holds `INT_MIN`; the writer has not
-  been captured (hardware watchpoints only see the TLS-init memset, and lldb
-  cannot install breakpoints in loader-mapped memory). Guest TP accesses are
+  still hangs, so the default prompt never appears. The stuck futex word
+  holds `INT_MIN` at `TP-0x4b8`; the guest TP was verified to be
+  `builtin_tls+0x130` inside ld-musl's BSS, so this word is a musl static in
+  the `main_tls` area, not a TLS semaphore counter. The writer is still not
+  identified (lldb cannot install breakpoints in loader-mapped memory;
+  hardware watchpoints work but only caught init-time writers). Guest TP accesses are
   virtualized (`TPIDR_EL0` stays on the host TP) and the old TP-switching
   heuristics no longer run.
 - Signal delivery through the bridge still relies on heuristic TP/pointer
