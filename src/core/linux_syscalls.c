@@ -1098,6 +1098,7 @@ long hook_exit_group(int code) {
 }
 extern __thread int *g_clear_child_tid;
 int g_hw_watch_active;
+uintptr_t g_hw_watch_addr;
 long hook_set_tid_address(void *tidptr) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   {
@@ -2227,6 +2228,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       uintptr_t addr = eom_shadow_tp(NULL) + strtoull(wo, NULL, 0);
       if (eom_hw_watch(addr) == 0) {
         g_hw_watch_active = 1;
+        g_hw_watch_addr = addr;
         fprintf(stderr, "[HW-WATCH] armed %#llx (tp+%s) at signal\n",
                 (unsigned long long)addr, wo);
       }
@@ -5310,6 +5312,11 @@ long hook_io_cancel(unsigned long ctx, void *iocb, void *result) {
     break;
   }
   pthread_mutex_unlock(&g_aio_lock);
+  if (rc == 0) {
+    char tok;
+    ssize_t rd = read(cfd, &tok, 1); /* remove o sinal do evento cancelado */
+    (void)rd;
+  }
   return rc;
 }
 long hook_io_pgetevents(unsigned long ctx, long min_nr, long nr, void *events,

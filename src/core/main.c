@@ -593,10 +593,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       if (sig == SIGTRAP && g_hw_watch_active) {
         static uintptr_t last_pc;
         static int suppressed;
+        extern uintptr_t g_hw_watch_addr;
         if (ss_pending) {
-          /* The watched store executed; drop single step and keep watching. */
+          /* The watched store executed with the watchpoint disarmed:
+           * re-arm it and drop single step. */
           ss_pending = 0;
           eom_hw_singlestep(0);
+          eom_hw_watch(g_hw_watch_addr);
           if (++hits >= 20000) {
             eom_hw_watch_clear();
             g_hw_watch_active = 0;
@@ -622,6 +625,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                   (unsigned long long)woff);
         }
         ss_pending = 1;
+        eom_hw_watch_clear();   /* arm the single step without the watchpoint */
         eom_hw_singlestep(1);
         return;
       }
@@ -2404,6 +2408,20 @@ int main(int argc, const char **argv) {
         nexr++;
       }
     }
+    /* Intervalos gravaveis da imagem: alvos plausiveis de ponteiros
+     * absolutos guardados em .data (tabelas de specs, vtables estaticas). */
+    struct { uint64_t a, s; } wrr[8];
+    int nwrr = 0;
+    for (int i = 0; i < eh.e_phnum && nwrr < 8; i++) {
+      Elf64_Phdr wp;
+      if (pread(fd, &wp, sizeof(wp), eh.e_phoff + i * sizeof(wp)) != sizeof(wp))
+        continue;
+      if (wp.p_type == PT_LOAD && (wp.p_flags & PF_W)) {
+        wrr[nwrr].a = wp.p_vaddr;
+        wrr[nwrr].s = wp.p_memsz;
+        nwrr++;
+      }
+    }
     for (int i = 0; i < eh.e_shnum; i++) {
       Elf64_Shdr sh;
       if (pread(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != sizeof(sh))
@@ -2610,21 +2628,27 @@ int main(int argc, const char **argv) {
                            getenv("EOM_SCAN_DATA_ALL") != NULL;
             if (!ptr_section && !sym_ptr && !data_all &&
                 !arch_is_exec_addr(v)) {
-              /* Ponteiro em secao gravavel para objeto em .bss (variavel
-               * global estatica nao exportada): biasar apenas alvos
-               * NOBITS, nao qualquer valor na faixa da imagem. */
-              int bss_ptr = 0;
-              if (writable)
-                for (size_t k = 0; k < n_nobits; k++)
-                  if (v >= nobits_va[k] && v < nobits_va[k] + nobits_sz[k]) {
-                    bss_ptr = 1;
-                    break;
-                  }
-              if (!bss_ptr)
+              /* Ponteiro em secao gravavel para outro objeto gravavel da
+               * imagem (.bss/.data: variavel global estatica nao
+               * exportada). Inteiros raramente caem nesse intervalo. */
+              int data_ptr = 0;
+              if (writable) {
+                for (size_t k = 0; k < n_nobits && !data_ptr; k++)
+                  if (v >= nobits_va[k] && v < nobits_va[k] + nobits_sz[k])
+                    data_ptr = 1;
+                for (int k = 0; k < nwrr && !data_ptr; k++)
+                  if (v >= wrr[k].a && v < wrr[k].a + wrr[k].s)
+                    data_ptr = 1;
+              }
+              if (!data_ptr)
                 continue;
             }
           }
           v += (uint64_t)bias;
+          if (getenv("ELFONMAC_FIXDBG"))
+            fprintf(stderr, "[FIX] bias %s+%#llx %#llx\n", name,
+                    (unsigned long long)off,
+                    (unsigned long long)(v - (uint64_t)bias));
           memcpy(seg + off, &v, 8);
           fixed_up++;
         }
