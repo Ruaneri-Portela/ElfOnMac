@@ -3701,6 +3701,12 @@ static void *thread_starter(void *arg) {
   }
   extern void arch_register_tp(uintptr_t);
   arch_register_tp(t.tls);
+  if (getenv("ELFONMAC_DEBUG")) {
+    sigset_t cur;
+    sigprocmask(0, NULL, &cur);
+    fprintf(stderr, "[THR-MASK] start sigchld=%d sigusr1=%d\n",
+            sigismember(&cur, SIGCHLD), sigismember(&cur, SIGUSR1));
+  }
   {
     const char *wo = getenv("EOM_HW_WATCH_TPOFF");
     if (wo && t.tls && !g_hw_watch_on) {
