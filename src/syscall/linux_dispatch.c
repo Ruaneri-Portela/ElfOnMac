@@ -2997,9 +2997,9 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
     sigset_t now;
     sigprocmask(0, NULL, &now);
     fprintf(stderr,
-            "[MASK] pid=%d how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n",
-            getpid(), how, set ? (unsigned long long)*set : 0ULL, r,
-            sigismember(&now, SIGCHLD), mod ? mod : "?",
+            "[MASK] th=%p how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n",
+            (void *)pthread_self(), how, set ? (unsigned long long)*set : 0ULL,
+            r, sigismember(&now, SIGCHLD), mod ? mod : "?",
             (unsigned long long)off);
   }
   if (getenv("EOM_DEBUG_ABORT"))
@@ -11276,4 +11276,42 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
   default:
     return fail(95); /* EOPNOTSUPP */
   }
+}
+
+/* ---- futex_wake/wait/requeue (ABI nova, 454-456) --------------------
+ * Mapeiam para o futex(2) classico; a mascara de bitset e ignorada (o
+ * conjunto de waiters do host nao filtra por bits). */
+long hook_futex_wake(void *uaddr, unsigned int flags, int nr_wake,
+                     unsigned long mask) {
+  (void)mask;
+  int op = 1 | ((flags & 128) ? 128 : 0); /* FUTEX_WAKE[_PRIVATE] */
+  return hook_futex(uaddr, op, nr_wake, NULL, NULL, 0);
+}
+long hook_futex_wait(void *uaddr, unsigned long val, unsigned long mask,
+                     unsigned int flags, const struct timespec *timeout,
+                     int clockid) {
+  (void)mask;
+  (void)clockid;
+  int op = ((flags & 128) ? 128 : 0); /* FUTEX_WAIT[_PRIVATE] */
+  return hook_futex(uaddr, op, (int)val, (void *)timeout, NULL, 0);
+}
+long hook_futex_requeue(void *uaddr, unsigned int flags, int nr_wake,
+                        int nr_requeue, void *uaddr2, unsigned long mask) {
+  (void)mask;
+  int op = 3 | ((flags & 128) ? 128 : 0); /* FUTEX_REQUEUE[_PRIVATE] */
+  return hook_futex(uaddr, op, nr_wake, NULL, uaddr2, nr_requeue);
+}
+
+/* ---- vhangup/restart_syscall/rt_sigqueueinfo ------------------------ */
+long hook_vhangup(void) { return 0; /* sem terminal real para revogar */ }
+long hook_restart_syscall(void) { return fail(4); /* EINTR: nada a reiniciar */ }
+long hook_rt_sigqueueinfo(int pid, int sig, void *info) {
+  (void)info; /* o payload sigqueue nao e transportado */
+  int hs = lin_to_mac_sig(sig);
+  if (hs <= 0) return fail(22);
+  return RET(kill(pid, hs));
+}
+long hook_rt_tgsigqueueinfo(int tgid, int tid, int sig, void *info) {
+  (void)tgid;
+  return hook_rt_sigqueueinfo(tid, sig, info);
 }
