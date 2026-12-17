@@ -48,6 +48,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 
 extern int main(int, const char **);
 extern uintptr_t g_host_tp;
+extern int g_virtual_tp;
 extern uintptr_t g_guest_tp_good;
 extern __thread uintptr_t g_thread_guest_tp_good;
 #if defined(__aarch64__) || defined(__arm64__)
@@ -289,7 +290,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                 memcpy((void *)(uintptr_t)slot, &nv, sizeof(nv));
               break;
             }
-            if (cur < 0x10000)
+            if (cur < 0x10000 && !g_virtual_tp)
               __asm__ volatile("msr tpidr_el0, %0" ::"r"(good) : "memory");
             return;
           }
@@ -721,6 +722,10 @@ const char *g_guest_elf;
 
 /* estado arm64 compartilhado com os hooks (linux_syscalls.c) */
 uintptr_t g_host_tp;
+/* TPIDR_EL0 always keeps the host TP; guest TP accesses are patched to a
+ * per-thread shadow, so signal delivery and sigreturn always see a valid
+ * Darwin TP. Set to 0 only to reproduce the legacy switching design. */
+int g_virtual_tp = 1;
 uintptr_t g_guest_tp;
 uintptr_t g_guest_tp_good;
 /* auxv inicial do convidado, copiado por _run_linux_entry (arm64) */
@@ -1810,7 +1815,9 @@ int main(int argc, const char **argv) {
           mprotect((void *)cand, itramp_size,
                    PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
         itramp = cand;
+#if defined(__aarch64__) || defined(__arm64__)
         arch_set_module_jit((void *)cand, itramp_size);
+#endif
         if (elfonmac_verbose)
           fprintf(stderr, "[+] interp trampoline area @ %p\n", (void *)cand);
       }
@@ -1831,8 +1838,12 @@ int main(int argc, const char **argv) {
       if (mprotect((void *)ms, me - ms, prot) < 0)
         die("mprotect interp");
     }
+#if defined(__aarch64__) || defined(__arm64__)
     if (itramp)
       arch_set_module_jit(NULL, 0);
+#else
+    (void)itramp;
+#endif
     arch_reset_exec_ranges();
     free(iph);
     if (getenv("ELFONMAC_FIXDBG")) {
@@ -2823,10 +2834,9 @@ int main(int argc, const char **argv) {
 #endif
 
   close(fd);
-  /* TLS do convidado: nenhuma chamada de libc depois disto */
-#if defined(__aarch64__) || defined(__arm64__)
-  __asm__ volatile("msr tpidr_el0, %0" ::"r"(g_guest_tp) : "memory");
-#endif
+  /* TPIDR_EL0 stays on the host TP: the guest TP is virtualized through
+   * the patched MRS/MSR tpidr_el0 trampolines (arch_enter registers the
+   * initial value in the per-thread shadow). */
 
   /* The image (and any patched svc sites) was written with plain stores;
    * publish it to the instruction stream before the first fetch. */

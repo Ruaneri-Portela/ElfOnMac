@@ -829,6 +829,7 @@ static inline void *guest_lr(void) { return NULL; }
 static inline uint64_t *cur_save_frame(void) { return NULL; }
 #endif
 extern uintptr_t g_host_tp;
+extern int g_virtual_tp;
 static inline uintptr_t enter_host_tls(void) {
   uintptr_t tp;
   EOM_READ_TP(tp);
@@ -864,7 +865,9 @@ uintptr_t eom_host_tls_enter(void) {
   return g.tp;
 }
 void eom_host_tls_leave(uintptr_t guest_tp) {
-  if(guest_tp)EOM_WRITE_TP(guest_tp);
+  /* Guest TP is virtual: the real TPIDR_EL0 always stays on the host TP,
+   * so there is nothing to restore here. */
+  (void)guest_tp;
 }
 
 /* ============================================================
@@ -1004,6 +1007,7 @@ static int linux_to_mac_open_flags(int f) {
   if (f & LINUX_O_TRUNC) m |= O_TRUNC;
   if (f & LINUX_O_APPEND) m |= O_APPEND;
   if (f & LINUX_O_NONBLOCK) m |= O_NONBLOCK;
+  if (f & LINUX_O_NOCTTY) m |= O_NOCTTY;
   /* macOS recusa O_DIRECTORY em symlinks; omitimos o sinalizador */
   if (f & LINUX_O_NOFOLLOW) m |= O_NOFOLLOW;
   if (f & LINUX_O_CLOEXEC) m |= O_CLOEXEC;
@@ -1537,7 +1541,7 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
       }
       break;
     }
-    EOM_WRITE_TP(good);
+    if (!g_virtual_tp) EOM_WRITE_TP(good);
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[RECOVER-TP] errno x%u %#llx->%#llx tp=%#llx spill=%d\n",
               rn, (unsigned long long)base, (unsigned long long)fixed,
@@ -1568,7 +1572,7 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
     return 0;
   uint64_t fixed_base = (uint64_t)((int64_t)good + delta);
   regs[rn] = fixed_base;
-  EOM_WRITE_TP(good);
+  if (!g_virtual_tp) EOM_WRITE_TP(good);
   if (getenv("ELFONMAC_DEBUG")) {
     char b[192], *p = b;
     memcpy(p, "[RECOVER-TP] base=", 18); p += 18;
@@ -1863,6 +1867,67 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
   uc->uc_mcontext->__ss.__pc = mc->pc;
   uc->uc_mcontext->__ss.__cpsr = (uint32_t)mc->pstate;
 }
+#elif defined(__x86_64__)
+/* Layout ABI do ucontext_t do Linux x86-64 (sigcontext do kernel). */
+struct eom_linux_sigcontext_x86 {
+  uint64_t gregs[23];
+  void *fpregs;
+  uint64_t __reserved1[8];
+};
+typedef struct {
+  uint64_t uc_flags;
+  uint64_t uc_link;
+  struct { uint64_t ss_sp; int32_t ss_flags; int32_t __pad; uint64_t ss_size; } uc_stack;
+  struct eom_linux_sigcontext_x86 uc_mcontext;
+  uint64_t uc_sigmask[16];
+} eom_linux_ucontext_t;
+
+/* Indices em gregs, iguais aos REG_* do kernel Linux x86-64. */
+enum {
+  EOM_X86_R8 = 0, EOM_X86_RDI = 8, EOM_X86_RSI = 9, EOM_X86_RBP = 10,
+  EOM_X86_RBX = 11, EOM_X86_RDX = 12, EOM_X86_RAX = 13, EOM_X86_RCX = 14,
+  EOM_X86_RSP = 15, EOM_X86_RIP = 16, EOM_X86_EFL = 17, EOM_X86_CSGSFS = 18,
+  EOM_X86_ERR = 19, EOM_X86_TRAPNO = 20, EOM_X86_OLDMASK = 21, EOM_X86_CR2 = 22
+};
+
+static int valid_uctx(ucontext_t *uc) {
+  return uc && (uintptr_t)uc >= 0x10000 && uc->uc_mcontext &&
+         (uintptr_t)uc->uc_mcontext >= 0x10000;
+}
+
+static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc,
+                                    siginfo_t *info) {
+  memset(lu, 0, sizeof(*lu));
+  if (!valid_uctx(uc))
+    return;
+  const struct __darwin_x86_thread_state64 *ss = &uc->uc_mcontext->__ss;
+  uint64_t *g = lu->uc_mcontext.gregs;
+  g[0] = ss->__r8;  g[1] = ss->__r9;  g[2] = ss->__r10; g[3] = ss->__r11;
+  g[4] = ss->__r12; g[5] = ss->__r13; g[6] = ss->__r14; g[7] = ss->__r15;
+  g[EOM_X86_RDI] = ss->__rdi; g[EOM_X86_RSI] = ss->__rsi;
+  g[EOM_X86_RBP] = ss->__rbp; g[EOM_X86_RBX] = ss->__rbx;
+  g[EOM_X86_RDX] = ss->__rdx; g[EOM_X86_RAX] = ss->__rax;
+  g[EOM_X86_RCX] = ss->__rcx; g[EOM_X86_RSP] = ss->__rsp;
+  g[EOM_X86_RIP] = ss->__rip; g[EOM_X86_EFL] = ss->__rflags;
+  g[EOM_X86_CSGSFS] = (uint64_t)(uint16_t)ss->__cs |
+                      ((uint64_t)(uint16_t)ss->__gs << 16) |
+                      ((uint64_t)(uint16_t)ss->__fs << 32);
+  g[EOM_X86_CR2] = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+}
+
+static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
+  if (!valid_uctx(uc))
+    return;
+  struct __darwin_x86_thread_state64 *ss = &uc->uc_mcontext->__ss;
+  const uint64_t *g = lu->uc_mcontext.gregs;
+  ss->__r8 = g[0];  ss->__r9 = g[1];  ss->__r10 = g[2]; ss->__r11 = g[3];
+  ss->__r12 = g[4]; ss->__r13 = g[5]; ss->__r14 = g[6]; ss->__r15 = g[7];
+  ss->__rdi = g[EOM_X86_RDI]; ss->__rsi = g[EOM_X86_RSI];
+  ss->__rbp = g[EOM_X86_RBP]; ss->__rbx = g[EOM_X86_RBX];
+  ss->__rdx = g[EOM_X86_RDX]; ss->__rax = g[EOM_X86_RAX];
+  ss->__rcx = g[EOM_X86_RCX]; ss->__rsp = g[EOM_X86_RSP];
+  ss->__rip = g[EOM_X86_RIP]; ss->__rflags = g[EOM_X86_EFL];
+}
 #endif
 
 static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
@@ -1972,6 +2037,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     eom_resume_guest(uctx);
     return;
   }
+#if defined(__aarch64__) || defined(__arm64__)
   if (getenv("ELFONMAC_DEBUG") && (sig == 11 || sig == 10 || sig == 4 ||
                                   sig == 7 || sig == 8 || sig == 6)) {
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -2119,6 +2185,7 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
 #endif
   }
+#endif /* arm64-only register dump */
   if (!s.handler || s.handler == (void *)1) return;
   uintptr_t old_tp;
   EOM_READ_TP(old_tp);
@@ -2128,8 +2195,8 @@ static void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
                   : g_thread_guest_tp_good > 0x10000
                       ? g_thread_guest_tp_good
                       : g_guest_tp_good;
-  if (gtp)
-    EOM_WRITE_TP(gtp);
+  /* Guest TP is virtual: TPIDR_EL0 stays on the host TP while the guest
+   * handler runs, so a nested signal always finds a valid Darwin TP. */
   unsigned char fake[160];
   memset(fake, 0, sizeof(fake));
   int signo = lsig; /* numeracao Linux no siginfo do convidado */
@@ -2878,7 +2945,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
                 unsigned long resume_pc, void *frame) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n",
+    fprintf(stderr, "[EXECDBG] clone ENTER flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n",
             flags, stack, (void *)ptid, tls, (void *)ctid);
   (void)unused_x5;
   /* Linux clone ABI: x0=flags x1=stack x2=ptid x3=tls x4=ctid.
@@ -2950,7 +3017,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       close(vf_pipe[1]);
       (void)high;
     }
-    EOM_WRITE_TP(g_guest_tp);
+    EOM_WRITE_TP(g_host_tp);
     /* Linux clone installs the requested child stack before returning to
      * userspace. fork() does not, so reproduce that part of the ABI in the
      * saved guest frame. The trampoline uses saved x28 as the address of its
@@ -3489,6 +3556,38 @@ static int eom_is_full_fd(int fd) {
   return fd >= 0 && fd < 1024 && g_eom_full_fds[fd];
 }
 
+/* O macOS expoe os slaves de pty como /dev/ttysNNN, mas o userland Linux
+ * espera /dev/pts/N. O TIOCGPTN preenche esta tabela para que o
+ * open("/dev/pts/N") seguinte (feito pelo openpty) chegue ao slave certo. */
+#define EOM_PTY_SLOTS 128
+static struct {
+  unsigned int n;
+  char path[128];
+} g_eom_ptys[EOM_PTY_SLOTS];
+static void eom_pty_register(unsigned int n, const char *path) {
+  for (int i = 0; i < EOM_PTY_SLOTS; i++) {
+    if (g_eom_ptys[i].path[0] && g_eom_ptys[i].n != n) continue;
+    g_eom_ptys[i].n = n;
+    snprintf(g_eom_ptys[i].path, sizeof(g_eom_ptys[i].path), "%s", path);
+    return;
+  }
+}
+static const char *eom_pty_lookup(unsigned int n) {
+  for (int i = 0; i < EOM_PTY_SLOTS; i++)
+    if (g_eom_ptys[i].path[0] && g_eom_ptys[i].n == n)
+      return g_eom_ptys[i].path;
+  return NULL;
+}
+/* Devolve o caminho Darwin do slave para um caminho Linux /dev/pts/N,
+ * ou NULL quando nao e desse formato. */
+static const char *eom_pty_slave_path(const char *path) {
+  unsigned int n;
+  char tail;
+  if (!path || strncmp(path, "/dev/pts/", 9)) return NULL;
+  if (sscanf(path + 9, "%u%c", &n, &tail) != 1) return NULL;
+  return eom_pty_lookup(n);
+}
+
 /* /etc/passwd e /etc/group sinteticos a partir do host (getpwent/getgrent):
  * sem isto, getpwuid do convidado leia o arquivo do macOS (sem o usuario). */
 static int eom_open_virtual_etc(const char *path, int flags) {
@@ -3527,6 +3626,16 @@ static int eom_open_virtual_etc(const char *path, int flags) {
 }
 
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
+  /* O rootfs nao tem os device nodes de pty: /dev/ptmx e o multiplexador
+   * real do host, e /dev/pts/N e traduzido para o slave /dev/ttysNNN que o
+   * TIOCGPTN registrou. */
+  if (path && (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx")))
+    return RET(open("/dev/ptmx", linux_to_mac_open_flags(flags), mode));
+  if (path && !strncmp(path, "/dev/pts/", 9)) {
+    const char *slave = eom_pty_slave_path(path);
+    if (!slave) return fail(2); /* ENOENT */
+    return RET(open(slave, linux_to_mac_open_flags(flags), mode));
+  }
   /* Extracted root filesystems may contain regular placeholders. Never
    * let redirected output become input to the next guest process. */
   if (path && !strcmp(path, "/dev/null"))
@@ -4238,7 +4347,24 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   }
   case 0x5410: r = TIOCSPGRP; break; /* TCSETPGRP */
   case 0x540E: r = TIOCSCTTY; break;  /* TIOCSCTTY */
+  case 0x40045431: { /* TIOCSPTLCK: o grantpt do musl e no-op */
+    int lock = arg ? *(int *)(uintptr_t)arg : 0;
+    if (lock) return 0; /* o macOS nao mantem lock no pty */
+    ioctl(fd, TIOCPTYGRANT, 0); /* dono do slave passa a ser o chamador */
+    return RET(ioctl(fd, TIOCPTYUNLK, 0));
+  }
+  case 0x80045430: { /* TIOCGPTN -> TIOCPTYGNAME */
+    char name[128] = {0};
+    if (ioctl(fd, TIOCPTYGNAME, name) < 0) return RET(-1);
+    unsigned int n;
+    if (sscanf(name, "/dev/ttys%u", &n) != 1) return fail(22);
+    eom_pty_register(n, name);
+    if (!arg) return fail(14);
+    *(unsigned int *)(uintptr_t)arg = n;
+    return 0;
+  }
   case 0x541B: r = FIONREAD; break;
+  case 0x5452: r = FIOASYNC; break; /* FIOASYNC: valor difere no Darwin */
   case 0x5421: { /* FIONBIO: o valor do request difere no Darwin */
     int *on = (int *)(uintptr_t)arg;
     if (!on) return fail(14);
@@ -4554,6 +4680,21 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
     fill_linux_stat(buf, &st);
     return 0;
   }
+  if (path && (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx"))) {
+    struct stat st;
+    if (stat("/dev/ptmx", &st)) return RET(-1);
+    fill_linux_stat(buf, &st);
+    return 0;
+  }
+  if (path && !strncmp(path, "/dev/pts/", 9)) {
+    const char *slave = eom_pty_slave_path(path);
+    if (slave) {
+      struct stat st;
+      if (stat(slave, &st)) return RET(-1);
+      fill_linux_stat(buf, &st);
+      return 0;
+    }
+  }
   if (path && dirfd == -100 &&
       (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0))
     proc_refresh(path);
@@ -4777,29 +4918,7 @@ long hook_munmap_g(void *addr, size_t len) {
 }
 long hook_mprotect_g(void *addr, size_t len, int prot) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  long r = RET(eom_vm_protect(addr, len, prot));
-  if (elf_debug()) {
-    uint64_t *fr = cur_save_frame();
-    uint64_t lr = fr ? fr[496 / 8] : 0;
-    uintptr_t off = 0;
-    const char *m = lr ? eom_module_name(lr - 4, &off) : NULL;
-    fprintf(stderr, "[DBG] mprotect(%p,%#zx,%d) -> %ld from %s+%#llx\n", addr,
-            len, prot, r, m ? m : "?", (unsigned long long)off);
-    uint64_t fp = fr ? fr[488 / 8] : 0;
-    for (int d = 0; d < 12 && fp > 0x10000; d++) {
-      uint64_t nfp = 0, nlr = 0;
-      memcpy(&nfp, (void *)(uintptr_t)fp, 8);
-      memcpy(&nlr, (void *)(uintptr_t)(fp + 8), 8);
-      uintptr_t foff = 0;
-      const char *fmod = nlr ? eom_module_name(nlr - 4, &foff) : NULL;
-      fprintf(stderr, "[DBG]   mt%d %s+%#llx\n", d, fmod ? fmod : "?",
-              (unsigned long long)foff);
-      if (nfp <= fp || nfp - fp > (1ULL << 20))
-        break;
-      fp = nfp;
-    }
-  }
-  return r;
+  return RET(eom_vm_protect(addr, len, prot));
 }
 
 void *hook_brk_g(void *addr) {

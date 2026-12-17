@@ -23,6 +23,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) || defined(__arm64__)
+
 #define EOM_DEMAND_MAX_RANGES 16
 /* mach_exc.defs (64-bit codes), state-identity variant. */
 #define EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY 2407
@@ -206,3 +208,10 @@ int eom_demand_guard(void *addr, size_t len, int prot) {
   pthread_mutex_unlock(&range_lock);
   return 0;
 }
+#else /* x86-64: the x18-preserving demand pager is ARM64-only */
+int eom_demand_start(void) { return -1; }
+int eom_demand_guard(void *addr, size_t len, int prot) {
+  (void)addr; (void)len; (void)prot;
+  return -1;
+}
+#endif

@@ -100,9 +100,10 @@ _hook_exit:
 .global _run_guest_thread
 _run_guest_thread:
     mov     sp, x0
-    cbz     x1, 1f
-    msr     tpidr_el0, x1
-1:
+    /* Guest TP is virtual: TPIDR_EL0 always holds the host TP, and guest
+     * MRS/MSR tpidr_el0 are patched to the per-thread shadow (registered
+     * by thread_starter). Never install guest TLS in the real TP: Darwin
+     * signal delivery and sigreturn need the host TP. */
     str     x2, [sp, #-16]!          // base do array na stack
     mov     x17, x2
     ldp     x1, x2, [x17], #16       // x1,x2
@@ -292,13 +293,13 @@ _trampoline_undefined_syscall_patch_jit_top_fn:
     subs    x10, x10, #8
     b.ne    6b
     mov     sp, x12
-    /* Guest TP of THIS thread (no shared global): if TPIDR_EL0 holds
-     * host junk (small), fall back to this thread's last good guest TP. */
-    ldr     x16, [sp, #528]              // entry TP (captured pre-helper)
+    /* Keep TPIDR_EL0 on the host TP. The guest TP lives in the per-thread
+     * shadow used by the patched MRS/MSR tpidr_el0 trampolines, so signal
+     * frames and Darwin's sigreturn always see a valid host TP. */
+    ldr     x16, [sp, #528]              // entry TP snapshot (host)
     lsr     x10, x16, #16
     cbz     x10, 7f
     mov     x9, x16
-    msr     tpidr_el0, x9                // undo any helper clobber
     b       8f
 7:
 _trampoline_undefined_syscall_patch_fallback_fn:
@@ -308,7 +309,6 @@ _trampoline_undefined_syscall_patch_fallback_fn:
     movk    x16, #0, lsl #48
     blr     x16                 // x0 = per-thread last good guest TP
     mov     x9, x0
-    msr     tpidr_el0, x9
 8:  str     x9, [sp, #512]
     /* O helper chamou codigo C e destruiu x0-x18: restaura os args
      * da syscall a partir da frame antes do handler. */
@@ -338,8 +338,6 @@ _trampoline_undefined_syscall_patch_exit_tp:
     ldr     x16, [sp, #1248]             // slice top
     ldr     x9, [sp, #1240]              // frame top
     str     x9, [x16, #-16]              // release frame (cursor)
-    ldr     x16, [sp, #512]              // TP do convidado desta thread
-    msr     tpidr_el0, x16
     add     x16, sp, #768
     ldp     q8, q9, [x16, #0]
     ldp     q10, q11, [x16, #32]
@@ -490,13 +488,12 @@ _trampoline_defined_syscall_patch_jit_top_fn:
     subs    x10, x10, #8
     b.ne    6b
     mov     sp, x12
-    /* Guest TP of THIS thread (no shared global): if TPIDR_EL0 holds
-     * host junk (small), fall back to this thread's last good guest TP. */
-    ldr     x16, [sp, #528]              // entry TP (captured pre-helper)
+    /* TPIDR_EL0 stays on the host TP; the guest TP is only stored in the
+     * frame for bookkeeping (see the undefined trampoline above). */
+    ldr     x16, [sp, #528]              // entry TP snapshot (host)
     lsr     x10, x16, #16
     cbz     x10, 7f
     mov     x9, x16
-    msr     tpidr_el0, x9                // undo any helper clobber
     b       8f
 7:
 _trampoline_defined_syscall_patch_fallback_fn:
@@ -506,7 +503,6 @@ _trampoline_defined_syscall_patch_fallback_fn:
     movk    x16, #0, lsl #48
     blr     x16                 // x0 = per-thread last good guest TP
     mov     x9, x0
-    msr     tpidr_el0, x9
 8:  str     x9, [sp, #512]
     /* O helper chamou codigo C e destruiu x0-x18: restaura os args
      * da syscall a partir da frame antes do handler. */
@@ -536,8 +532,6 @@ _trampoline_defined_syscall_patch_exit_tp:
     ldr     x16, [sp, #1248]             // slice top
     ldr     x9, [sp, #1240]              // frame top
     str     x9, [x16, #-16]              // release frame (cursor)
-    ldr     x16, [sp, #512]              // TP do convidado desta thread
-    msr     tpidr_el0, x16
     add     x16, sp, #768
     ldp     q8, q9, [x16, #0]
     ldp     q10, q11, [x16, #32]

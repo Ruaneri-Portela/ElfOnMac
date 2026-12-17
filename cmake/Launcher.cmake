@@ -38,7 +38,8 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
-  set(ARCH_SOURCES arch/amd64/syscall.c src/core/guest_x86_emit.c)
+  set(ARCH_SOURCES arch/amd64/syscall.c src/core/guest_x86_emit.c
+                   arch/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
   enable_language(ASM)

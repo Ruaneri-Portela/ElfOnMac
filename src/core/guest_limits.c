@@ -129,6 +129,7 @@ void eom_thread_refund(void){
   if(session)__atomic_fetch_sub(&session->threads,1,__ATOMIC_RELAXED);
 }
 pid_t eom_guest_fork(void){
+  if(getenv("EOM_DEBUG_EXEC"))fprintf(stderr,"[EXECDBG] eom_guest_fork pid=%d session=%p\n",getpid(),(void*)session);
   if(!session)return fail(EPERM);
   if(token(&session->forks,session->fork_max))return -1;
   pthread_mutex_lock(&child_lock);
