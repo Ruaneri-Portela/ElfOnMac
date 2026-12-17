@@ -2850,8 +2850,9 @@ int eom_main(int argc, const char **argv) {
         }
       }
       if (getenv("ELFONMAC_FIXDBG"))
-        fprintf(stderr, "[FIX] secao %s @%llx size=%llu\n", name,
-                (unsigned long long)sh.sh_addr, (unsigned long long)sh.sh_size);
+        fprintf(stderr, "[FIX] secao %s @%llx size=%llu base=%p\n", name,
+                (unsigned long long)sh.sh_addr, (unsigned long long)sh.sh_size,
+                base);
       for (size_t off = 0; off + 8 <= sh.sh_size; off += 8) {
         uint64_t v;
         memcpy(&v, seg + off, 8);
@@ -3061,6 +3062,22 @@ int eom_main(int argc, const char **argv) {
               if (!data_ptr && !str_ptr)
                 continue;
             }
+            /* Descritor de opcao de linha de comando (cl_option):
+             * {neg_index=-1, bitfields|flag_var_offset|var_enum, var_type=0}.
+             * O qword do meio e um campo u16 empacotado, nao um ponteiro,
+             * mesmo com vizinhos-ponteiro da entrada seguinte da tabela. */
+            if (!writable && arch_is_exec_addr(v) && off >= 8 &&
+                off + 16 <= sh.sh_size) {
+              uint64_t prev, next;
+              memcpy(&prev, seg + off - 8, 8);
+              memcpy(&next, seg + off + 8, 8);
+              if (prev >= (uint64_t)bias &&
+                  prev < (uint64_t)bias + vmax)
+                prev -= (uint64_t)bias;
+              if ((prev & 0xffffffffu) == 0xffffffffu && next == 0 &&
+                  (v >> 32) == 0 && (v & 0xffff) < 0x400)
+                continue;
+            }
             /* Um valor de .text isolado em .rodata (sem vizinhos que sejam
              * ponteiros da imagem) e tipicamente um campo empacotado, nao um
              * ponteiro de codigo. */
@@ -3070,9 +3087,9 @@ int eom_main(int argc, const char **argv) {
           }
           v += (uint64_t)bias;
           if (getenv("ELFONMAC_FIXDBG"))
-            fprintf(stderr, "[FIX] bias %s+%#llx %#llx\n", name,
+            fprintf(stderr, "[FIX] bias %s+%#llx %#llx base=%p\n", name,
                     (unsigned long long)off,
-                    (unsigned long long)(v - (uint64_t)bias));
+                    (unsigned long long)(v - (uint64_t)bias), base);
           memcpy(seg + off, &v, 8);
           fixed_up++;
         }
