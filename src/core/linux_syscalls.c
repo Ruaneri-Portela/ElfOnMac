@@ -1268,6 +1268,12 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
             hook_gettid(), uaddr, op, val,
             uaddr ? *(volatile uint32_t *)uaddr : 0u, timeout,
             mod ? mod : "?", (unsigned long long)off);
+    {
+      uintptr_t rlo=0,rhi=0;int rprot=0,rshared=0;
+      int reg=eom_vm_query(uaddr,&rlo,&rhi,&rprot,&rshared);
+      fprintf(stderr,"[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d\n",
+              reg,(unsigned long long)rlo,(unsigned long long)rhi,rprot,rshared);
+    }
     int opbase = op & 0x7f;
     if (fr && (opbase == 0 || opbase == 8 || opbase == 9)) {
       uint64_t fp = fr[488 / 8];
@@ -3553,6 +3559,25 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
   }
   return r;
 }
+/* Flags de mensagem: Linux e Darwin usam bits diferentes para os mesmos
+ * conceitos (DONTWAIT 0x40/0x80, WAITALL 0x100/0x40, TRUNC 0x20/0x10...). */
+static int lin_to_mac_msg_flags(int f) {
+  int m = 0;
+  if (f & 0x1) m |= MSG_OOB;
+  if (f & 0x2) m |= MSG_PEEK;
+  if (f & 0x4) m |= MSG_DONTROUTE;
+  if (f & 0x20) m |= MSG_TRUNC;    /* 0x20 -> 0x10 */
+  if (f & 0x40) m |= MSG_DONTWAIT; /* 0x40 -> 0x80 */
+  if (f & 0x80) m |= MSG_EOR;      /* 0x80 -> 0x8 */
+  if (f & 0x100) m |= MSG_WAITALL; /* 0x100 -> 0x40 */
+#ifdef MSG_NOSIGNAL
+  if (f & 0x4000) m |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_MORE
+  if (f & 0x8000) m |= MSG_MORE;
+#endif
+  return m;
+}
 long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
                    void *salenp) {
   if (nl_is_fd(fd)) {
@@ -3580,6 +3605,8 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
   /* Sem timeout curto: no Linux um recvfrom bloqueante so sai por dados
    * ou por sinal (EINTR). O handler do convidado roda no bridge; quando
    * isso acontece devolvemos EINTR como o kernel Linux faria. */
+  int mflags = lin_to_mac_msg_flags(flags);
+  int nowait = (mflags & MSG_DONTWAIT) != 0;
   struct pollfd pfd = {fd, POLLIN, 0};
   int pr;
   for (;;) {
@@ -3587,12 +3614,13 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
       g_sig_bridge_ran = 0;
       return fail(4); /* EINTR */
     }
-    pr = poll(&pfd, 1, 50);
+    pr = poll(&pfd, 1, nowait ? 0 : 50);
     if (pr > 0) break;
+    if (pr == 0 && nowait) return fail(11); /* EAGAIN, como MSG_DONTWAIT */
     if (pr < 0 && errno == EINTR) continue;
     if (pr < 0) return fail(4);
   }
-  long r = RET(recvfrom(fd, buf, len, flags, (struct sockaddr *)&ss, &sl));
+  long r = RET(recvfrom(fd, buf, len, mflags, (struct sockaddr *)&ss, &sl));
   if (r >= 20) {
     /* Sockets ICMP SOCK_DGRAM: o macOS entrega o header IPv4, o Linux
      * nao. Confirmamos o tipo para nunca tocar em UDP/TCP. */
@@ -4579,6 +4607,9 @@ long hook_fcntl_cmd(int fd,int cmd,long arg){
   if(cmd==8 && arg && eom_guest_kill((pid_t)arg,0)<0)return RET(-1);
   errno=0;
   long rc=eom_fcntl(fd,cmd,arg);
+  if (elf_debug())
+    fprintf(stderr, "[DBG] fcntl(fd=%d,cmd=%d,arg=%ld) -> %ld errno=%d\n", fd,
+            cmd, arg, rc, rc == -1 ? errno : 0);
   if(rc==-1 && errno)return RET(-1);
   if(cmd==0 || cmd==1030)return eventfd_duplicate(fd,rc);
   return rc;

@@ -1222,6 +1222,24 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         cs_free(ins, 1);
       }
     }
+    /* 1b) varredura crua: sobre-aproxima de proposito. Um alvo falso so
+     * custa uma trampoline int3; um alvo perdido corromperia o codigo
+     * seguinte ao E9. */
+    for (size_t k = 0; k + 5 <= rsize; k++) {
+      int32_t brel = 0;
+      size_t blen = 0;
+      if (start[k] == 0xE8 || start[k] == 0xE9) {
+        memcpy(&brel, start + k + 1, 4);
+        blen = 5;
+      } else if (start[k] == 0x0F && (start[k + 1] & 0xF0) == 0x80 &&
+                 k + 6 <= rsize) {
+        memcpy(&brel, start + k + 2, 4);
+        blen = 6;
+      }
+      if (blen && n_branch_targets < MAX_BRANCH_TARGETS)
+        branch_targets[n_branch_targets++] =
+            (uint64_t)(start + k + blen + brel);
+    }
 
     /* 2) syscalls reais (0F 05 validado com Capstone) */
     for (size_t k = 0; k + 2 <= rsize && n < max; k++) {
