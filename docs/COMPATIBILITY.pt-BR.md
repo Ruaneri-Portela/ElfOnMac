@@ -28,11 +28,14 @@
 
 - **fish**: comandos externos em foreground, pipelines, redirecionamentos,
   loops e `$status` funcionam após a correção do frame do slice JIT
-  (`e46f4b6`). Substituição de comando (`set x (uname)`) ainda trava e o
-  prompt interativo nunca aparece. O travamento é um `sem_wait` sobre um
-  ponteiro corrompido do semáforo do `TopicMonitor`, que cai no padding
-  file-backed do `libgcc_s`; o escritor não foi identificado (há
-  reutilização do frame durante handlers de sinal intermediados).
+  (`e46f4b6`), e o shell interativo funciona com prompt customizado.
+  Substituição de comando (`set x (uname)`) ainda trava, então o prompt
+  padrão nunca aparece. A espera presa é um `sem_wait` cujo contador em TLS
+  (TP+0x4b8) vale `INT_MIN`; o escritor não foi capturado (watchpoints de
+  hardware só veem o memset de init do TLS, e o lldb não instala breakpoints
+  na memória mapeada pelo loader). Os acessos do convidado ao TP são
+  virtualizados (`TPIDR_EL0` fica no TP do host) e as heurísticas antigas de
+  troca de TP não rodam mais.
 - A entrega de sinais pelo bridge ainda depende de recuperação heurística
   de TP/ponteiro. Um handler intermediado que executa código do convidado
   pode corromper o frame de sinal do Darwin na pilha interrompida; o

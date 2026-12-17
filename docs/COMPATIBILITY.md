@@ -27,11 +27,14 @@
 ## Known issues (2026-12-17, ARM64)
 
 - **fish**: external foreground commands, pipelines, redirections, loops and
-  `$status` work after the JIT-slice frame fix (`e46f4b6`). Command
-  substitution (`set x (uname)`) still hangs and the interactive prompt never
-  appears. The hang is a `sem_wait` on a corrupted `TopicMonitor` semaphore
-  pointer that lands in `libgcc_s` file-backed padding; the writer has not
-  been identified (frame reuse during bridged signal handlers is involved).
+  `$status` work after the JIT-slice frame fix (`e46f4b6`), and the interactive
+  shell works with a custom prompt. Command substitution (`set x (uname)`)
+  still hangs, so the default prompt never appears. The stuck wait is a
+  `sem_wait` whose TLS counter (TP+0x4b8) holds `INT_MIN`; the writer has not
+  been captured (hardware watchpoints only see the TLS-init memset, and lldb
+  cannot install breakpoints in loader-mapped memory). Guest TP accesses are
+  virtualized (`TPIDR_EL0` stays on the host TP) and the old TP-switching
+  heuristics no longer run.
 - Signal delivery through the bridge still relies on heuristic TP/pointer
   recovery. A bridged handler that runs guest code can corrupt the Darwin
   signal frame on the interrupted stack; `__sigreturn` then fails.
