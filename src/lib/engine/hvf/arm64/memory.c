@@ -37,6 +37,7 @@ static void set_page(struct hvf_memory *m, uint64_t a, unsigned f)
 void hvf_memory_init(struct hvf_memory *m, uint64_t image_end)
 {
     m->heap_base = m->heap_end = up(image_end);
+    if (m->heap_base > LIMIT) m->heap_base = m->heap_end = LIMIT;
     uint64_t available = LIMIT - m->heap_base;
     m->heap_limit = m->heap_base +
         (available < HEAP_RESERVE ? available : HEAP_RESERVE);

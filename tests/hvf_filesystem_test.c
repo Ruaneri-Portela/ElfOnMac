@@ -29,7 +29,8 @@ int main(void)
     assert(hvf_fs_open(root, "/escape/passwd", 0) == -1);
     assert(hvf_fs_open(root, "/dir/test", 1) == -1);
     assert(hvf_fs_open(-1, "/dir/test", 0) == -1);
-    fd = hvf_fs_open(root, "/dir/", 0x10000);
+    assert(hvf_fs_open(root, "/dir/test", 0x4000) == -1);
+    fd = hvf_fs_open(root, "/dir/", 0x4000);
     assert(fd >= 0); close(fd);
     assert(unlinkat(root, "link", 0) == 0);
     assert(unlinkat(root, "escape", 0) == 0);

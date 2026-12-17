@@ -13,8 +13,9 @@ int hvf_fs_open(int root, const char *path, uint64_t flags)
 {
     /* Linux O_RDONLY plus DIRECTORY, NOFOLLOW, CLOEXEC, NONBLOCK,
      * LARGEFILE and NOCTTY. No mutating flags or access modes. */
-    const uint64_t allowed = 0x10000ULL | 0x20000ULL | 0x80000ULL |
-                             0x800ULL | 0x8000ULL | 0x100ULL;
+    /* ARM64 Linux overrides the generic directory/nofollow/largefile bits. */
+    const uint64_t allowed = 0x4000ULL | 0x8000ULL | 0x80000ULL |
+                             0x800ULL | 0x20000ULL | 0x100ULL;
     if (root < 0) return err(EACCES);
     if (flags & ~allowed) return err(EACCES);
     if (!path || !*path) return err(ENOENT);
@@ -44,7 +45,7 @@ int hvf_fs_open(int root, const char *path, uint64_t flags)
         /* Opening through directory descriptors avoids symlink traversal
          * and never resolves a guest path against the host working dir. */
         int of = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-        if (!last || trailing || (flags & 0x10000)) of |= O_DIRECTORY;
+        if (!last || trailing || (flags & 0x4000)) of |= O_DIRECTORY;
         int next = openat(current, component, of);
         int saved = errno;
         close(current);
