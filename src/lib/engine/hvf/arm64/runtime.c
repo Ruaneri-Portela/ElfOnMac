@@ -148,6 +148,14 @@ static void setup_tables(struct guest *g)
     vec[0x410 / 4] = 0xd5033b9f; /* dsb ish */
     vec[0x414 / 4] = 0xd5033fdf; /* isb */
     vec[0x418 / 4] = 0xd69f03e0; /* eret */
+    /* Executable mappings also need guest instruction cache maintenance. */
+    vec[0x420 / 4] = 0xd5033a9f; /* dsb ishst */
+    vec[0x424 / 4] = 0xd508831f; /* tlbi vmalle1is */
+    vec[0x428 / 4] = 0xd5033b9f; /* dsb ish */
+    vec[0x42c / 4] = 0xd508751f; /* ic iallu */
+    vec[0x430 / 4] = 0xd5033b9f; /* dsb ish */
+    vec[0x434 / 4] = 0xd5033fdf; /* isb */
+    vec[0x438 / 4] = 0xd69f03e0; /* eret */
     uint32_t *boot = (uint32_t *)(g->memory.ram + BOOT);
     boot[0] = 0xd4000082; /* hvc #4: enable stage-1 translation */
     boot[1] = 0xd5033fdf; /* isb */
@@ -359,6 +367,12 @@ int eom_hvf_run(int argc, const char **argv)
     }
     if (load_elf(g, argv[0]) || build_stack(g, argc, argv)) goto cleanup;
     setup_tables(g);
+    __builtin___clear_cache((char *)g->memory.ram + VECTOR,
+                            (char *)g->memory.ram + BOOT + PAGE);
+    for (uint64_t p = USER_BASE; p < RAM; p += PAGE)
+        if (g->memory.flags[p / PAGE] & PF_X)
+            __builtin___clear_cache((char *)g->memory.ram + p,
+                                    (char *)g->memory.ram + p + PAGE);
     CHECK(hv_vm_create(NULL)); vm = 1;
     /* Stage-1 descriptors enforce guest RX/RW permissions; stage-2 backs RAM. */
     CHECK(hv_vm_map(g->memory.ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
@@ -428,8 +442,8 @@ int eom_hvf_run(int argc, const char **argv)
         default: result = dispatch_guest(g, nr, a0, a1, a2, a3, a4, a5); break;
         }
         REG(X0, (uint64_t)result);
-        REG(PC, SYNC + (g->memory.dirty ? 8 : 4));
-        g->memory.dirty = 0; /* ERET resumes after the original SVC. */
+        REG(PC, SYNC + (g->memory.icache_dirty ? 0x20 : g->memory.dirty ? 8 : 4));
+        g->memory.dirty = g->memory.icache_dirty = 0; /* ERET resumes after the original SVC. */
     }
 cleanup:
     if (cpu) hv_vcpu_destroy(vcpu);

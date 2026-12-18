@@ -103,7 +103,7 @@ static int load_fd(struct hvf_memory *m, int fd, uint64_t minimum,
             end - image.entry >= 4) executable = 1;
         for (uint64_t page = addr / HVF_PAGE; page <= (end - 1) / HVF_PAGE; page++) {
             if (pages[page] || m->flags[page]) goto done;
-            pages[page] = (unsigned char)f;
+            pages[page] = (unsigned char)(HVF_PAGE_IMAGE | f);
         }
         if (eh.e_phoff >= p->p_offset &&
             range(eh.e_phoff - p->p_offset, phsize, p->p_filesz))
