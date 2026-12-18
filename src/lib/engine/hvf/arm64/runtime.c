@@ -46,7 +46,17 @@ struct guest {
 static int load_elf(struct guest *g, const char *path)
 {
     struct hvf_image image;
-    if (hvf_image_load(&g->memory, path, &image)) {
+    int loaded;
+    if (g->root >= 0) {
+        long fd = hook_openat(-100, path, 0x80000 | 0x800, 0);
+        if (fd < 0) {
+            fprintf(stderr, "hvf: cannot open guest ELF %s\n", path);
+            return -1;
+        }
+        loaded = hvf_image_load_fd(&g->memory, (int)fd, &image);
+        hook_close_fd((int)fd);
+    } else loaded = hvf_image_load(&g->memory, path, &image);
+    if (loaded) {
         fprintf(stderr, "hvf: unsupported or malformed static ARM64 ELF\n");
         return -1;
     }
@@ -340,9 +350,13 @@ int eom_hvf_run(int argc, const char **argv)
     }
     g->memory.ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g->memory.ram == MAP_FAILED) { perror("mmap"); if (g->root >= 0) close(g->root); hvf_fd_destroy(&g->descriptors); free(g); return 1; }
-    int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0;
+    int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0, cwd = -1;
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *info = NULL;
+    if (g->root >= 0) {
+        cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (cwd < 0 || fchdir(g->root) < 0) { perror("hvf root cwd"); goto cleanup; }
+    }
     if (load_elf(g, argv[0]) || build_stack(g, argc, argv)) goto cleanup;
     setup_tables(g);
     CHECK(hv_vm_create(NULL)); vm = 1;
@@ -422,6 +436,7 @@ cleanup:
     if (mapped) hv_vm_unmap(0, RAM);
     if (vm) hv_vm_destroy();
     munmap(g->memory.ram, RAM);
+    if (cwd >= 0) { (void)fchdir(cwd); close(cwd); }
     if (g->root >= 0) close(g->root);
     for (int i = 0; i < HVF_FD_MAX; i++)
         if (g->descriptors.host[i] >= 0)
