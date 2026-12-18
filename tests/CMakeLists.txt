@@ -58,3 +58,5 @@ eom_regression(hvf_descriptors hvf_descriptors_test.c ${EOM_ROOT}/src/lib/engine
 
 eom_regression(hvf_image hvf_image_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/image.c)
 
+
+eom_regression(guest_iov guest_iov_test.c ${EOM_ROOT}/src/lib/syscall/vectored_io.c)

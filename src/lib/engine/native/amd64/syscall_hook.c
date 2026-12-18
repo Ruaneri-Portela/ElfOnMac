@@ -19,6 +19,7 @@
 
 #include "elf.h"
 #include "elfonmac.h"
+#include "guest_iov.h"
 #include "guest_limits.h"
 #include "guest_stack.h"
 #include "guest_x86_emit.h"
@@ -732,42 +733,18 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
     return hook_wait4((int)a0, (int *)a1, (int)a2, (void *)a3);
   }
   case 22: return hook_pipe2((int *)(uintptr_t)a0, 0); /* pipe */
-  case 19: { /* readv: converte cada iov_base para o host */
-
-    struct iovec *v = (struct iovec *)(uintptr_t)guest_to_host((uint64_t)a1);
-    struct iovec local[16];
+  case 19: { /* Translate all Linux iovecs; retain the Darwin pipe workaround. */
     if (a2 < 0 || a2 > 1024) return -22;
-    int n = (int)a2;
-    if (n > 16) n = 16;
-    for (int k = 0; k < n; k++)
+    if (a2 && !a1) return -14;
+    const struct iovec *v = (const struct iovec *)(uintptr_t)guest_to_host((uint64_t)a1);
+    struct iovec local[1024];
+    for (int k = 0; k < (int)a2; k++) {
       local[k] = v[k];
-    for (int k = 0; k < n; k++)
+      if (local[k].iov_len && !local[k].iov_base) return -14;
       local[k].iov_base = (void *)(uintptr_t)guest_to_host(
-                              (uint64_t)(uintptr_t)local[k].iov_base);
-
-    /* readv em pipe e problema no macOS: usar read linear. */
-    size_t total = 0;
-    const size_t cap = 64 * 1024;
-    for (int k = 0; k < n && total < cap; k++) {
-      size_t avail = cap - total;
-      total += local[k].iov_len < avail ? local[k].iov_len : avail;
+          (uint64_t)(uintptr_t)local[k].iov_base);
     }
-    if (!total) return 0;
-    unsigned char *tmp = malloc(total);
-    if (!tmp) return -12;
-    ssize_t r = hook_read_g((int)a0, tmp, total);
-    if (r > 0) {
-      size_t done = 0;
-      for (int k = 0; k < n && (size_t)r > done; k++) {
-        size_t take = local[k].iov_len;
-        if (take > (size_t)r - done) take = (size_t)r - done;
-        memcpy(local[k].iov_base, tmp + done, take);
-        done += take;
-      }
-    }
-    free(tmp);
-
-    return r;
+    return eom_iov_read_linear((int)a0, local, (int)a2, hook_read_g);
   }
   case 20: return hook_writev((int)a0, (const struct iovec *)a1, (int)a2);
   case 13: return hook_rt_sigaction((int)a0,(const struct linux_sigaction *)a1,(struct linux_sigaction *)a2,(size_t)a3);

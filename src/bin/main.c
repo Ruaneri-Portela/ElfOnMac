@@ -11,7 +11,7 @@ static int takes_value(const char *a)
     return !strcmp(a, "--root") || !strcmp(a, "--chroot") ||
            !strcmp(a, "--bind") || !strcmp(a, "--net") ||
            !strcmp(a, "--tmp") || !strcmp(a, "--tmp_path") ||
-           !strcmp(a, "--block");
+           !strcmp(a, "--block") || !strcmp(a, "--chroot-hard");
 }
 
 #ifdef EOM_ENABLE_HVF

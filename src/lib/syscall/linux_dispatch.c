@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "elfonmac.h"
+#include "guest_iov.h"
 #include "elf.h"
 #include "linuxfs.h"
 #include "lfs_cursor.h"
@@ -6470,14 +6471,12 @@ long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
   if (fd == eom_session_fd()) return fail(9);
-  /* fds especiais entregam um registro por leitura (8/128/... bytes):
-   * reusa o read para nao devolver o dato bruto do pipe interno. */
-  if (iov && iovcnt == 1 &&
-      (sfd_get(fd) || timerfd_entry(fd) || inotify_get(fd) ||
-       (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid)))
-    return hook_read_g(fd, iov[0].iov_base, iov[0].iov_len);
   if (iovcnt < 0 || iovcnt > 1024) return fail(22);
   if (iovcnt && !iov) return fail(14);
+  /* One logical read preserves record and virtual-file semantics. */
+  if (fd >= LFS_FD_BASE || sfd_get(fd) || timerfd_entry(fd) ||
+      inotify_get(fd) || (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid))
+    return eom_iov_read_linear(fd, iov, iovcnt, hook_read_g);
   ssize_t pk = iovcnt > 0 ? peek_take(fd, iov[0].iov_base, iov[0].iov_len) : -2;
   if (pk >= 0) {
     size_t total = (size_t)pk;

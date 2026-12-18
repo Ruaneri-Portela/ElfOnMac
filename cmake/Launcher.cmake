@@ -2,6 +2,7 @@ set(COMMON_SOURCES
   src/lib/core/loader.c
   src/lib/syscall/host_dispatch.c
   src/lib/syscall/linux_dispatch.c
+  src/lib/syscall/vectored_io.c
   src/lib/fs/virtual_fs.c
   src/lib/proc/threading.c
   src/lib/proc/shared_futex.c
