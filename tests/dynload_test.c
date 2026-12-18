@@ -18,6 +18,13 @@ void arch_patch_module(void *base, uint64_t lo, size_t size) {
   (void)base; (void)lo; (void)size;
   assert(!"data-only test fixture must not be patched");
 }
+/* The loader rescans ISA lists of the interpreter on both architectures;
+ * this data-only fixture must never reach that code. */
+void arch_reset_isa_lists(void) {}
+void eom_auto_instruction_lists(const char *path, uint64_t vmin,
+                                uint64_t vmax, int collect_imm) {
+  (void)path; (void)vmin; (void)vmax; (void)collect_imm;
+}
 
 static void fixture(int bad,int modern) {
   memset(bytes, 0, sizeof(bytes));
@@ -89,6 +96,14 @@ static void fixture(int bad,int modern) {
   memcpy(bytes + JMP, &jump, sizeof(jump));
   uint64_t data = 0x12345678;
   memcpy(bytes + DATA, &data, sizeof(data));
+}
+
+/* O loader dinamico referencia o JIT (listas de instrucoes %fs/imediatos);
+ * este teste nao linka a engine, entao fornece stubs portaveis. */
+void arch_reset_isa_lists(void) {}
+void eom_auto_instruction_lists(const char *path, uint64_t vmin, uint64_t vmax,
+                                int collect_imm) {
+  (void)path; (void)vmin; (void)vmax; (void)collect_imm;
 }
 
 int main(void) {
