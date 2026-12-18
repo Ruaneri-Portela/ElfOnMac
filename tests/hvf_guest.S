@@ -135,6 +135,22 @@ _start:
     ldrb w20, [x19, #2]
     cmp w20, #65
     b.ne fail
+    // iovec addresses must remain guest addresses after the call.
+    ldr x9, [x19, #32]
+    add x10, x19, #2
+    cmp x9, x10
+    b.ne fail
+    mov w0, w21
+    mov x1, #1
+    mov x2, #8
+    mov x8, #63
+    svc #0
+    cmn x0, #14
+    b.ne fail
+    mov x8, #220 // clone is not supported by the single-vCPU runner
+    svc #0
+    cmn x0, #38
+    b.ne fail
     mov w0, w21
     mov x1, #0
     mov x2, #0

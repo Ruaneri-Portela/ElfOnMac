@@ -66,7 +66,7 @@ static int load_elf(struct guest *g, const char *path)
         struct hvf_image interp;
         /* Keep the initial image and interpreter disjoint, including pages. */
         int rc = hvf_interpreter_load(&g->memory, fd, image.end, &interp);
-        close(fd);
+        hook_close_fd(fd);
         if (rc) {
             fprintf(stderr, "hvf: unsupported or malformed guest interpreter\n");
             return -1;
@@ -149,41 +149,173 @@ static int64_t host_result(int64_t result)
     return result < 0 ? -to_linux_errno(errno) : result;
 }
 
-static int64_t guest_io(struct guest *g, uint64_t fd, uint64_t a, uint64_t n,
-                        int writing)
+/* The native ABI hooks consume host pointers and host descriptors.
+ * Marshal only supported syscall shapes, never invoke arbitrary hooks. */
+static int guest_fd(struct guest *g, uint64_t fd)
 {
-    int host = hvf_fd_get(&g->descriptors, fd);
-    if (host < 0) return host_result(-1);
-    if (!hvf_access(&g->memory, a, n, writing ? HVF_PAGE_R : HVF_PAGE_W))
-        return -14;
-    /* Never form a host pointer from an unchecked zero-length guest address. */
-    unsigned char *p = n ? g->memory.ram + a : g->memory.ram;
-    return host_result(writing ? write(host, p, (size_t)n) : read(host, p, (size_t)n));
+    return hvf_fd_get(&g->descriptors, fd);
 }
 
-/* Linux ELF64 iovec contains two 64-bit fields. Decode into native
- * iovecs only after checking the entire guest vector and all data ranges. */
+static int64_t guest_adopt(struct guest *g, long fd, int cloexec)
+{
+    if (fd < 0) return fd;
+    int guest = hvf_fd_adopt(&g->descriptors, (int)fd, cloexec);
+    if (guest < 0) {
+        int saved = errno;
+        hook_close_fd((int)fd);
+        return -to_linux_errno(saved);
+    }
+    return guest;
+}
 
+static int guest_dirfd(struct guest *g, uint64_t fd, const char *path)
+{
+    if (*path == '/' || (int32_t)fd == -100) return -100;
+    return guest_fd(g, fd);
+}
 
+static int64_t guest_iov(struct guest *g, uint64_t fd, uint64_t a,
+                         uint64_t count, int writing)
+{
+    int host = guest_fd(g, fd);
+    if (host < 0) return -9;
+    if (count > 1024) return -22;
+    if (!count) return 0;
+    void *wire = hvf_span(&g->memory, a, count * 16, HVF_PAGE_R);
+    if (!wire) return -14;
+    struct iovec v[1024];
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t item[2];
+        memcpy(item, (unsigned char *)wire + i * 16, 16);
+        if (item[1] > (uint64_t)SSIZE_MAX - total) return -22;
+        v[i].iov_base = hvf_span(&g->memory, item[0], item[1],
+                                  writing ? HVF_PAGE_R : HVF_PAGE_W);
+        if (!v[i].iov_base) return -14;
+        v[i].iov_len = (size_t)item[1];
+        total += item[1];
+    }
+    return writing ? hook_writev(host, v, (int)count)
+                   : hook_readv(host, v, (int)count);
+}
 
+static int64_t guest_ppoll(struct guest *g, uint64_t a, uint64_t count,
+                           uint64_t timeout, uint64_t mask)
+{
+    if (count > HVF_FD_MAX) return -22;
+    if (mask) return -95;
+    size_t bytes = (size_t)count * sizeof(struct hvf_pollfd);
+    void *out = hvf_span(&g->memory, a, bytes, HVF_PAGE_R | HVF_PAGE_W);
+    if (!out) return -14;
+    struct timespec ts, *tp = NULL;
+    if (timeout) {
+        void *p = hvf_span(&g->memory, timeout, 16, HVF_PAGE_R);
+        if (!p) return -14;
+        int64_t wire[2];
+        memcpy(wire, p, 16);
+        ts.tv_sec = (time_t)wire[0]; ts.tv_nsec = (long)wire[1];
+        tp = &ts;
+    }
+    struct hvf_pollfd fds[HVF_FD_MAX];
+    if (bytes) memcpy(fds, out, bytes);
+    int64_t r = host_result(hvf_fd_poll(&g->descriptors, fds, (unsigned)count, tp));
+    if (r >= 0 && bytes) memcpy(out, fds, bytes);
+    return r;
+}
 
-
-/* Linux generic ELF64 stat wire layout; do not copy Darwin struct stat. */
-struct hvf_stat_wire {
-    uint64_t dev, ino;
-    uint32_t mode, nlink, uid, gid;
-    uint64_t rdev, pad;
-    int64_t size;
-    int32_t blksize, pad2;
-    int64_t blocks, atime, atime_nsec, mtime, mtime_nsec, ctime, ctime_nsec;
-    uint32_t reserved[2];
-};
-_Static_assert(sizeof(struct hvf_stat_wire) == 128, "Linux AArch64 stat");
-
-
-
-
-
+static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
+                              uint64_t a1, uint64_t a2, uint64_t a3,
+                              uint64_t a4, uint64_t a5)
+{
+    (void)a4; (void)a5;
+    struct hvf_memory *m = &g->memory;
+    char path[4096];
+    void *p;
+    int fd, dir;
+    int64_t r;
+    switch (nr) {
+    case 23: return host_result(hvf_fd_dup(&g->descriptors, a0));
+    case 24: return host_result(hvf_fd_dup3(&g->descriptors, a0, a1, a2));
+    case 25: return host_result(hvf_fd_fcntl(&g->descriptors, a0, a1, a2));
+    case 17: /* getcwd */
+        p = hvf_span(m, a0, a1, HVF_PAGE_W);
+        return p ? hook_getcwd(p, (size_t)a1) : -14;
+    case 48: case 439: case 56: case 78: case 79: /* path operations */
+        r = hvf_string(m, a1, path, sizeof(path));
+        if (r < 0) return r;
+        dir = guest_dirfd(g, a0, path);
+        if (dir == -1) return -9;
+        if (nr == 56)
+            return guest_adopt(g, hook_openat(dir, path, (int)a2, (int)a3),
+                               (a2 & 0x80000) != 0);
+        if (nr == 48 || nr == 439)
+            return nr == 48 ? hook_faccessat(dir, path, (int)a2, 0)
+                            : hook_faccessat2(dir, path, (int)a2, (int)a3);
+        if (nr == 78) {
+            p = hvf_span(m, a2, a3, HVF_PAGE_W);
+            return p ? hook_readlinkat(dir, path, p, (size_t)a3) : -14;
+        }
+        p = hvf_span(m, a2, 128, HVF_PAGE_W);
+        return p ? hook_newfstatat(dir, path, p, (int)a3) : -14;
+    case 57:
+        fd = guest_fd(g, a0);
+        if (fd < 0) return -9;
+        g->descriptors.host[a0] = -1;
+        g->descriptors.cloexec[a0] = 0;
+        return hook_close_fd(fd);
+    case 59: {
+        p = hvf_span(m, a0, 8, HVF_PAGE_W);
+        if (!p) return -14;
+        int pair[2];
+        r = host_result(hvf_fd_pipe(&g->descriptors, pair, a1));
+        if (!r) memcpy(p, pair, 8);
+        return r;
+    }
+    case 61: case 63: case 64: case 67: case 68:
+        fd = guest_fd(g, a0);
+        if (fd < 0) return -9;
+        p = hvf_span(m, a1, a2, nr == 64 || nr == 68 ? HVF_PAGE_R : HVF_PAGE_W);
+        if (!p) return -14;
+        if (nr == 61) return hook_getdents64(fd, p, (size_t)a2);
+        if (nr == 63) return hook_read_g(fd, p, (size_t)a2);
+        if (nr == 64) return hook_write_g(fd, p, (size_t)a2);
+        if (a3 > INT64_MAX) return -22;
+        return nr == 67 ? hook_pread64(fd, p, (size_t)a2, (long)a3)
+                        : hook_pwrite64(fd, p, (size_t)a2, (long)a3);
+    case 62:
+        fd = guest_fd(g, a0);
+        return fd < 0 ? -9 : a2 > 2 ? -22 : hook_lseek(fd, (long)a1, (int)a2);
+    case 65: case 66: return guest_iov(g, a0, a1, a2, nr == 66);
+    case 73: return guest_ppoll(g, a0, a1, a2, a3);
+    case 80:
+        fd = guest_fd(g, a0);
+        if (fd < 0) return -9;
+        p = hvf_span(m, a1, 128, HVF_PAGE_W);
+        return p ? hook_fstat(fd, p) : -14;
+    case 113: case 114:
+        if (a0 > 4) return -22;
+        if (!a1 && nr == 114) return hook_clock_getres((int)a0, NULL);
+        p = hvf_span(m, a1, 16, HVF_PAGE_W);
+        if (!p) return -14;
+        return nr == 113 ? hook_clock_gettime((int)a0, p) :
+                           hook_clock_getres((int)a0, p);
+    case 124: return hook_sched_yield();
+    case 160:
+        p = hvf_span(m, a0, 390, HVF_PAGE_W);
+        return p ? hook_uname(p) : -14;
+    case 172: case 178: return 1;
+    case 173: return 0;
+    case 174: return hook_getuid();
+    case 175: return hook_geteuid();
+    case 176: return hook_getgid();
+    case 177: return hook_getegid();
+    case 278:
+        if (a2 & ~3ULL) return -22;
+        p = hvf_span(m, a0, a1, HVF_PAGE_W);
+        return p ? hook_getrandom(p, (size_t)a1, (unsigned)a2) : -14;
+    default: return -38;
+    }
+}
 
 #define CHECK(call) do { hv_return_t status = (call); if (status != HV_SUCCESS) { \
     fprintf(stderr, "hvf: %s failed: 0x%x\n", #call, (unsigned)status); \
@@ -191,29 +323,12 @@ _Static_assert(sizeof(struct hvf_stat_wire) == 128, "Linux AArch64 stat");
 #define SYS(reg, value) CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_##reg, value))
 #define REG(reg, value) CHECK(hv_vcpu_set_reg(vcpu, HV_REG_##reg, value))
 
-/* Argumentos que sao ponteiros do convidado por numero de syscall (bit i =
- * argumento i). Conservador: syscalls fora da tabela nao sao traduzidas. */
-static unsigned hvf_ptr_mask(unsigned nr) {
-    switch (nr) {
-    case 56: return 1u << 1;                 /* openat(dirfd, path, ...) */
-    case 59: return 1u << 0;                 /* pipe2(fds, flags) */
-    case 63: case 64: case 65: case 66:      /* read/write/readv/writev */
-    case 67: case 68: return 1u << 1;        /* pread64/pwrite64 */
-    case 73: return (1u << 0) | (1u << 2) | (1u << 3); /* ppoll(fds,..) */
-    case 80: return 1u << 1;                 /* fstat(fd, buf) */
-    default: return 0;
-    }
-}
-
-static struct guest *g_hvf_active;
-
 int eom_hvf_run(int argc, const char **argv)
 {
     g_engine_is_hvf = 1;
     if (argc < 1) { fprintf(stderr, "usage: ElfOnMac --backend=hvf ELF [args...]\n"); return 2; }
     struct guest *g = calloc(1, sizeof(*g));
     if (!g) return 1;
-    g_hvf_active = g;
     hvf_fd_init(&g->descriptors);
     g->root = -1;
     const char *root = getenv("EOM_HVF_ROOT");
@@ -296,35 +411,7 @@ int eom_hvf_run(int argc, const char **argv)
             }
             break;
         case 226: result = hvf_mprotect(&g->memory, a0, a1, a2); break;
-        default: {
-            /* Mesmo dispatcher do backend native/arm64: o que o HVF nao
-             * implementa localmente (virtualizacao) usa os hooks comuns. */
-            extern void *get_syscall_function(int nr);
-            void *fn = get_syscall_function((int)nr);
-            if (fn) {
-                /* Hooks comuns recebem ponteiros do convidado; sob HVF a RAM
-                 * vive em g->memory.ram. Traduz apenas os argumentos que sao
-                 * ponteiros para cada syscall (mascara abaixo). */
-                unsigned char *ram = g_hvf_active ? g_hvf_active->memory.ram : NULL;
-                uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
-                unsigned mask = hvf_ptr_mask((unsigned)nr);
-                for (int k = 0; k < 6; k++)
-                    if ((mask & (1u << k)) && ram && args[k] < HVF_RAM)
-                        args[k] = (uint64_t)(uintptr_t)(ram + args[k]);
-                /* readv/writev: o vetor ja foi traduzido; traduz cada
-                 * iov_base que caia na RAM do convidado. */
-                if ((nr == 65 || nr == 66) && ram) {
-                    struct { uint64_t base, len; } *iov =
-                        (void *)(uintptr_t)args[1];
-                    for (uint64_t k = 0; k < a2 && iov[k].base < HVF_RAM; k++)
-                        iov[k].base = (uintptr_t)(ram + iov[k].base);
-                }
-                result = ((long (*)(long, long, long, long, long, long))fn)(
-                    (long)args[0], (long)args[1], (long)args[2], (long)args[3],
-                    (long)args[4], (long)args[5]);
-            }
-            break;
-        }
+        default: result = dispatch_guest(g, nr, a0, a1, a2, a3, a4, a5); break;
         }
         REG(X0, (uint64_t)result);
         REG(PC, SYNC + (g->memory.dirty ? 8 : 4));
@@ -336,7 +423,10 @@ cleanup:
     if (vm) hv_vm_destroy();
     munmap(g->memory.ram, RAM);
     if (g->root >= 0) close(g->root);
-    hvf_fd_destroy(&g->descriptors);
+    for (int i = 0; i < HVF_FD_MAX; i++)
+        if (g->descriptors.host[i] >= 0)
+            hook_close_fd(g->descriptors.host[i]);
     free(g);
+    g_engine_is_hvf = 0;
     return rc;
 }

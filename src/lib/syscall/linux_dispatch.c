@@ -3196,7 +3196,9 @@ long hook_gettimeofday(struct timeval *tv, void *tz) {
   return RET(gettimeofday(tv, (struct timezone *)tz));
 }
 long hook_getrandom(void *buf, size_t len, unsigned int flags) {
-  (void)flags;
+  if (flags & ~3u) return fail(22);
+  if (!buf && len) return fail(14);
+  if (!len) return 0;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   arc4random_buf(buf, len);
   return (long)len;
@@ -3435,19 +3437,7 @@ long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
 
 long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
                 const void *sigmask, size_t sigsetsize) {
-  if (g_engine_is_hvf) {
-    /* HVF: a mascara de sinais pertence ao convidado no hardware e os
-     * ponteiros ja foram traduzidos; poll direto. */
-    (void)sigmask;
-    (void)sigsetsize;
-    int ms = -1;
-    if (timeout) {
-      long long t = (long long)timeout->tv_sec * 1000 +
-                    (long long)timeout->tv_nsec / 1000000;
-      ms = t > 600000 ? 600000 : (int)t;
-    }
-    return RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
-  }
+  if (g_engine_is_hvf && sigmask) return fail(95);
   uint64_t deadline = 0;
   if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
   tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
@@ -5924,6 +5914,7 @@ static long eventfd_duplicate(int src, long dst) {
   if (old >= 0) {
     close(old);
     g_eventfd_valid[dst] = 0;
+    g_eventfd_sem[dst] = 0;
   }
   if (writer < 0) return dst;
   int copy = dst < EOM_EVENTFD_MAX ? fcntl(writer,F_DUPFD_CLOEXEC,0) : -1;
@@ -5934,6 +5925,7 @@ static long eventfd_duplicate(int src, long dst) {
   }
   g_eventfd_wr[dst] = copy;
   g_eventfd_valid[dst] = 1;
+  g_eventfd_sem[dst] = g_eventfd_sem[src];
   return dst;
 }
 /* EFD_SEMAPHORE: cada read devolve 1 e decrementa o contador, em vez de
@@ -5956,11 +5948,16 @@ static long eventfd_sem_read(int fd, void *buf, size_t n) {
   return 8;
 }
 long hook_eventfd2(unsigned int initval, int flags) {
+  if (flags & ~(1 | LINUX_O_CLOEXEC | LINUX_O_NONBLOCK)) return fail(22);
   int p[2];
   if (eom_host_pipe2(p, O_CLOEXEC) < 0)
     return RET(-1);
   int rfd = p[0];
   if (rfd >= 0 && rfd < EOM_EVENTFD_MAX) {
+    if ((!(flags & LINUX_O_CLOEXEC) && fcntl(rfd, F_SETFD, 0) < 0) ||
+        eom_host_fd_flags(rfd, flags & LINUX_O_NONBLOCK ? O_NONBLOCK : 0) < 0) {
+      int saved = errno; close(p[0]); close(p[1]); return fail(to_linux_errno(saved));
+    }
     g_eventfd_wr[rfd] = p[1];
     g_eventfd_valid[rfd] = 1;
     g_eventfd_sem[rfd] = (flags & 1) != 0; /* EFD_SEMAPHORE */
@@ -5969,8 +5966,6 @@ long hook_eventfd2(unsigned int initval, int flags) {
       ssize_t wr = write(p[1], &v, sizeof(v));
       (void)wr;
     }
-    if (flags & LINUX_O_NONBLOCK)
-      fcntl(rfd, F_SETFL, fcntl(rfd, F_GETFL) | O_NONBLOCK);
     return rfd;
   }
   close(p[0]);
