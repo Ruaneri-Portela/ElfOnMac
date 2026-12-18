@@ -9,11 +9,13 @@
 #include <unistd.h>
 static _Thread_local _Alignas(16) unsigned char host_stack[131072];
 static _Atomic int arrived;
+static int avx;
 static uintptr_t getter(void){return (uintptr_t)(host_stack+sizeof(host_stack));}
 static uint64_t dispatch(uint64_t *r,uint64_t context){
   assert(context==99&&r[17]&&r[7]);
   atomic_fetch_add(&arrived,1);
   while(atomic_load(&arrived)<2){}
+  if(avx) __asm__ volatile("vzeroall" ::: "memory");
   return r[5]+r[4]+context;
 }
 static uint64_t (*entry)(uint64_t,uint64_t);
@@ -23,8 +25,10 @@ static void *worker(void *arg){
 }
 #ifdef __APPLE__
 #define PROBE "_eom_probe"
+#define AVX_PROBE "_eom_avx_probe"
 #else
 #define PROBE "eom_probe"
+#define AVX_PROBE "eom_avx_probe"
 #endif
 extern uint64_t eom_probe(void *fn);
 __asm__(".text\n.globl " PROBE "\n" PROBE ":\n"
@@ -35,7 +39,17 @@ __asm__(".text\n.globl " PROBE "\n" PROBE ":\n"
         "movabs $0x1122334455667788,%rcx\ncmp %rcx,%r10\njne 1f\n"
         "cmp %rcx,-16(%rsp)\njne 1f\ntest %dl,%dl\njz 1f\n"
         "jmp 2f\n1: xor %rax,%rax\n2: add $256,%rsp\npop %r12\nret\n");
+extern uint64_t eom_avx_probe(void *fn);
+__asm__(".text\n.globl " AVX_PROBE "\n" AVX_PROBE ":\n"
+        "push %r12\nmov %rdi,%r12\n"
+        "movabs $0x1122334455667788,%r10\nvmovq %r10,%xmm0\n"
+        "vinsertf128 $1,%xmm0,%ymm0,%ymm0\n"
+        "mov $10,%edi\nmov $20,%esi\ncall *%r12\n"
+        "vextractf128 $1,%ymm0,%xmm1\nvmovq %xmm1,%rcx\n"
+        "cmp %r10,%rcx\njne 1f\nvmovq %xmm0,%rcx\ncmp %r10,%rcx\nje 2f\n"
+        "1: xor %rax,%rax\n2: vzeroupper\npop %r12\nret\n");
 int main(void){
+  avx=eom_x86_avx_enabled();
   long page=sysconf(_SC_PAGESIZE);
   unsigned char *p=mmap(NULL,(size_t)page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
   assert(p!=MAP_FAILED);p[page-1]=0xc3;
@@ -54,6 +68,7 @@ int main(void){
   assert(!pthread_join(a,NULL)&&!pthread_join(b,NULL));
   assert(entry(1,2)==102);
   assert(eom_probe(p)==129);
+  if(avx) assert(eom_avx_probe(p)==129);
   uint64_t (*second)(uint64_t,uint64_t)=(void *)(p+1024);
   assert(second(3,4)==106);
   munmap(p,(size_t)page);puts("reentrant x86 emitter passed");

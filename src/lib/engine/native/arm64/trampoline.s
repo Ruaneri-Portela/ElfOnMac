@@ -250,6 +250,10 @@ _trampoline_undefined_syscall_patch_stack:
     str     x30, [sp, #496]
     mrs     x9, nzcv
     str     x9,  [sp, #504]
+    mrs     x9, fpcr
+    str     x9, [sp, #544]
+    mrs     x9, fpsr
+    str     x9, [sp, #552]
     str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
     mrs     x9, tpidr_el0                // guest TP at entry (before any host call)
     str     x9,  [sp, #528]
@@ -358,6 +362,10 @@ _trampoline_undefined_syscall_patch_exit_tp:
     ldp     q30, q31, [x16, #352]
 
     // restaura flags e registradores (exceto x0)
+    ldr     x9, [sp, #544]
+    msr     fpcr, x9
+    ldr     x9, [sp, #552]
+    msr     fpsr, x9
     ldr     x9, [sp, #504]
     msr     nzcv, x9
     ldr     x30, [sp, #496]
@@ -450,6 +458,10 @@ _trampoline_defined_syscall_patch_point_stack:
     str     x30, [sp, #496]
     mrs     x9, nzcv
     str     x9,  [sp, #504]
+    mrs     x9, fpcr
+    str     x9, [sp, #544]
+    mrs     x9, fpsr
+    str     x9, [sp, #552]
     str     x0,  [sp, #520]              // x0 guest (o helper o destroi)
     mrs     x9, tpidr_el0                // guest TP at entry (before any host call)
     str     x9,  [sp, #528]
@@ -556,6 +568,10 @@ _trampoline_defined_syscall_patch_exit_tp:
     ldp     q28, q29, [x16, #320]
     ldp     q30, q31, [x16, #352]
 
+    ldr     x9, [sp, #544]
+    msr     fpcr, x9
+    ldr     x9, [sp, #552]
+    msr     fpsr, x9
     ldr     x9, [sp, #504]
     msr     nzcv, x9
     ldr     x30, [sp, #496]

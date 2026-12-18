@@ -1,7 +1,8 @@
 #include "guest_x86_emit.h"
 #include <string.h>
+#include <cpuid.h>
 /* No writable shared slots: each invocation saves state below the Linux
- * red zone. FXSAVE64 preserves x87/MMX/SSE; AVX upper halves need XSAVE. */
+ * red zone. Preserve x87/MMX/SSE and, when the host enables it, AVX YMM. */
 typedef struct { uint8_t *p; } emit;
 static void b(emit *e,uint8_t v){*e->p++=v;}
 static void d(emit *e,uint32_t v){memcpy(e->p,&v,4);e->p+=4;}
@@ -13,6 +14,18 @@ static void frame(emit *e,int load,unsigned reg,unsigned off){
 }
 static void lea_sp(emit *e,int32_t off){b(e,0x48);b(e,0x8d);b(e,0xa4);b(e,0x24);d(e,(uint32_t)off);}
 static void call_rax(emit *e){b(e,0xff);b(e,0xd0);}
+
+int eom_x86_avx_enabled(void){
+  unsigned a,b,c,d;
+  if(!__get_cpuid(1,&a,&b,&c,&d)||
+     (c&((1u<<26)|(1u<<27)|(1u<<28)))!=((1u<<26)|(1u<<27)|(1u<<28)))return 0;
+  __asm__ volatile("xgetbv":"=a"(a),"=d"(d):"c"(0));
+  return (a&7)==7;
+}
+/* Standard XSAVE layout for x87, SSE and AVX: 512 legacy + 64 header +
+ * 256 YMM high halves. Do not request AVX-512/AMX state. */
+static void xmask(emit *e){b(e,0xb8);d(e,7);b(e,0x31);b(e,0xd2);}
+
 size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
                     uint64_t context,unsigned result_slot,uintptr_t ret,
                     const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
@@ -20,6 +33,7 @@ size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
      result_slot>=16||result_slot==7||tail_len>16||(!tail&&tail_len))return 0;
   static const unsigned regs[16]={0,3,1,2,6,7,5,4,8,9,10,11,12,13,14,15};
   emit e={dst};
+  const int avx=eom_x86_avx_enabled();
   lea_sp(&e,-272); /* 128-byte red zone + 144-byte register frame */
   for(unsigned i=0;i<16;i++)if(i!=7)frame(&e,0,regs[i],i*8);
   b(&e,0x48);b(&e,0x8d);b(&e,0x84);b(&e,0x24);d(&e,272);
@@ -28,18 +42,32 @@ size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
   b(&e,0x48);b(&e,0xb8);uint8_t *resume=e.p;q(&e,0);
   frame(&e,0,0,136);
   b(&e,0x49);b(&e,0x89);b(&e,0xe4); /* r12 = frame (callee saved) */
-  lea_sp(&e,-576);
+  lea_sp(&e,avx?-896:-576);
   b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xc0); /* align 64 */
   b(&e,0x49);b(&e,0x89);b(&e,0xe5); /* r13 = FP save */
-  b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x45);b(&e,0); /* fxsave64 [r13] */
-  b(&e,0xfc); /* host ABI requires DF clear */
+  b(&e,0xfc); /* host ABI requires DF clear; flags are already saved */
+  if(avx){
+    /* XSAVE does not initialize reserved header bytes; XRSTOR requires zero. */
+    b(&e,0x49);b(&e,0x8d);b(&e,0xbd);d(&e,512); /* lea rdi,[r13+512] */
+    b(&e,0x31);b(&e,0xc0);b(&e,0xb9);d(&e,8);
+    b(&e,0xf3);b(&e,0x48);b(&e,0xab); /* rep stosq */
+    xmask(&e);
+    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x65);b(&e,0); /* xsave64 */
+  }else{
+    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x45);b(&e,0); /* fxsave64 */
+  }
   movabs(&e,0,getter);call_rax(&e);
   b(&e,0x48);b(&e,0x89);b(&e,0xc4); /* rsp = private hook stack */
   b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xf0);
   b(&e,0x4c);b(&e,0x89);b(&e,0xe7); /* rdi = frame */
   movabs(&e,6,context);movabs(&e,0,dispatch);call_rax(&e);
   b(&e,0x49);b(&e,0x89);b(&e,0x84);b(&e,0x24);d(&e,result_slot*8);
-  b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x4d);b(&e,0); /* fxrstor64 [r13] */
+  if(avx){
+    xmask(&e);
+    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x6d);b(&e,0); /* xrstor64 */
+  }else{
+    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x4d);b(&e,0); /* fxrstor64 */
+  }
   b(&e,0x4c);b(&e,0x89);b(&e,0xe4); /* rsp = frame */
   b(&e,0xff);b(&e,0xb4);b(&e,0x24);d(&e,128);b(&e,0x9d);
   for(unsigned i=0;i<16;i++)if(i!=7)frame(&e,1,regs[i],i*8);

@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #define EOM_X86_TRAMP_CAP 512
+/* True when CPUID and XCR0 permit saving AVX state. */
+int eom_x86_avx_enabled(void);
 /* Frame matches the x86 syscall dispatcher ABI. Result slot is a frame
  * register index (0 for rax); slot 7 (rsp) is not supported. */
 size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
