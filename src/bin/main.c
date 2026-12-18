@@ -6,7 +6,6 @@
 #include "src/lib/engine/hvf/arm64/runtime.h"
 #endif
 
-/* Opcoes do loader que consomem o argumento seguinte. */
 static int takes_value(const char *a)
 {
     return !strcmp(a, "--root") || !strcmp(a, "--chroot") ||
@@ -15,78 +14,73 @@ static int takes_value(const char *a)
            !strcmp(a, "--block");
 }
 
-static void hvf_set_root(const char *path)
+#ifdef EOM_ENABLE_HVF
+static int hvf_set_root(const char *path)
 {
-    /* O HVF usa o mesmo VFS/common dispatcher do native: o root precisa
-     * estar visivel tanto para o adaptador HVF quanto para g_chroot_dir. */
-    char rp[1024];
-    const char *real = realpath(path, rp) ? rp : path;
-    setenv("EOM_HVF_ROOT", real, 1);
+    char *real = realpath(path, NULL);
+    if (!real) { perror(path); return -1; }
+    if (setenv("EOM_HVF_ROOT", real, 1) < 0) { free(real); return -1; }
     free((void *)g_chroot_dir);
-    g_chroot_dir = strdup(real);
+    g_chroot_dir = real;
+    return 0;
 }
+#endif
 
 int main(int argc, const char **argv)
 {
-    /* --backend native|hvf (ou --backend=...) em qualquer posicao entre as
-     * opcoes do loader. --root e respeitado pelo HVF via EOM_HVF_ROOT. */
-    const char *eng = NULL;
-    const char *filt[256];
-    int n = 0;
-    for (int i = 1; i < argc && n < 255;) {
-        const char *a = argv[i];
-        if (!strcmp(a, "--") || a[0] != '-') { /* resto e do convidado */
-            while (i < argc && n < 255) filt[n++] = argv[i++];
+    const char *eng = "native";
+    const char **filt = calloc((size_t)argc + 1, sizeof(*filt));
+    if (!filt) return 1;
+    int n = 0, guest_start = -1;
+    filt[n++] = argv[0];
+    for (int i = 1; i < argc;) {
+        const char *a = argv[i++];
+        if (!strcmp(a, "--") || a[0] != '-') {
+            guest_start = n;
+            filt[n++] = a;
+            if (!strcmp(a, "--")) guest_start++;
+            while (i < argc) filt[n++] = argv[i++];
             break;
         }
         if (!strcmp(a, "--backend")) {
-            if (i + 1 < argc) eng = argv[i + 1];
-            i += 2;
+            if (i == argc) { fprintf(stderr, "missing --backend value\n"); free(filt); return 2; }
+            eng = argv[i++];
             continue;
         }
-        if (!strncmp(a, "--backend=", 10)) {
-            eng = a + 10;
-            i++;
-            continue;
-        }
+        if (!strncmp(a, "--backend=", 10)) { eng = a + 10; continue; }
         filt[n++] = a;
-        i++;
-        if (takes_value(a) && i < argc) filt[n++] = argv[i++];
+        if (takes_value(a)) {
+            if (i == argc) { fprintf(stderr, "missing value for %s\n", a); free(filt); return 2; }
+            filt[n++] = argv[i++];
+        }
     }
-    if (!eng || !strcmp(eng, "native")) {
-        const char *nav[256];
-        int k = 0;
-        nav[k++] = argv[0];
-        for (int i = 0; i < n; i++) nav[k++] = filt[i];
-        return eom_main(k, nav);
+    if (!strcmp(eng, "native")) {
+        int rc = eom_main(n, filt);
+        free(filt);
+        return rc;
     }
 #ifdef EOM_ENABLE_HVF
     if (!strcmp(eng, "hvf")) {
-        const char *hav[256];
-        int k = 0;
-        for (int i = 0; i < n && k < 255; i++) {
-            const char *a = filt[i];
-            if ((!strcmp(a, "--root") || !strcmp(a, "--chroot")) && i + 1 < n) {
-                hvf_set_root(filt[++i]);
-            } else if ((!strcmp(a, "--net") || !strcmp(a, "--block") ||
-                        !strcmp(a, "--tmp") || !strcmp(a, "--tmp_path") ||
-                        !strcmp(a, "--bind")) &&
-                       i + 1 < n) {
-                i++; /* o HVF experimental nao usa rede/blocos/tmp/binds */
-            } else if (!strncmp(a, "--root=", 7)) {
-                hvf_set_root(a + 7);
-            } else if (!strncmp(a, "--chroot=", 9)) {
-                hvf_set_root(a + 9);
-            } else if (!strncmp(a, "--net=", 6) || !strncmp(a, "--block=", 8) ||
-                       !strncmp(a, "--tmp=", 6) || !strncmp(a, "--bind=", 7)) {
-                /* idem, formas inline */
-            } else {
-                hav[k++] = a;
+        int end = guest_start < 0 ? n : guest_start;
+        if (end > 1 && !strcmp(filt[end-1], "--")) end--;
+        for (int i = 1; i < end; i++) {
+            const char *a = filt[i], *root = NULL;
+            if (!strcmp(a, "--root") || !strcmp(a, "--chroot")) root = filt[++i];
+            else if (!strncmp(a, "--root=", 7)) root = a + 7;
+            else if (!strncmp(a, "--chroot=", 9)) root = a + 9;
+            else {
+                fprintf(stderr, "hvf: unsupported loader option %s\n", a);
+                free(filt); return 2;
             }
+            if (hvf_set_root(root) < 0) { free(filt); return 1; }
         }
-        return eom_hvf_run(k, hav);
+        int rc = guest_start < 0 ? eom_hvf_run(0, NULL) :
+                 eom_hvf_run(n - guest_start, filt + guest_start);
+        free(filt);
+        return rc;
     }
 #endif
-    fprintf(stderr, "[-] unknown backend: %s (use native or hvf)\n", eng);
+    fprintf(stderr, "[-] unknown or unavailable backend: %s (use native or hvf)\n", eng);
+    free(filt);
     return 2;
 }

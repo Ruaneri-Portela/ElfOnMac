@@ -23,6 +23,12 @@ struct hvf_memory {
 
 int hvf_access(const struct hvf_memory *m, uint64_t address, uint64_t size,
                unsigned permission);
+/* Translate only validated guest spans. Zero-length spans use a safe dummy.
+ * Copy paths without scanning through inaccessible pages. */
+void *hvf_span(const struct hvf_memory *m, uint64_t address, uint64_t size,
+               unsigned permission);
+int hvf_string(const struct hvf_memory *m, uint64_t address,
+               char *out, uint64_t capacity);
 uint64_t hvf_user_descriptor(uint64_t address, unsigned flags);
 void hvf_memory_init(struct hvf_memory *m, uint64_t image_end);
 int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t length,

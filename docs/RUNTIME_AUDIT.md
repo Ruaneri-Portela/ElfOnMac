@@ -37,3 +37,7 @@ A freestanding dual-architecture ELF fixture now exercises real signalfd, pselec
 ## Follow-up on main
 
 Both audit PRs were merged, preserving the concurrent HVF PT_INTERP bootstrap. The native memfd fallback now validates names/flags and honors CLOEXEC; sealing and hugetlb remain unsupported. fallocate mode 0 no longer shrinks existing files and other modes return EOPNOTSUPP; physical allocation remains unimplemented. epoll_create1 validates flags. HVF adds virtual-descriptor ppoll without signal masks, and corrects rooted directory status flags. Portable and hardware fixtures cover the new paths; native validation remains pending.
+
+## 2026-12-18: common-dispatch boundary review
+
+HVF now explicitly marshals supported calls, validates page permissions and strings, copies iovecs without modifying the guest, and consistently resolves descriptors before shared VFS/I/O hooks. Unknown calls return ENOSYS rather than invoking native process/TLS hooks. Native fixes include eventfd flag validation and semaphore metadata duplication, getrandom validation, and argument parser bounds/guest argument preservation. HVF unsupported loader options now fail instead of being ignored. Regression fixtures cover pointer faults and unchanged iovecs. Hardware validation remains pending.

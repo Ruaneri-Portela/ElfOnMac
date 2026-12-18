@@ -37,3 +37,7 @@ Uma fixture ELF freestanding nas duas arquiteturas testa syscalls reais signalfd
 ## Continuação na main
 
 Os dois PRs foram mesclados preservando o bootstrap PT_INTERP do HVF. O fallback nativo memfd valida nomes/flags e respeita CLOEXEC; sealing e hugetlb seguem não suportados. fallocate modo 0 não reduz arquivos existentes e outros modos retornam EOPNOTSUPP; reserva física segue pendente. epoll_create1 valida flags. HVF ganha ppoll de descritores virtuais sem máscaras de sinais e corrige flags de diretórios no rootfs. Fixtures portáveis e de hardware cobrem os caminhos; validação nativa permanece pendente.
+
+## 2026-12-18: revisão da fronteira do dispatcher comum
+
+HVF converte explicitamente as chamadas suportadas, valida permissões e strings, copia iovecs sem alterar o convidado e resolve descritores antes de hooks compartilhados. Chamadas desconhecidas retornam ENOSYS. Native valida flags de eventfd, duplica metadados de semáforo, valida getrandom e corrige limites do parser e argumentos do convidado. Opções HVF não suportadas falham em vez de serem ignoradas. Fixtures cobrem ponteiros inválidos e iovecs preservados. Validação em hardware pendente.

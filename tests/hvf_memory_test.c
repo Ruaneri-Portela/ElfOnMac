@@ -26,6 +26,16 @@ int main(void)
     assert(a > 0 && m->dirty);
     assert(hvf_access(m, a + 4095, 2, HVF_PAGE_W));
     m->ram[a] = 42;
+    assert(hvf_span(m, a, 1, HVF_PAGE_R) == m->ram + a);
+    assert(!hvf_span(m, UINT64_MAX, 1, HVF_PAGE_R));
+    assert(hvf_span(m, UINT64_MAX, 0, HVF_PAGE_R) == m->ram);
+    char str[8];
+    m->ram[a + 4095] = 'x'; m->ram[a + 4096] = 0;
+    assert(hvf_string(m, a + 4095, str, sizeof(str)) == 0 && str[0] == 'x');
+    assert(hvf_string(m, a + 4095, str, 1) == -36);
+    assert(hvf_mprotect(m, a + 4096, 4096, 0) == 0);
+    assert(hvf_string(m, a + 4095, str, sizeof(str)) == -14);
+    assert(hvf_mprotect(m, a + 4096, 4096, 3) == 0);
     assert(hvf_mprotect(m, a, 4096, 0) == 0);
     assert(!hvf_access(m, a, 1, HVF_PAGE_R));
     assert(hvf_mprotect(m, a, 4096, 1) == 0);
@@ -54,6 +64,8 @@ int main(void)
     assert(hvf_munmap(m, f, 4096) == 0);
     close(fd);
     hvf_memory_init(m, HVF_STACK_BASE);
+    assert(hvf_mmap(m, 0, 4096, 3, 0x22, -1, 0) == -12);
+    hvf_memory_init(m, UINT64_MAX);
     assert(hvf_mmap(m, 0, 4096, 3, 0x22, -1, 0) == -12);
     free(m->ram);
     free(m);

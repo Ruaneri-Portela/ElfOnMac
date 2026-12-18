@@ -22,6 +22,26 @@ int hvf_access(const struct hvf_memory *m, uint64_t a, uint64_t n,
     return 1;
 }
 
+void *hvf_span(const struct hvf_memory *m, uint64_t address, uint64_t size,
+               unsigned permission)
+{
+    if (!hvf_access(m, address, size, permission)) return NULL;
+    return m->ram + (size ? address : 0);
+}
+
+int hvf_string(const struct hvf_memory *m, uint64_t address,
+               char *out, uint64_t capacity)
+{
+    if (!out || !capacity) return -22;
+    for (uint64_t i = 0; i < capacity; i++) {
+        if (address >= HVF_RAM || i >= HVF_RAM - address ||
+            !hvf_access(m, address + i, 1, HVF_PAGE_R)) return -14;
+        out[i] = (char)m->ram[address + i];
+        if (!out[i]) return 0;
+    }
+    return -36;
+}
+
 uint64_t hvf_user_descriptor(uint64_t address, unsigned f)
 {
     if (!(f & (HVF_PAGE_R | HVF_PAGE_W | HVF_PAGE_X))) return 0;
@@ -40,7 +60,7 @@ static void set_page(struct hvf_memory *m, uint64_t a, unsigned f)
 
 void hvf_memory_init(struct hvf_memory *m, uint64_t image_end)
 {
-    m->heap_base = m->heap_end = up(image_end);
+    m->heap_base = m->heap_end = image_end > LIMIT ? LIMIT : up(image_end);
     if (m->heap_base > LIMIT) m->heap_base = m->heap_end = LIMIT;
     uint64_t available = LIMIT - m->heap_base;
     m->heap_limit = m->heap_base +
