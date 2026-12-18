@@ -140,6 +140,11 @@ int hvf_image_load(struct hvf_memory *m, const char *path, struct hvf_image *out
     return rc;
 }
 
+int hvf_image_load_fd(struct hvf_memory *m, int fd, struct hvf_image *out)
+{
+    return load_fd(m, fd, PIE_BASE, 0, out);
+}
+
 int hvf_interpreter_load(struct hvf_memory *m, int fd, uint64_t minimum,
                          struct hvf_image *out)
 {

@@ -74,6 +74,10 @@ int main(int argc, const char **argv)
             }
             if (hvf_set_root(root) < 0) { free(filt); return 1; }
         }
+        if (!g_chroot_dir || !*g_chroot_dir) {
+            const char *root = getenv("EOM_HVF_ROOT");
+            if (root && *root && hvf_set_root(root) < 0) { free(filt); return 1; }
+        }
         int rc = guest_start < 0 ? eom_hvf_run(0, NULL) :
                  eom_hvf_run(n - guest_start, filt + guest_start);
         free(filt);
