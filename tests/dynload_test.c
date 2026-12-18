@@ -98,14 +98,6 @@ static void fixture(int bad,int modern) {
   memcpy(bytes + DATA, &data, sizeof(data));
 }
 
-/* O loader dinamico referencia o JIT (listas de instrucoes %fs/imediatos);
- * este teste nao linka a engine, entao fornece stubs portaveis. */
-void arch_reset_isa_lists(void) {}
-void eom_auto_instruction_lists(const char *path, uint64_t vmin, uint64_t vmax,
-                                int collect_imm) {
-  (void)path; (void)vmin; (void)vmax; (void)collect_imm;
-}
-
 int main(void) {
   char path[] = "/tmp/elfonmac-shim-test-XXXXXX";
   int fd = mkstemp(path);
