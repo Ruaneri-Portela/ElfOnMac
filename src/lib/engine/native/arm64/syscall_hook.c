@@ -171,6 +171,8 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       arena_pool[i].left -= size;
       jit_total_bytes += size;
       *plain = 1;
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[NEAR] arena %p size=%zu\n", (void *)p, size);
       return (void *)p;
     }
   }
@@ -199,6 +201,8 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
             if (dist < 0x7800000) {
               *plain = 0;
               jit_total_bytes += size;
+              if (getenv("ELFONMAC_DEBUG"))
+                fprintf(stderr, "[NEAR] mmap %p size=%zu\n", p, size);
               return p;
             }
             mm_far++;
@@ -220,6 +224,9 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
         if (mprotect((void *)(uintptr_t)addr, page, PROT_READ | PROT_EXEC) == 0) {
           *plain = 1;
           jit_total_bytes += size;
+          if (getenv("ELFONMAC_DEBUG"))
+            fprintf(stderr, "[NEAR] mach %p size=%zu\n", (void *)(uintptr_t)addr,
+                    size);
           return (void *)(uintptr_t)addr;
         }
         mprot_fail++;
@@ -992,10 +999,19 @@ void arch_add_exec_range(uint64_t addr, size_t size) {
     exec_ranges[n_exec_ranges].addr = addr;
     exec_ranges[n_exec_ranges].size = size;
     n_exec_ranges++;
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[EXEC-RANGE] tid=%p add %#llx+%#zx n=%d\n",
+              (void *)pthread_self(), (unsigned long long)addr, size,
+              n_exec_ranges);
   }
 }
 
-void arch_reset_exec_ranges(void) { n_exec_ranges = 0; }
+void arch_reset_exec_ranges(void) {
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[EXEC-RANGE] tid=%p reset (n=%d)\n", (void *)pthread_self(),
+            n_exec_ranges);
+  n_exec_ranges = 0;
+}
 
 static int is_exec_addr(uint64_t vaddr) {
   if (!n_exec_ranges)

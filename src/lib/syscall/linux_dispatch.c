@@ -90,6 +90,10 @@ void eom_add_module(uintptr_t base, size_t size, const char *name) {
   m->base = base;
   m->size = size;
   snprintf(m->name, sizeof(m->name), "%s", name ? name : "?");
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[MOD] tid=%p pid=%d idx=%d base=%#lx size=%#zx %s\n",
+            (void *)pthread_self(), (int)getpid(), g_eom_nmodules - 1,
+            (unsigned long)base, size, m->name);
 }
 
 const char *eom_module_name(uintptr_t addr, uintptr_t *offset) {
@@ -1112,10 +1116,13 @@ static int mac_to_linux_open_flags(int f) {
 /* ============================================================
  *  Basic process syscalls
  * ============================================================ */
+static void sem_undo_apply(void);
+static void sem_undo_record(int semid, int semnum, int adj);
 long hook_exit_group(int code) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (elf_debug())
     fprintf(stderr, "[DBG] exit_group(%d) pid=%d\n", code, getpid());
+  sem_undo_apply(); /* SEM_UNDO: desfaz ajustes do processo que sai */
   _exit(code); /* exit_group terminates all host threads, not just caller */
 }
 extern __thread int *g_clear_child_tid;
@@ -3453,6 +3460,21 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
     int ms = timeout ? eom_poll_milliseconds(rem) : -1;
     if (prime && (ms < 0 || ms > 10)) ms = 10;
     long r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+    if (elf_debug() && nfds > 0) {
+      struct pollfd *pf = fds;
+      fprintf(stderr, "[POLL] n=%u ms=%d -> %ld", nfds, ms, r);
+      for (unsigned i = 0; i < nfds && i < 6; i++) {
+        fprintf(stderr, " [fd=%d ev=%x rev=%x]", pf[i].fd, pf[i].events,
+                pf[i].revents);
+        if (!r && (pf[i].events & 1)) { /* diagnostico: ha dado no socket? */
+          char pc;
+          errno = 0;
+          ssize_t pk = recv(pf[i].fd, &pc, 1, MSG_PEEK | MSG_DONTWAIT);
+          fprintf(stderr, "{peek=%zd e=%d}", pk, errno);
+        }
+      }
+      fprintf(stderr, "\n");
+    }
     if (r != 0) return r;
     if (!timeout) {
       if (prime) continue;
@@ -3698,6 +3720,20 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     if (g_vfork_wr_fd >= 0) {
       close(g_vfork_wr_fd);
       g_vfork_wr_fd = -1;
+    }
+    /* Emula o exec real: fecha fds marcados FD_CLOEXEC. Sem isso pontas de
+     * pipe (ex.: stdin do git-upload-pack) sobrevivem no filho e o
+     * protocolo do git faz deadlock esperando EOF. O fd de sessao e
+     * preservado de proposito. */
+    {
+      int maxfd = getdtablesize();
+      int sess = eom_session_fd();
+      if (maxfd > 4096) maxfd = 4096;
+      for (int fdi = 3; fdi < maxfd; fdi++) {
+        if (fdi == sess) continue;
+        int ffl = fcntl(fdi, F_GETFD);
+        if (ffl >= 0 && (ffl & FD_CLOEXEC)) (void)hook_close_fd(fdi);
+      }
     }
     char **saved_env = environ;
     environ = (char **)scratch->env;
@@ -4752,6 +4788,12 @@ long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
     if (opt == 26) opt = 27;      /* IPV6_V6ONLY */
     else if (opt == 67) opt = 36; /* IPV6_TCLASS */
   }
+  if (elf_debug()) {
+    int iv = 0;
+    if (val && len >= 4 && len <= 8) memcpy(&iv, val, 4);
+    fprintf(stderr, "[SETSOCKOPT] fd=%ld lvl=%d opt=%d len=%ld v=%d\n", fd,
+            level, opt, len, iv);
+  }
   long r = RET(setsockopt(fd, level, opt, val, (socklen_t)len));
   if (r < 0 && elf_debug())
     fprintf(stderr,
@@ -5020,6 +5062,9 @@ static int eom_open_virtual_etc(const char *path, int flags) {
   return fd;
 }
 
+static void inotify_note_open(int fd, const char *host, int writable);
+static void inotify_note_access(int fd);
+static void inotify_note_close(int fd);
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
   /* O rootfs nao tem os device nodes de pty: /dev/ptmx e o multiplexador
    * real do host, e /dev/pts/N e traduzido para o slave /dev/ttysNNN que o
@@ -5165,6 +5210,7 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
   }
   int mflags = linux_to_mac_open_flags(flags);
   long r = RET(openat(mac_dirfd(dirfd), path, mflags, (mode_t)mode));
+  if (r >= 0) inotify_note_open((int)r, path, (flags & 3) != 0);
   if (elf_debug())
     fprintf(stderr, "[DBG] openat(dir=%d,'%s',flags=%x->%x) -> %ld\n", dirfd,
             path, flags, mflags, r);
@@ -5602,6 +5648,55 @@ static void inotify_close(int fd) {
   }
   pthread_mutex_unlock(&g_inotify_lock);
 }
+/* Eventos de open/access/close por fd: o kqueue nao os fornece. */
+static int g_ino_fd_wd[1024];
+static unsigned char g_ino_fd_wr[1024];
+static void inotify_note_open(int fd, const char *host, int writable) {
+  if (fd < 0 || fd >= 1024 || !host) return;
+  pthread_mutex_lock(&g_inotify_lock);
+  for (int i = 0; i < EOM_INOTIFY_MAX; i++) {
+    eom_inotify_t *c = g_inotify[i];
+    if (!c) continue;
+    for (int j = 0; j < c->nw; j++) {
+      eom_iwatch_t *w = &c->w[j];
+      if (strcmp(w->host, host)) continue;
+      if (w->mask & IN_OPEN) inotify_queue(c, w->wd, IN_OPEN, 0, NULL);
+      g_ino_fd_wd[fd] = w->wd;
+      g_ino_fd_wr[fd] = (unsigned char)writable;
+    }
+  }
+  pthread_mutex_unlock(&g_inotify_lock);
+}
+static void inotify_note_access(int fd) {
+  if (fd < 0 || fd >= 1024 || !g_ino_fd_wd[fd]) return;
+  pthread_mutex_lock(&g_inotify_lock);
+  for (int i = 0; i < EOM_INOTIFY_MAX; i++) {
+    eom_inotify_t *c = g_inotify[i];
+    if (!c) continue;
+    eom_iwatch_t *w = inotify_watch_by_wd(c, g_ino_fd_wd[fd]);
+    if (!w) continue;
+    if (w->mask & IN_ACCESS) inotify_queue(c, w->wd, IN_ACCESS, 0, NULL);
+    break;
+  }
+  pthread_mutex_unlock(&g_inotify_lock);
+}
+static void inotify_note_close(int fd) {
+  if (fd < 0 || fd >= 1024 || !g_ino_fd_wd[fd]) return;
+  int wd = g_ino_fd_wd[fd], wr = g_ino_fd_wr[fd];
+  g_ino_fd_wd[fd] = 0;
+  g_ino_fd_wr[fd] = 0;
+  pthread_mutex_lock(&g_inotify_lock);
+  for (int i = 0; i < EOM_INOTIFY_MAX; i++) {
+    eom_inotify_t *c = g_inotify[i];
+    if (!c) continue;
+    eom_iwatch_t *w = inotify_watch_by_wd(c, wd);
+    if (!w) continue;
+    uint32_t ev = wr ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE;
+    if (w->mask & ev) inotify_queue(c, wd, ev, 0, NULL);
+    break;
+  }
+  pthread_mutex_unlock(&g_inotify_lock);
+}
 static long inotify_duplicate(int src, long dst) {
   if (dst < 0 || dst >= EOM_INOTIFY_MAX || dst == src) return dst;
   pthread_mutex_lock(&g_inotify_lock);
@@ -5777,8 +5872,14 @@ static long perf_ioctl(int fd, unsigned long req, unsigned long arg) {
   }
 }
 
+static long eventfd_sem_read(int fd, void *buf, size_t n);
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd()) return fail(9);
+  inotify_note_access(fd);
+  {
+    long ev = eventfd_sem_read(fd, buf, n);
+    if (ev != -2) return ev;
+  }
   if (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid)
     return perf_read(fd, buf, n);
   ssize_t pk = peek_take(fd, buf, n);
@@ -5807,6 +5908,7 @@ long hook_read_g(int fd, void *buf, size_t n) {
  * redirected to the hidden write end. */
 #define EOM_EVENTFD_MAX 1024
 static int g_eventfd_wr[EOM_EVENTFD_MAX];
+static unsigned char g_eventfd_sem[EOM_EVENTFD_MAX];
 static unsigned char g_eventfd_valid[EOM_EVENTFD_MAX];
 static int eom_eventfd_write_end(int fd) {
   if (fd < 0 || fd >= EOM_EVENTFD_MAX || !g_eventfd_valid[fd])
@@ -5834,6 +5936,25 @@ static long eventfd_duplicate(int src, long dst) {
   g_eventfd_valid[dst] = 1;
   return dst;
 }
+/* EFD_SEMAPHORE: cada read devolve 1 e decrementa o contador, em vez de
+ * devolver e zerar o valor inteiro do pipe. -2 = nao e um eventfd assim. */
+static long eventfd_sem_read(int fd, void *buf, size_t n) {
+  int ew = eom_eventfd_write_end(fd);
+  if (ew < 0 || fd < 0 || fd >= EOM_EVENTFD_MAX || !g_eventfd_sem[fd])
+    return -2;
+  if (!buf || n < 8) return fail(22);
+  uint64_t v;
+  ssize_t rd = read(fd, &v, 8);
+  if (rd != 8) return RET(rd);
+  if (v > 1) {
+    uint64_t rest = v - 1;
+    ssize_t wr = write(ew, &rest, 8);
+    (void)wr;
+  }
+  uint64_t one = 1;
+  memcpy(buf, &one, 8);
+  return 8;
+}
 long hook_eventfd2(unsigned int initval, int flags) {
   int p[2];
   if (eom_host_pipe2(p, O_CLOEXEC) < 0)
@@ -5842,6 +5963,7 @@ long hook_eventfd2(unsigned int initval, int flags) {
   if (rfd >= 0 && rfd < EOM_EVENTFD_MAX) {
     g_eventfd_wr[rfd] = p[1];
     g_eventfd_valid[rfd] = 1;
+    g_eventfd_sem[rfd] = (flags & 1) != 0; /* EFD_SEMAPHORE */
     if (initval) {
       uint64_t v = initval;
       ssize_t wr = write(p[1], &v, sizeof(v));
@@ -6313,6 +6435,7 @@ long hook_close_fd(int fd) {
   if (eom_is_full_fd(fd)) g_eom_full_fds[fd] = 0;
   timerfd_close(fd);
   pidfd_close(fd);
+  inotify_note_close(fd);
   inotify_close(fd);
   peek_close(fd);
   sfd_close(fd);
@@ -6324,6 +6447,7 @@ long hook_close_fd(int fd) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;
     g_eventfd_valid[fd] = 0;
+    g_eventfd_sem[fd] = 0;
   }
   if (nl_is_fd(fd)) return nl_close(fd);
   if (fd >= LFS_FD_BASE) return RET(lfs_close(fd));
@@ -6343,6 +6467,12 @@ long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
   if (fd == eom_session_fd()) return fail(9);
+  /* fds especiais entregam um registro por leitura (8/128/... bytes):
+   * reusa o read para nao devolver o dato bruto do pipe interno. */
+  if (iov && iovcnt == 1 &&
+      (sfd_get(fd) || timerfd_entry(fd) || inotify_get(fd) ||
+       (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid)))
+    return hook_read_g(fd, iov[0].iov_base, iov[0].iov_len);
   if (iovcnt < 0 || iovcnt > 1024) return fail(22);
   if (iovcnt && !iov) return fail(14);
   ssize_t pk = iovcnt > 0 ? peek_take(fd, iov[0].iov_base, iov[0].iov_len) : -2;
@@ -9765,6 +9895,11 @@ static long sem_op_common(int semid, const eom_sembuf_t *sops, size_t nsops,
       for (size_t i = 0; i < nsops; i++)
         vals[sops[i].num] = (uint16_t)(vals[sops[i].num] + sops[i].op);
       int wr = sem_write_vals(fd, vals, nsems);
+      if (wr == 0) {
+        for (size_t i = 0; i < nsops; i++)
+          if (sops[i].flg & 0x1000) /* SEM_UNDO */
+            sem_undo_record(semid, sops[i].num, -(int)sops[i].op);
+      }
       flock(fd, LOCK_UN);
       close(fd);
       return wr < 0 ? RET(-1) : 0;
@@ -9793,6 +9928,54 @@ long hook_semop(int semid, const void *sops, size_t nsops) {
 long hook_semtimedop(int semid, const void *sops, size_t nsops,
                      const struct timespec *timeout) {
   return sem_op_common(semid, sops, nsops, timeout);
+}
+/* ---- SEM_UNDO: ajustes invertidos na saida do processo ---------------- */
+#define EOM_SEM_UNDO_MAX 64
+static struct {
+  int semid, semnum, adj;
+} g_sem_undo[EOM_SEM_UNDO_MAX];
+static int g_sem_undo_count;
+static void sem_undo_record(int semid, int semnum, int adj) {
+  if (!adj) return;
+  for (int i = 0; i < g_sem_undo_count; i++)
+    if (g_sem_undo[i].semid == semid && g_sem_undo[i].semnum == semnum) {
+      int nv = g_sem_undo[i].adj + adj;
+      if (!nv) g_sem_undo[i] = g_sem_undo[--g_sem_undo_count];
+      else g_sem_undo[i].adj = nv;
+      return;
+    }
+  if (g_sem_undo_count < EOM_SEM_UNDO_MAX) {
+    g_sem_undo[g_sem_undo_count].semid = semid;
+    g_sem_undo[g_sem_undo_count].semnum = semnum;
+    g_sem_undo[g_sem_undo_count].adj = adj;
+    g_sem_undo_count++;
+  }
+}
+static void sem_undo_apply(void) {
+  char dir[EOM_PATH_CAP];
+  if (g_sem_undo_count && ipc_dir("sem", dir, sizeof(dir)) == 0) {
+    for (int i = 0; i < g_sem_undo_count; i++) {
+      char q[EOM_PATH_CAP];
+      if (sem_state_path(dir, g_sem_undo[i].semid, q, sizeof(q)) < 0) continue;
+      int fd = open(q, O_RDWR);
+      if (fd < 0) continue;
+      struct stat st;
+      uint16_t vals[EOM_SEM_NSEMS];
+      if (fstat(fd, &st) == 0 && st.st_size <= (off_t)EOM_SEM_NSEMS * 2) {
+        unsigned nsems = (unsigned)(st.st_size / 2);
+        if ((unsigned)g_sem_undo[i].semnum < nsems &&
+            sem_read_vals(fd, vals, nsems) == 0) {
+          int v = (int)vals[g_sem_undo[i].semnum] + g_sem_undo[i].adj;
+          if (v < 0) v = 0;
+          if (v > EOM_SEMVMX) v = EOM_SEMVMX;
+          vals[g_sem_undo[i].semnum] = (uint16_t)v;
+          sem_write_vals(fd, vals, nsems);
+        }
+      }
+      close(fd);
+    }
+  }
+  g_sem_undo_count = 0;
 }
 long hook_semctl(int semid, int semnum, int cmd, long arg) {
   char dir[EOM_PATH_CAP];
@@ -11611,7 +11794,21 @@ static int bpf_map_update(eom_bpf_map_t *m, const void *key, const void *val,
 
 static eom_bpf_map_t *bpf_map_from_reg(uint64_t v) {
   int fd = (int)(uint32_t)v;
-  return fd >= 0 && fd < EOM_BPF_MAX ? g_bpf_maps[fd] : NULL;
+  if (fd >= 0 && fd < EOM_BPF_MAX && g_bpf_maps[fd]) return g_bpf_maps[fd];
+  /* map-of-maps: r0 do lookup e um ponteiro para o id do mapa interno. */
+  for (int i = 0; i < EOM_BPF_MAX; i++) {
+    eom_bpf_map_t *m = g_bpf_maps[i];
+    if (!m || !m->vals) continue;
+    uintptr_t lo = (uintptr_t)m->vals;
+    uintptr_t hi = lo + (uintptr_t)m->max_entries * m->stride;
+    if (v < lo || v + 4 > hi) continue;
+    uint32_t id = 0;
+    memcpy(&id, (void *)(uintptr_t)v, 4);
+    for (int j = 0; j < EOM_BPF_MAX; j++)
+      if (g_bpf_maps[j] && g_bpf_maps[j]->id == id) return g_bpf_maps[j];
+    return NULL;
+  }
+  return NULL;
 }
 
 /* Executa um programa; devolve o valor de r0 no EXIT (ou -1/EINVAL). */
@@ -12199,6 +12396,7 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     uint32_t vs = bpf_attr_u32(attr, 8), me = bpf_attr_u32(attr, 12);
     if (type != EOM_BPF_MAP_HASH && type != EOM_BPF_MAP_ARRAY &&
         type != 3 /* PROG_ARRAY */ && type != 9 /* LRU_HASH */ &&
+        type != 12 /* ARRAY_OF_MAPS */ && type != 13 /* HASH_OF_MAPS */ &&
         type != 5 /* PERCPU_HASH */ && type != 6 /* PERCPU_ARRAY */ &&
         type != 11 /* LPM_TRIE */ && type != 4 /* PERF_EVENT_ARRAY */ &&
         type != 8 /* CGROUP_ARRAY */ &&
@@ -12263,6 +12461,9 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (!key) return fail(14);
     int pos = bpf_map_find(m, key);
     if (pos < 0) return fail(2); /* ENOENT */
+    if ((m->type == 12 || m->type == 13) &&
+        *(uint32_t *)(m->vals + (size_t)pos * m->stride) == 0)
+      return fail(2); /* mapa interno ainda nao definido */
     memcpy(val, m->vals + (size_t)pos * m->stride, m->stride);
     return 0;
   }
@@ -12279,6 +12480,13 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
       memcpy(m->vals + (size_t)m->qcount * m->stride, val, m->stride);
       m->qcount++;
       return 0;
+    }
+    if (m->type == 12 || m->type == 13) { /* map-of-maps: valor = fd interno */
+      uint32_t inner = 0;
+      memcpy(&inner, val, 4);
+      if (inner >= EOM_BPF_MAX || !g_bpf_maps[inner]) return fail(9);
+      uint32_t iid = g_bpf_maps[inner]->id;
+      memcpy(val, &iid, 4);
     }
     if (!key) return fail(14);
     int rc = bpf_map_update(m, key, val, flags);
