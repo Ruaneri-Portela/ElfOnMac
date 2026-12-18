@@ -3074,7 +3074,7 @@ int eom_main(int argc, const char **argv) {
               if (prev >= (uint64_t)bias &&
                   prev < (uint64_t)bias + vmax)
                 prev -= (uint64_t)bias;
-              if ((prev & 0xffffffffu) == 0xffffffffu && next == 0 &&
+              if ((prev & 0xffffffffu) == 0xffffffffu && next < 0x100 &&
                   (v >> 32) == 0 && (v & 0xffff) < 0x400)
                 continue;
             }
