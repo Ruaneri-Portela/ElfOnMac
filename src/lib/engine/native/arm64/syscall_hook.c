@@ -2152,18 +2152,50 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
         int64_t delta = (int32_t)(imm << 11) >> 11;
         uintptr_t pc = resume - 4;
         uintptr_t target = ins >> 31 ? (pc & ~(uintptr_t)4095) + delta * 4096 : pc + delta;
-        memcpy(words + 20, &target, sizeof(target));
         if (getenv("EOM_ADRDBG"))
           fprintf(stderr, "[ADR] site=%p target=%p\n", (void *)(resume - 4), (void *)target);
-        /* Diagnostic: leave the stored target in slot.reserved so a later
-         * fault can show whether this store ran. */
-        if (getenv("EOM_X18_TRACE"))
-          words[8] = 0xf81f8000u | b << 5 | c;
-        adr_literal = 1;
-        op = 0x58000160 | c;
-        /* Same bounded walk as the branch form (see above). */
-        words[5] = 0xea200000 | a << 16 | c << 5 | 31;
-        words[6] = 0x54ffffc1; /* b.ne 4b */
+        /* ADRP writes x18, so the shadow must be updated for the *right*
+         * thread slot. The generic BICS walk also stops on any id that is a
+         * bit subset of the thread pointer (or on a freed slot), updating a
+         * neighbour while a later instruction reads this thread's stale
+         * value. This dedicated layout matches exactly and skips holes with
+         * a 1025-entry counter; on a miss it executes the ADRP natively. */
+        unsigned emask = ~(used | (1u << a) | (1u << b) | (1u << c));
+        unsigned epool = 0x1fe00;
+        if (!(emask & epool))
+          epool = 0x3fffe;
+        unsigned e = __builtin_ctz(emask & epool);
+        uintptr_t slots = (uintptr_t)guest_tp_slots;
+        uint32_t w[22] = {
+            0xa9be03e0 | b << 10 | a,           /* 0: stp a,b,[sp,#-32]! */
+            0xa90103e0 | e << 10 | c,           /* 1: stp c,e,[sp,#16] */
+            0xd53bd060 | a,                    /* 2: mrs a,tpidrro_el0 */
+            0x580001e0 | b,                    /* 3: ldr b,slots @18 */
+            0xd2808020 | e,                    /* 4: movz e,#0x401 */
+            0xf8420400 | b << 5 | c,            /* 5: ldr c,[b],#32 */
+            0xeb000000 | a << 16 | c << 5 | 31, /* 6: subs xzr,c,a */
+            0x540000a0,                        /* 7: b.eq 12f */
+            0xf1000400 | e << 5 | e,            /* 8: subs e,e,#1 */
+            0x54ffff81,                        /* 9: b.ne 5b */
+            0x58000140 | c,                    /* 10: miss: ldr c,target */
+            0x14000003,                        /* 11: b 14f */
+            0x58000100 | c,                    /* 12: match: ldr c,target */
+            0xf81f0000 | b << 5 | c,            /* 13: stur c,[b,#-16] */
+            0xaa0003f2 | c << 16,               /* 14: mov x18,c */
+            0xa94103e0 | e << 10 | c,           /* 15: ldp c,e,[sp,#16] */
+            0xa8c203e0 | b << 10 | a,           /* 16: ldp a,b,[sp],#32 */
+            0,                                  /* 17: b resume */
+            0, 0, 0, 0};
+        memcpy(w + 18, &slots, sizeof(slots));
+        memcpy(w + 20, &target, sizeof(target));
+        w[17] = branch_word(dst + 68, resume);
+        struct jit_code code_adrp = {
+            .instructions = w, .length = sizeof(w), .offset = jit_region_used};
+        if (jit_write_callback(&code_adrp))
+          abort();
+        sys_icache_invalidate((void *)dst, sizeof(w));
+        jit_region_used += sizeof(w);
+        return (void *)dst;
       }
       words[9] = op;
       words[10] = 0xf81f0000 | b << 5 | c;

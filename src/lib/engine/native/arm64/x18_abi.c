@@ -135,14 +135,6 @@ int eom_x18_configure(const char *choice) {
   }
   x18_strategy = effective;
   x18_requested = choice;
-  /* Apple's custom x18 ABI preserves the guest x18 across host
-   * transitions, so the per-thread shadow trampolines are redundant there
-   * (and their slot walk is a known source of stale x18 values). Keep an
-   * explicit EOM_X18_SHADOW choice; otherwise default the shadow off.
-   * Other strategies still rely on the shadow. */
-  if (!getenv("EOM_X18_SHADOW") &&
-      (effective == EOM_X18_STRATEGY_CUSTOM || effective == EOM_X18_STRATEGY_LEGACY))
-    setenv("EOM_X18_SHADOW", "0", 0);
   if (getenv("ELFONMAC_VERBOSE") || strcmp(choice, "auto"))
     fprintf(stderr, "[X18] requested=%s effective=%s\n", choice,
             eom_x18_strategy_name(effective));
