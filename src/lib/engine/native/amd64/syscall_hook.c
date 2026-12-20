@@ -1457,6 +1457,47 @@ static fs_access_t *describe_fs(csh h, const cs_insn *ins) {
   return a;
 }
 
+/* SSE `%fs:` access (movups/movaps/movsd/movss/movdqa/movdqu). The XMM register
+ * is not part of amd64_regs_t, so the patch spills it to the red zone and the
+ * C helper copies between that slot and guest_fs_base+disp. op 10 = load
+ * (memory -> xmm), op 11 = store (xmm -> memory); reg = xmm index and addr =
+ * access width. */
+static int collect_fs_sse(csh h, const cs_insn *in, size_t foff,
+                          imm_patch_t *fsout, size_t fsmax, size_t *nfs) {
+  (void)h;
+  if (!in->detail || !nfs || !fsout || *nfs >= fsmax || in->size < 5)
+    return 0;
+  switch (in->id) {
+  case X86_INS_MOVUPS: case X86_INS_MOVAPS: case X86_INS_MOVDQU:
+  case X86_INS_MOVDQA: case X86_INS_MOVSD: case X86_INS_MOVSS:
+  case X86_INS_MOVQ: case X86_INS_MOVD: break;
+  default: return 0;
+  }
+  const cs_x86 *x = &in->detail->x86;
+  if (x->op_count != 2) return 0;
+  int store = x->operands[0].type == X86_OP_MEM;
+  const cs_x86_op *m = &x->operands[store ? 0 : 1];
+  const cs_x86_op *v = &x->operands[store ? 1 : 0];
+  if (m->type != X86_OP_MEM || m->mem.segment != X86_REG_FS ||
+      m->mem.base != X86_REG_INVALID || m->mem.index != X86_REG_INVALID ||
+      v->type != X86_OP_REG)
+    return 0;
+  int xr = (int)v->reg - (int)X86_REG_XMM0;
+  unsigned width = v->size;
+  if (xr < 0 || xr > 15 || (width != 16 && width != 8 && width != 4))
+    return 0;
+  for (size_t d = 0; d < *nfs; d++)
+    if (fsout[d].off == foff) return 1;
+  fsout[*nfs].off = foff;
+  fsout[*nfs].len = in->size;
+  fsout[*nfs].reg = xr;
+  fsout[*nfs].op = store ? 11 : 10;
+  fsout[*nfs].addr = width;
+  fsout[*nfs].disp = m->mem.disp;
+  (*nfs)++;
+  return 1;
+}
+
 /* Varredura rapida: bytes brutos + validacao Capstone apenas nos candidatos. */
 static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
                                 size_t max, imm_patch_t *fsout, size_t fsmax,
@@ -1585,6 +1626,8 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
             continue;
           }
           free(access);
+          if (collect_fs_sse(h, sins, (size_t)(ip - seg), fsout, fsmax, nfs))
+            continue;
           int fsop = -1;
           switch (sins->id) {
           case X86_INS_MOV: fsop = 0; break;
@@ -1645,6 +1688,11 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         continue;
       cs_insn *ins = NULL;
       size_t c = cs_disasm(h, (uint8_t *)(uintptr_t)va, 16, va, 1, &ins);
+      if (c && ins &&
+          collect_fs_sse(h, &ins[0], (size_t)(va - (uint64_t)seg), fsout, fsmax, nfs)) {
+        cs_free(ins, c);
+        continue;
+      }
       int fsop = -1;
       if (c && ins)
         switch (ins[0].id) {
@@ -1814,6 +1862,36 @@ static uint64_t apply_guest_fs_arith(amd64_regs_t *r, uint64_t ctx) {
   }
   r->rflags = fl;
   return res;
+}
+
+/* SSE helper: copy `width' bytes between the red-zone spill slot and the
+ * guest TLS address. Returns rax unchanged (the destination is an XMM). */
+static uint64_t apply_guest_fs_sse(amd64_regs_t *r, uint64_t ctx) {
+  uint64_t disp = (uint64_t)(int64_t)(int32_t)(uint32_t)ctx;
+  unsigned width = (unsigned)((ctx >> 36) & 0xf);
+  int store = (int)((ctx >> 40) & 1);
+  unsigned char *addr = (unsigned char *)(uintptr_t)(guest_fs_base + disp);
+  unsigned char *slot = (unsigned char *)(uintptr_t)(r->rsp - 16);
+  if (store)
+    memcpy(addr, slot, width);
+  else
+    memcpy(slot, addr, width);
+  return r->rax;
+}
+
+/* movups/movsd/movss between xmm[xr] and the red zone at -16(%rsp). */
+static void emit_xmm_redzone(uint8_t **pp, unsigned xr, int load,
+                             unsigned width) {
+  uint8_t *p = *pp;
+  if (width == 8) *p++ = 0xf2;
+  else if (width == 4) *p++ = 0xf3;
+  if (xr >= 8) *p++ = 0x44; /* REX.R */
+  *p++ = 0x0f;
+  *p++ = load ? 0x10 : 0x11;
+  *p++ = (uint8_t)(0x40 | ((xr & 7) << 3) | 0x04); /* mod=01 rm=100 (SIB) */
+  *p++ = 0x24;                                   /* base=rsp */
+  *p++ = 0xf0;                                   /* -16 */
+  *pp = p;
 }
 
 static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret){
@@ -2080,6 +2158,49 @@ void arch_patch_segment(void *seg, size_t size) {
     imm_patch_t *m = &fsimms[i];
     uint8_t *site = (uint8_t *)seg + m->off;
     uint64_t ret = (uint64_t)(site + m->len);
+    if (m->op == 10 || m->op == 11) {
+      /* SSE TLS access: spill/restore the XMM register in the red zone and
+       * copy the memory side from C, where guest_fs_base is available. */
+      if (m->len < 5 || has_incoming_branch((uint64_t)(uintptr_t)site))
+        continue;
+      int load = m->op == 10;
+      unsigned xr = (unsigned)m->reg, width = (unsigned)m->addr;
+      uint64_t ctx = (uint64_t)(uint32_t)m->disp |
+                     ((uint64_t)(xr & 0xf) << 32) |
+                     ((uint64_t)(width & 0xf) << 36) |
+                     ((uint64_t)(load ? 0 : 1) << 40);
+      if ((jit_cur - jit_base) + 512 > JIT_SIZE)
+        die("JIT region exhausted (FS SSE)");
+      uint8_t *prefix = jit_cur;
+      if (!load)
+        emit_xmm_redzone(&jit_cur, xr, 0, width); /* spill the stored value */
+      uint8_t *to_tramp = jit_cur;
+      jit_cur[0] = 0xE9;
+      jit_cur += 5;
+      uint8_t *suffix = jit_cur;
+      if (load)
+        emit_xmm_redzone(&jit_cur, xr, 1, width); /* restore the loaded value */
+      jit_cur[0] = 0xE9;
+      int32_t srel = (int32_t)((int64_t)ret - ((int64_t)jit_cur + 5));
+      memcpy(jit_cur + 1, &srel, 4);
+      jit_cur += 5;
+      uint8_t *tramp = jit_cur;
+      size_t tn = eom_x86_emit(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
+                              (uintptr_t)elfonmac_get_hook_stack,
+                              (uintptr_t)apply_guest_fs_sse, ctx, 0,
+                              (uintptr_t)suffix, NULL, 0, NULL);
+      if (!tn)
+        die("FS SSE trampoline capacity");
+      jit_cur += tn;
+      int32_t trel = (int32_t)((int64_t)tramp - ((int64_t)to_tramp + 5));
+      memcpy(to_tramp + 1, &trel, 4);
+      int32_t rel = (int32_t)((int64_t)prefix - ((int64_t)site + 5));
+      site[0] = 0xE9;
+      memcpy(site + 1, &rel, 4);
+      for (size_t k = 5; k < m->len; k++)
+        site[k] = 0x90;
+      continue;
+    }
     if (m->op == 9) {
       uint8_t *tramp = jit_cur;
       size_t n = eom_x86_emit(tramp, (size_t)(jit_base + JIT_SIZE - tramp),

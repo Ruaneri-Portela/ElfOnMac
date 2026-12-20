@@ -88,6 +88,29 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
     code0 = req->code[0] | ((uint64_t)req->code[1] << 32);
     code1 = req->code[2] | ((uint64_t)req->code[3] << 32);
   }
+  if (getenv("EOM_DEMAND_DEBUG") && req->exception == EXC_BAD_ACCESS &&
+      req->flavor == ARM_THREAD_STATE64 &&
+      req->old_stateCnt >= ARM_THREAD_STATE64_COUNT) {
+    uint64_t dbg_pc = 0, dbg_lr = 0;
+    memcpy(&dbg_pc, &req->old_state[64], sizeof(dbg_pc));
+    memcpy(&dbg_lr, &req->old_state[30 * 2], sizeof(dbg_lr));
+    mach_port_t task = req->task.name ? req->task.name : mach_task_self();
+    mach_vm_address_t ra = (mach_vm_address_t)code1;
+    mach_vm_size_t rs = 0;
+    vm_region_basic_info_data_64_t ri;
+    mach_port_t robj = MACH_PORT_NULL;
+    mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
+    kern_return_t dkr = mach_vm_region(task, &ra, &rs, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&ri, &ric, &robj);
+    if (robj != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), robj);
+    fprintf(stderr,
+            "[DEMAND-FAULT] pid=%d pc=%#llx lr=%#llx far=%#llx code0=%d kr=%d "
+            "region=%#llx+%#llx prot=%#x\n",
+            (int)getpid(), (unsigned long long)dbg_pc, (unsigned long long)dbg_lr,
+            (unsigned long long)code1, (int)code0, (int)dkr, (unsigned long long)ra,
+            (unsigned long long)rs, dkr == KERN_SUCCESS ? (unsigned)ri.protection : 0);
+  }
   if (req->Head.msgh_id == EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY &&
       req->exception == EXC_BAD_ACCESS && req->codeCnt >= 2 &&
       req->flavor == ARM_THREAD_STATE64 &&

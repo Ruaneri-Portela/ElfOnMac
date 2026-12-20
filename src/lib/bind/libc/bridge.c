@@ -5828,6 +5828,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     case 113: rc=hook_clock_gettime((int)arg[0],
                                     (struct timespec *)(uintptr_t)arg[1]);break;
     case 124: rc=hook_sched_yield();break;
+    case 123: rc=hook_sched_getaffinity((int)arg[0],(size_t)arg[1],
+                                       (void *)(uintptr_t)arg[2]);break;
     case 160: rc=hook_uname((void *)(uintptr_t)arg[0]);break;
     case 172: rc=hook_getpid();break;
     case 174: rc=hook_getuid();break;

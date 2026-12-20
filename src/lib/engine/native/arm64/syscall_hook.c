@@ -20,6 +20,8 @@
 #include <capstone/capstone.h>
 #include <errno.h>
 #include <stdint.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2891,7 +2893,11 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     if (getenv("ELFONMAC_DEBUG"))
       /* stderr: a daemonized child may have stdout connected to the
        * network socket, and debug text must never corrupt its protocol. */
-      fprintf(stderr, "[HOOK] syscall %d @ %p (dispatch dinâmico)\n", nr, p);
+      {
+        uint32_t at_ins = 0;
+        memcpy(&at_ins, (const void *)p, sizeof(at_ins));
+        fprintf(stderr, "[HOOK] syscall %d @ %p ins=%08x (dispatch dinâmico)\n", nr, p, at_ins);
+      }
     trampoline = (tp_op || shadow) ? shadow_trampoline(instr, (uintptr_t)return_addr, shadow)
                                    : build_undefined_trampoline(return_addr, stack);
     for (int attempt = 0; !trampoline && attempt < 4; attempt++) {
@@ -3049,6 +3055,36 @@ void arch_enter(void *entry, int argc, const char **argv) {
             "[ARCH-ENTER] n=%d pid=%d entry=%p argc=%d argv0=%s caller=%s+%#llx\n", nth,
             (int)getpid(), entry, argc, argc > 0 && argv && argv[0] ? argv[0] : "?",
             mod ? mod : "?", (unsigned long long)off);
+    if (getenv("EOM_DEBUG_EXEC")) {
+      for (int fdi = 3; fdi < 256; fdi++) {
+        int ffl = fcntl(fdi, F_GETFD);
+        if (ffl < 0)
+          continue;
+        char fp[512] = "?";
+        fcntl(fdi, F_GETPATH, fp, sizeof(fp));
+        struct stat fst;
+        const char *kind = "?";
+        int so_type = -1, peer_pid = -1;
+        if (fstat(fdi, &fst) == 0) {
+          kind = S_ISSOCK(fst.st_mode) ? "sock"
+                 : S_ISFIFO(fst.st_mode) ? "fifo"
+                 : S_ISCHR(fst.st_mode)  ? "chr"
+                 : S_ISREG(fst.st_mode)  ? "reg"
+                                        : "?";
+          if (S_ISSOCK(fst.st_mode)) {
+            socklen_t sl = sizeof(so_type);
+            getsockopt(fdi, SOL_SOCKET, SO_TYPE, &so_type, &sl);
+            pid_t pp = -1;
+            sl = sizeof(pp);
+            if (getsockopt(fdi, 0 /*SOL_LOCAL*/, 0x002 /*LOCAL_PEERPID*/, &pp, &sl) != 0)
+              pp = -1;
+            peer_pid = (int)pp;
+          }
+        }
+        fprintf(stderr, "[ARCH-FD] pid=%d fd=%d cloexec=%d %s type=%s so=%d peer=%d %s\n",
+                (int)getpid(), fdi, (ffl & FD_CLOEXEC) ? 1 : 0, fp, kind, so_type, peer_pid, "");
+      }
+    }
   }
   arch_register_tp(g_guest_tp);
   g_runtime_syscalls = 1;

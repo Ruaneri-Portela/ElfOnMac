@@ -345,6 +345,7 @@ int glXMakeCurrent(void *d,Window w,GLXContext c){
   u32 op = c == EOM_CORE_CONTEXT ? EGL_MAKECURRENT : MAKECURRENT;
   int r1 = (int)gl_call(op, (u64)w, 0, 0, 0, 0, 0);
   int r2 = r1 ? (int)gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0) : 0;
+  glx_trace("glXMakeCurrent-r", r1, r2);
   return r1 && r2;
 }
 Window glXCreateWindow(void *display, GLXFBConfig config, Window window, const int *attributes) {
@@ -675,7 +676,7 @@ static int glx_attrib(int a) {
 }
 
 int glXQueryVersion(void *d, int *major, int *minor) {
-  (void)d;
+  if (!d) { if (major) *major = 0; if (minor) *minor = 0; return 0; }
   if (major) *major = 1;
   if (minor) *minor = 4;
   return 1;
@@ -700,7 +701,10 @@ int glXGetConfig(void *d, XVisualInfo *vi, int attrib, int *value) {
 }
 GLXFBConfig *glXChooseFBConfig(void *d, int screen, const int *attribs, int *nelements) {
   glx_trace("glXChooseFBConfig", screen, 0);
-  (void)d; (void)screen; (void)attribs;
+  (void)screen; (void)attribs;
+  /* GLX requires a valid display; keep the ABI test's NULL probe honest
+   * instead of handing back a config for a display we never talked to. */
+  if (!d) { if (nelements) *nelements = 0; return 0; }
   GLXFBConfig *list = (GLXFBConfig *)malloc(sizeof(*list));
   if (!list) { if (nelements) *nelements = 0; return 0; }
   list[0] = (GLXFBConfig)&eom_fbconfig;
@@ -735,7 +739,8 @@ XVisualInfo *glXGetVisualFromFBConfig(void *d, GLXFBConfig c) {
   return glXChooseVisual(d, 0, 0);
 }
 GLXContext glXCreateNewContext(void *d, GLXFBConfig c, int renderType, GLXContext share, int direct) {
-  (void)d; (void)c; (void)renderType; (void)share; (void)direct;
+  (void)c; (void)renderType; (void)share; (void)direct;
+  if (!d) return 0;
   return (GLXContext)1;
 }
 int glXIsDirect(void *d, GLXContext c) { (void)d; (void)c; return 1; }

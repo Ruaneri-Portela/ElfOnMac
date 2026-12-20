@@ -318,9 +318,29 @@ int eom_vm_protect(void *addr,size_t len,int prot){
             (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,cov);
   if(!cov)rc=err(EPERM);
   else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
-  else if((rc=mprotect(addr,hi-lo,prot))&&getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr,"[VM-PROT] pid=%d FAILED addr=%#lx len=%#zx prot=%d errno=%d\n",
-            (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,errno);
+  else if((rc=mprotect(addr,hi-lo,prot))){
+    /* macOS arm64 refuses to add PROT_EXEC to ordinary anonymous memory
+     * (W^X). MAP_JIT memory can be made executable, and a PROT_NONE
+     * reservation has no contents to preserve, so replace it in place. This
+     * is the pattern V8 uses to commit its CodeRange. MAP_JIT cannot be
+     * combined with MAP_FIXED, so unmap first and rely on the hint. */
+    int old_none = 1;
+    for(size_t i=0;i<count;i++)
+      if(regions[i].hi>lo&&regions[i].lo<hi&&regions[i].prot!=0){old_none=0;break;}
+    int jit_ok = 0;
+    if((prot&PROT_EXEC)&&old_none&&munmap((void *)lo,hi-lo)==0){
+      void *np=mmap((void *)lo,hi-lo,prot,MAP_PRIVATE|MAP_ANON|MAP_JIT,-1,0);
+      if(np==(void *)lo)jit_ok=1;
+      else{
+        if(np!=MAP_FAILED)munmap(np,hi-lo);
+        mmap((void *)lo,hi-lo,PROT_NONE,MAP_PRIVATE|MAP_ANON|MAP_FIXED,-1,0);
+      }
+    }
+    if(jit_ok)rc=0;
+    else if(getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr,"[VM-PROT] pid=%d FAILED addr=%#lx len=%#zx prot=%d errno=%d\n",
+              (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,errno);
+  }
   if(!rc){
     split(lo);split(hi);
     for(size_t i=0;i<count;i++)if(regions[i].lo>=lo&&regions[i].hi<=hi)regions[i].prot=prot;
