@@ -23,6 +23,22 @@ static pthread_once_t once=PTHREAD_ONCE_INIT;
 /* Optional JIT-overlap probe, installed by the ARM64 JIT. NULL in test
  * binaries that link virtual_memory.c alone. */
 int (*eom_jit_range_check)(uintptr_t, uintptr_t);
+/* Diagnostics: address range watched by the caller. Every VM operation
+ * touching it is logged with the calling thread identity. */
+uintptr_t eom_trace_lo, eom_trace_hi;
+static void trace_op(const char *op, uintptr_t addr, size_t len, int arg) {
+  uintptr_t hi = addr + len;
+  if (!eom_trace_lo || hi <= eom_trace_lo || addr >= eom_trace_hi)
+    return;
+  uintptr_t th;
+#if defined(__aarch64__) || defined(__arm64__)
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(th));
+#else
+  th = (uintptr_t)pthread_self(); /* no guest TP shadow on x86-64 */
+#endif
+  fprintf(stderr, "[VMTRACE] th=%#lx %s addr=%#lx len=%#zx arg=%d\n", (unsigned long)th, op,
+          (unsigned long)addr, len, arg);
+}
 static void prepare_fork(void){pthread_mutex_lock(&lock);}
 static void after_fork(void){pthread_mutex_unlock(&lock);}
 static void init_once(void){
@@ -146,6 +162,27 @@ static void *fixed_alloc(size_t n,int prot,int flags,int fd,off_t off){
   return MAP_FAILED;
 }
 
+/* True when [addr, addr+len) has no host mapping: the only case where a guest
+ * hint can be honoured with MAP_FIXED without replacing anything. */
+static int host_range_free(uintptr_t addr,size_t len){
+  mach_vm_address_t cur=addr,end=addr+len;
+  while(cur<end){
+    mach_vm_address_t region=cur;
+    mach_vm_size_t size=0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count=VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object=MACH_PORT_NULL;
+    if(mach_vm_region(mach_task_self(),&region,&size,VM_REGION_BASIC_INFO_64,
+                      (vm_region_info_t)&info,&count,&object)!=KERN_SUCCESS)
+      return 1;
+    if(object!=MACH_PORT_NULL)mach_port_deallocate(mach_task_self(),object);
+    if(region>=end)return 1;
+    if(!size||region+size<=cur)return 0;
+    cur=region+size;
+  }
+  return 1;
+}
+
 static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace,
                     size_t padding){
   pthread_once(&once,init_once);
@@ -165,12 +202,26 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     if(!addr||overlap(lo,hi)){errno=EEXIST;goto done;}
     /* Never use destructive MAP_FIXED for a new address. */
     flags&=~MAP_FIXED;fixed=0;honor_hint=1;
+  }else if(!fixed&&addr&&!((uintptr_t)addr%page)&&!overlap(lo,hi)&&host_range_free(lo,n)){
+    /* Honour a plain hint (V8 places its CodeRange relative to the cage and
+     * rejects a far address with OOM). Only when the range is free for this
+     * guest and unmapped on the host, so MAP_FIXED replaces nothing. */
+    flags|=MAP_FIXED;
   }else if(fixed){
-    if(!covered(lo,hi,1,0,0)){
+    int cov = covered(lo,hi,1,0,0);
+    if(getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr,"[VM-FIX] pid=%d addr=%#lx len=%#zx prot=%d covered=%d\n",
+              (int)getpid(),(unsigned long)lo,(unsigned long)n,prot,cov);
+    if(!cov){
       /* MAP_FIXED over a range this guest does not own: never replace an
        * existing mapping, but honour the address when it is free (the
        * Chromium allocator reserves fixed address-space pools). */
-      if(overlap(lo,hi)){errno=EPERM;goto done;}
+      if(overlap(lo,hi)){
+        if(getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr,"[VM-FIX] pid=%d addr=%#lx len=%#zx EPERM (overlap)\n",
+                  (int)getpid(),(unsigned long)lo,(unsigned long)n);
+        errno=EPERM;goto done;
+      }
       flags&=~MAP_FIXED;fixed=0;honor_hint=1;fixed_hint=1;
     }
     if(getenv("ELFONMAC_DEBUG")){
@@ -218,11 +269,16 @@ done:
   if(vmdbg()&&len>(1ULL<<30))
     fprintf(stderr,"[VM] big map addr=%p len=%#zx prot=%d flags=%#x -> %p errno=%d\n",
             addr,len,prot,flags,p,errno);
+  if(getenv("ELFONMAC_DEBUG")&&(fixed||noreplace||len>(1ULL<<30)))
+    fprintf(stderr,"[VM-FIX] pid=%d result addr=%p len=%#zx prot=%d flags=%#x -> %p errno=%d\n",
+            (int)getpid(),addr,len,prot,flags,p,p==MAP_FAILED?errno:0);
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
   return p;
 }
 void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace){
-  return eom_vm_map_region(addr,len,prot,flags,fd,off,noreplace,0);
+  void *r=eom_vm_map_region(addr,len,prot,flags,fd,off,noreplace,0);
+  if(r!=MAP_FAILED)trace_op("map",(uintptr_t)r,len,prot);
+  return r;
 }
 
 void *eom_vm_map_code_image(size_t len) {
@@ -231,6 +287,7 @@ void *eom_vm_map_code_image(size_t len) {
                 -1, 0, 0, padding);
 }
 int eom_vm_unmap(void *addr,size_t len){
+  trace_op("unmap",(uintptr_t)addr,len,0);
   pthread_once(&once,init_once);
   uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
   pthread_mutex_lock(&lock);int rc;
@@ -240,14 +297,29 @@ int eom_vm_unmap(void *addr,size_t len){
   int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
 }
 int eom_vm_protect(void *addr,size_t len,int prot){
+  trace_op("protect",(uintptr_t)addr,len,prot);
   pthread_once(&once,init_once);
   if(!len)return 0;
   uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
   if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC))return err(EINVAL);
   pthread_mutex_lock(&lock);int rc;
-  if(!covered(lo,hi,0,0,0))rc=err(EPERM);
+  int cov = covered(lo,hi,0,0,0);
+  /* Watch the latest multi-megabyte commit: later maps/unmaps/protects that
+   * touch it are logged with the calling thread to find re-protections. */
+  if(len>=0x200000&&getenv("ELFONMAC_DEBUG")){
+    eom_trace_lo=lo;eom_trace_hi=hi;
+    fprintf(stderr,"[VMTRACE] arm [%#lx,%#lx) prot=%d\n",
+            (unsigned long)lo,(unsigned long)hi,prot);
+  }
+  if(getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr,"[VM-PROT] pid=%d addr=%#lx len=%#zx prot=%d covered=%d\n",
+            (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,cov);
+  if(!cov)rc=err(EPERM);
   else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
-  else if(!(rc=mprotect(addr,hi-lo,prot))){
+  else if((rc=mprotect(addr,hi-lo,prot))&&getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr,"[VM-PROT] pid=%d FAILED addr=%#lx len=%#zx prot=%d errno=%d\n",
+            (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,errno);
+  if(!rc){
     split(lo);split(hi);
     for(size_t i=0;i<count;i++)if(regions[i].lo>=lo&&regions[i].hi<=hi)regions[i].prot=prot;
     coalesce();
@@ -255,6 +327,7 @@ int eom_vm_protect(void *addr,size_t len,int prot){
   int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
 }
 int eom_vm_advise(void *addr,size_t len,int advice){
+  trace_op("advise",(uintptr_t)addr,len,advice);
   pthread_once(&once,init_once);
   if(!len)return 0;
   uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
@@ -292,12 +365,29 @@ int eom_vm_mincore(void *addr,size_t len,unsigned char *vec){
   int rc=covered(lo,hi,0,0,0)?mincore(addr,hi-lo,(void *)vec):err(EPERM);
   int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
 }
+/* 1 when [lo,hi) overlaps a registered guest region not contained in the
+ * [ex_lo,ex_hi) exception (the loader's own arena). Used before carving JIT
+ * pages: a guest stack reserved there must never be re-protected. */
+int eom_vm_overlaps_registered_except(uintptr_t lo,uintptr_t hi,uintptr_t ex_lo,uintptr_t ex_hi){
+  pthread_once(&once,init_once);
+  pthread_mutex_lock(&lock);
+  int hit=0;
+  for(size_t i=0;i<count&&!hit;i++){
+    region *r=&regions[i];
+    if(r->hi<=lo||r->lo>=hi)continue;
+    if(ex_lo<ex_hi&&r->lo>=ex_lo&&r->hi<=ex_hi)continue;
+    hit=1;
+  }
+  pthread_mutex_unlock(&lock);
+  return hit;
+}
 int eom_vm_can_read(void *addr,size_t len){
   pthread_once(&once,init_once);
   uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return 0;
   pthread_mutex_lock(&lock);int yes=covered(lo,hi,1,PROT_READ,0);
   pthread_mutex_unlock(&lock);return yes;
 }
+
 size_t eom_vm_bytes(void){
   pthread_mutex_lock(&lock);size_t n=used;pthread_mutex_unlock(&lock);return n;
 }

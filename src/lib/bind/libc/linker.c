@@ -512,7 +512,8 @@ static int tls_register(const uint8_t *image, size_t filesz, size_t memsz,
   }
   if (!g_guest_tp || offset + memsz > (1u << 19))
     return -1;
-  memcpy((void *)(g_guest_tp + offset), image, filesz);
+  if (filesz)
+    memcpy((void *)(g_guest_tp + offset), image, filesz);
   memset((void *)(g_guest_tp + offset + filesz), 0, memsz - filesz);
   eom_tls_mods[eom_tls_count].offset = offset;
   eom_tls_mods[eom_tls_count].size = memsz;
@@ -888,10 +889,14 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     }
   }
   if(tls_ph){
-    const uint8_t *tls_image=ptr(&im,tls_ph->p_vaddr,
-                                 tls_ph->p_filesz?tls_ph->p_filesz:1,PF_R);
-    if(!tls_image||tls_register(tls_image,tls_ph->p_filesz,tls_ph->p_memsz,
-                               tls_ph->p_align,main_image,&tls_id)){
+    /* .tbss-only TLS (p_filesz == 0) has no file image and its vaddr may sit
+     * exactly past the last PT_LOAD; there is nothing to read in that case. */
+    const uint8_t *tls_image=NULL;
+    if(tls_ph->p_filesz)
+      tls_image=ptr(&im,tls_ph->p_vaddr,tls_ph->p_filesz,PF_R);
+    if((tls_ph->p_filesz&&!tls_image) ||
+       tls_register(tls_image,tls_ph->p_filesz,tls_ph->p_memsz,
+                    tls_ph->p_align,main_image,&tls_id)){
       failure="unsupported TLS segment";
       goto done;
     }
@@ -1055,13 +1060,21 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
         fprintf(stderr, "[CTOR] object %d init=%#llx array=%#llx count=%llu\n",
                 oi, (unsigned long long)init, (unsigned long long)ia,
                 (unsigned long long)ic);
-      if (init)
+      if (init) {
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[CTORCALL] object %d init=%#llx\n", oi,
+                  (unsigned long long)init);
         ((void (*)(int, char **, char **))init)(0, NULL, NULL);
+      }
       for (uint64_t k = 0; k < ic; k++) {
         uint64_t fn = 0;
         memcpy(&fn, (const void *)(uintptr_t)(ia + k * 8), 8);
-        if (fn)
+        if (fn) {
+          if (getenv("ELFONMAC_DEBUG"))
+            fprintf(stderr, "[CTORCALL] object %d array[%llu]=%#llx\n", oi,
+                    (unsigned long long)k, (unsigned long long)fn);
           ((void (*)(void))fn)();
+        }
       }
     }
   }

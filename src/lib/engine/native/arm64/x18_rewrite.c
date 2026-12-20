@@ -469,7 +469,7 @@ typedef struct {
 static rewritten_image image_cache[4];
 
 int eom_x18_rewrite_mapping(int fd, const Elf64_Ehdr *eh, uint8_t *mapped,
-                           uint64_t file_off, size_t len) {
+                           uint64_t file_off, size_t len, uint64_t vaddr) {
   if (!fd || !eh || !mapped || !len || eh->e_machine != EM_AARCH64 ||
       eh->e_ident[EI_CLASS] != ELFCLASS64)
     return -1;
@@ -532,50 +532,98 @@ int eom_x18_rewrite_mapping(int fd, const Elf64_Ehdr *eh, uint8_t *mapped,
     slot = victim;
     free(ph);
   }
-  Elf64_Phdr *ph = calloc(eh->e_phnum, sizeof(*ph));
-  if (!ph)
-    return -1;
-  if (pread(fd, ph, (size_t)eh->e_phnum * sizeof(*ph), (off_t)eh->e_phoff) !=
-      (ssize_t)((size_t)eh->e_phnum * sizeof(*ph))) {
-    free(ph);
-    return -1;
+  /* The mapping's vaddr is authoritative. Deriving it from file_off could
+   * match an earlier PT_LOAD whose file range also covers the page-rounded
+   * offset (e.g. the R segment ending inside the RX segment's first page),
+   * shifting the whole rewrite by a segment and copying the buffer's
+   * inter-segment gap (zeros) over real code. */
+  uint64_t v = vaddr;
+  if (v < slot->lo)
+    return 0;
+  size_t n = len;
+  if (v + n > slot->hi)
+    n = (size_t)(slot->hi - v);
+  /* Snapshot of the untouched file bytes: words the JIT already patched
+   * (svc -> trampoline branch) must not be overwritten with file content. */
+  uint8_t *orig = malloc(n);
+  if (!orig)
+    return 0;
+  if (pread(fd, orig, n, (off_t)file_off) != (ssize_t)n) {
+    free(orig);
+    return 0;
   }
   int patched = 0;
-  for (int i = 0; i < eh->e_phnum; i++) {
-    if (ph[i].p_type != PT_LOAD)
+  for (size_t k = 0; k + 4 <= n; k += 4) {
+    uint32_t want, have, was;
+    memcpy(&want, slot->buf + (v - slot->lo) + k, 4);
+    memcpy(&have, mapped + k, 4);
+    memcpy(&was, orig + k, 4);
+    if (want == was || have != was)
       continue;
-    if (file_off < ph[i].p_offset || file_off >= ph[i].p_offset + ph[i].p_filesz)
-      continue;
-    uint64_t v = ph[i].p_vaddr + (file_off - ph[i].p_offset);
-    if (v < slot->lo)
-      break;
-    size_t n = len;
-    if (v + n > slot->hi)
-      n = (size_t)(slot->hi - v);
-    /* Snapshot of the untouched file bytes: words the JIT already patched
-     * (svc -> trampoline branch) must not be overwritten with file content. */
-    uint8_t *orig = malloc(n);
-    if (!orig)
-      break;
-    if (pread(fd, orig, n, (off_t)file_off) != (ssize_t)n) {
-      free(orig);
-      break;
-    }
-    for (size_t k = 0; k + 4 <= n; k += 4) {
-      uint32_t want, have, was;
-      memcpy(&want, slot->buf + (v - slot->lo) + k, 4);
-      memcpy(&have, mapped + k, 4);
-      memcpy(&was, orig + k, 4);
-      if (want == was || have != was)
-        continue;
-      memcpy(mapped + k, &want, 4);
-      patched++;
-    }
-    free(orig);
-    break;
+    memcpy(mapped + k, &want, 4);
+    patched++;
   }
-  free(ph);
+  free(orig);
   return patched;
+}
+
+/* Function-start map from .eh_frame_hdr (PT_GNU_EH_FRAME). Relocated data
+ * pointers are only used as seeds when they name a real function entry:
+ * seeding every pointer into .text made the per-library analysis very slow
+ * (the whole point of the map). Unparseable headers keep the old behaviour. */
+typedef struct {
+  const uint8_t *h;
+  uint64_t va;
+  uint32_t count;
+  uint8_t table_enc;
+  int valid;
+} fde_map;
+
+static void fde_map_init(fde_map *m, const uint8_t *h, size_t n, uint64_t va) {
+  memset(m, 0, sizeof(*m));
+  if (!h || n < 12 || h[0] != 1)
+    return;
+  uint8_t cnt_enc = h[2], table_enc = h[3];
+  if (!(cnt_enc == 0x03 || cnt_enc == 0x0b) || !(table_enc == 0x3b || table_enc == 0x1b))
+    return;
+  uint32_t count;
+  memcpy(&count, h + 8, 4);
+  if (cnt_enc == 0x0b) {
+    int32_t c;
+    memcpy(&c, h + 8, 4);
+    if (c <= 0)
+      return;
+    count = (uint32_t)c;
+  }
+  if ((size_t)count > (n - 12) / 8)
+    return;
+  m->h = h;
+  m->va = va;
+  m->count = count;
+  m->table_enc = table_enc;
+  m->valid = 1;
+}
+
+static uint64_t fde_entry_start(const fde_map *m, uint32_t idx) {
+  const uint8_t *e = m->h + 12 + (size_t)idx * 8;
+  int32_t v;
+  memcpy(&v, e, 4);
+  uint64_t field = m->va + 12 + (uint64_t)idx * 8;
+  return (m->table_enc == 0x3b ? m->va : field) + (uint64_t)(int64_t)v;
+}
+
+static int fde_map_has(const fde_map *m, uint64_t addr) {
+  if (!m->valid)
+    return 1; /* header not understood: keep seeding */
+  uint32_t lo = 0, hi = m->count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2;
+    if (fde_entry_start(m, mid) < addr)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo < m->count && fde_entry_start(m, lo) == addr;
 }
 
 int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
@@ -687,6 +735,33 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
       seeds[nseeds++] = sv;                                                   \
     }                                                                        \
   } while (0)
+  fde_map fde;
+  uint8_t *fde_buf = NULL;
+  memset(&fde, 0, sizeof(fde));
+  {
+    Elf64_Phdr *phs = eh->e_phnum ? malloc((size_t)eh->e_phnum * sizeof(*phs)) : NULL;
+    if (phs &&
+        pread(fd, phs, (size_t)eh->e_phnum * sizeof(*phs), (off_t)eh->e_phoff) ==
+            (ssize_t)((size_t)eh->e_phnum * sizeof(*phs))) {
+      for (int pi = 0; pi < eh->e_phnum; pi++)
+        if (phs[pi].p_type == 0x6474e550 /* PT_GNU_EH_FRAME */ && phs[pi].p_filesz >= 12) {
+          fde_buf = malloc(phs[pi].p_filesz);
+          if (fde_buf &&
+              pread(fd, fde_buf, phs[pi].p_filesz, (off_t)phs[pi].p_offset) ==
+                  (ssize_t)phs[pi].p_filesz)
+            fde_map_init(&fde, fde_buf, phs[pi].p_filesz, phs[pi].p_vaddr);
+          break;
+        }
+    }
+    free(phs);
+  }
+  /* Every FDE start is a function entry: seeding them covers the whole text
+   * (a function reached only by a direct call from an unseeded caller was
+   * otherwise never analysed, leaving its x18 accesses unpatched). Entries
+   * are disjoint functions, so the traversal stays linear in text size. */
+  if (fde.valid)
+    for (uint32_t fi = 0; fi < fde.count; fi++)
+      ADD_SEED(fde_entry_start(&fde, fi));
   ADD_SEED(eh->e_entry);
   for (int i = 0; i < eh->e_shnum; i++) {
     if (sh[i].sh_type == SHT_DYNSYM && sh[i].sh_entsize == sizeof(Elf64_Sym) &&
@@ -712,8 +787,51 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
         ADD_SEED(v);
       }
     }
+    /* Relocated function pointers: in a PIE/shared library a vtable slot is
+     * zero in the file and its target lives in the R_AARCH64_RELATIVE addend,
+     * so the raw-data scan above cannot see it. Without these seeds whole
+     * functions (e.g. libx265 codec kernels) stay unwritten and their x18
+     * accesses bypass the shadow. */
+    if (sh[i].sh_type == SHT_RELA && sh[i].sh_entsize == sizeof(Elf64_Rela) &&
+        sh[i].sh_size && sh[i].sh_link < (unsigned)eh->e_shnum) {
+      Elf64_Rela *rel = malloc(sh[i].sh_size);
+      if (!rel)
+        continue;
+      if (pread(fd, rel, sh[i].sh_size, (off_t)sh[i].sh_offset) ==
+          (ssize_t)sh[i].sh_size) {
+        const Elf64_Shdr *symsh = &sh[sh[i].sh_link];
+        Elf64_Sym *rsyms = NULL;
+        size_t rsymc = 0;
+        if (symsh->sh_type == SHT_DYNSYM && symsh->sh_entsize == sizeof(Elf64_Sym) &&
+            symsh->sh_size) {
+          rsyms = malloc(symsh->sh_size);
+          if (rsyms &&
+              pread(fd, rsyms, symsh->sh_size, (off_t)symsh->sh_offset) ==
+                  (ssize_t)symsh->sh_size)
+            rsymc = symsh->sh_size / sizeof(Elf64_Sym);
+          else {
+            free(rsyms);
+            rsyms = NULL;
+          }
+        }
+        for (size_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Rela); k++) {
+          unsigned type = ELF64_R_TYPE(rel[k].r_info);
+          size_t sidx = ELF64_R_SYM(rel[k].r_info);
+          uint64_t cand = 0;
+          if (type == 1027) /* R_AARCH64_RELATIVE */
+            cand = (uint64_t)rel[k].r_addend;
+          else if (rsyms && sidx < rsymc && rsyms[sidx].st_shndx != SHN_UNDEF)
+            cand = (uint64_t)rsyms[sidx].st_value + (uint64_t)rel[k].r_addend;
+          if (cand && fde_map_has(&fde, cand))
+            ADD_SEED(cand);
+        }
+        free(rsyms);
+      }
+      free(rel);
+    }
   }
 
+  free(fde_buf);
   /* Pass A: expand the seed set with call targets and record ownership so
    * shared code is never renamed for one entry only. */
   uint32_t *claim = calloc(rw.count, sizeof(*claim));
@@ -784,13 +902,40 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
         span_last = rw.region[k];
       }
     }
+    {
+      const char *ta_dbg = getenv("EOM_X18_TRACE_ADDR");
+      if (ta_dbg) {
+        uint64_t ta = strtoull(ta_dbg, NULL, 0);
+        uint64_t rlo = rw.text_va + (uint64_t)rw.region[0] * 4;
+        uint64_t rhi = rw.text_va + (uint64_t)rw.region[nr - 1] * 4;
+        if (ta >= rlo && ta <= rhi)
+          fprintf(stderr,
+                  "[X18-REGION] addr=%#llx seed=%#llx nr=%zu has_x18=%d "
+                  "has_indirect=%d first_is_read=%d\n",
+                  (unsigned long long)ta,
+                  (unsigned long long)seeds[si], nr, has_x18, has_indirect,
+                  first_is_read);
+      }
+    }
     if (!has_x18 || has_indirect || first_is_read)
       continue; /* incomplete/unneeded: leave x18 alone */
+    int traced = 0;
+    {
+      const char *ta_dbg = getenv("EOM_X18_TRACE_ADDR");
+      if (ta_dbg && getenv("EOM_X18_REWRITE_DEBUG")) {
+        uint64_t ta = strtoull(ta_dbg, NULL, 0);
+        traced = ta >= rw.text_va + (uint64_t)rw.region[0] * 4 &&
+                 ta <= rw.text_va + (uint64_t)rw.region[nr - 1] * 4;
+      }
+    }
     liveness(&rw);
     uint32_t live_at_start = rw.live_in[span_first];
     uint32_t stored, loaded;
     (void)saved_registers(&rw, &stored, &loaded);
     uint32_t preserved = stored & loaded;
+    if (traced)
+      fprintf(stderr, "[X18-SUB] live=%#x stored=%#x loaded=%#x preserved=%#x\n",
+              live_at_start, stored, loaded, preserved);
     /* Caller-saved substitutes only: a callee-saved register may be live in
      * the caller (Darwin's sigtramp keeps its ucontext in x19/x20), and the
      * preservation heuristic is not strong enough to prove otherwise. */
@@ -799,8 +944,10 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
     int chosen = -1;
     for (size_t oi = 0; oi < sizeof(order) / sizeof(order[0]) && chosen < 0; oi++) {
       unsigned c = order[oi];
-      if (c == 18 || (live_at_start & (1u << c)))
+      if (c == 18 || (live_at_start & (1u << c))) {
+        if (traced) fprintf(stderr, "[X18-SUB] x%u skip: live/self\n", c);
         continue;
+      }
       int conflict = 0, call_between = 0;
       for (size_t k = 0; k < nr; k++) {
         uint32_t i = rw.region[k];
@@ -813,25 +960,38 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
         if ((d->reads | d->writes) & (1u << c))
           conflict = 1;
       }
-      if (conflict)
+      if (conflict) {
+        if (traced) fprintf(stderr, "[X18-SUB] x%u skip: conflict\n", c);
         continue;
+      }
       if (c >= 19) {
-        if (!(preserved & (1u << c)))
+        if (!(preserved & (1u << c))) {
+          if (traced) fprintf(stderr, "[X18-SUB] x%u skip: not preserved\n", c);
           continue;
+        }
       } else if (call_between) {
+        if (traced) fprintf(stderr, "[X18-SUB] x%u skip: call between\n", c);
         continue;
       }
       chosen = (int)c;
+      if (traced) fprintf(stderr, "[X18-SUB] chosen x%u\n", c);
     }
     if (chosen >= 0) {
       for (size_t k = 0; k < nr; k++) {
         uint32_t i = rw.region[k];
         insn_t *d = &rw.ins[i];
-        if (claim[i] != (uint32_t)si + 1)
+        if (claim[i] != (uint32_t)si + 1) {
+          if (traced)
+            fprintf(stderr, "[X18-PATCHTRY] i=%u claim=%#x want=%#x skip\n",
+                    i, claim[i], (uint32_t)si + 1);
           continue;
+        }
         if (!((d->reads | d->writes) & (1u << 18)))
           continue;
         uint32_t nw;
+        if (traced)
+          fprintf(stderr, "[X18-PATCHTRY] i=%u word=%#x chosen=x%d\n", i,
+                  d->word, chosen);
         if (patch_word(h, d->word, (unsigned)chosen, &nw)) {
           if (getenv("EOM_X18_REWRITE_DEBUG"))
             fprintf(stderr,
@@ -852,6 +1012,22 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
     }
     for (size_t k = 0; k < nr; k++)
       rw.live_in[rw.region[k]] = rw.live_out[rw.region[k]] = 0;
+  }
+  {
+    /* Coverage probe: EOM_X18_TRACE_ADDR=<module-relative vaddr> reports
+     * whether that instruction was decoded, claimed by a region and what
+     * word it ended with (patched or untouched). */
+    const char *ta = getenv("EOM_X18_TRACE_ADDR");
+    if (ta) {
+      uint64_t a = strtoull(ta, NULL, 0);
+      if (a >= rw.text_va && a < rw.text_va + (uint64_t)rw.count * 4) {
+        uint32_t i = (uint32_t)((a - rw.text_va) / 4);
+        char ip[1024] = "?";
+        fcntl(fd, F_GETPATH, ip, sizeof(ip));
+        fprintf(stderr, "[X18-COVER] %s addr=%#llx decoded=%d claim=%#x word=%08x patched_total=%d\n",
+                ip, (unsigned long long)a, (int)rw.decoded[i], claim[i], rw.ins[i].word, patched);
+      }
+    }
   }
   free(claim);
   free(new_seeds);

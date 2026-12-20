@@ -18,6 +18,8 @@ enum eom_x18_strategy {
   EOM_X18_STRATEGY_OFF,
 };
 
+#if defined(__aarch64__) || defined(__arm64__)
+
 /* Resolve the strategy. choice may be NULL to use the environment/default.
  * Returns 0 on success, -1 for an unknown mode or an unavailable forced
  * strategy. */
@@ -53,5 +55,21 @@ void eom_x18_guest_leave(void);
  * so the interrupted guest state can be tracked. Never re-enable from a
  * signal handler that is about to call macOS code (sigreturn included). */
 unsigned eom_x18_suspend(void);
+
+#else /* x18 is an ARM64 register: other architectures are inert. */
+
+static inline int eom_x18_configure(const char *choice) { (void)choice; return 0; }
+static inline int eom_x18_strategy(void) { return EOM_X18_STRATEGY_OFF; }
+static inline const char *eom_x18_strategy_name(int strategy) {
+  (void)strategy;
+  return "off";
+}
+static inline int eom_x18_native_abi(void) { return 0; }
+static inline int eom_x18_rewrite_active(void) { return 0; }
+static inline void eom_x18_guest_enter(void) {}
+static inline void eom_x18_guest_leave(void) {}
+static inline unsigned eom_x18_suspend(void) { return 0; }
+
+#endif
 
 #endif

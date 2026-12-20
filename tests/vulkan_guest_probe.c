@@ -3,6 +3,23 @@
 #include <stddef.h>
 
 typedef struct Display Display;
+typedef struct xcb_connection_t xcb_connection_t;
+extern xcb_connection_t *xcb_connect(const char *displayname, int *screen);
+extern int xcb_connection_has_error(xcb_connection_t *connection);
+extern void xcb_disconnect(xcb_connection_t *connection);
+extern void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice device, void *properties);
+extern void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice device, uint32_t format,
+                                                void *properties);
+extern VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice device, const char *layer,
+                                                     uint32_t *count, void *properties);
+extern void *vkGetInstanceProcAddr(VkInstance instance, const char *name);
+extern VkResult vkCreateCommandPool(VkDevice device, const void *info, const void *allocator,
+                                    void *pool);
+extern VkResult vkAllocateCommandBuffers(VkDevice device, const void *info, void *buffers);
+extern void vkFreeCommandBuffers(VkDevice device, void *pool, unsigned count, const void *buffers);
+extern void vkDestroyCommandPool(VkDevice device, void *pool, const void *allocator);
+extern VkResult vkCreateImage(VkDevice device, const void *info, const void *allocator, void *image);
+extern void vkDestroyImage(VkDevice device, void *image, const void *allocator);
 typedef unsigned long Window;
 extern Display *XOpenDisplay(const char *name);
 extern Window XCreateWindow(Display *display, Window parent, int x, int y, unsigned int width,
@@ -128,8 +145,9 @@ __attribute__((noreturn)) static void finish(int code) {
 int main(void) {
   static const char portability[] = "VK_KHR_portability_enumeration";
   static const char surface_extension[] = VK_KHR_SURFACE_EXTENSION_NAME;
-  static const char xlib_surface[] = VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
-  static const char *const extensions[] = {portability, surface_extension, xlib_surface};
+  static const char xcb_surface[] = VK_KHR_XCB_SURFACE_EXTENSION_NAME;
+  static const char *const extensions[] = {portability, surface_extension, xcb_surface};
+  static const char *const no_layers[] = {NULL};
   VkApplicationInfo app = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "ElfOnMac Vulkan guest probe",
@@ -142,6 +160,7 @@ int main(void) {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR,
       .pApplicationInfo = &app,
+      .ppEnabledLayerNames = no_layers,
       .enabledExtensionCount = 3,
       .ppEnabledExtensionNames = extensions,
   };
@@ -180,6 +199,99 @@ int main(void) {
     vkDestroyInstance(instance, 0);
     finish(1);
   }
+  struct {
+    uint32_t memory_type_count;
+    unsigned char properties[516];
+    unsigned char guard[256];
+  } __attribute__((aligned(8))) memory;
+  memset(&memory, 0, sizeof(memory));
+  memset(memory.guard, 0xa5, sizeof(memory.guard));
+  vkGetPhysicalDeviceMemoryProperties(devices[0], &memory);
+  if (memory.memory_type_count == 0 || memory.memory_type_count > 32) {
+    write_text("Vulkan physical-device memory types FAIL\n");
+    finish(1);
+  }
+  for (size_t i = 0; i < sizeof(memory.guard); ++i) {
+    if (memory.guard[i] != 0xa5) {
+      write_text("Vulkan physical-device memory properties overran 520 bytes FAIL\n");
+      finish(1);
+    }
+  }
+  write_text("Vulkan physical-device memory properties wrote exactly 520 bytes PASS\n");
+  typedef void (*get_features2_fn)(VkPhysicalDevice, void *);
+  get_features2_fn get_features2 =
+      (get_features2_fn)vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2");
+  struct {
+    uint32_t type;
+    void *next;
+    uint32_t flags[55];
+    uint32_t guard;
+  } features = {.type = 1000059000, .guard = 0xa5a5a5a5};
+  if (!get_features2) {
+    write_text("Vulkan core vkGetPhysicalDeviceFeatures2 lookup FAIL\n");
+    finish(1);
+  }
+  memset(features.flags, 0xa5, sizeof(features.flags));
+  get_features2(devices[0], &features);
+  for (size_t i = 0; i < sizeof(features.flags) / sizeof(features.flags[0]); ++i) {
+    if (features.flags[i] > 1) {
+      write_text("Vulkan vkGetPhysicalDeviceFeatures2 returned invalid flags FAIL\n");
+      finish(1);
+    }
+  }
+  if (features.type != 1000059000 || features.next || features.guard != 0xa5a5a5a5) {
+    write_text("Vulkan vkGetPhysicalDeviceFeatures2 modified storage outside features FAIL\n");
+    finish(1);
+  }
+  write_text("Vulkan 1.1 vkGetPhysicalDeviceFeatures2 lookup and call PASS\n");
+  typedef void (*get_external_fn)(VkPhysicalDevice, const void *, void *);
+  const char *const external_queries[] = {"vkGetPhysicalDeviceExternalFenceProperties",
+                                          "vkGetPhysicalDeviceExternalSemaphoreProperties"};
+  struct {
+    uint32_t type;
+    void *next;
+    uint32_t flags[3];
+    uint32_t guard;
+  } external = {.guard = 0xa5a5a5a5};
+  struct {
+    uint32_t type;
+    const void *next;
+    uint32_t handle_type;
+  } external_info = {1000112000, NULL, 8};
+  for (size_t i = 0; i < 2; ++i) {
+    get_external_fn get_external =
+        (get_external_fn)vkGetInstanceProcAddr(instance, external_queries[i]);
+    if (!get_external) {
+      write_text("Vulkan external synchronization properties lookup FAIL\n");
+      finish(1);
+    }
+    external.type = external_info.type + 1;
+    memset(external.flags, 0xa5, sizeof(external.flags));
+    get_external(devices[0], &external_info, &external);
+    if (external.type != external_info.type + 1 || external.next ||
+        external.guard != 0xa5a5a5a5 || external.flags[0] || external.flags[1] || external.flags[2]) {
+      write_text("Vulkan external synchronization properties returned invalid flags FAIL\n");
+      finish(1);
+    }
+    external_info.type = 1000076000;
+    external_info.handle_type = 16;
+  }
+  write_text("Vulkan external fence and semaphore FD support correctly reported unavailable PASS\n");
+  uint32_t rgba8[3] = {0};
+  vkGetPhysicalDeviceFormatProperties(devices[0], 37, rgba8); /* VK_FORMAT_R8G8B8A8_UNORM */
+  if (!(rgba8[1] & 0x80)) { /* VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT */
+    write_text("Vulkan RGBA8 color attachment flags FAIL\n");
+    finish(1);
+  }
+  struct { char name[256]; uint32_t version; } advertised[2];
+  uint32_t extension_count = 2;
+  if (vkEnumerateDeviceExtensionProperties(devices[0], NULL, &extension_count, advertised) !=
+          VK_SUCCESS ||
+      extension_count != 2) {
+    write_text("Vulkan filtered device extension enumeration FAIL\n");
+    finish(1);
+  }
+  write_text("Vulkan native RGBA8 format flags and filtered extensions PASS\n");
   Display *display = XOpenDisplay(0);
   if (!display) {
     write_text("Vulkan guest XOpenDisplay FAIL\n");
@@ -263,15 +375,20 @@ int main(void) {
     finish(1);
   }
   write_text("OpenGL triangle+display-list lighting presented to X11 PASS\n");
-  VkXlibSurfaceCreateInfoKHR surface_info = {
-      .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
-      .dpy = display,
-      .window = window,
+  xcb_connection_t *connection = xcb_connect(NULL, NULL);
+  if (!connection || xcb_connection_has_error(connection)) {
+    write_text("Vulkan guest xcb_connect FAIL\n");
+    finish(1);
+  }
+  VkXcbSurfaceCreateInfoKHR surface_info = {
+      .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+      .connection = connection,
+      .window = (uint32_t)window,
   };
   VkSurfaceKHR surface = 0;
-  result = vkCreateXlibSurfaceKHR(instance, &surface_info, 0, &surface);
+  result = vkCreateXcbSurfaceKHR(instance, &surface_info, 0, &surface);
   if (result != VK_SUCCESS || !surface) {
-    write_text("Vulkan guest Xlib surface create FAIL result=");
+    write_text("Vulkan guest XCB surface create FAIL result=");
     write_number(result);
     vkDestroyInstance(instance, 0);
     finish(1);
@@ -292,7 +409,8 @@ int main(void) {
   for (uint32_t i = 0; i < family_capacity; ++i) {
     VkBool32 supported = 0;
     result = vkGetPhysicalDeviceSurfaceSupportKHR(devices[0], i, surface, &supported);
-    if (result == VK_SUCCESS && supported && families[i].queueCount) {
+    if (result == VK_SUCCESS && supported && families[i].queueCount &&
+        vkGetPhysicalDeviceXcbPresentationSupportKHR(devices[0], i, connection, 0x22)) {
       family = i;
       break;
     }
@@ -349,13 +467,21 @@ int main(void) {
   float queue_priority = 1.0f;
   queue_info.pQueuePriorities = &queue_priority;
   static const char swapchain_extension[] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-  static const char *const device_extensions[] = {swapchain_extension};
+  static const char *const device_extensions[] = {swapchain_extension, "VK_KHR_image_format_list"};
+  const struct {
+    uint32_t type;
+    const void *next;
+    VkBool32 storage_buffer;
+    VkBool32 variable_pointers;
+  } variable_pointers = {.type = 1000120000};
   VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &variable_pointers,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue_info,
-      .enabledExtensionCount = 1,
+      .enabledExtensionCount = 2,
       .ppEnabledExtensionNames = device_extensions,
+      .pEnabledFeatures = features.flags,
   };
   VkDevice logical_device = 0;
   result = vkCreateDevice(devices[0], &device_info, 0, &logical_device);
@@ -366,6 +492,61 @@ int main(void) {
     vkDestroyInstance(instance, 0);
     finish(1);
   }
+  const struct {
+    uint32_t type;
+    const void *next;
+    uint32_t flags;
+    uint32_t family;
+  } pool_info = {.type = 39, .family = family};
+  void *pool = NULL;
+  if (vkCreateCommandPool(logical_device, &pool_info, NULL, &pool) != VK_SUCCESS || !pool) {
+    write_text("Vulkan command pool creation FAIL\n");
+    finish(1);
+  }
+  const struct {
+    uint32_t type;
+    const void *next;
+    void *pool;
+    uint32_t level;
+    uint32_t count;
+  } allocation = {.type = 40, .pool = pool, .count = 1};
+  void *commands[2] = {NULL, NULL};
+  if (vkAllocateCommandBuffers(logical_device, &allocation, &commands[0]) != VK_SUCCESS ||
+      vkAllocateCommandBuffers(logical_device, &allocation, &commands[1]) != VK_SUCCESS ||
+      !commands[0] || !commands[1] || commands[0] == commands[1]) {
+    write_text("Vulkan repeated allocation from the same command pool FAIL\n");
+    finish(1);
+  }
+  vkFreeCommandBuffers(logical_device, pool, 2, commands);
+  vkDestroyCommandPool(logical_device, pool, NULL);
+  write_text("Vulkan repeated command-buffer allocation from the same pool PASS\n");
+  const uint32_t view_formats[] = {37, 43}; /* RGBA8 UNORM, SRGB */
+  const struct {
+    uint32_t type;
+    const void *next;
+    uint32_t count;
+    const uint32_t *formats;
+  } format_list = {.type = 1000147000, .count = 2, .formats = view_formats};
+  const struct {
+    uint32_t type;
+    const void *next;
+    uint32_t flags, image_type, format;
+    VkExtent3D extent;
+    uint32_t mip_levels, layers, samples, tiling, usage, sharing, queue_count;
+    const uint32_t *queue_indices;
+    uint32_t initial_layout;
+  } image_info = {
+      .type = 14, .next = &format_list, .flags = 8, .image_type = 1, .format = 37,
+      .extent = {16, 16, 1}, .mip_levels = 1, .layers = 1, .samples = 1, .usage = 4,
+  };
+  void *mutable_image = NULL;
+  if (vkCreateImage(logical_device, &image_info, NULL, &mutable_image) != VK_SUCCESS ||
+      !mutable_image) {
+    write_text("Vulkan image with two view formats FAIL\n");
+    finish(1);
+  }
+  vkDestroyImage(logical_device, mutable_image, NULL);
+  write_text("Vulkan mutable image with UNORM and SRGB view formats PASS\n");
   VkQueue queue = 0;
   vkGetDeviceQueue(logical_device, family, 0, &queue);
   if (!queue) {
@@ -488,8 +669,7 @@ int main(void) {
   uint64_t semaphore2 = 0, render_semaphore2 = 0;
   uint32_t image_index2 = UINT32_MAX;
   const char *step = "surface2";
-  VkXlibSurfaceCreateInfoKHR surface_info2 = surface_info;
-  result = vkCreateXlibSurfaceKHR(instance, &surface_info2, 0, &surface2);
+  result = vkCreateXcbSurfaceKHR(instance, &surface_info, 0, &surface2);
   if (result == VK_SUCCESS && surface2) {
     step = "swapchain2";
     swapchain_info.surface = surface2;
@@ -588,7 +768,8 @@ int main(void) {
   (void)XCloseDisplay(display);
   write_text("Vulkan guest device: ");
   write_text(properties.deviceName);
-  write_text("\nVulkan guest Xlib surface/offscreen swapchain acquire-present PASS\n");
+  xcb_disconnect(connection);
+  write_text("\nVulkan guest XCB surface/offscreen swapchain acquire-present PASS\n");
   vkDestroyInstance(instance, 0);
   finish(0);
 }

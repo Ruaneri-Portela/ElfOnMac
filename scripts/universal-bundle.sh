@@ -1,134 +1,181 @@
 #!/bin/sh
 # Build per-ISA launchers and merge them into a universal macOS app bundle.
+#
+# Default layout (the standardized builds):
+#   build/      arm64   (native)
+#   build-x64/  x86_64  (Rosetta on Apple Silicon)
+#   dist/ElfOnDarwin.app
+#
+# Dependency handling:
+#   - a dylib needed by both slices is merged into one universal file;
+#   - a dylib needed by a single slice is kept as that thin slice (for
+#     example Capstone, which the x86_64 slice links statically);
+#   - missing slices are looked up in EOM_UNIVERSAL_LIB_DIRS
+#     (default: /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib).
+#
+# Environment:
+#   EOM_ARM64_BUILD_DIR   arm64 build dir   (default: <root>/build)
+#   EOM_X86_64_BUILD_DIR  x86_64 build dir  (default: <root>/build-x64)
+#   EOM_UNIVERSAL_LIB_DIRS  extra dylib search dirs
+#   EOM_CODESIGN_IDENTITY   codesign identity (default: ad-hoc "-")
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT=${1:-"$ROOT/dist/ElfOnDarwin.app"}
-ARM_PREFIX=${EOM_ARM64_PREFIX:-}
-X86_PREFIX=${EOM_X86_64_PREFIX:-}
-ARM_BUILD=${EOM_ARM64_BUILD_DIR:-"$ROOT/build-universal-arm64"}
-X86_BUILD=${EOM_X86_64_BUILD_DIR:-"$ROOT/build-universal-x86_64"}
+ARM_BUILD=${EOM_ARM64_BUILD_DIR:-"$ROOT/build"}
+X86_BUILD=${EOM_X86_64_BUILD_DIR:-"$ROOT/build-x64"}
+LIB_DIRS=${EOM_UNIVERSAL_LIB_DIRS:-"/opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib"}
+IDENTITY=${EOM_CODESIGN_IDENTITY:--}
 
-for tool in cmake lipo otool; do
+for tool in cmake lipo otool install_name_tool codesign; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "Required tool not found: $tool" >&2
     exit 2
   }
 done
 
-validate_prefix() {
-  arch=$1
-  prefix=$2
-  for path in \
-    "$prefix/include/X11/Xlib.h" \
-    "$prefix/include/X11/X.h" \
-    "$prefix/include/capstone/capstone.h" \
-    "$prefix/lib/libX11.dylib" \
-    "$prefix/lib/libcapstone.dylib"; do
-    if [ ! -e "$path" ]; then
-      echo "Missing $arch dependency: $path" >&2
-      return 1
-    fi
-  done
-  for dylib in "$prefix/lib/libX11.dylib" "$prefix/lib/libcapstone.dylib"; do
-    if ! lipo -verify_arch "$arch" "$dylib" >/dev/null 2>&1; then
-      echo "Dependency lacks $arch slice: $dylib" >&2
-      lipo -info "$dylib" >&2 || true
-      return 1
-    fi
-  done
-}
+if [ ! -x "$ARM_BUILD/ElfOnMac" ]; then
+  echo "Missing arm64 launcher in $ARM_BUILD (run the arm64 build first)" >&2
+  exit 1
+fi
+if [ ! -x "$X86_BUILD/ElfOnMac" ]; then
+  echo "Missing x86_64 launcher in $X86_BUILD (run the x86_64 build first)" >&2
+  exit 1
+fi
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/eom-universal.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
+WORK="$STAGE/work"
 APP="$STAGE/ElfOnDarwin.app"
 MACOS="$APP/Contents/MacOS"
-mkdir -p "$MACOS/lib"
+mkdir -p "$MACOS/lib" "$WORK"
 
-if [ -n "${EOM_ARM64_BUILD_DIR:-}" ] || [ -n "${EOM_X86_64_BUILD_DIR:-}" ]; then
-  if [ -z "${EOM_ARM64_BUILD_DIR:-}" ] || [ -z "${EOM_X86_64_BUILD_DIR:-}" ]; then
-    echo "Set both EOM_ARM64_BUILD_DIR and EOM_X86_64_BUILD_DIR for prebuilt slices." >&2
-    exit 2
-  fi
-  for item in "$ARM_BUILD/ElfOnMac" "$X86_BUILD/ElfOnMac"; do
-    if [ ! -x "$item" ]; then
-      echo "Missing executable build slice: $item" >&2
-      exit 1
-    fi
-  done
-else
-  if [ -z "$ARM_PREFIX" ] || [ -z "$X86_PREFIX" ]; then
-    echo "Set dependency prefixes or both EOM_ARM64_BUILD_DIR and EOM_X86_64_BUILD_DIR." >&2
-    exit 2
-  fi
+have_arch() { lipo -verify_arch "$1" "$2" >/dev/null 2>&1; }
 
-  validate_prefix arm64 "$ARM_PREFIX"
-  validate_prefix x86_64 "$X86_PREFIX"
+# Copy the requested slice, or the file itself when it is already thin.
+extract_slice() { # src arch out
+  rm -f "$3"
+  lipo "$1" -thin "$2" -output "$3" 2>/dev/null || cp "$1" "$3"
+}
 
-  build_arch() {
-    arch=$1
-    prefix=$2
-    dir=$3
-    cmake -S "$ROOT" -B "$dir" \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_OSX_ARCHITECTURES="$arch" \
-      -DCMAKE_PREFIX_PATH="$prefix" \
-      -DX11_INCLUDE_DIR="$prefix/include" \
-      -DX11_PROTO_INCLUDE_DIR="$prefix/include" \
-      -DX11_LIBRARY="$prefix/lib/libX11.dylib" \
-      -DEOM_ENABLE_HVF=OFF
-    cmake --build "$dir" --parallel
-  }
+# Every dependency we must ship, as "name arch" pairs.
+NEED="$WORK/need"
+: > "$NEED"
 
-  build_arch arm64 "$ARM_PREFIX" "$ARM_BUILD"
-  build_arch x86_64 "$X86_PREFIX" "$X86_BUILD"
-fi
+add_needed() { # name arch
+  grep -qx "$1 $2" "$NEED" 2>/dev/null || echo "$1 $2" >> "$NEED"
+}
 
-for arch in arm64 x86_64; do
-  case "$arch" in
-    arm64) bin="$ARM_BUILD/ElfOnMac" ;;
-    x86_64) bin="$X86_BUILD/ElfOnMac" ;;
+is_system() {
+  case "$1" in
+    /usr/lib/*|/System/*) return 0 ;;
   esac
-  if ! lipo -verify_arch "$arch" "$bin" >/dev/null 2>&1; then
-    echo "Executable does not contain expected $arch slice: $bin" >&2
-    exit 1
-  fi
-done
-lipo -create "$ARM_BUILD/ElfOnMac" "$X86_BUILD/ElfOnMac" \
-  -output "$MACOS/ElfOnMac"
+  return 1
+}
 
-# Merge each bundled dylib; reject dependency sets that differ by architecture.
-for arm_lib in "$ARM_BUILD"/lib/*.dylib; do
-  [ -e "$arm_lib" ] || continue
-  name=$(basename "$arm_lib")
-  intel_lib="$X86_BUILD/lib/$name"
-  [ -e "$intel_lib" ] || {
-    echo "Missing x86_64 dependency: $name" >&2
-    exit 1
-  }
-  lipo -verify_arch arm64 "$arm_lib" >/dev/null 2>&1 || {
-    echo "Dependency lacks arm64 slice: $arm_lib" >&2
-    exit 1
-  }
-  lipo -verify_arch x86_64 "$intel_lib" >/dev/null 2>&1 || {
-    echo "Dependency lacks x86_64 slice: $intel_lib" >&2
-    exit 1
-  }
-  lipo -create "$arm_lib" "$intel_lib" -output "$MACOS/lib/$name"
-done
-for intel_lib in "$X86_BUILD"/lib/*.dylib; do
-  [ -e "$intel_lib" ] || continue
-  [ -e "$MACOS/lib/$(basename "$intel_lib")" ] || {
-    echo "Missing arm64 dependency: $(basename "$intel_lib")" >&2
-    exit 1
-  }
+# Collect the non-system dependencies of one slice of a Mach-O file.
+enqueue_deps() { # file arch
+  f=$1; a=$2
+  otool -arch "$a" -L "$f" 2>/dev/null | awk 'NR>1 {print $1}' | while read -r dep; do
+    [ -n "$dep" ] || continue
+    is_system "$dep" && continue
+    add_needed "$(basename "$dep")" "$a"
+  done
+}
+
+# Assemble the merged executable, keeping one thin copy per slice.
+EXE_ARM="$WORK/ElfOnMac.arm64"
+EXE_X86="$WORK/ElfOnMac.x86_64"
+extract_slice "$ARM_BUILD/ElfOnMac" arm64 "$EXE_ARM"
+extract_slice "$X86_BUILD/ElfOnMac" x86_64 "$EXE_X86"
+enqueue_deps "$EXE_ARM" arm64
+enqueue_deps "$EXE_X86" x86_64
+
+# Find a source containing the requested slice of a dylib.
+find_source() { # name arch
+  for dir in "$ARM_BUILD/lib" "$X86_BUILD/lib" $LIB_DIRS; do
+    cand="$dir/$1"
+    [ -e "$cand" ] || continue
+    have_arch "$2" "$cand" && { echo "$cand"; return 0; }
+  done
+  return 1
+}
+
+# Process the queue until every requested slice exists.
+while :; do
+  pending=""
+  while read -r name arch; do
+    out="$MACOS/lib/$name"
+    if [ ! -e "$out" ] || ! have_arch "$arch" "$out"; then
+      pending=$name
+      break
+    fi
+  done < "$NEED"
+  [ -n "$pending" ] || break
+  name=$pending
+  out="$MACOS/lib/$name"
+  tmps=""
+  for a in arm64 x86_64; do
+    grep -qx "$name $a" "$NEED" 2>/dev/null || continue
+    src=$(find_source "$name" "$a") || {
+      echo "Missing $a slice of $name (searched build/lib and $LIB_DIRS)" >&2
+      exit 1
+    }
+    extract_slice "$src" "$a" "$WORK/$name.$a"
+    tmps="$tmps $WORK/$name.$a"
+  done
+  # shellcheck disable=SC2086
+  set -- $tmps
+  if [ $# -eq 1 ]; then cp "$1" "$out"; else lipo -create "$@" -output "$out"; fi
+  chmod u+w "$out"
+  for a in $(awk -v n="$name" '$1==n {print $2}' "$NEED"); do
+    enqueue_deps "$out" "$a"
+  done
 done
 
-if [ -e "$OUT" ]; then
-  echo "Output already exists: $OUT" >&2
-  exit 1
-fi
-mkdir -p "$(dirname "$OUT")"
+# Rewrite install names per slice: bundled deps become @loader_path-relative.
+fix_names() { # fat file id-mode(1=set id)
+  f=$1; setid=$2
+  rm -f "$WORK"/fix.*.keep
+  for a in arm64 x86_64; do
+    have_arch "$a" "$f" || continue
+    thin="$WORK/fix.$a"
+    extract_slice "$f" "$a" "$thin"
+    chmod u+w "$thin"
+    if [ "$setid" = 1 ]; then
+      install_name_tool -id "@loader_path/$(basename "$f")" "$thin" 2>/dev/null || true
+    fi
+    otool -L "$thin" | awk 'NR>1 {print $1}' | while read -r dep; do
+      is_system "$dep" && continue
+      case "$dep" in @loader_path/*|@rpath/*) continue ;; esac
+      install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$thin" 2>/dev/null || true
+    done
+    cp "$thin" "$WORK/fix.$a.keep"
+  done
+  set --
+  for k in "$WORK"/fix.*.keep; do set -- "$@" "$k"; done
+  chmod u+w "$f"
+  if [ $# -eq 1 ]; then cp "$1" "$f"; else lipo -create "$@" -output "$f"; fi
+}
+
+# Executable slice: dependencies live under Contents/MacOS/lib.
+fix_exe_slice() { # thin file
+  f=$1
+  otool -L "$f" | awk 'NR>1 {print $1}' | while read -r dep; do
+    is_system "$dep" && continue
+    case "$dep" in @loader_path/*|@rpath/*) continue ;; esac
+    install_name_tool -change "$dep" "@loader_path/lib/$(basename "$dep")" "$f" 2>/dev/null || true
+  done
+}
+
+fix_exe_slice "$EXE_ARM"
+fix_exe_slice "$EXE_X86"
+lipo -create "$EXE_ARM" "$EXE_X86" -output "$MACOS/ElfOnMac"
+
+for lib in "$MACOS"/lib/*.dylib; do
+  [ -e "$lib" ] && fix_names "$lib" 1
+done
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -143,12 +190,21 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+if [ -e "$OUT" ]; then
+  echo "Output already exists: $OUT" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$OUT")"
 ditto "$APP" "$OUT"
 for lib in "$OUT"/Contents/MacOS/lib/*.dylib; do
-  [ -e "$lib" ] && codesign --force --sign - "$lib"
+  [ -e "$lib" ] && codesign --force --sign "$IDENTITY" "$lib"
 done
-codesign --force --deep --sign - "$OUT"
+codesign --force --sign "$IDENTITY" --entitlements \
+  "$ROOT/cmake/entitlements.plist" "$OUT/Contents/MacOS/ElfOnMac"
+codesign --force --sign "$IDENTITY" "$OUT"
 
 echo "Universal app bundle: $OUT"
 file "$OUT/Contents/MacOS/ElfOnMac"
+lipo -archs "$OUT/Contents/MacOS/ElfOnMac"
 otool -L "$OUT/Contents/MacOS/ElfOnMac"

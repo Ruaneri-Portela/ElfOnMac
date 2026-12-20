@@ -20,6 +20,8 @@ typedef struct {
 static binding binds[EOM_MAX_BINDS];
 static size_t nbind;
 static char g_x11_socket[EOM_PATH_CAP];
+/* Short DISPLAY (:N) for guests whose libxcb cannot parse a socket path. */
+static char g_x11_display[32];
 static char g_pulse_socket[EOM_PATH_CAP];
 static char g_pulse_host_socket[EOM_PATH_CAP];
 
@@ -181,6 +183,26 @@ int eom_mask_dir_list(const char *dir, char *out, size_t cap) {
   return used ? 0 : error(ENOENT);
 }
 
+/* Older libxcb (Debian bookworm) only understands the conventional
+ * /tmp/.X11-unix/XN display form, so the socket is also exposed there and
+ * DISPLAY can be the short :N. The /dev/x11 masks stay: XAUTHORITY and
+ * scripts reference them. */
+static int x11_expose_standard(const char *guest_name, const char *socket_path) {
+  const char *colon = strrchr(guest_name, ':');
+  int number = colon && colon[1] ? atoi(colon + 1) : 0;
+  char std_guest[EOM_PATH_CAP];
+  if (snprintf(std_guest, sizeof(std_guest), "/tmp/.X11-unix/X%d", number) >=
+      (int)sizeof(std_guest))
+    return -1;
+  /* Socket paths in connect() go through the same mask table, so the
+   * conventional path works even when the guest has no /tmp/.X11-unix. */
+  if (mask_add(std_guest, socket_path))
+    return -1;
+  snprintf(g_x11_display, sizeof(g_x11_display), ":%d", number);
+  setenv("EOM_X11_DISPLAY", g_x11_display, 1);
+  return 0;
+}
+
 int eom_x11_enable(void) {
   const char *display = getenv("DISPLAY");
   if (!display || !*display)
@@ -276,9 +298,11 @@ int eom_x11_enable(void) {
   /* Saved for eom_forwarded_replay() in an exec'd loader. */
   setenv("EOM_X11_HOST_SOCKET", socket_path, 1);
   setenv("EOM_X11_GUEST_NAME", guest_name, 1);
+  (void)x11_expose_standard(guest_name, socket_path);
   return copy(g_x11_socket, sizeof(g_x11_socket), guest_path);
 }
 const char *eom_x11_socket(void) { return g_x11_socket; }
+const char *eom_x11_display(void) { return g_x11_display; }
 int eom_x11_authority(const char *host_path) {
   if (!host_path || !*host_path)
     return error(ENOENT);
@@ -369,6 +393,8 @@ int eom_forwarded_replay(void) {
       if (mask_add(guest, sock))
         return -1;
     }
+    if (x11_expose_standard(name, sock))
+      unsetenv("EOM_X11_DISPLAY");
     const char *auth = getenv("EOM_X11_HOST_AUTHORITY");
     if (auth && *auth && mask_add("/dev/x11/Xauthority", auth))
       return -1;

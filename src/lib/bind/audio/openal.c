@@ -118,6 +118,11 @@ int64_t eom_openal_syscall(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
   uint64_t *blk = (uint64_t *)(uintptr_t)a1;
   if (!name || !blk)
     return 0;
+  if (getenv("EOM_OPENAL_TRACE") &&
+      (!strcmp(name, "alSourcePlay") || !strcmp(name, "alcOpenDevice") ||
+       !strcmp(name, "alGenSources") || !strcmp(name, "alBufferData") ||
+       getenv("EOM_OPENAL_TRACE_ALL")))
+    fprintf(stderr, "[OPENAL-TRACE] %s\n", name);
   void *fn = resolve_openal_proc(name);
   if (!fn) {
     if (getenv("ELFONMAC_DEBUG"))

@@ -8,11 +8,15 @@ OUT=${2:-"$ROOT/build/vaapi-shim"}
 BIN=${ELFONMAC_BIN:-"$ROOT/build/ElfOnMac"}
 VA_INCLUDE=${EOM_VA_INCLUDE:-"$GUEST_ROOT/usr/include"}
 
-case "$(uname -m)" in
-  arm64) TARGET=aarch64-linux-musl ;;
-  x86_64) TARGET=x86_64-linux-musl ;;
-  *) echo "Unsupported host architecture." >&2; exit 1 ;;
-esac
+if [ -n "${EOM_TARGET:-}" ]; then
+  TARGET=$EOM_TARGET
+else
+  case "$(uname -m)" in
+    arm64) TARGET=aarch64-linux-musl ;;
+    x86_64) TARGET=x86_64-linux-musl ;;
+    *) echo "Unsupported host architecture." >&2; exit 1 ;;
+  esac
+fi
 
 if [ ! -f "$VA_INCLUDE/va/va_backend.h" ] ||
    [ ! -f "$GUEST_ROOT/usr/include/stdlib.h" ] ||

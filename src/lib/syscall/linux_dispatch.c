@@ -329,6 +329,19 @@ int eom_jit_protect_history(uintptr_t *out, int max) {
  * em arch/arm64/syscall.c o restaura antes de voltar ao PC interrompido. */
 static void eom_resume_guest(void *uctx) {
 #if defined(__aarch64__) || defined(__arm64__)
+  /* Every recovery path funnels here. Resuming at pc 0 re-faults forever
+   * (millions of x18-stub bails): report once and terminate instead. */
+  {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    uintptr_t pc = uc && uc->uc_mcontext ? (uintptr_t)uc->uc_mcontext->__ss.__pc : 0;
+    if (pc < 0x10000) {
+      uintptr_t off = 0;
+      const char *mod = pc ? eom_module_name(pc, &off) : NULL;
+      fprintf(stderr, "[RESUME] refusing invalid pc=%#lx %s+%#llx\n", (unsigned long)pc,
+              mod ? mod : "?", (unsigned long long)off);
+      _exit(128 + 11);
+    }
+  }
   arch_restore_x18_on_resume(uctx);
 #else
   (void)uctx;
@@ -3032,6 +3045,7 @@ static void sig_bridge_cache_env(void) {
 void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
+  uint64_t interrupted_pc = 0;
   if (sig < 0 || sig > 64)
     return;
 #if defined(__aarch64__) || defined(__arm64__)
@@ -3040,6 +3054,17 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   extern uintptr_t eom_shadow_x18(void);
   extern void eom_shadow_x18_set(uintptr_t);
   uintptr_t saved_x18 = eom_shadow_x18();
+  /* ElfOnMac's BRK trap sites (svc sites out of branch range) are emulated
+   * here, before the guest handler: a guest SIGTRAP handler must never see
+   * them, or it treats an emulated syscall as a crash and the brk is
+   * re-executed when the handler returns. */
+  {
+    extern int eom_arm64_tp_trap(uint64_t, void *);
+    ucontext_t *uc = uctx;
+    if (sig == SIGTRAP && valid_uctx(uc) &&
+        eom_arm64_tp_trap(uc->uc_mcontext->__ss.__pc, uc))
+      return;
+  }
 #endif
   if (g_sig_debug) {
     stack_t sa;
@@ -3554,6 +3579,11 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     {
       eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
+#if defined(__aarch64__) || defined(__arm64__)
+      interrupted_pc = lu->uc_mcontext.pc;
+#else
+      interrupted_pc = lu->uc_mcontext.gregs[EOM_X86_RIP];
+#endif
       if (g_sig_debug) {
         uintptr_t hoff = 0;
         const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
@@ -3573,6 +3603,22 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         void (*fn)(int) = (void (*)(int))s.handler;
         fn(lsig);
       }
+#if defined(__aarch64__) || defined(__arm64__)
+      /* A plain guest brk (not an ElfOnMac trap: those were emulated before
+       * the handler) re-executes forever when the handler returns without
+       * moving the pc. Treat it as consumed once and leave a trace. */
+      struct eom_linux_sigcontext *mc = &lu->uc_mcontext;
+      if (lsig == 5 && interrupted_pc && mc->pc == interrupted_pc) {
+        uint32_t ins = 0;
+        memcpy(&ins, (const void *)(uintptr_t)mc->pc, sizeof(ins));
+        if ((ins & 0xffe0001f) == 0xd4200000 && ((ins >> 5) & 0xffff) < 0xE000) {
+          if (getenv("ELFONMAC_DEBUG"))
+            fprintf(stderr, "[BRIDGE] plain brk #%u at %#llx survived the handler: advancing pc\n",
+                    (ins >> 5) & 0xffff, (unsigned long long)mc->pc);
+          mc->pc += 4;
+        }
+      }
+#endif
     }
     /* Like the Linux kernel: a handler ran on this thread, so an
      * interrupted futex wait reports EINTR instead of staying blocked. */
@@ -3624,6 +3670,22 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
             ((ucontext_t *)uctx)->uc_mcontext, (void *)old_tp, (void *)g_host_tp);
 #if defined(__aarch64__) || defined(__arm64__)
   eom_shadow_x18_set(saved_x18);
+  {
+    /* Resuming at pc 0 re-faults forever: the handler would be re-entered with
+     * the same zeroed context (seen as millions of x18-stub bails). Report the
+     * original failure once and terminate instead. */
+    uintptr_t resume_pc = (uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc;
+    if (resume_pc < 0x10000) {
+      uintptr_t hoff = 0;
+      const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
+      fprintf(stderr,
+              "[BRIDGE] invalid resume pc=%#lx sig=%d handler=%s+%#llx interrupted_pc=%#llx "
+              "depth=%d\n",
+              (unsigned long)resume_pc, sig, hm ? hm : "?", (unsigned long long)hoff,
+              (unsigned long long)interrupted_pc, bridge_depth);
+      _exit(128 + sig);
+    }
+  }
 #endif
   eom_resume_guest(uctx);
   EOM_WRITE_TP(old_tp ? old_tp : g_host_tp);
@@ -3637,7 +3699,14 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
  * the resume path; nothing re-enables the custom ABI here because the
  * sigreturn trampoline is macOS code too. The next trampoline exit does. */
 static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
-  eom_x18_suspend();
+#if defined(__aarch64__) || defined(__arm64__)
+  /* custom/legacy: the OS ABI already preserves x18 across the signal, so
+   * do not drop it here (dropping would force a re-enable before sigreturn,
+   * and without it the kernel resumes with the macOS-side x18). The
+   * shadow/rewrite modes still suspend because they reload x18 themselves. */
+  if (!eom_x18_native_abi())
+    eom_x18_suspend();
+#endif
   eom_sig_bridge(sig, info, uctx);
 }
 
@@ -4948,6 +5017,42 @@ static void thread_tp_release(void *unused) {
   arch_unregister_tp();
 }
 
+/* Live users per guest stack: two threads on one stack corrupt each other. */
+static pthread_mutex_t g_stack_use_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uintptr_t stack; int count; } g_stack_use[64];
+static int stack_use_add(uintptr_t stack) {
+  int count = -1;
+  pthread_mutex_lock(&g_stack_use_lock);
+  for (size_t i = 0; i < 64 && stack; ++i) {
+    if (g_stack_use[i].stack == stack) {
+      count = ++g_stack_use[i].count;
+      break;
+    }
+    if (!g_stack_use[i].stack) {
+      g_stack_use[i].stack = stack;
+      g_stack_use[i].count = 1;
+      count = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_stack_use_lock);
+  return count;
+}
+static void stack_use_remove(uintptr_t stack) {
+  pthread_mutex_lock(&g_stack_use_lock);
+  for (size_t i = 0; i < 64; ++i)
+    if (g_stack_use[i].stack == stack && stack) {
+      if (!--g_stack_use[i].count)
+        memset(&g_stack_use[i], 0, sizeof(g_stack_use[i]));
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[THR-STACK] pid=%d leave stack=%p active=%d\n", (int)getpid(),
+                (void *)stack, g_stack_use[i].count);
+      break;
+    }
+  pthread_mutex_unlock(&g_stack_use_lock);
+}
+static void stack_use_cleanup(void *arg) { stack_use_remove((uintptr_t)arg); }
+
 static void *thread_starter(void *arg) {
   thread_start_t *start = arg;
   pthread_mutex_lock(&start->gate);
@@ -5005,6 +5110,14 @@ static void *thread_starter(void *arg) {
     pthread_sigmask(SIG_SETMASK, NULL, &cur);
     fprintf(stderr, "[THR-MASK] start sigchld=%d sigusr1=%d\n", sigismember(&cur, SIGCHLD),
             sigismember(&cur, SIGUSR1));
+    uintptr_t now_tp = 0;
+    EOM_READ_TP(now_tp);
+    uint64_t msr_lr = 0;
+    extern uintptr_t eom_shadow_tp(uint64_t *);
+    uintptr_t shadow = eom_shadow_tp(&msr_lr);
+    fprintf(stderr, "[TPSTART] pid=%d tid=%d tls=%#llx live_tp=%#llx shadow_tp=%#llx tpro=%#llx\n",
+            (int)getpid(), t.tid, (unsigned long long)t.tls, (unsigned long long)now_tp,
+            (unsigned long long)shadow, (unsigned long long)msr_lr);
   }
   {
     const char *wo = getenv("EOM_HW_WATCH_TPOFF");
@@ -5019,16 +5132,47 @@ static void *thread_starter(void *arg) {
       }
     }
   }
+  if (getenv("ELFONMAC_DEBUG") && t.stack) {
+    /* run_guest_thread's first store targets stack-16: distinguish a stale
+     * clone stack pointer (already PROT_NONE here) from a later overwrite. */
+    uintptr_t lo = 0, hi = 0;
+    int prot = 0, shared = 0, anon = 0;
+    int registered = eom_vm_query((void *)((uintptr_t)t.stack - 16), &lo, &hi, &prot, &shared, &anon);
+    /* The table is only a view: compare it with the real host mapping. */
+    mach_vm_address_t q = (uintptr_t)t.stack - 16;
+    mach_vm_size_t span = 0;
+    vm_region_basic_info_data_64_t hinfo;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &q, &span, VM_REGION_BASIC_INFO_64,
+                                     (vm_region_info_t)&hinfo, &cnt, &obj);
+    if (obj != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), obj);
+    int active = stack_use_add((uintptr_t)t.stack);
+    fprintf(stderr,
+            "[THR-STACK] pid=%d tid=%d self=%p stack=%p active=%d registered=%d [%#llx,%#llx) "
+            "prot=%d host kr=%d [%#llx,%#llx) hostprot=%#x\n",
+            (int)getpid(), t.tid, (void *)pthread_self(), t.stack, active, registered,
+            (unsigned long long)lo, (unsigned long long)hi, prot, (int)kr,
+            (unsigned long long)q, (unsigned long long)(q + span),
+            kr == KERN_SUCCESS ? (unsigned)hinfo.protection : 0);
+  }
   /* pthread_exit unwinds this frame on guest thread exit (os_exit). */
+  pthread_cleanup_push(stack_use_cleanup, (void *)(uintptr_t)t.stack);
   pthread_cleanup_push(thread_token_refund, NULL);
   pthread_cleanup_push(thread_tp_release, NULL);
   /* The new thread runs guest code from here on; run_guest_thread never
    * returns while the guest is alive. */
+#if defined(__aarch64__) || defined(__arm64__)
   eom_x18_guest_enter();
+#endif
   run_guest_thread(t.stack, t.tls, t.regs);
+#if defined(__aarch64__) || defined(__arm64__)
   eom_x18_guest_leave();
+#endif
   pthread_cleanup_pop(1);
   pthread_cleanup_pop(1);
+  pthread_cleanup_pop(0);
   return NULL; /* nao deve acontecer */
 }
 
@@ -5090,8 +5234,9 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, 
     int e = pthread_create(&th, NULL, thread_starter, t);
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr,
-              "[THR] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n", flags,
-              stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
+              "[THR] clone tid=%d flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n",
+              g_guest_tid ? g_guest_tid : (int)getpid(), flags, stack, (void *)ptid, tls,
+              (void *)ctid, resume_pc, e);
     if (e) {
       pthread_mutex_unlock(&t->gate);
       pthread_mutex_destroy(&t->gate);
@@ -5273,9 +5418,19 @@ static int net_bind_allowed(const struct sockaddr *sa) {
     return 1;
   /* A wildcard listener cannot be constrained to several interfaces at once.
    * A single-interface socket is pinned in hook_socket(); multiple-interface
-   * allow-lists must bind an address owned by one of their allowed interfaces. */
-  if (net_wildcard(sa))
+   * allow-lists must bind an address owned by one of their allowed interfaces.
+   * An ephemeral-port wildcard bind (port 0) is not a listener: it only picks a
+   * source port, and outbound destinations are still checked per packet, so
+   * resolvers and UDP clients must be allowed to do it. */
+  if (net_wildcard(sa)) {
+    if (sa->sa_family == AF_INET &&
+        ((const struct sockaddr_in *)sa)->sin_port == 0)
+      return 1;
+    if (sa->sa_family == AF_INET6 &&
+        ((const struct sockaddr_in6 *)sa)->sin6_port == 0)
+      return 1;
     return lfs_net_count() == 1;
+  }
   const char *owner = net_addr_iface(sa);
   if (!owner)
     return 1; /* endereco inexistente: o kernel recusa depois */
@@ -6573,6 +6728,22 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
    * materializada: fds virtuais nao suportam dup/fcntl que ferramentas
    * como lsblk usam ao abrir diretorios. */
   int is_sys = path[0] == '/' && !strncmp(path, "/sys", 4) && (path[4] == 0 || path[4] == '/');
+  /* hwmon attributes stay live: the rest of /sys is a startup snapshot, but
+   * monitoring tools keep one process reading temperatures and fans. Only
+   * regular attribute files take the virtual fd path (directories keep the
+   * materialized tree, which supports dup/fcntl). */
+  if (is_sys && !strncmp(path, "/sys/class/hwmon/", 17) && path[17]) {
+    char *data = NULL;
+    size_t len = 0;
+    int dir = 0;
+    int known = lfs_generate(path, &data, &len, &dir) == 0;
+    free(data);
+    if (known && !dir) {
+      int vfd = lfs_open(path, flags);
+      if (vfd >= 0)
+        return vfd;
+    }
+  }
   if (!was_proc && !proc_relative_path[0] && !is_sys) {
     int vfd = lfs_open(path, flags);
     if (vfd >= 0)
@@ -8789,6 +8960,10 @@ long hook_lseek(int fd, long offset, int whence) {
     fprintf(stderr, "[DBG] lseek(%d,%ld,%d) -> %ld\n", fd, offset, whence, r);
   return r;
 }
+/* Serializes materializing and reading /proc/<pid>/fd links: the lazy
+ * refresh rebuilds the whole fd directory, so a link can disappear between
+ * creation and readlink without it. */
+static pthread_mutex_t proc_link_lock = PTHREAD_MUTEX_INITIALIZER;
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   char mapped[EOM_PATH_CAP];
   if (!path)
@@ -8849,7 +9024,6 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
    * not thread-safe (concurrent loads recreate the same fd links), so hold a
    * lock across refresh + read: gdk-pixbuf resolves "the filename" this way
    * from glycin loader threads and got ENOENT without it. */
-  static pthread_mutex_t proc_link_lock = PTHREAD_MUTEX_INITIALIZER;
   int locked = path[0] == '/';
   if (locked)
     pthread_mutex_lock(&proc_link_lock);
@@ -10216,10 +10390,58 @@ long hook_fstat(int fd, struct linux_stat *buf) {
   fill_guest_stat(buf, &st);
   return 0;
 }
+/* /proc/self/fd/N (also thread-self and the current pid): on Linux this stats
+ * the open file itself. Following the materialized symlink instead fails when
+ * the target was unlinked or lies outside the guest view, and the sandbox
+ * ProcUtil checks every entry of /proc/self/fd. */
+static int proc_self_fd_number(const char *path, int *fd_out) {
+  if (!path || strncmp(path, "/proc/", 6))
+    return 0;
+  const char *p = path + 6;
+  if (!strncmp(p, "self/fd/", 8))
+    p += 8;
+  else if (!strncmp(p, "thread-self/fd/", 15))
+    p += 15;
+  else {
+    char *end;
+    long pid = strtol(p, &end, 10);
+    if (end == p || pid != (long)getpid() || strncmp(end, "/fd/", 4))
+      return 0;
+    p = end + 4;
+  }
+  char *end;
+  long fd = strtol(p, &end, 10);
+  if (end == p || *end || fd < 0 || fd > 0x7fffffff)
+    return 0;
+  *fd_out = (int)fd;
+  return 1;
+}
+
+static int stat_open_fd(struct linux_stat *buf, int fd) {
+  struct stat st;
+  if (fstat(fd, &st))
+    return RET(-1);
+  fill_guest_stat(buf, &st);
+  return 0;
+}
+
 long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int flags) {
   if (!buf)
     return fail(14);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  int stat_fd;
+  if (proc_self_fd_number(path, &stat_fd))
+    return stat_open_fd(buf, stat_fd);
+  if (path && path[0] != '/' && dirfd >= LFS_FD_BASE) {
+    char base[EOM_PATH_CAP], full[EOM_PATH_CAP];
+    if (!lfs_fd_path(dirfd, base, sizeof(base)) &&
+        snprintf(full, sizeof(full), "%s/%s", base, path) < (int)sizeof(full)) {
+      if (proc_self_fd_number(full, &stat_fd))
+        return stat_open_fd(buf, stat_fd);
+      if (lfs_stat(full, (linux_stat_t *)buf) == 0)
+        return 0;
+    }
+  }
   if (path && !strcmp(path, "/dev/null")) {
     struct stat st;
     if (stat("/dev/null", &st))
@@ -10292,6 +10514,8 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int fl
     if (hd && !strncmp(hd, root, rootlen) && (hd[rootlen] == '/' || hd[rootlen] == 0)) {
       char guest[1200];
       snprintf(guest, sizeof(guest), "/proc%s/%s", hd + rootlen, path);
+      if (proc_self_fd_number(guest, &stat_fd))
+        return stat_open_fd(buf, stat_fd);
       proc_refresh(guest);
       struct stat st;
       long r = RET(fstatat(mac_dirfd(dirfd), path, &st, 0));
@@ -10357,10 +10581,22 @@ struct linux_statx {
 
 long hook_statx(int dirfd, const char *path, int flags, unsigned int mask, void *buf) {
   (void)mask;
-  struct linux_stat ls;
-  long r = hook_newfstatat(dirfd, path, &ls, flags);
+  if (!buf)
+    return fail(14); /* EFAULT: the kernel rejects a null statx buffer */
+  /* hook_newfstatat writes the native stat layout, which is larger than
+   * struct linux_stat on x86-64; size the buffer for either layout. */
+  union { struct linux_stat ls; eom_stat_x86_64 native; } raw;
+  long r = hook_newfstatat(dirfd, path, &raw.ls, flags);
   if (r < 0)
     return r;
+  struct linux_stat ls;
+  eom_stat_from_native(&ls, &raw,
+#if defined(__x86_64__)
+                       1
+#else
+                       0
+#endif
+  );
   struct linux_statx *sx = (struct linux_statx *)buf;
   memset(sx, 0, sizeof(*sx));
   uint64_t dev = (uint64_t)ls.st_dev;
@@ -10469,6 +10705,25 @@ static int elf_debug(void) {
 long hook_munmap_g(void *addr, size_t len) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
 #ifdef __aarch64__
+  /* Diagnostic: is a live guest thread's stack being unmapped? The stack
+   * table holds clone() stack tops, which sit just past the usable area. */
+  if (getenv("ELFONMAC_DEBUG") && len) {
+    pthread_mutex_lock(&g_stack_use_lock);
+    for (size_t i = 0; i < 64; ++i) {
+      uintptr_t top = g_stack_use[i].stack;
+      if (!top || top <= (uintptr_t)addr || top > (uintptr_t)addr + len)
+        continue;
+      uintptr_t lr = (uintptr_t)guest_lr(), off = 0;
+      const char *mn = lr ? eom_module_name(lr - 4, &off) : NULL;
+      fprintf(stderr,
+              "[MUNMAP-LIVE] pid=%d by_tid=%d victim_stack_top=%#lx uses=%d "
+              "range=[%#lx,%#lx) from=%s+%#llx\n",
+              (int)getpid(), g_guest_tid, (unsigned long)top, g_stack_use[i].count,
+              (unsigned long)(uintptr_t)addr, (unsigned long)((uintptr_t)addr + len),
+              mn ? mn : "?", (unsigned long long)off);
+    }
+    pthread_mutex_unlock(&g_stack_use_lock);
+  }
   /* musl __unmapself unmaps the stack and immediately executes SYS_exit.
    * Move the trampoline marker to a per-thread landing stack before
    * dropping the mapping, so the next svc can stage its save frame. */
@@ -10491,9 +10746,12 @@ long hook_munmap_g(void *addr, size_t len) {
 long hook_mprotect_g(void *addr, size_t len, int prot) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = eom_vm_protect(addr, len, prot);
-  if (getenv("EOM_DEBUG_MMAP") && (r < 0 || len > (1ULL << 20)))
-    fprintf(stderr, "[MPROT] addr=%p len=%#zx prot=%d -> %ld errno=%d\n", addr, len, prot, r,
-            errno);
+  if (getenv("EOM_DEBUG_MMAP") && (r < 0 || len > (1ULL << 20))) {
+    uintptr_t lr = (uintptr_t)guest_lr(), off = 0;
+    const char *mn = lr ? eom_module_name(lr - 4, &off) : NULL;
+    fprintf(stderr, "[MPROT] addr=%p len=%#zx prot=%d -> %ld errno=%d from=%s+%#llx\n", addr, len,
+            prot, r, errno, mn ? mn : "?", (unsigned long long)off);
+  }
   return RET(r);
 }
 
@@ -10562,6 +10820,13 @@ static void eom_record_guest_map(void *addr, size_t len) {
   if (addr == MAP_FAILED || !len || start > UINTPTR_MAX - len)
     return;
   uintptr_t end = start + len;
+  /* mmap reserves whole host pages. Record what it actually owns: the guest
+   * loader later MAP_FIXEDs the data segment over the tail of the image it
+   * mapped first, and an unrounded range made that look like host memory. */
+  uintptr_t host_page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  if (host_page > 1 && !(host_page & (host_page - 1)) &&
+      end <= UINTPTR_MAX - (host_page - 1))
+    end = (end + host_page - 1) & ~(host_page - 1);
   pthread_mutex_lock(&eom_guest_maps_lock);
   for (size_t i = 0; i < eom_guest_map_count;) {
     if (end < eom_guest_maps[i].start || start > eom_guest_maps[i].end) {
@@ -10804,9 +11069,21 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 #endif
       r = eom_vm_map(addr, len, PROT_READ | PROT_WRITE, af, -1, 0, noreplace);
     if (r != MAP_FAILED) {
+      /* Diagnostics: watch this mapping for concurrent VM operations
+       * (armed before the copy, so a remap during it is caught). */
+      if (getenv("EOM_TRACE_LIBJXL") && !strcmp(getenv("EOM_TRACE_LIBJXL"), "1")) {
+        extern uintptr_t eom_trace_lo, eom_trace_hi;
+        char tp[1024];
+        if (fcntl(fd, F_GETPATH, tp) == 0 && strstr(tp, "libjxl.so.")) {
+          eom_trace_lo = (uintptr_t)r;
+          eom_trace_hi = (uintptr_t)r + len;
+        }
+      }
       /* Loop: a single pread may return short (signal/EOF tail), which
        * would silently zero the tail of large segments (mode tables,
        * list sentinels in .data/.rodata). */
+      int copy_trace = getenv("EOM_TRACE_COPY") && !strcmp(getenv("EOM_TRACE_COPY"), "1");
+      int copy_reports = 0;
       size_t done = 0;
       while (done < len) {
         ssize_t n = pread(fd, (uint8_t *)r + done, len - done, off + done);
@@ -10819,7 +11096,26 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
         }
         if (!n)
           break;
+        if (copy_trace && off == 0x70000 && done <= 0x9e0 && done + (size_t)n > 0x9e0 + 16 &&
+            copy_reports < 8) {
+          /* libjxl RX page: the suspect word at +0x9e0 must equal an
+           * independent read of the same file range right after this write. */
+          uint8_t fresh[16], now[16];
+          ssize_t fn = pread(fd, fresh, sizeof(fresh), 0x709e0);
+          memcpy(now, (uint8_t *)r + 0x9e0, sizeof(now));
+          fprintf(stderr, "[COPY] +%#zx chunk=%zd at 0x9e0: mapped=%02x%02x%02x%02x fresh=%02x%02x%02x%02x %s\n",
+                  done, n, now[0], now[1], now[2], now[3], fresh[0], fresh[1], fresh[2],
+                  fresh[3], fn == (ssize_t)sizeof(fresh) && !memcmp(now, fresh, sizeof(now)) ? "MATCH" : "MISMATCH");
+          copy_reports++;
+        }
         done += (size_t)n;
+      }
+      if (done < len && elf_debug()) {
+        char sp[1024] = "?";
+        fcntl(fd, F_GETPATH, sp, sizeof(sp));
+        fprintf(stderr,
+                "[MMAP] short pread %s fd=%d off=%#llx len=%#zx done=%#zx prot=%x\n",
+                sp, fd, (unsigned long long)off, len, done, prot);
       }
       eom_record_guest_map(r, len);
       /* patch dos svc do modulo carregado (libc, ld.so, ...) enquanto
@@ -10855,16 +11151,39 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
               eom_auto_instruction_lists(modpath, segment_start, segment_start + len, 0);
             }
 #endif
+            int stage_dbg = 0;
 #if defined(__aarch64__) || defined(__arm64__)
+            if (getenv("EOM_TRACE_COPY") && !strcmp(getenv("EOM_TRACE_COPY"), "1") &&
+                off == 0x70000) {
+              char gp[1024];
+              if (fcntl(fd, F_GETPATH, gp) == 0 && strstr(gp, "libjxl.so.")) {
+                uint32_t w;
+                memcpy(&w, (char *)r + 0x9e0, 4);
+                fprintf(stderr, "[STAGE] before patch @0x9e0=%08x\n", w);
+                stage_dbg = 1;
+              }
+            }
             arch_patch_module_sections(r, segment_start, len);
+            if (stage_dbg) {
+              uint32_t w;
+              memcpy(&w, (char *)r + 0x9e0, 4);
+              fprintf(stderr, "[STAGE] after patch @0x9e0=%08x\n", w);
+            }
 #else
             arch_patch_module(r, segment_start, len);
 #endif
             /* Sandbox the x18 rewrite to libraries too: Darwin restores the
              * platform x18 on exception returns and libraries mapped by the
              * guest's ld.so never pass through the main load path. */
+#if defined(__aarch64__) || defined(__arm64__)
             if (getenv("EOM_X18_REWRITE_LIBS") && !strcmp(getenv("EOM_X18_REWRITE_LIBS"), "1"))
-              (void)eom_x18_rewrite_mapping(fd, &ieh, r, (uint64_t)off, len);
+              (void)eom_x18_rewrite_mapping(fd, &ieh, r, (uint64_t)off, len, segment_start);
+#endif
+            if (stage_dbg) {
+              uint32_t w;
+              memcpy(&w, (char *)r + 0x9e0, 4);
+              fprintf(stderr, "[STAGE] after rewrite @0x9e0=%08x\n", w);
+            }
             break;
           }
         }
@@ -10874,6 +11193,28 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
         int saved = errno;
         eom_vm_unmap(r, len);
         return (void *)(long)-to_linux_errno(saved);
+      }
+      /* Debug-only write guard (EOM_GUARD_LIBJXL=1): the libjxl RX page at
+       * vaddr 0x80aac is later observed as zeros. Drop write permission on
+       * its first page so the first writer faults and the crash handler
+       * reports its PC and backtrace. */
+      if (getenv("EOM_GUARD_LIBJXL") && !strcmp(getenv("EOM_GUARD_LIBJXL"), "1") &&
+          off == 0x70000) {
+        char gp[1024];
+        if (fcntl(fd, F_GETPATH, gp) == 0 && strstr(gp, "libjxl.so.")) {
+          /* Compare the mapped bytes with a fresh read of the same range:
+           * distinguishes a bad copy from an fd that returned zeros. */
+          unsigned char have[16], want[16];
+          memcpy(have, (char *)r + 0x9e0, sizeof(have));
+          ssize_t got = pread(fd, want, sizeof(want), off + 0x9e0);
+          fprintf(stderr,
+                  "[GUARD] %s %p @0x9e0 mapped=%02x%02x%02x%02x%02x%02x%02x%02x "
+                  "pread=%02x%02x%02x%02x%02x%02x%02x%02x (n=%zd)\n",
+                  gp, r, have[0], have[1], have[2], have[3], have[4], have[5], have[6], have[7],
+                  want[0], want[1], want[2], want[3], want[4], want[5], want[6], want[7], got);
+          if (eom_vm_protect(r, g_guest_page_size, PROT_READ) == 0 && elf_debug())
+            fprintf(stderr, "[GUARD] %s %p (vaddr 0x80000) read-only\n", gp, r);
+        }
       }
       {
         char mpath[1024];
@@ -10901,9 +11242,10 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
   /* Reserva de espaco de bibliotecas dinamicas (ld.so: PROT_NONE anon
    * grande): entrega perto da imagem para os branches do JIT alcancarem.
    * O hint do mmap nao e garantido: verificamos a distancia e tentamos
-   * varios candidatos. */
+   * varios candidatos. Com hint do convidado nao relocalizamos: V8 exige o
+   * CodeRange perto da sua cage e recusa endereco fora da faixa (OOM). */
   if (g_prefer_low_mmap && prot == PROT_NONE && !noreplace && !(mf & MAP_FIXED) &&
-      (mf & MAP_ANON) && len >= 0x10000 && jit_region_external) {
+      (mf & MAP_ANON) && len >= 0x10000 && jit_region_external && !addr) {
     uintptr_t start = (uintptr_t)jit_region_external + jit_region_external_size + 0x1000000;
     for (int t = 0; t < 24; t++) {
       void *want = (void *)((start + (uintptr_t)t * 0x400000ULL) & ~0xfffffULL);
@@ -10944,8 +11286,12 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
   }
   void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(saved_errno) : r;
-  if (elf_debug() && len > (1ULL << 30))
-    fprintf(stderr, "[DBG] HUGE mmap len=%#zx lr=%p\n", len, guest_lr());
+  if (elf_debug() && len > (1ULL << 30)) {
+    uintptr_t lr = (uintptr_t)guest_lr(), off = 0;
+    const char *mn = lr ? eom_module_name(lr - 4, &off) : NULL;
+    fprintf(stderr, "[DBG] HUGE mmap len=%#zx -> %p lr=%p %s+%#llx\n", len, res, (void *)lr,
+            mn ? mn : "?", (unsigned long long)off);
+  }
   if (elf_debug())
     fprintf(stderr, "[DBG] mmap(%p,%#zx,prot=%x,flags=%x,fd=%d,off=%#llx) -> %p errno=%d\n", addr,
             len, prot, flags, fd, (unsigned long long)off, res, r == MAP_FAILED ? saved_errno : 0);
@@ -11045,10 +11391,51 @@ static int nofile_host_set(uint64_t cur, uint64_t max) {
   return r;
 }
 
+/* Check a guest pointer against the real page protections of this process,
+ * the way the kernel's copy_to_user would: the guest region table is an
+ * allocator view, not the page table (host thread stacks are missing there). */
+static int eom_host_range_ok(uintptr_t addr, size_t len, int need_write) {
+  if (!addr || len > UINTPTR_MAX - addr)
+    return 0;
+  uintptr_t end = addr + len, cur = addr;
+  int need = VM_PROT_READ | (need_write ? VM_PROT_WRITE : 0);
+  for (int regions = 0; cur < end && regions < 4096; ++regions) {
+    mach_vm_address_t region = cur;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
+      return 0;
+    if (object != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), object);
+    if (region > cur || !size || (info.protection & need) != need)
+      return 0;
+    cur = (uintptr_t)region + (uintptr_t)size;
+  }
+  return cur >= end;
+}
+
 long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
                     struct linux_rlimit *oldlim) {
   if (pid != 0 && pid != getpid())
     return fail(1);
+  /* Guest pointers: like copy_to_user, validate the real mapping. The guest
+   * region table does not know every host stack, but a protected page (the
+   * SIGBUS seen from a renderer) must fail with EFAULT instead of crashing. */
+  if (newlim && !eom_host_range_ok((uintptr_t)newlim, sizeof(*newlim), 0))
+    return fail(14);
+  if (oldlim && !eom_host_range_ok((uintptr_t)oldlim, sizeof(*oldlim), 1)) {
+    if (getenv("ELFONMAC_DEBUG")) {
+      uintptr_t lr = (uintptr_t)guest_lr(), off = 0;
+      const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
+      fprintf(stderr, "[PRLIMIT] pid=%d resource=%d old=%p not writable from=%s+%#llx\n",
+              (int)getpid(), resource, (void *)oldlim, mod ? mod : "?",
+              (unsigned long long)off);
+    }
+    return fail(14);
+  }
 
   if (resource == 3 && getenv("EOM_DEBUG_CC1SLOT")) {
     /* glibc uses prlimit64 for getrlimit. Capture the guest arguments and

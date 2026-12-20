@@ -33,7 +33,10 @@ static int walk_relr(const unsigned char *table,size_t bytes,uint64_t va,uint64_
   for(size_t off=0;off<bytes;off+=8){
     uint64_t e=u64(table+off),bits;
     if(!(e&1)){
-      if((e&7)||(have&&e<where)||e>UINT64_MAX-8)return -1;
+      /* Base entries need not be monotonic: linkers may concatenate
+       * per-section RELR streams, and glibc applies them without an
+       * ordering check. Alignment and mapping are still validated. */
+      if((e&7)||e>UINT64_MAX-8)return -1;
       where=e;bits=1;have=1;
     }else{
       if(!have||where>UINT64_MAX-63*8)return -1;

@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "cmakeMinimumRequired": { "major": 3, "minor": 19, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "arm64",
+      "displayName": "arm64 native (build/)",
+      "description": "Native Apple Silicon build. Output: build/",
+      "binaryDir": "${sourceDir}/build"
+    },
+    {
+      "name": "x64",
+      "displayName": "x86_64 under Rosetta (build-x64/)",
+      "description": "Cross-compiled x86_64 build for the x64 guest. Output: build-x64/",
+      "binaryDir": "${sourceDir}/build-x64",
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "x86_64"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "arm64", "configurePreset": "arm64" },
+    { "name": "x64", "configurePreset": "x64" }
+  ]
+}

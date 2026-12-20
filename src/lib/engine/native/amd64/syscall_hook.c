@@ -24,6 +24,7 @@
 #include "guest_stack.h"
 #include "guest_x86_emit.h"
 #include "guest_trap.h"
+#include "guest_vm.h"
 #include "src/lib/bind/libc/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
@@ -84,7 +85,7 @@ static uint8_t *build_trampoline(uint64_t hook_stack, uint64_t ret,
                                  const uint8_t *tail, size_t tail_len);
 
 /* tabela site -> trampoline JIT (usada pelo handler de int3) */
-#define MAX_TRAP_SITES 16384
+#define MAX_TRAP_SITES 65536
 static struct eom_trap_site trap_sites[MAX_TRAP_SITES];
 static int n_trap_sites;
 static struct sigaction prior_ill_action;
@@ -110,6 +111,19 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
     if (target) {
       sc->__rip = target;
       return;
+    }
+    if (getenv("ELFONMAC_DEBUG")) {
+      uintptr_t site = 0, nearest = 0, delta = ~(uintptr_t)0;
+      eom_trap_site_address(kind, sc->__rip, &site);
+      for (int k = 0; k < n; k++) {
+        uintptr_t a = trap_sites[k].address;
+        uintptr_t d = a > site ? a - site : site - a;
+        if (d < delta) { delta = d; nearest = a; }
+      }
+      fprintf(stderr,
+              "[TRAP-MISS] rip=%#llx site=%#llx kind=%d nsites=%d nearest=%#llx delta=%#llx\n",
+              (unsigned long long)sc->__rip, (unsigned long long)site, (int)kind, n,
+              (unsigned long long)nearest, (unsigned long long)delta);
     }
   }
   /* A delayed SIGTRAP cannot reconstruct the original syscall registers.
@@ -167,6 +181,17 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   raise(SIGTRAP);
 }
 
+/* True when the JIT int3 dispatcher owns SIGTRAP. The crash handler must
+ * not replace it: an in-process execve re-enters eom_main and would install
+ * itself over the dispatcher, so the next patched syscall would look like a
+ * crash. */
+int eom_x86_trap_handler_active(void) {
+  struct sigaction cur;
+  if (sigaction(SIGTRAP, NULL, &cur))
+    return 0;
+  return (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == trap_handler;
+}
+
 static void install_trap_handler(void *stack_top) {
   (void)stack_top;
   /* SIGTRAP pertence ao JIT. A mascara de sinais e preservada pelo
@@ -202,7 +227,7 @@ static void install_trap_handler(void *stack_top) {
 /* ------------------------------------------------------------------ */
 /*  JIT                                                                */
 /* ------------------------------------------------------------------ */
-#define JIT_SIZE (16 * 1024 * 1024)
+#define JIT_SIZE (64 * 1024 * 1024)
 #define TRAMP_SIZE EOM_X86_TRAMP_CAP
 
 static void die(const char *msg) {
@@ -233,11 +258,13 @@ uint64_t elfonmac_get_hook_stack(void) { return tls_hook_stack; }
 /* intervalo virtual original do ELF e o bias aplicado ao carregar */
 static uint64_t img_vmin, img_vmax;
 static int64_t img_bias;
+static int img_is_dyn;
 
-void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
+void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias, int is_dyn) {
   img_vmin = vmin;
   img_vmax = vmax;
   img_bias = bias;
+  img_is_dyn = is_dyn;
 }
 
 /* Endereco vindo do convidado pode ser virtual do ELF (imediato ainda nao
@@ -315,12 +342,22 @@ int eom_hw_watch_clear(void) {
 uint64_t guest_to_host(uint64_t a) {
   if (!img_bias)
     return a;
+  /* ET_DYN guests are fully relocated at runtime: every address the guest
+   * passes is already a host address. Rebasing one that happens to fall in
+   * [0, vmax) would corrupt pointers into low mappings (a DSO loaded below
+   * the PIE image, for example). Only ET_EXEC images carry unrelocated
+   * absolute references that need the bias. */
+  if (img_is_dyn)
+    return a;
   uint64_t lo = img_vmin + (uint64_t)img_bias;
   uint64_t hi = img_vmax + (uint64_t)img_bias + 0x10000;
   if (a >= lo && a < hi)
     return a; /* ja e ponteiro do host */
   uint64_t b = a + (uint64_t)img_bias;
-  if (b >= lo && b < hi)
+  /* Uma alocacao anonima do convidado pode cair abaixo da imagem; nesse caso
+   * `a` ja e um endereco do host e nao deve receber o bias. */
+  if (b >= lo && b < hi &&
+      !eom_vm_query((void *)(uintptr_t)a, NULL, NULL, NULL, NULL, NULL))
     return b; /* endereco virtual do ELF */
   return a;
 }
@@ -787,6 +824,31 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
     if (a2 && !a1) return -14;
     const struct iovec *v = (const struct iovec *)(uintptr_t)guest_to_host((uint64_t)a1);
     struct iovec local[1024];
+    if (getenv("EOM_IOV_DEBUG")) {
+      fprintf(stderr, "[IOV] guest rip=%#llx rcx=%#llx rbp=%#llx rsp=%#llx\n",
+              (unsigned long long)r->rip, (unsigned long long)r->rcx,
+              (unsigned long long)r->rbp, (unsigned long long)r->rsp);
+      uint64_t fp = r->rbp;
+      for (int d = 0; d < 12 && fp >= 0x1000 && fp < 0x9000000; d++) {
+        uint64_t prev = *(uint64_t *)(uintptr_t)fp;
+        uint64_t ret = *(uint64_t *)(uintptr_t)(fp + 8);
+        fprintf(stderr, "[IOV] frame[%d] rbp=%#llx ret=%#llx\n", d,
+                (unsigned long long)prev, (unsigned long long)ret);
+        if (prev <= fp || prev >= 0x9000000) break;
+        fp = prev;
+      }
+      for (int d = 0; d < 48; d++) {
+        uint64_t w = *(uint64_t *)(uintptr_t)(r->rsp + d * 8);
+        if (w >= 0x1000 && w < 0x9000000)
+          fprintf(stderr, "[IOV] stk[%d]=%#llx\n", d, (unsigned long long)w);
+      }
+    }
+    if (getenv("EOM_IOV_DEBUG"))
+      for (int k = 0; k < (int)a2; k++)
+        fprintf(stderr, "[IOV] fd=%d arr=%#llx %d base=%#llx len=%#llx\n",
+                (int)a0, (unsigned long long)(uintptr_t)a1, k,
+                (unsigned long long)(uintptr_t)v[k].iov_base,
+                (unsigned long long)v[k].iov_len);
     for (int k = 0; k < (int)a2; k++) {
       local[k] = v[k];
       if (local[k].iov_len && !local[k].iov_base) return -14;
@@ -1272,13 +1334,127 @@ static int reg_index(csh h, x86_reg r) {
   static const char *names32[16] = {
       "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
       "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"};
+  static const char *names16[16] = {
+      "ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+      "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"};
+  static const char *names8[16] = {
+      "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+      "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"};
   const char *n = cs_reg_name(h, r);
   if (!n)
     return -1;
   for (int i = 0; i < 16; i++)
-    if (!strcmp(n, names[i]) || !strcmp(n, names32[i]))
+    if (!strcmp(n, names[i]) || !strcmp(n, names32[i]) ||
+        !strcmp(n, names16[i]) || !strcmp(n, names8[i]))
       return i;
   return -1;
+}
+
+typedef struct {
+  unsigned op, width, dst_width;
+  int reg, base, index, scale, store, immediate;
+  int64_t disp;
+  uint64_t imm;
+} fs_access_t;
+static const unsigned fs_reg_slot[16] = {0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
+
+static uint64_t fs_access(amd64_regs_t *r, uint64_t context) {
+  const fs_access_t *a = (const fs_access_t *)(uintptr_t)context;
+  uint64_t *regs = (uint64_t *)r;
+  uintptr_t address = guest_fs_base + a->disp;
+  if (a->base >= 0) address += regs[fs_reg_slot[a->base]];
+  if (a->index >= 0) address += regs[fs_reg_slot[a->index]] * a->scale;
+  uint64_t mask = a->width == 8 ? UINT64_MAX : (UINT64_C(1) << (a->width * 8)) - 1;
+  uint64_t mem = 0;
+  memcpy(&mem, (void *)address, a->width);
+  uint64_t value = a->immediate ? a->imm : regs[fs_reg_slot[a->reg]];
+  uint64_t lhs = (a->store ? mem : value) & mask;
+  uint64_t rhs = (a->store ? value : mem) & mask, result;
+  int write = 1;
+  if (a->op == X86_INS_XCHG) {
+    /* lock xchg: the memory side is always operand 0. */
+    uint64_t old = 0;
+    if (a->width == 4)
+      old = __atomic_exchange_n((uint32_t *)address, (uint32_t)value, __ATOMIC_SEQ_CST);
+    else if (a->width == 8)
+      old = __atomic_exchange_n((uint64_t *)address, value, __ATOMIC_SEQ_CST);
+    else {
+      memcpy(&old, (void *)address, a->width);
+      memcpy((void *)address, &value, a->width);
+    }
+    uint64_t *dst = &regs[fs_reg_slot[a->reg]];
+    if (a->dst_width >= 4) *dst = a->dst_width == 4 ? (uint32_t)old : old;
+    else *dst = (*dst & ~mask) | (old & mask);
+    return r->rax;
+  }
+  switch (a->op) {
+  case X86_INS_MOV: case X86_INS_MOVZX: result = rhs; break;
+  case X86_INS_MOVSX: case X86_INS_MOVSXD:
+    result = (uint64_t)((int64_t)(rhs << (64 - a->width * 8)) >> (64 - a->width * 8));
+    break;
+  case X86_INS_ADD: result = (lhs + rhs) & mask; break;
+  case X86_INS_SUB: case X86_INS_CMP: result = (lhs - rhs) & mask; break;
+  case X86_INS_AND: case X86_INS_TEST: result = lhs & rhs; break;
+  case X86_INS_OR: result = lhs | rhs; break;
+  case X86_INS_XOR: result = lhs ^ rhs; break;
+  default: abort();
+  }
+  if (a->op != X86_INS_MOV && a->op != X86_INS_MOVZX &&
+      a->op != X86_INS_MOVSX && a->op != X86_INS_MOVSXD) {
+    uint64_t sign = UINT64_C(1) << (a->width * 8 - 1);
+    uint64_t flags = (!result ? 0x40 : 0) | (result & sign ? 0x80 : 0) |
+                     (!__builtin_parity((unsigned)(result & 255)) ? 4 : 0);
+    if (a->op == X86_INS_ADD) {
+      flags |= result < lhs;
+      if ((~(lhs ^ rhs) & (lhs ^ result)) & sign) flags |= 0x800;
+      if ((lhs ^ rhs ^ result) & 16) flags |= 16;
+    } else if (a->op == X86_INS_SUB || a->op == X86_INS_CMP) {
+      flags |= lhs < rhs;
+      if (((lhs ^ rhs) & (lhs ^ result)) & sign) flags |= 0x800;
+      if ((lhs ^ rhs ^ result) & 16) flags |= 16;
+    }
+    r->rflags = (r->rflags & ~UINT64_C(0x8d5)) | flags;
+    write = a->op != X86_INS_CMP && a->op != X86_INS_TEST;
+  }
+  if (write) {
+    if (a->store) memcpy((void *)address, &result, a->width);
+    else {
+      uint64_t *dst = &regs[fs_reg_slot[a->reg]];
+      if (a->dst_width >= 4) *dst = a->dst_width == 4 ? (uint32_t)result : result;
+      else *dst = (*dst & ~mask) | (result & mask);
+    }
+  }
+  return r->rax;
+}
+
+static fs_access_t *describe_fs(csh h, const cs_insn *ins) {
+  const cs_x86 *x = &ins->detail->x86;
+  if (x->op_count != 2) return NULL;
+  switch (ins->id) {
+  case X86_INS_MOV: case X86_INS_MOVZX: case X86_INS_MOVSX: case X86_INS_MOVSXD:
+  case X86_INS_ADD: case X86_INS_SUB: case X86_INS_AND: case X86_INS_OR:
+  case X86_INS_XOR: case X86_INS_CMP: case X86_INS_TEST: case X86_INS_XCHG: break;
+  default: return NULL;
+  }
+  int store = x->operands[0].type == X86_OP_MEM;
+  const cs_x86_op *m = &x->operands[store ? 0 : 1];
+  const cs_x86_op *v = &x->operands[store ? 1 : 0];
+  if (m->type != X86_OP_MEM || m->mem.segment != X86_REG_FS ||
+      !m->size || m->size > 8 || ins->size < 2 ||
+      (v->type != X86_OP_REG && v->type != X86_OP_IMM) ||
+      (ins->id == X86_INS_XCHG && (v->type != X86_OP_REG || !store)))
+    return NULL;
+  int reg = v->type == X86_OP_REG ? reg_index(h, v->reg) : -1;
+  int base = reg_index(h, m->mem.base), index = reg_index(h, m->mem.index);
+  if ((v->type == X86_OP_REG && (reg < 0 || reg == 4)) ||
+      (m->mem.base != X86_REG_INVALID && base < 0) ||
+      (m->mem.index != X86_REG_INVALID && index < 0)) return NULL;
+  fs_access_t *a = calloc(1, sizeof(*a));
+  if (!a) die("FS descriptor");
+  *a = (fs_access_t){ins->id, m->size, v->size, reg, base, index,
+                     m->mem.scale, store, v->type == X86_OP_IMM, m->mem.disp,
+                     (uint64_t)v->imm};
+  return a;
 }
 
 /* Varredura rapida: bytes brutos + validacao Capstone apenas nos candidatos. */
@@ -1354,6 +1530,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
     }
 
     /* 2) syscalls reais (0F 05 validado com Capstone) */
+    size_t site_base = n;
     for (size_t k = 0; k + 2 <= rsize && n < max; k++) {
       if (start[k] != 0x0F || start[k + 1] != 0x05)
         continue;
@@ -1373,6 +1550,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         uint8_t *p = start;
         size_t rem = rsize;
         uint64_t a = vaddr;
+        size_t sj = site_base;
         while (rem) {
           uint8_t *ip = p;
           const uint8_t *ca = p;
@@ -1385,6 +1563,28 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           p = (uint8_t *)ca;
           rem = crem;
           a = caddr;
+          /* Um 0F 05 dentro do imediato de outra instrucao decodifica como
+           * syscall quando lido isolado; descarta candidatos que caem no
+           * meio de uma instrucao real da varredura linear. Os candidatos
+           * sao enderecos do host, como ip. */
+          uint64_t iphost = (uint64_t)(uintptr_t)ip;
+          while (sj < n && out[sj] < iphost)
+            sj++;
+          if (sj < n && out[sj] > iphost && out[sj] < iphost + sins->size) {
+            if (getenv("EOM_DEBUG_SITES"))
+              fprintf(stderr, "[SITE] drop %#llx inside %#llx+%u\n",
+                      (unsigned long long)out[sj], (unsigned long long)iphost,
+                      sins->size);
+            out[sj] = 0;
+          }
+          fs_access_t *access = describe_fs(h, sins);
+          if (access && nfs && fsout && *nfs < fsmax) {
+            fsout[*nfs] = (imm_patch_t){.off = (size_t)(ip-seg), .len = sins->size,
+                                      .op = 9, .addr = (uintptr_t)access};
+            (*nfs)++;
+            continue;
+          }
+          free(access);
           int fsop = -1;
           switch (sins->id) {
           case X86_INS_MOV: fsop = 0; break;
@@ -1426,6 +1626,18 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         cs_free(sins, 1);
       }
     }
+    /* Compacta candidatos descartados pela varredura linear. */
+    size_t kept = n;
+    if (n > site_base) {
+      size_t w = site_base;
+      for (size_t r = site_base; r < n; r++)
+        if (out[r]) out[w++] = out[r];
+      n = w;
+    }
+    if (getenv("EOM_DEBUG_SITES"))
+      fprintf(stderr, "[SITE] range %#llx+%#zx candidates %zu kept %zu\n",
+              (unsigned long long)vaddr, rsize, kept - site_base,
+              n - site_base);
     /* 3b) TLS (%fs:...): enderecos exatos do objdump (ver main.c). */
     for (int i = 0; i < n_fs_addrs && nfs && fsout && *nfs < fsmax; i++) {
       uint64_t va = fs_addrs[i] + (uint64_t)img_bias;
@@ -1781,7 +1993,7 @@ void arch_patch_segment(void *seg, size_t size) {
 
 
   /* Capstone: lista de imediatos absolutos antes de qualquer patch */
-  static imm_patch_t imms[16384], fsimms[8192];
+  static imm_patch_t imms[16384], fsimms[65536];
   size_t nfs = 0;
   size_t nimms = collect_imm_patches(seg, size, imms, 16384, NULL, 0, NULL);
   if (getenv("ELFONMAC_NO_IMM"))
@@ -1789,7 +2001,9 @@ void arch_patch_segment(void *seg, size_t size) {
 
   static uint64_t sites[16384];
   size_t nsites =
-      collect_code_info(seg, size, sites, 16384, fsimms, 8192, &nfs);
+      collect_code_info(seg, size, sites, 16384, fsimms, 65536, &nfs);
+  if (nfs == 65536)
+    fprintf(stderr, "[JIT] FS patch list full; some %%fs sites left unpatched\n");
   size_t hooks_here = 0, traps_here = 0;
   for (size_t i = 0; i < nsites; i++) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);
@@ -1866,6 +2080,40 @@ void arch_patch_segment(void *seg, size_t size) {
     imm_patch_t *m = &fsimms[i];
     uint8_t *site = (uint8_t *)seg + m->off;
     uint64_t ret = (uint64_t)(site + m->len);
+    if (m->op == 9) {
+      uint8_t *tramp = jit_cur;
+      size_t n = eom_x86_emit(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
+                              (uintptr_t)elfonmac_get_hook_stack, (uintptr_t)fs_access,
+                              m->addr, 0, ret, NULL, 0, NULL);
+      if (!n)
+        die("FS trampoline capacity");
+      jit_cur += n;
+      int64_t delta = (int64_t)tramp - ((int64_t)site + 5);
+      /* Same direct-jump scheme the simple FS helpers use: no signal round
+       * trip per access when the instruction is long enough and nothing
+       * branches into the bytes we overwrite. */
+      if (m->len >= 5 && delta >= INT32_MIN && delta <= INT32_MAX &&
+          !has_incoming_branch((uint64_t)(uintptr_t)site)) {
+        int32_t rel = (int32_t)delta;
+        site[0] = 0xE9;
+        memcpy(site + 1, &rel, 4);
+        for (size_t k = 5; k < m->len; k++)
+          site[k] = 0x90;
+        continue;
+      }
+      if (n_trap_sites >= MAX_TRAP_SITES) {
+        fprintf(stderr, "[FS] capacity sites=%d used=%zu emitted=%zu\n",
+                n_trap_sites, (size_t)(jit_cur-jit_base), n);
+        die("FS trampoline capacity");
+      }
+      trap_sites[n_trap_sites] = (struct eom_trap_site){
+          (uintptr_t)site, (uintptr_t)tramp,
+          ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
+      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
+      site[0] = ud2_enabled ? 0x0f : 0xcc;
+      site[1] = ud2_enabled ? 0x0b : 0x90;
+      continue;
+    }
     void *h = m->op ? emit_fs_arith_helper(m->reg, m->disp, m->op, ret)
                    : emit_fs_helper(m->reg, m->disp, ret);
     int64_t delta=(int64_t)h-((int64_t)site+5);
@@ -1923,6 +2171,16 @@ void arch_enter(void *entry, int argc, const char **argv) {
   };
   unsigned char random[16];arc4random_buf(random,sizeof(random));
   uintptr_t q;
+  if (getenv("EOM_DEBUG_EXEC")) {
+    for (int i = 0; i < argc; i++)
+      if (!argv[i])
+        fprintf(stderr, "[EXECDBG] argv[%d]=NULL argc=%d\n", i, argc);
+    for (int i = 0; i < g_guest_envc; i++)
+      if (!g_guest_envp || !g_guest_envp[i])
+        fprintf(stderr, "[EXECDBG] envp[%d]=NULL envc=%d\n", i, g_guest_envc);
+    if (!g_guest_elf)
+      fprintf(stderr, "[EXECDBG] g_guest_elf=NULL argc=%d\n", argc);
+  }
   if(eom_stack_build((char *)mem+guard,stack_size,argc,argv,g_guest_envp,
                      (size_t)g_guest_envc,aux,sizeof(aux)/sizeof(aux[0])/2,
                      random,g_guest_elf?g_guest_elf:(argc?argv[0]:""),&q))
@@ -1959,3 +2217,7 @@ void arch_set_arena_range(uint64_t base, uint64_t size) {
   (void)size;
 }
 void arch_set_arena_floor(uintptr_t floor) { (void)floor; }
+
+/* x86-64 keeps the guest thread pointer in %fs; there is no ARM64 guest-TP
+ * shadow to register, but the shared libc/linker code calls this. */
+void arch_register_tp(uintptr_t tp) { (void)tp; }

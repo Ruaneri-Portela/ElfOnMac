@@ -44,7 +44,7 @@ void eom_tty_restore(void);
 int arch_machine(void);                   /* EM_AARCH64 / EM_X86_64 */
 void arch_patch_segment(void *seg, size_t size);
 void arch_enter(void *entry, int argc, const char **argv);
-void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias);
+void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias, int is_dyn);
 void arch_add_exec_range(uint64_t addr, size_t size);
 void arch_reset_exec_ranges(void);
 int arch_is_exec_addr(uint64_t vaddr);

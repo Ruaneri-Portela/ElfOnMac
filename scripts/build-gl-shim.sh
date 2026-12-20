@@ -8,6 +8,15 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 GUEST_ROOT=${1:-"$ROOT/assets/eom-alpine"}
 OUT=${2:-"$ROOT/build/gl-shim"}
 BIN=${ELFONMAC_BIN:-"$ROOT/build/ElfOnMac"}
+if [ -n "${EOM_TARGET:-}" ]; then
+  TARGET=$EOM_TARGET
+else
+  case "$(uname -m)" in
+    arm64) TARGET=aarch64-linux-musl ;;
+    x86_64) TARGET=x86_64-linux-musl ;;
+    *) echo "Unsupported host architecture." >&2; exit 1 ;;
+  esac
+fi
 
 if [ ! -f "$GUEST_ROOT/usr/include/dlfcn.h" ] || [ ! -x "$GUEST_ROOT/usr/bin/ld.bfd" ]; then
   echo "Install musl-dev and binutils in the Alpine ARM64 rootfs first." >&2
@@ -23,16 +32,16 @@ OUT=$(CDPATH= cd -- "$OUT" && pwd -P)
 WORK=$(mktemp -d "$OUT/.build.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-xcrun clang -target aarch64-linux-musl -fPIC -ffreestanding -O2 \
+xcrun clang -target "$TARGET" -fPIC -ffreestanding -O2 \
   -isystem "$GUEST_ROOT/usr/include" -I "$ROOT/include" -I "$ROOT/src/lib/bind" \
   -c "$ROOT/src/lib/bind/gl_shim.c" -o "$WORK/gl_shim.o"
-xcrun clang -target aarch64-linux-musl -fPIC -ffreestanding -O2 \
+xcrun clang -target "$TARGET" -fPIC -ffreestanding -O2 \
   -isystem "$GUEST_ROOT/usr/include" -I "$ROOT/include" -I "$ROOT/src/lib/bind" \
   -c "$ROOT/src/lib/bind/vulkan_shim.c" -o "$WORK/vulkan_shim.o"
-xcrun clang -target aarch64-linux-musl -fPIC -ffreestanding -O2 \
+xcrun clang -target "$TARGET" -fPIC -ffreestanding -O2 \
   -isystem "$GUEST_ROOT/usr/include" -I "$ROOT/include" -I "$ROOT/src/lib/bind" \
   -c "$ROOT/src/lib/bind/egl_shim.c" -o "$WORK/egl_shim.o"
-xcrun clang -target aarch64-linux-musl -fPIC -ffreestanding -O2 \
+xcrun clang -target "$TARGET" -fPIC -ffreestanding -O2 \
   -isystem "$GUEST_ROOT/usr/include" -I "$ROOT/include" -I "$ROOT/src/lib/bind" \
   -c "$ROOT/src/lib/bind/openal_shim.c" -o "$WORK/openal_shim.o"
 

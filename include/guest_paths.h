@@ -10,6 +10,9 @@ int eom_bind_add(const char *spec);
  * guest path of the socket (empty when --x11 did not set it up). */
 int eom_x11_enable(void);
 const char *eom_x11_socket(void);
+/* Short :N DISPLAY when the conventional /tmp/.X11-unix socket is exposed
+ * (empty when only the /dev/x11 path form is available). */
+const char *eom_x11_display(void);
 /* Mask Xauthority under /dev/x11 (guest: /dev/x11/Xauthority). */
 int eom_x11_authority(const char *host_path);
 /* Mask the PulseAudio native socket at /dev/pulseaudio/native and return its

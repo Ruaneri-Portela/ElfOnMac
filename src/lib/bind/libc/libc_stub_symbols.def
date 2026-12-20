@@ -62,7 +62,7 @@ X(__res_ninit) X(__res_nclose) X(ptsname_r) X(dngettext)
 X(close_range) X(get_current_dir_name) X(name_to_handle_at) X(open_by_handle_at)
 X(sigisemptyset) X(sigandset) X(sigorset) X(dn_skipname)
 X(pthread_rwlockattr_init) X(pthread_rwlockattr_destroy)
-X(__strcoll_l) X(__wctype_l) X(__towupper_l) X(__towlower_l) X(__duplocale) X(__newlocale) X(__strftime_l) X(__wcsxfrm_l) X(__cxa_thread_atexit_impl) X(confstr) X(getprotobyname_r) X(updwtmpx)
+X(__strcoll_l) X(__wctype_l) X(__towupper_l) X(__towlower_l) X(__duplocale) X(__newlocale) X(__strftime_l) X(strftime_l) X(__wcsxfrm_l) X(__cxa_thread_atexit_impl) X(confstr) X(getprotobyname_r) X(updwtmpx)
 X(timer_create) X(timer_settime) X(timer_delete) X(timer_gettime) X(timer_getoverrun)
 X(_obstack_begin) X(_obstack_begin_1) X(_obstack_newchunk)
 X(_obstack_allocated_p) X(_obstack_memory_used) X(obstack_free)
@@ -273,7 +273,7 @@ X(sscanf) X(dprintf) X(perror) X(setbuf)
 /* Second batch: pure/host helpers used by Alpine binaries. */
 X(qsort) X(bsearch) X(rand) X(srand) X(gmtime) X(localtime)
 X(mktime) X(timegm) X(tzset) X(strftime) X(strptime) X(hstrerror)
-X(inet_aton) X(inet_ntoa) X(inet_pton) X(if_nametoindex)
+X(inet_aton) X(inet_ntoa) X(inet_pton) X(inet_network) X(if_nametoindex)
 X(__h_errno_location)
 X(__register_frame_info) X(__deregister_frame_info) X(__cxa_finalize)
  X(getpriority) X(setpriority) X(sched_getaffinity)
@@ -290,7 +290,7 @@ X(cfgetispeed) X(cfgetospeed) X(cfsetispeed) X(cfsetospeed) X(cfsetspeed) X(cfma
 X(tcgetsid) X(tcsendbreak) X(regcomp) X(regexec) X(regerror) X(regfree)
 
 /* Double-returning entry points handled by the FP-aware dispatcher. */
-X(sin) X(cos) X(exp) X(log) X(pow) X(atan2) X(atof)
+X(sin) X(cos) X(exp) X(log) X(pow) X(powl) X(atan2) X(atof)
 
 /* Process spawning and shell helpers. */
 X(popen) X(pclose) X(system) X(daemon) X(execlp) X(execle)
@@ -351,7 +351,7 @@ X(__freadahead) X(fminf) X(tee) X(crypt_r) X(__res_state)
 /* Next musl/glibc frontier. */
 X(pthread_attr_getguardsize) X(sched_setaffinity) X(c32rtomb) X(execvpe)
 X(futimes) X(wcscat) X(getprotobyname) X(getservbyname) X(fmaxf)
-X(res_query) X(epoll_pwait) X(__stpcpy) X(__getpagesize) X(sigwait)
+X(res_query) X(epoll_pwait) X(__stpcpy) X(__getpagesize) X(__profile_frequency) X(sigwait)
 X(sigset) X(setlogmask) X(ether_ntoa) X(__gconv_destroy_spec)
 X(ntp_gettimex) X(avc_context_to_sid) X(getpidcon) X(setexeccon)
 X(gethostbyname2) X(res_init) X(endusershell) X(ether_ntohost)
@@ -390,13 +390,13 @@ X(accept4)
  X(tfind) X(tdelete) X(tdestroy) X(lfind) X(lsearch)
 
 /* Wide sprintf. */
-X(swprintf)
+X(swprintf) X(vswprintf)
 
 /* Extended math surface through the FP-aware dispatcher. */
 X(acos) X(asin) X(atan) X(tan) X(sinh) X(cosh) X(tanh) X(floor)
 X(ceil) X(round) X(trunc) X(nearbyint) X(rint) X(log2) X(cbrt)
-X(erf) X(erfc) X(tgamma) X(lgamma) X(fmod) X(hypot) X(copysign) X(remainder)
-X(nan)
+X(erf) X(erfc) X(erff) X(erfcf) X(tgamma) X(lgamma) X(fmod) X(hypot) X(copysign) X(remainder)
+X(nan) X(nanf) X(ilogbf) X(nearbyintf)
 
 /* Process CPU time. */
 X(clock)
@@ -558,7 +558,7 @@ X(random_r) X(srandom_r) X(initstate_r) X(setstate_r)
 X(pthread_setconcurrency) X(ether_ntoa_r)
 X(strtoull_l) X(strtoul_l) X(pthread_kill) X(pthread_mutex_timedlock)
 X(pthread_rwlockattr_setpshared)
-X(inet_addr) X(pthread_tryjoin_np) X(pthread_getconcurrency) X(backtrace)
+X(inet_addr) X(inet_makeaddr) X(pthread_tryjoin_np) X(pthread_getconcurrency) X(backtrace)
 X(ftw64) X(pwritev64) X(setbuffer) X(getprotobynumber_r)
 X(gnu_dev_major) X(gnu_dev_minor) X(gnu_dev_makedev) X(__res_context_search)
 X(avc_open) X(inet_nsap_ntoa) X(lockf64) X(__libc_res_queriesmatch)

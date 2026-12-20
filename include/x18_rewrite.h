@@ -23,12 +23,15 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
                          uint64_t lo, uint64_t hi);
 
 /* Apply the same rewrite to one executable segment that the guest's ld.so
- * mapped from @fd at file offset @file_off (already copied into the writable
- * anonymous mapping @mapped, @len bytes). Words already modified by the JIT
- * svc patching are left untouched. Returns the number of patched words, or
- * -1 when the file is not a supported ELF. */
+ * mapped from @fd at file offset @file_off into the writable anonymous
+ * mapping @mapped (@len bytes) whose first byte is guest vaddr @vaddr. The
+ * vaddr cannot be derived from @file_off alone: a page-rounded offset may
+ * also fall inside the file range of an earlier segment, and deriving it
+ * shifted the rewrite by a whole segment (zeroing real code). Words already
+ * modified by the JIT svc patching are left untouched. Returns the number of
+ * patched words, or -1 when the file is not a supported ELF. */
 int eom_x18_rewrite_mapping(int fd, const Elf64_Ehdr *eh, uint8_t *mapped,
-                           uint64_t file_off, size_t len);
+                           uint64_t file_off, size_t len, uint64_t vaddr);
 
 
 #endif

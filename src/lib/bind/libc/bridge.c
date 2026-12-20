@@ -5167,6 +5167,48 @@ static int guest_hdestroy_r(void *htab) {
   return 1;
 }
 
+/* binary128 <-> binary64 conversions. Darwin's long double is binary64, so
+ * long-double math the host cannot compute natively goes through double. */
+static double eom_binary128_to_double(unsigned __int128 v) {
+  uint64_t lo = (uint64_t)v, hi = (uint64_t)(v >> 64);
+  uint64_t sign = hi >> 63, ex = (hi >> 48) & 0x7fff;
+  uint64_t frac = hi & 0xffffffffffffULL;
+  uint64_t out;
+  if (ex == 0x7fff) {
+    out = (sign << 63) | (0x7ffULL << 52) | ((frac || lo) ? (1ULL << 51) : 0);
+  } else if (ex == 0) {
+    /* |x| < 2^-16382: below the binary64 range. */
+    out = sign << 63;
+  } else {
+    int de = (int)ex - 16383 + 1023;
+    if (de >= 0x7ff)
+      out = (sign << 63) | (0x7ffULL << 52);
+    else if (de <= 0)
+      out = sign << 63;
+    else
+      out = (sign << 63) | ((uint64_t)de << 52) | (frac << 4) | (lo >> 60);
+  }
+  double d;
+  memcpy(&d, &out, sizeof d);
+  return d;
+}
+static unsigned __int128 eom_double_to_binary128(double d) {
+  uint64_t bits;
+  memcpy(&bits, &d, sizeof bits);
+  uint64_t sign = bits >> 63, ex = (bits >> 52) & 0x7ff;
+  uint64_t m = bits & ((1ULL << 52) - 1);
+  if (ex == 0x7ff) {
+    uint64_t hi = (sign << 63) | (0x7fffULL << 48) | (m ? (1ULL << 47) : 0);
+    return (unsigned __int128)hi << 64;
+  }
+  if (ex == 0)
+    return (unsigned __int128)(sign << 63) << 64;
+  unsigned qx = (unsigned)ex - 1023 + 16383;
+  unsigned __int128 frac = (unsigned __int128)m << 60;
+  uint64_t hi = (sign << 63) | ((uint64_t)qx << 48) | (uint64_t)(frac >> 64);
+  return ((unsigned __int128)hi << 64) | (uint64_t)frac;
+}
+
 /* floor() for the guest's IEEE binary128 long double, bit-exact. */
 static unsigned __int128 guest_floor_binary128(unsigned __int128 bits) {
   int sign = (int)(bits >> 127);
@@ -5218,6 +5260,20 @@ static long math_dispatch(long a, long b, long c, long d, long e, long f,
   (void)c;(void)d;(void)e;(void)f;(void)resume;
   double x = 0, y = 0, r = 0;
   if (frame) { memcpy(&x, &frame[0], sizeof x); memcpy(&y, &frame[1], sizeof y); }
+  if (g_math_op == EOM_LC_ilogb || g_math_op == EOM_LC_ilogbf) {
+    /* int result: the trampoline restores x0 from frame[520/8]. */
+    int out;
+    if (g_math_op == EOM_LC_ilogbf) {
+      float v = 0;
+      if (frame) memcpy(&v, &frame[0], sizeof v);
+      out = ilogbf(v);
+    } else {
+      out = ilogb(x);
+    }
+    int64_t v64 = out;
+    if (frame) memcpy(&frame[520 / 8], &v64, sizeof v64);
+    return 0;
+  }
   if (g_math_float) {
     /* float variants: arguments and result are the low 32 bits of q0/q1. */
     float fx = 0, fy = 0, fr = 0;
@@ -5251,6 +5307,10 @@ static long math_dispatch(long a, long b, long c, long d, long e, long f,
     case EOM_LC_copysignf: fr = copysignf(fx, fy); break;
     case EOM_LC_powf: fr = powf(fx, fy); break;
     case EOM_LC_atan2f: fr = atan2f(fx, fy); break;
+    case EOM_LC_nanf: fr = nanf((const char *)(uintptr_t)a); break;
+    case EOM_LC_erff: fr = erff(fx); break;
+    case EOM_LC_erfcf: fr = erfcf(fx); break;
+    case EOM_LC_nearbyintf: fr = nearbyintf(fx); break;
     case EOM_LC_nextafterf: fr = nextafterf(fx, fy); break;
     case EOM_LC_modff: {
       int e = 0;
@@ -5331,6 +5391,18 @@ static long math_dispatch(long a, long b, long c, long d, long e, long f,
     }
     uint64_t v64 = (uint64_t)(int64_t)out;
     if (frame) memcpy(&frame[520 / 8], &v64, sizeof v64);
+    return 0;
+  }
+  if (g_math_op == EOM_LC_powl) {
+    /* binary128 operands in q0/q1; computed in double precision. */
+    if (!frame) return 0;
+    unsigned __int128 x, y;
+    memcpy(&x, &frame[0], sizeof x);
+    memcpy(&y, &frame[2], sizeof y);
+    unsigned __int128 out =
+        eom_double_to_binary128(pow(eom_binary128_to_double(x),
+                                   eom_binary128_to_double(y)));
+    memcpy(&frame[0], &out, sizeof out);
     return 0;
   }
   if (g_math_op == EOM_LC_ldexpl) {
@@ -6219,6 +6291,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC___cxa_thread_atexit_impl:
     return guest_cxa_thread_atexit_impl((void (*)(void *))(uintptr_t)a, (void *)b, (void *)c);
   case EOM_LC___strftime_l:
+    return (long)strftime((char *)a, (size_t)b, (const char *)c, (const struct tm *)d);
+  case EOM_LC_strftime_l:
     return (long)strftime((char *)a, (size_t)b, (const char *)c, (const struct tm *)d);
   case EOM_LC___wcsxfrm_l: {
     uint32_t *dst = (uint32_t *)a;
@@ -7206,7 +7280,22 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_getentropy: if((unsigned long)b>256){guest_errno=5;return -1;}if(!a&&b){guest_errno=14;return -1;}if(b)arc4random_buf((void *)a,(size_t)b);return 0;
   case EOM_LC_sleep: {struct timespec req={(unsigned int)a,0},rem={0};long rc=hook_nanosleep(&req,&rem);if(rc<0){guest_errno=(int)-rc;return (unsigned long)rem.tv_sec+(rem.tv_nsec!=0);}return 0;}
   case EOM_LC_usleep: {unsigned int us=(unsigned int)a;struct timespec req={us/1000000,(long)(us%1000000)*1000};return result(hook_nanosleep(&req,NULL));}
-  case EOM_LC_gettimeofday: {struct timeval now;if(b){guest_errno=38;return -1;}long rc=hook_gettimeofday(&now,NULL);if(rc<0)return result(rc);if(a){int64_t v[2]={(int64_t)now.tv_sec,(int64_t)now.tv_usec};memcpy((void *)a,v,sizeof(v));}return 0;}
+  case EOM_LC_gettimeofday: {
+    /* Linux accepts a non-NULL tz (filled with zeros by the kernel); many
+     * programs pass a timezone pointer, so never fail on it. */
+    struct timeval now;
+    long rc = hook_gettimeofday(&now, NULL);
+    if (rc < 0) return result(rc);
+    if (a) {
+      int64_t v[2] = {(int64_t)now.tv_sec, (int64_t)now.tv_usec};
+      memcpy((void *)a, v, sizeof(v));
+    }
+    if (b) {
+      int32_t tz[2] = {0, 0};
+      memcpy((void *)b, tz, sizeof(tz));
+    }
+    return 0;
+  }
   case EOM_LC_posix_memalign: {if(!a||(size_t)b<sizeof(void *)||((size_t)b&((size_t)b-1)))return 22;void *p=eom_stub_memalign((size_t)b,(size_t)c);if(!p)return errno==EINVAL?22:12;*(void **)a=p;return 0;}
   case EOM_LC_aligned_alloc: {if(!b&&a<=0){guest_errno=22;return 0;}if(a<=0||((size_t)a&((size_t)a-1))||(size_t)b%(size_t)a){guest_errno=22;return 0;}size_t al=(size_t)a<sizeof(void *)?sizeof(void *):(size_t)a;return alloc_result(eom_stub_memalign(al,(size_t)b),1);}
   case EOM_LC_memalign: {if(a<=0||((size_t)a&((size_t)a-1))){guest_errno=22;return 0;}return alloc_result(eom_stub_memalign((size_t)a<sizeof(void *)?sizeof(void *):(size_t)a,(size_t)b),1);}
@@ -7905,6 +7994,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return (long)(uintptr_t)stpcpy((char *)(uintptr_t)a,
                                   (const char *)(uintptr_t)b);
   case EOM_LC___getpagesize: return getpagesize();
+  /* glibc: __getclktck(), the profiling clock (100 on Linux/arm64). */
+  case EOM_LC___profile_frequency: return sysconf(_SC_CLK_TCK);
   case EOM_LC_sigwait: {
     const uint64_t *set = (const uint64_t *)(uintptr_t)a;
     int *out = (int *)(uintptr_t)b;
@@ -8002,6 +8093,27 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return (long)(uintptr_t)guest_lfind((const void *)(uintptr_t)a, (const void *)(uintptr_t)b,
                                        (size_t *)(uintptr_t)c, (size_t)d,
                                        (int (*)(const void *, const void *))(uintptr_t)e);
+  case EOM_LC_vswprintf: {
+    guest_aarch64_va_list ap;
+    if (!d) { guest_errno = 22; return -1; }
+    memcpy(&ap, (void *)(uintptr_t)d, sizeof(ap));
+    int *wdst = (int *)(uintptr_t)a;
+    size_t wmax = (size_t)b;
+    const int *wfmt = (const int *)(uintptr_t)c;
+    char fmt[256], out[1024];
+    size_t k = 0;
+    while (wfmt && wfmt[k] && k < sizeof(fmt) - 1 && wfmt[k] < 128) {
+      fmt[k] = (char)wfmt[k];
+      k++;
+    }
+    fmt[k] = 0;
+    int produced = guest_vsnprintf_chk(out, sizeof out, 0, sizeof out, fmt, &ap);
+    if (produced < 0) return -1;
+    size_t w = (size_t)produced < wmax - 1 ? (size_t)produced : (wmax ? wmax - 1 : 0);
+    for (size_t j = 0; j < w; j++) wdst[j] = (unsigned char)out[j];
+    if (wmax) wdst[w] = 0;
+    return produced;
+  }
   case EOM_LC_lsearch:
     return (long)(uintptr_t)guest_lsearch((const void *)(uintptr_t)a, (void *)(uintptr_t)b,
                                          (size_t *)(uintptr_t)c, (size_t)d,
@@ -9045,6 +9157,7 @@ eom_libc_fn eom_libc_hook(long nr) {
     case EOM_LC_acosf: case EOM_LC_asinf: case EOM_LC_atanf: case EOM_LC_tanf: case EOM_LC_sinhf: case EOM_LC_coshf: case EOM_LC_tanhf: case EOM_LC_floorf: case EOM_LC_ceilf: case EOM_LC_roundf: case EOM_LC_truncf: case EOM_LC_log10f: case EOM_LC_log2f: case EOM_LC_cbrtf: case EOM_LC_exp2f: case EOM_LC_expm1f: case EOM_LC_log1pf: case EOM_LC_acoshf: case EOM_LC_asinhf: case EOM_LC_atanhf: case EOM_LC_fmodf: case EOM_LC_hypotf: case EOM_LC_copysignf: case EOM_LC_powf: case EOM_LC_sincosf: case EOM_LC_atan2f:
   case EOM_LC_ldexpf:
   case EOM_LC_logf: case EOM_LC_expf: case EOM_LC_sinf: case EOM_LC_cosf: case EOM_LC_sqrtf:
+  case EOM_LC_nanf: case EOM_LC_erff: case EOM_LC_erfcf: case EOM_LC_nearbyintf:
       g_math_float = 1; break;
     default: break;
     }

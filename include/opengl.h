@@ -43,6 +43,9 @@ enum {
   GL_OP_STENCILMASK, GL_OP_COLORMASK, GL_OP_FINISH, GL_OP_READBUFFER,
   GL_OP_PUSHATTRIB, GL_OP_POPATTRIB, GL_OP_MULTMATRIXD, GL_OP_LOADMATRIXD,
   GL_OP_ORTHO,
+  /* Appended: more GL 1.x entry points AssaultCube/Irrlicht import. */
+  GL_OP_SCALEF, GL_OP_COLOR3D, GL_OP_COLOR3UB, GL_OP_COLOR4UBV,
+  GL_OP_GETTEXIMAGE, GL_OP_TEXCOORD2I, GL_OP_TEXENVFV, GL_OP_VERTEX2D,
   /* Universal forwarding: i[0] points to a saved register block
    * (x0-x7, d0-d7, lr, name). The host resolves and calls the entry point.
    * Fixed values to stay clear of the appended per-function ops. */

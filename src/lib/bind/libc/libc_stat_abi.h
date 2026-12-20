@@ -41,4 +41,18 @@ static inline void eom_stat_copy(void *out,const struct linux_stat *in,int intel
   v.ctime=in->ctime;v.ctime_nsec=(int64_t)in->ctime_nsec;
   memcpy(out,&v,sizeof(v));
 }
+/* Inverse of eom_stat_copy: rebuild the canonical layout from whatever
+ * native layout the common stat hooks wrote. */
+static inline void eom_stat_from_native(struct linux_stat *out,const void *in,int intel){
+  if(!intel){memcpy(out,in,sizeof(*out));return;}
+  const eom_stat_x86_64 *v=in;
+  struct linux_stat l={0};
+  l.st_dev=v->dev;l.st_ino=v->ino;l.st_nlink=v->nlink;
+  l.st_mode=v->mode;l.st_uid=v->uid;l.st_gid=v->gid;l.st_rdev=v->rdev;
+  l.st_size=v->size;l.st_blksize=v->blksize;l.st_blocks=v->blocks;
+  l.atime=v->atime;l.atime_nsec=(uint64_t)v->atime_nsec;
+  l.mtime=v->mtime;l.mtime_nsec=(uint64_t)v->mtime_nsec;
+  l.ctime=v->ctime;l.ctime_nsec=(uint64_t)v->ctime_nsec;
+  *out=l;
+}
 #endif

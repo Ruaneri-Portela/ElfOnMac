@@ -71,6 +71,14 @@ typedef struct VkXlibSurfaceCreateInfoKHR {
   unsigned long window;
 } VkXlibSurfaceCreateInfoKHR;
 
+typedef struct VkXcbSurfaceCreateInfoKHR {
+  VkStructureType sType;
+  const void *pNext;
+  VkFlags flags;
+  void *connection;
+  uint32_t window;
+} VkXcbSurfaceCreateInfoKHR;
+
 typedef struct VkExtent2D {
   uint32_t width;
   uint32_t height;
@@ -185,6 +193,8 @@ typedef void VkAllocationCallbacks;
 #define VK_HEADLESS_SURFACE_EXTENSION_NAME "VK_EXT_headless_surface"
 #define VK_EXT_METAL_SURFACE_EXTENSION_NAME "VK_EXT_metal_surface"
 #define VK_KHR_XLIB_SURFACE_EXTENSION_NAME "VK_KHR_xlib_surface"
+#define VK_KHR_XCB_SURFACE_EXTENSION_NAME "VK_KHR_xcb_surface"
+#define VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR 1000005000
 #define VK_KHR_SWAPCHAIN_EXTENSION_NAME "VK_KHR_swapchain"
 #define VK_SHARING_MODE_EXCLUSIVE 0
 #define VK_PRESENT_MODE_FIFO_KHR 2
@@ -220,6 +230,11 @@ VkResult vkCreateMetalSurfaceEXT(VkInstance instance,
                                  const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
 VkResult vkCreateXlibSurfaceKHR(VkInstance instance, const VkXlibSurfaceCreateInfoKHR *create_info,
                                 const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
+VkResult vkCreateXcbSurfaceKHR(VkInstance instance, const VkXcbSurfaceCreateInfoKHR *create_info,
+                              const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
+VkBool32 vkGetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice device,
+                                                       uint32_t queue_family, void *connection,
+                                                       uint32_t visual);
 void vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
                          const VkAllocationCallbacks *allocator);
 void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice device, uint32_t *count,

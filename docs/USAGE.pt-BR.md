@@ -7,40 +7,28 @@
 O launcher exige macOS com ferramentas de linha de comando do Xcode, CMake 3.16+, headers/biblioteca X11 reais e o framework OpenGL. Instale `libx11` e `xorgproto` pelo Homebrew (ou pacotes equivalentes do MacPorts); no Intel, também Capstone. Python 3 é necessário para supervisão e integração. O XQuartz exibe os convidados experimentais X11/GL. Use Zig e ferramentas de cross-compilação Linux para fixtures opcionais.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel 4
+cmake --preset arm64 && cmake --build --preset arm64   # build/     (nativo)
+cmake --preset x64   && cmake --build --preset x64     # build-x64/ (x86_64)
 ```
 
-Use `-DCMAKE_OSX_ARCHITECTURES=arm64` ou `x86_64` para uma compilação de ISA única. Para criar um bundle universal, compile os dois slices com dependências X11 e Capstone correspondentes à arquitetura e combine-os:
+O `CMakePresets.json` padroniza os dois builds locais (`cmake --preset` exige CMake 3.19+); `cmake -S . -B <dir>` continua funcionando. Outros switches do CMake: `-DEOM_ENABLE_HVF=OFF` (desativa o runner HVF experimental), `-DEOM_PORTABLE_TESTS_ONLY=ON` (só regressões de host) e `-DEOM_TEST_SANITIZERS=ON` (ASan/UBSan nos testes portáveis).
 
-Outros switches do CMake: `-DEOM_ENABLE_HVF=OFF` (desativa o runner HVF
-experimental), `-DEOM_PORTABLE_TESTS_ONLY=ON` (só regressões de host) e
-`-DEOM_TEST_SANITIZERS=ON` (ASan/UBSan nos testes portáveis).
+Para montar o app universal em `dist/ElfOnDarwin.app`, compile os dois presets e combine-os:
 
 ```sh
-EOM_ARM64_PREFIX="$(brew --prefix)" \
-EOM_X86_64_PREFIX="/caminho/para/dependencias-x86_64" \
-  scripts/universal-bundle.sh
+scripts/universal-bundle.sh
 ```
 
-O script executa builds CMake separados, combina o executável e cada dylib empacotada com `lipo` e falha se os conjuntos de dependências divergirem. O prefixo x86_64 deve conter versões x86_64 das dependências necessárias; compilar no Apple Silicon não cria esses slices automaticamente.
+O script lê `build/` (arm64) e `build-x64/` (x86_64) por padrão - sobrescreva com `EOM_ARM64_BUILD_DIR`/`EOM_X86_64_BUILD_DIR` - combina o launcher e cada dylib empacotada com `lipo`, reescreve os install names para `@loader_path` e assina (ad-hoc) com os entitlements do launcher. Uma dylib necessária às duas fatias vira universal; uma usada por uma única fatia (o Capstone aqui é arm64-only) permanece thin, o que é válido dentro de um app universal. Fatias ausentes são procuradas em `EOM_UNIVERSAL_LIB_DIRS` (padrão `/opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib`).
 
-Se as arquiteturas forem compiladas em Macs separados, copie os dois diretórios de build completos para um dos Macs e combine os slices pré-compilados:
-
-```sh
-EOM_ARM64_BUILD_DIR="$PWD/build-arm64" \
-EOM_X86_64_BUILD_DIR="$PWD/build-x86_64" \
-  scripts/universal-bundle.sh
-```
-
-Cada diretório precisa conter `ElfOnMac` e suas dependências `lib/*.dylib`. O script verifica a arquitetura de cada slice antes de combiná-los. Valide o bundle resultante nos dois hosts antes de distribuir. O build rejeita o stub X11 incompleto do Tk.framework.
+Cada diretório de build precisa conter `ElfOnMac`; as dependências `lib/*.dylib` vêm dos diretórios de build ou dos diretórios de fallback. Valide o bundle nos dois hosts antes de distribuir. O build rejeita o stub X11 incompleto do Tk.framework.
 
 O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxiliar legado de empacotamento Intel/MacPorts; inspecione as dependências das dylibs com `otool -L` antes de distribuir.
 
 ## Interface de execução
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi]
+ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi] [--sensors]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -55,6 +43,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--v
 | `--pulseaudio` | Verifica o servidor PulseAudio (socket Unix de `PULSE_SERVER`, `PULSE_RUNTIME_PATH` ou `XDG_RUNTIME_DIR`) com `PULSE_COOKIE`, mascara o socket em `/dev/pulseaudio/native` com cookie e configuração do cliente e os encaminha; aborta antes do convidado se o servidor não responder |
 | `--gpu` (alias `--gl`) | Monta os shims gráficos em `/run/eom/gl`, ativa o OpenGL na GPU do host e expõe Vulkan/MoltenVK quando presente. Usa `ELFONMAC_LIB_PATH`, `gl-shim` ao lado do launcher ou `/tmp/elfonmac_lib` |
 | `--vaapi` | Monta os shims em `/run/eom/vaapi` e configura o libva para carregar o driver VideoToolbox. Usa `vaapi-shim` ao lado do launcher ou `ELFONMAC_VAAPI_LIB_PATH` |
+| `--sensors` | Expõe sensores do host no `/sys` do convidado: a bateria em `/sys/class/power_supply` e temperaturas/ventoinhas do AppleSMC em `/sys/class/hwmon/hwmon0` (`applesmc`). Desligado por padrão; sem ele nenhuma das árvores é gerada |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
 | `--backend native\|hvf` | Seleciona a engine de execução (padrão `native`). `hvf` é o runner experimental ARM64 sobre Hypervisor.framework, disponível em builds Apple Silicon com `EOM_ENABLE_HVF` (ligado por padrão); aceita apenas `--root`/`--chroot` e rejeita outras opções do loader |

@@ -37,6 +37,7 @@ enum {
   TEXPARAMETERIV,BLENDFUNC,DEPTHFUNC,DEPTHMASK,CULLFACE,STENCILFUNC,
   STENCILOP,STENCILMASK,COLORMASK,FINISH,READBUFFER,PUSHATTRIB,POPATTRIB,
   MULTMATRIXD,LOADMATRIXD,ORTHO,
+  SCALEF,COLOR3D,COLOR3UB,COLOR4UBV,GETTEXIMAGE,TEXCOORD2I,TEXENVFV,VERTEX2D,
   GENERIC=250,GENERIC_STUB,CREATE_CONTEXT,EGL_MAKECURRENT,EGL_SWAP,GLX_CURRENT,GLX_BIND
 };
 typedef union { double d; u64 u; } du_t;
@@ -68,6 +69,19 @@ void glFrustum(GLdouble l,GLdouble r,GLdouble b,GLdouble t,GLdouble n,GLdouble f
 void glOrtho(GLdouble l,GLdouble r,GLdouble b,GLdouble t,GLdouble n,GLdouble f){
   gl_call(ORTHO,DB(l),DB(r),DB(b),DB(t),DB(n),DB(f));
 }
+void glScalef(GLfloat x,GLfloat y,GLfloat z){ gl_call(SCALEF,DB(x),DB(y),DB(z),0,0,0); }
+void glColor3d(GLdouble r,GLdouble g,GLdouble b){ gl_call(COLOR3D,DB(r),DB(g),DB(b),0,0,0); }
+void glColor3ub(GLubyte r,GLubyte g,GLubyte b){
+  gl_call(COLOR3UB,(u64)((u32)r|((u32)g<<8)|((u32)b<<16)),0,0,0,0,0);
+}
+void glColor4ubv(const GLubyte *v){ gl_call(COLOR4UBV,(u64)v,0,0,0,0,0); }
+void glGetTexImage(GLenum t,GLint l,GLenum f,GLenum ty,void *p){
+  s64 a[5]={(s64)t,(s64)l,(s64)f,(s64)ty,(s64)(u64)p};
+  gl_call(GETTEXIMAGE,(u64)a,0,0,0,0,0);
+}
+void glTexCoord2i(GLint s,GLint t){ gl_call(TEXCOORD2I,(u64)s,(u64)t,0,0,0,0); }
+void glTexEnvfv(GLenum t,GLenum p,const GLfloat *v){ gl_call(TEXENVFV,(u64)t,(u64)p,(u64)v,0,0,0); }
+void glVertex2d(GLdouble x,GLdouble y){ gl_call(VERTEX2D,DB(x),DB(y),0,0,0,0); }
 void glBegin(GLenum m){ gl_call(BEGIN,(u64)m,0,0,0,0,0); }
 void glEnd(void){ gl_call(END,0,0,0,0,0,0); }
 void glVertex3f(GLfloat x,GLfloat y,GLfloat z){ gl_call(VERTEX,DB(x),DB(y),DB(z),0,0,0); }
@@ -237,6 +251,17 @@ static x_match_visual_t load_x_match_visual(void) {
   }
   return x_match_visual;
 }
+typedef void *(*x_open_display_t)(const char *);
+static x_open_display_t x_open_display;
+static x_open_display_t load_x_open_display(void) {
+  if (!x_open_display) {
+    if (!x11_handle)
+      x11_handle = dlopen("libX11.so.6", 1);
+    if (x11_handle)
+      x_open_display = (x_open_display_t)dlsym(x11_handle, "XOpenDisplay");
+  }
+  return x_open_display;
+}
 extern char *getenv(const char *);
 static void glx_trace(const char *fn, long a, long b) {
   if (!getenv("EOM_GLX_TRACE"))
@@ -288,7 +313,6 @@ GLXContext glXCreateContext(void *d,void *v,GLXContext sh,int dir){
    * Irrlicht/GL3 apps created through this entry point need the core
    * context to see a >= 3.2 version string. */
   int ok = (int)gl_call(CREATE_CONTEXT,0,0,0,0,0,0);
-  dprintf(2, "[GLX-DBG] glXCreateContext core_create=%d\n", ok);
   if (!ok)
     return (GLXContext)1;
   return EOM_CORE_CONTEXT;
@@ -321,7 +345,6 @@ int glXMakeCurrent(void *d,Window w,GLXContext c){
   u32 op = c == EOM_CORE_CONTEXT ? EGL_MAKECURRENT : MAKECURRENT;
   int r1 = (int)gl_call(op, (u64)w, 0, 0, 0, 0, 0);
   int r2 = r1 ? (int)gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0) : 0;
-  dprintf(2, "[GLX-DBG] MakeCurrent c=%p op=%u r1=%d r2=%d\n", (void*)c, op, r1, r2);
   return r1 && r2;
 }
 Window glXCreateWindow(void *display, GLXFBConfig config, Window window, const int *attributes) {
@@ -338,6 +361,34 @@ int glXMakeContextCurrent(void *display, Window draw, Window read, GLXContext co
 }
 void *glXGetCurrentDisplay(void){return (void *)gl_call(GLX_CURRENT, 0, 0, 0, 0, 0, 0);}
 int glXSwapBuffers(void *d,Window w){(void)d;(void)w;return (int)gl_call(SWAPBUFFERS,0,0,0,0,0,0);}
+/* GLX sync entry points: ANGLE's GLX display resolves them with dlsym and
+ * fails eglInitialize when they are missing. X calls in this shim are
+ * synchronous, so glXWaitX has nothing to wait for; glXWaitGL maps to FINISH. */
+void glXWaitX(void){}
+void glXWaitGL(void){ gl_call(FINISH,0,0,0,0,0,0); }
+/* Offscreen and swap-counter GLX entry points: ANGLE resolves every one of
+ * them during display initialization. The shim has no pbuffer/pixmap surfaces
+ * nor swap counters, so creation returns a distinct synthetic id and the sync
+ * queries fail cleanly. */
+unsigned long glXCreatePbuffer(void *d,GLXFBConfig c,const int *a){
+  (void)d;(void)c;(void)a;return 0xe0a0001UL;
+}
+void glXDestroyPbuffer(void *d,unsigned long p){(void)d;(void)p;}
+unsigned long glXCreatePixmap(void *d,GLXFBConfig c,unsigned long pix,const int *a){
+  (void)d;(void)c;(void)a;return pix ? pix : 0xe0a0002UL;
+}
+void glXDestroyPixmap(void *d,unsigned long p){(void)d;(void)p;}
+void glXBindTexImageEXT(void *d,GLXDrawable w,int b,const int *a){
+  (void)d;(void)w;(void)b;(void)a;
+}
+void glXReleaseTexImageEXT(void *d,GLXDrawable w,int b){(void)d;(void)w;(void)b;}
+int glXGetMscRateOML(void *d,GLXDrawable w,int *num,int *den){
+  (void)d;(void)w;if(num)*num=0;if(den)*den=0;return 0;
+}
+int glXGetSyncValuesOML(void *d,GLXDrawable w,long long *ust,long long *msc,long long *sbc){
+  (void)d;(void)w;if(ust)*ust=0;if(msc)*msc=0;if(sbc)*sbc=0;return 0;
+}
+char *glXGetScreenDriver(void *d,int scr){(void)d;(void)scr;return (char *)"swrast";}
 const char *glXQueryExtensionsString(void *d,int s){
   (void)d;(void)s;
   return "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile";
@@ -408,13 +459,22 @@ static const struct { const char *name; void *fn; } gl_procs[] = {
   EOM_GL_PROC(glColorMask), EOM_GL_PROC(glFinish), EOM_GL_PROC(glReadBuffer),
   EOM_GL_PROC(glPushAttrib), EOM_GL_PROC(glPopAttrib), EOM_GL_PROC(glMultMatrixd),
   EOM_GL_PROC(glLoadMatrixd), EOM_GL_PROC(glOrtho),
+  EOM_GL_PROC(glScalef), EOM_GL_PROC(glColor3d), EOM_GL_PROC(glColor3ub),
+  EOM_GL_PROC(glColor4ubv), EOM_GL_PROC(glGetTexImage), EOM_GL_PROC(glTexCoord2i),
+  EOM_GL_PROC(glTexEnvfv), EOM_GL_PROC(glVertex2d),
 };
 /* SDL/Irrlicht query even the GLX entry points through glXGetProcAddress. */
 static const struct { const char *name; void *fn; } glx_procs[] = {
   EOM_GL_PROC(glXChooseVisual), EOM_GL_PROC(glXCreateContext),
   EOM_GL_PROC(glXDestroyContext), EOM_GL_PROC(glXMakeCurrent),
   EOM_GL_PROC(glXCreateWindow), EOM_GL_PROC(glXDestroyWindow), EOM_GL_PROC(glXMakeContextCurrent),
-  EOM_GL_PROC(glXSwapBuffers), EOM_GL_PROC(glXQueryExtensionsString),
+  EOM_GL_PROC(glXSwapBuffers), EOM_GL_PROC(glXWaitX), EOM_GL_PROC(glXWaitGL),
+  EOM_GL_PROC(glXCreatePbuffer), EOM_GL_PROC(glXDestroyPbuffer),
+  EOM_GL_PROC(glXCreatePixmap), EOM_GL_PROC(glXDestroyPixmap),
+  EOM_GL_PROC(glXBindTexImageEXT), EOM_GL_PROC(glXReleaseTexImageEXT),
+  EOM_GL_PROC(glXGetMscRateOML), EOM_GL_PROC(glXGetSyncValuesOML),
+  EOM_GL_PROC(glXGetScreenDriver),
+  EOM_GL_PROC(glXQueryExtensionsString),
   EOM_GL_PROC(glXQueryDrawable), EOM_GL_PROC(glXQueryExtension),
   EOM_GL_PROC(glXGetCurrentContext), EOM_GL_PROC(glXGetCurrentDrawable),
   EOM_GL_PROC(glXGetCurrentReadDrawable), EOM_GL_PROC(glXQueryContext),
@@ -478,6 +538,74 @@ static void *generic_stub(const char *name) {
   return (void *)(unsigned long)gl_call(
       GENERIC_STUB, (u64)(unsigned long)name,
       (u64)(unsigned long)eom_gl_trampoline, 0, 0, 0, 0);
+}
+#elif defined(__x86_64__)
+/* Mach-O prefixes C symbols with an underscore; the raw asm reference does
+ * not go through the C name mangling. */
+#if defined(__APPLE__)
+#define EOM_GL_SLOW_SYM "_eom_gl_slow"
+#else
+#define EOM_GL_SLOW_SYM "eom_gl_slow"
+#endif
+__attribute__((used, noinline)) void eom_gl_slow(u64 *blk) {
+  mod_sys6(0x1000 + GENERIC, (s64)(u64)blk, 0, 0, 0, 0, 0);
+}
+
+/* Same block layout as the AArch64 trampoline: [0..7] integer args,
+ * [8..15] SSE args, [17] entry-point name, [18..25] stack args. */
+__attribute__((naked)) void eom_gl_trampoline(void) {
+  __asm__ volatile(
+      "sub $216, %rsp\n"
+      "mov %rdi, 0(%rsp)\n"
+      "mov %rsi, 8(%rsp)\n"
+      "mov %rdx, 16(%rsp)\n"
+      "mov %rcx, 24(%rsp)\n"
+      "mov %r8, 32(%rsp)\n"
+      "mov %r9, 40(%rsp)\n"
+      "movsd %xmm0, 64(%rsp)\n"
+      "movsd %xmm1, 72(%rsp)\n"
+      "movsd %xmm2, 80(%rsp)\n"
+      "movsd %xmm3, 88(%rsp)\n"
+      "movsd %xmm4, 96(%rsp)\n"
+      "movsd %xmm5, 104(%rsp)\n"
+      "movsd %xmm6, 112(%rsp)\n"
+      "movsd %xmm7, 120(%rsp)\n"
+      "mov %r10, 136(%rsp)\n"
+      /* Stack arguments (arg 7+) start above the return address. */
+      "mov 224(%rsp), %rax\n"
+      "mov %rax, 144(%rsp)\n"
+      "mov 232(%rsp), %rax\n"
+      "mov %rax, 152(%rsp)\n"
+      "mov 240(%rsp), %rax\n"
+      "mov %rax, 160(%rsp)\n"
+      "mov 248(%rsp), %rax\n"
+      "mov %rax, 168(%rsp)\n"
+      "mov 256(%rsp), %rax\n"
+      "mov %rax, 176(%rsp)\n"
+      "mov 264(%rsp), %rax\n"
+      "mov %rax, 184(%rsp)\n"
+      "mov 272(%rsp), %rax\n"
+      "mov %rax, 192(%rsp)\n"
+      "mov 280(%rsp), %rax\n"
+      "mov %rax, 200(%rsp)\n"
+      "mov %rsp, %rdi\n"
+      "call " EOM_GL_SLOW_SYM "\n"
+      "mov 0(%rsp), %rax\n"
+      "movsd 64(%rsp), %xmm0\n"
+      "add $216, %rsp\n"
+      "ret\n");
+}
+
+static void *generic_stub(const char *name) {
+#if defined(EOM_GL_SHIM_HOST_TEST)
+  /* Host ABI test: no guest syscall transport exists on macOS. */
+  (void)name;
+  return 0;
+#else
+  return (void *)(unsigned long)gl_call(
+      GENERIC_STUB, (u64)(unsigned long)name,
+      (u64)(unsigned long)eom_gl_trampoline, 0, 0, 0, 0);
+#endif
 }
 #else
 static void *generic_stub(const char *name) { (void)name; return 0; }
@@ -700,15 +828,15 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint attr, EGLint *v)
    * asks for its visual ID with that value; answer both the same way. */
   case 0x302e:
   case 0x302f: {                   /* EGL_NATIVE_VISUAL_ID */
-    /* Weak: libEGL may be loaded before libX11 (Qt does this), so a hard
-     * relocation to XOpenDisplay would fail at load time. */
-    extern void *XOpenDisplay(const char *) __attribute__((weak));
+    /* Resolved at runtime: libEGL may be loaded before libX11 (Qt does
+     * this), so a hard relocation to XOpenDisplay would fail at load time. */
     static void *own_display;
     XVisualInfo vi;
     void *dpy = g_egl_xdisplay;
     if (!dpy) {
-      if (!own_display && XOpenDisplay)
-        own_display = XOpenDisplay(0);
+      x_open_display_t open_display = load_x_open_display();
+      if (!own_display && open_display)
+        own_display = open_display(0);
       dpy = own_display;
     }
     *v = 0x22;

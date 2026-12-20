@@ -739,8 +739,19 @@ _run_linux_entry:
     ldp x16, x17, [sp, #128]
     ldp x18, x30, [sp, #144]
     add sp, sp, #160
+    /* Top-level return: the guest's outermost frame must not return into
+     * host code (the lr of the bl above is the next function's entry, which
+     * used to self-loop). Point it at a BRK marker that the trap handler
+     * turns into a clean exit with x0 as the status. */
+    adrp x30, _eom_guest_return_trap@PAGE
+    add x30, x30, _eom_guest_return_trap@PAGEOFF
     mov x0, #0
     br x25
+
+/* Landing pad for a return from the guest's outermost frame. */
+.global _eom_guest_return_trap
+_eom_guest_return_trap:
+    brk #0xDFFF
 
 /* ============================================================================
  * Retomada de contexto do convidado sem __sigreturn do Darwin

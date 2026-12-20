@@ -61,6 +61,7 @@ void lfs_ifaddrs_warm(void) { (void)lfs_ifaddrs(); }
 #include <mach/mach_init.h>
 #include <mach/host_info.h>
 #include <mach/vm_statistics.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/ps/IOPSKeys.h>
 
@@ -956,6 +957,295 @@ static void proc_limits_string(char *out, size_t cap) {
                          "Max realtime timeout", "unlimited", "unlimited", "us");
 }
 
+/* ---- AppleSMC: temperatures and fans (--sensors) ----------------------
+ * Read-only SMC protocol, same structure as ../gtop/apple/smc.cpp (itself
+ * adapted from btop and macpow). Values are cached briefly: a full key
+ * scan is hundreds of IOKit calls and every hwmon file open would redo it. */
+typedef struct {
+  uint32_t data_size;
+  uint32_t data_type;
+  uint8_t data_attributes;
+} smc_key_info_t;
+
+typedef struct {
+  uint32_t key;
+  struct { uint8_t major, minor, build, reserved; uint16_t release; } vers;
+  struct { uint16_t version, length; uint32_t cpu_limit, gpu_limit, mem_limit; } p_limit;
+  smc_key_info_t key_info;
+  uint8_t result, status, data8;
+  uint32_t data32;
+  uint8_t bytes[32];
+} smc_key_data_t;
+
+_Static_assert(sizeof(smc_key_data_t) == 80, "SMC request layout is part of the ABI");
+
+enum { SMC_CPU, SMC_GPU, SMC_ANE, SMC_SOC, SMC_CATEGORIES };
+static const char *const smc_category_label[SMC_CATEGORIES] = {"CPU", "GPU", "ANE", "SoC"};
+
+typedef struct {
+  int valid;
+  uint64_t stamp_ms;
+  int temp_ok[SMC_CATEGORIES];
+  double temp[SMC_CATEGORIES];
+  int fans;
+  double fan[8];
+} smc_snapshot_t;
+
+static smc_snapshot_t g_smc;
+static io_connect_t g_smc_conn;
+static int g_smc_state; /* 0 untried, 1 ready, -1 unavailable */
+
+static uint64_t smc_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static io_connect_t smc_connection(void) {
+  if (g_smc_state)
+    return g_smc_state > 0 ? g_smc_conn : 0;
+  g_smc_state = -1;
+  io_service_t service =
+      IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+  if (service) {
+    io_connect_t conn = 0;
+    if (IOServiceOpen(service, mach_task_self(), 0, &conn) == KERN_SUCCESS) {
+      g_smc_conn = conn;
+      g_smc_state = 1;
+    }
+    IOObjectRelease(service);
+  }
+  return g_smc_state > 0 ? g_smc_conn : 0;
+}
+
+static uint32_t smc_fourcc(const char *text) {
+  return ((uint32_t)(uint8_t)text[0] << 24) | ((uint32_t)(uint8_t)text[1] << 16) |
+         ((uint32_t)(uint8_t)text[2] << 8) | (uint32_t)(uint8_t)text[3];
+}
+
+static int smc_read_key(io_connect_t conn, uint32_t key, smc_key_info_t *info,
+                        uint8_t *bytes) {
+  smc_key_data_t in, out;
+  size_t out_size = sizeof(out);
+  memset(&in, 0, sizeof(in));
+  memset(&out, 0, sizeof(out));
+  in.key = key;
+  in.data8 = 9; /* kCmdReadKeyInfo */
+  if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &out_size) != KERN_SUCCESS)
+    return 0;
+  *info = out.key_info;
+  if (!info->data_size)
+    return 0;
+  memset(&in, 0, sizeof(in));
+  memset(&out, 0, sizeof(out));
+  in.key = key;
+  in.data8 = 5; /* kCmdReadBytes */
+  in.key_info = *info;
+  out_size = sizeof(out);
+  if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &out_size) != KERN_SUCCESS)
+    return 0;
+  if (bytes)
+    memcpy(bytes, out.bytes, sizeof(out.bytes));
+  return 1;
+}
+
+static int smc_decode(uint32_t type, const uint8_t *bytes, uint32_t size,
+                      double *value) {
+  if (type == smc_fourcc("flt ") && size >= 4) {
+    float f;
+    memcpy(&f, bytes, sizeof(f));
+    *value = f;
+    return 1;
+  }
+  if (type == smc_fourcc("ioft") && size >= 8) {
+    uint64_t raw;
+    memcpy(&raw, bytes, sizeof(raw));
+    *value = (double)raw / 65536.0;
+    return 1;
+  }
+  if (type == smc_fourcc("sp78") && size >= 2) {
+    int16_t raw = (int16_t)((bytes[0] << 8) | bytes[1]);
+    *value = raw / 256.0;
+    return 1;
+  }
+  if (type == smc_fourcc("fpe2") && size >= 2) {
+    uint16_t raw = (uint16_t)((bytes[0] << 8) | bytes[1]);
+    *value = raw / 4.0;
+    return 1;
+  }
+  return 0;
+}
+
+/* One SMC pass: average plausible readings per category, then the fans. */
+static void smc_refresh(void) {
+  uint64_t now = smc_now_ms();
+  if (g_smc.valid && now - g_smc.stamp_ms < 1000)
+    return;
+  memset(&g_smc, 0, sizeof(g_smc));
+  g_smc.valid = 1;
+  g_smc.stamp_ms = now;
+  io_connect_t conn = smc_connection();
+  if (!conn)
+    return;
+  smc_key_info_t info;
+  uint8_t bytes[32];
+  if (!smc_read_key(conn, smc_fourcc("#KEY"), &info, bytes))
+    return;
+  uint32_t count = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+                   ((uint32_t)bytes[2] << 8) | bytes[3];
+  if (count > 32768)
+    count = 32768;
+  double sum[SMC_CATEGORIES] = {0};
+  int seen[SMC_CATEGORIES] = {0};
+  double all_sum = 0;
+  int all_seen = 0;
+  for (uint32_t index = 0; index < count; index++) {
+    smc_key_data_t in, out;
+    size_t out_size = sizeof(out);
+    memset(&in, 0, sizeof(in));
+    memset(&out, 0, sizeof(out));
+    in.data8 = 8; /* kCmdReadIndex */
+    in.data32 = index;
+    if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &out_size) != KERN_SUCCESS)
+      continue;
+    if (!out.key)
+      continue;
+    char name[5] = {(char)(out.key >> 24), (char)(out.key >> 16),
+                   (char)(out.key >> 8), (char)out.key, 0};
+    if (name[0] != 'T')
+      continue;
+    smc_key_info_t sensor;
+    if (!smc_read_key(conn, out.key, &sensor, bytes))
+      continue;
+    double value;
+    if (!smc_decode(sensor.data_type, bytes, sensor.data_size, &value))
+      continue;
+    /* A powered SoC stays between 10 and 125 C; anything else is a sensor
+     * that does not exist on this model. */
+    if (value < 10.0 || value > 125.0)
+      continue;
+    int category = name[1] == 'g' ? SMC_GPU
+                 : name[1] == 'a' ? SMC_ANE
+                 : (name[1] == 'p' || name[1] == 'e') ? SMC_CPU
+                 : SMC_SOC;
+    sum[category] += value;
+    seen[category]++;
+    all_sum += value;
+    all_seen++;
+  }
+  sum[SMC_SOC] = all_sum; /* SoC is the average of every sensor, like gtop */
+  seen[SMC_SOC] = all_seen;
+  for (int c = 0; c < SMC_CATEGORIES; c++) {
+    if (!seen[c])
+      continue;
+    g_smc.temp_ok[c] = 1;
+    g_smc.temp[c] = sum[c] / seen[c];
+  }
+  if (smc_read_key(conn, smc_fourcc("FNum"), &info, bytes) && info.data_size) {
+    int fans = bytes[0] > 8 ? 8 : bytes[0];
+    for (int f = 0; f < fans; f++) {
+      char key[5] = {'F', (char)('0' + f), 'A', 'c', 0};
+      smc_key_info_t fan;
+      uint8_t fan_bytes[32];
+      if (!smc_read_key(conn, smc_fourcc(key), &fan, fan_bytes))
+        continue;
+      double rpm;
+      if (!smc_decode(fan.data_type, fan_bytes, fan.data_size, &rpm))
+        continue;
+      if (rpm < 0 || rpm > 20000)
+        continue;
+      g_smc.fan[g_smc.fans++] = rpm;
+    }
+  }
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[SMC] refresh cpu=%.1f gpu=%.1f ane=%.1f soc=%.1f fans=%d\n",
+            g_smc.temp[SMC_CPU], g_smc.temp[SMC_GPU], g_smc.temp[SMC_ANE],
+            g_smc.temp[SMC_SOC], g_smc.fans);
+}
+
+/* Temperature category for a 1-based hwmon temp index (invalid ones are
+ * skipped, so the listing and the files always agree). */
+static int smc_temp_category(int index) {
+  int k = 0;
+  for (int c = 0; c < SMC_CATEGORIES; c++)
+    if (g_smc.temp_ok[c] && ++k == index)
+      return c;
+  return -1;
+}
+
+static int smc_has_entries(void) {
+  smc_refresh();
+  for (int c = 0; c < SMC_CATEGORIES; c++)
+    if (g_smc.temp_ok[c])
+      return 1;
+  return g_smc.fans > 0;
+}
+
+/* Generates /sys/class/hwmon[/hwmon0[/...]]. Returns 0 when handled. */
+static int smc_hwmon_value(const char *p, char **out, size_t *len, int *is_dir) {
+  if (!strcmp(p, "/sys/class/hwmon")) {
+    *is_dir = 1;
+    *out = strdup(smc_has_entries() ? "hwmon0\n" : "");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/class/hwmon/hwmon0")) {
+    if (!smc_has_entries())
+      return -1;
+    char list[512];
+    size_t n = (size_t)snprintf(list, sizeof(list), "name\n");
+    int index = 0;
+    for (int c = 0; c < SMC_CATEGORIES; c++) {
+      if (!g_smc.temp_ok[c])
+        continue;
+      index++;
+      n += (size_t)snprintf(list + n, sizeof(list) - n,
+                            "temp%d_label\ntemp%d_input\n", index, index);
+    }
+    for (int f = 1; f <= g_smc.fans; f++)
+      n += (size_t)snprintf(list + n, sizeof(list) - n, "fan%d_input\n", f);
+    *is_dir = 1;
+    *out = strdup(list);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strncmp(p, "/sys/class/hwmon/hwmon0/", 24)) {
+    smc_refresh();
+    const char *attr = p + 24;
+    if (!strcmp(attr, "name")) {
+      *out = strdup("applesmc\n");
+      *len = strlen(*out);
+      return 0;
+    }
+    int index = 0;
+    char kind[16];
+    if (sscanf(attr, "temp%d_%15s", &index, kind) == 2) {
+      int category = smc_temp_category(index);
+      if (category < 0)
+        return -1;
+      if (!strcmp(kind, "label"))
+        *out = xasprintf("%s\n", smc_category_label[category]);
+      else if (!strcmp(kind, "input"))
+        *out = xasprintf("%.0f\n", g_smc.temp[category] * 1000.0);
+      else
+        return -1;
+      *len = strlen(*out);
+      return 0;
+    }
+    int consumed = 0;
+    if (sscanf(attr, "fan%d_input%n", &index, &consumed) == 1 &&
+        attr[consumed] == '\0' && index >= 1 && index <= g_smc.fans) {
+      *out = xasprintf("%.0f\n", g_smc.fan[index - 1]);
+      *len = strlen(*out);
+      return 0;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+static int sensors_enabled(void) { return getenv("EOM_SENSORS") != NULL; }
+
 static char *power_supply_value(const char *entry, int *is_dir) {
   CFTypeRef info = IOPSCopyPowerSourcesInfo();
   if (!info)
@@ -1036,7 +1326,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   uint64_t mem = sysctl_u64("hw.memsize", 512ULL * 1024 * 1024);
 
   const char power_supply[] = "/sys/class/power_supply";
-  if (!strncmp(p, power_supply, sizeof(power_supply) - 1) &&
+  if (sensors_enabled() &&
+      !strncmp(p, power_supply, sizeof(power_supply) - 1) &&
       (!p[sizeof(power_supply) - 1] || p[sizeof(power_supply) - 1] == '/')) {
     *out = power_supply_value(p + sizeof(power_supply) - 1, is_dir);
     if (!*out)
@@ -1044,6 +1335,10 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     *len = strlen(*out);
     return 0;
   }
+
+  if (sensors_enabled() && !strncmp(p, "/sys/class/hwmon", 16) &&
+      (!p[16] || p[16] == '/') && smc_hwmon_value(p, out, len, is_dir) == 0)
+    return 0;
 
   if (!strcmp(p, "/proc") || !strcmp(p, "/proc/self") ||
       !strcmp(p, "/sys") || !strcmp(p, "/sys/bus") ||
@@ -1912,6 +2207,17 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             *len = strlen(*out);
             return 0;
           }
+          /* A task directory exists only while its thread does: the sandbox
+           * stops a thread and waits for /proc/self/task/<tid> to vanish. */
+          extern int eom_guest_tid_to_pthread(int tid, pthread_t *out);
+          pthread_t thread;
+          int tid = atoi(sub);
+          int registered = tid != pid && eom_guest_tid_to_pthread(tid, &thread) == 0;
+          if (getenv("LFS_DEBUG"))
+            fprintf(stderr, "[LFS] task pid=%d tid=%d known=%d host=%d\n", pid, tid,
+                    tid == pid || registered, (int)getpid());
+          if (tid <= 0 || (tid != pid && !registered))
+            return -1;
           /* /proc/<pid>/task/<tid>/stat | status */
           const char *file = strrchr(sub, '/');
           file = file ? file + 1 : sub;
@@ -2145,6 +2451,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       !strcmp(p, "/sys/devices/system") || !strcmp(p, "/sys/class") ||
       !strcmp(p, "/sys/dev")) {
     *is_dir = 1;
+    char class_names[96];
     const char *names = !strcmp(p, "/sys/kernel")
                             ? "ostype\nosrelease\nhostname\nmm\n"
                             : !strcmp(p, "/sys/devices")
@@ -2152,7 +2459,11 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                                   : !strcmp(p, "/sys/devices/system")
                                         ? "cpu\n"
                                         : !strcmp(p, "/sys/class")
-                                              ? "block\nnet\npower_supply\n"
+                                              ? (snprintf(class_names, sizeof(class_names),
+                                                          "block\nnet\ndrm\n%s%s",
+                                                          sensors_enabled() ? "power_supply\n" : "",
+                                                          sensors_enabled() ? "hwmon\n" : ""),
+                                                 class_names)
                                               : !strcmp(p, "/sys/dev")
                                                     ? "block\nchar\n"
                                                     : "";
@@ -2232,6 +2543,33 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     char hn[256] = {0};
     gethostname(hn, sizeof(hn) - 1);
     *out = xasprintf("%s\n", hn);
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/class/drm")) {
+    /* One synthetic Apple GPU. The device-tree modalias is the format
+     * fastfetch and other sysfs consumers parse on non-PCI platforms. */
+    *is_dir = 1;
+    *out = strdup("card0\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/class/drm/card0")) {
+    *is_dir = 1;
+    *out = strdup("device\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/class/drm/card0/device")) {
+    *is_dir = 1;
+    *out = strdup("modalias\n");
+    *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/class/drm/card0/device/modalias")) {
+    char *brand = read_sysctl_str("machdep.cpu.brand_string", "Apple Silicon");
+    *out = xasprintf("of:NgpuT1Capple,%s\n", brand);
+    free(brand);
     *len = strlen(*out);
     return 0;
   }

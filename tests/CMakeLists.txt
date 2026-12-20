@@ -114,6 +114,8 @@ endif()
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
   eom_regression(glx_abi glx_abi_test.c ${EOM_ROOT}/src/lib/bind/gl_shim.c)
   target_include_directories(glx_abi_test PRIVATE "${EOM_ROOT}/src/lib/bind/include")
+  # Host-side ABI test: the guest syscall transport cannot run on macOS.
+  target_compile_definitions(glx_abi_test PRIVATE EOM_GL_SHIM_HOST_TEST)
 endif()
 
 # Device-free OpenAL ABI and extension allowlist regression.

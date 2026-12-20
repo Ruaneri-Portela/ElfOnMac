@@ -53,6 +53,7 @@ if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
   set(ARCH_SOURCES src/lib/engine/native/amd64/syscall_hook.c
                    src/lib/engine/native/amd64/emitter.c
+                   src/lib/engine/native/amd64/guest_image.s
                    src/lib/engine/native/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
@@ -69,6 +70,13 @@ endif()
 add_library(ElfOnMacCore STATIC ${COMMON_SOURCES} ${ARCH_SOURCES})
 add_executable(ElfOnMac src/bin/main.c)
 target_link_libraries(ElfOnMac PRIVATE ElfOnMacCore)
+if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
+  # Leave Linux ET_EXEC addresses available, including under Rosetta.
+  target_link_options(ElfOnMac PRIVATE
+    -Wl,-no_pie -Wl,-pagezero_size,0x1000
+    -Wl,-segaddr,__TEXT,0x100000000 -Wl,-segaddr,__GUEST,0x400000
+    -Wl,-segprot,__GUEST,rwx,rw)
+endif()
 
 target_compile_definitions(ElfOnMacCore PRIVATE EOM_VERSION="${PROJECT_VERSION}")
 

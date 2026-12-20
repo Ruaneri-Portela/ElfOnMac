@@ -49,6 +49,18 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <OpenGL/OpenGL.h>
 #include "x11_window.h"
 
+/* Thread-pointer access: the guest TP shadow exists only on ARM64. On
+ * x86-64 the pointer is the host pthread one, for diagnostics only. */
+#if defined(__aarch64__) || defined(__arm64__)
+#define EOM_READ_TP(dst) __asm__ volatile("mrs %0, tpidr_el0" : "=r"(dst))
+#define EOM_READ_TPRO(dst) __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(dst))
+#define EOM_WRITE_TP(val) __asm__ volatile("msr tpidr_el0, %0" ::"r"(val) : "memory")
+#else
+#define EOM_READ_TP(dst) ((dst) = (uintptr_t)pthread_self())
+#define EOM_READ_TPRO(dst) ((dst) = (uintptr_t)pthread_self())
+#define EOM_WRITE_TP(val) ((void)(val))
+#endif
+
 #ifndef MAP_ANON
 #define MAP_ANON 0x1000
 #endif
@@ -56,6 +68,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 extern int eom_main(int, const char **);
 extern uintptr_t g_host_tp;
 extern uintptr_t eom_tp_slots_base(void);
+extern void eom_tp_slots_dump(void);
 extern int g_virtual_tp;
 extern uintptr_t g_guest_tp_good;
 extern __thread uintptr_t g_thread_guest_tp_good;
@@ -155,6 +168,14 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           si->si_addr,
           (unsigned long long)uc->uc_mcontext->__ss.__rip,
           (unsigned long long)uc->uc_mcontext->__ss.__rsp);
+  if (getenv("ELFONMAC_DEBUG")) {
+    Dl_info hi;
+    uintptr_t rip = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+    if (dladdr((void *)rip, &hi) && hi.dli_fname)
+      fprintf(stderr, "[CRASH] rip host %s+%#llx sym=%s\n", hi.dli_fname,
+              (unsigned long long)(rip - (uintptr_t)hi.dli_fbase),
+              hi.dli_sname ? hi.dli_sname : "?");
+  }
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr,
             "[CRASH-REG] rax=%#llx rbx=%#llx rcx=%#llx rdx=%#llx rsi=%#llx "
@@ -199,6 +220,17 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
           if (sm)
             fprintf(stderr, "[CRASH] stk[%d]=%s+%#llx\n", k, sm,
                     (unsigned long long)soff);
+          else if (sw[k] > 0x100000000ULL) {
+            Dl_info hi;
+            if (dladdr((void *)(uintptr_t)sw[k], &hi) && hi.dli_fname)
+              fprintf(stderr, "[CRASH] stk[%d]=host %s+%#llx sym=%s\n", k,
+                      hi.dli_fname,
+                      (unsigned long long)(sw[k] - (uintptr_t)hi.dli_fbase),
+                      hi.dli_sname ? hi.dli_sname : "?");
+          } else if (sw[k] > 0x1000) {
+            fprintf(stderr, "[CRASH] stk[%d]=%#llx\n", k,
+                    (unsigned long long)sw[k]);
+          }
         }
       }
       /* Memory around the pointer being freed: the corruption pattern
@@ -323,7 +355,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     if ((sig == SIGSEGV || sig == SIGBUS) && (far < 0x10000 || negative_tls) && pc &&
         !deliberate_trap && !getenv("EOM_NO_TP_RECOVER")) {
       uint64_t cur = 0;
-      __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur));
+      EOM_READ_TP(cur);
       uint64_t good = g_thread_guest_tp_good > 0x10000
                           ? g_thread_guest_tp_good
                           : g_guest_tp_good > 0x10000 ? g_guest_tp_good
@@ -458,7 +490,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               break;
             }
             if (cur < 0x10000 && !g_virtual_tp)
-              __asm__ volatile("msr tpidr_el0, %0" ::"r"(good) : "memory");
+              EOM_WRITE_TP(good);
             return;
           }
         }
@@ -613,8 +645,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       }
     }
     uintptr_t cur_tp = 0, cur_tpro = 0;
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur_tp));
-    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(cur_tpro));
+    EOM_READ_TP(cur_tp);
+    EOM_READ_TPRO(cur_tpro);
     fprintf(stderr,
             "[CRASH] tp=0x%llx tpro=0x%llx good=0x%llx host=0x%llx pid=%d\n",
             (unsigned long long)cur_tp, (unsigned long long)cur_tpro,
@@ -635,7 +667,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     }
     uintptr_t htp = g_host_tp;
     if (htp)
-      __asm__ volatile("msr tpidr_el0, %0" ::"r"(htp) : "memory");
+      EOM_WRITE_TP(htp);
     {
       /* regiao de memoria do endereco que falhou (via mach) */
       uint64_t probes[] = {far, sp, pc,
@@ -726,6 +758,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)uc->uc_mcontext->__ss.__x[16],
             (unsigned long long)uc->uc_mcontext->__ss.__x[17],
             (unsigned long long)eom_tp_slots_base());
+    if (getenv("ELFONMAC_DEBUG"))
+      eom_tp_slots_dump();
     fprintf(stderr,
             "[CRASH] x19=0x%llx x20=0x%llx x21=0x%llx x29=0x%llx x30=0x%llx\n",
             (unsigned long long)uc->uc_mcontext->__ss.__x[19],
@@ -1054,12 +1088,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         fprintf(stderr, "[SCAN] done\n");
       }
     }
-    if (fault_ins == 0xf842054bu || fault_ins == 0xfd435977u) {
+    if (fault_ins == 0xf842054bu || fault_ins == 0xf844054bu ||
+        fault_ins == 0xfd435977u) {
       uintptr_t slots = eom_tp_slots_base();
       int used = 0;
       for (int i = 0; i < 1025; i++) {
         uintptr_t id = 0;
-        if (crash_read(slots + (uintptr_t)i * 32, &id, sizeof(id)) && id)
+        if (crash_read(slots + (uintptr_t)i * 64, &id, sizeof(id)) && id)
           used++;
       }
       fprintf(stderr, "[CRASH] tp_slots=%#llx used=%d walker_x10=%#llx delta=%#llx\n",
@@ -1103,7 +1138,17 @@ static void install_crash_handler(void) {
   sigaction(SIGILL, &sa, NULL);
   sigaction(SIGFPE, &sa, NULL);
   sigaction(SIGABRT, &sa, NULL);
+#if defined(__x86_64__)
+  /* The x86-64 JIT turns patched syscall sites into int3 and owns SIGTRAP.
+   * On an in-process execve this function runs again: keep the dispatcher. */
+  {
+    extern int eom_x86_trap_handler_active(void);
+    if (!eom_x86_trap_handler_active())
+      sigaction(SIGTRAP, &sa, NULL);
+  }
+#else
   sigaction(SIGTRAP, &sa, NULL);
+#endif
 #ifdef SIGSYS
   sigaction(SIGSYS, &sa, NULL);
 #endif
@@ -2083,6 +2128,8 @@ static void print_help(const char *prog) {
  "  --gpu                      expose host OpenGL plus Vulkan/GLES shims\n"
  "                             (--gl is an alias; ELFONMAC_LIB_PATH overrides the directory)\n"
  "  --vaapi                    enable the VideoToolbox VA-API shim\n"
+ "  --sensors                  expose host sensors in /sys (battery, SMC\n"
+ "                             temperature and fans via hwmon)\n"
 "  --backend native|hvf      select the execution engine (hvf: experimental\n"
 "                            ARM64 Hypervisor.framework runner)\n"
 "  --net IFACE[,IFACE...]     expose only these host interfaces to the guest\n"
@@ -2233,6 +2280,14 @@ static const char *opt_inline_value(const char *opt, char *name,
   return eq + 1;
 }
 
+#if defined(__x86_64__)
+/* Keep the usual Linux ET_EXEC range free while X11/CGL initialize. With a
+ * small Mach-O PAGEZERO, their early allocations would otherwise occupy it. */
+extern unsigned char *eom_x86_image_base;
+static int x86_image_used;
+static const size_t x86_image_reservation_size = 64ULL * 1024 * 1024;
+#endif
+
 int eom_main(int argc, const char **argv) {
   if (getenv("ELFONMAC_DEBUG")) {
     Dl_info info;
@@ -2341,6 +2396,16 @@ int eom_main(int argc, const char **argv) {
         fprintf(stderr, "[-] x18 strategy '%s' is not available (try --x18=auto|off)\n", val);
         return 1;
       }
+      continue;
+    }
+    if (!strcmp(opt, "--sensors")) {
+      if (inline_val) {
+        fprintf(stderr, "[-] %s takes no argument\n", opt);
+        return 1;
+      }
+      /* Environment, not a local: execve reentry forwards environ only. */
+      setenv("EOM_SENSORS", "1", 1);
+      argv++; argc--;
       continue;
     }
     if (!strcmp(opt, "--x11") || !strcmp(opt, "--pulseaudio") ||
@@ -2570,7 +2635,7 @@ int eom_main(int argc, const char **argv) {
     pthread_key_t hk;
     pthread_key_create(&hk, NULL);
     pthread_setspecific(hk, (void *)1);
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(g_host_tp));
+    EOM_READ_TP(g_host_tp);
 
   }
   /* TLS emulado do convidado: precisa existir antes de construir os
@@ -2844,12 +2909,26 @@ int eom_main(int argc, const char **argv) {
   void *arm_arena = MAP_FAILED;
   size_t arm_arena_size = 512ULL * 1024 * 1024;
   size_t arm_prefix = 0;
-  if (eh.e_machine == EM_AARCH64 && eh.e_type == ET_EXEC) {
+  if (eh.e_type == ET_EXEC) {
+    /* Try the link address first on every host: a biased ET_EXEC has no
+     * relocations for its absolute references. macOS/arm64 refuses low
+     * mappings (fallback below); macOS/x86_64 accepts them. */
     /* ET_EXEC nao tem relocacoes: os ponteiros absolutos do binario
      * apontam para os enderecos de link, por isso a imagem tem de ser
      * carregada exatamente onde o kernel Linux a colocaria. */
     /* Never replace an unknown host mapping just to obtain a guest VA. */
-    base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
+#if defined(__x86_64__)
+    uintptr_t image_base = (uintptr_t)eom_x86_image_base;
+    if (!x86_image_used && lo >= image_base &&
+        hi <= image_base + x86_image_reservation_size) {
+      if (mprotect(desired, hi - lo, PROT_READ | PROT_WRITE) == 0) {
+        base = desired;
+        x86_image_used = 1;
+      }
+    }
+#endif
+    if (base == MAP_FAILED)
+      base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base != MAP_FAILED && base != desired) {
       munmap(base, hi - lo);
@@ -2941,7 +3020,7 @@ int eom_main(int argc, const char **argv) {
     die("mmap load image");
   if (eom_vm_register_image(base, hi - lo)) die("register guest image");
   int64_t bias = (int64_t)base - (int64_t)lo;
-  arch_set_load_info(vmin, vmax, bias);
+  arch_set_load_info(vmin, vmax, bias, eh.e_type == ET_DYN);
   {
     const char *nm = strrchr(elf_path, '/');
     eom_add_module((uintptr_t)base, (size_t)(hi - lo), nm ? nm + 1 : elf_path);
@@ -4192,7 +4271,12 @@ int eom_main(int argc, const char **argv) {
     {
       const char *tmpdir = getenv("TMPDIR");
       const char *home = getenv("HOME");
-      const char *x11 = getenv("EOM_X11") ? eom_x11_socket() : NULL;
+      const char *x11 = NULL;
+      if (getenv("EOM_X11")) {
+        x11 = eom_x11_display();
+        if (!x11 || !*x11)
+          x11 = eom_x11_socket();
+      }
       int fix_tmp = tmpdir && strcmp(tmpdir, "/tmp") != 0;
       int fix_home = 0;
       static char fixed_home[EOM_PATH_CAP];
@@ -4357,7 +4441,11 @@ int eom_main(int argc, const char **argv) {
         if (sym->st_name >= strsz) return 1;
         const char *nm = (const char *)((uint8_t *)base + strtab_off - lo + sym->st_name);
         if (!memchr(nm,0,strsz-sym->st_name)) return 1;
-        uint64_t v = elf_dyn_resolve(nm);
+        /* A directly executed dynamic linker defines its own data symbols
+         * (musl's __daylight, for example); no dependency owns them. */
+        uint64_t v = sym->st_shndx == SHN_ABS ? sym->st_value
+                     : sym->st_shndx != SHN_UNDEF ? (uint64_t)bias + sym->st_value
+                                                 : elf_dyn_resolve(nm);
         if (!v && ELF64_ST_BIND(sym->st_info) != STB_WEAK) {
           fprintf(stderr, "[DYN] unresolved symbol: %s\n", nm); return 1;
         }
@@ -4665,6 +4753,14 @@ int eom_main(int argc, const char **argv) {
       if (hoff >= lo && hoff < hi) {
         uintptr_t hva = (uintptr_t)base + (hoff - lo);
         int hr = eom_hw_watch(hva);
+        /* Register the slot with the crash handler so it steps over the
+         * watched store and re-arms instead of treating SIGTRAP as fatal. */
+        if (hr == 0) {
+          extern __thread int g_hw_watch_on;
+          extern __thread uintptr_t g_hw_watch_at;
+          g_hw_watch_on = 1;
+          g_hw_watch_at = hva;
+        }
         fprintf(stderr, "[HW-WATCH] armed %#llx rc=%d\n",
                 (unsigned long long)hva, hr);
 #if defined(__x86_64__)

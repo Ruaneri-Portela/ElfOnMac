@@ -1,5 +1,6 @@
 #include "elf.h"
 #include "elfonmac.h"
+#include "guest_vm.h"
 #include "opencl_bridge.h"
 #include "openal_bridge.h"
 #include "vulkan_bridge.h"
@@ -119,6 +120,7 @@ __attribute__((constructor)) static void jit_atfork_register(void) {
 extern int g_runtime_syscalls;
 static uint64_t img_vmin, img_vmax;
 static int64_t img_bias;
+static int img_is_dyn;
 /* Whole-segment scans (DSOs) can walk embedded data; section-scoped scans
  * (main image, interpreter) cannot, and must keep patching hand-written asm
  * that lacks usable unwind info. */
@@ -133,6 +135,10 @@ void arch_image_range(uint64_t *lo, uint64_t *hi) {
 }
 uint64_t guest_to_host(uint64_t a) {
   if (!img_bias)
+    return a;
+  /* ET_DYN guests are fully relocated at runtime; only ET_EXEC images keep
+   * unrelocated absolute references that need the load bias. */
+  if (img_is_dyn)
     return a;
   uint64_t lo = img_vmin + (uint64_t)img_bias;
   uint64_t hi = img_vmax + (uint64_t)img_bias + 0x10000;
@@ -150,7 +156,7 @@ extern void *jit_region_external;
 extern size_t jit_region_external_size;
 
 #define JIT_REGION_SIZE (16ULL * 1024 * 1024)
-#define EOM_JIT_MAX_BYTES (64ULL * 1024 * 1024)
+#define EOM_JIT_MAX_BYTES (512ULL * 1024 * 1024)
 static size_t jit_total_bytes;
 static struct {
   uintptr_t start, end;
@@ -168,6 +174,10 @@ void arch_reserve_pool(uintptr_t start, size_t bytes) {
 static uint64_t g_arena_base, g_arena_size;
 static uintptr_t g_arena_carve;
 static uintptr_t g_arena_floor;
+/* Pools already carved from the arena (the near_pool table is declared much
+ * later in this file). */
+static uintptr_t carved_lo[1024], carved_hi[1024];
+static unsigned carved_n;
 void arch_set_arena_range(uint64_t base, uint64_t size) {
   g_arena_base = base;
   g_arena_size = size;
@@ -185,46 +195,81 @@ static void *carve_from_arena(uintptr_t anchor, size_t size, int *plain) {
   if (!g_arena_base || !g_arena_size)
     return NULL;
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
-  uintptr_t top = (uintptr_t)(g_arena_base + g_arena_size);
-  uintptr_t floor = g_arena_floor
-                        ? g_arena_floor
-                        : (uintptr_t)(g_arena_base + g_arena_size / 4 * 3);
-  if (floor < (uintptr_t)g_arena_base + 0x100000)
-    floor = (uintptr_t)g_arena_base + 0x100000;
-  /* Bump upward from the guest image: the sites live just above it, so the
-   * first pools stay in branch range instead of starting at the arena top. */
-  if (!g_arena_carve)
-    g_arena_carve = floor;
-  if (anchor > g_arena_carve + 0x7000000)
-    g_arena_carve = anchor - 0x7000000;
-  if (g_arena_carve < floor)
-    g_arena_carve = floor;
+  uintptr_t lo = (uintptr_t)g_arena_base;
+  uintptr_t top = lo + g_arena_size;
+  uintptr_t floor = g_arena_floor ? g_arena_floor : lo + g_arena_size / 4 * 3;
+  if (floor < lo + 0x100000)
+    floor = lo + 0x100000;
   size = (size + page - 1) & ~(page - 1);
-  for (int tries = 0; tries < 4096; tries++) {
-    uintptr_t cand = (g_arena_carve + page - 1) & ~(uintptr_t)(page - 1);
-    if (cand + size > top)
-      break;
-    int64_t dist = (int64_t)cand - (int64_t)anchor;
-    if (dist <= -0x7e00000) {
+  /* Search outward from the anchor inside the branch window. The old
+   * monotonic cursor could never serve a site behind it, which left some
+   * Chromium sites without any trampoline. */
+  const uintptr_t reach = 0x7e00000;
+  uintptr_t wlo = anchor > reach ? anchor - reach : 0;
+  uintptr_t whi = anchor + reach;
+  if (wlo < floor)
+    wlo = floor;
+  if (whi > top)
+    whi = top;
+  if (whi <= wlo || whi - wlo < size)
+    return NULL;
+  uintptr_t a0 = (anchor & ~(uintptr_t)(page - 1));
+  if (a0 < wlo)
+    a0 = (wlo + page - 1) & ~(uintptr_t)(page - 1);
+  if (a0 + size > whi)
+    a0 = (whi - size) & ~(uintptr_t)(page - 1);
+  for (uintptr_t d = 0; d + size <= whi - wlo && d < reach; d += page) {
+    for (int dir = 0; dir < 2; dir++) {
+      uintptr_t cand = dir ? a0 - d : a0 + d;
+      if (cand < wlo || cand + size > whi)
+        continue;
+      /* Only carve fresh PROT_NONE reservation: mprotect would otherwise
+       * silently rewrite the protection of image pages. */
+      mach_vm_address_t q = cand;
+      mach_vm_size_t span = 0;
+      vm_region_basic_info_data_64_t info;
+      mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t obj = MACH_PORT_NULL;
+      kern_return_t kr = mach_vm_region(mach_task_self(), &q, &span, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+      if (obj != MACH_PORT_NULL)
+        mach_port_deallocate(mach_task_self(), obj);
+      if (kr != KERN_SUCCESS || q > cand || q + span < cand + size ||
+          info.protection != VM_PROT_NONE)
+        continue;
+      /* A PROT_NONE range that is already a registered guest region (a lazy
+       * thread stack, for example) is not free JIT space. The loader arena
+       * itself is exempt: it is the thing being carved. */
+      if (eom_vm_overlaps_registered_except(cand, cand + size, (uintptr_t)g_arena_base,
+                                            (uintptr_t)g_arena_base + g_arena_size))
+        continue;
+      int busy = 0;
+      for (unsigned i = 0; i < pool_count && !busy; i++)
+        if (cand < arena_pool[i].end && cand + size > arena_pool[i].start)
+          busy = 1;
+      for (unsigned i = 0; i < carved_n && !busy; i++)
+        if (cand < carved_hi[i] && cand + size > carved_lo[i])
+          busy = 1;
+      if (busy)
+        continue;
+      if (mprotect((void *)cand, size, PROT_READ | PROT_WRITE) != 0)
+        continue;
+      if (mprotect((void *)cand, page, PROT_READ | PROT_EXEC) != 0) {
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[NEAR] revert %p size=%zu to PROT_NONE\n", (void *)cand, size);
+        mprotect((void *)cand, size, PROT_NONE);
+        continue;
+      }
       g_arena_carve = cand + size;
-      continue;
+      if (carved_n < sizeof(carved_lo) / sizeof(carved_lo[0])) {
+        carved_lo[carved_n] = cand;
+        carved_hi[carved_n] = cand + size;
+        carved_n++;
+      }
+      *plain = 1; /* Subrange uses per-page RW/RX transitions. */
+      jit_total_bytes += size;
+      return (void *)cand;
     }
-    if (dist >= 0x7e00000)
-      break;
-    for (unsigned i = 0; i < pool_count; i++)
-      if (cand < arena_pool[i].end && cand + size > arena_pool[i].start)
-        g_arena_carve = arena_pool[i].end;
-    if (g_arena_carve > cand)
-      continue;
-    if (mprotect((void *)cand, size, PROT_READ | PROT_WRITE) != 0 ||
-        mprotect((void *)cand, page, PROT_READ | PROT_EXEC) != 0) {
-      g_arena_carve = cand + size;
-      continue;
-    }
-    g_arena_carve = cand + size;
-    *plain = 1; /* Subrange uses per-page RW/RX transitions. */
-    jit_total_bytes += size;
-    return (void *)cand;
   }
   return NULL;
 }
@@ -1544,10 +1589,11 @@ int arch_is_exec_addr(uint64_t vaddr) { return is_exec_addr(vaddr); }
 /* Regioes JIT proximas custam 4MB cada e o total tem teto: reusa a
  * mesma regiao para sites dentro do alcance em vez de alocar outra a
  * cada patch de modulo (o jit_region e restaurado ao fim do patch). */
-#define EOM_NEAR_MAX 256
-/* Cada trampoline tem ~0x264 bytes; 1MB por regiao proxima da ~4000 slots
- * e multiplica por 4 o numero de regioes dentro do teto de 64MB. */
-#define EOM_NEAR_REGION_SIZE (1ULL << 20)
+#define EOM_NEAR_MAX 1024
+/* Cada trampoline tem ~0x264 bytes. Regioes menores cabem nos lacos
+ * fragmentados do espaco de enderecos perto dos modulos do Chromium (uma
+ * regiao de 1MB raramente encontrava espaco livre a +-126MB do site). */
+#define EOM_NEAR_REGION_SIZE (128ULL << 10)
 static struct {
   void *region;
   size_t size, used;
@@ -1614,11 +1660,25 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain, int force_new)
 /* TPIDR_EL0 is not stable across Darwin kernel entries. Key the guest
  * shadow by the opaque host thread identity, never by a TLS offset. */
 typedef struct {
-  uintptr_t id, tp, x18, reserved;
+  uintptr_t id, tp, x18, scratch[4], reserved;
 } guest_tp_slot;
 static guest_tp_slot guest_tp_slots[1025];
 /* Base address of the TP shadow table (diagnostics). */
 uintptr_t eom_tp_slots_base(void) { return (uintptr_t)guest_tp_slots; }
+/* Diagnostic dump of the per-thread shadow table (crash handler). */
+void eom_tp_slots_dump(void) {
+  for (size_t i = 0; i < 1025; i++) {
+    guest_tp_slot *s = &guest_tp_slots[i];
+    if (s->id || s->tp || s->x18)
+      fprintf(stderr,
+              "[TP-SLOT] %zu id=%#lx tp=%#lx x18=%#lx scratch=%#lx,%#lx,%#lx,"
+              "%#lx reserved=%#lx\n",
+              i, (unsigned long)s->id, (unsigned long)s->tp,
+              (unsigned long)s->x18, (unsigned long)s->scratch[0],
+              (unsigned long)s->scratch[1], (unsigned long)s->scratch[2],
+              (unsigned long)s->scratch[3], (unsigned long)s->reserved);
+  }
+}
 /* True when [lo,hi) overlaps any JIT pool. Diagnostics only. */
 int eom_jit_owns_range(uintptr_t lo, uintptr_t hi) {
   if (jit_region && lo < (uintptr_t)jit_region + jit_region_size &&
@@ -1680,6 +1740,14 @@ uintptr_t eom_shadow_x18(void) {
   for (size_t i = 0; i < 1025; i++)
     if (guest_tp_slots[i].id == id)
       return guest_tp_slots[i].x18;
+  /* Diagnostic: the generated bounded walk falls through with the cursor
+   * past the table when no slot matches, using (and writing) slot 1024.
+   * Its id stays 0, so any tp/x18 there means a lookup miss happened. */
+  if (getenv("ELFONMAC_DEBUG") &&
+      (guest_tp_slots[1024].tp || guest_tp_slots[1024].x18))
+    fprintf(stderr, "[X18-MISS] pid=%d id=%#lx slot1024 tp=%#lx x18=%#lx\n", (int)getpid(),
+            (unsigned long)id, (unsigned long)guest_tp_slots[1024].tp,
+            (unsigned long)guest_tp_slots[1024].x18);
   return 0;
 }
 
@@ -1691,6 +1759,10 @@ void arch_unregister_tp(void) {
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
   for (size_t i = 0; i < 1024; i++)
     if (guest_tp_slots[i].id == id) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[TP] unregister pid=%d tpidrro=%#lx slot=%zu tp=%#lx x18=%#lx\n",
+                (int)getpid(), (unsigned long)id, i, (unsigned long)guest_tp_slots[i].tp,
+                (unsigned long)guest_tp_slots[i].x18);
       guest_tp_slots[i].tp = 0;
       guest_tp_slots[i].x18 = 0;
       guest_tp_slots[i].reserved = 0;
@@ -1718,19 +1790,39 @@ int eom_x18_custom_supported(void) {
 #endif
 }
 
+/* Diagnostic: log every C-level x18 shadow update with the old/new value.
+ * The JIT trampolines write the slot directly and bypass this, so silence
+ * here means the corruption came from generated code. */
+static void x18_note(const char *src, uintptr_t old, uintptr_t nv) {
+  if (!getenv("ELFONMAC_DEBUG") || old == nv)
+    return;
+  fprintf(stderr, "[X18-WRITE] %s pid=%d old=%#llx new=%#llx\n", src, (int)getpid(),
+          (unsigned long long)old, (unsigned long long)nv);
+}
+
 void arch_register_tp(uintptr_t tp) {
   uintptr_t id;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[TP] register tpidrro=%#llx tp=%#llx\n", (unsigned long long)id,
-            (unsigned long long)tp);
+  if (getenv("ELFONMAC_DEBUG")) {
+    uintptr_t cur;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur));
+    fprintf(stderr, "[TP] register pid=%d tpidrro=%#llx cur_tp=%#llx tp=%#llx\n", (int)getpid(),
+            (unsigned long long)id, (unsigned long long)cur, (unsigned long long)tp);
+  }
   for (size_t i = 0; i < 1025; i++) {
     uintptr_t empty = 0;
     if (__atomic_compare_exchange_n(&guest_tp_slots[i].id, &empty, id, 0, __ATOMIC_RELAXED,
-                                    __ATOMIC_RELAXED) ||
-        empty == id) {
+                                    __ATOMIC_RELAXED)) {
+      x18_note("register", guest_tp_slots[i].x18, 0);
       guest_tp_slots[i].tp = tp;
       guest_tp_slots[i].x18 = 0;
+      return;
+    }
+    if (empty == id) {
+      /* Already this thread's slot: constructors register first, then
+       * arch_enter() registers again. Keep the x18 shadow accumulated in
+       * between; only the TP value is refreshed. */
+      guest_tp_slots[i].tp = tp;
       return;
     }
   }
@@ -1750,6 +1842,10 @@ void eom_unregister_tp(void) {
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
   for (size_t i = 0; i < 1025; i++)
     if (__atomic_load_n(&guest_tp_slots[i].id, __ATOMIC_ACQUIRE) == id) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[TP] unregister(exit) pid=%d tpidrro=%#lx slot=%zu tp=%#lx x18=%#lx\n",
+                (int)getpid(), (unsigned long)id, i, (unsigned long)guest_tp_slots[i].tp,
+                (unsigned long)guest_tp_slots[i].x18);
       guest_tp_slots[i].tp = 0;
       guest_tp_slots[i].x18 = 0;
       guest_tp_slots[i].reserved = 0;
@@ -1762,11 +1858,15 @@ void eom_unregister_tp(void) {
  * the instruction with BRK and emulate it from the SIGTRAP handler. The BRK
  * immediate indexes this table, so dispatch needs no search. */
 #define EOM_BRK_TRAP_BASE 0xE000u
-#define EOM_BRK_TRAP_MAX 4096
+/* Marker BRK at the landing pad for a return from the guest's top frame. */
+#define EOM_BRK_RETURN 0xDFFFu
+/* The BRK immediate is 16 bits: 0xE000 + EOM_BRK_TRAP_MAX must fit. */
+#define EOM_BRK_TRAP_MAX 8192
 typedef struct {
   uintptr_t site;
   uint32_t rt;
   uint32_t read;
+  uint32_t svc; /* 1 = emulate a syscall, 0 = emulate a TP access */
 } tp_trap_entry;
 static tp_trap_entry tp_traps[EOM_BRK_TRAP_MAX];
 static unsigned tp_trap_count;
@@ -1780,6 +1880,7 @@ static void tp_trap_install(uint8_t *site, uint32_t ins) {
   tp_traps[idx].site = (uintptr_t)site;
   tp_traps[idx].rt = ins & 31;
   tp_traps[idx].read = (ins >> 21) & 1;
+  tp_traps[idx].svc = (ins & 0xffe0001f) == 0xd4000001;
   __atomic_store_n(&tp_trap_count, idx + 1, __ATOMIC_RELEASE);
   uint32_t brk = 0xd4200000u | ((EOM_BRK_TRAP_BASE + idx) & 0xffff) << 5;
   int jit_write = pthread_jit_write_protect_supported_np();
@@ -1816,9 +1917,15 @@ static guest_tp_slot *tp_slot_for_thread(int create, uintptr_t init) {
 /* Restore the x18 shadow after a signal handler: trampolines in the handler
  * update the slot, but Linux semantics restore the interrupted registers. */
 void eom_shadow_x18_set(uintptr_t v) {
+  /* custom/legacy: the OS owns x18 preservation; the shadow is only
+   * authoritative for the rewrite/shadow strategies. */
+  if (eom_x18_native_abi())
+    return;
   guest_tp_slot *s = tp_slot_for_thread(0, 0);
-  if (s)
+  if (s) {
+    x18_note("bridge-resume", s->x18, v);
     s->x18 = v;
+  }
 }
 
 /* Called from the crash handler for SIGTRAP. Returns 1 when the trap was one
@@ -1830,14 +1937,121 @@ int eom_arm64_tp_trap(uint64_t pc, void *ctx) {
   if ((ins & 0xffe0001f) != 0xd4200000)
     return 0;
   unsigned imm = (ins >> 5) & 0xffff;
+  if (imm == EOM_BRK_RETURN) {
+    extern char eom_guest_return_trap[];
+    if (pc == (uintptr_t)eom_guest_return_trap) {
+      uint64_t status = (uint64_t)uc->uc_mcontext->__ss.__x[0];
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[ENTRY-RETURN] guest entry returned %d; terminating\n",
+                (int)(status & 0xff));
+      _exit((int)(status & 0xff));
+    }
+  }
+  unsigned idx = imm >= EOM_BRK_TRAP_BASE ? imm - EOM_BRK_TRAP_BASE : 0;
+  unsigned count = __atomic_load_n(&tp_trap_count, __ATOMIC_ACQUIRE);
+  tp_trap_entry *e = idx < count ? &tp_traps[idx] : NULL;
+  if (getenv("ELFONMAC_DEBUG")) {
+    uintptr_t pc_off = 0, lr_off = 0, lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+    const char *pc_mod = eom_module_name(pc, &pc_off);
+    const char *lr_mod = lr ? eom_module_name(lr - 4, &lr_off) : NULL;
+    uintptr_t x0 = (uintptr_t)uc->uc_mcontext->__ss.__x[0];
+    uintptr_t x1 = (uintptr_t)uc->uc_mcontext->__ss.__x[1];
+    for (int which = 0; which < 2; ++which) {
+      uintptr_t addr = which ? x1 : x0, lo = 0, hi = 0;
+      int prot = 0, shared = 0, anon = 0;
+      int registered = addr ? eom_vm_query((void *)addr, &lo, &hi, &prot, &shared, &anon) : 0;
+      fprintf(stderr,
+              "[BRK-MAP] x%d=%#llx registered=%d [%#llx,%#llx) prot=%d anon=%d "
+              "heap=[%#llx,%#llx) arena=[%#llx,%#llx) jit=[%#llx,%#llx)\n",
+              which,
+              (unsigned long long)addr, registered, (unsigned long long)lo,
+              (unsigned long long)hi, prot, anon, (unsigned long long)(uintptr_t)guest_heap_base,
+              (unsigned long long)((uintptr_t)guest_heap_base + guest_heap_size),
+              (unsigned long long)(uintptr_t)guest_mmap_arena,
+              (unsigned long long)((uintptr_t)guest_mmap_arena + 512ULL * 1024 * 1024),
+              (unsigned long long)(uintptr_t)jit_region,
+              (unsigned long long)((uintptr_t)jit_region + jit_region_size));
+    }
+    fprintf(stderr,
+            "[BRK-FAIL] pid=%d pc=%#llx %s+%#llx ins=%08x imm=%#x idx=%u count=%u site=%#llx "
+            "lr=%#llx %s+%#llx x0=%#llx x1=%#llx x8=%#llx\n",
+            (int)getpid(), (unsigned long long)pc, pc_mod ? pc_mod : "?",
+            (unsigned long long)pc_off, ins, imm, idx, count,
+            (unsigned long long)(e ? e->site : 0), (unsigned long long)lr,
+            lr_mod ? lr_mod : "?", (unsigned long long)lr_off,
+            (unsigned long long)uc->uc_mcontext->__ss.__x[0],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[1],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[8]);
+  }
   if (imm < EOM_BRK_TRAP_BASE)
     return 0;
-  unsigned idx = imm - EOM_BRK_TRAP_BASE;
-  if (idx >= __atomic_load_n(&tp_trap_count, __ATOMIC_ACQUIRE))
+  if (idx >= count)
     return 0;
-  tp_trap_entry *e = &tp_traps[idx];
   if (e->site != pc)
     return 0;
+  if (e->svc) {
+    /* Syscall site too far from any JIT pool for a branch trampoline: do what
+     * the assembly dispatcher does (get_syscall_function(nr)(x0..x7)) here
+     * and resume after the svc. */
+    uint64_t *x = uc->uc_mcontext->__ss.__x;
+    typedef uint64_t (*svc_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                              uint64_t, uint64_t);
+    svc_fn h = (svc_fn)get_syscall_function((int)x[8]);
+    static int svc_traces;
+    int trace = getenv("ELFONMAC_DEBUG") && svc_traces++ < 1000000;
+    if (trace)
+      fprintf(stderr, "[BRK-SVC] pc=%#llx nr=%llu fn=%p x0=%#llx\n", (unsigned long long)pc,
+              (unsigned long long)x[8], (void *)h, (unsigned long long)x[0]);
+    /* The trampoline normally supplies x6 = resume PC and x7 = save frame.
+     * A signal context has no JIT frame, so synthesize the layout the clone
+     * hook reads (x0@520, x1@256, x2..x27@272.., x28@480 as an indirect
+     * pointer, x29@488, x30@496, x18@400, guest SP@536). Without this,
+     * clone/exec sites could only crash. */
+    uint64_t fbuf[0x500 / sizeof(uint64_t)];
+    memset(fbuf, 0, sizeof(fbuf));
+    uint64_t saved_x28 = x[28];
+    fbuf[520 / 8] = x[0];
+    fbuf[256 / 8] = x[1];
+    for (int i = 2; i <= 27; i++)
+      fbuf[(272 + (i - 2) * 8) / 8] = x[i];
+    fbuf[480 / 8] = (uint64_t)(uintptr_t)&saved_x28;
+    fbuf[488 / 8] = (uint64_t)uc->uc_mcontext->__ss.__fp;
+    fbuf[496 / 8] = (uint64_t)uc->uc_mcontext->__ss.__lr;
+    fbuf[400 / 8] = x[18];
+    fbuf[536 / 8] = (uint64_t)uc->uc_mcontext->__ss.__sp;
+    uint64_t resume_pc = pc + 4, frame_ptr = (uint64_t)(uintptr_t)fbuf;
+    x[0] = h ? h(x[0], x[1], x[2], x[3], x[4], x[5], resume_pc, frame_ptr) : (uint64_t)-38;
+    if (trace)
+      fprintf(stderr, "[BRK-SVC] -> %#llx\n", (unsigned long long)x[0]);
+    if (getenv("ELFONMAC_DEBUG")) {
+      /* State the kernel will see on sigreturn; compare clone with the
+       * ordinary traps that do return successfully. */
+      static int ret_traces;
+      if (ret_traces++ < 80) {
+        sigset_t cur;
+        pthread_sigmask(SIG_SETMASK, NULL, &cur);
+        stack_t ss;
+        memset(&ss, 0, sizeof(ss));
+        int ssr = sigaltstack(NULL, &ss);
+        struct sigaction csa;
+        memset(&csa, 0, sizeof(csa));
+        int sar = sigaction(SIGTRAP, NULL, &csa);
+        uint32_t m0 = 0, u0 = 0;
+        memcpy(&m0, &cur, 4);
+        memcpy(&u0, &uc->uc_sigmask, 4);
+        fprintf(stderr,
+                "[BRK-RET] pid=%d pc=%#llx nr=%llu x0=%#llx sp=%#llx lr=%#llx fp=%#llx "
+                "mask=%#x ucmask=%#x alt=%p/%#x rc=%d sa_flags=%#x/%d\n",
+                (int)getpid(), (unsigned long long)pc, (unsigned long long)x[8], (unsigned long long)x[0],
+                (unsigned long long)uc->uc_mcontext->__ss.__sp,
+                (unsigned long long)uc->uc_mcontext->__ss.__lr,
+                (unsigned long long)uc->uc_mcontext->__ss.__fp, m0, u0, ss.ss_sp,
+                (unsigned)ss.ss_flags, ssr, csa.sa_flags, sar);
+      }
+    }
+    uc->uc_mcontext->__ss.__pc = pc + 4;
+    return 1;
+  }
   unsigned rt = e->rt;
   uint64_t *reg = NULL;
   if (rt < 29)
@@ -1854,6 +2068,7 @@ int eom_arm64_tp_trap(uint64_t pc, void *ctx) {
     if (rt == 18) {
       /* x18 is shadowed: the slot is authoritative for patched code. */
       uc->uc_mcontext->__ss.__x[18] = v;
+      x18_note("trap-read", slot->x18, v);
       slot->x18 = v;
     } else if (reg)
       *reg = v;
@@ -1868,6 +2083,21 @@ int eom_arm64_tp_trap(uint64_t pc, void *ctx) {
 
 /* Return the bit positions of integer operands, excluding immediates,
  * vector registers and PC-relative forms. */
+/* True for load/store forms that write back to the base register. The shadow
+ * trampoline pushes 32 bytes, so an SP-based writeback would address the
+ * shifted stack and leave SP inconsistent; those sites keep the real x18. */
+static int insn_writes_back(uint32_t w) {
+  if ((w & 0x3a000000) == 0x28000000) { /* load/store pair */
+    unsigned mode = (w >> 23) & 3;
+    return mode == 1 || mode == 3;
+  }
+  if ((w & 0x3a000000) == 0x38000000) { /* load/store single */
+    unsigned mode = (w >> 10) & 3;
+    return mode == 1 || mode == 3;
+  }
+  return 0;
+}
+
 static unsigned x18_fields(uint32_t w) {
   const unsigned d = 1, n = 1 << 5, m = 1 << 16, t = 1 << 10;
   if ((w & 0x3a000000) == 0x38000000)
@@ -1888,6 +2118,22 @@ static unsigned x18_fields(uint32_t w) {
     return d | n | m | t;
   if ((w & 0x3fe00000) == 0x3a400000)
     return n | ((w & 0x800) ? 0 : m);
+  /* FP/SIMD <-> GPR transfers: fmov xN,dM / fmov dM,xN and dup/mov from a
+   * GPR. The GPR lives in Rd or Rn depending on the direction. */
+  if ((w & 0x7f000000) == 0x1e000000 || (w & 0x7f000000) == 0x1e200000)
+    return d | n;
+  if ((w & 0xbfe0fc00) == 0x0e000c00)
+    return n;
+  return 0;
+}
+
+/* Branch forms whose target/return register can be x18. Only enabled with
+ * EOM_X18_BRANCH=1 until the tail trampoline is exercised. */
+static unsigned x18_branch_fields(uint32_t w) {
+  /* br/blr encode the target in Rt (bits 5-9), ret in Rn (same bits). */
+  if ((w & 0xfffffc1f) == 0xd61f0000) return 1 << 5; /* br  xN (Rt) */
+  if ((w & 0xfffffc1f) == 0xd63f0000) return 1 << 5; /* blr xN (Rt) */
+  if ((w & 0xfffffc1f) == 0xd65f0000) return 1 << 5; /* ret xN (Rn) */
   return 0;
 }
 
@@ -1940,7 +2186,43 @@ static unsigned insn_gpr_mask(uint32_t ins) {
   return mask;
 }
 
+/* True when the instruction may write x18. Conservative: any encoded
+ * destination/transfer field equal to x18 counts (a store of x18 taking the
+ * write path is harmless, it just writes the same value back). */
+static int insn_writes_x18(uint32_t w) {
+  if ((w & 31) == 18)
+    return 1;
+  if ((w & 0x3a000000) == 0x28000000 && ((w >> 10) & 31) == 18) /* pair Rt2 */
+    return 1;
+  return 0;
+}
+
+/* Control-flow instructions need the trampoline's tail handling (x30 and the
+ * resume PC), which the fast paths below do not reproduce. */
+static int insn_is_branch(uint32_t w) {
+  if ((w & 0x7c000000) == 0x14000000) return 1; /* b/bl */
+  if ((w & 0xfffffc1f) == 0xd61f0000) return 1; /* br */
+  if ((w & 0xfffffc1f) == 0xd63f0000) return 1; /* blr */
+  if ((w & 0xfffffc1f) == 0xd65f0000) return 1; /* ret */
+  if ((w & 0xff000010) == 0x54000000) return 1; /* b.cond */
+  if ((w & 0x7e000000) == 0x34000000) return 1; /* cbz/cbnz */
+  if ((w & 0x7e000000) == 0x36000000) return 1; /* tbz/tbnz */
+  return 0;
+}
+
 static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) {
+  if (getenv("EOM_DEBUG_X18"))
+    fprintf(stderr, "[X18-TRAMP] ins=%08x fields=%x\n", ins, fields);
+  if (getenv("EOM_X18_ASSERT") && !strcmp(getenv("EOM_X18_ASSERT"), "1")) {
+    /* Precondition of the bounded walk: the executing thread must own a slot,
+     * otherwise the walk falls through past the table and uses slot 1024. */
+    guest_tp_slot *s = tp_slot_for_thread(0, 0);
+    uintptr_t tid;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tid));
+    fprintf(stderr, "[TP-ASSERT] pid=%d tpro=%#lx resume=%#llx ins=%08x slot=%p%s\n",
+            (int)getpid(), (unsigned long)tid, (unsigned long long)resume, ins, (void *)s,
+            s ? "" : " MISS");
+  }
   unsigned rt = ins & 31, used = 1u << rt;
   for (unsigned bits = fields; bits; bits &= bits - 1)
     used |= 1u << ((ins >> __builtin_ctz(bits)) & 31);
@@ -1957,10 +2239,10 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       0xf9000be0 | c,                    /* str c,[sp,#16] */
       0xd53bd060 | a,                    /* mrs a,tpidrro_el0 */
       0x580001e0 | b,                    /* ldr b, literal @18 */
-      0xf8420400 | b << 5 | c,           /* ldr c,[b],#32 */
+      0xf8440400 | b << 5 | c,           /* ldr c,[b],#32 */
       0xca000000 | a << 16 | c << 5 | c, /* eor c,c,a */
       0xb5ffffc0 | c,                    /* cbnz c, -2 */
-      (read_tp ? 0xf85e8000 : 0xf81e8000) | b << 5 | rt,
+      (read_tp ? 0xf85c8000 : 0xf81c8000) | b << 5 | rt,
       0xd503201f,
       0xd503201f,
       0xd503201f,
@@ -1984,14 +2266,14 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
         0xd53bd060 | a,                    /* mrs a,tpidrro_el0 */
         0x580001c0 | b,                    /* ldr b, literal @18 */
         0xd2808020 | e,                    /* movz e,#0x401 */
-        0xf8420400 | b << 5 | c,           /* 6: ldr c,[b],#32 */
+        0xf8440400 | b << 5 | c,           /* 6: ldr c,[b],#32 */
         0xca000000 | a << 16 | c << 5 | c, /* eor c,c,a */
         0xb40000a0 | c,                    /* 8: cbz c, 13f */
         0xd1000400 | e << 5 | e,            /* 9: sub e,e,#1; preserve NZCV */
         0xb5ffff80 | e,                    /* 10: cbnz e, 6b */
         0xd2800000 | rt,                   /* 11: movz rt,#0 (not found) */
         0x14000003,                        /* 12: b 15f */
-        (read_tp ? 0xf85e8000 : 0xf81e8000) | b << 5 | rt, /* 13: match */
+        (read_tp ? 0xf85c8000 : 0xf81c8000) | b << 5 | rt, /* 13: match */
         0xd503201f,                        /* 14 */
         0xa94103e0 | e << 10 | c,          /* 15: ldp c,e,[sp,#16] */
         0xa8c203e0 | b << 10 | a,          /* 16: ldp a,b,[sp],#32 */
@@ -2000,8 +2282,8 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       bounded[14] = 0xf81f8000u | b << 5 | 30u; /* stur x30,[slot+24] */
     if (read_tp && rt == 18) {
       /* mrs x18,tpidr_el0: keep the x18 shadow coherent with TP. */
-      bounded[13] = 0xf85e8000 | b << 5 | c; /* ldr c,[slot+8] tp */
-      bounded[14] = 0xf81f0000 | b << 5 | c; /* stur c,[slot+16] x18 */
+      bounded[13] = 0xf85c8000 | b << 5 | c; /* ldr c,[slot+8] tp */
+      bounded[14] = 0xf81d0000 | b << 5 | c; /* stur c,[slot+16] x18 */
     }
     bounded[17] = branch_word(dst + 68, resume);
     uintptr_t slots_bounded = (uintptr_t)guest_tp_slots;
@@ -2048,10 +2330,10 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
        * 4 GiB apart): same trampoline with the slots address in a literal. */
       uint32_t lit[22] = {
           0xa9be03e0 | b << 10 | a, 0xf9000be0 | c, 0xf9000fe0 | e, 0xd53bd060 | a,
-          0x58000200 | b, 0xd2808020 | e, 0xf8420400 | b << 5 | c,
+          0x58000200 | b, 0xd2808020 | e, 0xf8440400 | b << 5 | c,
           0xca000000 | a << 16 | c << 5 | c, 0xb4000060 | c,
-          0xd1000400 | e << 5 | e, 0xb5ffff80 | e, 0xf85f0000 | b << 5 | c, 0xd503201f,
-          op, 0xf81f0000 | b << 5 | c, 0xaa0003f2 | c << 16,
+          0xd1000400 | e << 5 | e, 0xb5ffff80 | e, 0xf85d0000 | b << 5 | c, 0xd503201f,
+          op, 0xf81d0000 | b << 5 | c, 0xaa0003f2 | c << 16,
           0xa94103e0 | e << 10 | c, 0xa8c203e0 | b << 10 | a, 0, 0, 0, 0};
       if (spfix) {
         lit[12] = 0x910083e0 | a;
@@ -2071,35 +2353,204 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
     uint32_t adrp = 0x90000000 | ((uint32_t)(apages & 3) << 29) |
                     (((uint32_t)(apages >> 2) & 0x7ffff) << 5) | b;
     uint32_t adrl = 0x91000000 | ((uint32_t)(sl & 0xfff) << 10) | (b << 5) | b;
-    uint32_t bounded[22] = {
-        0xa9be03e0 | b << 10 | a,          /* stp a,b,[sp,#-32]! */
-        0xf9000be0 | c,                    /* str c,[sp,#16] */
+    /* Tail forms (br/blr/ret x18): restore the trampoline scratch, then
+     * branch through the real x18 with the guest SP and x30 semantics. */
+    if (getenv("EOM_X18_BRANCH") && x18_branch_fields(ins)) {
+      int is_blr = (ins & 0xfffffc1f) == 0xd63f0000;
+      uint32_t tail[25] = {
+          0xa9be03e0 | b << 10 | a,          /* 0 */
+          0xf9000be0 | c,                    /* 1 */
+          0xf9000fe0 | e,                    /* 2 */
+          0xd53bd060 | a,                    /* 3 */
+          adrp,                               /* 4 */
+          adrl,                               /* 5 */
+          0xd2808020 | e,                    /* 6 */
+          0xf8440400 | b << 5 | c,            /* 7 */
+          0xca000000 | a << 16 | c << 5 | c,  /* 8 */
+          0xb4000100 | c,                    /* 9: cbz 17 */
+          0xd1000400 | e << 5 | e,             /* 10 */
+          0xb5ffff80 | e,                    /* 11 */
+          0xd503201f,                        /* 12 */
+          0,                                  /* 13: b 19 */
+          0xd503201f, 0xd503201f, 0xd503201f, /* 14..16 */
+          0xf85d0000 | b << 5 | c,            /* 17: ldur c,[b,#-48] */
+          0xaa0003f2 | c << 16,               /* 18: mov x18,c */
+          0xa94103e0 | e << 10 | c,           /* 19: ldp c,e */
+          0xa8c203e0 | b << 10 | a,           /* 20: ldp a,b */
+          0,                                  /* 21: branch */
+          0,                                  /* 22: blr */
+          0, 0};                              /* 23,24: resume literal */
+      tail[13] = branch_word(dst + 13 * 4, dst + 19 * 4);
+      if (is_blr) {
+        /* blr would overwrite x30 with the address of the literal below, so
+         * load the guest return address and branch instead. */
+        tail[21] = 0x5800005e;              /* ldr x30, @23 */
+        tail[22] = 0xd61f0240;              /* br x18 */
+        uintptr_t rr = resume;
+        memcpy(tail + 23, &rr, sizeof(rr));
+      } else if ((ins & 0xfffffc1f) == 0xd61f0000) {
+        tail[21] = 0xd61f0240;              /* br x18 */
+      } else {
+        tail[21] = 0xd65f0240;              /* ret x18 */
+      }
+      size_t tlen = is_blr ? 25 : 22;
+      if (getenv("EOM_DEBUG_X18"))
+        fprintf(stderr,
+                "[X18-TAIL] dst=%p ins=%08x a=x%u b=x%u c=x%u e=x%u tlen=%zu "
+                "resume=%#llx\n",
+                (void *)dst, ins, a, b, c, e, tlen,
+                (unsigned long long)resume);
+      struct jit_code tc = {
+          .instructions = tail, .length = tlen * sizeof(uint32_t),
+          .offset = jit_region_used};
+      if (jit_write_callback(&tc))
+        abort();
+      sys_icache_invalidate((void *)dst, tlen * sizeof(uint32_t));
+      jit_region_used += tlen * sizeof(uint32_t);
+      return (void *)dst;
+    }
+    /* Read-only x18 uses can run with the native SP: sync the real x18 from
+     * the shadow, restore every scratch register and pop the trampoline
+     * frame *before* executing the original instruction. That keeps
+     * SP-relative operands (including writeback forms) exact. Writes to x18
+     * still need the post-store path below. */
+    if (!insn_writes_x18(ins) && !insn_is_branch(ins)) {
+      uint32_t fast[25] = {
+          0xa9be03e0 | b << 10 | a,           /* 0: stp a,b,[sp,#-32]! */
+          0xf9000be0 | c,                     /* 1: str c,[sp,#16] */
+          0xf9000fe0 | e,                     /* 2: str e,[sp,#24] */
+          0xd53bd060 | a,                     /* 3: mrs a,tpidrro_el0 */
+          adrp,                               /* 4: adrp b, slots page */
+          adrl,                               /* 5: add b, b, #slot offset */
+          0xd2808020 | e,                     /* 6: movz e,#0x401 */
+          0xf8440400 | b << 5 | c,            /* 7: ldr c,[b],#32 */
+          0xca000000 | a << 16 | c << 5 | c,  /* 8: eor c,c,a */
+          0xb40000e0 | c,                     /* 9: cbz c, 16f (match) */
+          0xd1000400 | e << 5 | e,             /* 10: sub e,e,#1 */
+          0xb5ffff80 | e,                     /* 11: cbnz e, 7b */
+          0xaa1203e0 | c << 16,               /* 12: miss: mov c, x18 */
+          op,                                 /* 13: miss: original */
+          0xaa0003f2 | c << 16,               /* 14: miss: mov x18, c */
+          0,                                  /* 15: miss: b 22f */
+          0xf85d0000 | b << 5 | c,            /* 16: match: ldur c,[b,#-16] */
+          0xaa0003f2 | c << 16,               /* 17: match: mov x18, c */
+          0xa94103e0 | e << 10 | c,           /* 18: match: ldp c,e,[sp,#16] */
+          0xa8c203e0 | b << 10 | a,           /* 19: match: ldp a,b,[sp],#32 */
+          ins,                                /* 20: original, native SP */
+          0,                                  /* 21: b 24f */
+          0xa94103e0 | e << 10 | c,           /* 22: miss: ldp c,e */
+          0xa8c203e0 | b << 10 | a,           /* 23: miss: ldp a,b */
+          0};                                 /* 24: b resume */
+      fast[15] = branch_word(dst + 15 * 4, dst + 22 * 4);
+      fast[21] = branch_word(dst + 21 * 4, dst + 24 * 4);
+      fast[24] = branch_word(dst + 24 * 4, resume);
+      struct jit_code fc = {
+          .instructions = fast, .length = 25 * sizeof(uint32_t),
+          .offset = jit_region_used};
+      if (jit_write_callback(&fc))
+        abort();
+      sys_icache_invalidate((void *)dst, 25 * sizeof(uint32_t));
+      jit_region_used += 25 * sizeof(uint32_t);
+      return (void *)dst;
+    }
+    /* Writes to x18: copy the trampoline scratch into the thread slot, pop
+     * the stack, run the original with the native SP, then persist the new
+     * x18 and restore the scratch from the slot. Nothing the guest
+     * instruction touches can reach the saved values. */
+    if (insn_writes_x18(ins) && !insn_is_branch(ins)) {
+      if (getenv("EOM_DEBUG_X18"))
+        fprintf(stderr, "[X18-WRITE] ins=%08x\n", ins);
+      uint32_t wr[38] = {
+          0xa9be03e0 | b << 10 | a,          /* 0: stp a,b,[sp,#-32]! */
+          0xf9000be0 | c,                    /* 1: str c,[sp,#16] */
+          0xf9000fe0 | e,                    /* 2: str e,[sp,#24] */
+          0xd53bd060 | a,                    /* 3: mrs a,tpidrro_el0 */
+          adrp,                               /* 4 */
+          adrl,                               /* 5 */
+          0xd2808020 | e,                    /* 6 */
+          0xf8440400 | b << 5 | c,            /* 7: ldr c,[b],#64 */
+          0xca000000 | a << 16 | c << 5 | c,  /* 8 */
+          0xb40000e0 | c,                    /* 9: cbz 16 */
+          0xd1000400 | e << 5 | e,             /* 10 */
+          0xb5ffff80 | e,                    /* 11 */
+          0xaa1203e0 | c << 16,               /* 12: miss mov c,x18 */
+          op,                                 /* 13 */
+          0xaa0003f2 | c << 16,               /* 14 */
+          0,                                  /* 15: b 34 */
+          0xf94003e0 | c,                    /* 16: ldr c,[sp] */
+          0xf81d8000 | b << 5 | c,            /* 17: stur c,[b,#-40] */
+          0xf94007e0 | c,                    /* 18: ldr c,[sp,#8] */
+          0xf81e0000 | b << 5 | c,            /* 19: stur c,[b,#-32] */
+          0xf9400be0 | c,                    /* 20: ldr c,[sp,#16] */
+          0xf81e8000 | b << 5 | c,            /* 21: stur c,[b,#-24] */
+          0xf9400fe0 | c,                    /* 22: ldr c,[sp,#24] */
+          0xf81f0000 | b << 5 | c,            /* 23: stur c,[b,#-16] */
+          0xf85d0000 | b << 5 | c,            /* 24: ldur c,[b,#-48] */
+          0xaa0003f2 | c << 16,               /* 25: mov x18,c */
+          0x910083ff,                         /* 26: add sp,sp,#32 */
+          ins,                                /* 27: original */
+          0xf81d0000 | b << 5 | 18,           /* 28: stur x18,[b,#-48] */
+          0xf85d8000 | b << 5 | a,            /* 29: ldur a,[b,#-40] */
+          0xf85e8000 | b << 5 | c,            /* 30: ldur c,[b,#-24] */
+          0xf85f0000 | b << 5 | e,            /* 31: ldur e,[b,#-16] */
+          0xf85e0000 | b << 5 | b,            /* 32: ldur b,[b,#-32] */
+          0,                                  /* 33: b 37 */
+          0xa94103e0 | e << 10 | c,           /* 34: miss ldp c,e */
+          0xa8c203e0 | b << 10 | a,           /* 35: miss ldp a,b */
+          0,                                  /* 36: b 37 */
+          0};                                 /* 37: b resume */
+      wr[15] = branch_word(dst + 15 * 4, dst + 34 * 4);
+      wr[33] = branch_word(dst + 33 * 4, dst + 37 * 4);
+      wr[36] = branch_word(dst + 36 * 4, dst + 37 * 4);
+      wr[37] = branch_word(dst + 37 * 4, resume);
+      struct jit_code wc = {
+          .instructions = wr, .length = 38 * sizeof(uint32_t),
+          .offset = jit_region_used};
+      if (jit_write_callback(&wc))
+        abort();
+      sys_icache_invalidate((void *)dst, 38 * sizeof(uint32_t));
+      jit_region_used += 38 * sizeof(uint32_t);
+      return (void *)dst;
+    }
+    /* Match path jumps over an inline miss handler: when the bounded walk
+     * exhausts the table, the handler keeps the real x18 instead of using
+     * slot 1024's stale shadow (that stale value was the corrupted x18 seen
+     * in Chromium's codec libraries). The miss path intentionally skips the
+     * SP fixup below; a miss combined with an SP-based operand is rare. */
+    uint32_t bounded[24] = {
+        0xa9be03e0 | b << 10 | a,          /* 0: stp a,b,[sp,#-32]! */
+        0xf9000be0 | c,                    /* 1: str c,[sp,#16] */
         0xf9000fe0 | e,                    /* 2: str e,[sp,#24] */
-        0xd53bd060 | a,                    /* mrs a,tpidrro_el0 */
+        0xd53bd060 | a,                    /* 3: mrs a,tpidrro_el0 */
         adrp,                              /* 4: adrp b, slots page */
         adrl,                              /* 5: add b, b, #slot offset */
         0xd2808020 | e,                    /* 6: movz e,#0x401 */
-        0xf8420400 | b << 5 | c,           /* 7: ldr c,[b],#32 */
-        0xca000000 | a << 16 | c << 5 | c, /* eor c,c,a */
-        0xb4000060 | c,                    /* 9: cbz c, 12f (match) */
+        0xf8440400 | b << 5 | c,           /* 7: ldr c,[b],#32 */
+        0xca000000 | a << 16 | c << 5 | c, /* 8: eor c,c,a */
+        0xb40000e0 | c,                    /* 9: cbz c, 16f (match) */
         0xd1000400 | e << 5 | e,            /* 10: sub e,e,#1; preserve NZCV */
         0xb5ffff80 | e,                    /* 11: cbnz e, 7b */
-        0xf85f0000 | b << 5 | c,           /* 12: ldur c,[b,#-16] x18 shadow */
-        0xd503201f,                        /* 13: SP fixup slot */
-        op,                                /* 14: original instruction */
-        0xf81f0000 | b << 5 | c,           /* 15: stur c,[b,#...] */
-        0xaa0003f2 | c << 16,              /* 16: mov x18, c */
-        0xa94103e0 | e << 10 | c,          /* 17: ldp c,e,[sp,#16] */
-        0xa8c203e0 | b << 10 | a,          /* 18: ldp a,b,[sp],#32 */
-        0, 0, 0};
+        0xaa1203e0 | c << 16,              /* 12: miss: mov c, x18 */
+        op,                                /* 13: miss: original instruction */
+        0xaa0003f2 | c << 16,              /* 14: miss: mov x18, c */
+        0,                                 /* 15: miss: b 21f (patched) */
+        0xf85d0000 | b << 5 | c,           /* 16: match: ldur c,[b,#-16] */
+        0xd503201f,                        /* 17: match: SP fixup slot */
+        op,                                /* 18: match: original instruction */
+        0xf81d0000 | b << 5 | c,           /* 19: match: stur c,[b,#-16] */
+        0xaa0003f2 | c << 16,              /* 20: match: mov x18, c */
+        0xa94103e0 | e << 10 | c,          /* 21: ldp c,e,[sp,#16] */
+        0xa8c203e0 | b << 10 | a,          /* 22: ldp a,b,[sp],#32 */
+        0};                                /* 23: b resume (patched) */
     if (((ins >> 5) & 31) == 31 && (fields & 32) &&
         ((ins & 0x0a000000) == 0x08000000 || (ins & 0x1f800000) == 0x11000000 ||
          (ins & 0x1fe00000) == 0x0b200000)) {
-      bounded[13] = 0x910083e0 | a; /* original SP */
-      bounded[14] = op ^ ((31 ^ a) << 5);
+      bounded[17] = 0x910083e0 | a; /* original SP */
+      bounded[18] = op ^ ((31 ^ a) << 5);
     }
-    bounded[19] = branch_word(dst + 76, resume);
-    const size_t blen = 20 * sizeof(uint32_t);
+    bounded[15] = branch_word(dst + 15 * 4, dst + 21 * 4);
+    bounded[23] = branch_word(dst + 23 * 4, resume);
+    const size_t blen = 24 * sizeof(uint32_t);
     struct jit_code code_bf = {
         .instructions = bounded, .length = blen, .offset = jit_region_used};
     if (jit_write_callback(&code_bf))
@@ -2116,7 +2567,7 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       if (((ins >> s) & 31) == 18)
         op ^= (c ^ 18) << s;
     }
-    words[7] = 0xf85f0000 | b << 5 | c; /* ldur c,[b,#-16] */
+    words[7] = 0xf85d0000 | b << 5 | c; /* ldur c,[b,#-16] */
     if ((ins & 0x7c000000) == 0x34000000) {
       unsigned width = (ins & (1 << 25)) ? 14 : 19;
       unsigned mask = ((1u << width) - 1) << 5;
@@ -2172,15 +2623,15 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
             0xd53bd060 | a,                    /* 2: mrs a,tpidrro_el0 */
             0x580001e0 | b,                    /* 3: ldr b,slots @18 */
             0xd2808020 | e,                    /* 4: movz e,#0x401 */
-            0xf8420400 | b << 5 | c,            /* 5: ldr c,[b],#32 */
-            0xeb000000 | a << 16 | c << 5 | 31, /* 6: subs xzr,c,a */
-            0x540000a0,                        /* 7: b.eq 12f */
-            0xf1000400 | e << 5 | e,            /* 8: subs e,e,#1 */
-            0x54ffff81,                        /* 9: b.ne 5b */
+            0xf8440400 | b << 5 | c,            /* 5: ldr c,[b],#32 */
+            0xca000000 | a << 16 | c << 5 | c, /* 6: eor c,c,a; preserve NZCV */
+            0xb40000a0 | c,                    /* 7: cbz c,12f */
+            0xd1000400 | e << 5 | e,            /* 8: sub e,e,#1 */
+            0xb5ffff80 | e,                    /* 9: cbnz e,5b */
             0x58000140 | c,                    /* 10: miss: ldr c,target */
             0x14000003,                        /* 11: b 14f */
             0x58000100 | c,                    /* 12: match: ldr c,target */
-            0xf81f0000 | b << 5 | c,            /* 13: stur c,[b,#-16] */
+            0xf81d0000 | b << 5 | c,            /* 13: stur c,[b,#-16] */
             0xaa0003f2 | c << 16,               /* 14: mov x18,c */
             0xa94103e0 | e << 10 | c,           /* 15: ldp c,e,[sp,#16] */
             0xa8c203e0 | b << 10 | a,           /* 16: ldp a,b,[sp],#32 */
@@ -2198,7 +2649,7 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
         return (void *)dst;
       }
       words[9] = op;
-      words[10] = 0xf81f0000 | b << 5 | c;
+      words[10] = 0xf81d0000 | b << 5 | c;
       words[11] = 0xaa0003f2 | c << 16;
       words[12] = 0xf9400be0 | c;
       words[13] = 0xa8c203e0 | b << 10 | a;
@@ -2269,35 +2720,66 @@ static int in_function(const uint8_t *seg, size_t size, const int32_t *h, size_t
 
 void scan_for_syscalls(void *seg, size_t size, void *stack) {
   init_jit_region(0x1000 * 16); // 64KB JIT region
+  unsigned tp_seen = 0, tp_ok = 0;
 
   uint8_t *p = seg;
   uint8_t *end = p + size;
   const int32_t *index = unwind_index(seg, size);
+  /* Read once: getenv in this loop costs a full environment walk per word. */
+  const int force_brk = getenv("EOM_FORCE_BRK_TRAP") != NULL;
+  const char *x18_shadow_env = getenv("EOM_X18_SHADOW");
+  const int drop_shadow = x18_shadow_env && !strcmp(x18_shadow_env, "0");
+  const int debug_x18 = getenv("EOM_DEBUG_X18") != NULL;
+  const int debug = getenv("ELFONMAC_DEBUG") != NULL;
+  const int branch_x18 = getenv("EOM_X18_BRANCH") != NULL;
 
   for (; p + 4 <= end; p += 4) {
     uint32_t instr;
     memcpy(&instr, p, 4);
 
     int tp_op = (instr & 0xffdfffe0) == 0xd51bd040;
-    unsigned fields = x18_fields(instr), shadow = 0;
+    /* Validation hook: force the BRK trap emulation for every svc site so the
+     * fallback path can be exercised by ordinary guests (BusyBox). */
+    if (force_brk && !tp_op && (instr & 0xFFE0001F) == 0xD4000001 &&
+        is_exec_addr((uint64_t)((int64_t)(uintptr_t)p - img_bias))) {
+      /* clone/exec cannot be emulated from a signal context: leave those
+       * sites on the normal trampoline path so the validation still covers
+       * everything else. */
+      int fnr = -1;
+      if (p != (uint8_t *)seg) {
+        uint32_t prev;
+        memcpy(&prev, p - 4, 4);
+        if ((prev & 0xFFC00000) == 0xD2800000 && (prev & 0x1F) == 8)
+          fnr = (prev >> 5) & 0xFFFF;
+      }
+      if (fnr != 220 && fnr != 221 && fnr != 435) {
+        tp_trap_install(p, instr);
+        continue;
+      }
+    }
+    unsigned fields = x18_fields(instr);
+    if (branch_x18)
+      fields |= x18_branch_fields(instr);
+    unsigned shadow = 0;
     for (unsigned bits = fields; bits; bits &= bits - 1)
       if (((instr >> __builtin_ctz(bits)) & 31) == 18)
         shadow = fields;
-    /* Shadow trampolines belong to the rewrite implementation: with a
-     * native macOS x18 ABI the OS owns x18 and these instructions must run
-     * unmodified. EOM_X18_SHADOW=0 is the sub-switch inside rewrite.
+    if (shadow && ((instr >> 5) & 31) == 31 && insn_writes_back(instr))
+      shadow = 0;
+    /* Shadow trampolines keep the guest x18 in a per-thread slot. With a
+     * native x18 ABI (custom/legacy) macOS owns x18 and preserves it while
+     * guest code runs, so the shadow is disabled there as documented in
+     * docs/arm64-x18.md; EOM_X18_SHADOW=0 also opts out elsewhere.
      * TPIDR_EL0 emulation (tp_op) is not x18-specific: the host owns the
      * real TP in every strategy, so those trampolines always stay. */
-    int rewrite = eom_x18_rewrite_active();
-    if (!rewrite || (shadow && getenv("EOM_X18_SHADOW") &&
-                     !strcmp(getenv("EOM_X18_SHADOW"), "0")))
+    if (shadow && (drop_shadow || eom_x18_native_abi()))
       shadow = 0;
     if (!tp_op && !shadow && (instr & 0xFFE0001F) != 0xD4000001)
       continue; // não SVC
     if (!is_exec_addr((uint64_t)((int64_t)(uintptr_t)p - img_bias)))
       continue;
     if (shadow && index && !in_function(seg, size, index, p - (uint8_t *)seg)) {
-      if (getenv("EOM_DEBUG_X18"))
+      if (debug_x18)
         fprintf(stderr, "[X18-SCAN] skip-fde %p ins=%08x\n", (void *)p, instr);
       continue;
     }
@@ -2309,11 +2791,13 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     if (!shadow && !tp_op && scan_require_fde &&
         (instr & 0xFFE0001F) == 0xD4000001 && index &&
         !in_function(seg, size, index, p - (uint8_t *)seg)) {
-      if (getenv("ELFONMAC_DEBUG"))
+      if (debug)
         fprintf(stderr, "[SCAN] skip-data %p ins=%08x\n", (void *)p, instr);
       continue;
     }
 
+    if (tp_op)
+      tp_seen++;
     int nr = -1;
     if (p != (uint8_t *)seg) {
       uint32_t prev;
@@ -2354,6 +2838,27 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       if (idx < 0 && tp_op) {
         /* No executable memory within branch range: trap and emulate the
          * TP shadow update instead. */
+        tp_trap_install(p, instr);
+        tp_ok++;
+        continue;
+      }
+      if (idx < 0) {
+        /* Second chance with a dedicated near region: the BRK trap cannot
+         * emulate frame-dependent calls (clone/exec), and the static nr
+         * detection is unreliable (it missed a clone site in BusyBox). */
+        int plain2 = 0;
+        int idx2 = near_pool_get(site, needed, &plain2, 1);
+        if (idx2 >= 0) {
+          idx = idx2;
+          plain = plain2;
+        }
+      }
+      if (idx < 0) {
+        /* No executable memory within branch range: trap and emulate the
+         * syscall from the SIGTRAP handler instead of aborting the process. */
+        fprintf(stderr,
+                "[!] no near JIT for syscall site %p (nr=%d); using BRK trap emulation\n",
+                p, nr);
         tp_trap_install(p, instr);
         continue;
       }
@@ -2408,6 +2913,8 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       fprintf(stderr, "[-] cannot build ARM64 JIT trampoline for syscall site %p\n", p);
       abort();
     }
+    if (tp_op)
+      tp_ok++;
 
     patch_to_b(p, trampoline);
     if (jit_region == jit_region_external)
@@ -2418,6 +2925,9 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
         break;
       }
   }
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[TP-COVER] pid=%d seg=%p size=%#zx tp_seen=%u tp_patched=%u\n",
+            (int)getpid(), seg, size, tp_seen, tp_ok);
 }
 
 /* ============================================================
@@ -2425,10 +2935,11 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
  * ============================================================ */
 int arch_machine(void) { return EM_AARCH64; }
 
-void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
+void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias, int is_dyn) {
   img_vmin = vmin;
   img_vmax = vmax;
   img_bias = bias;
+  img_is_dyn = is_dyn;
 }
 
 static void patch_module(void *base, uint64_t vaddr_lo, size_t size, int use_section_ranges) {
@@ -2529,6 +3040,16 @@ void arch_patch_segment(void *seg, size_t size) {
 void arch_enter(void *entry, int argc, const char **argv) {
   extern const char **g_guest_envp;
   extern int g_guest_envc;
+  static int enter_count;
+  int nth = ++enter_count;
+  if (getenv("ELFONMAC_DEBUG")) {
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0), off = 0;
+    const char *mod = caller ? eom_module_name(caller, &off) : NULL;
+    fprintf(stderr,
+            "[ARCH-ENTER] n=%d pid=%d entry=%p argc=%d argv0=%s caller=%s+%#llx\n", nth,
+            (int)getpid(), entry, argc, argc > 0 && argv && argv[0] ? argv[0] : "?",
+            mod ? mod : "?", (unsigned long long)off);
+  }
   arch_register_tp(g_guest_tp);
   g_runtime_syscalls = 1;
   /* O kernel Linux copia argv/envp para a stack do novo processo e o
@@ -2562,7 +3083,10 @@ void arch_enter(void *entry, int argc, const char **argv) {
  *   b   <pc original>  ; branch PC-relativo (por isso precisa estar a +-128MB)
  *   .quad x18
  * Se nao houver stub possivel, mantem o comportamento antigo (x18 perdido). */
-#define EOM_X18_STUB_SIZE 16
+/* 3 instructions + two 8-byte literals, 32-byte aligned slots. The return to
+ * the resume PC is an absolute branch (ldr/br), so the stub does not need to
+ * sit inside the AArch64 +/-128MB window of the PC. */
+#define EOM_X18_STUB_SIZE 32
 static uint8_t *x18_stub_page;
 static size_t x18_stub_used, x18_stub_len;
 
@@ -2581,9 +3105,7 @@ static uint8_t *x18_page_near(uintptr_t pc) {
     return NULL;
   if (mprotect(aligned, (size_t)page, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
     return NULL;
-  int64_t d = (int64_t)(uintptr_t)aligned - (int64_t)pc;
-  if (d <= -(120LL << 20) || d >= (120LL << 20))
-    return NULL;
+  (void)pc; /* the stub returns with an absolute branch: location-free */
   x18_stub_len = (size_t)page;
   return aligned;
 }
@@ -2591,27 +3113,24 @@ static uint8_t *x18_page_near(uintptr_t pc) {
 /* Write a stub near @pc that reloads @x18 and branches back to @pc.
  * Returns the stub address, or 0 when no nearby page is available. */
 uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
-  int dbg = getenv("EOM_DEBUG_X18") != NULL;
+  /* custom/legacy: the OS ABI preserves x18 across exceptions, so there is
+   * nothing to reload and no stub to write. */
+  if (eom_x18_native_abi())
+    return 0;
+  /* Cached: this runs on the guest-entry path, where a getenv walk has been
+   * observed to stall for seconds inside __findenv_locked. */
+  static int dbg_cached = -1;
+  if (dbg_cached < 0)
+    dbg_cached = getenv("EOM_DEBUG_X18") != NULL;
+  int dbg = dbg_cached;
   if (!pc || !x18) {
     if (dbg)
       fprintf(stderr, "[X18-STUB] bail pc=%#llx x18=%#llx\n",
               (unsigned long long)pc, (unsigned long long)x18);
     return 0;
   }
-  int reusable = x18_stub_page && x18_stub_used + EOM_X18_STUB_SIZE <= x18_stub_len &&
-                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
-                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
+  int reusable = x18_stub_page && x18_stub_used + EOM_X18_STUB_SIZE <= x18_stub_len;
   if (!reusable) {
-    /* Do not spend a JIT slot when the PC is outside the branch range:
-     * host code in the dyld shared cache can be far beyond +/-128 MiB. */
-    uintptr_t jit = (uintptr_t)jit_region;
-    if (!jit || pc <= jit - (120ULL << 20) || pc >= jit + (120ULL << 20)) {
-      if (dbg)
-        fprintf(stderr, "[X18-STUB] out of range pc=%#llx jit=%#llx dist=%lld\n",
-                (unsigned long long)pc, (unsigned long long)jit,
-                (long long)((int64_t)pc - (int64_t)jit));
-      return 0;
-    }
     uint8_t *page = x18_page_near(pc);
     if (!page) {
       if (dbg)
@@ -2622,24 +3141,20 @@ uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
     x18_stub_used = 0;
   }
   uint32_t *s = (uint32_t *)(x18_stub_page + x18_stub_used);
-  int64_t delta = (int64_t)pc - (int64_t)((uintptr_t)s + 4);
-  if (delta < -(120LL << 20) || delta >= (120LL << 20)) {
-    if (dbg)
-      fprintf(stderr, "[X18-STUB] delta out of range pc=%#llx stub=%p delta=%lld\n",
-              (unsigned long long)pc, (void *)s, (long long)delta);
-    return 0;
-  }
-  if (getenv("EOM_DEBUG_X18"))
-    fprintf(stderr, "[X18-STUB] pc=%#llx x18=%#llx stub=%p delta=%lld\n", (unsigned long long)pc,
-            (unsigned long long)x18, (void *)s, (long long)delta);
+  if (dbg)
+    fprintf(stderr, "[X18-STUB] pc=%#llx x18=%#llx stub=%p\n", (unsigned long long)pc,
+            (unsigned long long)x18, (void *)s);
   /* The stub page may live in a MAP_JIT arena: the writing thread must be in
    * "write" mode for the store to be allowed. */
   int toggle = pthread_jit_write_protect_supported_np();
   if (toggle)
     eom_jit_protect(0);
-  s[0] = 0x58000052u; /* ldr x18, [pc, #8] */
-  s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
-  memcpy(&s[2], &x18, sizeof(x18));
+  s[0] = 0x58000072u; /* ldr x18, [pc, #12]  -> literal at s+12 */
+  s[1] = 0x58000090u; /* ldr x16, [pc, #16]  -> literal at s+20 */
+  s[2] = 0xd61f0200u; /* br x16: absolute return to the resume PC */
+  memcpy(&s[3], &x18, sizeof(x18));
+  uint64_t target = (uint64_t)pc;
+  memcpy(&s[5], &target, sizeof(target));
   __builtin___clear_cache((char *)s, (char *)s + EOM_X18_STUB_SIZE);
   if (toggle)
     eom_jit_protect(1);
@@ -2821,19 +3336,22 @@ int arch_restore_x18_on_resume(void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   if (!uc || !uc->uc_mcontext)
     return 0; /* corrupt frame: never dereference it (nested-fault loop) */
+  /* Native x18 ABI (custom/legacy): macOS preserves the guest x18 across
+   * exceptions and signals through the ABI itself. Never redirect through a
+   * shadow stub, and never toggle the ABI from this resume path. */
+  if (eom_x18_native_abi())
+    return 0;
   if (getenv("EOM_NO_X18_STUB") && !strcmp(getenv("EOM_NO_X18_STUB"), "1"))
     return 0;
-  /* Prefer Apple's custom x18 ABI over the near stub: with the ABI enabled the
-   * OS preserves x18 across the sigreturn. The stub must fit in the AArch64
-   * branch window around the resume PC; for a large guest image (Chromium) the
-   * allocation often fails and x18 was silently lost after a signal. */
-  if (eom_x18_strategy() == EOM_X18_STRATEGY_CUSTOM && eom_x18_custom_supported() &&
-      !(getenv("EOM_NO_X18_ENTER") && !strcmp(getenv("EOM_NO_X18_ENTER"), "1"))) {
-    eom_x18_guest_enter();
-    return 0;
-  }
   uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
   uint64_t x18 = (uint64_t)uc->uc_mcontext->__ss.__x[18];
+  if (pc < 0x10000) {
+    /* Resuming at 0 re-faults forever (millions of stub bails per second):
+     * fail once with the context instead of looping. */
+    fprintf(stderr, "[X18-STUB] invalid resume pc=%#lx x18=%#llx lr=%#llx\n", (unsigned long)pc,
+            (unsigned long long)x18, (unsigned long long)uc->uc_mcontext->__ss.__lr);
+    _exit(128 + 11);
+  }
   uintptr_t stub = eom_x18_stub(pc, x18);
   if (!stub) {
     if (getenv("EOM_DEBUG_X18"))

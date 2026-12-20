@@ -353,6 +353,15 @@ static int64_t hw_present(void) {
    * region that still fits, or the present is rejected and the window keeps
    * its background. The app renders from the lower-left origin, so the
    * overlapping region is (0,0)-(w,h) in GL coordinates. */
+  if (getenv("ELFONMAC_DEBUG")) {
+    GLint fb = 0, vp[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    fprintf(stderr,
+            "[GL-PRESENT] bound=%d hw_fbo=%u hw=%dx%d vp=%d,%d %dx%d err=%d\n",
+            (int)fb, (unsigned)hw_fbo, hw_w, hw_h, (int)vp[0], (int)vp[1],
+            (int)vp[2], (int)vp[3], (int)glGetError());
+  }
   int pw = hw_w, ph = hw_h;
   uint32_t win_w = 0, win_h = 0;
   if (xwindow && eom_x11_window_bounds((uint64_t)xwindow, &win_w, &win_h)) {
@@ -459,7 +468,9 @@ static void *resolve_gl_proc(const char *name) {
   return fn;
 }
 
-/* Load x0-x7/d0-d7 and the stack args from blk, call fn, store x0/d0 back. */
+/* Load the argument registers and stack args from blk, call fn, store the
+ * return registers back into blk[0]/blk[8]. */
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
 #if defined(__aarch64__) || defined(__arm64__)
 __attribute__((naked)) static void eom_gl_invoke(void *fn, uint64_t *blk) {
   __asm__ volatile(
@@ -491,6 +502,52 @@ __attribute__((naked)) static void eom_gl_invoke(void *fn, uint64_t *blk) {
       "add sp, sp, #96\n"
       "ret\n");
 }
+#elif defined(__x86_64__)
+__attribute__((naked)) static void eom_gl_invoke(void *fn, uint64_t *blk) {
+  __asm__ volatile(
+      "push %rbx\n"
+      "sub $64, %rsp\n"
+      "mov %rsi, %rbx\n"
+      /* Stack arguments (arg 7+) for the callee. */
+      "mov 144(%rbx), %rax\n"
+      "mov %rax, 0(%rsp)\n"
+      "mov 152(%rbx), %rax\n"
+      "mov %rax, 8(%rsp)\n"
+      "mov 160(%rbx), %rax\n"
+      "mov %rax, 16(%rsp)\n"
+      "mov 168(%rbx), %rax\n"
+      "mov %rax, 24(%rsp)\n"
+      "mov 176(%rbx), %rax\n"
+      "mov %rax, 32(%rsp)\n"
+      "mov 184(%rbx), %rax\n"
+      "mov %rax, 40(%rsp)\n"
+      "mov 192(%rbx), %rax\n"
+      "mov %rax, 48(%rsp)\n"
+      "mov 200(%rbx), %rax\n"
+      "mov %rax, 56(%rsp)\n"
+      "movsd 64(%rbx), %xmm0\n"
+      "movsd 72(%rbx), %xmm1\n"
+      "movsd 80(%rbx), %xmm2\n"
+      "movsd 88(%rbx), %xmm3\n"
+      "movsd 96(%rbx), %xmm4\n"
+      "movsd 104(%rbx), %xmm5\n"
+      "movsd 112(%rbx), %xmm6\n"
+      "movsd 120(%rbx), %xmm7\n"
+      "mov %rdi, %r11\n"
+      "mov 40(%rbx), %r9\n"
+      "mov 32(%rbx), %r8\n"
+      "mov 24(%rbx), %rcx\n"
+      "mov 16(%rbx), %rdx\n"
+      "mov 8(%rbx), %rsi\n"
+      "mov 0(%rbx), %rdi\n"
+      "call *%r11\n"
+      "mov %rax, 0(%rbx)\n"
+      "movsd %xmm0, 64(%rbx)\n"
+      "add $64, %rsp\n"
+      "pop %rbx\n"
+      "ret\n");
+}
+#endif
 
 /* ---- GLSL ES -> desktop compatibility -------------------------------
  * macOS only offers desktop OpenGL contexts, but many Linux GL apps are
@@ -825,12 +882,14 @@ static struct {
 } g_stubs[512];
 static unsigned g_stub_count;
 
+#if defined(__aarch64__) || defined(__arm64__)
 static void emit_imm(uint32_t *p, uint32_t rd, uint64_t v) {
   p[0] = 0xd2800000u | (uint32_t)(v & 0xffff) << 5 | rd;
   p[1] = 0xf2800000u | (1u << 21) | (uint32_t)((v >> 16) & 0xffff) << 5 | rd;
   p[2] = 0xf2800000u | (2u << 21) | (uint32_t)((v >> 32) & 0xffff) << 5 | rd;
   p[3] = 0xf2800000u | (3u << 21) | (uint32_t)((v >> 48) & 0xffff) << 5 | rd;
 }
+#endif
 
 static void *make_stub(const char *name, void *trampoline) {
   if (!name || !trampoline)
@@ -840,7 +899,11 @@ static void *make_stub(const char *name, void *trampoline) {
    * them believe an unsupported extension exists. */
   if (!resolve_gl_proc(name))
     return NULL;
+#if defined(__aarch64__) || defined(__arm64__)
   const size_t stub_size = 9 * sizeof(uint32_t);
+#else
+  const size_t stub_size = 23;
+#endif
   pthread_mutex_lock(&g_stub_lock);
   void *result = NULL;
   for (unsigned i = 0; i < g_stub_count; i++) {
@@ -859,16 +922,33 @@ static void *make_stub(const char *name, void *trampoline) {
       goto done;
     }
   }
+#if defined(__aarch64__) || defined(__arm64__)
   uint32_t *p = (uint32_t *)(g_stub_mem + g_stub_count * stub_size);
+#else
+  uint8_t *p = g_stub_mem + g_stub_count * stub_size;
+#endif
   /* The caller's string may be temporary (std::string::c_str): the stub
    * outlives the lookup, so keep a private copy. */
   char *stable = strdup(name);
   if (!stable)
     goto done;
   eom_jit_protect(0);
+#if defined(__aarch64__) || defined(__arm64__)
   emit_imm(p, 16, (uint64_t)(uintptr_t)stable);
   emit_imm(p + 4, 17, (uint64_t)(uintptr_t)trampoline);
   p[8] = 0xd61f0220u; /* br x17 */
+#else
+  /* movabs $stable, %r10; movabs $trampoline, %r11; jmp *%r11 */
+  {
+    uint64_t name_addr = (uint64_t)(uintptr_t)stable;
+    uint64_t tramp_addr = (uint64_t)(uintptr_t)trampoline;
+    p[0] = 0x49; p[1] = 0xba;
+    memcpy(p + 2, &name_addr, sizeof(name_addr));
+    p[10] = 0x49; p[11] = 0xbb;
+    memcpy(p + 12, &tramp_addr, sizeof(tramp_addr));
+    p[20] = 0x41; p[21] = 0xff; p[22] = 0xe3;
+  }
+#endif
   eom_jit_protect(1);
   __builtin___clear_cache((char *)p, (char *)p + stub_size);
   g_stubs[g_stub_count].name = stable;
@@ -1001,7 +1081,67 @@ static int core_make_current(int width, int height) {
   return 1;
 }
 
-#if defined(__aarch64__) || defined(__arm64__)
+/* An app that created a "core" GLX context but then issues fixed-function
+ * commands is really a legacy app (glxgears is the classic case: its gears
+ * are display lists, which a core profile rejects). Demote to the 2.1
+ * compatibility CGL context before the command is lost. */
+static int g_legacy_demoted;
+
+static int legacy_only_op(uint32_t op, const int64_t *i) {
+  switch (op) {
+  case GL_OP_MATRIXMODE: case GL_OP_LOADIDENTITY: case GL_OP_PUSHMATRIX:
+  case GL_OP_POPMATRIX: case GL_OP_ROTATEF: case GL_OP_TRANSLATEF:
+  case GL_OP_TRANSLATED: case GL_OP_FRUSTUM: case GL_OP_BEGIN: case GL_OP_END:
+  case GL_OP_VERTEX3F: case GL_OP_NORMAL3F: case GL_OP_COLOR3F:
+  case GL_OP_SHADMODEL: case GL_OP_GENLISTS: case GL_OP_NEWLIST:
+  case GL_OP_ENDLIST: case GL_OP_CALLLIST: case GL_OP_DELETELISTS:
+  case GL_OP_LIGHTFV: case GL_OP_MATERIALFV: case GL_OP_LOADMATRIXF:
+  case GL_OP_MULTMATRIXF: case GL_OP_ORTHO: case GL_OP_COLOR4UB:
+  case GL_OP_RECTF: case GL_OP_ALPHAFUNC: case GL_OP_FOGF:
+  case GL_OP_FOGFV: case GL_OP_FOGI: case GL_OP_TEXENVF:
+  case GL_OP_TEXENVI: case GL_OP_LINEWIDTH: case GL_OP_POINTSIZE:
+  case GL_OP_POLYGONMODE: case GL_OP_POLYGONOFFSET:
+  case GL_OP_PUSHATTRIB: case GL_OP_POPATTRIB:
+  case GL_OP_SCALEF: case GL_OP_COLOR3D: case GL_OP_COLOR3UB:
+  case GL_OP_COLOR4UBV: case GL_OP_TEXCOORD2I: case GL_OP_TEXENVFV:
+  case GL_OP_VERTEX2D:
+    return 1;
+  case GL_OP_ENABLE: case GL_OP_DISABLE:
+    switch ((GLenum)i[0]) {
+    case GL_LIGHTING: case GL_LIGHT0: case GL_LIGHT1: case GL_LIGHT2:
+    case GL_LIGHT3: case GL_LIGHT4: case GL_LIGHT5: case GL_LIGHT6:
+    case GL_LIGHT7: case GL_TEXTURE_2D: case GL_ALPHA_TEST: case GL_FOG:
+    case GL_COLOR_MATERIAL: case GL_NORMALIZE: case GL_AUTO_NORMAL:
+    case GL_POLYGON_STIPPLE: case GL_LINE_STIPPLE:
+      return 1;
+    default:
+      return 0;
+    }
+  case GL_OP_GETSTRING:
+    /* A core profile returns NULL for GL_EXTENSIONS; only legacy apps ask
+     * for it that way (core apps use glGetStringi). */
+    return (GLenum)i[0] == GL_EXTENSIONS;
+  default:
+    return 0;
+  }
+}
+
+static void leave_core_mode(void) {
+  if (!g_core_mode)
+    return;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[GL-CORE] fixed-function op: back to the compatibility context\n");
+  g_legacy_demoted = 1;
+  g_core_mode = 0;
+  hw_state = 0;
+  /* hw_fbo aliases core_fbo while the core context is current; the legacy
+   * context has its own names. */
+  hw_fbo = hw_color = hw_depth = 0;
+  if (gl_ctx)
+    CGLSetCurrentContext(gl_ctx);
+  hw_init(win_w > 0 ? win_w : 640, win_h > 0 ? win_h : 480);
+}
+
 /* ---- client vertex arrays -> VBO ------------------------------------
  * SDL's GL renderer streams vertices from client memory. A core profile
  * rejects glVertexAttribPointer without a bound buffer, so record the
@@ -1119,6 +1259,7 @@ static int upload_client_indices(GLenum type, GLsizei count, const void *indices
   return 1;
 }
 
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
 static int64_t gl_generic_call(uint64_t *blk) {
   const char *name = (const char *)(uintptr_t)blk[17];
   if (!name || !*name)
@@ -1320,6 +1461,8 @@ static void core_tex_formats(GLint *internal, GLenum *format, int has_internal) 
 static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   double *d = c->d;
   int64_t *i = c->i;
+  if (g_core_mode && legacy_only_op(c->op, i))
+    leave_core_mode();
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[GL-HW-OP] op=%u state=%d\n", c->op, hw_state);
   switch (c->op) {
@@ -1461,24 +1604,35 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     if (hw_state != 1)
       return 0;
     GLuint id = glGenLists((GLsizei)(i[0] > 0 ? i[0] : 1));
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[GL-LIST] gen range=%lld -> id=%u\n", (long long)i[0], id);
     *result = (int64_t)id;
     return 1;
   }
   case GL_OP_NEWLIST:
     if (hw_state != 1)
       return 0;
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[GL-LIST] new id=%lld mode=%#llx\n", (long long)i[0], (unsigned long long)i[1]);
     glNewList((GLuint)i[0], (GLenum)i[1]);
     break;
   case GL_OP_ENDLIST:
     if (hw_state != 1)
       return 0;
     glEndList();
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[GL-LIST] end err=%d\n", (int)glGetError());
     break;
-  case GL_OP_CALLLIST:
+  case GL_OP_CALLLIST: {
     if (hw_state != 1)
       return 0;
+    static int calls;
+    if (getenv("ELFONMAC_DEBUG") && calls++ < 4)
+      fprintf(stderr, "[GL-LIST] call id=%lld islist=%d\n", (long long)i[0],
+              (int)glIsList((GLuint)i[0]));
     glCallList((GLuint)i[0]);
     break;
+  }
   case GL_OP_DELETELISTS:
     if (hw_state != 1)
       return 0;
@@ -1509,11 +1663,23 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       return 0;
     glDrawBuffer(GL_COLOR_ATTACHMENT0_EXT);
     break;
-  case GL_OP_GETSTRING:
+  case GL_OP_GETSTRING: {
     if (hw_state != 1)
       return 0;
-    *result = (int64_t)(uintptr_t)glGetString((GLenum)i[0]);
+    const GLubyte *s = glGetString((GLenum)i[0]);
+#if defined(__x86_64__)
+    /* The generic entry-point bridge is ARM64-only here: advertising the
+     * compat context's extension list makes legacy apps fetch entry points
+     * the shim cannot provide (glActiveTextureARB, ...) and call NULL.
+     * Keep the fixed-function path, which is fully bridged. */
+    if ((GLenum)i[0] == GL_EXTENSIONS)
+      s = (const GLubyte *)"";
+#endif
+    if (!s)
+      s = (const GLubyte *)"";
+    *result = (int64_t)(uintptr_t)s;
     return 1;
+  }
   case GL_OP_GETINTEGERV: {
     if (hw_state != 1 || !i[1])
       return 0;
@@ -2053,6 +2219,50 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     }
     glOrtho(d[0], d[1], d[2], d[3], d[4], d[5]);
     break;
+  case GL_OP_SCALEF:
+    if (hw_state != 1)
+      return 0;
+    glScalef((GLfloat)d[0], (GLfloat)d[1], (GLfloat)d[2]);
+    break;
+  case GL_OP_COLOR3D:
+    if (hw_state != 1)
+      return 0;
+    glColor3d(d[0], d[1], d[2]);
+    break;
+  case GL_OP_COLOR3UB:
+    if (hw_state != 1)
+      return 0;
+    glColor3ub((GLubyte)((uint64_t)i[0] & 255), (GLubyte)(((uint64_t)i[0] >> 8) & 255),
+               (GLubyte)(((uint64_t)i[0] >> 16) & 255));
+    break;
+  case GL_OP_COLOR4UBV:
+    if (hw_state != 1 || !i[0])
+      return 0;
+    glColor4ubv((const GLubyte *)(uintptr_t)i[0]);
+    break;
+  case GL_OP_GETTEXIMAGE: {
+    if (hw_state != 1 || !i[0])
+      return 0;
+    const int64_t *a = (const int64_t *)(uintptr_t)i[0];
+    glGetTexImage((GLenum)a[0], (GLint)a[1], (GLenum)a[2], (GLenum)a[3],
+                  (void *)(uintptr_t)a[4]);
+    break;
+  }
+  case GL_OP_TEXCOORD2I:
+    if (hw_state != 1)
+      return 0;
+    glTexCoord2i((GLint)i[0], (GLint)i[1]);
+    break;
+  case GL_OP_TEXENVFV:
+    if (hw_state != 1 || !i[2])
+      return 0;
+    glTexEnvfv((GLenum)i[0], (GLenum)i[1], (const GLfloat *)(uintptr_t)i[2]);
+    break;
+  case GL_OP_VERTEX2D:
+    if (hw_state != 1)
+      return 0;
+    glVertex2d(d[0], d[1]);
+    break;
   case GL_OP_GENERIC:
     if (hw_state != 1 || !i[0])
       return 0;
@@ -2074,6 +2284,20 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     }
     xwindow = (Window)(uintptr_t)i[0];
     uint32_t ww = 0, hh = 0;
+    if (g_legacy_demoted) {
+      /* The app already proved it is fixed-function: never go back to core. */
+      int bounds = eom_x11_window_bounds((uint64_t)xwindow, &ww, &hh);
+      if (!bounds) {
+        ww = win_w > 0 ? (uint32_t)win_w : 640;
+        hh = win_h > 0 ? (uint32_t)win_h : 480;
+      }
+      win_w = (int)ww;
+      win_h = (int)hh;
+      if (hw_state != 1)
+        hw_init(win_w, win_h);
+      *result = hw_state == 1;
+      return 1;
+    }
     int bounds = eom_x11_window_bounds((uint64_t)xwindow, &ww, &hh);
     if (!bounds) {
       ww = win_w > 0 ? (uint32_t)win_w : 640;
