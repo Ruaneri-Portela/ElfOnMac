@@ -3,6 +3,9 @@
 #include <stdio.h>
 int main(void){
   assert(eom_lfs_namespace("/proc/self")&&eom_lfs_namespace("/sys"));
+  assert(eom_lfs_namespace("/dev/x11")&&eom_lfs_namespace("/dev/x11/Xauthority"));
+  assert(eom_lfs_namespace("/dev/pulseaudio")&&eom_lfs_namespace("/dev/pulseaudio/native"));
+  assert(!eom_lfs_namespace("/dev/x110")&&!eom_lfs_namespace("/dev/pulse"));
   assert(!eom_lfs_namespace("/process")&&!eom_lfs_namespace("/system")&&!eom_lfs_namespace(NULL));
   size_t p=0;unsigned char out[64];uint64_t next;
   assert(eom_lfs_dirent("a\nb",3,&p,out,8,4)==-1&&errno==EINVAL&&p==0);

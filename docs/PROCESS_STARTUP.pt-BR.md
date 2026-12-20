@@ -20,7 +20,7 @@ Stack inicial ELF64 Linux (endereços baixos para altos):
 argc | ponteiros argv | NULL | ponteiros envp | NULL | pares chave/valor auxv | AT_NULL
 ```
 
-Alinhamento de 16 bytes. No Intel, `guest_stack.c` monta vetores com tamanhos verificados, stack de 8 MiB e guard page; copia argv/envp reais e fornece AT_RANDOM, AT_EXECFN, tamanho de página, program headers, entrada e IDs virtuais. ARM64 usa entrada em assembly com stack e auxv preparados por main. Ambos obtêm AT_RANDOM de arc4random_buf. Tamanho de página informado ao convidado difere da granularidade Darwin. Capacidades de CPU e todas as entradas auxv ainda não foram completamente validadas.
+Alinhamento de 16 bytes. No Intel, `src/lib/core/stack.c` monta vetores com tamanhos verificados, stack de 8 MiB e guard page; copia argv/envp reais e fornece AT_RANDOM, AT_EXECFN, tamanho de página, program headers, entrada e IDs virtuais. ARM64 usa entrada em assembly com stack e auxv preparados por main. Ambos obtêm AT_RANDOM de arc4random_buf. Tamanho de página informado ao convidado difere da granularidade Darwin. Capacidades de CPU e todas as entradas auxv ainda não foram completamente validadas.
 
 ## 3. Convenções de syscall
 

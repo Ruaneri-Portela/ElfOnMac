@@ -6,18 +6,26 @@ set(COMMON_SOURCES
   src/lib/proc/threading.c
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
+  src/lib/bind/audio/openal.c
+  src/lib/bind/graphics/opencl.c
+  src/lib/bind/graphics/opencl_handles.c
+  src/lib/bind/graphics/opencl_memory.c
+  src/lib/bind/graphics/vulkan.c
+  src/lib/bind/graphics/macos_window.m
   src/lib/core/elf/dynamic_loader.c
   src/lib/core/elf/relocation.c
   src/lib/bind/graphics/software_renderer.c
   src/lib/net/network_helper.c
   src/lib/fs/dump_helper.c
   src/lib/net/netlink.c
+  src/lib/net/interface_policy.c
   src/lib/sys/host_compat.c
   src/lib/fs/path_resolver.c
   src/lib/bind/libc/bridge.c
   src/lib/bind/libc/startup.S
   src/lib/sys/virtual_memory.c
   src/lib/sys/resource_limits.c
+  src/lib/proc/root_session.c
   src/lib/proc/exec.c
   src/lib/proc/process.c
   src/lib/proc/credentials.c
@@ -119,6 +127,9 @@ file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
 target_include_directories(ElfOnMacCore PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
 target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenGL")
+target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenCL")
+target_link_libraries(ElfOnMacCore PRIVATE "-framework IOKit" "-framework CoreFoundation")
+target_link_libraries(ElfOnMacCore PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework Metal")
 target_link_libraries(ElfOnMacCore PRIVATE ${X11_LIBRARY})
 
 # Preserve the @loader_path/lib install-name scheme after linking.

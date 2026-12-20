@@ -4,6 +4,7 @@
  * (ver opengl.c :: elf_x11_call), evitando protocolo X11 cru no convidado.
  */
 #include "common.h"
+#include <stddef.h>
 
 typedef struct { int dummy; } Display;
 typedef unsigned long Window;
@@ -38,14 +39,16 @@ typedef union {
 #define CopyFromParent 0
 #define AllocNone 0
 
-static Window guest_win;
 static Display guest_display;
 
 static s64 xcall(u64 op, u64 a0, u64 a1, u64 a2, u64 a3) {
   return mod_sys6(0x2000, (s64)op, (s64)a0, (s64)a1, (s64)a2, (s64)a3, 0);
 }
 
-Display *XOpenDisplay(const char *name) { (void)name; xcall(0,0,0,0,0); return &guest_display; }
+Display *XOpenDisplay(const char *name) {
+  (void)name;
+  return xcall(0,0,0,0,0) ? &guest_display : NULL;
+}
 int XCloseDisplay(Display *d) { (void)d; return 0; }
 int DefaultScreen(Display *d) { (void)d; return 0; }
 int DisplayWidth(Display *d, int s) { (void)d;(void)s; return 2560; }
@@ -57,11 +60,15 @@ Window XCreateWindow(Display *d, Window parent, int x, int y,
                      unsigned long vmask, XSetWindowAttributes *attrs) {
   (void)d;(void)parent;(void)bw;(void)depth;(void)class;
   (void)visual;(void)vmask;(void)attrs;
-  guest_win = (Window)xcall(1, (u64)x, (u64)y, w, h);
-  return guest_win;
+  return (Window)xcall(1, (u64)x, (u64)y, w, h);
 }
 int XMapWindow(Display *d, Window w) { (void)d;(void)w; return (int)xcall(2,0,0,0,0); }
 int XDestroyWindow(Display *d, Window w) { (void)d;(void)w; return (int)xcall(5,0,0,0,0); }
+int eomXPutRGBA(Display *d, Window w, const unsigned char *pixels,
+                unsigned int width, unsigned int height) {
+  (void)d;
+  return (int)xcall(6, (u64)w, (u64)pixels, width, height);
+}
 int XFlush(Display *d) { (void)d; return (int)xcall(3,0,0,0,0); }
 int XPending(Display *d) { (void)d; return 0; }
 int XNextEvent(Display *d, XEvent *e) { (void)d; return (int)xcall(4,(u64)e,0,0,0); }

@@ -10,12 +10,14 @@
 #include "guest_limits.h"
 #include "guest_exec.h"
 #include "guest_process.h"
+#include "guest_root_session.h"
 #include "guest_cred.h"
 #include "guest_cred_wire.h"
 #include "guest_fcntl.h"
 #include "nethelper.h"
 #include "threading.h"
 #include "guest_shared_futex.h"
+#include "opengl.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -91,26 +93,30 @@ void eom_add_module(uintptr_t base, size_t size, const char *name) {
   m->size = size;
   snprintf(m->name, sizeof(m->name), "%s", name ? name : "?");
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[MOD] tid=%p pid=%d idx=%d base=%#lx size=%#zx %s\n",
-            (void *)pthread_self(), (int)getpid(), g_eom_nmodules - 1,
-            (unsigned long)base, size, m->name);
+    fprintf(stderr, "[MOD] tid=%p pid=%d idx=%d base=%#lx size=%#zx %s\n", (void *)pthread_self(),
+            (int)getpid(), g_eom_nmodules - 1, (unsigned long)base, size, m->name);
 }
 
 const char *eom_module_name(uintptr_t addr, uintptr_t *offset) {
   for (int i = 0; i < g_eom_nmodules; i++) {
     eom_module_t *m = &g_eom_modules[i];
     if (addr >= m->base && addr < m->base + m->size) {
-      if (offset) *offset = addr - m->base;
+      if (offset)
+        *offset = addr - m->base;
       return m->name;
     }
   }
-  if (offset) *offset = 0;
+  if (offset)
+    *offset = 0;
   return NULL;
 }
 
 /* Resumo leve dos PCs que mais entregam sinal na ponte (sem locks: a
  * contagem e aproximada e serve so para diagnostico). */
-static struct { uint64_t pc; unsigned long count; } fault_top[8];
+static struct {
+  uint64_t pc;
+  unsigned long count;
+} fault_top[8];
 static void eom_note_fault(uint64_t pc) {
   for (int i = 0; i < 8; i++)
     if (fault_top[i].count && fault_top[i].pc == pc) {
@@ -132,8 +138,8 @@ void eom_fault_summary(void) {
       continue;
     uintptr_t off = 0;
     const char *mn = eom_module_name((uintptr_t)fault_top[i].pc, &off);
-    fprintf(stderr, "[FAULTS] %s+%#llx x%lu\n", mn ? mn : "?",
-            (unsigned long long)off, fault_top[i].count);
+    fprintf(stderr, "[FAULTS] %s+%#llx x%lu\n", mn ? mn : "?", (unsigned long long)off,
+            fault_top[i].count);
   }
 }
 
@@ -142,18 +148,19 @@ static char g_sys_root[128];
 static int g_sys_materialized;
 static char g_sys_done_root[128];
 
-static int materialize_sys_tree(const char *guest, const char *host,
-                                unsigned depth);
+static int materialize_sys_tree(const char *guest, const char *host, unsigned depth);
 
 /* /sys is a read-only virtual tree that most applets never touch; building it
  * eagerly cost ~20 ms of every process startup. Materialize on first access. */
 static void materialize_sys_tree_lazy(void) {
   /* Nao usar pthread_once: uma chamada antes de g_sys_root existir marcaria o
    * once como consumido e a arvore nunca seria construida. */
-  if (!g_sys_root[0]) return;
+  if (!g_sys_root[0])
+    return;
   /* Exec em processo chama main() de novo e init_proc_fs cria outra raiz:
    * materializa de novo quando o diretorio muda. */
-  if (g_sys_materialized && !strcmp(g_sys_done_root, g_sys_root)) return;
+  if (g_sys_materialized && !strcmp(g_sys_done_root, g_sys_root))
+    return;
   int rc = materialize_sys_tree("/sys", g_sys_root, 0);
   if (getenv("EOM_DEBUG_SYS"))
     fprintf(stderr, "[SYS] materialize root=%s rc=%d\n", g_sys_root, rc);
@@ -164,8 +171,7 @@ static void materialize_sys_tree_lazy(void) {
 }
 void eom_sys_materialize(void) { materialize_sys_tree_lazy(); }
 
-static int materialize_sys_tree(const char *guest, const char *host,
-                                unsigned depth) {
+static int materialize_sys_tree(const char *guest, const char *host, unsigned depth) {
   if (depth > 12)
     return -1;
   char *data = NULL;
@@ -191,8 +197,7 @@ static int materialize_sys_tree(const char *guest, const char *host,
   }
   mkdir(host, 0755);
   char *save = NULL;
-  for (char *name = strtok_r(data, "\n", &save); name;
-       name = strtok_r(NULL, "\n", &save)) {
+  for (char *name = strtok_r(data, "\n", &save); name; name = strtok_r(NULL, "\n", &save)) {
     if (!*name || strchr(name, '/'))
       continue;
     char child_guest[512], child_host[512];
@@ -231,9 +236,8 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
   uint64_t stored = 0;
   memcpy(&stored, (void *)(uintptr_t)slot, sizeof(stored));
   if (dbg)
-    fprintf(stderr, "[REPAIR] slot=%#llx expected=%#llx stored=%#llx\n",
-            (unsigned long long)slot, (unsigned long long)expected,
-            (unsigned long long)stored);
+    fprintf(stderr, "[REPAIR] slot=%#llx expected=%#llx stored=%#llx\n", (unsigned long long)slot,
+            (unsigned long long)expected, (unsigned long long)stored);
   if (stored != expected)
     return 0;
   mach_vm_address_t region = (mach_vm_address_t)slot;
@@ -241,32 +245,29 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
   vm_region_basic_info_data_64_t region_info;
   mach_port_t region_object = MACH_PORT_NULL;
   mach_msg_type_number_t region_info_count = VM_REGION_BASIC_INFO_COUNT_64;
-  kern_return_t kr = mach_vm_region(
-      mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
-      (vm_region_info_t)&region_info, &region_info_count, &region_object);
+  kern_return_t kr =
+      mach_vm_region(mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
+                     (vm_region_info_t)&region_info, &region_info_count, &region_object);
   if (region_object != MACH_PORT_NULL)
     mach_port_deallocate(mach_task_self(), region_object);
   if (dbg)
-    fprintf(stderr,
-            "[REPAIR] kr=%d region=%#llx size=%#llx prot=%d trusted=%d\n",
-            (int)kr, (unsigned long long)region,
-            (unsigned long long)region_size, (int)region_info.protection,
-            trusted_data_slot);
-  if (kr != KERN_SUCCESS || region > slot ||
-      slot + sizeof(stored) > region + region_size ||
+    fprintf(stderr, "[REPAIR] kr=%d region=%#llx size=%#llx prot=%d trusted=%d\n", (int)kr,
+            (unsigned long long)region, (unsigned long long)region_size,
+            (int)region_info.protection, trusted_data_slot);
+  if (kr != KERN_SUCCESS || region > slot || slot + sizeof(stored) > region + region_size ||
       ((region_info.protection & VM_PROT_EXECUTE) && !trusted_data_slot))
     return 0;
   vm_prot_t original_prot = region_info.protection;
   int changed_protection = 0;
   if (!(original_prot & VM_PROT_WRITE)) {
     mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
-    kern_return_t pk = mach_vm_protect(mach_task_self(), page, vm_page_size,
-                                      FALSE, original_prot | VM_PROT_WRITE);
+    kern_return_t pk =
+        mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, original_prot | VM_PROT_WRITE);
     if (pk == KERN_SUCCESS)
       changed_protection = 1;
     else if (getenv("EOM_DEBUG_REPAIR"))
-      fprintf(stderr, "[REPAIR-PROT] fail slot=%#llx prot=%d kr=%d\n",
-              (unsigned long long)slot, (int)original_prot, (int)pk);
+      fprintf(stderr, "[REPAIR-PROT] fail slot=%#llx prot=%d kr=%d\n", (unsigned long long)slot,
+              (int)original_prot, (int)pk);
   }
   if (!(original_prot & VM_PROT_WRITE) && !changed_protection)
     return 0;
@@ -285,26 +286,22 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
     if (check != fixed) {
       if (getenv("EOM_DEBUG_REPAIR"))
         fprintf(stderr, "[REPAIR-VERIFY] slot=%#llx esperado=%#llx lido=%#llx\n",
-                (unsigned long long)slot, (unsigned long long)fixed,
-                (unsigned long long)check);
+                (unsigned long long)slot, (unsigned long long)fixed, (unsigned long long)check);
       if (changed_protection) {
         mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
-        (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
-                              original_prot);
+        (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, original_prot);
       }
       return 0;
     }
   }
   if (changed_protection) {
     mach_vm_address_t page = slot & ~((mach_vm_address_t)vm_page_size - 1);
-    (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE,
-                          original_prot);
+    (void)mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, original_prot);
   }
   return 1;
 }
 
-const char *map_guest_path_at(int dirfd, const char *path, int follow_final,
-                              char *tmp, size_t n) {
+const char *map_guest_path_at(int dirfd, const char *path, int follow_final, char *tmp, size_t n) {
   /* /sys e sempre virtual (o rootfs em disco nao tem sysfs): resolve para a
    * arvore materializada do host em qualquer hook, nao so no open. */
   if (path && path[0] == '/' && g_sys_root[0] &&
@@ -313,12 +310,26 @@ const char *map_guest_path_at(int dirfd, const char *path, int follow_final,
     snprintf(tmp, n, "%s%s", g_sys_root, path + 4);
     return tmp;
   }
+  /* A virtual directory fd (/dev/x11, /dev/pulseaudio) has no host path:
+   * rebuild the guest path from the lfs table before mapping it. */
+  if (dirfd >= LFS_FD_BASE && path && path[0] != '/' && path[0]) {
+    char base[EOM_PATH_CAP], full[EOM_PATH_CAP];
+    if (lfs_fd_path(dirfd, base, sizeof(base)))
+      return NULL;
+    if (snprintf(full, sizeof(full), "%s/%s", base, path) >= (int)sizeof(full)) {
+      errno = ENAMETOOLONG;
+      return NULL;
+    }
+    path = full;
+    dirfd = -100;
+  }
   if (eom_path_map(g_chroot_dir, g_proc_root, dirfd, path, follow_final, tmp, n))
     return NULL;
   return tmp;
 }
 const char *map_guest_path(const char *path, char *tmp, size_t n) {
-  if (!path) return path;
+  if (!path)
+    return path;
   return map_guest_path_at(-100, path, 1, tmp, n);
 }
 
@@ -326,17 +337,27 @@ const char *map_guest_path(const char *path, char *tmp, size_t n) {
 static void mount_field(FILE *f, const char *path) {
   for (; *path; path++) {
     switch (*path) {
-    case ' ': fputs("\\040", f); break;
-    case '\t': fputs("\\011", f); break;
-    case '\n': fputs("\\012", f); break;
-    case '\\': fputs("\\134", f); break;
-    default: fputc((unsigned char)*path, f);
+    case ' ':
+      fputs("\\040", f);
+      break;
+    case '\t':
+      fputs("\\011", f);
+      break;
+    case '\n':
+      fputs("\\012", f);
+      break;
+    case '\\':
+      fputs("\\134", f);
+      break;
+    default:
+      fputc((unsigned char)*path, f);
     }
   }
 }
 void init_proc_fs(void) {
   char tmpl[] = "/tmp/eom.proc.XXXXXX";
-  if (!mkdtemp(tmpl)) return;
+  if (!mkdtemp(tmpl))
+    return;
   snprintf(g_proc_root, sizeof(g_proc_root), "%s", tmpl);
   char sys_path[512];
   snprintf(sys_path, sizeof(sys_path), "%s/sys", g_proc_root);
@@ -344,8 +365,7 @@ void init_proc_fs(void) {
   snprintf(sys_path, sizeof(sys_path), "%s/sys/kernel", g_proc_root);
   mkdir(sys_path, 0755);
   {
-    static const char *const keys[] = {
-        "hostname", "osrelease", "ostype", "domainname"};
+    static const char *const keys[] = {"hostname", "osrelease", "ostype", "domainname"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
       char guest[128], target[512];
       char *data = NULL;
@@ -356,11 +376,11 @@ void init_proc_fs(void) {
         free(data);
         continue;
       }
-      snprintf(target, sizeof(target), "%s/sys/kernel/%s", g_proc_root,
-               keys[i]);
+      snprintf(target, sizeof(target), "%s/sys/kernel/%s", g_proc_root, keys[i]);
       FILE *sysf = fopen(target, "w");
       if (sysf) {
-        if (len) fwrite(data, 1, len, sysf);
+        if (len)
+          fwrite(data, 1, len, sysf);
         fclose(sysf);
       }
       free(data);
@@ -372,6 +392,31 @@ void init_proc_fs(void) {
     char proc_sys_host[512];
     snprintf(proc_sys_host, sizeof(proc_sys_host), "%s/sys", g_proc_root);
     materialize_sys_tree("/proc/sys", proc_sys_host, 0);
+  }
+  /* Linux defaults for unmapped IDs. Do not advertise namespace support. */
+  {
+    static const char *const defaults[][2] = {
+        {"kernel/overflowuid", "65534\n"},
+        {"kernel/overflowgid", "65534\n"},
+    };
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+      char path[512];
+      snprintf(path, sizeof(path), "%s/sys/%s", g_proc_root, defaults[i][0]);
+      char dir[512];
+      snprintf(dir, sizeof(dir), "%s", path);
+      char *slash = strrchr(dir, '/');
+      if (!slash)
+        continue;
+      *slash = 0;
+      mkdir(dir, 0755);
+      if (!access(path, F_OK))
+        continue; /* o host tem valor real: preserva */
+      FILE *f = fopen(path, "w");
+      if (f) {
+        fputs(defaults[i][1], f);
+        fclose(f);
+      }
+    }
   }
   /* Reusa a raiz /sys quando main() reentra no mesmo processo (exec em
    * processo): um cwd herdado dentro da arvore antiga deixaria de bater
@@ -429,10 +474,16 @@ void init_proc_fs(void) {
   }
   snprintf(path, sizeof(path), "%s/uptime", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "0.00 0.00\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "0.00 0.00\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/loadavg", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "0.00 0.00 0.00 1/1 1\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "0.00 0.00 0.00 1/1 1\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/version", g_proc_root);
   f = fopen(path, "w");
   if (f) {
@@ -443,9 +494,8 @@ void init_proc_fs(void) {
   snprintf(path, sizeof(path), "%s/stat", g_proc_root);
   f = fopen(path, "w");
   if (f) {
-    fprintf(f,
-            "cpu  0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 0\n"
-            "processes 1\nprocs_running 1\nprocs_blocked 0\n");
+    fprintf(f, "cpu  0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 0\n"
+               "processes 1\nprocs_running 1\nprocs_blocked 0\n");
     fclose(f);
   }
   snprintf(path, sizeof(path), "%s/1", g_proc_root);
@@ -453,37 +503,47 @@ void init_proc_fs(void) {
   snprintf(path, sizeof(path), "%s/1/stat", g_proc_root);
   f = fopen(path, "w");
   if (f) {
-    fprintf(f,
-            "1 (busybox) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    fprintf(f, "1 (busybox) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+               "0 0 0 0\n");
     fclose(f);
   }
   snprintf(path, sizeof(path), "%s/1/statm", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "1000 200 100 10 0 300 0\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "1000 200 100 10 0 300 0\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/1/status", g_proc_root);
   f = fopen(path, "w");
   if (f) {
-    fprintf(f,
-            "Name:\tbusybox\nState:\tS (sleeping)\nPid:\t1\nPPid:\t0\n"
-            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n");
+    fprintf(f, "Name:\tbusybox\nState:\tS (sleeping)\nPid:\t1\nPPid:\t0\n"
+               "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n");
     fclose(f);
   }
   snprintf(path, sizeof(path), "%s/1/cmdline", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "busybox\0"); fclose(f); }
+  if (f) {
+    fprintf(f, "busybox\0");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/1/comm", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "busybox\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "busybox\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/1/environ", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "PATH=/usr/bin:/bin\0TERM=dumb\0"); fclose(f); }
+  if (f) {
+    fprintf(f, "PATH=/usr/bin:/bin\0TERM=dumb\0");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/1/maps", g_proc_root);
   f = fopen(path, "w");
   if (f) {
-    fprintf(f,
-            "400000-524000 r-xp 00000000 00:00 0  /bin/busybox\n"
-            "100000000-101000000 rw-p 00000000 00:00 0  [heap]\n"
-            "16f000000-16f800000 rw-p 00000000 00:00 0  [stack]\n");
+    fprintf(f, "400000-524000 r-xp 00000000 00:00 0  /bin/busybox\n"
+               "100000000-101000000 rw-p 00000000 00:00 0  [heap]\n"
+               "16f000000-16f800000 rw-p 00000000 00:00 0  [stack]\n");
     fclose(f);
   }
   snprintf(path, sizeof(path), "%s/1/task", g_proc_root);
@@ -493,8 +553,8 @@ void init_proc_fs(void) {
   snprintf(path, sizeof(path), "%s/1/task/1/stat", g_proc_root);
   f = fopen(path, "w");
   if (f) {
-    fprintf(f,
-            "1 (busybox) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    fprintf(f, "1 (busybox) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+               "0 0 0 0\n");
     fclose(f);
   }
   snprintf(path, sizeof(path), "%s/1/fd", g_proc_root);
@@ -537,7 +597,8 @@ void init_proc_fs(void) {
     if (lfs_generate("/proc/net/dev", &data, &len, &is_dir) == 0 && !is_dir) {
       f = fopen(path, "w");
       if (f) {
-        if (len) fwrite(data, 1, len, f);
+        if (len)
+          fwrite(data, 1, len, f);
         fclose(f);
       }
     }
@@ -576,20 +637,30 @@ void init_proc_fs(void) {
   }
   snprintf(path, sizeof(path), "%s/modules", g_proc_root);
   f = fopen(path, "w");
-  if (f) fclose(f);
+  if (f)
+    fclose(f);
   snprintf(path, sizeof(path), "%s/osrelease", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "6.6.0-elfonmac\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "6.6.0-elfonmac\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/partitions", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "major minor  #blocks  name\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "major minor  #blocks  name\n");
+    fclose(f);
+  }
   /* Nenhum dispositivo de bloco Linux e exposto pelo executor. */
   snprintf(path, sizeof(path), "%s/diskstats", g_proc_root);
   f = fopen(path, "w");
-  if (f) fclose(f);
+  if (f)
+    fclose(f);
   snprintf(path, sizeof(path), "%s/cmdline", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fclose(f); }
+  if (f) {
+    fclose(f);
+  }
   /* sysctl(8) walks /proc/sys; provide a read-only Linux view backed by the
    * host's identity rather than exposing the host's native sysctl namespace. */
   snprintf(path, sizeof(path), "%s/sys", g_proc_root);
@@ -601,16 +672,28 @@ void init_proc_fs(void) {
     snprintf(hostname, sizeof(hostname), "localhost");
   snprintf(path, sizeof(path), "%s/sys/kernel/hostname", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "%s\n", hostname); fclose(f); }
+  if (f) {
+    fprintf(f, "%s\n", hostname);
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/sys/kernel/osrelease", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "6.6.0-elfonmac\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "6.6.0-elfonmac\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/sys/kernel/ostype", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "Linux\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "Linux\n");
+    fclose(f);
+  }
   snprintf(path, sizeof(path), "%s/sys/kernel/domainname", g_proc_root);
   f = fopen(path, "w");
-  if (f) { fprintf(f, "(none)\n"); fclose(f); }
+  if (f) {
+    fprintf(f, "(none)\n");
+    fclose(f);
+  }
 }
 
 /* ---- /proc dinamico: a arvore temporaria da estrutura, mas o conteudo
@@ -643,7 +726,27 @@ static void proc_touch(const char *path) {
     fclose(f);
 }
 
+/* Rebuilding a pid dir costs hundreds of syscalls (fd symlinks). Pollers
+ * such as the GIO mount monitor reopen /proc files in a tight loop, so a
+ * short per-pid TTL keeps the tree fresh enough without starving the UI. */
+static int proc_pid_recent(int pid) {
+  static struct {
+    int pid;
+    uint64_t ns;
+  } cache[8];
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+  size_t slot = (size_t)pid % 8;
+  if (cache[slot].pid == pid && now - cache[slot].ns < 100000000ull)
+    return 1;
+  cache[slot].pid = pid;
+  cache[slot].ns = now;
+  return 0;
+}
 static void proc_ensure_pid_dir(int pid) {
+  if (proc_pid_recent(pid))
+    return;
   char dir[512], sub[600];
   snprintf(dir, sizeof(dir), "%s/%d", g_proc_root, pid);
   mkdir(dir, 0755);
@@ -654,8 +757,8 @@ static void proc_ensure_pid_dir(int pid) {
   mkdir(sub, 0755);
   snprintf(sub, sizeof(sub), "%s/fd", dir);
   mkdir(sub, 0755);
-  static const char *files[] = {"stat",     "status", "cmdline", "comm",
-                                "environ",  "maps",   "statm",   "io"};
+  static const char *files[] = {"stat",    "status", "cmdline", "comm",
+                                "environ", "maps",   "statm",   "io"};
   for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
     char fp[600];
     snprintf(fp, sizeof(fp), "%s/%s", dir, files[i]);
@@ -749,7 +852,10 @@ static void proc_ensure_pids(void) {
       int pid = atoi(e->d_name);
       int alive = 0;
       for (int i = 0; i < count; i++)
-        if ((int)k[i].kp_proc.p_pid == pid) { alive = 1; break; }
+        if ((int)k[i].kp_proc.p_pid == pid) {
+          alive = 1;
+          break;
+        }
       if (alive && rooted && pid != 1 && !eom_guest_pid_visible(pid))
         alive = 0;
       if (!alive && pid != getpid()) {
@@ -784,6 +890,8 @@ static void proc_refresh(const char *guest_path) {
   if (!g_proc_root[0] || !guest_path ||
       (strcmp(guest_path, "/proc") != 0 && strncmp(guest_path, "/proc/", 6)))
     return;
+  if (getenv("EOM_PROCDEBUG"))
+    fprintf(stderr, "[PROC] refresh %s\n", guest_path);
   char pathbuf[1024];
   snprintf(pathbuf, sizeof(pathbuf), "%s", guest_path);
   size_t pl = strlen(pathbuf);
@@ -796,14 +904,13 @@ static void proc_refresh(const char *guest_path) {
   /* /proc/<pid>/... e /proc/self/...: garante a estrutura do pid */
   const char *rest = pathbuf + 6;
   int pid = 0;
-  if (!strcmp(rest, "self") || !strncmp(rest, "self/", 5) ||
-      !strcmp(rest, "thread-self") || !strncmp(rest, "thread-self/", 12)) {
+  if (!strcmp(rest, "self") || !strncmp(rest, "self/", 5) || !strcmp(rest, "thread-self") ||
+      !strncmp(rest, "thread-self/", 12)) {
     pid = getpid();
     proc_update_self_links();
   } else if (isdigit((unsigned char)rest[0]))
     pid = atoi(rest);
-  if (pid > 0 && (!(g_chroot_dir && *g_chroot_dir) || pid == 1 ||
-                  eom_guest_pid_visible(pid)))
+  if (pid > 0 && (!(g_chroot_dir && *g_chroot_dir) || pid == 1 || eom_guest_pid_visible(pid)))
     proc_ensure_pid_dir(pid);
   /* symlinks magicos nao sao arquivos regulares */
   size_t bl = strlen(pathbuf);
@@ -844,8 +951,7 @@ static void proc_refresh(const char *guest_path) {
     /* Materializa os filhos listados: readdir do convidado enxerga o
      * diretorio real, nao a lista virtual. Conteudo e regenerado no open. */
     char *save = NULL;
-    for (char *name = strtok_r(data, "\n", &save); name;
-         name = strtok_r(NULL, "\n", &save)) {
+    for (char *name = strtok_r(data, "\n", &save); name; name = strtok_r(NULL, "\n", &save)) {
       if (!*name || strchr(name, '/'))
         continue;
       char child[1400];
@@ -860,10 +966,26 @@ static void proc_refresh(const char *guest_path) {
     free(data);
     return;
   }
-  FILE *f = fopen(target, "w");
+  /* Rewrite only when the content changed: mount monitors watch these
+   * files with inotify, and an unconditional write on every open fed a
+   * reopen/write feedback loop. */
+  int unchanged = 0;
+  {
+    struct stat st;
+    if (stat(target, &st) == 0 && (size_t)st.st_size == len) {
+      FILE *old = fopen(target, "r");
+      if (old) {
+        char *prev = len ? malloc(len) : NULL;
+        unchanged = prev && fread(prev, 1, len, old) == len && !memcmp(prev, data, len);
+        free(prev);
+        fclose(old);
+      }
+    }
+  }
+  FILE *f = unchanged ? NULL : fopen(target, "w");
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[PROC] refresh %s -> %s data=%p len=%zu open=%d\n",
-            pathbuf, target, (void *)data, len, f != NULL);
+    fprintf(stderr, "[PROC] refresh %s -> %s data=%p len=%zu open=%d\n", pathbuf, target,
+            (void *)data, len, f != NULL);
   if (f) {
     fwrite(data, 1, len, f);
     fclose(f);
@@ -910,9 +1032,7 @@ static inline uintptr_t enter_host_tls(void) {
   EOM_WRITE_TP(g_host_tp);
   return tp;
 }
-static inline void leave_host_tls(uintptr_t tp) {
-  EOM_WRITE_TP(tp);
-}
+static inline void leave_host_tls(uintptr_t tp) { EOM_WRITE_TP(tp); }
 
 /* Guarda de TLS com cleanup: qualquer `return` restaura o TP. Substitui os
  * pares enter/leave manuais, que vazavam o TP do host em caminhos de erro. */
@@ -939,7 +1059,7 @@ static tls_guard_t tls_guard_enter(void) {
 /* Direct libc-stub bindings call into Darwin without crossing a syscall
  * trampoline. Expose the same host-TP guard for those ABI adapters. */
 uintptr_t eom_host_tls_enter(void) {
-  tls_guard_t g=tls_guard_enter();
+  tls_guard_t g = tls_guard_enter();
   return g.tp;
 }
 void eom_host_tls_leave(uintptr_t guest_tp) {
@@ -953,70 +1073,123 @@ void eom_host_tls_leave(uintptr_t guest_tp) {
  * ============================================================ */
 int to_linux_errno(int e) {
   switch (e) {
-  case EAGAIN: return 11;
-  case EINPROGRESS: return 115;
-  case EALREADY: return 114;
-  case ENOTSOCK: return 88;
-  case EDESTADDRREQ: return 89;
-  case EMSGSIZE: return 90;
-  case EPROTOTYPE: return 91;
-  case ENOPROTOOPT: return 92;
-  case EPROTONOSUPPORT: return 93;
-  case EAFNOSUPPORT: return 97;
-  case EADDRINUSE: return 98;
-  case EADDRNOTAVAIL: return 99;
-  case ENETDOWN: return 100;
-  case ENETUNREACH: return 101;
-  case ENETRESET: return 102;
-  case ECONNABORTED: return 103;
-  case ECONNRESET: return 104;
-  case ENOBUFS: return 105;
-  case EISCONN: return 106;
-  case ENOTCONN: return 107;
-  case ESHUTDOWN: return 108;
-  case ETOOMANYREFS: return 109;
-  case ETIMEDOUT: return 110;
-  case ECONNREFUSED: return 111;
-  case ELOOP: return 40;
-  case ENAMETOOLONG: return 36;
-  case EHOSTDOWN: return 112;
-  case EHOSTUNREACH: return 113;
-  case ENOTEMPTY: return 39;
-  case EDQUOT: return 122;
-  case ESTALE: return 116;
-  case ENOSYS: return 38;
-  case ENOTSUP: return 95;
+  case EAGAIN:
+    return 11;
+  case EINPROGRESS:
+    return 115;
+  case EALREADY:
+    return 114;
+  case ENOTSOCK:
+    return 88;
+  case EDESTADDRREQ:
+    return 89;
+  case EMSGSIZE:
+    return 90;
+  case EPROTOTYPE:
+    return 91;
+  case ENOPROTOOPT:
+    return 92;
+  case EPROTONOSUPPORT:
+    return 93;
+  case EAFNOSUPPORT:
+    return 97;
+  case EADDRINUSE:
+    return 98;
+  case EADDRNOTAVAIL:
+    return 99;
+  case ENETDOWN:
+    return 100;
+  case ENETUNREACH:
+    return 101;
+  case ENETRESET:
+    return 102;
+  case ECONNABORTED:
+    return 103;
+  case ECONNRESET:
+    return 104;
+  case ENOBUFS:
+    return 105;
+  case EISCONN:
+    return 106;
+  case ENOTCONN:
+    return 107;
+  case ESHUTDOWN:
+    return 108;
+  case ETOOMANYREFS:
+    return 109;
+  case ETIMEDOUT:
+    return 110;
+  case ECONNREFUSED:
+    return 111;
+  case ELOOP:
+    return 40;
+  case ENAMETOOLONG:
+    return 36;
+  case EHOSTDOWN:
+    return 112;
+  case EHOSTUNREACH:
+    return 113;
+  case ENOTEMPTY:
+    return 39;
+  case EDQUOT:
+    return 122;
+  case ESTALE:
+    return 116;
+  case ENOSYS:
+    return 38;
+  case ENOTSUP:
+    return 95;
 #if EOPNOTSUPP != ENOTSUP
-  case EOPNOTSUPP: return 95;
+  case EOPNOTSUPP:
+    return 95;
 #endif
-  case EDEADLK: return 35;
-  case ENOLCK: return 37;
-  case EOVERFLOW: return 75;
-  case EILSEQ: return 84;
-  case ECANCELED: return 125;
-  case EBADMSG: return 74;
-  case ENODATA: return 61;
+  case EDEADLK:
+    return 35;
+  case ENOLCK:
+    return 37;
+  case EOVERFLOW:
+    return 75;
+  case EILSEQ:
+    return 84;
+  case ECANCELED:
+    return 125;
+  case EBADMSG:
+    return 74;
+  case ENODATA:
+    return 61;
 #if defined(ENOATTR) && ENOATTR != ENODATA
-  case ENOATTR: return 61; /* atributo ausente: Linux usa ENODATA */
+  case ENOATTR:
+    return 61; /* atributo ausente: Linux usa ENODATA */
 #endif
-  case ENOSR: return 63;
-  case ENOSTR: return 60;
-  case ETIME: return 62;
-  case EPROTO: return 71;
-  case EIDRM: return 43;
-  case ENOMSG: return 42;
-  case EMULTIHOP: return 72;
-  case ENOLINK: return 67;
-  case ESOCKTNOSUPPORT: return 94;
-  case EPFNOSUPPORT: return 96;
-  default: return e; /* 1..34 são iguais */
+  case ENOSR:
+    return 63;
+  case ENOSTR:
+    return 60;
+  case ETIME:
+    return 62;
+  case EPROTO:
+    return 71;
+  case EIDRM:
+    return 43;
+  case ENOMSG:
+    return 42;
+  case EMULTIHOP:
+    return 72;
+  case ENOLINK:
+    return 67;
+  case ESOCKTNOSUPPORT:
+    return 94;
+  case EPFNOSUPPORT:
+    return 96;
+  default:
+    return e; /* 1..34 são iguais */
   }
 }
 
-#define RET(call)                                                             \
-  ({                                                                          \
-    long _r = (long)(call);                                                   \
-    _r == -1 ? -to_linux_errno(errno) : _r;                                   \
+#define RET(call)                                                                                  \
+  ({                                                                                               \
+    long _r = (long)(call);                                                                        \
+    _r == -1 ? -to_linux_errno(errno) : _r;                                                        \
   })
 
 static long fail(int linux_errno) { return -linux_errno; }
@@ -1039,9 +1212,14 @@ long hook_personality(unsigned long persona) {
     return RET(-1);
   return (long)old;
 }
+/* Tools such as psutil query their own pid explicitly (who = getpid()),
+ * not only the Linux "0 means self" form. */
+static int ioprio_self(int which, int who) {
+  return which == 1 && (who == 0 || who == getpid());
+}
 long hook_ioprio_get(int which, int who) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (which != 1 || who != 0)
+  if (!ioprio_self(which, who))
     return fail(3); /* ESRCH: only the current guest process is virtualized. */
   const char *saved = getenv("EOM_GUEST_IOPRIO");
   return saved ? (long)strtol(saved, NULL, 0) : 0;
@@ -1050,7 +1228,7 @@ long hook_ioprio_set(int which, int who, int priority) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   int cls = (priority >> 13) & 7;
   int data = priority & 0x1fff;
-  if (which != 1 || who != 0)
+  if (!ioprio_self(which, who))
     return fail(3); /* ESRCH */
   if (cls > 3 || (cls == 1 || cls == 2) && data > 7)
     return fail(22); /* EINVAL */
@@ -1078,38 +1256,55 @@ long hook_ioprio_set(int which, int who, int priority) {
 #define LINUX_AT_EMPTY_PATH 0x1000
 #define LINUX_AT_REMOVEDIR 0x200
 
-static int mac_dirfd(int fd) {
-  return fd == LINUX_AT_FDCWD ? AT_FDCWD : fd;
-}
+static int mac_dirfd(int fd) { return fd == LINUX_AT_FDCWD ? AT_FDCWD : fd; }
 
 static int linux_to_mac_open_flags(int f) {
   int m = f & 3; /* O_RDONLY/O_WRONLY/O_RDWR are identical */
-  if (f & LINUX_O_CREAT) m |= O_CREAT;
-  if (f & LINUX_O_EXCL) m |= O_EXCL;
-  if (f & LINUX_O_TRUNC) m |= O_TRUNC;
-  if (f & LINUX_O_APPEND) m |= O_APPEND;
-  if (f & LINUX_O_NONBLOCK) m |= O_NONBLOCK;
-  if (f & LINUX_O_NOCTTY) m |= O_NOCTTY;
+  if (f & LINUX_O_CREAT)
+    m |= O_CREAT;
+  if (f & LINUX_O_EXCL)
+    m |= O_EXCL;
+  if (f & LINUX_O_TRUNC)
+    m |= O_TRUNC;
+  if (f & LINUX_O_APPEND)
+    m |= O_APPEND;
+  if (f & LINUX_O_NONBLOCK)
+    m |= O_NONBLOCK;
+  if (f & LINUX_O_NOCTTY)
+    m |= O_NOCTTY;
   /* Sem O_DIRECTORY um open de arquivo comum "passa" e o mv do convidado
    * conclui que o destino e um diretorio (ex.: /etc/shells/shells.tmp). */
-  if (f & LINUX_O_DIRECTORY) m |= O_DIRECTORY;
-  if (f & LINUX_O_NOFOLLOW) m |= O_NOFOLLOW;
-  if (f & LINUX_O_CLOEXEC) m |= O_CLOEXEC;
-  if (f & LINUX_O_SYNC) m |= O_FSYNC;
+  if (f & LINUX_O_DIRECTORY)
+    m |= O_DIRECTORY;
+  if (f & LINUX_O_NOFOLLOW)
+    m |= O_NOFOLLOW;
+  if (f & LINUX_O_CLOEXEC)
+    m |= O_CLOEXEC;
+  if (f & LINUX_O_SYNC)
+    m |= O_FSYNC;
   return m;
 }
 
 static int mac_to_linux_open_flags(int f) {
   int l = f & 3;
-  if (f & O_CREAT) l |= LINUX_O_CREAT;
-  if (f & O_EXCL) l |= LINUX_O_EXCL;
-  if (f & O_TRUNC) l |= LINUX_O_TRUNC;
-  if (f & O_APPEND) l |= LINUX_O_APPEND;
-  if (f & O_NONBLOCK) l |= LINUX_O_NONBLOCK;
-  if (f & O_DIRECTORY) l |= LINUX_O_DIRECTORY;
-  if (f & O_NOFOLLOW) l |= LINUX_O_NOFOLLOW;
-  if (f & O_CLOEXEC) l |= LINUX_O_CLOEXEC;
-  if (f & O_FSYNC) l |= LINUX_O_SYNC;
+  if (f & O_CREAT)
+    l |= LINUX_O_CREAT;
+  if (f & O_EXCL)
+    l |= LINUX_O_EXCL;
+  if (f & O_TRUNC)
+    l |= LINUX_O_TRUNC;
+  if (f & O_APPEND)
+    l |= LINUX_O_APPEND;
+  if (f & O_NONBLOCK)
+    l |= LINUX_O_NONBLOCK;
+  if (f & O_DIRECTORY)
+    l |= LINUX_O_DIRECTORY;
+  if (f & O_NOFOLLOW)
+    l |= LINUX_O_NOFOLLOW;
+  if (f & O_CLOEXEC)
+    l |= LINUX_O_CLOEXEC;
+  if (f & O_FSYNC)
+    l |= LINUX_O_SYNC;
   return l;
 }
 
@@ -1119,10 +1314,12 @@ static int mac_to_linux_open_flags(int f) {
 static void sem_undo_apply(void);
 static void sem_undo_record(int semid, int semnum, int adj);
 long hook_exit_group(int code) {
+  eom_tty_restore();
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (elf_debug())
     fprintf(stderr, "[DBG] exit_group(%d) pid=%d\n", code, getpid());
   sem_undo_apply(); /* SEM_UNDO: desfaz ajustes do processo que sai */
+  eom_root_session_close();
   _exit(code); /* exit_group terminates all host threads, not just caller */
 }
 extern __thread int *g_clear_child_tid;
@@ -1134,34 +1331,38 @@ long hook_set_tid_address(void *tidptr) {
     extern uintptr_t eom_shadow_tp(uint64_t *);
     const char *wo = getenv("EOM_HW_WATCH_TPOFF");
     if (wo && !g_hw_watch_on) {
-      uintptr_t addr =
-          eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
+      uintptr_t addr = eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
       int wrc = eom_hw_watch(addr);
       if (wrc == 0) {
         g_hw_watch_on = 1;
         g_hw_watch_at = addr;
-        fprintf(stderr, "[HW-WATCH] armed %#llx (tp%+lld) thread=%d\n",
-                (unsigned long long)addr, (long long)strtoll(wo, NULL, 0),
-                getpid());
+        fprintf(stderr, "[HW-WATCH] armed %#llx (tp%+lld) thread=%d\n", (unsigned long long)addr,
+                (long long)strtoll(wo, NULL, 0), getpid());
       } else {
-        fprintf(stderr, "[HW-WATCH] arm failed %#llx rc=%d\n",
-                (unsigned long long)addr, wrc);
+        fprintf(stderr, "[HW-WATCH] arm failed %#llx rc=%d\n", (unsigned long long)addr, wrc);
       }
     }
   }
-  g_clear_child_tid=tidptr;
+  g_clear_child_tid = tidptr;
   return hook_gettid();
 }
-long hook_set_robust_list(void *head, size_t len) { (void)head; (void)len; return 0; }
+long hook_set_robust_list(void *head, size_t len) {
+  (void)head;
+  (void)len;
+  return 0;
+}
 long hook_get_robust_list(int tid, void **head, size_t *len) {
-  (void)tid; (void)head; (void)len;
+  (void)tid;
+  (void)head;
+  (void)len;
   return fail(38); /* ENOSYS: musl treats this as "not supported" */
 }
 /* Sinal de engine: o HVF executa um unico processo virtual (pid 1);
  * o backend native devolve o pid do host. */
 int g_engine_is_hvf;
 long hook_getpid(void) {
-  if (g_engine_is_hvf) return 1;
+  if (g_engine_is_hvf)
+    return 1;
   return getpid();
 }
 long hook_getppid(void) { return getppid(); }
@@ -1173,81 +1374,121 @@ long hook_gettid(void) {
 /* Virtual credentials are intentionally separate from Darwin credentials.
  * They describe the Linux userland; host filesystem permissions still apply. */
 static eom_cred guest_cred;
-static pthread_once_t cred_once=PTHREAD_ONCE_INIT;
-static pthread_mutex_t cred_lock=PTHREAD_MUTEX_INITIALIZER;
-static void cred_prepare(void){pthread_mutex_lock(&cred_lock);}
-static void cred_release(void){pthread_mutex_unlock(&cred_lock);}
-static void cred_init(void){
+static pthread_once_t cred_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t cred_lock = PTHREAD_MUTEX_INITIALIZER;
+static void cred_prepare(void) { pthread_mutex_lock(&cred_lock); }
+static void cred_release(void) { pthread_mutex_unlock(&cred_lock); }
+static void cred_init(void) {
   int rooted = g_chroot_dir && *g_chroot_dir;
-  eom_ids_init(&guest_cred.uid,rooted?0:getuid(),rooted?0:geteuid());
-  eom_ids_init(&guest_cred.gid,rooted?0:getgid(),rooted?0:getegid());
+  eom_ids_init(&guest_cred.uid, rooted ? 0 : getuid(), rooted ? 0 : geteuid());
+  eom_ids_init(&guest_cred.gid, rooted ? 0 : getgid(), rooted ? 0 : getegid());
   gid_t native[EOM_GROUP_MAX];
-  int n=rooted?0:getgroups(EOM_GROUP_MAX,native);
-  if(n>=0){
-    guest_cred.ngroups=(size_t)n;
-    for(int i=0;i<n;i++)guest_cred.groups[i]=native[i];
+  int n = rooted ? 0 : getgroups(EOM_GROUP_MAX, native);
+  if (n >= 0) {
+    guest_cred.ngroups = (size_t)n;
+    for (int i = 0; i < n; i++)
+      guest_cred.groups[i] = native[i];
   }
-  const char *wire=getenv(EOM_CRED_KEY);
-  if(wire){
-    if(eom_cred_decode(wire,&guest_cred)){
-      static const char msg[]="[-] invalid virtual credential state\n";
-      (void)write(2,msg,sizeof(msg)-1);_exit(126);
+  const char *wire = getenv(EOM_CRED_KEY);
+  if (wire) {
+    if (eom_cred_decode(wire, &guest_cred)) {
+      static const char msg[] = "[-] invalid virtual credential state\n";
+      (void)write(2, msg, sizeof(msg) - 1);
+      _exit(126);
     }
     unsetenv(EOM_CRED_KEY);
   }
-  pthread_atfork(cred_prepare,cred_release,cred_release);
+  pthread_atfork(cred_prepare, cred_release, cred_release);
 }
-void eom_guest_cred_init(void){pthread_once(&cred_once,cred_init);}
-static void cred_enter(void){
-  pthread_once(&cred_once,cred_init);
+void eom_guest_cred_init(void) { pthread_once(&cred_once, cred_init); }
+static void cred_enter(void) {
+  pthread_once(&cred_once, cred_init);
   pthread_mutex_lock(&cred_lock);
 }
-#define CRED_CHANGE(action) do {cred_enter();int _rc=(action);int _saved=errno;cred_release();if(_rc<0){errno=_saved;return RET(-1);}return 0;}while(0)
-long hook_setuid(unsigned id){
-  if(id==EOM_ID_KEEP)return fail(22);
-  CRED_CHANGE(eom_ids_set(&guest_cred.uid,id));
+#define CRED_CHANGE(action)                                                                        \
+  do {                                                                                             \
+    cred_enter();                                                                                  \
+    int _rc = (action);                                                                            \
+    int _saved = errno;                                                                            \
+    cred_release();                                                                                \
+    if (_rc < 0) {                                                                                 \
+      errno = _saved;                                                                              \
+      return RET(-1);                                                                              \
+    }                                                                                              \
+    return 0;                                                                                      \
+  } while (0)
+long hook_setuid(unsigned id) {
+  if (id == EOM_ID_KEEP)
+    return fail(22);
+  CRED_CHANGE(eom_ids_set(&guest_cred.uid, id));
 }
-long hook_setgid(unsigned id){
-  if(id==EOM_ID_KEEP)return fail(22);
-  CRED_CHANGE(eom_ids_set(&guest_cred.gid,id));
+long hook_setgid(unsigned id) {
+  if (id == EOM_ID_KEEP)
+    return fail(22);
+  CRED_CHANGE(eom_ids_set(&guest_cred.gid, id));
 }
-long hook_setreuid(unsigned r,unsigned e){CRED_CHANGE(eom_ids_setre(&guest_cred.uid,r,e));}
-long hook_setregid(unsigned r,unsigned e){CRED_CHANGE(eom_ids_setre(&guest_cred.gid,r,e));}
-long hook_setresuid(unsigned r,unsigned e,unsigned v){CRED_CHANGE(eom_ids_setres(&guest_cred.uid,r,e,v));}
-long hook_setresgid(unsigned r,unsigned e,unsigned v){CRED_CHANGE(eom_ids_setres(&guest_cred.gid,r,e,v));}
+long hook_setreuid(unsigned r, unsigned e) { CRED_CHANGE(eom_ids_setre(&guest_cred.uid, r, e)); }
+long hook_setregid(unsigned r, unsigned e) { CRED_CHANGE(eom_ids_setre(&guest_cred.gid, r, e)); }
+long hook_setresuid(unsigned r, unsigned e, unsigned v) {
+  CRED_CHANGE(eom_ids_setres(&guest_cred.uid, r, e, v));
+}
+long hook_setresgid(unsigned r, unsigned e, unsigned v) {
+  CRED_CHANGE(eom_ids_setres(&guest_cred.gid, r, e, v));
+}
 #undef CRED_CHANGE
-static long cred_getres(eom_ids *id,unsigned *r,unsigned *e,unsigned *v){
-  if(!r||!e||!v)return fail(14);
-  cred_enter();*r=id->real;*e=id->effective;*v=id->saved;cred_release();
+static long cred_getres(eom_ids *id, unsigned *r, unsigned *e, unsigned *v) {
+  if (!r || !e || !v)
+    return fail(14);
+  cred_enter();
+  *r = id->real;
+  *e = id->effective;
+  *v = id->saved;
+  cred_release();
   return 0;
 }
-long hook_getresuid(unsigned *r,unsigned *e,unsigned *v){return cred_getres(&guest_cred.uid,r,e,v);}
-long hook_getresgid(unsigned *r,unsigned *e,unsigned *v){return cred_getres(&guest_cred.gid,r,e,v);}
-long hook_setfsuid(unsigned id){
-  uint32_t old;
-  cred_enter();int rc=eom_ids_setfs(&guest_cred.uid,id,&old);
-  int saved=errno;cred_release();
-  /* Linux returns the previous fsuid even when the change is denied. */
-  (void)rc;(void)saved;
-  return old;
+long hook_getresuid(unsigned *r, unsigned *e, unsigned *v) {
+  return cred_getres(&guest_cred.uid, r, e, v);
 }
-long hook_setfsgid(unsigned id){
-  uint32_t old;
-  cred_enter();int rc=eom_ids_setfs(&guest_cred.gid,id,&old);
-  int saved=errno;cred_release();
-  (void)rc;(void)saved;
-  return old;
+long hook_getresgid(unsigned *r, unsigned *e, unsigned *v) {
+  return cred_getres(&guest_cred.gid, r, e, v);
 }
-long hook_setgroups(size_t size,const unsigned *groups){
+long hook_setfsuid(unsigned id) {
+  uint32_t old;
   cred_enter();
-  int rc=guest_cred.uid.effective==0?eom_groups_set(&guest_cred,size,groups):-1;
-  if(rc<0&&guest_cred.uid.effective!=0)errno=EPERM;
-  int saved=errno;cred_release();errno=saved;return RET(rc);
+  int rc = eom_ids_setfs(&guest_cred.uid, id, &old);
+  int saved = errno;
+  cred_release();
+  /* Linux returns the previous fsuid even when the change is denied. */
+  (void)rc;
+  (void)saved;
+  return old;
+}
+long hook_setfsgid(unsigned id) {
+  uint32_t old;
+  cred_enter();
+  int rc = eom_ids_setfs(&guest_cred.gid, id, &old);
+  int saved = errno;
+  cred_release();
+  (void)rc;
+  (void)saved;
+  return old;
+}
+long hook_setgroups(size_t size, const unsigned *groups) {
+  cred_enter();
+  int rc = guest_cred.uid.effective == 0 ? eom_groups_set(&guest_cred, size, groups) : -1;
+  if (rc < 0 && guest_cred.uid.effective != 0)
+    errno = EPERM;
+  int saved = errno;
+  cred_release();
+  errno = saved;
+  return RET(rc);
 }
 long hook_time(long *tloc) {
   time_t now = time(NULL);
-  if (now == (time_t)-1) return -to_linux_errno(errno);
-  if (tloc) *tloc = (long)now;
+  if (now == (time_t)-1)
+    return -to_linux_errno(errno);
+  if (tloc)
+    *tloc = (long)now;
   return (long)now;
 }
 long hook_truncate(const char *path, int64_t length) {
@@ -1256,75 +1497,107 @@ long hook_truncate(const char *path, int64_t length) {
   return host ? RET(truncate(host, (off_t)length)) : RET(-1);
 }
 long hook_ftruncate(int fd, int64_t length) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   return RET(ftruncate(fd, (off_t)length));
 }
-static long cred_read(uint32_t *value){
-  cred_enter();long out=*value;cred_release();return out;
+static long cred_read(uint32_t *value) {
+  cred_enter();
+  long out = *value;
+  cred_release();
+  return out;
 }
-long hook_getuid(void){
+long hook_getuid(void) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   return cred_read(&guest_cred.uid.real);
 }
-long hook_geteuid(void){
+long hook_geteuid(void) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   return cred_read(&guest_cred.uid.effective);
 }
-long hook_getgid(void){
+long hook_getgid(void) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   return cred_read(&guest_cred.gid.real);
 }
-long hook_getegid(void){
+long hook_getegid(void) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   return cred_read(&guest_cred.gid.effective);
 }
-long hook_getsid(int pid) { return RET(getsid(pid)); }
+long hook_getsid(int pid) {
+  if (pid > 0 && pid != getpid() && !eom_guest_pid_visible(pid))
+    return fail(3); /* ESRCH: fora da raiz */
+  return RET(getsid(pid));
+}
 long hook_setsid(void) {
-  if(getenv("EOM_SUPERVISED"))return fail(1);
+  if (getenv("EOM_SUPERVISED"))
+    return fail(1);
   return RET(setsid());
 }
-long hook_getgroups(int size,int *list){
-  cred_enter();int rc=eom_groups_get(&guest_cred,size,(uint32_t *)list);
-  int saved=errno;cred_release();errno=saved;return RET(rc);
+long hook_getgroups(int size, int *list) {
+  cred_enter();
+  int rc = eom_groups_get(&guest_cred, size, (uint32_t *)list);
+  int saved = errno;
+  cred_release();
+  errno = saved;
+  return RET(rc);
 }
-long hook_getpgid(int pid) { return RET(getpgid(pid)); }
-long hook_setpgid(int pid,int pgid){
-  if(getenv("EOM_SUPERVISED")){
-    if(pgid!=getpgrp())return fail(1);
-    if(pid!=0&&pid!=getpid()&&eom_guest_kill(pid,0)<0)return RET(-1);
+long hook_getpgid(int pid) {
+  if (pid > 0 && pid != getpid() && !eom_guest_pid_visible(pid))
+    return fail(3); /* ESRCH: fora da raiz */
+  return RET(getpgid(pid));
+}
+long hook_setpgid(int pid, int pgid) {
+  if (pid > 0 && pid != getpid() && !eom_guest_pid_visible(pid))
+    return fail(3);
+  if (pgid > 0 && pgid != getpgrp() && !eom_guest_pid_visible(pgid))
+    return fail(1);
+  if (getenv("EOM_SUPERVISED")) {
+    if (pgid != getpgrp())
+      return fail(1);
+    if (pid != 0 && pid != getpid() && eom_guest_kill(pid, 0) < 0)
+      return RET(-1);
   }
-  return RET(setpgid(pid,pgid));
+  return RET(setpgid(pid, pgid));
 }
 long hook_umask(int mask) { return RET(umask(mask)); }
 long hook_sched_yield(void) { return RET(sched_yield()); }
 static long sched_check_pid(int pid) {
-  if (pid < 0) return fail(22);
-  if (pid > 0 && kill(pid, 0) < 0) return -to_linux_errno(errno);
+  if (pid < 0)
+    return fail(22);
+  if (pid > 0 && kill(pid, 0) < 0)
+    return -to_linux_errno(errno);
   return 0;
 }
 static long sched_check_policy(int policy) {
-  if (policy == 0) return 0;              /* Linux SCHED_OTHER */
+  if (policy == 0)
+    return 0; /* Linux SCHED_OTHER */
   if (policy == 1 || policy == 2 || policy == 3 || policy == 5)
-    return fail(38);                      /* valid Linux policy, no Darwin map */
+    return fail(38); /* valid Linux policy, no Darwin map */
   return fail(22);
 }
 long hook_sched_getscheduler(int pid) {
   long r = sched_check_pid(pid);
-  return r < 0 ? r : 0;                   /* guest processes use SCHED_OTHER */
+  return r < 0 ? r : 0; /* guest processes use SCHED_OTHER */
 }
 long hook_sched_setscheduler(int pid, int policy, void *param) {
   long r = sched_check_pid(pid);
-  if (r < 0) return r;
+  if (r < 0)
+    return r;
   r = sched_check_policy(policy);
-  if (r < 0) return r;
-  if (!param) return fail(14);
-  if (*(int *)param != 0) return fail(22);
+  if (r < 0)
+    return r;
+  if (!param)
+    return fail(14);
+  if (*(int *)param != 0)
+    return fail(22);
   return 0;
 }
 long hook_sched_getparam(int pid, void *param) {
   long r = sched_check_pid(pid);
-  if (r < 0) return r;
-  if (!param) return fail(14);
+  if (r < 0)
+    return r;
+  if (!param)
+    return fail(14);
   *(int *)param = 0;
   return 0;
 }
@@ -1339,12 +1612,15 @@ long hook_sched_get_priority_min(int policy) {
 long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
   (void)pid;
   int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
-  if (n < 1) n = 1;
-  if (n > (int)(cpusetsize * 8)) n = (int)(cpusetsize * 8);
+  if (n < 1)
+    n = 1;
+  if (n > (int)(cpusetsize * 8))
+    n = (int)(cpusetsize * 8);
   if (mask) {
     memset(mask, 0, cpusetsize);
     unsigned char *m = mask;
-    for (int i = 0; i < n; i++) m[i / 8] |= (unsigned char)(1u << (i % 8));
+    for (int i = 0; i < n; i++)
+      m[i / 8] |= (unsigned char)(1u << (i % 8));
   }
   /* syscall devolve o tamanho da máscara preenchida */
   size_t bytes = ((size_t)n + 7) / 8;
@@ -1362,8 +1638,12 @@ extern void *g_guest_stack_top;
  * reports its PC before unprotecting. */
 static uintptr_t g_guard_page;
 static volatile int g_guard_active;
-long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) {
+long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  /* musl probes priority inheritance with FUTEX_LOCK_PI and reports the
+   * result directly from pthread_mutexattr_setprotocol(). */
+  if ((op & 127) == FUTEX_LOCK_PI)
+    return fail(95); /* Linux EOPNOTSUPP */
   if (elf_debug()) {
     extern uintptr_t eom_shadow_tp(uint64_t *);
     uint64_t msr_lr = 0;
@@ -1375,8 +1655,7 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
       sigset_t cur;
       sigprocmask(0, NULL, &cur);
       fprintf(stderr, "[DBG]   blocked sigchld=%d sigsegv=%d sigtrap=%d\n",
-              sigismember(&cur, SIGCHLD), sigismember(&cur, SIGSEGV),
-              sigismember(&cur, SIGTRAP));
+              sigismember(&cur, SIGCHLD), sigismember(&cur, SIGSEGV), sigismember(&cur, SIGTRAP));
     }
     uint64_t *fr = cur_save_frame();
     {
@@ -1387,10 +1666,10 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
               (unsigned long long)(uintptr_t)guest_brk_cur,
               gt >= (uintptr_t)guest_heap_base && gt < (uintptr_t)guest_brk_cur);
       fprintf(stderr,
-              "[DBG] guest_tp=%#llx registered=%d [%#llx,%#llx) prot=%d anon=%d last_msr=%s+%#llx guest_sp=%#llx\n",
-              (unsigned long long)gt, reg, (unsigned long long)rlo,
-              (unsigned long long)rhi, rprot, ran, mm ? mm : "?",
-              (unsigned long long)mo,
+              "[DBG] guest_tp=%#llx registered=%d [%#llx,%#llx) prot=%d anon=%d last_msr=%s+%#llx "
+              "guest_sp=%#llx\n",
+              (unsigned long long)gt, reg, (unsigned long long)rlo, (unsigned long long)rhi, rprot,
+              ran, mm ? mm : "?", (unsigned long long)mo,
               (unsigned long long)(fr ? fr[536 / 8] : 0));
     }
     uint64_t lr = fr ? fr[496 / 8] : 0;
@@ -1399,26 +1678,24 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
     const char *amod = eom_module_name((uintptr_t)uaddr, &aoff);
     fprintf(stderr,
             "[DBG] futex tid=%ld addr=%p op=%d val=%d cur=%u timeout=%p at=%s+%#llx base=%#llx\n",
-            hook_gettid(), uaddr, op, val,
-            uaddr ? *(volatile uint32_t *)uaddr : 0u, timeout,
-            mod ? mod : "?", (unsigned long long)off,
-            (unsigned long long)(lr ? lr - 4 - off : 0));
+            hook_gettid(), uaddr, op, val, uaddr ? *(volatile uint32_t *)uaddr : 0u, timeout,
+            mod ? mod : "?", (unsigned long long)off, (unsigned long long)(lr ? lr - 4 - off : 0));
     {
-      uintptr_t rlo=0,rhi=0;int rprot=0,rshared=0,ranon=0;
-      int reg=eom_vm_query(uaddr,&rlo,&rhi,&rprot,&rshared,&ranon);
-      fprintf(stderr,"[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d anon=%d\n",
-              reg,(unsigned long long)rlo,(unsigned long long)rhi,rprot,rshared,ranon);
+      uintptr_t rlo = 0, rhi = 0;
+      int rprot = 0, rshared = 0, ranon = 0;
+      int reg = eom_vm_query(uaddr, &rlo, &rhi, &rprot, &rshared, &ranon);
+      fprintf(stderr, "[DBG]   addr registered=%d [%#llx,%#llx) prot=%d shared=%d anon=%d\n", reg,
+              (unsigned long long)rlo, (unsigned long long)rhi, rprot, rshared, ranon);
       if (uaddr && *(volatile uint32_t *)uaddr == 0x80000000u) {
         uint64_t w64 = *(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL);
         uintptr_t qlo = 0, qhi = 0;
         int qprot = 0, qsh = 0, qan = 0;
-        int qreg = eom_vm_query((void *)(uintptr_t)w64, &qlo, &qhi, &qprot,
-                                &qsh, &qan);
+        int qreg = eom_vm_query((void *)(uintptr_t)w64, &qlo, &qhi, &qprot, &qsh, &qan);
         fprintf(stderr,
-                "[DBG]   state64=%#llx target registered=%d [%#llx,%#llx) prot=%d anon=%d guest_stack=[%#llx,%#llx) in_stack=%d\n",
-                (unsigned long long)w64, qreg, (unsigned long long)qlo,
-                (unsigned long long)qhi, qprot, qan,
-                (unsigned long long)(uintptr_t)g_guest_stack_top - (16ULL << 20),
+                "[DBG]   state64=%#llx target registered=%d [%#llx,%#llx) prot=%d anon=%d "
+                "guest_stack=[%#llx,%#llx) in_stack=%d\n",
+                (unsigned long long)w64, qreg, (unsigned long long)qlo, (unsigned long long)qhi,
+                qprot, qan, (unsigned long long)(uintptr_t)g_guest_stack_top - (16ULL << 20),
                 (unsigned long long)(uintptr_t)g_guest_stack_top,
                 w64 >= (uint64_t)(uintptr_t)g_guest_stack_top - (16ULL << 20) &&
                     w64 < (uint64_t)(uintptr_t)g_guest_stack_top);
@@ -1433,15 +1710,14 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
           uintptr_t v = fr[k];
           uintptr_t rlo = 0, rhi = 0;
           int rprot = 0, rsh = 0, ran = 0;
-          if (v < 0x10000 ||
-              !eom_vm_query((void *)v, &rlo, &rhi, &rprot, &rsh, &ran) ||
+          if (v < 0x10000 || !eom_vm_query((void *)v, &rlo, &rhi, &rprot, &rsh, &ran) ||
               !(rprot & 1) || v + 8 >= rhi)
             continue;
           uint64_t w = 0;
           memcpy(&w, (void *)(v + 8), 8);
           if (w == (uint64_t)(uintptr_t)uaddr)
-            fprintf(stderr, "[DBG]   self candidate slot %#x = %#llx\n",
-                    k * 8, (unsigned long long)v);
+            fprintf(stderr, "[DBG]   self candidate slot %#x = %#llx\n", k * 8,
+                    (unsigned long long)v);
         }
         int armed = 0;
         {
@@ -1449,16 +1725,15 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
           if (!scanned) {
             scanned = 1;
             uintptr_t hits[16];
-            size_t nh = eom_vm_find_word((uint64_t)(uintptr_t)uaddr, hits, 16,
-                                        512ULL * 1024 * 1024);
+            size_t nh =
+                eom_vm_find_word((uint64_t)(uintptr_t)uaddr, hits, 16, 512ULL * 1024 * 1024);
             fprintf(stderr, "[DBG]   word scan matches=%zu:", nh);
             for (size_t h = 0; h < nh; h++)
               fprintf(stderr, " %#llx", (unsigned long long)hits[h]);
             fprintf(stderr, "\n");
             if (nh && getenv("EOM_HW_WATCH")) {
               int rc = eom_hw_watch(hits[0]);
-              fprintf(stderr, "[HW-WATCH] arm %#llx rc=%d\n",
-                      (unsigned long long)hits[0], rc);
+              fprintf(stderr, "[HW-WATCH] arm %#llx rc=%d\n", (unsigned long long)hits[0], rc);
               if (rc == 0)
                 armed = 1;
             }
@@ -1483,11 +1758,12 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
            * the guarded page can catch the next writer. */
           return fail(22);
         }
-        uint64_t x22 = fr[432 / 8], x23 = fr[440 / 8];
+        uint64_t x22 = fr[432 / 8], x23 = fr[440 / 8], field = 0;
         g_sem_field_addr = (uintptr_t)x22 + 8;
+        if (eom_vm_can_read((void *)(uintptr_t)(x22 + 8), sizeof(field)))
+          memcpy(&field, (void *)(uintptr_t)(x22 + 8), sizeof(field));
         fprintf(stderr, "[DBG]   caller x22=%#llx field[+8]=%#llx x23=%#llx\n",
-                (unsigned long long)x22,
-                (unsigned long long)*(uint64_t *)(uintptr_t)(x22 + 8),
+                (unsigned long long)x22, (unsigned long long)field,
                 (unsigned long long)x23);
       }
     }
@@ -1500,28 +1776,28 @@ long hook_futex(void *uaddr,int op,int val,void *timeout,void *uaddr2,int val3) 
         memcpy(&nlr, (void *)(uintptr_t)(fp + 8), 8);
         uintptr_t foff = 0;
         const char *fmod = nlr ? eom_module_name(nlr - 4, &foff) : NULL;
-        fprintf(stderr, "[DBG]   bt%d %s+%#llx\n", d, fmod ? fmod : "?",
-                (unsigned long long)foff);
-        if (nfp <= fp || nfp - fp > (1ULL << 20)) break;
+        fprintf(stderr, "[DBG]   bt%d %s+%#llx\n", d, fmod ? fmod : "?", (unsigned long long)foff);
+        if (nfp <= fp || nfp - fp > (1ULL << 20))
+          break;
         fp = nfp;
       }
     }
   }
-  if(!(op&FUTEX_WAIT_PRIVATE)){
-    int shared=eom_vm_futex_shared(uaddr);
-    if(shared<0)return fail(14);
-    if(shared){
-      int rc=eom_shared_futex(uaddr,op,(uint32_t)val,timeout,val3);
+  if (!(op & FUTEX_WAIT_PRIVATE)) {
+    int shared = eom_vm_futex_shared(uaddr);
+    if (shared < 0)
+      return fail(14);
+    if (shared) {
+      int rc = eom_shared_futex(uaddr, op, (uint32_t)val, timeout, val3);
       return RET(rc);
     }
-    int cmd=op&127;
-    if((cmd==FUTEX_REQUEUE||cmd==FUTEX_CMP_REQUEUE)&&eom_vm_futex_shared(uaddr2))
+    int cmd = op & 127;
+    if ((cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) && eom_vm_futex_shared(uaddr2))
       return fail(38);
   }
-  long fr = elf_futex(uaddr,op,(uint32_t)val,timeout,(uintptr_t)uaddr2,val3);
+  long fr = elf_futex(uaddr, op, (uint32_t)val, timeout, (uintptr_t)uaddr2, val3);
   if (elf_debug())
-    fprintf(stderr, "[DBG] futex result addr=%p op=%d val=%d -> %ld\n", uaddr,
-            op, val, fr);
+    fprintf(stderr, "[DBG] futex result addr=%p op=%d val=%d -> %ld\n", uaddr, op, val, fr);
   return fr;
 }
 /* Traducao de numeros de sinal Linux<->macOS (definida junto ao bridge). */
@@ -1529,26 +1805,32 @@ static int lin_to_mac_sig(int sig);
 static int mac_to_lin_sig(int sig);
 
 long hook_tgkill(int tgid, int tid, int sig) {
-  if (tgid != getpid()) return fail(1);
+  if (tgid != getpid())
+    return fail(1);
   return hook_tkill(tid, sig);
 }
 long hook_kill(int pid, int sig) {
-  int host=eom_signal_to_host(sig);
-  if(host<0)return fail(22);
-  long r = RET(eom_guest_kill(pid,host));
+  int host = eom_signal_to_host(sig);
+  if (host < 0)
+    return fail(22);
+  long r = RET(eom_guest_kill(pid, host));
   if (elf_debug())
-    fprintf(stderr, "[DBG] kill(pid=%d, sig=%d->%d) -> %ld errno=%d\n", pid, sig,
-            host, r, r < 0 ? errno : 0);
+    fprintf(stderr, "[DBG] kill(pid=%d, sig=%d->%d) -> %ld errno=%d\n", pid, sig, host, r,
+            r < 0 ? errno : 0);
   return r;
 }
+/* Per-thread sequence of handler-bridge runs. A blocking hook captures it
+ * before waiting and returns EINTR only if a handler ran during that wait,
+ * so an earlier signal never poisons a later, unrelated syscall. */
+static __thread volatile unsigned g_sig_bridge_seq;
 long hook_fork_safe(void) { return RET(eom_guest_fork()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 long hook_tkill(int tid, int sig) {
   if (sig == 6 && getenv("EOM_DEBUG_ABORT")) {
     /* Walk the guest frame chain from the trampoline save frame. */
     uint64_t *fr = cur_save_frame();
-    fprintf(stderr, "[ABORT] tkill tid=%d lr=%p fp=%#llx\n", tid,
-            guest_lr(), (unsigned long long)(fr ? fr[488 / 8] : 0));
+    fprintf(stderr, "[ABORT] tkill tid=%d lr=%p fp=%#llx\n", tid, guest_lr(),
+            (unsigned long long)(fr ? fr[488 / 8] : 0));
     if (fr) {
       /* Stack scan for guest return addresses (x29 chain may be bogus). */
       uint64_t sp0 = fr[480 / 8];
@@ -1558,8 +1840,8 @@ long hook_tkill(int tid, int sig) {
         uintptr_t off = 0;
         const char *mn = eom_module_name((uintptr_t)v, &off);
         if (mn)
-          fprintf(stderr, "  stack+%d=%#llx in %s+%#llx\n", i * 8,
-                  (unsigned long long)v, mn, (unsigned long long)off);
+          fprintf(stderr, "  stack+%d=%#llx in %s+%#llx\n", i * 8, (unsigned long long)v, mn,
+                  (unsigned long long)off);
       }
     }
     uint64_t fp = fr ? fr[488 / 8] : 0;
@@ -1571,48 +1853,56 @@ long hook_tkill(int tid, int sig) {
       memcpy(&ret, (void *)(uintptr_t)(fp + 8), 8);
       uintptr_t off = 0;
       const char *mn = eom_module_name((uintptr_t)ret, &off);
-      fprintf(stderr, "  fp=%#llx ret=%#llx %s+%#llx\n",
-              (unsigned long long)fp, (unsigned long long)ret,
-              mn ? mn : "?", (unsigned long long)off);
+      fprintf(stderr, "  fp=%#llx ret=%#llx %s+%#llx\n", (unsigned long long)fp,
+              (unsigned long long)ret, mn ? mn : "?", (unsigned long long)off);
       if (prev <= fp || prev > fp + 0x100000)
         break;
       fp = prev;
     }
   }
-  int host=eom_signal_to_host(sig);
-  if(host<0)return fail(22);
+  int host = eom_signal_to_host(sig);
+  if (host < 0)
+    return fail(22);
   pthread_t th;
   if (eom_guest_tid_to_pthread(tid, &th) < 0)
     return fail(3); /* ESRCH */
-  int e = pthread_kill(th,host);
+  int e = pthread_kill(th, host);
   return e ? fail(e == ESRCH ? 3 : 22) : 0;
 }
-long hook_prctl(int option, unsigned long a2, unsigned long a3,
-                unsigned long a4, unsigned long a5) {
-  (void)a3; (void)a4; (void)a5;
+long hook_prctl(int option, unsigned long a2, unsigned long a3, unsigned long a4,
+                unsigned long a5) {
+  (void)a3;
+  (void)a4;
+  (void)a5;
   /* PR_GET_NAME=16 / PR_SET_NAME=15 -- relevant to some programs */
-  if (option == 15) return 0;
-  if (option == 16) return 0;
+  if (option == 15)
+    return 0;
+  if (option == 16)
+    return 0;
   /* PR_*_NO_NEW_PRIVS is guest-local and must not change host policy. */
   if (option == 39) {
     const char *value = getenv("EOM_GUEST_NO_NEW_PRIVS");
     return value && value[0] == '1' ? 1 : 0;
   }
   if (option == 38) {
-    if (a2 != 1) return fail(22);
-    if (setenv("EOM_GUEST_NO_NEW_PRIVS", "1", 1) < 0) return RET(-1);
+    if (a2 != 1)
+      return fail(22);
+    if (setenv("EOM_GUEST_NO_NEW_PRIVS", "1", 1) < 0)
+      return RET(-1);
     return 0;
   }
   /* The guest capability set is empty and is not backed by host caps. */
   if (option == 47) { /* PR_CAP_AMBIENT */
-    if (a2 == 1) { /* IS_SET */
+    if (a2 == 1) {    /* IS_SET */
       return a3 <= 40 ? 0 : fail(22);
     }
-    if (a2 == 2) return fail(1); /* RAISE: no inheritable guest capability */
-    if (a2 == 3 || a2 == 4) return 0; /* LOWER / CLEAR_ALL */
+    if (a2 == 2)
+      return fail(1); /* RAISE: no inheritable guest capability */
+    if (a2 == 3 || a2 == 4)
+      return 0; /* LOWER / CLEAR_ALL */
     return fail(22);
   }
-  if (option == 23) { /* PR_CAPBSET_READ */
+  if (option == 23) {               /* PR_CAPBSET_READ */
     return a2 <= 40 ? 0 : fail(22); /* empty guest bounding set */
   }
   if (option == 24) { /* PR_CAPBSET_DROP */
@@ -1621,17 +1911,25 @@ long hook_prctl(int option, unsigned long a2, unsigned long a3,
   if (option == 1) { /* PR_SET_PDEATHSIG: semantics not emulated */
     return a2 <= 64 ? 0 : fail(22);
   }
-  if (option == 3) return 1; /* PR_GET_DUMPABLE */
-  if (option == 4) return 0; /* PR_SET_DUMPABLE */
-  if (option == 21) return 0; /* PR_GET_SECCOMP */
+  if (option == 3)
+    return 1; /* PR_GET_DUMPABLE */
+  if (option == 4)
+    return 0; /* PR_SET_DUMPABLE */
+  if (option == 21)
+    return 0; /* PR_GET_SECCOMP */
   /* PR_SET_SECCOMP: Darwin has no seccomp. The guest already runs behind
    * this loader's syscall translation, so accept the request without
    * installing a filter instead of breaking sandbox-aware daemons. */
-  if (option == 22) return a2 <= 2 ? 0 : fail(22);
-  if (option == 29) return 0; /* PR_SET_TIMERSLACK */
-  if (option == 30) return 50000; /* PR_GET_TIMERSLACK */
-  if (option == 36) return 0; /* PR_SET_CHILD_SUBREAPER */
-  if (option == 37) return 0; /* PR_GET_CHILD_SUBREAPER */
+  if (option == 22)
+    return a2 <= 2 ? 0 : fail(22);
+  if (option == 29)
+    return 0; /* PR_SET_TIMERSLACK */
+  if (option == 30)
+    return 50000; /* PR_GET_TIMERSLACK */
+  if (option == 36)
+    return 0; /* PR_SET_CHILD_SUBREAPER */
+  if (option == 37)
+    return 0;      /* PR_GET_CHILD_SUBREAPER */
   return fail(22); /* EINVAL */
 }
 
@@ -1664,7 +1962,8 @@ static uint32_t linux_sigset_to_mac(const uint64_t *lmask) {
 }
 
 static void mac_sigset_to_linux(uint32_t m, uint64_t *lmask) {
-  if (!lmask) return;
+  if (!lmask)
+    return;
   uint64_t bits = 0;
   for (int sig = 1; sig <= 32; sig++)
     if (m & (1U << (sig - 1))) {
@@ -1696,9 +1995,7 @@ static eom_signalfd_t *g_sfd[EOM_SFD_MAX];
 static pthread_mutex_t g_sfd_table = PTHREAD_MUTEX_INITIALIZER;
 static int g_sfd_live;
 
-static eom_signalfd_t *sfd_get(int fd) {
-  return fd >= 0 && fd < EOM_SFD_MAX ? g_sfd[fd] : NULL;
-}
+static eom_signalfd_t *sfd_get(int fd) { return fd >= 0 && fd < EOM_SFD_MAX ? g_sfd[fd] : NULL; }
 static void sfd_unref(eom_signalfd_t *c) {
   pthread_mutex_lock(&g_sfd_table);
   int last = --c->refs <= 0;
@@ -1718,12 +2015,15 @@ static void sfd_close(int fd) {
     g_sfd_live--;
   }
   pthread_mutex_unlock(&g_sfd_table);
-  if (c) sfd_unref(c);
+  if (c)
+    sfd_unref(c);
 }
 static long sfd_duplicate(int src, long dst) {
-  if (dst < 0 || dst >= EOM_SFD_MAX || dst == src) return dst;
+  if (dst < 0 || dst >= EOM_SFD_MAX || dst == src)
+    return dst;
   eom_signalfd_t *c = sfd_get(src);
-  if (!c) return dst;
+  if (!c)
+    return dst;
   pthread_mutex_lock(&g_sfd_table);
   c->refs++;
   g_sfd[dst] = c;
@@ -1754,12 +2054,14 @@ static void sfd_prime_all(void) {
   pthread_mutex_lock(&g_sfd_table);
   for (int fd = 0; fd < EOM_SFD_MAX; fd++) {
     eom_signalfd_t *c = g_sfd[fd];
-    if (!c) continue;
+    if (!c)
+      continue;
     if (sfd_pending(c)) {
       if (!c->primed) {
         char t = 0;
         ssize_t w = write(c->wr, &t, 1);
-        if (w == 1) c->primed = 1;
+        if (w == 1)
+          c->primed = 1;
       }
     }
   }
@@ -1767,8 +2069,10 @@ static void sfd_prime_all(void) {
 }
 static long sfd_read(int fd, void *buf, size_t n) {
   eom_signalfd_t *c = sfd_get(fd);
-  if (!c) return fail(9);
-  if (n < 128) return fail(22);
+  if (!c)
+    return fail(9);
+  if (n < 128)
+    return fail(22);
   int nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
   for (;;) {
     pthread_mutex_lock(&c->lock);
@@ -1789,9 +2093,14 @@ static long sfd_read(int fd, void *buf, size_t n) {
       sigaddset(&one, sig);
       int got = 0;
       if (sigwait(&one, &got) == 0) {
-        char tok;
-        ssize_t rd = read(fd, &tok, 1); /* drena a marca de prontidao */
-        (void)rd;
+        /* Drena a marca de prontidao so se ela existir: um read sem poll
+         * anterior nao deixa token e o read bloquearia para sempre. */
+        struct pollfd pf = {fd, POLLIN, 0};
+        if (poll(&pf, 1, 0) > 0) {
+          char tok;
+          ssize_t rd = read(fd, &tok, 1);
+          (void)rd;
+        }
         c->primed = 0;
         uint32_t signo = (uint32_t)mac_to_lin_sig(got), code = 0;
         int32_t pid = getpid();
@@ -1806,40 +2115,51 @@ static long sfd_read(int fd, void *buf, size_t n) {
         return 128;
       }
     }
-    if (nonblock) return fail(11);
+    if (nonblock)
+      return fail(11);
     usleep(1000);
   }
 }
 long hook_signalfd(int fd, const uint64_t *mask, size_t sigsetsize) {
   return hook_signalfd4(fd, mask, sigsetsize, 0);
 }
-long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize,
-                    int flags) {
-  if (!mask) return fail(14);
-  if (sigsetsize != 8 || (flags & ~(0x800 | 0x80000))) return fail(22);
-  if (fd < -1) return fail(9);
+long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize, int flags) {
+  if (!mask)
+    return fail(14);
+  if (sigsetsize != 8 || (flags & ~(0x800 | 0x80000)))
+    return fail(22);
+  if (fd < -1)
+    return fail(9);
   uint64_t m = *mask;
   if (fd >= 0) {
     eom_signalfd_t *c = sfd_get(fd);
-    if (!c) return fail(22);
+    if (!c)
+      return fail(22);
     pthread_mutex_lock(&c->lock);
     c->mask = m;
     pthread_mutex_unlock(&c->lock);
     return fd;
   }
   int p[2];
-  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return RET(-1);
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0)
+    return RET(-1);
   if (p[0] >= EOM_SFD_MAX) {
     close(p[0]);
     close(p[1]);
     return fail(24);
   }
   if (!(flags & 0x80000) && fcntl(p[0], F_SETFD, 0) < 0) {
-    int saved = errno; close(p[0]); close(p[1]); return fail(to_linux_errno(saved));
+    int saved = errno;
+    close(p[0]);
+    close(p[1]);
+    return fail(to_linux_errno(saved));
   }
   if (eom_host_fd_flags(p[0], flags & 0x800 ? O_NONBLOCK : 0) < 0 ||
       eom_host_fd_flags(p[1], O_NONBLOCK) < 0) {
-    int saved = errno; close(p[0]); close(p[1]); return fail(to_linux_errno(saved));
+    int saved = errno;
+    close(p[0]);
+    close(p[1]);
+    return fail(to_linux_errno(saved));
   }
   eom_signalfd_t *c = calloc(1, sizeof(*c));
   if (!c) {
@@ -1860,14 +2180,19 @@ long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize,
 
 static int linux_sa_flags_to_mac(unsigned long f) {
   int m = 0;
-  if (f & 0x00000001UL) m |= SA_NOCLDSTOP; /* Linux SA_NOCLDSTOP */
-  if (f & 0x00000002UL) m |= SA_NOCLDWAIT; /* Linux SA_NOCLDWAIT */
+  if (f & 0x00000001UL)
+    m |= SA_NOCLDSTOP; /* Linux SA_NOCLDSTOP */
+  if (f & 0x00000002UL)
+    m |= SA_NOCLDWAIT; /* Linux SA_NOCLDWAIT */
   /* SA_SIGINFO e tratado pelo bridge (sempre chamamos a versao de 3 args) */
   if ((f & 0x08000000UL) && !getenv("EOM_NO_SIGALTSTACK"))
     m |= SA_ONSTACK; /* Linux SA_ONSTACK */
-  if (f & 0x10000000UL) m |= SA_RESTART;   /* Linux SA_RESTART */
-  if (f & 0x40000000UL) m |= SA_NODEFER;   /* Linux SA_NODEFER */
-  if (f & 0x80000000UL) m |= SA_RESETHAND; /* Linux SA_RESETHAND */
+  if (f & 0x10000000UL)
+    m |= SA_RESTART; /* Linux SA_RESTART */
+  if (f & 0x40000000UL)
+    m |= SA_NODEFER; /* Linux SA_NODEFER */
+  if (f & 0x80000000UL)
+    m |= SA_RESETHAND; /* Linux SA_RESETHAND */
   return m;
 }
 
@@ -1883,24 +2208,25 @@ typedef struct {
 static eom_sigslot_t g_sigslots[65];
 /* Setado pelo bridge quando um handler do convidado roda: permite que
  * chamadas bloqueantes (poll/recvfrom) devolvam EINTR como no Linux. */
-static volatile int g_sig_bridge_ran;
 
 static char *eom_hex(char *p, uint64_t v) {
   static const char d[] = "0123456789abcdef";
-  *p++ = '0'; *p++ = 'x';
+  *p++ = '0';
+  *p++ = 'x';
   int st = 0;
   for (int i = 60; i >= 0; i -= 4) {
     unsigned nib = (unsigned)((v >> i) & 0xf);
-    if (nib || st || i == 0) { *p++ = d[nib]; st = 1; }
+    if (nib || st || i == 0) {
+      *p++ = d[nib];
+      st = 1;
+    }
   }
   return p;
 }
 
-static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
-                                     ucontext_t *uc) {
+static int eom_recover_junk_tp_fault(int sig, siginfo_t *info, ucontext_t *uc) {
 #if defined(__aarch64__) || defined(__arm64__)
-  if ((sig != SIGSEGV && sig != SIGBUS) || !info ||
-      (uintptr_t)info->si_addr >= 0x10000)
+  if ((sig != SIGSEGV && sig != SIGBUS) || !info || (uintptr_t)info->si_addr >= 0x10000)
     return 0;
   uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
   uintptr_t module_off = 0;
@@ -1908,12 +2234,9 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
     return 0;
   uint32_t ins = 0;
   memcpy(&ins, (void *)(uintptr_t)pc, sizeof(ins));
-  int is_memory = (ins & 0x3b000000u) == 0x39000000u ||
-                  (ins & 0x3b200c00u) == 0x38000000u ||
-                  (ins & 0x3b200c00u) == 0x38000400u ||
-                  (ins & 0x3b200c00u) == 0x38000c00u ||
-                  (ins & 0x3b200c00u) == 0x38200800u ||
-                  (ins & 0x3a000000u) == 0x28000000u ||
+  int is_memory = (ins & 0x3b000000u) == 0x39000000u || (ins & 0x3b200c00u) == 0x38000000u ||
+                  (ins & 0x3b200c00u) == 0x38000400u || (ins & 0x3b200c00u) == 0x38000c00u ||
+                  (ins & 0x3b200c00u) == 0x38200800u || (ins & 0x3a000000u) == 0x28000000u ||
                   (ins & 0x0f000000u) == 0x0c000000u;
   if (!is_memory)
     return 0;
@@ -1925,21 +2248,17 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
   uint64_t far = (uint64_t)(uintptr_t)info->si_addr;
   if (base >= 0x10000 || (far > base ? far - base : base - far) > 0x1000)
     return 0;
-  uint64_t good = g_thread_guest_tp_good > 0x10000
-                      ? g_thread_guest_tp_good
-                      : g_guest_tp_good > 0x10000 ? g_guest_tp_good
-                                                  : g_guest_tp;
+  uint64_t good = g_thread_guest_tp_good > 0x10000 ? g_thread_guest_tp_good
+                  : g_guest_tp_good > 0x10000      ? g_guest_tp_good
+                                                   : g_guest_tp;
   uintptr_t live_tp = 0;
   EOM_READ_TP(live_tp);
   /* musl's __errno_location returns TP-0xa4. Darwin's signal context does
    * not expose TPIDR_EL0, so a fault in the caller has no nearby MRS to scan.
    * Match the exact interrupted live-TP delta before repairing errno's base. */
-  int stale_host_errno =
-      g_host_tp > 0xa4 && far == (uint64_t)(g_host_tp - 0xa4);
+  int stale_host_errno = g_host_tp > 0xa4 && far == (uint64_t)(g_host_tp - 0xa4);
   if (good > 0x10000 && base == far &&
-      ((live_tp > 0xa4 && far == (uint64_t)(live_tp - 0xa4)) ||
-       stale_host_errno) &&
-      good >= 0xa4) {
+      ((live_tp > 0xa4 && far == (uint64_t)(live_tp - 0xa4)) || stale_host_errno) && good >= 0xa4) {
     uint64_t fixed = good - 0xa4;
     regs[rn] = fixed;
     /* A caller may have spilled the bad errno pointer before its first
@@ -1949,25 +2268,24 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
     int repaired_spill = 0;
     for (int k = 1; k <= 16 && pc >= (uint64_t)(4 * k); k++) {
       uint32_t prev = 0;
-      memcpy(&prev, (void *)(uintptr_t)(pc - (uint64_t)(4 * k)),
-             sizeof(prev));
+      memcpy(&prev, (void *)(uintptr_t)(pc - (uint64_t)(4 * k)), sizeof(prev));
       if ((prev & 0xFFC003E0u) != 0xF90003E0u || (prev & 31) != rn)
         continue;
       uint64_t slot = sp + (uint64_t)((prev >> 10) & 0xfff) * 8;
       uint64_t spilled = 0;
       if (slot >= sp && slot - sp < 0x1000 &&
-          (memcpy(&spilled, (void *)(uintptr_t)slot, sizeof(spilled)),
-           spilled == base)) {
+          (memcpy(&spilled, (void *)(uintptr_t)slot, sizeof(spilled)), spilled == base)) {
         memcpy((void *)(uintptr_t)slot, &fixed, sizeof(fixed));
         repaired_spill = 1;
       }
       break;
     }
-    if (!g_virtual_tp) EOM_WRITE_TP(good);
+    if (!g_virtual_tp)
+      EOM_WRITE_TP(good);
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[RECOVER-TP] errno x%u %#llx->%#llx tp=%#llx spill=%d\n",
-              rn, (unsigned long long)base, (unsigned long long)fixed,
-              (unsigned long long)good, repaired_spill);
+      fprintf(stderr, "[RECOVER-TP] errno x%u %#llx->%#llx tp=%#llx spill=%d\n", rn,
+              (unsigned long long)base, (unsigned long long)fixed, (unsigned long long)good,
+              repaired_spill);
     return 1;
   }
 
@@ -1994,21 +2312,27 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
     return 0;
   uint64_t fixed_base = (uint64_t)((int64_t)good + delta);
   regs[rn] = fixed_base;
-  if (!g_virtual_tp) EOM_WRITE_TP(good);
+  if (!g_virtual_tp)
+    EOM_WRITE_TP(good);
   if (getenv("ELFONMAC_DEBUG")) {
     char b[192], *p = b;
-    memcpy(p, "[RECOVER-TP] base=", 18); p += 18;
+    memcpy(p, "[RECOVER-TP] base=", 18);
+    p += 18;
     p = eom_hex(p, base);
-    memcpy(p, " tp=", 4); p += 4;
+    memcpy(p, " tp=", 4);
+    p += 4;
     p = eom_hex(p, tp_junk);
-    memcpy(p, " -> ", 4); p += 4;
+    memcpy(p, " -> ", 4);
+    p += 4;
     p = eom_hex(p, fixed_base);
     *p++ = '\n';
     (void)write(STDERR_FILENO, b, (size_t)(p - b));
   }
   return 1;
 #else
-  (void)sig; (void)info; (void)uc;
+  (void)sig;
+  (void)info;
+  (void)uc;
 #endif
   return 0;
 }
@@ -2017,8 +2341,7 @@ static int eom_recover_junk_tp_fault(int sig, siginfo_t *info,
  * The static pointer scan cannot identify every const pointer table. If a
  * guest load faults on an exact raw VA inside that image, repair the base
  * register and retry the instruction before delivering SIGSEGV to the guest. */
-static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
-                                         ucontext_t *uc) {
+static int eom_recover_raw_image_pointer(int sig, siginfo_t *info, ucontext_t *uc) {
 #if defined(__aarch64__) || defined(__arm64__)
   if ((sig != SIGSEGV && sig != SIGBUS) || !info || !g_prefer_low_mmap ||
       getenv("EOM_NO_PTR_RECOVER"))
@@ -2035,25 +2358,20 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
     if (pm && !strcmp(pm, "ld-linux") && poff >= 0x5ef80 && poff <= 0x5f000 && strlen_dbg < 2) {
       strlen_dbg++;
       uint64_t want = (uint64_t)uc->uc_mcontext->__ss.__x[1];
-      fprintf(stderr,
-              "[STRLEN-FAULT] pc_off=%#llx x1=%#llx far=%#llx lr=%#llx x20=%#llx\n",
-              (unsigned long long)poff, (unsigned long long)want,
-              (unsigned long long)far,
+      fprintf(stderr, "[STRLEN-FAULT] pc_off=%#llx x1=%#llx far=%#llx lr=%#llx x20=%#llx\n",
+              (unsigned long long)poff, (unsigned long long)want, (unsigned long long)far,
               (unsigned long long)uc->uc_mcontext->__ss.__lr,
               (unsigned long long)uc->uc_mcontext->__ss.__x[20]);
       int found = 0;
       for (int mi = 0; mi < g_eom_nmodules && found < 6; mi++) {
         eom_module_t *m = &g_eom_modules[mi];
         uint8_t chunk[4096];
-        for (uint64_t a = m->base; a < m->base + m->size && found < 6;
-             a += sizeof(chunk)) {
-          size_t wantn = m->base + m->size - a < sizeof(chunk)
-                             ? (size_t)(m->base + m->size - a)
-                             : sizeof(chunk);
+        for (uint64_t a = m->base; a < m->base + m->size && found < 6; a += sizeof(chunk)) {
+          size_t wantn = m->base + m->size - a < sizeof(chunk) ? (size_t)(m->base + m->size - a)
+                                                               : sizeof(chunk);
           mach_vm_size_t got = 0;
           if (mach_vm_read_overwrite(mach_task_self(), a, wantn,
-                                     (mach_vm_address_t)(uintptr_t)chunk,
-                                     &got) != KERN_SUCCESS ||
+                                     (mach_vm_address_t)(uintptr_t)chunk, &got) != KERN_SUCCESS ||
               got != wantn)
             continue;
           for (size_t o = 0; o + 8 <= wantn; o += 8) {
@@ -2068,13 +2386,11 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
         }
       }
       if (!found)
-        fprintf(stderr, "[STRLEN-SRC] nenhum slot com %#llx\n",
-                (unsigned long long)want);
+        fprintf(stderr, "[STRLEN-SRC] nenhum slot com %#llx\n", (unsigned long long)want);
     }
   }
   uintptr_t module_off = 0;
-  if (!lo || hi <= lo || far < lo || far >= hi ||
-      !eom_module_name((uintptr_t)pc, &module_off))
+  if (!lo || hi <= lo || far < lo || far >= hi || !eom_module_name((uintptr_t)pc, &module_off))
     return 0;
   int64_t bias = guest_bias();
   if (bias <= 0 || far > UINT64_MAX - (uint64_t)bias)
@@ -2107,18 +2423,17 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
   uint32_t ins = 0;
   memcpy(&ins, (void *)(uintptr_t)pc, sizeof(ins));
   int is_memory = (ins & 0x3b000000u) == 0x39000000u || /* unsigned imm */
-                 (ins & 0x3b200c00u) == 0x38000000u || /* unscaled imm */
-                 (ins & 0x3b200c00u) == 0x38000400u || /* post-index */
-                 (ins & 0x3b200c00u) == 0x38000c00u || /* pre-index */
-                 (ins & 0x3b200c00u) == 0x38200800u || /* register offset */
-                 (ins & 0x3a000000u) == 0x28000000u || /* pair */
-                 (ins & 0x0f000000u) == 0x0c000000u;   /* SIMD structure */
+                  (ins & 0x3b200c00u) == 0x38000000u || /* unscaled imm */
+                  (ins & 0x3b200c00u) == 0x38000400u || /* post-index */
+                  (ins & 0x3b200c00u) == 0x38000c00u || /* pre-index */
+                  (ins & 0x3b200c00u) == 0x38200800u || /* register offset */
+                  (ins & 0x3a000000u) == 0x28000000u || /* pair */
+                  (ins & 0x0f000000u) == 0x0c000000u;   /* SIMD structure */
   if (!is_memory)
     return 0;
   unsigned rn = (ins >> 5) & 31;
   uint64_t *regs = uc->uc_mcontext->__ss.__x;
-  uint64_t raw_base = rn == 31 ? (uint64_t)uc->uc_mcontext->__ss.__sp
-                               : regs[rn];
+  uint64_t raw_base = rn == 31 ? (uint64_t)uc->uc_mcontext->__ss.__sp : regs[rn];
   int64_t delta = (int64_t)far - (int64_t)raw_base;
   if (raw_base < lo || raw_base >= hi || delta < -0x1000 || delta > 0x1000)
     return 0;
@@ -2134,26 +2449,21 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
     for (int back = 1; back <= 16 && pc >= (uint64_t)(4 * back); back++) {
       uint32_t prev = 0;
       memcpy(&prev, (void *)(uintptr_t)(pc - 4 * back), sizeof(prev));
-      if ((prev & 0xffc00000u) == 0xf9400000u &&
-          (prev & 31) == rn) {
+      if ((prev & 0xffc00000u) == 0xf9400000u && (prev & 31) == rn) {
         unsigned source_reg = (prev >> 5) & 31;
         if (source_reg != rn) {
-          uint64_t source_base = source_reg == 31
-                                     ? (uint64_t)uc->uc_mcontext->__ss.__sp
-                                     : regs[source_reg];
-          uint64_t source_slot = source_base +
-                                 (uint64_t)((prev >> 10) & 0xfff) * 8;
+          uint64_t source_base =
+              source_reg == 31 ? (uint64_t)uc->uc_mcontext->__ss.__sp : regs[source_reg];
+          uint64_t source_slot = source_base + (uint64_t)((prev >> 10) & 0xfff) * 8;
           /* Aceita qualquer regiao gravavel do convidado (heap incluso),
            * nao so modulos; a protecao e validada abaixo. */
-          if (source_slot >= source_base &&
-              source_slot - source_base < 0x100000) {
+          if (source_slot >= source_base && source_slot - source_base < 0x100000) {
             if (eom_repair_slot(source_slot, raw_base, fixed_base, 0)) {
               source_slot_repaired = 1;
               g_eom_slot_repairs++;
               if (getenv("ELFONMAC_DEBUG"))
                 fprintf(stderr, "[RECOVER-SLOT] %#llx %#llx->%#llx\n",
-                        (unsigned long long)source_slot,
-                        (unsigned long long)raw_base,
+                        (unsigned long long)source_slot, (unsigned long long)raw_base,
                         (unsigned long long)fixed_base);
             }
           }
@@ -2170,9 +2480,10 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
       if (cnt_dbg < 5 && raw_base >= 0x2000000 && raw_base < 0x2200000) {
         size_t mm = 0;
         for (size_t q = 0; q < g_ro_ptr_count; q++)
-          if (g_ro_ptrs[q].value == raw_base) mm++;
-        fprintf(stderr, "[RO-COUNT] raw=%#llx matches=%zu n=%zu\n",
-                (unsigned long long)raw_base, mm, g_ro_ptr_count);
+          if (g_ro_ptrs[q].value == raw_base)
+            mm++;
+        fprintf(stderr, "[RO-COUNT] raw=%#llx matches=%zu n=%zu\n", (unsigned long long)raw_base,
+                mm, g_ro_ptr_count);
         cnt_dbg++;
       }
     }
@@ -2195,8 +2506,7 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
     unsigned end_reg = 31;
     for (unsigned k = 1; k <= 8; k++) {
       uint32_t next = 0;
-      memcpy(&next, (void *)(uintptr_t)(pc + (uintptr_t)k * 4),
-             sizeof(next));
+      memcpy(&next, (void *)(uintptr_t)(pc + (uintptr_t)k * 4), sizeof(next));
       int cmp64 = (next & 0xffe0fc1fu) == 0xeb00001fu;
       int cmp32 = (next & 0x7fe0fc1fu) == 0x6b00001fu;
       if ((cmp64 || cmp32) && ((next >> 5) & 31) == rn) {
@@ -2204,35 +2514,80 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info,
         break;
       }
     }
-    if (end_reg < 29 && end_reg != rn &&
-        !getenv("EOM_NO_PTR_BOUND_FIXUP")) {
+    if (end_reg < 29 && end_reg != rn && !getenv("EOM_NO_PTR_BOUND_FIXUP")) {
       uint64_t value = regs[end_reg];
-      uint64_t distance =
-          value > raw_base ? value - raw_base : raw_base - value;
-      if (value >= lo && value < hi && distance <= 0x1000 &&
-          value <= UINT64_MAX - (uint64_t)bias)
+      uint64_t distance = value > raw_base ? value - raw_base : raw_base - value;
+      if (value >= lo && value < hi && distance <= 0x1000 && value <= UINT64_MAX - (uint64_t)bias)
         regs[end_reg] = value + (uint64_t)bias;
     }
   }
   recoveries++;
   if (getenv("ELFONMAC_DEBUG")) {
     char b[192], *p = b;
-    memcpy(p, "[RECOVER-PTR] base=", 19); p += 19;
+    memcpy(p, "[RECOVER-PTR] base=", 19);
+    p += 19;
     p = eom_hex(p, raw_base);
-    memcpy(p, " -> ", 4); p += 4;
+    memcpy(p, " -> ", 4);
+    p += 4;
     p = eom_hex(p, fixed_base);
-    memcpy(p, " far=", 5); p += 5;
+    memcpy(p, " far=", 5);
+    p += 5;
     p = eom_hex(p, far);
-    memcpy(p, " pc=", 4); p += 4;
+    memcpy(p, " pc=", 4);
+    p += 4;
     p = eom_hex(p, pc);
     *p++ = '\n';
     (void)write(STDERR_FILENO, b, (size_t)(p - b));
   }
   return 1;
 #else
-  (void)sig; (void)info; (void)uc;
+  (void)sig;
+  (void)info;
+  (void)uc;
 #endif
   return 0;
+}
+
+/* A call through x18 whose live value was replaced by the platform value on
+ * an exception return lands on a NULL/low address. The shadow slot keeps the
+ * guest value: retry the call there (the callee returns to LR, which the
+ * original branch already set). Only applies when the target is a mapped
+ * module, so a deliberate NULL call is not redirected to junk. */
+static int valid_uctx(ucontext_t *uc);
+static int eom_recover_x18_branch(int sig, siginfo_t *info, ucontext_t *uc) {
+#if defined(__aarch64__) || defined(__arm64__)
+  if ((sig != SIGSEGV && sig != SIGBUS) || !info || !valid_uctx(uc) ||
+      getenv("EOM_NO_X18_RECOVER"))
+    return 0;
+  uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+  uintptr_t far = (uintptr_t)info->si_addr;
+  if (pc >= 0x10000 || far != pc)
+    return 0;
+  extern uintptr_t eom_shadow_x18(void);
+  extern uintptr_t eom_x18_stub(uintptr_t, uint64_t);
+  uintptr_t target = eom_shadow_x18();
+  uintptr_t off = 0;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[RECOVER-X18] try pc=%#llx far=%#llx slot=%#llx mod=%s\n",
+            (unsigned long long)pc, (unsigned long long)far, (unsigned long long)target,
+            target >= 0x10000 && eom_module_name(target, &off) ? "yes" : "no");
+  if (target < 0x10000 || !eom_module_name(target, &off))
+    return 0;
+  uintptr_t stub = eom_x18_stub(target, target);
+  if (!stub)
+    return 0;
+  uc->uc_mcontext->__ss.__pc = stub;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[RECOVER-X18] pc=%#llx target=%#llx (%s+%#llx) stub=%#llx\n",
+            (unsigned long long)pc, (unsigned long long)target,
+            eom_module_name(target, &off), (unsigned long long)off, (unsigned long long)stub);
+  return 1;
+#else
+  (void)sig;
+  (void)info;
+  (void)uc;
+  return 0;
+#endif
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
@@ -2251,18 +2606,21 @@ struct eom_linux_sigcontext {
 typedef struct {
   uint64_t uc_flags;
   uint64_t uc_link;
-  struct { uint64_t ss_sp; int32_t ss_flags; int32_t __pad; uint64_t ss_size; } uc_stack;
+  struct {
+    uint64_t ss_sp;
+    int32_t ss_flags;
+    int32_t __pad;
+    uint64_t ss_size;
+  } uc_stack;
   uint64_t uc_sigmask[16];
   struct eom_linux_sigcontext uc_mcontext;
 } eom_linux_ucontext_t;
 
 static int valid_uctx(ucontext_t *uc) {
-  return uc && (uintptr_t)uc >= 0x10000 && uc->uc_mcontext &&
-         (uintptr_t)uc->uc_mcontext >= 0x10000;
+  return uc && (uintptr_t)uc >= 0x10000 && uc->uc_mcontext && (uintptr_t)uc->uc_mcontext >= 0x10000;
 }
 
-static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc,
-                                    siginfo_t *info) {
+static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc, siginfo_t *info) {
   memset(lu, 0, sizeof(*lu));
   if (!valid_uctx(uc))
     return;
@@ -2291,8 +2649,7 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
 }
 
 extern uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10);
-extern void eom_guest_sigresume(const uint64_t *state, uintptr_t stub)
-    __attribute__((noreturn));
+extern void eom_guest_sigresume(const uint64_t *state, uintptr_t stub) __attribute__((noreturn));
 
 /* Resume the saved guest context directly instead of returning to Darwin's
  * sigtramp. The kernel may reuse the signal frame while the bridged handler
@@ -2305,9 +2662,8 @@ static int eom_guest_resume_ctx(const eom_linux_ucontext_t *lu) {
   uintptr_t stub = eom_resume_stub((uintptr_t)mc->pc, mc->regs[10]);
   int clobber_x16 = getenv("EOM_RESUME_CLOBBER_X16") != NULL;
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[BRIDGE] resume_ctx pc=%#llx sp=%#llx stub=%p\n",
-            (unsigned long long)mc->pc, (unsigned long long)mc->sp,
-            (void *)stub);
+    fprintf(stderr, "[BRIDGE] resume_ctx pc=%#llx sp=%#llx stub=%p\n", (unsigned long long)mc->pc,
+            (unsigned long long)mc->sp, (void *)stub);
   if (!stub && !clobber_x16)
     return 0;
   uint64_t state[34];
@@ -2326,8 +2682,7 @@ static int eom_guest_resume_ctx(const eom_linux_ucontext_t *lu) {
   if (stub)
     eom_guest_sigresume(state, stub);
   else {
-    extern void eom_guest_sigresume_x16(const uint64_t *, uintptr_t)
-        __attribute__((noreturn));
+    extern void eom_guest_sigresume_x16(const uint64_t *, uintptr_t) __attribute__((noreturn));
     eom_guest_sigresume_x16(state, (uintptr_t)mc->pc);
   }
 }
@@ -2341,40 +2696,65 @@ struct eom_linux_sigcontext_x86 {
 typedef struct {
   uint64_t uc_flags;
   uint64_t uc_link;
-  struct { uint64_t ss_sp; int32_t ss_flags; int32_t __pad; uint64_t ss_size; } uc_stack;
+  struct {
+    uint64_t ss_sp;
+    int32_t ss_flags;
+    int32_t __pad;
+    uint64_t ss_size;
+  } uc_stack;
   struct eom_linux_sigcontext_x86 uc_mcontext;
   uint64_t uc_sigmask[16];
 } eom_linux_ucontext_t;
 
 /* Indices em gregs, iguais aos REG_* do kernel Linux x86-64. */
 enum {
-  EOM_X86_R8 = 0, EOM_X86_RDI = 8, EOM_X86_RSI = 9, EOM_X86_RBP = 10,
-  EOM_X86_RBX = 11, EOM_X86_RDX = 12, EOM_X86_RAX = 13, EOM_X86_RCX = 14,
-  EOM_X86_RSP = 15, EOM_X86_RIP = 16, EOM_X86_EFL = 17, EOM_X86_CSGSFS = 18,
-  EOM_X86_ERR = 19, EOM_X86_TRAPNO = 20, EOM_X86_OLDMASK = 21, EOM_X86_CR2 = 22
+  EOM_X86_R8 = 0,
+  EOM_X86_RDI = 8,
+  EOM_X86_RSI = 9,
+  EOM_X86_RBP = 10,
+  EOM_X86_RBX = 11,
+  EOM_X86_RDX = 12,
+  EOM_X86_RAX = 13,
+  EOM_X86_RCX = 14,
+  EOM_X86_RSP = 15,
+  EOM_X86_RIP = 16,
+  EOM_X86_EFL = 17,
+  EOM_X86_CSGSFS = 18,
+  EOM_X86_ERR = 19,
+  EOM_X86_TRAPNO = 20,
+  EOM_X86_OLDMASK = 21,
+  EOM_X86_CR2 = 22
 };
 
 static int valid_uctx(ucontext_t *uc) {
-  return uc && (uintptr_t)uc >= 0x10000 && uc->uc_mcontext &&
-         (uintptr_t)uc->uc_mcontext >= 0x10000;
+  return uc && (uintptr_t)uc >= 0x10000 && uc->uc_mcontext && (uintptr_t)uc->uc_mcontext >= 0x10000;
 }
 
-static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc,
-                                    siginfo_t *info) {
+static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc, siginfo_t *info) {
   memset(lu, 0, sizeof(*lu));
   if (!valid_uctx(uc))
     return;
   const struct __darwin_x86_thread_state64 *ss = &uc->uc_mcontext->__ss;
   uint64_t *g = lu->uc_mcontext.gregs;
-  g[0] = ss->__r8;  g[1] = ss->__r9;  g[2] = ss->__r10; g[3] = ss->__r11;
-  g[4] = ss->__r12; g[5] = ss->__r13; g[6] = ss->__r14; g[7] = ss->__r15;
-  g[EOM_X86_RDI] = ss->__rdi; g[EOM_X86_RSI] = ss->__rsi;
-  g[EOM_X86_RBP] = ss->__rbp; g[EOM_X86_RBX] = ss->__rbx;
-  g[EOM_X86_RDX] = ss->__rdx; g[EOM_X86_RAX] = ss->__rax;
-  g[EOM_X86_RCX] = ss->__rcx; g[EOM_X86_RSP] = ss->__rsp;
-  g[EOM_X86_RIP] = ss->__rip; g[EOM_X86_EFL] = ss->__rflags;
-  g[EOM_X86_CSGSFS] = (uint64_t)(uint16_t)ss->__cs |
-                      ((uint64_t)(uint16_t)ss->__gs << 16) |
+  g[0] = ss->__r8;
+  g[1] = ss->__r9;
+  g[2] = ss->__r10;
+  g[3] = ss->__r11;
+  g[4] = ss->__r12;
+  g[5] = ss->__r13;
+  g[6] = ss->__r14;
+  g[7] = ss->__r15;
+  g[EOM_X86_RDI] = ss->__rdi;
+  g[EOM_X86_RSI] = ss->__rsi;
+  g[EOM_X86_RBP] = ss->__rbp;
+  g[EOM_X86_RBX] = ss->__rbx;
+  g[EOM_X86_RDX] = ss->__rdx;
+  g[EOM_X86_RAX] = ss->__rax;
+  g[EOM_X86_RCX] = ss->__rcx;
+  g[EOM_X86_RSP] = ss->__rsp;
+  g[EOM_X86_RIP] = ss->__rip;
+  g[EOM_X86_EFL] = ss->__rflags;
+  g[EOM_X86_CSGSFS] = (uint64_t)(uint16_t)ss->__cs | ((uint64_t)(uint16_t)ss->__gs << 16) |
                       ((uint64_t)(uint16_t)ss->__fs << 32);
   g[EOM_X86_CR2] = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
 }
@@ -2384,13 +2764,24 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
     return;
   struct __darwin_x86_thread_state64 *ss = &uc->uc_mcontext->__ss;
   const uint64_t *g = lu->uc_mcontext.gregs;
-  ss->__r8 = g[0];  ss->__r9 = g[1];  ss->__r10 = g[2]; ss->__r11 = g[3];
-  ss->__r12 = g[4]; ss->__r13 = g[5]; ss->__r14 = g[6]; ss->__r15 = g[7];
-  ss->__rdi = g[EOM_X86_RDI]; ss->__rsi = g[EOM_X86_RSI];
-  ss->__rbp = g[EOM_X86_RBP]; ss->__rbx = g[EOM_X86_RBX];
-  ss->__rdx = g[EOM_X86_RDX]; ss->__rax = g[EOM_X86_RAX];
-  ss->__rcx = g[EOM_X86_RCX]; ss->__rsp = g[EOM_X86_RSP];
-  ss->__rip = g[EOM_X86_RIP]; ss->__rflags = g[EOM_X86_EFL];
+  ss->__r8 = g[0];
+  ss->__r9 = g[1];
+  ss->__r10 = g[2];
+  ss->__r11 = g[3];
+  ss->__r12 = g[4];
+  ss->__r13 = g[5];
+  ss->__r14 = g[6];
+  ss->__r15 = g[7];
+  ss->__rdi = g[EOM_X86_RDI];
+  ss->__rsi = g[EOM_X86_RSI];
+  ss->__rbp = g[EOM_X86_RBP];
+  ss->__rbx = g[EOM_X86_RBX];
+  ss->__rdx = g[EOM_X86_RDX];
+  ss->__rax = g[EOM_X86_RAX];
+  ss->__rcx = g[EOM_X86_RCX];
+  ss->__rsp = g[EOM_X86_RSP];
+  ss->__rip = g[EOM_X86_RIP];
+  ss->__rflags = g[EOM_X86_EFL];
 }
 #endif
 
@@ -2412,9 +2803,8 @@ static void jit_reserve_below_sp(uintptr_t isp) {
   if (old > want)
     *cursor = want;
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[BRIDGE] reserve cursor %#llx -> %#llx (isp=%#llx)\n",
-            (unsigned long long)old, (unsigned long long)*cursor,
-            (unsigned long long)isp);
+    fprintf(stderr, "[BRIDGE] reserve cursor %#llx -> %#llx (isp=%#llx)\n", (unsigned long long)old,
+            (unsigned long long)*cursor, (unsigned long long)isp);
 }
 
 static void rseq_abort_pc(void *uctx);
@@ -2424,13 +2814,13 @@ static int g_last_sig_valid;
 void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
-  if (sig < 0 || sig > 64) return;
+  if (sig < 0 || sig > 64)
+    return;
   if (getenv("ELFONMAC_DEBUG")) {
     stack_t sa;
     sigaltstack(NULL, &sa);
     if (g_sem_field_addr)
-      fprintf(stderr, "[BRIDGE] sem field %#llx = %#llx\n",
-              (unsigned long long)g_sem_field_addr,
+      fprintf(stderr, "[BRIDGE] sem field %#llx = %#llx\n", (unsigned long long)g_sem_field_addr,
               (unsigned long long)*(uint64_t *)g_sem_field_addr);
     {
       /* Track the word at TP-0x4b8: log every change with the signal
@@ -2441,9 +2831,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       if (tpv > 0x10000) {
         uint32_t word = *(volatile uint32_t *)(tpv - 0x4b8);
         if (word != last_word) {
-          fprintf(stderr,
-                  "[TPWORD] %#x -> %#x sig=%d intpc=%#llx depth=%d\n",
-                  last_word, word, sig,
+          fprintf(stderr, "[TPWORD] %#x -> %#x sig=%d intpc=%#llx depth=%d\n", last_word, word, sig,
 #if defined(__aarch64__) || defined(__arm64__)
                   (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc,
 #else
@@ -2459,10 +2847,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     fprintf(stderr,
             "[BRIDGE] enter sig=%d uctx=%p mc=%p depth=%d altsp=%p altfl=%x"
             " outer=%p sp=%#llx intsp=%#llx\n",
-            sig, uctx,
-            uctx ? (void *)((ucontext_t *)uctx)->uc_mcontext : NULL,
-            bridge_depth, sa.ss_sp, sa.ss_flags,
-            bridge_depth ? (void *)bridge_uctx[0] : NULL,
+            sig, uctx, uctx ? (void *)((ucontext_t *)uctx)->uc_mcontext : NULL, bridge_depth,
+            sa.ss_sp, sa.ss_flags, bridge_depth ? (void *)bridge_uctx[0] : NULL,
             (unsigned long long)cursp,
 #if defined(__aarch64__) || defined(__arm64__)
             uctx ? (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp : 0ULL);
@@ -2470,9 +2856,9 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
             uctx ? (unsigned long long)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp : 0ULL);
 #endif
   }
-  if (bridge_depth < 8) bridge_uctx[bridge_depth] = (uintptr_t)uctx;
-  if (g_guard_active && info &&
-      (uintptr_t)info->si_addr >= g_guard_page &&
+  if (bridge_depth < 8)
+    bridge_uctx[bridge_depth] = (uintptr_t)uctx;
+  if (g_guard_active && info && (uintptr_t)info->si_addr >= g_guard_page &&
       (uintptr_t)info->si_addr < g_guard_page + 0x8000) {
     size_t pg = (size_t)sysconf(_SC_PAGESIZE);
     ucontext_t *guc = (ucontext_t *)uctx;
@@ -2483,10 +2869,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
 #endif
     uintptr_t goff = 0;
     const char *gmod = gpc ? eom_module_name(gpc, &goff) : NULL;
-    fprintf(stderr,
-            "[GUARD] writer pc=%#llx at=%s+%#llx far=%#llx off_page=%#llx\n",
-            (unsigned long long)gpc, gmod ? gmod : "?",
-            (unsigned long long)goff,
+    fprintf(stderr, "[GUARD] writer pc=%#llx at=%s+%#llx far=%#llx off_page=%#llx\n",
+            (unsigned long long)gpc, gmod ? gmod : "?", (unsigned long long)goff,
             (unsigned long long)(uintptr_t)info->si_addr,
             (unsigned long long)((uintptr_t)info->si_addr - g_guard_page));
     mprotect((void *)g_guard_page, (size_t)sysconf(_SC_PAGESIZE), PROT_READ | PROT_WRITE);
@@ -2496,7 +2880,6 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   {
     extern int g_hw_watch_active;
     extern uintptr_t eom_shadow_tp(uint64_t *);
-
   }
   {
     extern __thread int g_hw_watch_on;
@@ -2504,8 +2887,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     extern uintptr_t eom_shadow_tp(uint64_t *);
     const char *wo = getenv("EOM_HW_WATCH_TPOFF");
     if (wo && !g_hw_watch_on) {
-      uintptr_t addr =
-          eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
+      uintptr_t addr = eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
       if (eom_hw_watch(addr) == 0) {
         g_hw_watch_on = 1;
         g_hw_watch_at = addr;
@@ -2545,8 +2927,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     unsigned suid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
     memcpy(g_last_siginfo + 20, &suid, 4);
-    if (info && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL ||
-                 sig == SIGFPE || sig == SIGTRAP)) {
+    if (info &&
+        (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP)) {
       uint64_t fa = (uint64_t)(uintptr_t)info->si_addr;
       memcpy(g_last_siginfo + 16, &fa, 8);
     }
@@ -2554,7 +2936,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       memcpy(g_last_siginfo + 24, &info->si_status, 4);
     g_last_sig_valid = 1;
   }
-  if(lsig<=0 || lsig>=65)return;
+  if (lsig <= 0 || lsig >= 65)
+    return;
   eom_sigslot_t s = g_sigslots[lsig];
 #if defined(__aarch64__) || defined(__arm64__)
   if (getenv("EOM_DEBUG_X18")) {
@@ -2571,8 +2954,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
               "handler=%s+%#llx\n",
               lsig, pm ? pm : "?", (unsigned long long)poff, ins,
               (unsigned long long)(uintptr_t)(info ? info->si_addr : 0),
-              (unsigned long long)uc->uc_mcontext->__ss.__x[18],
-              hm ? hm : "?", (unsigned long long)hoff);
+              (unsigned long long)uc->uc_mcontext->__ss.__x[18], hm ? hm : "?",
+              (unsigned long long)hoff);
       /* Localiza na imagem o slot que contem o valor invalido de x5: se
        * for um ponteiro absoluto nao rebaseado, o slot de origem ainda
        * guarda o mesmo valor sem bias. */
@@ -2581,25 +2964,21 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         eom_module_t *mod = NULL;
         uintptr_t mpc = uc->uc_mcontext->__ss.__pc;
         for (int i = 0; i < g_eom_nmodules; i++)
-          if (mpc >= g_eom_modules[i].base &&
-              mpc < g_eom_modules[i].base + g_eom_modules[i].size) {
+          if (mpc >= g_eom_modules[i].base && mpc < g_eom_modules[i].base + g_eom_modules[i].size) {
             mod = &g_eom_modules[i];
             break;
           }
         int found = 0;
         if (mod) {
           uint8_t chunk[4096];
-          for (uint64_t a = mod->base;
-               a < mod->base + mod->size && found < 8;
-               a += sizeof(chunk)) {
+          for (uint64_t a = mod->base; a < mod->base + mod->size && found < 8; a += sizeof(chunk)) {
             size_t want = mod->base + mod->size - a < sizeof(chunk)
                               ? (size_t)(mod->base + mod->size - a)
                               : sizeof(chunk);
             mach_vm_size_t got = 0;
-            if (mach_vm_read_overwrite(
-                    mach_task_self(), a, want,
-                    (mach_vm_address_t)(uintptr_t)chunk,
-                    &got) != KERN_SUCCESS || got != want)
+            if (mach_vm_read_overwrite(mach_task_self(), a, want,
+                                       (mach_vm_address_t)(uintptr_t)chunk, &got) != KERN_SUCCESS ||
+                got != want)
               continue;
             for (size_t o = 0; o + 8 <= want; o += 8) {
               uint64_t w;
@@ -2613,11 +2992,12 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
           }
         }
         if (!found)
-          fprintf(stderr, "[X18-SRC] nenhum slot com %#llx\n",
-                  (unsigned long long)x5);
+          fprintf(stderr, "[X18-SRC] nenhum slot com %#llx\n", (unsigned long long)x5);
       }
       if (seen <= 3)
-        fprintf(stderr, "[X18-REGS] x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx x6=%#llx x7=%#llx sp=%#llx lr=%#llx\n",
+        fprintf(stderr,
+                "[X18-REGS] x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx x6=%#llx "
+                "x7=%#llx sp=%#llx lr=%#llx\n",
                 (unsigned long long)uc->uc_mcontext->__ss.__x[0],
                 (unsigned long long)uc->uc_mcontext->__ss.__x[1],
                 (unsigned long long)uc->uc_mcontext->__ss.__x[2],
@@ -2639,9 +3019,13 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     eom_resume_guest(uctx);
     return;
   }
+  if (eom_recover_x18_branch(sig, info, (ucontext_t *)uctx)) {
+    eom_resume_guest(uctx);
+    return;
+  }
 #if defined(__aarch64__) || defined(__arm64__)
-  if (getenv("ELFONMAC_DEBUG") && (sig == 11 || sig == 10 || sig == 4 ||
-                                  sig == 7 || sig == 8 || sig == 6)) {
+  if (getenv("ELFONMAC_DEBUG") &&
+      (sig == 11 || sig == 10 || sig == 4 || sig == 7 || sig == 8 || sig == 6)) {
     ucontext_t *uc = (ucontext_t *)uctx;
     fprintf(stderr, "[BRIDGE] pid=%d\n", getpid());
     {
@@ -2650,31 +3034,35 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       uintptr_t lrh = (uintptr_t)uc->uc_mcontext->__ss.__lr;
       if (dladdr((void *)&eom_sig_bridge, &mi) && mi.dli_fbase) {
         uintptr_t base = (uintptr_t)mi.dli_fbase;
-        fprintf(stderr,
-                "[BRIDGE] loader_base=%p pc_off=%#llx lr_off=%#llx sp=%#llx\n",
-                (void *)base, (unsigned long long)(pch - base),
-                (unsigned long long)(lrh - base),
+        fprintf(stderr, "[BRIDGE] loader_base=%p pc_off=%#llx lr_off=%#llx sp=%#llx\n",
+                (void *)base, (unsigned long long)(pch - base), (unsigned long long)(lrh - base),
                 (unsigned long long)uc->uc_mcontext->__ss.__sp);
       }
     }
     char b[256], *p = b;
-    memcpy(p, "BRIDGE sig=", 11); p += 11;
+    memcpy(p, "BRIDGE sig=", 11);
+    p += 11;
     p = eom_hex(p, (uint64_t)sig);
-    memcpy(p, " addr=", 6); p += 6;
+    memcpy(p, " addr=", 6);
+    p += 6;
     p = eom_hex(p, (uint64_t)(uintptr_t)(info ? info->si_addr : 0));
 #if defined(__aarch64__) || defined(__arm64__)
-    memcpy(p, " pc=", 4); p += 4;
+    memcpy(p, " pc=", 4);
+    p += 4;
     p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__pc);
-    memcpy(p, " lr=", 4); p += 4;
+    memcpy(p, " lr=", 4);
+    p += 4;
     p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__lr);
-    memcpy(p, " sp=", 4); p += 4;
+    memcpy(p, " sp=", 4);
+    p += 4;
     p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__sp);
-    memcpy(p, " x1=", 4); p += 4;
+    memcpy(p, " x1=", 4);
+    p += 4;
     p = eom_hex(p, (uint64_t)uc->uc_mcontext->__ss.__x[1]);
-    memcpy(p, " ins=", 5); p += 5;
+    memcpy(p, " ins=", 5);
+    p += 5;
     uint32_t ins = 0;
-    memcpy(&ins, (void *)(uintptr_t)uc->uc_mcontext->__ss.__pc,
-           sizeof(ins));
+    memcpy(&ins, (void *)(uintptr_t)uc->uc_mcontext->__ss.__pc, sizeof(ins));
     p = eom_hex(p, ins);
 #endif
     *p++ = '\n';
@@ -2682,27 +3070,34 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     (void)wr;
     {
       Dl_info di;
-      if (dladdr((void *)(uintptr_t)uc->uc_mcontext->__ss.__pc, &di) &&
-          di.dli_fname)
-        fprintf(stderr,
-                "[BRIDGE] pc in host %s base=%p sym=%s+%#llx lr_sym=%s\n",
-                di.dli_fname, di.dli_fbase, di.dli_sname ? di.dli_sname : "?",
-                di.dli_saddr ? (unsigned long long)((uintptr_t)uc->uc_mcontext->__ss.__pc - (uintptr_t)di.dli_saddr) : 0ULL,
-                (dladdr((void *)(uintptr_t)uc->uc_mcontext->__ss.__lr, &di) && di.dli_sname) ? di.dli_sname : "?");
+      if (dladdr((void *)(uintptr_t)uc->uc_mcontext->__ss.__pc, &di) && di.dli_fname)
+        fprintf(stderr, "[BRIDGE] pc in host %s base=%p sym=%s+%#llx lr_sym=%s\n", di.dli_fname,
+                di.dli_fbase, di.dli_sname ? di.dli_sname : "?",
+                di.dli_saddr ? (unsigned long long)((uintptr_t)uc->uc_mcontext->__ss.__pc -
+                                                    (uintptr_t)di.dli_saddr)
+                             : 0ULL,
+                (dladdr((void *)(uintptr_t)uc->uc_mcontext->__ss.__lr, &di) && di.dli_sname)
+                    ? di.dli_sname
+                    : "?");
     }
     {
       uintptr_t pc_off = 0;
 #if defined(__aarch64__) || defined(__arm64__)
-      const char *pc_module=eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__pc,&pc_off);
+      const char *pc_module = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__pc, &pc_off);
 #else
-      const char *pc_module=eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__rip,&pc_off);
+      const char *pc_module = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__rip, &pc_off);
 #endif
       if (pc_module) {
         p = b;
-        memcpy(p, "BRIDGE pc in ", 13); p += 13;
-        size_t l = strlen(pc_module); if (l > 50) l = 50;
-        memcpy(p, pc_module, l); p += l;
-        memcpy(p, " + ", 3); p += 3;
+        memcpy(p, "BRIDGE pc in ", 13);
+        p += 13;
+        size_t l = strlen(pc_module);
+        if (l > 50)
+          l = 50;
+        memcpy(p, pc_module, l);
+        p += l;
+        memcpy(p, " + ", 3);
+        p += 3;
         p = eom_hex(p, (uint64_t)pc_off);
         *p++ = '\n';
         wr = write(2, b, (size_t)(p - b));
@@ -2716,9 +3111,9 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         memcpy(&nlr, (void *)(uintptr_t)(fp + 8), 8);
         uintptr_t foff = 0;
         const char *fmod = nlr ? eom_module_name(nlr - 4, &foff) : NULL;
-        fprintf(stderr, "[BRIDGE] bt%d %s+%#llx\n", d, fmod ? fmod : "?",
-                (unsigned long long)foff);
-        if (nfp <= fp || nfp - fp > (1ULL << 20)) break;
+        fprintf(stderr, "[BRIDGE] bt%d %s+%#llx\n", d, fmod ? fmod : "?", (unsigned long long)foff);
+        if (nfp <= fp || nfp - fp > (1ULL << 20))
+          break;
         fp = nfp;
       }
       {
@@ -2745,10 +3140,13 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       uintptr_t v = (uintptr_t)uc->uc_mcontext->__ss.__x[i];
       if (i < 29) {
         p = b;
-        memcpy(p, "BRIDGE r", 8); p += 8;
-        if (i >= 10) *p++ = (char)('0' + i / 10);
+        memcpy(p, "BRIDGE r", 8);
+        p += 8;
+        if (i >= 10)
+          *p++ = (char)('0' + i / 10);
         *p++ = (char)('0' + i % 10);
-        memcpy(p, "=", 1); p++;
+        memcpy(p, "=", 1);
+        p++;
         p = eom_hex(p, v);
         *p++ = '\n';
         ssize_t wr = write(2, b, (size_t)(p - b));
@@ -2756,15 +3154,23 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       }
       uintptr_t off = 0;
       const char *mn = eom_module_name(v, &off);
-      if (!mn) continue;
+      if (!mn)
+        continue;
       p = b;
-      memcpy(p, "BRIDGE x", 9); p += 9;
-      if (i >= 10) *p++ = (char)('0' + i / 10);
+      memcpy(p, "BRIDGE x", 9);
+      p += 9;
+      if (i >= 10)
+        *p++ = (char)('0' + i / 10);
       *p++ = (char)('0' + i % 10);
-      memcpy(p, " in ", 4); p += 4;
-      size_t l = strlen(mn); if (l > 50) l = 50;
-      memcpy(p, mn, l); p += l;
-      memcpy(p, " + ", 3); p += 3;
+      memcpy(p, " in ", 4);
+      p += 4;
+      size_t l = strlen(mn);
+      if (l > 50)
+        l = 50;
+      memcpy(p, mn, l);
+      p += l;
+      memcpy(p, " + ", 3);
+      p += 3;
       p = eom_hex(p, (uint64_t)off);
       *p++ = '\n';
       ssize_t wr = write(2, b, (size_t)(p - b));
@@ -2775,10 +3181,15 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       const char *mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__lr, &off);
       if (mn) {
         p = b;
-        memcpy(p, "BRIDGE lr in ", 13); p += 13;
-        size_t l = strlen(mn); if (l > 50) l = 50;
-        memcpy(p, mn, l); p += l;
-        memcpy(p, " + ", 3); p += 3;
+        memcpy(p, "BRIDGE lr in ", 13);
+        p += 13;
+        size_t l = strlen(mn);
+        if (l > 50)
+          l = 50;
+        memcpy(p, mn, l);
+        p += l;
+        memcpy(p, " + ", 3);
+        p += 3;
         p = eom_hex(p, (uint64_t)off);
         *p++ = '\n';
         ssize_t wr = write(2, b, (size_t)(p - b));
@@ -2788,15 +3199,32 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
 #endif
   }
 #endif /* arm64-only register dump */
-  if (!s.handler || s.handler == (void *)1) return;
+  if (!s.handler || s.handler == (void *)1) {
+    /* No guest handler (or SIG_IGN). For fatal faults Linux terminates the
+     * process; returning here would let the kernel redeliver the fault
+     * forever and the guest would hang unresponsive. */
+    int fatal = lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL || lsig == SIGFPE;
+    if (!fatal && s.handler == (void *)1)
+      return; /* ignored signal */
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, NULL);
+    sigset_t un;
+    sigemptyset(&un);
+    sigaddset(&un, sig);
+    sigprocmask(SIG_UNBLOCK, &un, NULL);
+    raise(sig);
+    return;
+  }
   uintptr_t old_tp;
   EOM_READ_TP(old_tp);
   /* Prefer the interrupted guest TP; then this thread's last good guest
    * TP; the process-wide main-thread value is only a last resort. */
-  uintptr_t gtp = old_tp > 0x10000           ? old_tp
-                  : g_thread_guest_tp_good > 0x10000
-                      ? g_thread_guest_tp_good
-                      : g_guest_tp_good;
+  uintptr_t gtp = old_tp > 0x10000                   ? old_tp
+                  : g_thread_guest_tp_good > 0x10000 ? g_thread_guest_tp_good
+                                                     : g_guest_tp_good;
   /* Guest TP is virtual: TPIDR_EL0 stays on the host TP while the guest
    * handler runs, so a nested signal always finds a valid Darwin TP. */
   unsigned char fake[160];
@@ -2806,8 +3234,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   memcpy(fake, &signo, sizeof(int));
   memcpy(fake + 8, &code, sizeof(int));
   if (info) {
-    if (signo == SIGSEGV || signo == SIGBUS || signo == SIGILL ||
-        signo == SIGFPE || signo == SIGTRAP) {
+    if (signo == SIGSEGV || signo == SIGBUS || signo == SIGILL || signo == SIGFPE ||
+        signo == SIGTRAP) {
       uint64_t addr = (uint64_t)(uintptr_t)info->si_addr;
       memcpy(fake + 16, &addr, sizeof(addr)); /* si_addr na ABI Linux */
     } else {
@@ -2833,30 +3261,26 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     static __thread eom_linux_ucontext_t bridge_lu[4];
     eom_linux_ucontext_t *lu = &bridge_lu[(unsigned)bridge_depth & 3];
 #if defined(__aarch64__) || defined(__arm64__)
-    __asm__ volatile(
-        "stp q0, q1, [%0]; stp q2, q3, [%0, #32]; stp q4, q5, [%0, #64];"
-        "stp q6, q7, [%0, #96]; stp q8, q9, [%0, #128];"
-        "stp q10, q11, [%0, #160]; stp q12, q13, [%0, #192];"
-        "stp q14, q15, [%0, #224]; stp q16, q17, [%0, #256];"
-        "stp q18, q19, [%0, #288]; stp q20, q21, [%0, #320];"
-        "stp q22, q23, [%0, #352]; stp q24, q25, [%0, #384];"
-        "stp q26, q27, [%0, #416]; stp q28, q29, [%0, #448];"
-        "stp q30, q31, [%0, #480]"
-        ::"r"(fpbuf)
-        : "memory");
+    __asm__ volatile("stp q0, q1, [%0]; stp q2, q3, [%0, #32]; stp q4, q5, [%0, #64];"
+                     "stp q6, q7, [%0, #96]; stp q8, q9, [%0, #128];"
+                     "stp q10, q11, [%0, #160]; stp q12, q13, [%0, #192];"
+                     "stp q14, q15, [%0, #224]; stp q16, q17, [%0, #256];"
+                     "stp q18, q19, [%0, #288]; stp q20, q21, [%0, #320];"
+                     "stp q22, q23, [%0, #352]; stp q24, q25, [%0, #384];"
+                     "stp q26, q27, [%0, #416]; stp q28, q29, [%0, #448];"
+                     "stp q30, q31, [%0, #480]" ::"r"(fpbuf)
+                     : "memory");
 #endif
     /* Keep async signals pending while the guest handler runs: nested
      * delivery on top of a bridged handler reuses a frame we cannot fully
      * describe, and the kernel replays them after sigreturn anyway. */
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[BRIDGE] phase fp-saved mc=%p\n",
-              ((ucontext_t *)uctx)->uc_mcontext);
+      fprintf(stderr, "[BRIDGE] phase fp-saved mc=%p\n", ((ucontext_t *)uctx)->uc_mcontext);
     sigset_t allsig, oldmask;
     sigfillset(&allsig);
     sigprocmask(SIG_BLOCK, &allsig, &oldmask);
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[BRIDGE] phase mask-blocked mc=%p\n",
-              ((ucontext_t *)uctx)->uc_mcontext);
+      fprintf(stderr, "[BRIDGE] phase mask-blocked mc=%p\n", ((ucontext_t *)uctx)->uc_mcontext);
     uint64_t saved_uc[28];
     int debug_uc = getenv("ELFONMAC_DEBUG") != NULL;
     if (debug_uc)
@@ -2878,8 +3302,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       if (getenv("ELFONMAC_DEBUG")) {
         uintptr_t hoff = 0;
         const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
-        fprintf(stderr, "[BRIDGE] call handler=%s+%#llx flags=%#x\n",
-                hm ? hm : "?", (unsigned long long)hoff, (unsigned)s.flags);
+        fprintf(stderr, "[BRIDGE] call handler=%s+%#llx flags=%#x\n", hm ? hm : "?",
+                (unsigned long long)hoff, (unsigned)s.flags);
       }
       if (getenv("EOM_SKIP_HANDLER")) {
         /* Diagnostic: does the frame corruption need the handler at all? */
@@ -2915,8 +3339,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     if (getenv("ELFONMAC_DEBUG")) {
       uintptr_t cursp = 0;
       EOM_READ_SP(cursp);
-      fprintf(stderr, "[BRIDGE] post-handler mc=%p sp=%#llx\n",
-              ((ucontext_t *)uctx)->uc_mcontext,
+      fprintf(stderr, "[BRIDGE] post-handler mc=%p sp=%#llx\n", ((ucontext_t *)uctx)->uc_mcontext,
               (unsigned long long)cursp);
     }
     if (debug_uc) {
@@ -2924,59 +3347,64 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       for (size_t i = 0; i < sizeof(saved_uc) / 8; i++)
         if (now[i] != saved_uc[i])
           fprintf(stderr, "[BRIDGE] uc word %zu: %#llx -> %#llx\n", i,
-                  (unsigned long long)saved_uc[i],
-                  (unsigned long long)now[i]);
+                  (unsigned long long)saved_uc[i], (unsigned long long)now[i]);
     }
 #if defined(__aarch64__) || defined(__arm64__)
-    __asm__ volatile(
-        "ldp q0, q1, [%0]; ldp q2, q3, [%0, #32]; ldp q4, q5, [%0, #64];"
-        "ldp q6, q7, [%0, #96]; ldp q8, q9, [%0, #128];"
-        "ldp q10, q11, [%0, #160]; ldp q12, q13, [%0, #192];"
-        "ldp q14, q15, [%0, #224]; ldp q16, q17, [%0, #256];"
-        "ldp q18, q19, [%0, #288]; ldp q20, q21, [%0, #320];"
-        "ldp q22, q23, [%0, #352]; ldp q24, q25, [%0, #384];"
-        "ldp q26, q27, [%0, #416]; ldp q28, q29, [%0, #448];"
-        "ldp q30, q31, [%0, #480]"
-        ::"r"(fpbuf)
-        : "memory");
+    __asm__ volatile("ldp q0, q1, [%0]; ldp q2, q3, [%0, #32]; ldp q4, q5, [%0, #64];"
+                     "ldp q6, q7, [%0, #96]; ldp q8, q9, [%0, #128];"
+                     "ldp q10, q11, [%0, #160]; ldp q12, q13, [%0, #192];"
+                     "ldp q14, q15, [%0, #224]; ldp q16, q17, [%0, #256];"
+                     "ldp q18, q19, [%0, #288]; ldp q20, q21, [%0, #320];"
+                     "ldp q22, q23, [%0, #352]; ldp q24, q25, [%0, #384];"
+                     "ldp q26, q27, [%0, #416]; ldp q28, q29, [%0, #448];"
+                     "ldp q30, q31, [%0, #480]" ::"r"(fpbuf)
+                     : "memory");
 #endif
   }
   /* Restaura EXATAMENTE o TP interrompido: se era o TP do host (main
    * thread vale 0x200a, <= 0x10000!), voltar com o TP do convidado faz o
    * sigtramp do host ler TLS errado e crashar (era o caso do udhcpc6). */
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[BRIDGE] resume sig=%d uctx=%p mc=%p old_tp=%p host_tp=%p\n",
-            sig, uctx, ((ucontext_t *)uctx)->uc_mcontext, (void *)old_tp,
-            (void *)g_host_tp);
+    fprintf(stderr, "[BRIDGE] resume sig=%d uctx=%p mc=%p old_tp=%p host_tp=%p\n", sig, uctx,
+            ((ucontext_t *)uctx)->uc_mcontext, (void *)old_tp, (void *)g_host_tp);
   eom_resume_guest(uctx);
   EOM_WRITE_TP(old_tp ? old_tp : g_host_tp);
 
-  g_sig_bridge_ran = 1;
+  g_sig_bridge_seq++;
   bridge_depth--;
 }
 
-long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
-                       struct linux_sigaction *old, size_t sigsetsize) {
+long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_sigaction *old,
+                       size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  int host_sig=lin_to_mac_sig(sig);
-  if(sigsetsize!=8 || host_sig<=0 || (act && (sig==9 || sig==19)))return fail(22);
-  if(sig==17 && act && getenv("EOM_IGNORE_SIGCHLD")){
+  int host_sig = lin_to_mac_sig(sig);
+  if (sigsetsize != 8 || host_sig <= 0 || (act && (sig == 9 || sig == 19)))
+    return fail(22);
+  if (sig == 17 && act && getenv("EOM_IGNORE_SIGCHLD")) {
     /* Diagnostic: does fish still reap children without its SIGCHLD handler? */
-    struct sigaction ign; memset(&ign,0,sizeof(ign)); ign.sa_handler=SIG_IGN;
-    if(sigaction(host_sig,&ign,old?&((struct sigaction){0}):NULL)<0)return RET(-1);
-    if(old){memset(old,0,sizeof(*old));old->handler=(void*)1;}
+    struct sigaction ign;
+    memset(&ign, 0, sizeof(ign));
+    ign.sa_handler = SIG_IGN;
+    if (sigaction(host_sig, &ign, old ? &((struct sigaction){0}) : NULL) < 0)
+      return RET(-1);
+    if (old) {
+      memset(old, 0, sizeof(*old));
+      old->handler = (void *)1;
+    }
     return 0;
   }
 #if defined(__x86_64__)
   /* SIGTRAP belongs to the JIT's int3 dispatcher. Never replace it with
    * a guest handler. Full guest trap delivery needs explicit chaining. */
-  if(sig==5){
-    if(act)return fail(38);
-    if(old)memset(old,0,sizeof(*old));
+  if (sig == 5) {
+    if (act)
+      return fail(38);
+    if (old)
+      memset(old, 0, sizeof(*old));
     return 0;
   }
 #endif
-  eom_sigslot_t prior=g_sigslots[sig];
+  eom_sigslot_t prior = g_sigslots[sig];
   struct sigaction sa, oldsa;
   memset(&sa, 0, sizeof(sa));
   memset(&oldsa, 0, sizeof(oldsa));
@@ -2989,10 +3417,11 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     } else if (getenv("EOM_CRASH_KEEP_SEGV") &&
                (sig == 11 || sig == 7 || sig == 4)) { /* Linux SEGV/BUS/ILL */
       /* diagnostic: keep ElfOnMac crash handler for fatal signals */
-      g_sigslots[sig]=prior;
-      if(old){
-        memset(old,0,sizeof(*old));
-        old->handler=prior.handler;old->flags=prior.flags;
+      g_sigslots[sig] = prior;
+      if (old) {
+        memset(old, 0, sizeof(*old));
+        old->handler = prior.handler;
+        old->flags = prior.flags;
       }
       return 0;
     } else if (getenv("EOM_NO_BRIDGE")) {
@@ -3010,27 +3439,27 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     uintptr_t csp, ctp;
     EOM_READ_SP(csp);
     EOM_READ_TP(ctp);
-    fprintf(stderr,
-            "[SIG] enter sig=%d act=%p handler=%p old=%p sp=%#llx tp=%#llx\n",
-            sig, (const void *)act, act ? act->handler : NULL, (void *)old,
-            (unsigned long long)csp, (unsigned long long)ctp);
+    fprintf(stderr, "[SIG] enter sig=%d act=%p handler=%p old=%p sp=%#llx tp=%#llx\n", sig,
+            (const void *)act, act ? act->handler : NULL, (void *)old, (unsigned long long)csp,
+            (unsigned long long)ctp);
   }
   int r = sigaction(host_sig, act ? &sa : NULL, old ? &oldsa : NULL);
-  if(r<0){g_sigslots[sig]=prior;return RET(-1);}
+  if (r < 0) {
+    g_sigslots[sig] = prior;
+    return RET(-1);
+  }
   if (getenv("EOM_DEBUG_ABORT") && sig == 6)
-    fprintf(stderr, "[ABORT] sigaction(6) handler=%p flags=%#lx -> %d\n",
-            act ? act->handler : NULL, act ? act->flags : 0, r);
+    fprintf(stderr, "[ABORT] sigaction(6) handler=%p flags=%#lx -> %d\n", act ? act->handler : NULL,
+            act ? act->flags : 0, r);
   if (getenv("ELFONMAC_VERBOSE"))
     fprintf(stderr,
             "[SIG] rt_sigaction sig=%d handler=%p flags=%#lx -> %d "
             "(macflags=%#x)\n",
-            sig, act ? act->handler : NULL, act ? act->flags : 0, r,
-            sa.sa_flags);
+            sig, act ? act->handler : NULL, act ? act->flags : 0, r, sa.sa_flags);
   if (old) {
     if (getenv("ELFONMAC_VERBOSE"))
       fprintf(stderr, "[SIG] old-begin sig=%d old=%p\n", sig, (void *)old);
-    old->handler = prior.used ? prior.handler :
-                   (oldsa.sa_handler == SIG_IGN ? (void *)1 : NULL);
+    old->handler = prior.used ? prior.handler : (oldsa.sa_handler == SIG_IGN ? (void *)1 : NULL);
     old->flags = prior.used ? prior.flags : 0;
     old->restorer = NULL;
     if (getenv("ELFONMAC_VERBOSE"))
@@ -3045,10 +3474,10 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
     fprintf(stderr, "[SIG] leave sig=%d r=%d\n", sig, r);
   return RET(r);
 }
-long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
-                         size_t sigsetsize) {
+long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if(sigsetsize!=8)return fail(22);
+  if (sigsetsize != 8)
+    return fail(22);
   uint64_t adjusted = 0;
   if (set && !getenv("EOM_BLOCK_SIGCHLD")) {
     /* Keep SIGCHLD deliverable by default: with it blocked the fish reader
@@ -3061,17 +3490,25 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
   }
   int mh;
   switch (how) {
-  case 0: mh = SIG_BLOCK; break;
-  case 1: mh = SIG_UNBLOCK; break;
-  case 2: mh = SIG_SETMASK; break;
-  default: return fail(22);
+  case 0:
+    mh = SIG_BLOCK;
+    break;
+  case 1:
+    mh = SIG_UNBLOCK;
+    break;
+  case 2:
+    mh = SIG_SETMASK;
+    break;
+  default:
+    return fail(22);
   }
   sigset_t ms, mold;
   if (set) {
     uint32_t bits = linux_sigset_to_mac(set);
     sigemptyset(&ms);
     for (int s = 1; s <= 32; s++)
-      if (bits & (1U << (s - 1))) sigaddset(&ms, s);
+      if (bits & (1U << (s - 1)))
+        sigaddset(&ms, s);
     /* SIGTRAP pertence ao JIT (int3). Se o convidado o bloqueasse, o trap
      * ficaria pendente e a execucao seguiria no meio da instrucao
      * patcheada; mantemos sempre desbloqueado. how: 0=BLOCK 2=SETMASK
@@ -3087,20 +3524,21 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
     const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
     sigset_t now;
     sigprocmask(0, NULL, &now);
-    fprintf(stderr,
-            "[MASK] pid=%d th=%p how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n",
-            getpid(), (void *)pthread_self(), how, set ? (unsigned long long)*set : 0ULL,
-            r, sigismember(&now, SIGCHLD), mod ? mod : "?",
-            (unsigned long long)off);
+    fprintf(stderr, "[MASK] pid=%d th=%p how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n", getpid(),
+            (void *)pthread_self(), how, set ? (unsigned long long)*set : 0ULL, r,
+            sigismember(&now, SIGCHLD), mod ? mod : "?", (unsigned long long)off);
   }
   if (getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] sigprocmask how=%d set=%#llx -> %d\n", how,
             set ? (unsigned long long)*set : 0, r);
-  if (r == -1) { return RET(r); }
+  if (r == -1) {
+    return RET(r);
+  }
   if (old) {
     uint32_t bits = 0;
     for (int s = 1; s <= 32; s++)
-      if (sigismember(&mold, s)==1) bits |= 1U << (s - 1);
+      if (sigismember(&mold, s) == 1)
+        bits |= 1U << (s - 1);
     mac_sigset_to_linux(bits, old);
   }
   return 0;
@@ -3116,26 +3554,67 @@ struct linux_stack_t {
   int __pad;
   size_t ss_size;
 };
+/* Darwin requires at least MINSIGSTKSZ (32 KiB on arm64) for an alternate
+ * signal stack; Linux guests routinely ask for 8 KiB (musl SIGSTKSZ). Give
+ * the host a stack of our own in that case and keep the guest's view. */
+static void *g_sigalt_host;
+static size_t g_sigalt_host_size;
+static struct linux_stack_t g_sigalt_guest;
+static int g_sigalt_guest_set;
 long hook_sigaltstack(const void *ss, void *old) {
   if (getenv("EOM_NO_SIGALTSTACK"))
     return fail(38); /* ENOSYS: forca o convidado a usar a pilha normal */
-  stack_t mac_ss, mac_old;
+  stack_t mac_old;
+  if (old) {
+    if (g_sigalt_guest_set) {
+      memcpy(old, &g_sigalt_guest, sizeof(g_sigalt_guest));
+    } else {
+      if (sigaltstack(NULL, &mac_old) < 0)
+        return RET(-1);
+      struct linux_stack_t *lout = old;
+      lout->ss_sp = mac_old.ss_sp;
+      lout->ss_flags = mac_old.ss_flags;
+      lout->__pad = 0;
+      lout->ss_size = mac_old.ss_size;
+    }
+  }
+  if (!ss)
+    return 0;
   const struct linux_stack_t *lin = ss;
-  if (lin) {
-    if (lin->ss_flags & ~2) return fail(22); /* only SS_DISABLE is settable */
-    mac_ss.ss_sp = lin->ss_sp;
-    mac_ss.ss_size = lin->ss_size;
-    mac_ss.ss_flags = lin->ss_flags;
+  if (lin->ss_flags & ~2)
+    return fail(22); /* only SS_DISABLE is settable */
+  if (lin->ss_flags & 2) { /* SS_DISABLE */
+    stack_t off = {0};
+    off.ss_flags = SS_DISABLE;
+    int r = sigaltstack(&off, NULL);
+    g_sigalt_guest_set = 0;
+    if (g_sigalt_host) {
+      munmap(g_sigalt_host, g_sigalt_host_size);
+      g_sigalt_host = NULL;
+      g_sigalt_host_size = 0;
+    }
+    return r == 0 ? 0 : RET(r);
   }
-  int r = sigaltstack(lin ? &mac_ss : NULL, old ? &mac_old : NULL);
-  if (r == 0 && old) {
-    struct linux_stack_t *lout = old;
-    lout->ss_sp = mac_old.ss_sp;
-    lout->ss_flags = mac_old.ss_flags;
-    lout->__pad = 0;
-    lout->ss_size = mac_old.ss_size;
+  stack_t mac_ss = {(void *)lin->ss_sp, lin->ss_size, lin->ss_flags};
+  if (lin->ss_size < 32768) {
+    if (!g_sigalt_host) {
+      size_t sz = 65536;
+      void *m = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+      if (m == MAP_FAILED)
+        return RET(-1);
+      g_sigalt_host = m;
+      g_sigalt_host_size = sz;
+    }
+    mac_ss.ss_sp = g_sigalt_host;
+    mac_ss.ss_size = g_sigalt_host_size;
+    mac_ss.ss_flags = 0;
   }
-  return r == 0 ? 0 : RET(r);
+  if (sigaltstack(&mac_ss, NULL) < 0)
+    return RET(-1);
+  g_sigalt_guest = *lin;
+  g_sigalt_guest.__pad = 0;
+  g_sigalt_guest_set = 1;
+  return 0;
 }
 
 /* ============================================================
@@ -3143,27 +3622,32 @@ long hook_sigaltstack(const void *ss, void *old) {
  * ============================================================ */
 static int linux_clk(int id) {
   switch (id) {
-  case 0: return CLOCK_REALTIME;
-  case 1: return CLOCK_MONOTONIC;
-  case 2: return CLOCK_PROCESS_CPUTIME_ID;
-  case 3: return CLOCK_THREAD_CPUTIME_ID;
-  case 4: return CLOCK_MONOTONIC_RAW;
-  default: return CLOCK_REALTIME;
+  case 0:
+    return CLOCK_REALTIME;
+  case 1:
+    return CLOCK_MONOTONIC;
+  case 2:
+    return CLOCK_PROCESS_CPUTIME_ID;
+  case 3:
+    return CLOCK_THREAD_CPUTIME_ID;
+  case 4:
+    return CLOCK_MONOTONIC_RAW;
+  default:
+    return CLOCK_REALTIME;
   }
 }
 long hook_clock_gettime(int id, struct timespec *tp) {
   return RET(clock_gettime(linux_clk(id), tp));
 }
-long hook_clock_getres(int id, struct timespec *tp) {
-  return RET(clock_getres(linux_clk(id), tp));
-}
-long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
-                          struct timespec *rem) {
-  if (!req) return fail(14);
+long hook_clock_getres(int id, struct timespec *tp) { return RET(clock_getres(linux_clk(id), tp)); }
+long hook_clock_nanosleep(int id, int flags, const struct timespec *req, struct timespec *rem) {
+  if (!req)
+    return fail(14);
   if (flags & 1) { /* TIMER_ABSTIME: o convidado passa um alvo absoluto */
     clockid_t c = id == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC;
     struct timespec now, rel;
-    if (clock_gettime(c, &now) < 0) return RET(-1);
+    if (clock_gettime(c, &now) < 0)
+      return RET(-1);
     rel.tv_sec = req->tv_sec - now.tv_sec;
     rel.tv_nsec = req->tv_nsec - now.tv_nsec;
     if (rel.tv_nsec < 0) {
@@ -3181,8 +3665,7 @@ long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
 long hook_nanosleep(const struct timespec *req, struct timespec *rem) {
   return RET(nanosleep(req, rem));
 }
-long hook_setitimer(int which, const struct itimerval *nw,
-                    struct itimerval *old) {
+long hook_setitimer(int which, const struct itimerval *nw, struct itimerval *old) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = RET(setitimer(which, nw, old));
   return r;
@@ -3196,9 +3679,12 @@ long hook_gettimeofday(struct timeval *tv, void *tz) {
   return RET(gettimeofday(tv, (struct timezone *)tz));
 }
 long hook_getrandom(void *buf, size_t len, unsigned int flags) {
-  if (flags & ~3u) return fail(22);
-  if (!buf && len) return fail(14);
-  if (!len) return 0;
+  if (flags & ~3u)
+    return fail(22);
+  if (!buf && len)
+    return fail(14);
+  if (!len)
+    return 0;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   arc4random_buf(buf, len);
   return (long)len;
@@ -3223,56 +3709,82 @@ struct linux_sysinfo {
 
 /* Linux struct rusage (aarch64): timeval(16)x2 + 14 x long */
 struct linux_rusage {
-  struct { int64_t sec,usec; } ru_utime,ru_stime;
-  int64_t ru_maxrss,ru_ixrss,ru_idrss,ru_isrss,ru_minflt,ru_majflt;
-  int64_t ru_nswap,ru_inblock,ru_oublock,ru_msgsnd,ru_msgrcv;
-  int64_t ru_nsignals,ru_nvcsw,ru_nivcsw;
+  struct {
+    int64_t sec, usec;
+  } ru_utime, ru_stime;
+  int64_t ru_maxrss, ru_ixrss, ru_idrss, ru_isrss, ru_minflt, ru_majflt;
+  int64_t ru_nswap, ru_inblock, ru_oublock, ru_msgsnd, ru_msgrcv;
+  int64_t ru_nsignals, ru_nvcsw, ru_nivcsw;
 };
-static void translate_rusage(struct linux_rusage *out,const struct rusage *in){
-  memset(out,0,sizeof(*out));
-  out->ru_utime.sec=in->ru_utime.tv_sec;out->ru_utime.usec=in->ru_utime.tv_usec;
-  out->ru_stime.sec=in->ru_stime.tv_sec;out->ru_stime.usec=in->ru_stime.tv_usec;
-  out->ru_maxrss=in->ru_maxrss/1024; /* Darwin bytes -> Linux KiB */
-#define COPY(field) out->field=in->field
-  COPY(ru_ixrss);COPY(ru_idrss);COPY(ru_isrss);COPY(ru_minflt);COPY(ru_majflt);
-  COPY(ru_nswap);COPY(ru_inblock);COPY(ru_oublock);COPY(ru_msgsnd);COPY(ru_msgrcv);
-  COPY(ru_nsignals);COPY(ru_nvcsw);COPY(ru_nivcsw);
+static void translate_rusage(struct linux_rusage *out, const struct rusage *in) {
+  memset(out, 0, sizeof(*out));
+  out->ru_utime.sec = in->ru_utime.tv_sec;
+  out->ru_utime.usec = in->ru_utime.tv_usec;
+  out->ru_stime.sec = in->ru_stime.tv_sec;
+  out->ru_stime.usec = in->ru_stime.tv_usec;
+  out->ru_maxrss = in->ru_maxrss / 1024; /* Darwin bytes -> Linux KiB */
+#define COPY(field) out->field = in->field
+  COPY(ru_ixrss);
+  COPY(ru_idrss);
+  COPY(ru_isrss);
+  COPY(ru_minflt);
+  COPY(ru_majflt);
+  COPY(ru_nswap);
+  COPY(ru_inblock);
+  COPY(ru_oublock);
+  COPY(ru_msgsnd);
+  COPY(ru_msgrcv);
+  COPY(ru_nsignals);
+  COPY(ru_nvcsw);
+  COPY(ru_nivcsw);
 #undef COPY
 }
 long hook_getrusage(int who, struct linux_rusage *buf) {
-  if(!buf)return fail(14);
+  if (!buf)
+    return fail(14);
   int host;
-  if(who==0)host=RUSAGE_SELF;
-  else if(who==-1)host=RUSAGE_CHILDREN;
-  else return fail(22);
+  if (who == 0)
+    host = RUSAGE_SELF;
+  else if (who == -1)
+    host = RUSAGE_CHILDREN;
+  else
+    return fail(22);
   struct rusage ru;
-  if(getrusage(host,&ru))return RET(-1);
-  translate_rusage(buf,&ru);
+  if (getrusage(host, &ru))
+    return RET(-1);
+  translate_rusage(buf, &ru);
   return 0;
 }
-long hook_wait4(int pid,int *status,int options,void *rusage){
-  tls_guard_t tp __attribute__((cleanup(tls_guard_restore)))=tls_guard_enter();
-  int st=0,host_opts;
-  if(eom_wait_options(options,&host_opts))return RET(-1);
+long hook_wait4(int pid, int *status, int options, void *rusage) {
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[WAIT4] pid=%d opts=%#x\n", pid, (unsigned)options);
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  int st = 0, host_opts;
+  if (eom_wait_options(options, &host_opts))
+    return RET(-1);
   struct rusage ru;
-  pid_t r=wait4(pid,&st,host_opts,rusage?&ru:NULL);
-  if(r<0)return RET(-1);
-  if(!r)return 0; /* WNOHANG: leave output buffers unchanged */
-  if(WIFEXITED(st)||WIFSIGNALED(st))eom_guest_reaped(r);
+  pid_t r = wait4(pid, &st, host_opts, rusage ? &ru : NULL);
+  if (r < 0)
+    return RET(-1);
+  if (!r)
+    return 0; /* WNOHANG: leave output buffers unchanged */
+  if (WIFEXITED(st) || WIFSIGNALED(st))
+    eom_guest_reaped(r);
   if (elf_debug())
-    fprintf(stderr,
-            "[DBG] wait4(self=%d,pid=%d,opt=%x) -> %d st=%#x exited=%d sig=%d code=%d\n",
+    fprintf(stderr, "[DBG] wait4(self=%d,pid=%d,opt=%x) -> %d st=%#x exited=%d sig=%d code=%d\n",
             getpid(), pid, options, (int)r, st, WIFEXITED(st) ? 1 : 0,
-            WIFSIGNALED(st) ? WTERMSIG(st) : 0,
-            WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-  if(status)*status=eom_wait_status(st);
-  if(rusage)translate_rusage(rusage,&ru);
+            WIFSIGNALED(st) ? WTERMSIG(st) : 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  if (status)
+    *status = eom_wait_status(st);
+  if (rusage)
+    translate_rusage(rusage, &ru);
   return r;
 }
 
 long hook_capget(void *header, void *data) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (!header) return fail(14); /* EFAULT */
+  if (!header)
+    return fail(14); /* EFAULT */
   /* Linux cap_user_header_t: version + pid. Report the supported v3 ABI
    * and an empty guest capability set; never expose host capabilities. */
   uint32_t *version = (uint32_t *)header;
@@ -3281,85 +3793,171 @@ long hook_capget(void *header, void *data) {
    * those to the Linux v3 ABI before returning the guest capability data. */
   if (*version == 1u || *version == 2u)
     *version = 0x20080522u;
-  if (*version != 0x20080522u && *version != 0x20071026u &&
-      *version != 0x19980330u) {
+  if (*version != 0x20080522u && *version != 0x20071026u && *version != 0x19980330u) {
     *version = 0x20080522u;
     return fail(22); /* EINVAL, as Linux does for an unsupported version. */
   }
   if (pid != 0 && pid != (int32_t)g_guest_tid)
     return fail(3); /* ESRCH */
-  if (!data) return 0;
+  if (!data)
+    return 0;
   memset(data, 0, 24); /* two linux_cap_user_data_t records */
   return 0;
 }
 long hook_capset(void *header, void *data) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (!header || !data) return fail(14); /* EFAULT */
+  if (!header || !data)
+    return fail(14); /* EFAULT */
   const uint32_t *version = (const uint32_t *)header;
-  if (*version != 0x20080522u && *version != 0x20071026u &&
-      *version != 0x19980330u)
+  if (*version != 0x20080522u && *version != 0x20071026u && *version != 0x19980330u)
     return fail(22); /* EINVAL */
   int32_t pid = ((const int32_t *)header)[1];
-  if (pid != 0 && pid != (int32_t)g_guest_tid) return fail(3); /* ESRCH */
+  if (pid != 0 && pid != (int32_t)g_guest_tid)
+    return fail(3); /* ESRCH */
   const uint32_t *caps = (const uint32_t *)data;
   for (size_t i = 0; i < 6; i++)
-    if (caps[i]) return fail(1); /* EPERM: never grant host capabilities */
-  return 0; /* dropping to the already-empty guest set is harmless */
+    if (caps[i])
+      return fail(1); /* EPERM: never grant host capabilities */
+  return 0;           /* dropping to the already-empty guest set is harmless */
 }
 long hook_getpriority(int which, int who) {
-  if (which != 0 || (who != 0 && who != getpid())) return fail(1);
+  if (which != 0 || (who != 0 && who != getpid()))
+    return fail(1);
   errno = 0;
   int r = getpriority(PRIO_PROCESS, 0);
   return errno ? -to_linux_errno(errno) : 20 - r;
 }
 long hook_setpriority(int which, int who, int niceval) {
-  if (which != 0 || (who != 0 && who != getpid())) return fail(1);
+  if (which != 0 || (who != 0 && who != getpid()))
+    return fail(1);
   errno = 0;
   int current = getpriority(PRIO_PROCESS, 0);
-  if (errno) return RET(-1);
-  if (niceval < current) return fail(1);
+  if (errno)
+    return RET(-1);
+  if (niceval < current)
+    return fail(1);
   return RET(setpriority(PRIO_PROCESS, 0, niceval));
 }
-long hook_unshare(int flags) { (void)flags; return 0; }
+long hook_unshare(int flags) {
+  /* A successful no-op would let callers proceed without the isolation
+   * they requested. */
+  return flags ? fail(38) : 0;
+}
 long hook_reboot(int magic1, int magic2, int cmd, void *arg) {
-  (void)magic1; (void)magic2; (void)cmd; (void)arg;
+  (void)magic1;
+  (void)magic2;
+  (void)cmd;
+  (void)arg;
   return fail(1); /* EPERM: não temos permissão para reboot */
 }
-long hook_sethostname(const char *name, size_t len) {
-  return RET(sethostname(name, len));
-}
+long hook_sethostname(const char *name, size_t len) { return RET(sethostname(name, len)); }
 long hook_getcpu(unsigned *cpu, unsigned *node, void *cache) {
-  if (cpu) *cpu = 0;
-  if (node) *node = 0;
-  if (cache) memset(cache, 0, 32);
+  if (cpu)
+    *cpu = 0;
+  if (node)
+    *node = 0;
+  if (cache)
+    memset(cache, 0, 32);
   return 0;
 }
 long hook_fallocate(int fd, int mode, long off, long len) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   /* Never shrink existing data or silently treat punch/zero/collapse
    * modes as truncation. This is a size-extension fallback, not a
    * physical space reservation on Darwin. */
   if (off < 0 || len <= 0 || (uint64_t)off > INT64_MAX - (uint64_t)len)
     return fail(22);
-  if (mode != 0) return fail(95);
+  if (mode != 0)
+    return fail(95);
   struct stat st;
-  if (fstat(fd, &st) < 0) return RET(-1);
-  if (!S_ISREG(st.st_mode)) return fail(19);
+  if (fstat(fd, &st) < 0)
+    return RET(-1);
+  if (!S_ISREG(st.st_mode))
+    return fail(19);
   int status = fcntl(fd, F_GETFL);
-  if (status < 0) return RET(-1);
-  if ((status & O_ACCMODE) == O_RDONLY) return fail(9);
+  if (status < 0)
+    return RET(-1);
+  if ((status & O_ACCMODE) == O_RDONLY)
+    return fail(9);
   off_t end = (off_t)(off + len);
-  if (end <= st.st_size) return 0;
+  if (end <= st.st_size)
+    return 0;
   return RET(ftruncate(fd, end));
 }
 long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev) {
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
-  if (!path) return RET(-1);
+  if (!path)
+    return RET(-1);
   return RET(mknodat(mac_dirfd(dirfd), path, (mode_t)mode, (dev_t)dev));
 }
+/* Linux memfd seals (F_ADD_SEALS/F_GET_SEALS) have no Darwin equivalent:
+ * the memfd approximation is an unlinked temp file, so track the seals per
+ * descriptor. F_SEAL_SEAL is honoured; the other seals are reported back but
+ * not enforced on writes. */
+#define EOM_SEAL_FDS 4096
+#define EOM_SEAL_BITS 0x1f
+static unsigned char g_memfd_fd[EOM_SEAL_FDS];
+static unsigned char g_memfd_seals[EOM_SEAL_FDS];
+static pthread_mutex_t g_seal_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void seal_mark(int fd, int memfd) {
+  if (fd < 0 || fd >= EOM_SEAL_FDS)
+    return;
+  pthread_mutex_lock(&g_seal_lock);
+  g_memfd_fd[fd] = (unsigned char)memfd;
+  g_memfd_seals[fd] = 0;
+  pthread_mutex_unlock(&g_seal_lock);
+}
+static void seal_copy(int from, int to) {
+  if (from < 0 || from >= EOM_SEAL_FDS || to < 0 || to >= EOM_SEAL_FDS)
+    return;
+  pthread_mutex_lock(&g_seal_lock);
+  g_memfd_fd[to] = g_memfd_fd[from];
+  g_memfd_seals[to] = g_memfd_seals[from];
+  pthread_mutex_unlock(&g_seal_lock);
+}
+static void seal_close(int fd) {
+  if (fd < 0 || fd >= EOM_SEAL_FDS)
+    return;
+  pthread_mutex_lock(&g_seal_lock);
+  g_memfd_fd[fd] = 0;
+  g_memfd_seals[fd] = 0;
+  pthread_mutex_unlock(&g_seal_lock);
+}
+static long seal_cmd(int fd, int cmd, long arg) {
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st))
+    return RET(-1);
+  /* Our memfd is a regular temp file; a descriptor received over
+   * SCM_RIGHTS is indistinguishable from one created here, so any regular
+   * file is treated as sealable. */
+  if (!S_ISREG(st.st_mode))
+    return fail(22);
+  if (fd >= EOM_SEAL_FDS)
+    return cmd == 1034 ? 0 : (arg & ~(long)EOM_SEAL_BITS ? fail(22) : 0);
+  pthread_mutex_lock(&g_seal_lock);
+  long r;
+  if (cmd == 1034) /* F_GET_SEALS */
+    r = g_memfd_seals[fd];
+  else if (g_memfd_seals[fd] & 0x1) /* F_SEAL_SEAL */
+    r = fail(1);
+  else if (arg & ~(long)EOM_SEAL_BITS)
+    r = fail(22);
+  else {
+    g_memfd_seals[fd] = (unsigned char)(g_memfd_seals[fd] | arg);
+    r = 0;
+  }
+  pthread_mutex_unlock(&g_seal_lock);
+  return r;
+}
+
 long hook_memfd_create(const char *name, unsigned flags) {
-  return RET(eom_host_memfd(name, flags));
+  long fd = RET(eom_host_memfd(name, flags));
+  if (fd >= 0)
+    seal_mark((int)fd, 1);
+  return fd;
 }
 /* Translate Linux signal masks; pselect can install the host mask
  * atomically. poll/kevent fallback uses a temporary pthread mask. */
@@ -3368,40 +3966,57 @@ typedef struct {
   sigset_t old;
 } tmask_t;
 static void tmask_cleanup(tmask_t *t) {
-  if (t->active) pthread_sigmask(SIG_SETMASK, &t->old, NULL);
+  if (t->active)
+    pthread_sigmask(SIG_SETMASK, &t->old, NULL);
 }
 static int tmask_convert(const void *mask, size_t size, sigset_t *out) {
-  if (!mask) return 0;
-  if (size != 8) { errno = EINVAL; return -1; }
+  if (!mask)
+    return 0;
+  if (size != 8) {
+    errno = EINVAL;
+    return -1;
+  }
   uint32_t bits = linux_sigset_to_mac(mask);
   sigemptyset(out);
   for (int s = 1; s <= 31; s++)
-    if (bits & (1U << (s - 1))) sigaddset(out, s);
+    if (bits & (1U << (s - 1)))
+      sigaddset(out, s);
   return 1;
 }
 static int tmask_begin(tmask_t *t, const void *mask, size_t size) {
   sigset_t native;
   int r = tmask_convert(mask, size, &native);
-  if (r <= 0) return r;
+  if (r <= 0)
+    return r;
   int err = pthread_sigmask(SIG_SETMASK, &native, &t->old);
-  if (err) { errno = err; return -1; }
+  if (err) {
+    errno = err;
+    return -1;
+  }
   t->active = 1;
   return 0;
 }
 
 long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
-                    const struct timespec *timeout, const void *sigmask) {
-  if (nfds < 0 || nfds > FD_SETSIZE) return fail(22);
+                   const struct timespec *timeout, const void *sigmask) {
+  if (nfds < 0 || nfds > FD_SETSIZE)
+    return fail(22);
   sigset_t native, *mask = NULL;
   if (sigmask) {
-    struct { const void *ss; size_t ss_len; } pair;
+    struct {
+      const void *ss;
+      size_t ss_len;
+    } pair;
     memcpy(&pair, sigmask, sizeof(pair));
     int r = tmask_convert(pair.ss, pair.ss_len, &native);
-    if (r < 0) return RET(-1);
-    if (r) mask = &native;
+    if (r < 0)
+      return RET(-1);
+    if (r)
+      mask = &native;
   }
   uint64_t deadline = 0;
-  if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
+  if (timeout && eom_deadline_start(timeout, &deadline) < 0)
+    return RET(-1);
   /* Linux ELF64 fd sets contain only ceil(nfds/64) 64-bit words.
    * Use local host sets to avoid touching memory beyond that extent. */
   size_t bytes = ((size_t)nfds + 63) / 64 * 8;
@@ -3409,53 +4024,63 @@ long hook_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds,
   void *guest[3] = {readfds, writefds, exceptfds};
   memset(originals, 0, sizeof(originals));
   for (int i = 0; i < 3; i++)
-    if (guest[i] && bytes) memcpy(&originals[i], guest[i], bytes);
+    if (guest[i] && bytes)
+      memcpy(&originals[i], guest[i], bytes);
   for (;;) {
     int prime = sfd_any();
-    if (prime) sfd_prime_all();
+    if (prime)
+      sfd_prime_all();
     uint64_t rem = UINT64_MAX;
-    if (timeout && eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
+    if (timeout && eom_deadline_remaining(deadline, &rem) < 0)
+      return RET(-1);
     uint64_t ns = prime && rem > 10000000 ? 10000000 : rem;
-    struct timespec slice = {(time_t)(ns / 1000000000ULL),
-                             (long)(ns % 1000000000ULL)};
+    struct timespec slice = {(time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL)};
     memcpy(result, originals, sizeof(result));
-    long r = RET(pselect(nfds, readfds ? &result[0] : NULL,
-                        writefds ? &result[1] : NULL,
-                        exceptfds ? &result[2] : NULL,
-                        (timeout || prime) ? &slice : NULL, mask));
-    if (r < 0) return r;
+    long r = RET(pselect(nfds, readfds ? &result[0] : NULL, writefds ? &result[1] : NULL,
+                         exceptfds ? &result[2] : NULL, (timeout || prime) ? &slice : NULL, mask));
+    if (r < 0)
+      return r;
     if (r == 0 && (prime || timeout)) {
-      if (!timeout) continue;
-      if (eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
-      if (rem) continue;
+      if (!timeout)
+        continue;
+      if (eom_deadline_remaining(deadline, &rem) < 0)
+        return RET(-1);
+      if (rem)
+        continue;
     }
     for (int i = 0; i < 3; i++)
-      if (guest[i] && bytes) memcpy(guest[i], &result[i], bytes);
+      if (guest[i] && bytes)
+        memcpy(guest[i], &result[i], bytes);
     return r;
   }
 }
 
-long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
-                const void *sigmask, size_t sigsetsize) {
-  if (g_engine_is_hvf && sigmask) return fail(95);
+long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout, const void *sigmask,
+                size_t sigsetsize) {
+  if (g_engine_is_hvf && sigmask)
+    return fail(95);
   uint64_t deadline = 0;
-  if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
+  if (timeout && eom_deadline_start(timeout, &deadline) < 0)
+    return RET(-1);
   tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
-  if (tmask_begin(&tm, sigmask, sigsetsize) < 0) return RET(-1);
+  if (tmask_begin(&tm, sigmask, sigsetsize) < 0)
+    return RET(-1);
   for (;;) {
     int prime = sfd_any();
-    if (prime) sfd_prime_all();
+    if (prime)
+      sfd_prime_all();
     uint64_t rem = UINT64_MAX;
-    if (timeout && eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
+    if (timeout && eom_deadline_remaining(deadline, &rem) < 0)
+      return RET(-1);
     int ms = timeout ? eom_poll_milliseconds(rem) : -1;
-    if (prime && (ms < 0 || ms > 10)) ms = 10;
+    if (prime && (ms < 0 || ms > 10))
+      ms = 10;
     long r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
     if (elf_debug() && nfds > 0) {
       struct pollfd *pf = fds;
       fprintf(stderr, "[POLL] n=%u ms=%d -> %ld", nfds, ms, r);
       for (unsigned i = 0; i < nfds && i < 6; i++) {
-        fprintf(stderr, " [fd=%d ev=%x rev=%x]", pf[i].fd, pf[i].events,
-                pf[i].revents);
+        fprintf(stderr, " [fd=%d ev=%x rev=%x]", pf[i].fd, pf[i].events, pf[i].revents);
         if (!r && (pf[i].events & 1)) { /* diagnostico: ha dado no socket? */
           char pc;
           errno = 0;
@@ -3465,13 +4090,17 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout,
       }
       fprintf(stderr, "\n");
     }
-    if (r != 0) return r;
+    if (r != 0)
+      return r;
     if (!timeout) {
-      if (prime) continue;
+      if (prime)
+        continue;
       return 0;
     }
-    if (eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
-    if (!rem) return 0;
+    if (eom_deadline_remaining(deadline, &rem) < 0)
+      return RET(-1);
+    if (!rem)
+      return 0;
   }
 }
 long hook_poll(void *fds, unsigned nfds, int timeout) {
@@ -3483,71 +4112,114 @@ long hook_poll(void *fds, unsigned nfds, int timeout) {
   return hook_ppoll(fds, nfds, timeout < 0 ? NULL : &ts, NULL, 0);
 }
 long hook_rt_sigsuspend(const uint64_t *mask, size_t sz) {
-  if(sz!=8)return fail(22);
-  if(!mask)return fail(14);
+  if (sz != 8)
+    return fail(22);
+  if (!mask)
+    return fail(14);
   sigset_t s;
   sigemptyset(&s);
   if (mask) {
     uint32_t bits = linux_sigset_to_mac(mask);
     for (int i = 1; i <= 32; i++)
-      if (bits & (1U << (i - 1))) sigaddset(&s, i);
+      if (bits & (1U << (i - 1)))
+        sigaddset(&s, i);
   }
   sigsuspend(&s);
   return fail(4); /* EINTR */
 }
 long hook_rt_sigpending(uint64_t *set, size_t sz) {
-  if(sz!=8)return fail(22);
-  if(!set)return fail(14);
+  if (sz != 8)
+    return fail(22);
+  if (!set)
+    return fail(14);
   sigset_t s;
-  if(sigpending(&s)<0)return RET(-1);
-  uint32_t bits=0;
-  for(int sig=1;sig<=32;sig++)
-    if(sigismember(&s,sig)==1)bits|=1U<<(sig-1);
-  mac_sigset_to_linux(bits,set);
+  if (sigpending(&s) < 0)
+    return RET(-1);
+  uint32_t bits = 0;
+  for (int sig = 1; sig <= 32; sig++)
+    if (sigismember(&s, sig) == 1)
+      bits |= 1U << (sig - 1);
+  mac_sigset_to_linux(bits, set);
   return 0;
 }
-static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path,
-                                      const char **argv) {
+static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path, const char **argv) {
   char mapped[EOM_EXEC_PATH], line[257];
   const char *host = map_guest_path(path, mapped, sizeof(mapped));
-  if (!host) return 0;
+  if (!host)
+    return 0;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return 0;
+  if (fd < 0)
+    return 0;
   ssize_t n = read(fd, line, sizeof(line) - 1);
   close(fd);
-  if (n < 3 || line[0] != '#' || line[1] != '!') return 0;
+  if (n < 3 || line[0] != '#' || line[1] != '!')
+    return 0;
   line[n] = 0;
   char *end = strpbrk(line + 2, "\r\n");
-  if (end) *end = 0;
+  if (end)
+    *end = 0;
   char *interp = line + 2;
-  while (*interp == ' ' || *interp == '\t') interp++;
+  while (*interp == ' ' || *interp == '\t')
+    interp++;
   char *opt = interp;
-  while (*opt && *opt != ' ' && *opt != '\t') opt++;
-  if (*opt) *opt++ = 0;
-  while (*opt == ' ' || *opt == '\t') opt++;
+  while (*opt && *opt != ' ' && *opt != '\t')
+    opt++;
+  if (*opt)
+    *opt++ = 0;
+  while (*opt == ' ' || *opt == '\t')
+    opt++;
   char *tail = opt + strlen(opt);
-  while (tail > opt && (tail[-1] == ' ' || tail[-1] == '\t')) *--tail = 0;
-  const char *applet = !strcmp(interp, "/bin/sh") ? "sh" :
-                       !strcmp(interp, "/bin/ash") ? "ash" : NULL;
+  while (tail > opt && (tail[-1] == ' ' || tail[-1] == '\t'))
+    *--tail = 0;
+  const char *applet = !strcmp(interp, "/bin/sh")    ? "sh"
+                       : !strcmp(interp, "/bin/ash") ? "ash"
+                                                     : NULL;
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] shebang path=%s interp=%s opt=%s applet=%s\n",
-            path, interp, opt, applet ? applet : "(none)");
-  if (!applet || !g_guest_elf || !g_applet_names) return 0;
+    fprintf(stderr, "[EXECDBG] shebang path=%s interp=%s opt=%s applet=%s\n", path, interp, opt,
+            applet ? applet : "(none)");
+  if (!applet || !g_guest_elf || !g_applet_names) {
+    /* Shebang generico (ex.: apt-key = #!/bin/sh): executa o proprio
+     * interpretador como ELF do convidado, como o kernel faz. */
+    static char interp_buf[EOM_EXEC_PATH], opt_buf[EOM_EXEC_PATH];
+    snprintf(interp_buf, sizeof(interp_buf), "%s", interp);
+    snprintf(opt_buf, sizeof(opt_buf), "%s", opt);
+    size_t argc = 0;
+    plan->target = interp_buf;
+    plan->argv[argc++] = interp_buf;
+    if (opt_buf[0])
+      plan->argv[argc++] = opt_buf;
+    plan->argv[argc++] = path;
+    for (size_t i = 1; argv && argv[i]; i++) {
+      if (argc == EOM_EXEC_MAX_ARGS)
+        return fail(E2BIG);
+      plan->argv[argc++] = argv[i];
+    }
+    plan->argc = argc;
+    plan->argv[argc] = NULL;
+    return 1;
+  }
   int found = 0;
   for (const char *name = g_applet_names; name < g_applet_names_end;) {
     const char *name_end = memchr(name, 0, (size_t)(g_applet_names_end - name));
-    if (!name_end) break;
-    if (!strcmp(name, applet)) { found = 1; break; }
+    if (!name_end)
+      break;
+    if (!strcmp(name, applet)) {
+      found = 1;
+      break;
+    }
     name = name_end + 1;
   }
-  if (!found) return 0;
+  if (!found)
+    return 0;
   size_t argc = 0;
   plan->target = g_guest_elf;
   plan->argv[argc++] = applet;
-  if (*opt) plan->argv[argc++] = opt;
+  if (*opt)
+    plan->argv[argc++] = opt;
   plan->argv[argc++] = path;
   for (size_t i = argv ? 1 : 0; argv && argv[i]; i++) {
-    if (argc == EOM_EXEC_MAX_ARGS) return fail(E2BIG);
+    if (argc == EOM_EXEC_MAX_ARGS)
+      return fail(E2BIG);
     plan->argv[argc++] = argv[i];
   }
   plan->argc = argc;
@@ -3559,20 +4231,92 @@ static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path,
  * hook stack or a host malloc arena inherited by a fork child. */
 /* Write end (alto, CLOEXEC) do pipe do vfork da thread atual. */
 static __thread int g_vfork_wr_fd = -1;
+/* Does the target ELF link a GL/EGL/Vulkan library? Those processes must use a
+ * real re-exec under --gl (CGL/ObjC are not fork-safe), while everything else
+ * can keep the in-process path and its session state. */
+static int elf_needs_gl(const char *guest_path) {
+  char mapped[EOM_EXEC_PATH];
+  const char *host = guest_path ? map_guest_path(guest_path, mapped, sizeof(mapped)) : NULL;
+  if (!host)
+    return 0;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return 0;
+  Elf64_Ehdr eh;
+  int need = 0;
+  if (pread(fd, &eh, sizeof(eh), 0) == (ssize_t)sizeof(eh) &&
+      !memcmp(eh.e_ident, ELFMAG, SELFMAG) && eh.e_ident[EI_CLASS] == ELFCLASS64 &&
+      eh.e_phentsize == sizeof(Elf64_Phdr) && eh.e_phnum > 0 && eh.e_phnum < 512) {
+    Elf64_Phdr loads[16], ph;
+    int nloads = 0;
+    off_t dyn_off = -1;
+    size_t dyn_size = 0;
+    for (int i = 0; i < eh.e_phnum; i++) {
+      if (pread(fd, &ph, sizeof(ph), (off_t)eh.e_phoff + (off_t)i * sizeof(ph)) !=
+          (ssize_t)sizeof(ph)) {
+        dyn_off = -1;
+        break;
+      }
+      if (ph.p_type == PT_DYNAMIC) {
+        dyn_off = (off_t)ph.p_offset;
+        dyn_size = (size_t)ph.p_filesz;
+      } else if (ph.p_type == PT_LOAD && nloads < 16) {
+        loads[nloads++] = ph;
+      }
+    }
+    for (size_t o = 0; dyn_off >= 0 && o + sizeof(Elf64_Dyn) <= dyn_size; o += sizeof(Elf64_Dyn)) {
+      Elf64_Dyn dy;
+      if (pread(fd, &dy, sizeof(dy), dyn_off + (off_t)o) != (ssize_t)sizeof(dy) ||
+          dy.d_tag == DT_NULL)
+        break;
+      if (dy.d_tag != DT_STRTAB)
+        continue;
+      uint64_t strtab = dy.d_un.d_ptr;
+      off_t str_off = -1;
+      for (int i = 0; i < nloads; i++)
+        if (strtab >= loads[i].p_vaddr && strtab < loads[i].p_vaddr + loads[i].p_filesz) {
+          str_off = (off_t)(loads[i].p_offset + (strtab - loads[i].p_vaddr));
+          break;
+        }
+      for (size_t k = 0; str_off >= 0 && k + sizeof(Elf64_Dyn) <= dyn_size;
+           k += sizeof(Elf64_Dyn)) {
+        Elf64_Dyn d2;
+        if (pread(fd, &d2, sizeof(d2), dyn_off + (off_t)k) != (ssize_t)sizeof(d2) ||
+            d2.d_tag == DT_NULL)
+          break;
+        if (d2.d_tag != DT_NEEDED)
+          continue;
+        char name[128];
+        ssize_t n = pread(fd, name, sizeof(name) - 1, str_off + (off_t)d2.d_un.d_val);
+        if (n <= 0)
+          continue;
+        name[n] = 0;
+        if (!strncmp(name, "libGL", 5) || !strncmp(name, "libEGL", 6) ||
+            !strncmp(name, "libGLX", 6) || !strncmp(name, "libOpenGL", 9) ||
+            !strncmp(name, "libGLES", 7) || !strncmp(name, "libvulkan", 9) ||
+            !strncmp(name, "libepoxy", 8) || !strncmp(name, "libplacebo", 10) ||
+            !strncmp(name, "libgbm", 6))
+          need = 1;
+      }
+      break;
+    }
+  }
+  close(fd);
+  return need;
+}
+
 long hook_execve(const char *path, const char **argv, const char **envp) {
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path?path:"(null)");
+    fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path ? path : "(null)");
   /* traceroute precisa de socket raw, que o macOS so permite a root. Sem
    * privilegio, executa o traceroute nativo no lugar do convidado (o
    * processo seria substituido pelo execve de qualquer forma). */
   const char *ebase = path ? strrchr(path, '/') : NULL;
   ebase = ebase ? ebase + 1 : path;
-  if (ebase && geteuid() != 0 &&
-      (!strcmp(ebase, "traceroute") || !strcmp(ebase, "traceroute6"))) {
+  if (ebase && geteuid() != 0 && (!strcmp(ebase, "traceroute") || !strcmp(ebase, "traceroute6"))) {
     const char *args[64];
     int k = 0;
-    args[k++] = !strcmp(ebase, "traceroute6") ? "/usr/sbin/traceroute6"
-                                              : "/usr/sbin/traceroute";
+    args[k++] = !strcmp(ebase, "traceroute6") ? "/usr/sbin/traceroute6" : "/usr/sbin/traceroute";
     for (int i = 1; argv && argv[i] && k < 63; i++)
       args[k++] = argv[i];
     args[k] = NULL;
@@ -3587,22 +4331,22 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     eom_exec_plan plan;
     char *args[EOM_EXEC_MAX_ARGS + 2 * EOM_MAX_BINDS + 8];
     char *env[EOM_EXEC_MAX_ENV + 2];
-    char cred[sizeof(EOM_CRED_KEY)+EOM_CRED_WIRE_CAP];
+    char cred[sizeof(EOM_CRED_KEY) + EOM_CRED_WIRE_CAP];
   } exec_scratch;
-  exec_scratch *scratch=mmap(NULL,sizeof(*scratch),PROT_READ|PROT_WRITE,
-                             MAP_PRIVATE|MAP_ANON,-1,0);
-  if(scratch==MAP_FAILED)return RET(-1);
-  int rc=eom_exec_prepare(&scratch->plan,path,argv,arch_machine(),map_guest_path);
+  exec_scratch *scratch =
+      mmap(NULL, sizeof(*scratch), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (scratch == MAP_FAILED)
+    return RET(-1);
+  int rc = eom_exec_prepare(&scratch->plan, path, argv, arch_machine(), map_guest_path);
   if (rc < 0 && (errno == ENOEXEC || errno == ENOENT) && path) {
     int shebang = exec_builtin_shell_shebang(&scratch->plan, path, argv);
-    if (shebang > 0) rc = 0;
+    if (shebang > 0)
+      rc = 0;
   }
   if (getenv("EOM_DEBUG_EXEC") && rc < 0)
-    fprintf(stderr, "[EXECDBG] reject path=%s errno=%d\n",
-            path ? path : "(null)", errno);
+    fprintf(stderr, "[EXECDBG] reject path=%s errno=%d\n", path ? path : "(null)", errno);
   int host_macho = 0;
-  if (rc < 0 && errno == ENOEXEC && path && !g_chroot_dir &&
-      !eom_bind_count()) {
+  if (rc < 0 && errno == ENOEXEC && path && !g_chroot_dir && !eom_bind_count()) {
     char mapped[EOM_EXEC_PATH], magic[4];
     const char *host = map_guest_path(path, mapped, sizeof(mapped));
     int fd = host ? open(host, O_RDONLY | O_CLOEXEC) : -1;
@@ -3611,85 +4355,109 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
       close(fd);
       /* A host Mach-O executable is not a Linux guest executable. In the
        * no-root mode, resolve its basename through this BusyBox's applets. */
-      host_macho = n == 4 &&
-          (!memcmp(magic, "\xcf\xfa\xed\xfe", 4) ||
-           !memcmp(magic, "\xfe\xed\xfa\xcf", 4) ||
-           !memcmp(magic, "\xca\xfe\xba\xbe", 4) ||
-           !memcmp(magic, "\xbe\xba\xfe\xca", 4));
+      host_macho =
+          n == 4 &&
+          (!memcmp(magic, "\xcf\xfa\xed\xfe", 4) || !memcmp(magic, "\xfe\xed\xfa\xcf", 4) ||
+           !memcmp(magic, "\xca\xfe\xba\xbe", 4) || !memcmp(magic, "\xbe\xba\xfe\xca", 4));
     }
   }
-  if(rc<0 && (errno==ENOENT || host_macho) && path &&
-     g_applet_names && g_guest_elf &&
-     !g_chroot_dir && !eom_bind_count()){
+  if (rc < 0 && (errno == ENOENT || host_macho) && path && g_applet_names && g_guest_elf &&
+      !g_chroot_dir && !eom_bind_count()) {
     /* Never override a real guest executable or a root/bind filesystem. */
-    const char *app=strrchr(path,'/'); app=app?app+1:path;
-    const char *name=g_applet_names;
-    for(int k=0;k<400 && name<g_applet_names_end;k++){
-      const char *end=memchr(name,0,(size_t)(g_applet_names_end-name));
-      if(!end)break;
-      if(!strcmp(name,app)){
-        rc=eom_exec_prepare(&scratch->plan,g_guest_elf,argv,arch_machine(),map_guest_path);
+    const char *app = strrchr(path, '/');
+    app = app ? app + 1 : path;
+    const char *name = g_applet_names;
+    for (int k = 0; k < 400 && name < g_applet_names_end; k++) {
+      const char *end = memchr(name, 0, (size_t)(g_applet_names_end - name));
+      if (!end)
+        break;
+      if (!strcmp(name, app)) {
+        rc = eom_exec_prepare(&scratch->plan, g_guest_elf, argv, arch_machine(), map_guest_path);
         if (rc < 0 && errno == EACCES) {
           /* The loader can run an ELF passed as its input even when that
            * file lacks executable mode. Re-entering its already-loaded
            * BusyBox image for an applet must not require host X_OK. */
-          scratch->plan.target=g_guest_elf;
-          scratch->plan.argc=0;
-          scratch->plan.argv[scratch->plan.argc++]=app;
-          for(size_t i=argv?1:0;argv&&argv[i];i++){
-            if(scratch->plan.argc==EOM_EXEC_MAX_ARGS){
-              rc=fail(E2BIG);
+          scratch->plan.target = g_guest_elf;
+          scratch->plan.argc = 0;
+          scratch->plan.argv[scratch->plan.argc++] = app;
+          for (size_t i = argv ? 1 : 0; argv && argv[i]; i++) {
+            if (scratch->plan.argc == EOM_EXEC_MAX_ARGS) {
+              rc = fail(E2BIG);
               break;
             }
-            scratch->plan.argv[scratch->plan.argc++]=argv[i];
+            scratch->plan.argv[scratch->plan.argc++] = argv[i];
           }
-          if(rc<0&&errno==EACCES)rc=0;
-          scratch->plan.argv[scratch->plan.argc]=NULL;
+          if (rc < 0 && errno == EACCES)
+            rc = 0;
+          scratch->plan.argv[scratch->plan.argc] = NULL;
         }
-        if(!rc)scratch->plan.argv[0]=app;
+        if (!rc)
+          scratch->plan.argv[0] = app;
         break;
       }
-      name=end+1;
+      name = end + 1;
     }
   }
-  if(rc<0)goto done;
-  if(eom_exec_env(envp,(const char *const *)environ,scratch->env,
-                  EOM_EXEC_MAX_ENV+1))goto done;
-  memcpy(scratch->cred,EOM_CRED_KEY "=",sizeof(EOM_CRED_KEY));
+  if (rc < 0)
+    goto done;
+  if (eom_exec_env(envp, (const char *const *)environ, scratch->env, EOM_EXEC_MAX_ENV + 1))
+    goto done;
+  memcpy(scratch->cred, EOM_CRED_KEY "=", sizeof(EOM_CRED_KEY));
   cred_enter();
-  int cr=eom_cred_encode(&guest_cred,scratch->cred+sizeof(EOM_CRED_KEY),
-                         EOM_CRED_WIRE_CAP);
-  int ce=errno;cred_release();errno=ce;
-  if(cr<0)goto done;
-  size_t ne=0;while(scratch->env[ne])ne++;
-  scratch->env[ne++]=scratch->cred;scratch->env[ne]=NULL;
-  size_t k=0;
-  const char *loader=g_loader_abs?g_loader_abs:g_loader_path;
-  if(!loader){errno=ENOENT;goto done;}
-  scratch->args[k++]=(char *)loader;
-  if(g_chroot_dir && *g_chroot_dir){
-    scratch->args[k++]="--root";scratch->args[k++]=(char *)g_chroot_dir;
+  int cr = eom_cred_encode(&guest_cred, scratch->cred + sizeof(EOM_CRED_KEY), EOM_CRED_WIRE_CAP);
+  int ce = errno;
+  cred_release();
+  errno = ce;
+  if (cr < 0)
+    goto done;
+  size_t ne = 0;
+  while (scratch->env[ne])
+    ne++;
+  scratch->env[ne++] = scratch->cred;
+  scratch->env[ne] = NULL;
+  size_t k = 0;
+  const char *loader = g_loader_abs ? g_loader_abs : g_loader_path;
+  if (!loader) {
+    errno = ENOENT;
+    goto done;
   }
-  for(size_t b=0;b<eom_bind_count();b++){
-    scratch->args[k++]="--bind";scratch->args[k++]=(char *)eom_bind_spec(b);
+  scratch->args[k++] = (char *)loader;
+  if (g_chroot_dir && *g_chroot_dir) {
+    scratch->args[k++] = "--root";
+    scratch->args[k++] = (char *)g_chroot_dir;
+  }
+  for (size_t b = 0; b < eom_bind_count(); b++) {
+    scratch->args[k++] = "--bind";
+    scratch->args[k++] = (char *)eom_bind_spec(b);
   }
   const char *net_spec = lfs_net_spec();
   if (net_spec) {
-    scratch->args[k++]="--net";scratch->args[k++]=(char *)net_spec;
+    scratch->args[k++] = "--net";
+    scratch->args[k++] = (char *)net_spec;
   }
-  scratch->args[k++]="--exec-argv0";
-  scratch->args[k++]=(char *)scratch->plan.target;
-  for(size_t a=0;a<scratch->plan.argc;a++)
-    scratch->args[k++]=(char *)scratch->plan.argv[a];
-  scratch->args[k]=NULL;
+  scratch->args[k++] = "--exec-argv0";
+  scratch->args[k++] = (char *)scratch->plan.target;
+  for (size_t a = 0; a < scratch->plan.argc; a++)
+    scratch->args[k++] = (char *)scratch->plan.argv[a];
+  scratch->args[k] = NULL;
 
   /* In-process exec is the default inside any chroot: the loader binary
    * may not exist in the guest namespace (native chroot), and re-entering
    * the already-mapped loader avoids re-executing it. EOM_NO_INPROC_EXEC=1
-   * restores the subprocess path. */
-  if (!getenv("EOM_NO_INPROC_EXEC") &&
-      (eom_hard_mode() == EOM_HARD_MACOS || g_chroot_dir ||
-       getenv("EOM_INPROC_EXEC"))) {
+   * restores the subprocess path.
+   *
+   * OpenGL is the exception: CGL and the Objective-C runtime behind it are
+   * not fork-safe (a GL child of the launcher crashes in
+   * gldChoosePixelFormat). A real exec resets the process image; the
+   * exec'd loader rebuilds the forwarded service masks from EOM_*. */
+  /* Re-exec only when this process already created a CGL context, or when
+   * the target itself links GL: otherwise in-process exec is safe and keeps
+   * the guest session state that external helpers (glycin loaders) need. */
+  int gl_reexec = getenv("EOM_GL_HARDWARE") &&
+                  (eom_host_gl_active() || elf_needs_gl(scratch->plan.target)) &&
+                  !getenv("EOM_INPROC_EXEC") && eom_hard_mode() != EOM_HARD_MACOS;
+  if (!gl_reexec && !getenv("EOM_NO_INPROC_EXEC") &&
+      (eom_hard_mode() == EOM_HARD_MACOS || g_chroot_dir || getenv("EOM_INPROC_EXEC"))) {
     /* Exec em processo: as paginas do loader/macOS ja estao mapeadas
 
      * (herdadas do fork), entao reentramos no main carregado em vez de
@@ -3699,7 +4467,9 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     extern char **environ;
     static const char *inargv[EOM_EXEC_MAX_ARGS + 16];
     int in = 0;
-    inargv[in++] = "ElfOnMac";
+    /* Keep an absolute argv[0]: a later real exec in this process uses
+     * g_loader_abs derived from it, and a bare name would not resolve. */
+    inargv[in++] = g_loader_abs ? g_loader_abs : g_loader_path ? g_loader_path : "ElfOnMac";
     inargv[in++] = "--exec-argv0";
     inargv[in++] = (char *)scratch->plan.target;
     for (size_t a = 0; a < scratch->plan.argc; a++)
@@ -3718,11 +4488,17 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     {
       int maxfd = getdtablesize();
       int sess = eom_session_fd();
-      if (maxfd > 4096) maxfd = 4096;
+      if (maxfd > 4096)
+        maxfd = 4096;
       for (int fdi = 3; fdi < maxfd; fdi++) {
-        if (fdi == sess) continue;
+        if (fdi == sess)
+          continue;
         int ffl = fcntl(fdi, F_GETFD);
-        if (ffl >= 0 && (ffl & FD_CLOEXEC)) (void)hook_close_fd(fdi);
+        if (ffl >= 0 && (ffl & FD_CLOEXEC)) {
+          if (getenv("EOM_DEBUG_EXEC"))
+            fprintf(stderr, "[EXECDBG] close cloexec fd=%d\n", fdi);
+          (void)hook_close_fd(fdi);
+        }
       }
     }
     char **saved_env = environ;
@@ -3731,12 +4507,15 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     environ = saved_env;
     return RET(irc ? irc : -1);
   }
-  execve(loader,scratch->args,scratch->env);
+  execve(loader, scratch->args, scratch->env);
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] reexec failed path=%s target=%s errno=%d\n",
-            path ? path : "(null)", scratch->plan.target, errno);
-done:
-  {int saved=errno;munmap(scratch,sizeof(*scratch));errno=saved;}
+    fprintf(stderr, "[EXECDBG] reexec failed path=%s target=%s loader=%s errno=%d\n",
+            path ? path : "(null)", scratch->plan.target, loader, errno);
+done: {
+  int saved = errno;
+  munmap(scratch, sizeof(*scratch));
+  errno = saved;
+}
   return RET(-1);
 }
 /* Estado por thread do CONVIDADO (as threads host sao pthreads reais). */
@@ -3744,9 +4523,7 @@ __thread int g_in_guest_thread;
 __thread int *g_clear_child_tid;
 __thread int g_guest_tid; /* 0 on the main guest thread (tid == pid) */
 static int g_next_guest_tid;
-int eom_allocate_guest_tid(void) {
-  return __sync_add_and_fetch(&g_next_guest_tid,1)+1000000;
-}
+int eom_allocate_guest_tid(void) { return __sync_add_and_fetch(&g_next_guest_tid, 1) + 1000000; }
 
 /* Guest tid -> host pthread registry (for tkill/tgkill translation). */
 #define EOM_MAX_GUEST_THREADS 1024
@@ -3756,22 +4533,22 @@ static struct {
 } g_guest_threads[EOM_MAX_GUEST_THREADS];
 static pthread_mutex_t g_guest_threads_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_guest_main_thread;
-static pthread_once_t thread_registry_once=PTHREAD_ONCE_INIT;
-static void registry_prepare(void){pthread_mutex_lock(&g_guest_threads_lock);}
-static void registry_parent(void){pthread_mutex_unlock(&g_guest_threads_lock);}
-static void registry_child(void){
-  memset(g_guest_threads,0,sizeof(g_guest_threads));
-  g_guest_main_thread=pthread_self();
-  g_guest_tid=0;
-  g_in_guest_thread=0;
-  g_clear_child_tid=NULL;
+static pthread_once_t thread_registry_once = PTHREAD_ONCE_INIT;
+static void registry_prepare(void) { pthread_mutex_lock(&g_guest_threads_lock); }
+static void registry_parent(void) { pthread_mutex_unlock(&g_guest_threads_lock); }
+static void registry_child(void) {
+  memset(g_guest_threads, 0, sizeof(g_guest_threads));
+  g_guest_main_thread = pthread_self();
+  g_guest_tid = 0;
+  g_in_guest_thread = 0;
+  g_clear_child_tid = NULL;
   pthread_mutex_unlock(&g_guest_threads_lock);
 }
-static void registry_setup(void){
-  g_guest_main_thread=pthread_self();
-  pthread_atfork(registry_prepare,registry_parent,registry_child);
+static void registry_setup(void) {
+  g_guest_main_thread = pthread_self();
+  pthread_atfork(registry_prepare, registry_parent, registry_child);
 }
-void eom_guest_threads_init(void){pthread_once(&thread_registry_once,registry_setup);}
+void eom_guest_threads_init(void) { pthread_once(&thread_registry_once, registry_setup); }
 void eom_register_guest_tid(int tid, pthread_t th) {
   pthread_mutex_lock(&g_guest_threads_lock);
   for (int i = 0; i < EOM_MAX_GUEST_THREADS; i++) {
@@ -3819,19 +4596,29 @@ typedef struct {
 } thread_start_t;
 
 /* Linux clone flags (asm-generic): */
-#define EOM_CLONE_SETTLS        0x00080000UL
+#define EOM_CLONE_SETTLS 0x00080000UL
 #define EOM_CLONE_PARENT_SETTID 0x00100000UL
 #define EOM_CLONE_CHILD_CLEARTID 0x00200000UL
-#define EOM_CLONE_CHILD_SETTID  0x01000000UL
+#define EOM_CLONE_CHILD_SETTID 0x01000000UL
+
+/* The clone hook reserves a session thread token; return it when the guest
+ * thread exits so long-running apps do not exhaust EOM_MAX_THREADS. */
+static void thread_token_refund(void *unused) {
+  (void)unused;
+  eom_thread_refund();
+}
 
 static void *thread_starter(void *arg) {
-  thread_start_t *start=arg;
+  thread_start_t *start = arg;
   pthread_mutex_lock(&start->gate);
   pthread_mutex_unlock(&start->gate);
   /* Do not copy the pthread mutex object; copy only guest fields. */
-  thread_start_t t={.stack=start->stack,.tls=start->tls,.ctid=start->ctid,
-                    .flags=start->flags,.tid=start->tid};
-  memcpy(t.regs,start->regs,sizeof(t.regs));
+  thread_start_t t = {.stack = start->stack,
+                      .tls = start->tls,
+                      .ctid = start->ctid,
+                      .flags = start->flags,
+                      .tid = start->tid};
+  memcpy(t.regs, start->regs, sizeof(t.regs));
   pthread_mutex_destroy(&start->gate);
   free(start);
   g_in_guest_thread = 1;
@@ -3852,7 +4639,7 @@ static void *thread_starter(void *arg) {
     g_thread_guest_tp_good = t.tls;
   g_guest_tid = t.tid;
   if ((t.flags & EOM_CLONE_CHILD_SETTID) && t.ctid)
-    __atomic_store_n(t.ctid,t.tid,__ATOMIC_RELEASE);
+    __atomic_store_n(t.ctid, t.tid, __ATOMIC_RELEASE);
   if (t.flags & EOM_CLONE_CHILD_CLEARTID)
     g_clear_child_tid = t.ctid;
   if (getenv("ELFONMAC_DEBUG")) {
@@ -3861,44 +4648,46 @@ static void *thread_starter(void *arg) {
       memcpy(&pair0, t.stack, 8);
       memcpy(&pair1, (char *)t.stack + 8, 8);
     }
-    fprintf(stderr,
-            "[THR] start stack=%p tls=%#llx entry=%#llx x1=%#llx pair=[%#llx,%#llx]\n",
-            t.stack, (unsigned long long)t.tls,
-            (unsigned long long)t.regs[30], (unsigned long long)t.regs[0],
-            (unsigned long long)pair0, (unsigned long long)pair1);
+    fprintf(stderr, "[THR] start stack=%p tls=%#llx entry=%#llx x1=%#llx pair=[%#llx,%#llx]\n",
+            t.stack, (unsigned long long)t.tls, (unsigned long long)t.regs[30],
+            (unsigned long long)t.regs[0], (unsigned long long)pair0, (unsigned long long)pair1);
   }
   extern void arch_register_tp(uintptr_t);
   arch_register_tp(t.tls);
   if (getenv("ELFONMAC_DEBUG")) {
     sigset_t cur;
     sigprocmask(0, NULL, &cur);
-    fprintf(stderr, "[THR-MASK] start sigchld=%d sigusr1=%d\n",
-            sigismember(&cur, SIGCHLD), sigismember(&cur, SIGUSR1));
+    fprintf(stderr, "[THR-MASK] start sigchld=%d sigusr1=%d\n", sigismember(&cur, SIGCHLD),
+            sigismember(&cur, SIGUSR1));
   }
   {
     const char *wo = getenv("EOM_HW_WATCH_TPOFF");
     if (wo && t.tls && !g_hw_watch_on) {
       uintptr_t addr = t.tls + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
       int wrc = eom_hw_watch(addr);
-      fprintf(stderr, "[HW-WATCH] thread arm %#llx (tls%+lld) rc=%d\n",
-              (unsigned long long)addr, (long long)strtoll(wo, NULL, 0), wrc);
+      fprintf(stderr, "[HW-WATCH] thread arm %#llx (tls%+lld) rc=%d\n", (unsigned long long)addr,
+              (long long)strtoll(wo, NULL, 0), wrc);
       if (wrc == 0) {
         g_hw_watch_on = 1;
         g_hw_watch_at = addr;
       }
     }
   }
+  /* pthread_exit unwinds this frame on guest thread exit (os_exit). */
+  pthread_cleanup_push(thread_token_refund, NULL);
   run_guest_thread(t.stack, t.tls, t.regs);
+  pthread_cleanup_pop(1);
   return NULL; /* nao deve acontecer */
 }
 
-long hook_clone(unsigned long flags, void *stack, int *ptid,
-                unsigned long tls, int *ctid, unsigned long unused_x5,
-                unsigned long resume_pc, void *frame) {
+long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, int *ctid,
+                unsigned long unused_x5, unsigned long resume_pc, void *frame) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (flags & EOM_CLONE_NAMESPACE_FLAGS)
+    return fail(38);
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n",
-            flags, stack, (void *)ptid, tls, (void *)ctid);
+    fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n", flags, stack,
+            (void *)ptid, tls, (void *)ctid);
   (void)unused_x5;
   /* Linux clone ABI: x0=flags x1=stack x2=ptid x3=tls x4=ctid.
    * The child resumes at resume_pc (svc+4 in the libc clone wrapper,
@@ -3907,14 +4696,21 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
   if ((flags & 0x100UL) && (flags & 0x10000UL)) {
     /* CLONE_VM|CLONE_THREAD: real guest thread on its own host pthread,
      * with the guest stack, guest TLS and svc-time registers. */
-    if (getenv("EOM_NO_THREADS")) return fail(11); /* diagnostic: EAGAIN */
-    if (!stack || !(frame || cur_save_frame())) return fail(22);
-    if ((flags & EOM_CLONE_PARENT_SETTID) && !ptid) return fail(14);
-    if ((flags & (EOM_CLONE_CHILD_SETTID|EOM_CLONE_CHILD_CLEARTID)) && !ctid)
+    if (getenv("EOM_NO_THREADS"))
+      return fail(11); /* diagnostic: EAGAIN */
+    if (!stack || !(frame || cur_save_frame()))
+      return fail(22);
+    if ((flags & EOM_CLONE_PARENT_SETTID) && !ptid)
       return fail(14);
-    if (eom_thread_reserve()) return RET(-1);
+    if ((flags & (EOM_CLONE_CHILD_SETTID | EOM_CLONE_CHILD_CLEARTID)) && !ctid)
+      return fail(14);
+    if (eom_thread_reserve())
+      return RET(-1);
     thread_start_t *t = calloc(1, sizeof(*t));
-    if (!t) { eom_thread_refund(); return fail(12); }
+    if (!t) {
+      eom_thread_refund();
+      return fail(12);
+    }
     t->stack = stack;
     t->tls = (flags & EOM_CLONE_SETTLS) ? tls : 0;
     t->ctid = ctid;
@@ -3927,28 +4723,34 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       for (int i = 2; i <= 27; i++)
         t->regs[i - 1] = sa[(272 + (i - 2) * 8) / 8];
       t->regs[27] = *(uint64_t *)(uintptr_t)sa[480 / 8]; /* x28 is on the guest stack */
-      t->regs[28] = sa[488 / 8]; /* x29 */
-      t->regs[29] = sa[496 / 8]; /* x30 */
-      t->regs[30] = resume_pc;  /* child entry: svc+4 */
+      t->regs[28] = sa[488 / 8];                         /* x29 */
+      t->regs[29] = sa[496 / 8];                         /* x30 */
+      t->regs[30] = resume_pc;                           /* child entry: svc+4 */
     }
     int child_tid = t->tid;
-    if(pthread_mutex_init(&t->gate,NULL)){
-      free(t);eom_thread_refund();return fail(11);
+    if (pthread_mutex_init(&t->gate, NULL)) {
+      free(t);
+      eom_thread_refund();
+      return fail(11);
     }
     pthread_mutex_lock(&t->gate);
     pthread_t th;
     int e = pthread_create(&th, NULL, thread_starter, t);
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[THR] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n",
-              flags, stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
-    if(e){
-      pthread_mutex_unlock(&t->gate);pthread_mutex_destroy(&t->gate);
-      free(t);eom_thread_refund();return fail(11);
+      fprintf(stderr,
+              "[THR] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p resume=%#lx -> %d\n", flags,
+              stack, (void *)ptid, tls, (void *)ctid, resume_pc, e);
+    if (e) {
+      pthread_mutex_unlock(&t->gate);
+      pthread_mutex_destroy(&t->gate);
+      free(t);
+      eom_thread_refund();
+      return fail(11);
     }
-    eom_register_guest_tid(child_tid,th);
+    eom_register_guest_tid(child_tid, th);
     pthread_detach(th);
     if ((flags & EOM_CLONE_PARENT_SETTID) && ptid)
-      __atomic_store_n(ptid,child_tid,__ATOMIC_RELEASE);
+      __atomic_store_n(ptid, child_tid, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&t->gate);
     return child_tid;
   }
@@ -3970,7 +4772,8 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       close(vf_pipe[1]);
       /* Um exec real fecharia este fd (CLOEXEC); o exec em processo nao,
        * entao guardamos o numero para fecha-lo na reentrada. */
-      if (high >= 0) g_vfork_wr_fd = high;
+      if (high >= 0)
+        g_vfork_wr_fd = high;
     }
     EOM_WRITE_TP(g_host_tp);
     /* Linux clone installs the requested child stack before returning to
@@ -3992,8 +4795,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       }
     }
     if (getenv("EOM_DEBUG_EXEC"))
-      fprintf(stderr, "[EXECDBG] fork child pid=%d stack=%p frame=%p\n",
-              getpid(), stack, frame);
+      fprintf(stderr, "[EXECDBG] fork child pid=%d stack=%p frame=%p\n", getpid(), stack, frame);
   } else if (p > 0 && vf_pipe[1] >= 0) {
     close(vf_pipe[1]);
     /* vfork real retorna quando o filho imediato executa ou termina. O
@@ -4004,8 +4806,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
     int watch = 0;
     if (kq >= 0) {
       struct kevent ev;
-      EV_SET(&ev, (uintptr_t)p, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT,
-             NOTE_EXIT, 0, 0);
+      EV_SET(&ev, (uintptr_t)p, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, 0);
       if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0)
         watch = 1;
       else
@@ -4024,21 +4825,29 @@ long hook_clone(unsigned long flags, void *stack, int *ptid,
       }
       while (poll(pf, (nfds_t)n, -1) < 0 && errno == EINTR)
         ;
+      if (getenv("EOM_DEBUG_EXEC"))
+        fprintf(stderr, "[VFDBG] poll n=%d rev=%d/%d child=%d\n", n, pf[0].revents,
+                n > 1 ? pf[1].revents : -1, (int)p);
     }
-    if (kq >= 0) close(kq);
+    if (kq >= 0)
+      close(kq);
     close(vf_pipe[0]);
     if (getenv("EOM_DEBUG_EXEC"))
-      fprintf(stderr, "[EXECDBG] vfork parent resumed pid=%d child=%d\n",
-              getpid(), (int)p);
+      fprintf(stderr, "[EXECDBG] vfork parent resumed pid=%d child=%d\n", getpid(), (int)p);
   }
   return p == -1 ? RET(p) : (long)p;
 }
 #else
-long hook_clone(unsigned long flags, void *stack, int *ptid,
-                unsigned long tls, int *ctid, unsigned long unused_x5,
-                unsigned long resume_pc, void *frame) {
-  (void)flags; (void)stack; (void)ptid; (void)tls; (void)ctid;
-  (void)unused_x5; (void)resume_pc; (void)frame;
+long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, int *ctid,
+                unsigned long unused_x5, unsigned long resume_pc, void *frame) {
+  (void)flags;
+  (void)stack;
+  (void)ptid;
+  (void)tls;
+  (void)ctid;
+  (void)unused_x5;
+  (void)resume_pc;
+  (void)frame;
   return -38; /* x86-64 uses do_clone in its architecture dispatcher. */
 }
 #endif
@@ -4055,9 +4864,11 @@ static int net_ip_domain(int domain) { return domain == AF_INET || domain == 10;
 
 static const char *net_addr_iface(const struct sockaddr *sa) {
   struct ifaddrs *ifap = lfs_ifaddrs();
-  if (!sa || !ifap) return NULL;
+  if (!sa || !ifap)
+    return NULL;
   for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
-    if (!i->ifa_addr || i->ifa_addr->sa_family != sa->sa_family) continue;
+    if (!i->ifa_addr || i->ifa_addr->sa_family != sa->sa_family)
+      continue;
     if (sa->sa_family == AF_INET) {
       if (!memcmp(&((struct sockaddr_in *)i->ifa_addr)->sin_addr,
                   &((const struct sockaddr_in *)sa)->sin_addr, 4))
@@ -4076,7 +4887,8 @@ static const char *net_addr_iface(const struct sockaddr *sa) {
 /* Interface que o kernel escolheria para dst: connect UDP e olha a origem. */
 static const char *net_dst_iface(const struct sockaddr *dst, socklen_t len) {
   int fd = socket(dst->sa_family, SOCK_DGRAM, 0);
-  if (fd < 0) return NULL;
+  if (fd < 0)
+    return NULL;
   const char *name = NULL;
   if (connect(fd, dst, len) == 0) {
     struct sockaddr_storage ss;
@@ -4099,28 +4911,41 @@ static int net_wildcard(const struct sockaddr *sa) {
 }
 
 static int net_bind_allowed(const struct sockaddr *sa) {
-  if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6)) return 1;
-  if (lfs_net_all()) return 1;
-  if (net_wildcard(sa)) return lfs_net_count() > 0;
+  if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6))
+    return 1;
+  if (lfs_net_all())
+    return 1;
+  /* A wildcard listener cannot be constrained to several interfaces at once.
+   * A single-interface socket is pinned in hook_socket(); multiple-interface
+   * allow-lists must bind an address owned by one of their allowed interfaces. */
+  if (net_wildcard(sa))
+    return lfs_net_count() == 1;
   const char *owner = net_addr_iface(sa);
-  if (!owner) return 1; /* endereco inexistente: o kernel recusa depois */
+  if (!owner)
+    return 1; /* endereco inexistente: o kernel recusa depois */
   return lfs_iface_allowed(owner);
 }
 
 static int net_dst_allowed(const struct sockaddr *sa, socklen_t len) {
-  if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6)) return 1;
-  if (lfs_net_all()) return 1;
-  if (!lfs_net_count()) return 0;
+  if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6))
+    return 1;
+  if (lfs_net_all())
+    return 1;
+  if (!lfs_net_count())
+    return 0;
   const char *iface = net_dst_iface(sa, len);
-  if (!iface) return 1; /* sem rota conhecida: deixa o kernel decidir */
+  if (!iface)
+    return 0; /* sem interface de saída identificável: fail closed */
   return lfs_iface_allowed(iface);
 }
 
 static int net_pin_iface(int fd, int mac_domain) {
-  if (lfs_net_count() != 1) return 0;
+  if (lfs_net_count() != 1)
+    return 0;
   const char *name = lfs_net_iface(0);
   unsigned idx = name ? if_nametoindex(name) : 0;
-  if (!idx) return -1;
+  if (!idx)
+    return -1;
   if (mac_domain == AF_INET)
     return setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
   if (mac_domain == AF_INET6)
@@ -4130,9 +4955,9 @@ static int net_pin_iface(int fd, int mac_domain) {
 
 /* Linux socket/accept flags are not native Darwin socket type flags. */
 static int socket_host_flags(int flags) {
-  if (flags & ~(0x800 | 0x80000)) return -1;
-  return (flags & 0x800 ? O_NONBLOCK : 0) |
-         (flags & 0x80000 ? O_CLOEXEC : 0);
+  if (flags & ~(0x800 | 0x80000))
+    return -1;
+  return (flags & 0x800 ? O_NONBLOCK : 0) | (flags & 0x80000 ? O_CLOEXEC : 0);
 }
 
 static long close_socket_error(int fd) {
@@ -4143,10 +4968,12 @@ static long close_socket_error(int fd) {
 
 long hook_socket(int domain, int type, int protocol) {
   int host_flags = socket_host_flags(type & ~0xf);
-  if (host_flags < 0) return fail(22);
+  if (host_flags < 0)
+    return fail(22);
   if (domain == 16 /* AF_NETLINK */) {
     int fd = nl_socket();
-    if (elf_debug()) fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
+    if (elf_debug())
+      fprintf(stderr, "[DBG] netlink socket -> %d\n", fd);
     return fd < 0 ? fail(97) : fd;
   }
   if (net_ip_domain(domain) && !lfs_net_all() && !lfs_net_count())
@@ -4164,8 +4991,7 @@ long hook_socket(int domain, int type, int protocol) {
     }
   }
   if (elf_debug())
-    fprintf(stderr, "[DBG] socket(dom=%d,type=%x,proto=%d) -> %ld\n", domain,
-            type, protocol, r);
+    fprintf(stderr, "[DBG] socket(dom=%d,type=%x,proto=%d) -> %ld\n", domain, type, protocol, r);
   return r;
 }
 long hook_socket_stub(void) { return fail(97); /* EAFNOSUPPORT */ }
@@ -4176,10 +5002,10 @@ long hook_shutdown(int fd, int how) { return RET(shutdown(fd, how)); }
  * Linux: sa_family (2 bytes) + dados. Darwin: sa_len (1) + sa_family (1)
  * + dados. Os offsets de porta/endereco coincidem a partir do byte 2.
  * ------------------------------------------------------------------ */
-static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
-                                     struct sockaddr_storage *ss) {
+static socklen_t lin_to_mac_sockaddr(const void *sa, long salen, struct sockaddr_storage *ss) {
   memset(ss, 0, sizeof(*ss));
-  if (!sa || salen < 2) return 0;
+  if (!sa || salen < 2)
+    return 0;
   uint16_t fam;
   memcpy(&fam, sa, sizeof(fam));
   const uint8_t *b = (const uint8_t *)sa;
@@ -4188,14 +5014,16 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
     u->sun_family = AF_UNIX;
     size_t plen = (salen > 2) ? (size_t)salen - 2 : 0;
     size_t max = sizeof(u->sun_path) - 1;
-    if (plen > max) plen = max;
+    if (plen > max)
+      plen = max;
     memcpy(u->sun_path, b + 2, plen);
     u->sun_path[plen] = 0;
     u->sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + plen + 1);
     return u->sun_len;
   }
   if (fam == AF_INET) {
-    if (salen < 16) return 0;
+    if (salen < 16)
+      return 0;
     struct sockaddr_in *in = (struct sockaddr_in *)ss;
     in->sin_len = sizeof(*in);
     in->sin_family = AF_INET;
@@ -4204,7 +5032,8 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
     return sizeof(*in);
   }
   if (fam == 10) {
-    if (salen < 28) return 0;
+    if (salen < 28)
+      return 0;
     struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)ss;
     in6->sin6_len = sizeof(*in6);
     in6->sin6_family = AF_INET6;
@@ -4217,7 +5046,8 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
     return sizeof(*in6);
   }
   size_t n = (size_t)salen;
-  if (n > sizeof(*ss)) n = sizeof(*ss);
+  if (n > sizeof(*ss))
+    n = sizeof(*ss);
   memcpy(ss, sa, n);
   ss->ss_family = (sa_family_t)fam;
   ss->ss_len = (uint8_t)n;
@@ -4230,22 +5060,25 @@ static socklen_t lin_to_mac_sockaddr(const void *sa, long salen,
  * estao. */
 static socklen_t map_unix_sockaddr(struct sockaddr_storage *ss, socklen_t sl) {
   struct sockaddr_un *u = (struct sockaddr_un *)ss;
-  if (!sl || u->sun_family != AF_UNIX || !u->sun_path[0]) return sl;
+  if (!sl || u->sun_family != AF_UNIX || !u->sun_path[0])
+    return sl;
   char mapped[EOM_PATH_CAP];
-  const char *p =
-      map_guest_path_at(-100, u->sun_path, 0, mapped, sizeof(mapped));
-  if (!p) return sl;
+  const char *p = map_guest_path_at(-100, u->sun_path, 0, mapped, sizeof(mapped));
+  if (!p)
+    return sl;
   size_t n = strlen(p);
-  if (n >= sizeof(u->sun_path)) n = sizeof(u->sun_path) - 1;
+  if (n >= sizeof(u->sun_path))
+    n = sizeof(u->sun_path) - 1;
   memcpy(u->sun_path, p, n);
   u->sun_path[n] = 0;
   u->sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
   return (socklen_t)u->sun_len;
 }
 
-static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
-                                void *out, long outlen) {
-  if (!sa || salen < 2 || outlen < 0) return 0;
+static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen, void *out,
+                                long outlen) {
+  if (!sa || salen < 2 || outlen < 0)
+    return 0;
   /* Build the Linux address separately, then copy only the caller's
    * capacity. Linux reports the complete address length on truncation. */
   uint8_t b[128] = {0};
@@ -4269,7 +5102,8 @@ static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
     size_t plen = salen > offsetof(struct sockaddr_un, sun_path)
                       ? (size_t)salen - offsetof(struct sockaddr_un, sun_path)
                       : 0;
-    if (plen > sizeof(u->sun_path)) plen = sizeof(u->sun_path);
+    if (plen > sizeof(u->sun_path))
+      plen = sizeof(u->sun_path);
     memcpy(b + 2, u->sun_path, plen);
     n = plen + 2;
   } else {
@@ -4277,16 +5111,19 @@ static long mac_to_lin_sockaddr(const struct sockaddr *sa, socklen_t salen,
     memcpy(b, sa, n);
   }
   memcpy(b, &family, sizeof(family));
-  if (out && outlen) memcpy(out, b, (size_t)outlen < n ? (size_t)outlen : n);
+  if (out && outlen)
+    memcpy(out, b, (size_t)outlen < n ? (size_t)outlen : n);
   return (long)n;
 }
 
 long hook_connect(int fd, const void *sa, long salen) {
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
-  if (!sl) return fail(sa ? 22 : 14);
+  if (!sl)
+    return fail(sa ? 22 : 14);
   sl = map_unix_sockaddr(&ss, sl);
-  if (!net_dst_allowed((struct sockaddr *)&ss, sl)) return fail(101);
+  if (!net_dst_allowed((struct sockaddr *)&ss, sl))
+    return fail(101);
   long r = RET(connect(fd, (struct sockaddr *)&ss, sl));
   if (elf_debug())
     fprintf(stderr, "[DBG] connect(fd=%d,fam=%d,salen=%ld) -> %ld\n", fd,
@@ -4294,12 +5131,15 @@ long hook_connect(int fd, const void *sa, long salen) {
   return r;
 }
 long hook_bind(int fd, const void *sa, long salen) {
-  if (nl_is_fd(fd)) return 0;
+  if (nl_is_fd(fd))
+    return 0;
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
-  if (!sl) return fail(sa ? 22 : 14);
+  if (!sl)
+    return fail(sa ? 22 : 14);
   sl = map_unix_sockaddr(&ss, sl);
-  if (!net_bind_allowed((struct sockaddr *)&ss)) return fail(99); /* EADDRNOTAVAIL */
+  if (!net_bind_allowed((struct sockaddr *)&ss))
+    return fail(99); /* EADDRNOTAVAIL */
   return RET(bind(fd, (struct sockaddr *)&ss, sl));
 }
 long hook_accept(int fd, void *sa, void *salenp) {
@@ -4307,13 +5147,13 @@ long hook_accept(int fd, void *sa, void *salenp) {
   socklen_t sl = sizeof(ss);
   long r = RET(accept(fd, (struct sockaddr *)&ss, &sl));
   if (r >= 0 && salenp)
-    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
-                                              *(int *)salenp);
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa, *(int *)salenp);
   return r;
 }
 long hook_accept4(int fd, void *sa, void *salenp, int flags) {
   int host_flags = socket_host_flags(flags);
-  if (host_flags < 0) return fail(22);
+  if (host_flags < 0)
+    return fail(22);
   long r = hook_accept(fd, sa, salenp);
   if (r >= 0 && eom_host_fd_flags((int)r, host_flags) < 0)
     return close_socket_error((int)r);
@@ -4327,8 +5167,7 @@ long hook_getsockname(int fd, void *sa, void *salenp) {
   socklen_t sl = sizeof(ss);
   long r = RET(getsockname(fd, (struct sockaddr *)&ss, &sl));
   if (r >= 0 && salenp)
-    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
-                                              *(int *)salenp);
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa, *(int *)salenp);
   return r;
 }
 long hook_getpeername(int fd, void *sa, void *salenp) {
@@ -4336,20 +5175,21 @@ long hook_getpeername(int fd, void *sa, void *salenp) {
   socklen_t sl = sizeof(ss);
   long r = RET(getpeername(fd, (struct sockaddr *)&ss, &sl));
   if (r >= 0 && salenp)
-    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
-                                              *(int *)salenp);
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa, *(int *)salenp);
   return r;
 }
 static uint16_t g_icmp_id[1024];
 
-long hook_sendto(int fd, const void *buf, size_t len, int flags,
-                 const void *sa, long salen) {
+long hook_sendto(int fd, const void *buf, size_t len, int flags, const void *sa, long salen) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (nl_is_fd(fd)) return nl_sendto(fd, buf, len);
+  if (nl_is_fd(fd))
+    return nl_sendto(fd, buf, len);
   struct sockaddr_storage ss;
   socklen_t sl = lin_to_mac_sockaddr(sa, salen, &ss);
-  if (sa && !sl) return fail(22);
-  if (sl && !net_dst_allowed((struct sockaddr *)&ss, sl)) return fail(101);
+  if (sa && !sl)
+    return fail(22);
+  if (sl && !net_dst_allowed((struct sockaddr *)&ss, sl))
+    return fail(101);
   long r;
   /* ping: guarda o id ICMP enviado -- o kernel do macOS reescreve o id
    * no wire; no Linux ele e restaurado na recepcao. */
@@ -4366,31 +5206,35 @@ long hook_sendto(int fd, const void *buf, size_t len, int flags,
     const unsigned char *b = (const unsigned char *)buf;
     fprintf(stderr,
             "[DBG] sendto(fd=%d,len=%zu,sa=%p,salen=%ld) -> %ld hdr=%02x %02x"
-            " %02x%02x id=%02x%02x seq=%02x%02x\n", fd, len, sa, salen, r,
-            len > 0 ? b[0] : 0, len > 1 ? b[1] : 0, len > 2 ? b[2] : 0,
-            len > 3 ? b[3] : 0, len > 4 ? b[4] : 0, len > 5 ? b[5] : 0,
-            len > 6 ? b[6] : 0, len > 7 ? b[7] : 0);
+            " %02x%02x id=%02x%02x seq=%02x%02x\n",
+            fd, len, sa, salen, r, len > 0 ? b[0] : 0, len > 1 ? b[1] : 0, len > 2 ? b[2] : 0,
+            len > 3 ? b[3] : 0, len > 4 ? b[4] : 0, len > 5 ? b[5] : 0, len > 6 ? b[6] : 0,
+            len > 7 ? b[7] : 0);
   }
   return r;
 }
 /* Flags de mensagem: Linux e Darwin usam bits diferentes para os mesmos
  * conceitos (DONTWAIT 0x40/0x80, WAITALL 0x100/0x40, TRUNC 0x20/0x10...). */
-long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
-                   void *salenp) {
+long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa, void *salenp) {
   if (nl_is_fd(fd)) {
     int native = (flags & 2 ? MSG_PEEK : 0) | (flags & 0x40 ? MSG_DONTWAIT : 0);
-    if (elf_debug()) fprintf(stderr,"[DBG] nl recv fd=%d len=%zu flags=%x\n",fd,len,flags);
+    if (elf_debug())
+      fprintf(stderr, "[DBG] nl recv fd=%d len=%zu flags=%x\n", fd, len, flags);
     if (!(native & MSG_DONTWAIT)) {
       /* Responses are generated synchronously by sendto; once the queue is
        * empty nothing can arrive later. Wait briefly for a signal instead
        * of blocking the guest forever. */
       struct pollfd wp = {fd, POLLIN, 0};
-      if (poll(&wp, 1, 50) <= 0) return fail(11); /* EAGAIN */
+      if (poll(&wp, 1, 50) <= 0)
+        return fail(11); /* EAGAIN */
     }
-    if ((flags & 0x22) == 0x22 && len == 0) return (long)nl_pending(fd);
+    if ((flags & 0x22) == 0x22 && len == 0)
+      return (long)nl_pending(fd);
     long n = RET(recv(fd, buf, len, native));
-    if (n > 0 && !(flags & 2)) nl_consumed(fd, (size_t)n);
-    if (elf_debug()) fprintf(stderr,"[DBG] nl received %ld\n",n);
+    if (n > 0 && !(flags & 2))
+      nl_consumed(fd, (size_t)n);
+    if (elf_debug())
+      fprintf(stderr, "[DBG] nl received %ld\n", n);
     if (n >= 0 && sa && salenp) {
       uint32_t *cap = salenp;
       uint16_t sender[6] = {16}; /* sockaddr_nl: kernel port zero */
@@ -4402,8 +5246,7 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
   struct sockaddr_storage ss;
   socklen_t sl = sizeof(ss);
   if (elf_debug())
-    fprintf(stderr, "[DBG] recvfrom-in fd=%d len=%zu flags=%x\n", fd, len,
-            flags);
+    fprintf(stderr, "[DBG] recvfrom-in fd=%d len=%zu flags=%x\n", fd, len, flags);
   /* Sem timeout curto: no Linux um recvfrom bloqueante so sai por dados
    * ou por sinal (EINTR). O handler do convidado roda no bridge; quando
    * isso acontece devolvemos EINTR como o kernel Linux faria. */
@@ -4413,7 +5256,8 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
     /* O_NONBLOCK vem do fcntl (o c-ares faz assim), nao de MSG_DONTWAIT:
      * nesse caso o poll nao pode esperar nem esconder o EAGAIN. */
     int fl = fcntl(fd, F_GETFL);
-    if (fl >= 0 && (fl & O_NONBLOCK)) nowait = 1;
+    if (fl >= 0 && (fl & O_NONBLOCK))
+      nowait = 1;
   }
   struct pollfd pfd = {fd, POLLIN, 0};
   int pr;
@@ -4422,36 +5266,39 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
   if (!nowait) {
     struct timeval rto;
     socklen_t rl = sizeof(rto);
-    if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rto, &rl) == 0 &&
-        (rto.tv_sec || rto.tv_usec)) {
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rto, &rl) == 0 && (rto.tv_sec || rto.tv_usec)) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      deadline = (uint64_t)now.tv_sec * 1000000000ull +
-                 (uint64_t)now.tv_nsec +
-                 (uint64_t)rto.tv_sec * 1000000000ull +
-                 (uint64_t)rto.tv_usec * 1000ull;
+      deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
+                 (uint64_t)rto.tv_sec * 1000000000ull + (uint64_t)rto.tv_usec * 1000ull;
     }
   }
+  unsigned bridge_seq = g_sig_bridge_seq;
   for (;;) {
-    if (g_sig_bridge_ran) {
-      g_sig_bridge_ran = 0;
-      return fail(4); /* EINTR */
-    }
+    if (g_sig_bridge_seq != bridge_seq)
+      return fail(4); /* EINTR: a handler ran during this wait */
     int slice = nowait ? 0 : 50;
     if (deadline) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
       uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-      if (n >= deadline) return fail(11); /* EAGAIN: timeout do socket */
+      if (n >= deadline)
+        return fail(11); /* EAGAIN: timeout do socket */
       int rem = (int)((deadline - n) / 1000000);
-      if (rem < slice) slice = rem;
-      if (slice < 0) slice = 0;
+      if (rem < slice)
+        slice = rem;
+      if (slice < 0)
+        slice = 0;
     }
     pr = poll(&pfd, 1, slice);
-    if (pr > 0) break;
-    if (pr == 0 && nowait) return fail(11); /* EAGAIN, como MSG_DONTWAIT */
-    if (pr < 0 && errno == EINTR) continue;
-    if (pr < 0) return fail(4);
+    if (pr > 0)
+      break;
+    if (pr == 0 && nowait)
+      return fail(11); /* EAGAIN, como MSG_DONTWAIT */
+    if (pr < 0 && errno == EINTR)
+      continue;
+    if (pr < 0)
+      return fail(4);
   }
   long r = RET(recvfrom(fd, buf, len, mflags, (struct sockaddr *)&ss, &sl));
   if (r >= 20) {
@@ -4461,8 +5308,7 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
     int st = 0;
     socklen_t stl = sizeof(st);
     if ((b[0] >> 4) == 4 && b[9] == 1 /* ICMP */ &&
-        getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl) == 0 &&
-        st == SOCK_DGRAM) {
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl) == 0 && st == SOCK_DGRAM) {
       size_t ihl = (size_t)(b[0] & 0xf) * 4;
       if (ihl >= 20 && (long)ihl < r) {
         memmove(b, b + ihl, (size_t)(r - (long)ihl));
@@ -4475,20 +5321,19 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa,
     long ic = (r > 0 && (b[0] >> 4) == 4) ? (long)((b[0] & 0xf) * 4) : 0;
     if (r > 0) {
       fprintf(stderr, "[DBG] pkt:");
-      for (long i = 0; i < r && i < 96; i++) fprintf(stderr, " %02x", b[i]);
+      for (long i = 0; i < r && i < 96; i++)
+        fprintf(stderr, " %02x", b[i]);
       fprintf(stderr, "\n");
     }
     fprintf(stderr,
             "[DBG] recvfrom(fd=%d) -> %ld ip_type=%02x icmp_type=%d id=%02x%02x"
-            " seq=%02x%02x saved_id=%04x\n", fd, r, r > 0 ? b[0] : -1,
-            ic + 1 < r ? b[ic] : -1, ic + 5 < r ? b[ic + 4] : 0,
-            ic + 5 < r ? b[ic + 5] : 0, ic + 7 < r ? b[ic + 6] : 0,
-            ic + 7 < r ? b[ic + 7] : 0,
+            " seq=%02x%02x saved_id=%04x\n",
+            fd, r, r > 0 ? b[0] : -1, ic + 1 < r ? b[ic] : -1, ic + 5 < r ? b[ic + 4] : 0,
+            ic + 5 < r ? b[ic + 5] : 0, ic + 7 < r ? b[ic + 6] : 0, ic + 7 < r ? b[ic + 7] : 0,
             fd >= 0 && fd < 1024 ? g_icmp_id[fd] : 0);
   }
   if (r >= 0 && salenp)
-    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa,
-                                              *(int *)salenp);
+    *(int *)salenp = (int)mac_to_lin_sockaddr((struct sockaddr *)&ss, sl, sa, *(int *)salenp);
   return r;
 }
 /* sendmmsg: msghdr do Linux (64-bit, layout 56 bytes) dentro de mmsghdr
@@ -4506,9 +5351,13 @@ long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
     socklen_t sl = 0;
     if (name) {
       sl = lin_to_mac_sockaddr((void *)(uintptr_t)name, namelen, &ss);
-      if (!sl) { last = fail(22); break; }
+      if (!sl) {
+        last = fail(22);
+        break;
+      }
       if (!net_dst_allowed((struct sockaddr *)&ss, sl)) {
-        last = fail(101); break;
+        last = fail(101);
+        break;
       }
     }
     struct msghdr dm;
@@ -4520,7 +5369,10 @@ long hook_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
       dm.msg_namelen = sl;
     }
     long r = RET(sendmsg(fd, &dm, eom_host_msg_flags(flags)));
-    if (r < 0) { last = r; break; }
+    if (r < 0) {
+      last = r;
+      break;
+    }
     *(uint32_t *)(p + 56) = (uint32_t)r;
     sent++;
   }
@@ -4549,44 +5401,51 @@ struct linux_cmsghdr {
 #define LIN_CMSG_ALIGN(n) (((n) + 7) & ~(size_t)7)
 #define MAC_CMSG_ALIGN(n) (((n) + 3) & ~(size_t)3)
 
-static size_t cmsg_lin_to_mac(const void *lin, size_t linlen, void *mac,
-                              size_t maclen) {
+static size_t cmsg_lin_to_mac(const void *lin, size_t linlen, void *mac, size_t maclen) {
   size_t off = 0, used = 0;
   while (off + sizeof(struct linux_cmsghdr) <= linlen) {
-    const struct linux_cmsghdr *lc =
-        (const struct linux_cmsghdr *)((const char *)lin + off);
-    if (lc->cmsg_len < sizeof(*lc) || off + lc->cmsg_len > linlen) break;
+    const struct linux_cmsghdr *lc = (const struct linux_cmsghdr *)((const char *)lin + off);
+    if (lc->cmsg_len < sizeof(*lc) || off + lc->cmsg_len > linlen)
+      break;
+    /* Darwin has no SCM_CREDENTIALS (Linux SOL_SOCKET=1, type 2); passing it
+     * to sendmsg fails with EINVAL and breaks clients that send creds. */
+    if (lc->cmsg_level == 1 && lc->cmsg_type == 2) {
+      off += LIN_CMSG_ALIGN(lc->cmsg_len);
+      continue;
+    }
     size_t data = lc->cmsg_len - sizeof(*lc);
-    size_t need = CMSG_SPACE(data);
-    if (used + need > maclen) break;
+    /* The caller may size the buffer with CMSG_LEN (no trailing padding);
+     * only the next header needs the aligned space. */
+    if (used + CMSG_LEN(data) > maclen)
+      break;
     struct cmsghdr *mc = (struct cmsghdr *)((char *)mac + used);
     mc->cmsg_len = CMSG_LEN(data);
     /* Linux SOL_SOCKET = 1; Darwin = 0xffff (SCM_RIGHTS idem). */
     mc->cmsg_level = lc->cmsg_level == 1 ? SOL_SOCKET : lc->cmsg_level;
     mc->cmsg_type = lc->cmsg_type;
     memcpy(CMSG_DATA(mc), (const char *)lc + sizeof(*lc), data);
-    used += need;
+    used = MAC_CMSG_ALIGN(used + mc->cmsg_len);
     off += LIN_CMSG_ALIGN(lc->cmsg_len);
   }
   return used;
 }
 
-static size_t cmsg_mac_to_lin(const void *mac, size_t maclen, void *lin,
-                              size_t linlen) {
+static size_t cmsg_mac_to_lin(const void *mac, size_t maclen, void *lin, size_t linlen) {
   size_t off = 0, used = 0;
   while (off + sizeof(struct cmsghdr) <= maclen) {
-    const struct cmsghdr *mc =
-        (const struct cmsghdr *)((const char *)mac + off);
-    if (mc->cmsg_len < sizeof(*mc) || off + mc->cmsg_len > maclen) break;
+    const struct cmsghdr *mc = (const struct cmsghdr *)((const char *)mac + off);
+    if (mc->cmsg_len < sizeof(*mc) || off + mc->cmsg_len > maclen)
+      break;
     size_t data = mc->cmsg_len - sizeof(*mc);
-    size_t need = LIN_CMSG_ALIGN(sizeof(struct linux_cmsghdr) + data);
-    if (used + need > linlen) break;
+    size_t lin_cmsg = sizeof(struct linux_cmsghdr) + data;
+    if (used + lin_cmsg > linlen)
+      break;
     struct linux_cmsghdr *lc = (struct linux_cmsghdr *)((char *)lin + used);
-    lc->cmsg_len = sizeof(*lc) + data;
+    lc->cmsg_len = lin_cmsg;
     lc->cmsg_level = mc->cmsg_level == SOL_SOCKET ? 1 : mc->cmsg_level;
     lc->cmsg_type = mc->cmsg_type;
     memcpy((char *)lc + sizeof(*lc), CMSG_DATA(mc), data);
-    used += need;
+    used = LIN_CMSG_ALIGN(used + lin_cmsg);
     off += MAC_CMSG_ALIGN(mc->cmsg_len);
   }
   return used;
@@ -4602,7 +5461,8 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
     for (size_t i = 0; i < m->msg_iovlen && n < sizeof(tmp); i++) {
       const struct iovec *iv = &((const struct iovec *)m->msg_iov)[i];
       size_t c = iv->iov_len;
-      if (c > sizeof(tmp) - n) c = sizeof(tmp) - n;
+      if (c > sizeof(tmp) - n)
+        c = sizeof(tmp) - n;
       memcpy(tmp + n, iv->iov_base, c);
       n += c;
     }
@@ -4615,15 +5475,15 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
   struct sockaddr_storage ss;
   if (m->msg_name) {
     mm.msg_namelen = lin_to_mac_sockaddr(m->msg_name, m->msg_namelen, &ss);
-    if (!mm.msg_namelen) return fail(22);
+    if (!mm.msg_namelen)
+      return fail(22);
     mm.msg_name = &ss;
     if (!net_dst_allowed((struct sockaddr *)&ss, mm.msg_namelen))
       return fail(101);
   }
   unsigned char cbuf[2048];
   if (m->msg_control && m->msg_controllen) {
-    size_t n = cmsg_lin_to_mac(m->msg_control, m->msg_controllen, cbuf,
-                               sizeof(cbuf));
+    size_t n = cmsg_lin_to_mac(m->msg_control, m->msg_controllen, cbuf, sizeof(cbuf));
     if (n) {
       mm.msg_control = cbuf;
       mm.msg_controllen = (socklen_t)n;
@@ -4649,19 +5509,23 @@ long hook_recvmsg(int fd, void *msg, int flags) {
     mm.msg_iovlen = (int)m->msg_iovlen;
     const struct iovec *iv = (const struct iovec *)m->msg_iov;
     size_t iovtot = 0;
-    for (unsigned i = 0; i < m->msg_iovlen && iv; i++) iovtot += iv[i].iov_len;
+    for (unsigned i = 0; i < m->msg_iovlen && iv; i++)
+      iovtot += iv[i].iov_len;
     /* libnetlink dimensiona o buffer com recvmsg(MSG_PEEK|MSG_TRUNC, iov=0).
      * O Darwin devolve 0 nesse caso; informamos o que esta pendente. */
-    if ((flags & 0x22) == 0x22 && iovtot == 0) return (long)nl_pending(fd);
+    if ((flags & 0x22) == 0x22 && iovtot == 0)
+      return (long)nl_pending(fd);
     /* The synthetic netlink peer can never send more after the generated
      * reply: a blocking recvmsg would sleep forever. Bound the wait and
      * report EAGAIN, like a non-blocking socket (same rule as recvfrom). */
     if (!(flags & 0x40)) { /* !MSG_DONTWAIT */
       struct pollfd wp = {fd, POLLIN, 0};
-      if (poll(&wp, 1, 50) <= 0) return fail(11);
+      if (poll(&wp, 1, 50) <= 0)
+        return fail(11);
     }
     long r = RET(recvmsg(fd, &mm, eom_host_msg_flags(flags)));
-    if (r > 0 && !(flags & 2)) nl_consumed(fd, (size_t)r);
+    if (r > 0 && !(flags & 2))
+      nl_consumed(fd, (size_t)r);
     if (elf_debug())
       fprintf(stderr, "[DBG] nl recvmsg -> %ld\n", r);
     return r;
@@ -4676,30 +5540,39 @@ long hook_recvmsg(int fd, void *msg, int flags) {
   size_t guest_ctrl = m->msg_control ? m->msg_controllen : 0;
   if (guest_ctrl) {
     mm.msg_control = cbuf;
-    mm.msg_controllen = guest_ctrl < sizeof(cbuf) ? (socklen_t)guest_ctrl
-                                                  : (socklen_t)sizeof(cbuf);
+    mm.msg_controllen = guest_ctrl < sizeof(cbuf) ? (socklen_t)guest_ctrl : (socklen_t)sizeof(cbuf);
   }
   long r = RET(recvmsg(fd, &mm, eom_host_msg_flags(flags)));
   if (r >= 0) {
     if (m->msg_name)
-      m->msg_namelen = (unsigned int)mac_to_lin_sockaddr(
-          (struct sockaddr *)&ss, mm.msg_namelen, m->msg_name, m->msg_namelen);
+      m->msg_namelen = (unsigned int)mac_to_lin_sockaddr((struct sockaddr *)&ss, mm.msg_namelen,
+                                                         m->msg_name, m->msg_namelen);
     if (m->msg_control)
-      m->msg_controllen =
-          cmsg_mac_to_lin(cbuf, mm.msg_controllen, m->msg_control, guest_ctrl);
+      m->msg_controllen = cmsg_mac_to_lin(cbuf, mm.msg_controllen, m->msg_control, guest_ctrl);
     m->msg_flags = eom_guest_msg_flags(mm.msg_flags);
   }
   return r;
 }
 long hook_socketpair(int domain, int type, int protocol, int *sv) {
   int host_flags = socket_host_flags(type & ~0xf);
-  if (host_flags < 0) return fail(22);
-  if (!sv) return fail(14);
+  if (host_flags < 0)
+    return fail(22);
+  if (!sv)
+    return fail(14);
   int pair[2];
-  long r = RET(socketpair(lin_domain_to_mac(domain), type & 0xf, protocol, pair));
-  if (r < 0) return r;
-  if (eom_host_fd_flags(pair[0], host_flags) < 0 ||
-      eom_host_fd_flags(pair[1], host_flags) < 0) {
+  int host_type = type & 0xf;
+  long r = RET(socketpair(lin_domain_to_mac(domain), host_type, protocol, pair));
+  /* Darwin has no AF_UNIX SOCK_SEQPACKET. Use a stream pair: it is
+   * connection-oriented and reliable, reports EOF when the peer execs or
+   * exits, and supports SCM_RIGHTS. A datagram pair would turn the peer's
+   * close into ECONNRESET, which breaks Rust's CLOEXEC spawn pipe. Message
+   * boundaries are not preserved; callers needing them must frame their
+   * messages. */
+  if (r < 0 && errno == EPROTONOSUPPORT && host_type == 5 && lin_domain_to_mac(domain) == AF_UNIX)
+    r = RET(socketpair(AF_UNIX, SOCK_STREAM, protocol, pair));
+  if (r < 0)
+    return r;
+  if (eom_host_fd_flags(pair[0], host_flags) < 0 || eom_host_fd_flags(pair[1], host_flags) < 0) {
     int saved = errno;
     close(pair[0]);
     close(pair[1]);
@@ -4712,25 +5585,37 @@ long hook_socketpair(int domain, int type, int protocol, int *sv) {
 /* IPPROTO_IP: numeros Linux -> Darwin */
 static int map_ip_opt(int opt) {
   switch (opt) {
-  case 1: return 3;   /* IP_TOS */
-  case 2: return 4;   /* IP_TTL */
-  case 4: return 1;   /* IP_OPTIONS */
-  case 12: return 24; /* IP_RECVTTL */
-  case 32: return 9;  /* IP_MULTICAST_IF */
-  case 33: return 10; /* IP_MULTICAST_TTL */
-  case 34: return 11; /* IP_MULTICAST_LOOP */
-  case 35: return 12; /* IP_ADD_MEMBERSHIP */
-  case 36: return 13; /* IP_DROP_MEMBERSHIP */
-  default: return -1;
+  case 1:
+    return 3; /* IP_TOS */
+  case 2:
+    return 4; /* IP_TTL */
+  case 4:
+    return 1; /* IP_OPTIONS */
+  case 12:
+    return 24; /* IP_RECVTTL */
+  case 32:
+    return 9; /* IP_MULTICAST_IF */
+  case 33:
+    return 10; /* IP_MULTICAST_TTL */
+  case 34:
+    return 11; /* IP_MULTICAST_LOOP */
+  case 35:
+    return 12; /* IP_ADD_MEMBERSHIP */
+  case 36:
+    return 13; /* IP_DROP_MEMBERSHIP */
+  default:
+    return -1;
   }
 }
 
 long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
-  if (level == 1) level = SOL_SOCKET;
+  if (level == 1)
+    level = SOL_SOCKET;
   /* SO_BINDTODEVICE (Linux 25): traduz para IP_BOUND_IF/IPV6_BOUND_IF. */
   if (level == SOL_SOCKET && opt == 25) {
     char name[IFNAMSIZ] = {0};
-    if (!val || len <= 0) return fail(14);
+    if (!val || len <= 0)
+      return fail(14);
     size_t n = (size_t)len < sizeof(name) ? (size_t)len : sizeof(name) - 1;
     memcpy(name, val, n);
     name[n] = 0;
@@ -4740,83 +5625,124 @@ long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
       setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &zero, sizeof(zero));
       return 0;
     }
-    if (!strcmp(name, "lo")) snprintf(name, sizeof(name), "lo0");
-    if (!lfs_iface_allowed(name)) return fail(1); /* EPERM */
+    if (!strcmp(name, "lo"))
+      snprintf(name, sizeof(name), "lo0");
+    if (!lfs_iface_allowed(name))
+      return fail(1); /* EPERM */
     unsigned idx = if_nametoindex(name);
-    if (!idx) return fail(19); /* ENODEV */
+    if (!idx)
+      return fail(19); /* ENODEV */
     int ok = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx)) == 0;
     int ok6 = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof(idx)) == 0;
     return ok || ok6 ? 0 : RET(-1);
   }
   if (level == 0) {
     int m = map_ip_opt(opt);
-    if (opt == 8) return 0; /* IP_PKTINFO: inexistente no Darwin */
-    if (m > 0) opt = m;
+    if (opt == 8)
+      return 0; /* IP_PKTINFO: inexistente no Darwin */
+    if (m > 0)
+      opt = m;
   }
   if (level == SOL_SOCKET) {
     switch (opt) {
-    case 1: opt = SO_DEBUG; break;
-    case 2: opt = SO_REUSEADDR; break;
-    case 5: opt = SO_DONTROUTE; break;
-    case 6: opt = SO_BROADCAST; break;
-    case 9: opt = SO_KEEPALIVE; break;
-    case 10: opt = SO_OOBINLINE; break;
-    case 13: opt = SO_LINGER; break;
-    case 15: opt = SO_REUSEPORT; break;
-    case 18: opt = SO_RCVLOWAT; break;
-    case 19: opt = SO_SNDLOWAT; break;
-    case 20: opt = SO_RCVTIMEO; break;
-    case 21: opt = SO_SNDTIMEO; break;
-    case 29: opt = SO_TIMESTAMP; break;
-    case 7: case 32: opt = SO_SNDBUF; break;
-    case 8: case 33: opt = SO_RCVBUF; break;
+    case 1:
+      opt = SO_DEBUG;
+      break;
+    case 2:
+      opt = SO_REUSEADDR;
+      break;
+    case 5:
+      opt = SO_DONTROUTE;
+      break;
+    case 6:
+      opt = SO_BROADCAST;
+      break;
+    case 9:
+      opt = SO_KEEPALIVE;
+      break;
+    case 10:
+      opt = SO_OOBINLINE;
+      break;
+    case 13:
+      opt = SO_LINGER;
+      break;
+    case 15:
+      opt = SO_REUSEPORT;
+      break;
+    case 18:
+      opt = SO_RCVLOWAT;
+      break;
+    case 19:
+      opt = SO_SNDLOWAT;
+      break;
+    case 20:
+      opt = SO_RCVTIMEO;
+      break;
+    case 21:
+      opt = SO_SNDTIMEO;
+      break;
+    case 29:
+      opt = SO_TIMESTAMP;
+      break;
+    case 7:
+    case 32:
+      opt = SO_SNDBUF;
+      break;
+    case 8:
+    case 33:
+      opt = SO_RCVBUF;
+      break;
     }
     /* Timeouts de socket seguem o pedido do convidado: o layout de
      * struct timeval e o mesmo no Linux e no Darwin (64-bit). */
   }
   if (level == 41) { /* IPPROTO_IPV6 */
-    if (opt == 26) opt = 27;      /* IPV6_V6ONLY */
-    else if (opt == 67) opt = 36; /* IPV6_TCLASS */
+    if (opt == 26)
+      opt = 27; /* IPV6_V6ONLY */
+    else if (opt == 67)
+      opt = 36; /* IPV6_TCLASS */
   }
   if (elf_debug()) {
     int iv = 0;
-    if (val && len >= 4 && len <= 8) memcpy(&iv, val, 4);
-    fprintf(stderr, "[SETSOCKOPT] fd=%ld lvl=%d opt=%d len=%ld v=%d\n", fd,
-            level, opt, len, iv);
+    if (val && len >= 4 && len <= 8)
+      memcpy(&iv, val, 4);
+    fprintf(stderr, "[SETSOCKOPT] fd=%ld lvl=%d opt=%d len=%ld v=%d\n", fd, level, opt, len, iv);
   }
   long r = RET(setsockopt(fd, level, opt, val, (socklen_t)len));
   if (r < 0 && elf_debug())
-    fprintf(stderr,
-            "[DBG] setsockopt fd=%ld lvl=%d opt=%d len=%ld -> %ld errno=%d\n",
-            fd, level, opt, len, r, errno);
+    fprintf(stderr, "[DBG] setsockopt fd=%ld lvl=%d opt=%d len=%ld -> %ld errno=%d\n", fd, level,
+            opt, len, r, errno);
   /* Options without a Darwin equivalent are advisory: the guest does not
    * require them to succeed (sshd, curl and friends continue anyway). */
-  if (r < 0 && (level == 0 || level == SOL_SOCKET || level == 41)) return 0;
+  if (r < 0 && (level == 0 || level == SOL_SOCKET || level == 41))
+    return 0;
   return r;
 }
 long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
-  if (level == 1) level = SOL_SOCKET;
+  if (level == 1)
+    level = SOL_SOCKET;
   if (level == SOL_SOCKET && (opt == 38 || opt == 39)) {
     /* SO_PROTOCOL (38) / SO_DOMAIN (39): nao existem no Darwin. */
-    if (!val || !lenp) return fail(14);
+    if (!val || !lenp)
+      return fail(14);
     int v = 0;
     if (opt == 39) {
       struct sockaddr_storage ss;
       socklen_t sl = sizeof(ss);
-      if (getsockname(fd, (struct sockaddr *)&ss, &sl) < 0) return RET(-1);
+      if (getsockname(fd, (struct sockaddr *)&ss, &sl) < 0)
+        return RET(-1);
       v = ss.ss_family;
-      if (v == AF_INET6) v = 10; /* numeracao Linux */
+      if (v == AF_INET6)
+        v = 10; /* numeracao Linux */
     } else {
       int t = 0;
       socklen_t tl = sizeof(t);
       struct sockaddr_storage ss;
       socklen_t sl = sizeof(ss);
       int dom = getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 ? ss.ss_family : 0;
-      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &tl) < 0) return RET(-1);
-      v = dom == AF_UNIX ? 0
-          : t == SOCK_STREAM ? 6
-          : t == SOCK_DGRAM  ? 17
-                             : 0;
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &tl) < 0)
+        return RET(-1);
+      v = dom == AF_UNIX ? 0 : t == SOCK_STREAM ? 6 : t == SOCK_DGRAM ? 17 : 0;
     }
     memcpy(val, &v, 4);
     *(socklen_t *)lenp = 4;
@@ -4826,7 +5752,8 @@ long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
     /* O Darwin devolve as credenciais do processo host em
      * SOL_LOCAL/LOCAL_PEERCRED. O convidado espera struct ucred
      * {pid,uid,gid} e, dentro do chroot, ve os ids virtuais. */
-    if (!val || !lenp) return fail(14);
+    if (!val || !lenp)
+      return fail(14);
     struct xucred xu;
     socklen_t xl = sizeof(xu);
     struct {
@@ -4842,56 +5769,90 @@ long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pl) == 0)
       uc.pid = pid;
     if (g_chroot_dir && *g_chroot_dir) {
-      if (uc.uid == (unsigned int)getuid()) uc.uid = 0;
-      if (uc.gid == (unsigned int)getgid()) uc.gid = 0;
+      if (uc.uid == (unsigned int)getuid())
+        uc.uid = 0;
+      if (uc.gid == (unsigned int)getgid())
+        uc.gid = 0;
       if (eom_hard_mode() == EOM_HARD_MACOS) {
-        if (eom_hard_owner_uid() >= 0 &&
-            uc.uid == (unsigned int)eom_hard_owner_uid())
+        if (eom_hard_owner_uid() >= 0 && uc.uid == (unsigned int)eom_hard_owner_uid())
           uc.uid = 0;
-        if (eom_hard_owner_gid() >= 0 &&
-            uc.gid == (unsigned int)eom_hard_owner_gid())
+        if (eom_hard_owner_gid() >= 0 && uc.gid == (unsigned int)eom_hard_owner_gid())
           uc.gid = 0;
       }
     }
     socklen_t want = sizeof(uc);
-    if (*(socklen_t *)lenp < want) want = *(socklen_t *)lenp;
+    if (*(socklen_t *)lenp < want)
+      want = *(socklen_t *)lenp;
     memcpy(val, &uc, want);
     *(socklen_t *)lenp = sizeof(uc);
     return 0;
   }
   if (level == SOL_SOCKET && opt == 25) { /* SO_BINDTODEVICE */
-    if (!val || !lenp) return fail(14);
+    if (!val || !lenp)
+      return fail(14);
     const char *name = lfs_net_count() == 1 ? lfs_net_iface(0) : "";
     size_t n = strlen(name) + 1;
-    if (n > *(socklen_t *)lenp) n = *(socklen_t *)lenp;
+    if (n > *(socklen_t *)lenp)
+      n = *(socklen_t *)lenp;
     memcpy(val, name, n);
     *(socklen_t *)lenp = (socklen_t)n;
     return 0;
   }
   if (level == 0) {
     int m = map_ip_opt(opt);
-    if (m > 0) opt = m;
+    if (m > 0)
+      opt = m;
   }
   if (level == SOL_SOCKET) {
     switch (opt) {
-    case 3: opt = SO_TYPE; break;
-    case 4: opt = SO_ERROR; break;
-    case 2: opt = SO_REUSEADDR; break;
-    case 9: opt = SO_KEEPALIVE; break;
-    case 6: opt = SO_BROADCAST; break;
-    case 13: opt = SO_LINGER; break;
-    case 15: opt = SO_REUSEPORT; break;
-    case 18: opt = SO_RCVLOWAT; break;
-    case 19: opt = SO_SNDLOWAT; break;
-    case 20: opt = SO_RCVTIMEO; break;
-    case 21: opt = SO_SNDTIMEO; break;
-    case 7: case 32: opt = SO_SNDBUF; break;
-    case 8: case 33: opt = SO_RCVBUF; break;
+    case 3:
+      opt = SO_TYPE;
+      break;
+    case 4:
+      opt = SO_ERROR;
+      break;
+    case 2:
+      opt = SO_REUSEADDR;
+      break;
+    case 9:
+      opt = SO_KEEPALIVE;
+      break;
+    case 6:
+      opt = SO_BROADCAST;
+      break;
+    case 13:
+      opt = SO_LINGER;
+      break;
+    case 15:
+      opt = SO_REUSEPORT;
+      break;
+    case 18:
+      opt = SO_RCVLOWAT;
+      break;
+    case 19:
+      opt = SO_SNDLOWAT;
+      break;
+    case 20:
+      opt = SO_RCVTIMEO;
+      break;
+    case 21:
+      opt = SO_SNDTIMEO;
+      break;
+    case 7:
+    case 32:
+      opt = SO_SNDBUF;
+      break;
+    case 8:
+    case 33:
+      opt = SO_RCVBUF;
+      break;
     }
   }
   if (level == 41) {
-    if (opt == 26) opt = 27;
-    else if (opt == 67) opt = 36;
+    if (opt == 26)
+      opt = 27;
+    else if (opt == 67)
+      opt = 36;
   }
   return RET(getsockopt(fd, level, opt, val, (socklen_t *)lenp));
 }
@@ -4927,8 +5888,10 @@ long hook_sendfile(int out_fd, int in_fd, long *offset, size_t count) {
   off_t o = offset ? (off_t)*offset : 0;
   off_t sent = 0;
   int r = sendfile(out_fd, in_fd, o, &sent, NULL, 0);
-  if (r == -1) return RET(r);
-  if (offset) *offset = sent;
+  if (r == -1)
+    return RET(r);
+  if (offset)
+    *offset = sent;
   (void)count;
   return (long)sent;
 }
@@ -4943,9 +5906,7 @@ long hook_times(void *buf) { /* Linux struct tms is 4x long -- same as macOS */
  * ============================================================ */
 /* /dev/full emulado: le como /dev/zero, escritas falham com ENOSPC. */
 static unsigned char g_eom_full_fds[1024];
-static int eom_is_full_fd(int fd) {
-  return fd >= 0 && fd < 1024 && g_eom_full_fds[fd];
-}
+static int eom_is_full_fd(int fd) { return fd >= 0 && fd < 1024 && g_eom_full_fds[fd]; }
 
 /* O macOS expoe os slaves de pty como /dev/ttysNNN, mas o userland Linux
  * espera /dev/pts/N. O TIOCGPTN preenche esta tabela para que o
@@ -4957,7 +5918,8 @@ static struct {
 } g_eom_ptys[EOM_PTY_SLOTS];
 static void eom_pty_register(unsigned int n, const char *path) {
   for (int i = 0; i < EOM_PTY_SLOTS; i++) {
-    if (g_eom_ptys[i].path[0] && g_eom_ptys[i].n != n) continue;
+    if (g_eom_ptys[i].path[0] && g_eom_ptys[i].n != n)
+      continue;
     g_eom_ptys[i].n = n;
     snprintf(g_eom_ptys[i].path, sizeof(g_eom_ptys[i].path), "%s", path);
     return;
@@ -4990,8 +5952,7 @@ static int eom_pty_fd_number(int fd, unsigned int *out) {
   char name[128] = {0};
   struct stat st;
   unsigned int n;
-  if (ioctl(fd, TIOCPTYGNAME, name) == 0 &&
-      sscanf(name, "/dev/ttys%u", &n) == 1) {
+  if (ioctl(fd, TIOCPTYGNAME, name) == 0 && sscanf(name, "/dev/ttys%u", &n) == 1) {
     eom_pty_register(n, name);
     *out = n;
     return 0;
@@ -5010,8 +5971,10 @@ static int eom_pty_fd_number(int fd, unsigned int *out) {
 static const char *eom_pty_slave_path(const char *path) {
   unsigned int n;
   char tail;
-  if (!path || strncmp(path, "/dev/pts/", 9)) return NULL;
-  if (sscanf(path + 9, "%u%c", &n, &tail) != 1) return NULL;
+  if (!path || strncmp(path, "/dev/pts/", 9))
+    return NULL;
+  if (sscanf(path + 9, "%u%c", &n, &tail) != 1)
+    return NULL;
   return eom_pty_lookup(n);
 }
 
@@ -5031,9 +5994,9 @@ static int eom_open_virtual_etc(const char *path, int flags) {
     struct passwd *pw;
     setpwent();
     while ((pw = getpwent()) != NULL)
-      fprintf(tf, "%s:x:%d:%d:%s:%s:%s\n", pw->pw_name, (int)pw->pw_uid,
-              (int)pw->pw_gid, pw->pw_gecos ? pw->pw_gecos : "",
-              pw->pw_dir ? pw->pw_dir : "/", pw->pw_shell ? pw->pw_shell : "");
+      fprintf(tf, "%s:x:%d:%d:%s:%s:%s\n", pw->pw_name, (int)pw->pw_uid, (int)pw->pw_gid,
+              pw->pw_gecos ? pw->pw_gecos : "", pw->pw_dir ? pw->pw_dir : "/",
+              pw->pw_shell ? pw->pw_shell : "");
     endpwent();
   } else {
     struct group *gr;
@@ -5065,7 +6028,8 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
     return RET(open("/dev/tty", linux_to_mac_open_flags(flags), mode));
   if (path && !strncmp(path, "/dev/pts/", 9)) {
     const char *slave = eom_pty_slave_path(path);
-    if (!slave) return fail(2); /* ENOENT */
+    if (!slave)
+      return fail(2); /* ENOENT */
     return RET(open(slave, linux_to_mac_open_flags(flags), mode));
   }
   /* Extracted root filesystems may contain regular placeholders. Never
@@ -5084,10 +6048,10 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
     int mflags = linux_to_mac_open_flags(flags) & ~(O_WRONLY | O_RDWR);
     return RET(open("/dev/urandom", mflags, mode));
   }
-  if (path && (dirfd == -100 || path[0] == '/') &&
-      !(g_chroot_dir && g_chroot_dir[0])) {
+  if (path && (dirfd == -100 || path[0] == '/') && !(g_chroot_dir && g_chroot_dir[0])) {
     int vfd = eom_open_virtual_etc(path, flags);
-    if (vfd >= 0) return vfd;
+    if (vfd >= 0)
+      return vfd;
   }
   if (path && !strcmp(path, "/dev/full")) {
     int fd = open("/dev/zero", linux_to_mac_open_flags(flags) & 0x3);
@@ -5101,13 +6065,19 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
    * conjunto de arquivos. */
   char mapped[EOM_PATH_CAP];
   char proc_relative_path[EOM_PATH_CAP] = {0};
-  if (!path) return fail(14);
-  int was_proc = path && (strcmp(path, "/proc") == 0 ||
-                          strncmp(path, "/proc/", 6) == 0);
+  if (!path)
+    return fail(14);
+  int was_proc = path && (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0);
+  if (was_proc && g_chroot_dir && *g_chroot_dir && isdigit((unsigned char)path[6])) {
+    char *end = NULL;
+    long proc_pid = strtol(path + 6, &end, 10);
+    if (proc_pid > 0 && (*end == 0 || *end == '/') && proc_pid != 1 &&
+        !eom_guest_pid_visible((pid_t)proc_pid))
+      return fail(2); /* ENOENT: do not fall through to a host /proc entry */
+  }
   if (was_proc && (flags & 0x3) == 0) /* O_RDONLY: renova conteudo real */
     proc_refresh(path);
-  else if (path && path[0] != '/' && (g_proc_root[0] || g_sys_root[0]) &&
-           (flags & 0x3) == 0) {
+  else if (path && path[0] != '/' && (g_proc_root[0] || g_sys_root[0]) && (flags & 0x3) == 0) {
     /* relativo a um diretorio /proc (dirfd ou chdir previo do convidado) */
     char hostdir[1024];
     const char *hd = NULL;
@@ -5130,17 +6100,16 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
           snprintf(guest, sizeof(guest), "/proc%s", hd + rootlen);
         else
           snprintf(guest, sizeof(guest), "/proc%s/%s", hd + rootlen, path);
-        if (!strncmp(guest, "/proc/sys/", 10) &&
-            !strchr(guest + 10, '/') && strchr(guest + 10, '.')) {
+        if (!strncmp(guest, "/proc/sys/", 10) && !strchr(guest + 10, '/') &&
+            strchr(guest + 10, '.')) {
           for (char *q = guest + 10; *q; q++)
-            if (*q == '.') *q = '/';
+            if (*q == '.')
+              *q = '/';
         }
         if (elf_debug())
-          fprintf(stderr, "[PROC] relative open hd=%s root=%s guest=%s\n",
-                  hd, root, guest);
+          fprintf(stderr, "[PROC] relative open hd=%s root=%s guest=%s\n", hd, root, guest);
         proc_refresh(guest);
-        snprintf(proc_relative_path, sizeof(proc_relative_path), "%s%s",
-                 g_proc_root, guest + 5);
+        snprintf(proc_relative_path, sizeof(proc_relative_path), "%s%s", g_proc_root, guest + 5);
       } else if (g_sys_root[0] && realpath(g_sys_root, root_real) &&
                  !strncmp(hd, root_real, strlen(root_real))) {
         /* relativo a um diretorio /sys: reconstroi o caminho do convidado */
@@ -5150,22 +6119,20 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
           snprintf(guest, sizeof(guest), "/sys%s", hd + rl);
         else
           snprintf(guest, sizeof(guest), "/sys%s/%s", hd + rl, path);
-        snprintf(proc_relative_path, sizeof(proc_relative_path), "%s%s",
-                 g_sys_root, guest + 4);
+        snprintf(proc_relative_path, sizeof(proc_relative_path), "%s%s", g_sys_root, guest + 4);
       } else if (elf_debug()) {
-        fprintf(stderr, "[PROC] relative open outside proc hd=%s root=%s\n",
-                hd, root);
+        fprintf(stderr, "[PROC] relative open outside proc hd=%s root=%s\n", hd, root);
       }
     }
   }
   /* Virtual files see the original guest name. /sys vem da arvore real
    * materializada: fds virtuais nao suportam dup/fcntl que ferramentas
    * como lsblk usam ao abrir diretorios. */
-  int is_sys = path[0] == '/' && !strncmp(path, "/sys", 4) &&
-               (path[4] == 0 || path[4] == '/');
+  int is_sys = path[0] == '/' && !strncmp(path, "/sys", 4) && (path[4] == 0 || path[4] == '/');
   if (!was_proc && !proc_relative_path[0] && !is_sys) {
     int vfd = lfs_open(path, flags);
-    if (vfd >= 0) return vfd;
+    if (vfd >= 0)
+      return vfd;
   }
   if (proc_relative_path[0]) {
     int mflags = linux_to_mac_open_flags(flags);
@@ -5174,36 +6141,38 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
   const char *original = path;
   /* /proc/self/exe e um "magic link" no Linux: abrir com O_NOFOLLOW
    * funciona la; como aqui e um symlink normal, removemos o bit. */
-  if (was_proc) flags &= ~LINUX_O_NOFOLLOW;
+  if (was_proc)
+    flags &= ~LINUX_O_NOFOLLOW;
   /* /proc/self/exe (magic link): abre o ELF real no host. */
   if (was_proc && g_guest_elf &&
       (!strcmp(original, "/proc/self/exe") || !strcmp(original, "/proc/thread-self/exe") ||
-       (!strncmp(original, "/proc/", 6) && original[6] >= '0' &&
-        original[6] <= '9' && strstr(original, "/exe") &&
-        strstr(original, "/exe")[4] == 0))) {
+       (!strncmp(original, "/proc/", 6) && original[6] >= '0' && original[6] <= '9' &&
+        strstr(original, "/exe") && strstr(original, "/exe")[4] == 0))) {
     char hostelf[EOM_PATH_CAP];
     const char *hp = map_guest_path(g_guest_elf, hostelf, sizeof(hostelf));
-    if (!hp) return RET(-1);
+    if (!hp)
+      return RET(-1);
     int mfl = linux_to_mac_open_flags(flags & ~LINUX_O_NOFOLLOW);
     return RET(openat(AT_FDCWD, hp, mfl, (mode_t)mode));
   }
   path = map_guest_path_at(dirfd, original, !(flags & LINUX_O_NOFOLLOW), mapped, sizeof(mapped));
-  if (!path) return RET(-1);
+  if (!path)
+    return RET(-1);
   /* Um symlink do rootfs pode terminar em /proc (ex.: /etc/mtab ->
    * ../proc/self/mounts): o open original nao parecia /proc, mas o alvo
    * materializado precisa ser regenerado antes de abrir. */
   if (g_proc_root[0] && !strncmp(path, g_proc_root, strlen(g_proc_root))) {
     char guest_proc[EOM_PATH_CAP];
-    if (!eom_path_reverse(g_chroot_dir, g_proc_root, path, guest_proc,
-                          sizeof(guest_proc)))
+    if (!eom_path_reverse(g_chroot_dir, g_proc_root, path, guest_proc, sizeof(guest_proc)))
       proc_refresh(guest_proc);
   }
   int mflags = linux_to_mac_open_flags(flags);
   long r = RET(openat(mac_dirfd(dirfd), path, mflags, (mode_t)mode));
-  if (r >= 0) inotify_note_open((int)r, path, (flags & 3) != 0);
+  if (r >= 0)
+    inotify_note_open((int)r, path, (flags & 3) != 0);
   if (elf_debug())
-    fprintf(stderr, "[DBG] openat(dir=%d,'%s',flags=%x->%x) -> %ld\n", dirfd,
-            path, flags, mflags, r);
+    fprintf(stderr, "[DBG] openat(dir=%d,'%s',flags=%x->%x) -> %ld\n", dirfd, path, flags, mflags,
+            r);
   return r;
 }
 long hook_openat(int dirfd, const char *path, int flags, int mode) {
@@ -5244,15 +6213,13 @@ static void ns_timespec(uint64_t ns, struct timespec *ts) {
   ts->tv_sec = (time_t)(ns / 1000000000ull);
   ts->tv_nsec = (long)(ns % 1000000000ull);
 }
-static int timerfd_entry(int fd) {
-  return fd >= 0 && fd < EOM_TIMERFD_MAX && g_timerfd_valid[fd];
-}
+static int timerfd_entry(int fd) { return fd >= 0 && fd < EOM_TIMERFD_MAX && g_timerfd_valid[fd]; }
 long hook_timerfd_create(int clockid, int flags) {
-  if (!(clockid == 0 || clockid == 1 || clockid == 7 || clockid == 8 ||
-        clockid == 9))
+  if (!(clockid == 0 || clockid == 1 || clockid == 7 || clockid == 8 || clockid == 9))
     return fail(22);
   int kq = kqueue();
-  if (kq < 0) return RET(-1);
+  if (kq < 0)
+    return RET(-1);
   if (kq >= EOM_TIMERFD_MAX) {
     close(kq);
     return fail(24);
@@ -5269,10 +6236,11 @@ long hook_timerfd_create(int clockid, int flags) {
     fcntl(kq, F_SETFD, FD_CLOEXEC);
   return kq;
 }
-long hook_timerfd_settime(int fd, int flags, const void *new_value,
-                          void *old_value) {
-  if (!timerfd_entry(fd)) return fail(9);
-  if (!new_value) return fail(14);
+long hook_timerfd_settime(int fd, int flags, const void *new_value, void *old_value) {
+  if (!timerfd_entry(fd))
+    return fail(9);
+  if (!new_value)
+    return fail(14);
   /* struct itimerspec: it_interval, depois it_value. */
   const struct timespec *nv = (const struct timespec *)new_value;
   uint64_t int_ns = timespec_ns(&nv[0]);
@@ -5294,9 +6262,10 @@ long hook_timerfd_settime(int fd, int flags, const void *new_value,
     t->value_ns = t->interval_ns = 0;
   } else {
     uint64_t target = (flags & 1) ? val_ns : now + val_ns; /* ABSTIME */
-    if (target < now) target = now;
-    EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
-           NOTE_NSECONDS, (intptr_t)(target - now), 0);
+    if (target < now)
+      target = now;
+    EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_NSECONDS,
+           (intptr_t)(target - now), 0);
     if (kevent(t->kq, &ev, 1, NULL, 0, NULL) < 0)
       rc = -to_linux_errno(errno);
     else {
@@ -5310,8 +6279,10 @@ long hook_timerfd_settime(int fd, int flags, const void *new_value,
   return rc;
 }
 long hook_timerfd_gettime(int fd, void *value) {
-  if (!timerfd_entry(fd)) return fail(9);
-  if (!value) return fail(14);
+  if (!timerfd_entry(fd))
+    return fail(9);
+  if (!value)
+    return fail(14);
   struct timespec *ov = value;
   pthread_mutex_lock(&g_timerfd_lock);
   eom_timerfd_t *t = &g_timerfds[fd];
@@ -5322,7 +6293,8 @@ long hook_timerfd_gettime(int fd, void *value) {
   return 0;
 }
 static long timerfd_read(int fd, void *buf, size_t n) {
-  if (n < 8) return fail(22);
+  if (n < 8)
+    return fail(22);
   pthread_mutex_lock(&g_timerfd_lock);
   if (!g_timerfd_valid[fd]) {
     pthread_mutex_unlock(&g_timerfd_lock);
@@ -5334,7 +6306,8 @@ static long timerfd_read(int fd, void *buf, size_t n) {
   struct kevent ev;
   struct timespec zero = {0, 0};
   int r = kevent(kq, NULL, 0, &ev, 1, nonblock ? &zero : NULL);
-  if (r < 0) return RET(-1);
+  if (r < 0)
+    return RET(-1);
   if (r == 0) {
     errno = EAGAIN;
     return RET(-1);
@@ -5347,8 +6320,8 @@ static long timerfd_read(int fd, void *buf, size_t n) {
     t->next_ns += t->interval_ns;
     uint64_t wait = t->next_ns > now ? t->next_ns - now : 0;
     struct kevent nev;
-    EV_SET(&nev, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
-           NOTE_NSECONDS, (intptr_t)wait, 0);
+    EV_SET(&nev, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_NSECONDS, (intptr_t)wait,
+           0);
     kevent(t->kq, &nev, 1, NULL, 0, NULL);
   } else if (t->armed) {
     t->armed = 0;
@@ -5358,15 +6331,16 @@ static long timerfd_read(int fd, void *buf, size_t n) {
   return 8;
 }
 static void timerfd_close(int fd) {
-  if (fd < 0 || fd >= EOM_TIMERFD_MAX) return;
+  if (fd < 0 || fd >= EOM_TIMERFD_MAX)
+    return;
   pthread_mutex_lock(&g_timerfd_lock);
   g_timerfd_valid[fd] = 0;
   pthread_mutex_unlock(&g_timerfd_lock);
 }
 /* dup: os dois fds apontam para o mesmo kqueue; a tabela acompanha. */
 static long timerfd_duplicate(int src, long dst) {
-  if (src < 0 || src >= EOM_TIMERFD_MAX || !g_timerfd_valid[src] ||
-      dst < 0 || dst >= EOM_TIMERFD_MAX)
+  if (src < 0 || src >= EOM_TIMERFD_MAX || !g_timerfd_valid[src] || dst < 0 ||
+      dst >= EOM_TIMERFD_MAX)
     return dst;
   pthread_mutex_lock(&g_timerfd_lock);
   g_timerfds[dst] = g_timerfds[src];
@@ -5429,8 +6403,8 @@ static eom_iwatch_t *inotify_watch_by_wd(eom_inotify_t *c, int wd) {
       return &c->w[i];
   return NULL;
 }
-static void inotify_queue(eom_inotify_t *c, int wd, uint32_t mask,
-                          uint32_t cookie, const char *name) {
+static void inotify_queue(eom_inotify_t *c, int wd, uint32_t mask, uint32_t cookie,
+                          const char *name) {
   uint32_t nlen = name ? (uint32_t)strlen(name) + 1 : 0;
   uint32_t nlen4 = (nlen + 3) & ~3u;
   size_t total = 16 + nlen4;
@@ -5447,7 +6421,8 @@ static void inotify_queue(eom_inotify_t *c, int wd, uint32_t mask,
   c->qlen += 16;
   if (nlen4) {
     memset(c->q + c->qlen, 0, nlen4);
-    if (nlen) memcpy(c->q + c->qlen, name, nlen);
+    if (nlen)
+      memcpy(c->q + c->qlen, name, nlen);
     c->qlen += nlen4;
   }
 }
@@ -5462,28 +6437,44 @@ static void inotify_process(eom_inotify_t *c, struct kevent *evs, int n) {
   for (int i = 0; i < n; i++) {
     int wd = (int)(intptr_t)evs[i].udata;
     eom_iwatch_t *w = inotify_watch_by_wd(c, wd);
-    if (!w) continue;
+    if (!w)
+      continue;
     uint32_t ff = (uint32_t)evs[i].fflags, m = 0;
-    if (ff & NOTE_WRITE)
-      m |= w->isdir ? (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)
-                    : (IN_MODIFY | IN_CLOSE_WRITE);
-    if (ff & NOTE_EXTEND) m |= IN_MODIFY;
-    if (ff & NOTE_ATTRIB) m |= IN_ATTRIB;
-    if (ff & NOTE_LINK) m |= IN_ATTRIB;
-    if (ff & NOTE_RENAME) m |= IN_MOVE_SELF;
-    if (ff & NOTE_REVOKE) m |= IN_UNMOUNT;
+    if (ff & NOTE_WRITE) {
+      if (!w->isdir) {
+        m |= IN_MODIFY | IN_CLOSE_WRITE;
+      } else if (w->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) {
+        /* kqueue reports a directory change without a child name or move
+         * cookie. Report lost detail rather than inventing child events. */
+        inotify_queue(c, -1, IN_Q_OVERFLOW, 0, NULL);
+      }
+    }
+    if (ff & NOTE_EXTEND)
+      m |= IN_MODIFY;
+    if (ff & NOTE_ATTRIB)
+      m |= IN_ATTRIB;
+    if (ff & NOTE_LINK)
+      m |= IN_ATTRIB;
+    if (ff & NOTE_RENAME)
+      m |= IN_MOVE_SELF;
+    if (ff & NOTE_REVOKE)
+      m |= IN_UNMOUNT;
     m &= w->mask;
-    if (ff & NOTE_DELETE) m |= IN_IGNORED;
-    if (m) inotify_queue(c, wd, m, 0, NULL);
+    if (ff & NOTE_DELETE)
+      m |= IN_IGNORED;
+    if (m)
+      inotify_queue(c, wd, m, 0, NULL);
     if ((ff & NOTE_DELETE) || (w->ctl & IN_ONESHOT)) {
-      if (!(m & IN_IGNORED)) inotify_queue(c, wd, IN_IGNORED, 0, NULL);
+      if (!(m & IN_IGNORED))
+        inotify_queue(c, wd, IN_IGNORED, 0, NULL);
       inotify_drop(c, w);
     }
   }
 }
 static long inotify_read(int fd, void *buf, size_t n) {
   eom_inotify_t *c = inotify_get(fd);
-  if (!c) return fail(9);
+  if (!c)
+    return fail(9);
   int nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
   for (;;) {
     pthread_mutex_lock(&g_inotify_lock);
@@ -5493,7 +6484,8 @@ static long inotify_read(int fd, void *buf, size_t n) {
         struct eom_inotify_event ev;
         memcpy(&ev, c->q + off, 16);
         size_t esz = 16 + ev.len;
-        if (off + esz > c->qlen || off + esz > n) break;
+        if (off + esz > c->qlen || off + esz > n)
+          break;
         off += esz;
       }
       if (!off) {
@@ -5510,7 +6502,8 @@ static long inotify_read(int fd, void *buf, size_t n) {
     struct kevent evs[16];
     struct timespec zero = {0, 0};
     int r = kevent(c->kq, NULL, 0, evs, 16, nonblock ? &zero : NULL);
-    if (r < 0) return RET(-1);
+    if (r < 0)
+      return RET(-1);
     if (r == 0) {
       errno = EAGAIN;
       return RET(-1);
@@ -5522,7 +6515,8 @@ static long inotify_read(int fd, void *buf, size_t n) {
 }
 long hook_inotify_init1(int flags) {
   int kq = kqueue();
-  if (kq < 0) return RET(-1);
+  if (kq < 0)
+    return RET(-1);
   if (kq >= EOM_INOTIFY_MAX) {
     close(kq);
     return fail(24);
@@ -5547,16 +6541,22 @@ long hook_inotify_init1(int flags) {
 long hook_inotify_init(void) { return hook_inotify_init1(0); }
 long hook_inotify_add_watch(int fd, const char *path, uint32_t mask) {
   eom_inotify_t *c = inotify_get(fd);
-  if (!c) return fail(9);
-  if (!path) return fail(14);
-  if (!mask) return fail(22);
+  if (!c)
+    return fail(9);
+  if (!path)
+    return fail(14);
+  if (!mask)
+    return fail(22);
   char hp[EOM_PATH_CAP];
   int follow = !(mask & IN_DONT_FOLLOW);
   const char *host = map_guest_path_at(-100, path, follow, hp, sizeof(hp));
-  if (!host) return RET(-1);
+  if (!host)
+    return RET(-1);
   struct stat st;
-  if (stat(host, &st) < 0) return RET(-1);
-  if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return fail(20);
+  if (stat(host, &st) < 0)
+    return RET(-1);
+  if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode))
+    return fail(20);
   pthread_mutex_lock(&g_inotify_lock);
   eom_iwatch_t *w = NULL;
   for (int i = 0; i < c->nw; i++)
@@ -5581,7 +6581,8 @@ long hook_inotify_add_watch(int fd, const char *path, uint32_t mask) {
     return fail(28); /* ENOSPC */
   }
   int ffd = open(host, O_EVTONLY);
-  if (ffd < 0) ffd = open(host, O_RDONLY);
+  if (ffd < 0)
+    ffd = open(host, O_RDONLY);
   if (ffd < 0) {
     pthread_mutex_unlock(&g_inotify_lock);
     return RET(-1);
@@ -5589,7 +6590,8 @@ long hook_inotify_add_watch(int fd, const char *path, uint32_t mask) {
   w = &c->w[c->nw];
   memset(w, 0, sizeof(*w));
   w->wd = c->next_wd++;
-  if (c->next_wd <= 0) c->next_wd = 1;
+  if (c->next_wd <= 0)
+    c->next_wd = 1;
   w->ffd = ffd;
   w->isdir = S_ISDIR(st.st_mode);
   w->mask = mask & IN_ALL_EVENTS;
@@ -5597,8 +6599,8 @@ long hook_inotify_add_watch(int fd, const char *path, uint32_t mask) {
   snprintf(w->host, sizeof(w->host), "%s", host);
   struct kevent ev;
   EV_SET(&ev, ffd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR,
-         NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK |
-             NOTE_RENAME | NOTE_REVOKE,
+         NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME |
+             NOTE_REVOKE,
          0, (void *)(intptr_t)w->wd);
   if (kevent(c->kq, &ev, 1, NULL, 0, NULL) < 0) {
     int e = errno;
@@ -5614,7 +6616,8 @@ long hook_inotify_add_watch(int fd, const char *path, uint32_t mask) {
 }
 long hook_inotify_rm_watch(int fd, int wd) {
   eom_inotify_t *c = inotify_get(fd);
-  if (!c) return fail(9);
+  if (!c)
+    return fail(9);
   pthread_mutex_lock(&g_inotify_lock);
   eom_iwatch_t *w = inotify_watch_by_wd(c, wd);
   if (!w) {
@@ -5632,7 +6635,8 @@ static void inotify_close(int fd) {
   if (c) {
     g_inotify[fd] = NULL;
     if (--c->refs <= 0) {
-      for (int i = 0; i < c->nw; i++) close(c->w[i].ffd);
+      for (int i = 0; i < c->nw; i++)
+        close(c->w[i].ffd);
       free(c);
     }
   }
@@ -5642,15 +6646,19 @@ static void inotify_close(int fd) {
 static int g_ino_fd_wd[1024];
 static unsigned char g_ino_fd_wr[1024];
 static void inotify_note_open(int fd, const char *host, int writable) {
-  if (fd < 0 || fd >= 1024 || !host) return;
+  if (fd < 0 || fd >= 1024 || !host)
+    return;
   pthread_mutex_lock(&g_inotify_lock);
   for (int i = 0; i < EOM_INOTIFY_MAX; i++) {
     eom_inotify_t *c = g_inotify[i];
-    if (!c) continue;
+    if (!c)
+      continue;
     for (int j = 0; j < c->nw; j++) {
       eom_iwatch_t *w = &c->w[j];
-      if (strcmp(w->host, host)) continue;
-      if (w->mask & IN_OPEN) inotify_queue(c, w->wd, IN_OPEN, 0, NULL);
+      if (strcmp(w->host, host))
+        continue;
+      if (w->mask & IN_OPEN)
+        inotify_queue(c, w->wd, IN_OPEN, 0, NULL);
       g_ino_fd_wd[fd] = w->wd;
       g_ino_fd_wr[fd] = (unsigned char)writable;
     }
@@ -5658,37 +6666,46 @@ static void inotify_note_open(int fd, const char *host, int writable) {
   pthread_mutex_unlock(&g_inotify_lock);
 }
 static void inotify_note_access(int fd) {
-  if (fd < 0 || fd >= 1024 || !g_ino_fd_wd[fd]) return;
+  if (fd < 0 || fd >= 1024 || !g_ino_fd_wd[fd])
+    return;
   pthread_mutex_lock(&g_inotify_lock);
   for (int i = 0; i < EOM_INOTIFY_MAX; i++) {
     eom_inotify_t *c = g_inotify[i];
-    if (!c) continue;
+    if (!c)
+      continue;
     eom_iwatch_t *w = inotify_watch_by_wd(c, g_ino_fd_wd[fd]);
-    if (!w) continue;
-    if (w->mask & IN_ACCESS) inotify_queue(c, w->wd, IN_ACCESS, 0, NULL);
+    if (!w)
+      continue;
+    if (w->mask & IN_ACCESS)
+      inotify_queue(c, w->wd, IN_ACCESS, 0, NULL);
     break;
   }
   pthread_mutex_unlock(&g_inotify_lock);
 }
 static void inotify_note_close(int fd) {
-  if (fd < 0 || fd >= 1024 || !g_ino_fd_wd[fd]) return;
+  if (fd < 0 || fd >= 1024 || !g_ino_fd_wd[fd])
+    return;
   int wd = g_ino_fd_wd[fd], wr = g_ino_fd_wr[fd];
   g_ino_fd_wd[fd] = 0;
   g_ino_fd_wr[fd] = 0;
   pthread_mutex_lock(&g_inotify_lock);
   for (int i = 0; i < EOM_INOTIFY_MAX; i++) {
     eom_inotify_t *c = g_inotify[i];
-    if (!c) continue;
+    if (!c)
+      continue;
     eom_iwatch_t *w = inotify_watch_by_wd(c, wd);
-    if (!w) continue;
+    if (!w)
+      continue;
     uint32_t ev = wr ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE;
-    if (w->mask & ev) inotify_queue(c, wd, ev, 0, NULL);
+    if (w->mask & ev)
+      inotify_queue(c, wd, ev, 0, NULL);
     break;
   }
   pthread_mutex_unlock(&g_inotify_lock);
 }
 static long inotify_duplicate(int src, long dst) {
-  if (dst < 0 || dst >= EOM_INOTIFY_MAX || dst == src) return dst;
+  if (dst < 0 || dst >= EOM_INOTIFY_MAX || dst == src)
+    return dst;
   pthread_mutex_lock(&g_inotify_lock);
   eom_inotify_t *c = inotify_get(src);
   if (c) {
@@ -5713,7 +6730,8 @@ static pthread_mutex_t g_peek_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* -2 = sem buffer de devolucao; senao devolve o que copiou. */
 static ssize_t peek_take(int fd, void *buf, size_t n) {
-  if (fd < 0 || fd >= EOM_PEEK_MAX) return -2;
+  if (fd < 0 || fd >= EOM_PEEK_MAX)
+    return -2;
   pthread_mutex_lock(&g_peek_lock);
   eom_peek_t *p = &g_peek[fd];
   if (!p->buf) {
@@ -5722,7 +6740,8 @@ static ssize_t peek_take(int fd, void *buf, size_t n) {
   }
   size_t avail = p->len - p->off;
   size_t c = n < avail ? n : avail;
-  if (buf && c) memcpy(buf, p->buf + p->off, c);
+  if (buf && c)
+    memcpy(buf, p->buf + p->off, c);
   p->off += c;
   if (p->off == p->len) {
     free(p->buf);
@@ -5732,7 +6751,8 @@ static ssize_t peek_take(int fd, void *buf, size_t n) {
   return (ssize_t)c;
 }
 static void peek_close(int fd) {
-  if (fd < 0 || fd >= EOM_PEEK_MAX) return;
+  if (fd < 0 || fd >= EOM_PEEK_MAX)
+    return;
   pthread_mutex_lock(&g_peek_lock);
   free(g_peek[fd].buf);
   memset(&g_peek[fd], 0, sizeof(g_peek[fd]));
@@ -5740,22 +6760,29 @@ static void peek_close(int fd) {
 }
 static ssize_t write_nonblock(int fd, const void *b, size_t n) {
   int fl = fcntl(fd, F_GETFL);
-  if (fl < 0) return -1;
+  if (fl < 0)
+    return -1;
   int nb = fl & O_NONBLOCK;
-  if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  if (!nb)
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
   ssize_t w = write(fd, b, n);
   int e = errno;
-  if (!nb) fcntl(fd, F_SETFL, fl);
+  if (!nb)
+    fcntl(fd, F_SETFL, fl);
   errno = e;
   return w;
 }
 long hook_tee(int fd_in, int fd_out, size_t len, unsigned flags) {
   (void)flags;
   struct stat si, so;
-  if (fstat(fd_in, &si) < 0 || fstat(fd_out, &so) < 0) return RET(-1);
-  if (!S_ISFIFO(si.st_mode) || !S_ISFIFO(so.st_mode)) return fail(22);
-  if (!len) return 0;
-  if (len > (1u << 20)) len = 1u << 20;
+  if (fstat(fd_in, &si) < 0 || fstat(fd_out, &so) < 0)
+    return RET(-1);
+  if (!S_ISFIFO(si.st_mode) || !S_ISFIFO(so.st_mode))
+    return fail(22);
+  if (!len)
+    return 0;
+  if (len > (1u << 20))
+    len = 1u << 20;
   pthread_mutex_lock(&g_peek_lock);
   eom_peek_t *p = &g_peek[fd_in];
   long ret;
@@ -5777,7 +6804,8 @@ long hook_tee(int fd_in, int fd_out, size_t len, unsigned flags) {
       return r == 0 ? 0 : RET(-1);
     }
     ssize_t w = write_nonblock(fd_out, tmp, (size_t)r);
-    if (w < 0) w = 0;
+    if (w < 0)
+      w = 0;
     p->buf = tmp;
     p->len = (size_t)r;
     p->off = 0;
@@ -5826,25 +6854,30 @@ static long perf_read(int fd, void *buf, size_t n) {
   uint64_t v = p->enabled ? perf_value(p) : 0;
   uint64_t te = 0, tr = 0;
   size_t k = 0;
-  if (k + 8 <= n) memcpy((char *)buf + k, &v, 8);
+  if (k + 8 <= n)
+    memcpy((char *)buf + k, &v, 8);
   k += 8;
   if (p->read_format & 1) { /* TOTAL_TIME_ENABLED */
-    if (k + 8 <= n) memcpy((char *)buf + k, &te, 8);
+    if (k + 8 <= n)
+      memcpy((char *)buf + k, &te, 8);
     k += 8;
   }
   if (p->read_format & 2) { /* TOTAL_TIME_RUNNING */
-    if (k + 8 <= n) memcpy((char *)buf + k, &tr, 8);
+    if (k + 8 <= n)
+      memcpy((char *)buf + k, &tr, 8);
     k += 8;
   }
   if (p->read_format & 4) { /* ID */
-    if (k + 8 <= n) memcpy((char *)buf + k, &p->id, 8);
+    if (k + 8 <= n)
+      memcpy((char *)buf + k, &p->id, 8);
     k += 8;
   }
   return (long)k;
 }
 /* -2 = nao e um fd de perf; chamado no inicio de hook_ioctl. */
 static long perf_ioctl(int fd, unsigned long req, unsigned long arg) {
-  if (fd < 0 || fd >= EOM_PERF_MAX || !g_perf[fd].valid) return -2;
+  if (fd < 0 || fd >= EOM_PERF_MAX || !g_perf[fd].valid)
+    return -2;
   (void)arg;
   switch (req & 0xffffffffu) {
   case 0x2400: /* ENABLE */
@@ -5862,22 +6895,29 @@ static long perf_ioctl(int fd, unsigned long req, unsigned long arg) {
   }
 }
 
-static long eventfd_sem_read(int fd, void *buf, size_t n);
+static long eventfd_read(int fd, void *buf, size_t n);
 long hook_read_g(int fd, void *buf, size_t n) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   inotify_note_access(fd);
   {
-    long ev = eventfd_sem_read(fd, buf, n);
-    if (ev != -2) return ev;
+    long ev = eventfd_read(fd, buf, n);
+    if (ev != -2)
+      return ev;
   }
   if (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid)
     return perf_read(fd, buf, n);
   ssize_t pk = peek_take(fd, buf, n);
-  if (pk != -2) return (long)pk;
-  if (sfd_get(fd)) return sfd_read(fd, buf, n);
-  if (timerfd_entry(fd)) return timerfd_read(fd, buf, n);
-  if (inotify_get(fd)) return inotify_read(fd, buf, n);
-  if (fd >= LFS_FD_BASE) return RET(lfs_read(fd, buf, n));
+  if (pk != -2)
+    return (long)pk;
+  if (sfd_get(fd))
+    return sfd_read(fd, buf, n);
+  if (timerfd_entry(fd))
+    return timerfd_read(fd, buf, n);
+  if (inotify_get(fd))
+    return inotify_read(fd, buf, n);
+  if (fd >= LFS_FD_BASE)
+    return RET(lfs_read(fd, buf, n));
   long _r = RET(read(fd, buf, n));
   if (elf_debug()) {
     uintptr_t tp;
@@ -5893,22 +6933,84 @@ long hook_read_g(int fd, void *buf, size_t n) {
   }
   return _r;
 }
-/* eventfd2 emulated on a pipe pair: guest reads the read end (normal
- * pipe reads return the 8-byte counters written), guest writes are
- * redirected to the hidden write end. */
+/* eventfd2 emulated on a pipe pair used only as a readiness signal: the
+ * counter lives here, so writes never block when the pipe fills (a real
+ * eventfd is a counter; blocking the GTK main loop on a full pipe
+ * deadlocked the whole UI). */
 #define EOM_EVENTFD_MAX 1024
 static int g_eventfd_wr[EOM_EVENTFD_MAX];
 static unsigned char g_eventfd_sem[EOM_EVENTFD_MAX];
 static unsigned char g_eventfd_valid[EOM_EVENTFD_MAX];
+static unsigned char g_eventfd_signaled[EOM_EVENTFD_MAX];
+static unsigned char g_eventfd_nonblock[EOM_EVENTFD_MAX];
+static uint64_t g_eventfd_count[EOM_EVENTFD_MAX];
+static pthread_mutex_t g_eventfd_lock = PTHREAD_MUTEX_INITIALIZER;
 static int eom_eventfd_write_end(int fd) {
   if (fd < 0 || fd >= EOM_EVENTFD_MAX || !g_eventfd_valid[fd])
     return -1;
   return g_eventfd_wr[fd];
 }
-/* A duplicated eventfd must keep both ends alive after closing the
- * original. Otherwise its poller sees EOF and writes fail with EBADF. */
+/* Leave at most one token in the pipe: it only wakes poll(). */
+static void eventfd_signal(int fd) {
+  if (g_eventfd_signaled[fd])
+    return;
+  uint64_t one = 1;
+  if (write(g_eventfd_wr[fd], &one, sizeof(one)) == (ssize_t)sizeof(one))
+    g_eventfd_signaled[fd] = 1;
+}
+static long eventfd_write(int fd, const void *buf, size_t n) {
+  if (n != 8)
+    return fail(22);
+  uint64_t v;
+  memcpy(&v, buf, 8);
+  if (v == UINT64_MAX)
+    return fail(22);
+  pthread_mutex_lock(&g_eventfd_lock);
+  if (g_eventfd_count[fd] > UINT64_MAX - 1 - v) {
+    pthread_mutex_unlock(&g_eventfd_lock);
+    return fail(11);
+  }
+  g_eventfd_count[fd] += v;
+  eventfd_signal(fd);
+  pthread_mutex_unlock(&g_eventfd_lock);
+  return 8;
+}
+/* -2 = not an eventfd. */
+static long eventfd_read(int fd, void *buf, size_t n) {
+  if (fd < 0 || fd >= EOM_EVENTFD_MAX || !g_eventfd_valid[fd])
+    return -2;
+  if (n < 8)
+    return fail(22);
+  for (;;) {
+    pthread_mutex_lock(&g_eventfd_lock);
+    if (g_eventfd_count[fd]) {
+      uint64_t v = g_eventfd_sem[fd] ? 1 : g_eventfd_count[fd];
+      g_eventfd_count[fd] -= v;
+      if (!g_eventfd_count[fd] && g_eventfd_signaled[fd]) {
+        uint64_t junk;
+        if (read(fd, &junk, sizeof(junk)) == (ssize_t)sizeof(junk))
+          g_eventfd_signaled[fd] = 0;
+      }
+      pthread_mutex_unlock(&g_eventfd_lock);
+      memcpy(buf, &v, 8);
+      return 8;
+    }
+    pthread_mutex_unlock(&g_eventfd_lock);
+    if (g_eventfd_nonblock[fd])
+      return fail(11);
+    struct pollfd p = {fd, POLLIN, 0};
+    if (poll(&p, 1, -1) < 0) {
+      if (errno == EINTR)
+        continue;
+      return fail(4);
+    }
+  }
+}
+/* A duplicated eventfd keeps both ends alive after closing the original;
+ * otherwise its poller sees EOF and writes fail with EBADF. */
 static long eventfd_duplicate(int src, long dst) {
-  if (dst < 0 || dst == src) return dst;
+  if (dst < 0 || dst == src)
+    return dst;
   int writer = eom_eventfd_write_end(src);
   int old = eom_eventfd_write_end((int)dst);
   if (old >= 0) {
@@ -5916,8 +7018,9 @@ static long eventfd_duplicate(int src, long dst) {
     g_eventfd_valid[dst] = 0;
     g_eventfd_sem[dst] = 0;
   }
-  if (writer < 0) return dst;
-  int copy = dst < EOM_EVENTFD_MAX ? fcntl(writer,F_DUPFD_CLOEXEC,0) : -1;
+  if (writer < 0)
+    return dst;
+  int copy = dst < EOM_EVENTFD_MAX ? fcntl(writer, F_DUPFD_CLOEXEC, 0) : -1;
   if (copy < 0) {
     int err = dst < EOM_EVENTFD_MAX ? errno : EMFILE;
     close((int)dst);
@@ -5926,46 +7029,34 @@ static long eventfd_duplicate(int src, long dst) {
   g_eventfd_wr[dst] = copy;
   g_eventfd_valid[dst] = 1;
   g_eventfd_sem[dst] = g_eventfd_sem[src];
+  g_eventfd_nonblock[dst] = g_eventfd_nonblock[src];
+  g_eventfd_count[dst] = g_eventfd_count[src];
   return dst;
 }
-/* EFD_SEMAPHORE: cada read devolve 1 e decrementa o contador, em vez de
- * devolver e zerar o valor inteiro do pipe. -2 = nao e um eventfd assim. */
-static long eventfd_sem_read(int fd, void *buf, size_t n) {
-  int ew = eom_eventfd_write_end(fd);
-  if (ew < 0 || fd < 0 || fd >= EOM_EVENTFD_MAX || !g_eventfd_sem[fd])
-    return -2;
-  if (!buf || n < 8) return fail(22);
-  uint64_t v;
-  ssize_t rd = read(fd, &v, 8);
-  if (rd != 8) return RET(rd);
-  if (v > 1) {
-    uint64_t rest = v - 1;
-    ssize_t wr = write(ew, &rest, 8);
-    (void)wr;
-  }
-  uint64_t one = 1;
-  memcpy(buf, &one, 8);
-  return 8;
-}
 long hook_eventfd2(unsigned int initval, int flags) {
-  if (flags & ~(1 | LINUX_O_CLOEXEC | LINUX_O_NONBLOCK)) return fail(22);
+  if (flags & ~(1 | LINUX_O_CLOEXEC | LINUX_O_NONBLOCK))
+    return fail(22);
   int p[2];
-  if (eom_host_pipe2(p, O_CLOEXEC) < 0)
+  if (eom_host_pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0)
     return RET(-1);
   int rfd = p[0];
   if (rfd >= 0 && rfd < EOM_EVENTFD_MAX) {
-    if ((!(flags & LINUX_O_CLOEXEC) && fcntl(rfd, F_SETFD, 0) < 0) ||
-        eom_host_fd_flags(rfd, flags & LINUX_O_NONBLOCK ? O_NONBLOCK : 0) < 0) {
-      int saved = errno; close(p[0]); close(p[1]); return fail(to_linux_errno(saved));
+    if (!(flags & LINUX_O_CLOEXEC) && fcntl(rfd, F_SETFD, 0) < 0) {
+      int saved = errno;
+      close(p[0]);
+      close(p[1]);
+      return fail(to_linux_errno(saved));
     }
     g_eventfd_wr[rfd] = p[1];
     g_eventfd_valid[rfd] = 1;
     g_eventfd_sem[rfd] = (flags & 1) != 0; /* EFD_SEMAPHORE */
-    if (initval) {
-      uint64_t v = initval;
-      ssize_t wr = write(p[1], &v, sizeof(v));
-      (void)wr;
-    }
+    g_eventfd_signaled[rfd] = 0;
+    g_eventfd_nonblock[rfd] = (flags & LINUX_O_NONBLOCK) != 0;
+    pthread_mutex_lock(&g_eventfd_lock);
+    g_eventfd_count[rfd] = initval;
+    if (initval)
+      eventfd_signal(rfd);
+    pthread_mutex_unlock(&g_eventfd_lock);
     return rfd;
   }
   close(p[0]);
@@ -5988,11 +7079,10 @@ typedef struct {
 static eom_aio_ctx_t *g_aio[EOM_AIO_MAX];
 static pthread_mutex_t g_aio_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static eom_aio_ctx_t *aio_get(int fd) {
-  return fd >= 0 && fd < EOM_AIO_MAX ? g_aio[fd] : NULL;
-}
+static eom_aio_ctx_t *aio_get(int fd) { return fd >= 0 && fd < EOM_AIO_MAX ? g_aio[fd] : NULL; }
 static void aio_ctx_close(int fd) {
-  if (fd < 0 || fd >= EOM_AIO_MAX) return;
+  if (fd < 0 || fd >= EOM_AIO_MAX)
+    return;
   pthread_mutex_lock(&g_aio_lock);
   eom_aio_ctx_t *c = g_aio[fd];
   g_aio[fd] = NULL;
@@ -6006,7 +7096,8 @@ static void aio_push(eom_aio_ctx_t *c, const eom_io_event_t *ev) {
   if (c->count == c->cap) {
     unsigned ncap = c->cap ? c->cap * 2 : 64;
     eom_io_event_t *nr = realloc(c->ring, ncap * sizeof(*nr));
-    if (!nr) return;
+    if (!nr)
+      return;
     for (unsigned i = 0; i < c->count; i++)
       nr[i] = c->ring[(c->head + i) % c->cap];
     free(c->ring);
@@ -6018,7 +7109,8 @@ static void aio_push(eom_aio_ctx_t *c, const eom_io_event_t *ev) {
   c->count++;
 }
 static int aio_pop(eom_aio_ctx_t *c, eom_io_event_t *ev) {
-  if (!c->count) return 0;
+  if (!c->count)
+    return 0;
   *ev = c->ring[c->head];
   c->head = (c->head + 1) % c->cap;
   c->count--;
@@ -6026,16 +7118,20 @@ static int aio_pop(eom_aio_ctx_t *c, eom_io_event_t *ev) {
 }
 static void aio_signal(int ctx) {
   int wr = eom_eventfd_write_end(ctx);
-  if (wr < 0) return;
+  if (wr < 0)
+    return;
   char b = 0;
   ssize_t n = write(wr, &b, 1);
   (void)n;
 }
 long hook_io_setup(unsigned nr_events, void *ctxp) {
-  if (!ctxp) return fail(14);
-  if (!nr_events || nr_events > 65536) return fail(22);
+  if (!ctxp)
+    return fail(14);
+  if (!nr_events || nr_events > 65536)
+    return fail(22);
   int p[2];
-  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return RET(-1);
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0)
+    return RET(-1);
   if (p[0] >= EOM_EVENTFD_MAX || p[0] >= EOM_AIO_MAX) {
     close(p[0]);
     close(p[1]);
@@ -6065,9 +7161,7 @@ long hook_io_setup(unsigned nr_events, void *ctxp) {
   *(unsigned long *)ctxp = (unsigned long)p[0];
   return 0;
 }
-long hook_io_destroy(unsigned long ctx) {
-  return hook_close_fd((int)ctx) < 0 ? fail(9) : 0;
-}
+long hook_io_destroy(unsigned long ctx) { return hook_close_fd((int)ctx) < 0 ? fail(9) : 0; }
 
 struct linux_iocb {
   uint64_t data;
@@ -6087,25 +7181,26 @@ struct linux_io_event {
 long hook_io_submit(unsigned long ctx, long nr, void *iocbpp) {
   int cfd = (int)ctx;
   eom_aio_ctx_t *c = aio_get(cfd);
-  if (!c) return fail(22);
-  if (nr < 0 || (nr && !iocbpp)) return fail(22);
+  if (!c)
+    return fail(22);
+  if (nr < 0 || (nr && !iocbpp))
+    return fail(22);
   struct linux_iocb **ios = iocbpp;
   long done = 0;
   for (long i = 0; i < nr; i++) {
     struct linux_iocb *io = ios[i];
-    if (!io) continue;
+    if (!io)
+      continue;
     int fd = (int)io->fildes;
     int64_t res;
     int err = 0;
     switch (io->opcode) {
     case 0: /* PREAD */
-      res = pread(fd, (void *)(uintptr_t)io->buf, (size_t)io->nbytes,
-                  (off_t)io->offset);
+      res = pread(fd, (void *)(uintptr_t)io->buf, (size_t)io->nbytes, (off_t)io->offset);
       err = errno;
       break;
     case 1: /* PWRITE */
-      res = pwrite(fd, (void *)(uintptr_t)io->buf, (size_t)io->nbytes,
-                   (off_t)io->offset);
+      res = pwrite(fd, (void *)(uintptr_t)io->buf, (size_t)io->nbytes, (off_t)io->offset);
       err = errno;
       break;
     case 2: /* FSYNC */
@@ -6118,20 +7213,21 @@ long hook_io_submit(unsigned long ctx, long nr, void *iocbpp) {
       res = 0;
       break;
     case 7: /* PREADV */
-      res = preadv(fd, (const struct iovec *)(uintptr_t)io->buf,
-                   (int)io->nbytes, (off_t)io->offset);
+      res =
+          preadv(fd, (const struct iovec *)(uintptr_t)io->buf, (int)io->nbytes, (off_t)io->offset);
       err = errno;
       break;
     case 8: /* PWRITEV */
-      res = pwritev(fd, (const struct iovec *)(uintptr_t)io->buf,
-                    (int)io->nbytes, (off_t)io->offset);
+      res =
+          pwritev(fd, (const struct iovec *)(uintptr_t)io->buf, (int)io->nbytes, (off_t)io->offset);
       err = errno;
       break;
     default:
       res = -22;
       break;
     }
-    if (res < 0 && io->opcode != 6) res = -to_linux_errno(err);
+    if (res < 0 && io->opcode != 6)
+      res = -to_linux_errno(err);
     eom_io_event_t ev = {io->data, (uint64_t)(uintptr_t)io, res, 0};
     pthread_mutex_lock(&g_aio_lock);
     aio_push(c, &ev);
@@ -6153,27 +7249,31 @@ long hook_io_getevents(unsigned long ctx, long min_nr, long nr, void *events,
                        struct timespec *timeout) {
   int cfd = (int)ctx;
   eom_aio_ctx_t *c = aio_get(cfd);
-  if (!c) return fail(22);
-  if (nr < 0 || (nr && !events)) return fail(22);
+  if (!c)
+    return fail(22);
+  if (nr < 0 || (nr && !events))
+    return fail(22);
   struct linux_io_event *out = events;
   long got = 0;
-  if (min_nr < 0) min_nr = 0;
-  if (min_nr > nr) min_nr = nr;
+  if (min_nr < 0)
+    min_nr = 0;
+  if (min_nr > nr)
+    min_nr = nr;
   uint64_t deadline = 0;
   int has_deadline = 0;
   if (timeout) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
-               (uint64_t)timeout->tv_sec * 1000000000ull +
-               (uint64_t)timeout->tv_nsec;
+               (uint64_t)timeout->tv_sec * 1000000000ull + (uint64_t)timeout->tv_nsec;
     has_deadline = 1;
   }
   for (;;) {
     pthread_mutex_lock(&g_aio_lock);
     while (got < nr) {
       eom_io_event_t ev;
-      if (!aio_pop(c, &ev)) break;
+      if (!aio_pop(c, &ev))
+        break;
       if (out) {
         out[got].data = ev.data;
         out[got].obj = ev.obj;
@@ -6186,33 +7286,40 @@ long hook_io_getevents(unsigned long ctx, long min_nr, long nr, void *events,
       (void)rd;
     }
     pthread_mutex_unlock(&g_aio_lock);
-    if (got >= min_nr) return got;
+    if (got >= min_nr)
+      return got;
     int ms = -1;
     if (has_deadline) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
       uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-      if (n >= deadline) return got;
+      if (n >= deadline)
+        return got;
       ms = (int)((deadline - n) / 1000000);
     }
     struct pollfd p = {cfd, POLLIN, 0};
     int pr = poll(&p, 1, ms);
-    if (pr == 0) return got;
-    if (pr < 0 && errno != EINTR) return got ? got : RET(-1);
+    if (pr == 0)
+      return got;
+    if (pr < 0 && errno != EINTR)
+      return got ? got : RET(-1);
   }
 }
 long hook_io_cancel(unsigned long ctx, void *iocb, void *result) {
   int cfd = (int)ctx;
   eom_aio_ctx_t *c = aio_get(cfd);
-  if (!c || !iocb) return fail(22);
+  if (!c || !iocb)
+    return fail(22);
   long rc = 2; /* AIO_ALLDONE */
   pthread_mutex_lock(&g_aio_lock);
   for (unsigned i = 0; i < c->count; i++) {
     unsigned pos = (c->head + i) % c->cap;
-    if (c->ring[pos].obj != (uint64_t)(uintptr_t)iocb) continue;
+    if (c->ring[pos].obj != (uint64_t)(uintptr_t)iocb)
+      continue;
     eom_io_event_t ev = c->ring[pos];
     ev.res = -125; /* ECANCELED */
-    if (result) memcpy(result, &ev, sizeof(ev));
+    if (result)
+      memcpy(result, &ev, sizeof(ev));
     for (unsigned j = i; j + 1 < c->count; j++) {
       unsigned a = (c->head + j) % c->cap;
       unsigned b = (c->head + j + 1) % c->cap;
@@ -6275,11 +7382,15 @@ static void epoll_drop_filters(int epfd, int fd) {
   (void)kevent(epfd, &kev, 1, NULL, 0, NULL);
 }
 long hook_epoll_create1(int flags) {
-  if (flags & ~LINUX_O_CLOEXEC) return fail(22);
+  if (flags & ~LINUX_O_CLOEXEC)
+    return fail(22);
   int kq = kqueue();
-  if (kq < 0) return RET(-1);
+  if (kq < 0)
+    return RET(-1);
   if ((flags & LINUX_O_CLOEXEC) && eom_host_fd_flags(kq, O_CLOEXEC) < 0) {
-    int saved = errno; close(kq); return fail(to_linux_errno(saved));
+    int saved = errno;
+    close(kq);
+    return fail(to_linux_errno(saved));
   }
   return kq;
 }
@@ -6288,77 +7399,102 @@ long hook_epoll_ctl(int epfd, int op, int fd, void *event) {
     epoll_drop_filters(epfd, fd);
     return 0;
   }
-  if (!event) return fail(14);
+  if (!event)
+    return fail(14);
   struct eom_epoll_event _ev = epoll_event_get(event);
   struct eom_epoll_event *ev = &_ev;
-  if (op == 3) epoll_drop_filters(epfd, fd); /* EPOLL_CTL_MOD */
-  else if (op != 1) return fail(22);
+  if (op == 3)
+    epoll_drop_filters(epfd, fd); /* EPOLL_CTL_MOD */
+  else if (op != 1)
+    return fail(22);
   struct kevent kev[2];
   int n = 0;
   uint16_t kflags = EV_ADD | EV_ENABLE;
-  if (ev->events & EOM_EPOLLET) kflags |= EV_CLEAR;
-  if (ev->events & EOM_EPOLLONESHOT) kflags |= EV_ONESHOT;
+  if (ev->events & EOM_EPOLLET)
+    kflags |= EV_CLEAR;
+  if (ev->events & EOM_EPOLLONESHOT)
+    kflags |= EV_ONESHOT;
   void *ud = (void *)(uintptr_t)ev->data;
   if (ev->events & (EOM_EPOLLIN | 0x002 | 0x040 | 0x080 | EOM_EPOLLRDHUP))
     EV_SET(&kev[n++], (uintptr_t)fd, EVFILT_READ, kflags, 0, 0, ud);
   if (ev->events & (EOM_EPOLLOUT | 0x100 | 0x200))
     EV_SET(&kev[n++], (uintptr_t)fd, EVFILT_WRITE, kflags, 0, 0, ud);
-  if (!n) return 0; /* so ERR/HUP: epoll aceita sem registrar filtro */
-  if (kevent(epfd, kev, n, NULL, 0, NULL) < 0) return RET(-1);
+  if (!n)
+    return 0; /* so ERR/HUP: epoll aceita sem registrar filtro */
+  if (kevent(epfd, kev, n, NULL, 0, NULL) < 0)
+    return RET(-1);
   return 0;
 }
 static long epoll_wait_common(int epfd, void *events, int maxevents,
-                             const struct timespec *timeout) {
-  if (maxevents <= 0) return fail(22);
-  if (!events) return fail(14);
+                              const struct timespec *timeout) {
+  if (maxevents <= 0)
+    return fail(22);
+  if (!events)
+    return fail(14);
   char *out = events;
   int total = 0;
   uint64_t deadline = 0;
-  if (timeout && eom_deadline_start(timeout, &deadline) < 0) return RET(-1);
+  if (timeout && eom_deadline_start(timeout, &deadline) < 0)
+    return RET(-1);
   while (total < maxevents) {
     struct kevent kev[64];
     int want = maxevents - total;
-    if (want > 64) want = 64;
+    if (want > 64)
+      want = 64;
     int prime = sfd_any();
-    if (prime) sfd_prime_all();
+    if (prime)
+      sfd_prime_all();
     uint64_t rem = UINT64_MAX;
-    if (total) rem = 0;
+    if (total)
+      rem = 0;
     else if (timeout && eom_deadline_remaining(deadline, &rem) < 0)
       return RET(-1);
     uint64_t ns = prime && rem > 10000000 ? 10000000 : rem;
-    struct timespec slice = {(time_t)(ns / 1000000000ULL),
-                             (long)(ns % 1000000000ULL)};
-    int n = kevent(epfd, NULL, 0, kev, want,
-                   (total || timeout || prime) ? &slice : NULL);
-    if (n < 0) return total ? total : RET(-1);
+    struct timespec slice = {(time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL)};
+    int n = kevent(epfd, NULL, 0, kev, want, (total || timeout || prime) ? &slice : NULL);
+    if (n < 0)
+      return total ? total : RET(-1);
     if (n == 0) {
-      if (total) return total;
-      if (!timeout) { if (prime) continue; return 0; }
-      if (eom_deadline_remaining(deadline, &rem) < 0) return RET(-1);
-      if (rem) continue;
+      if (total)
+        return total;
+      if (!timeout) {
+        if (prime)
+          continue;
+        return 0;
+      }
+      if (eom_deadline_remaining(deadline, &rem) < 0)
+        return RET(-1);
+      if (rem)
+        continue;
       return 0;
     }
     for (int i = 0; i < n; i++) {
       uint32_t ev = 0;
-      if (kev[i].filter == EVFILT_READ) ev |= EOM_EPOLLIN;
-      else if (kev[i].filter == EVFILT_WRITE) ev |= EOM_EPOLLOUT;
-      if (kev[i].flags & EV_ERROR) ev |= EOM_EPOLLERR;
+      if (kev[i].filter == EVFILT_READ)
+        ev |= EOM_EPOLLIN;
+      else if (kev[i].filter == EVFILT_WRITE)
+        ev |= EOM_EPOLLOUT;
+      if (kev[i].flags & EV_ERROR)
+        ev |= EOM_EPOLLERR;
       if (kev[i].flags & EV_EOF) {
         ev |= EOM_EPOLLHUP;
-        if (kev[i].filter == EVFILT_READ) ev |= EOM_EPOLLRDHUP;
+        if (kev[i].filter == EVFILT_READ)
+          ev |= EOM_EPOLLRDHUP;
       }
       epoll_event_put(out + (size_t)(total + i) * EOM_EPOLL_EVENT_SIZE, ev,
                       (uint64_t)(uintptr_t)kev[i].udata);
     }
     total += n;
-    if (n < want) break; /* nada mais pronto neste instante */
+    if (n < want)
+      break; /* nada mais pronto neste instante */
   }
   return total;
 }
-long hook_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
-                      const void *sigmask, size_t sigsetsize) {
+long hook_epoll_pwait(int epfd, void *events, int maxevents, int timeout, const void *sigmask,
+                      size_t sigsetsize) {
   tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
-  if (tmask_begin(&tm, sigmask, sigsetsize) < 0) return RET(-1);
+  if (tmask_begin(&tm, sigmask, sigsetsize) < 0)
+    return RET(-1);
   struct timespec ts;
   const struct timespec *tsp = NULL;
   if (timeout >= 0) {
@@ -6368,25 +7504,28 @@ long hook_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
   }
   return epoll_wait_common(epfd, events, maxevents, tsp);
 }
-long hook_epoll_pwait2(int epfd, void *events, int maxevents,
-                       const struct timespec *timeout, const void *sigmask,
-                       size_t sigsetsize) {
+long hook_epoll_pwait2(int epfd, void *events, int maxevents, const struct timespec *timeout,
+                       const void *sigmask, size_t sigsetsize) {
   tmask_t tm __attribute__((cleanup(tmask_cleanup))) = {0};
-  if (tmask_begin(&tm, sigmask, sigsetsize) < 0) return RET(-1);
+  if (tmask_begin(&tm, sigmask, sigsetsize) < 0)
+    return RET(-1);
   return epoll_wait_common(epfd, events, maxevents, timeout);
 }
 long hook_write_g(int fd, const void *buf, size_t n) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (fd == eom_session_fd()) return fail(9);
-  if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
+  if (fd == eom_session_fd())
+    return fail(9);
+  if (eom_is_full_fd(fd))
+    return fail(28); /* ENOSPC: /dev/full */
   long r;
-  int wfd = eom_eventfd_write_end(fd);
-  if (nl_is_fd(fd)) r = nl_sendto(fd, buf, n);
-  else if (wfd >= 0) r = RET(write(wfd, buf, n));
-  else r = RET(write(fd, buf, n));
+  if (nl_is_fd(fd))
+    r = nl_sendto(fd, buf, n);
+  else if (eom_eventfd_write_end(fd) >= 0)
+    r = eventfd_write(fd, buf, n);
+  else
+    r = RET(write(fd, buf, n));
   if (elf_debug())
-    fprintf(stderr, "[DBG] write(%d,%zu) -> %ld nl=%d\n", fd, n, r,
-            nl_is_fd(fd));
+    fprintf(stderr, "[DBG] write(%d,%zu) -> %ld nl=%d\n", fd, n, r, nl_is_fd(fd));
   return r;
 }
 /* ---- pidfd sobre kqueue (EVFILT_PROC/NOTE_EXIT) --------------------- */
@@ -6394,16 +7533,17 @@ long hook_write_g(int fd, const void *buf, size_t n) {
 static int g_pidfd_pid[EOM_PIDFD_MAX];
 static unsigned char g_pidfd_valid[EOM_PIDFD_MAX];
 static void pidfd_close(int fd) {
-  if (fd >= 0 && fd < EOM_PIDFD_MAX) g_pidfd_valid[fd] = 0;
+  if (fd >= 0 && fd < EOM_PIDFD_MAX)
+    g_pidfd_valid[fd] = 0;
 }
 static int pidfd_pid(int fd) {
-  return fd >= 0 && fd < EOM_PIDFD_MAX && g_pidfd_valid[fd] ? g_pidfd_pid[fd]
-                                                           : -1;
+  return fd >= 0 && fd < EOM_PIDFD_MAX && g_pidfd_valid[fd] ? g_pidfd_pid[fd] : -1;
 }
 /* Cria um pidfd (kqueue com EVFILT_PROC/NOTE_EXIT) para pid. */
 int eom_pidfd_make(int pid) {
   int kq = kqueue();
-  if (kq < 0) return -1;
+  if (kq < 0)
+    return -1;
   if (kq >= EOM_PIDFD_MAX) {
     close(kq);
     errno = EMFILE;
@@ -6426,8 +7566,11 @@ static void bpf_close(int fd);
 long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
-  if (fd == eom_session_fd()) return fail(9);
-  if (eom_is_full_fd(fd)) g_eom_full_fds[fd] = 0;
+  if (fd == eom_session_fd())
+    return fail(9);
+  seal_close(fd);
+  if (eom_is_full_fd(fd))
+    g_eom_full_fds[fd] = 0;
   timerfd_close(fd);
   pidfd_close(fd);
   inotify_note_close(fd);
@@ -6436,16 +7579,22 @@ long hook_close_fd(int fd) {
   sfd_close(fd);
   aio_ctx_close(fd);
   bpf_close(fd);
-  if (fd >= 0 && fd < EOM_PERF_MAX) g_perf[fd].valid = 0;
+  if (fd >= 0 && fd < EOM_PERF_MAX)
+    g_perf[fd].valid = 0;
   io_uring_close(fd);
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
     close(g_eventfd_wr[fd]);
     g_eventfd_wr[fd] = -1;
     g_eventfd_valid[fd] = 0;
     g_eventfd_sem[fd] = 0;
+    g_eventfd_signaled[fd] = 0;
+    g_eventfd_nonblock[fd] = 0;
+    g_eventfd_count[fd] = 0;
   }
-  if (nl_is_fd(fd)) return nl_close(fd);
-  if (fd >= LFS_FD_BASE) return RET(lfs_close(fd));
+  if (nl_is_fd(fd))
+    return nl_close(fd);
+  if (fd >= LFS_FD_BASE)
+    return RET(lfs_close(fd));
   if (fd >= 0 && fd < MAX_DIRFDS && g_dirs[fd]) {
     closedir(g_dirs[fd]);
     g_dirs[fd] = NULL;
@@ -6453,29 +7602,35 @@ long hook_close_fd(int fd) {
   return RET(close(fd));
 }
 long hook_pread64(int fd, void *buf, size_t count, long off) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   return RET(pread(fd, buf, count, (off_t)off));
 }
 long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   return RET(pwrite(fd, buf, count, (off_t)off));
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   /* fds especiais entregam um registro por leitura (8/128/... bytes):
    * reusa o read para nao devolver o dato bruto do pipe interno. */
   if (iov && iovcnt == 1 &&
       (sfd_get(fd) || timerfd_entry(fd) || inotify_get(fd) ||
        (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid)))
     return hook_read_g(fd, iov[0].iov_base, iov[0].iov_len);
-  if (iovcnt < 0 || iovcnt > 1024) return fail(22);
-  if (iovcnt && !iov) return fail(14);
+  if (iovcnt < 0 || iovcnt > 1024)
+    return fail(22);
+  if (iovcnt && !iov)
+    return fail(14);
   ssize_t pk = iovcnt > 0 ? peek_take(fd, iov[0].iov_base, iov[0].iov_len) : -2;
   if (pk >= 0) {
     size_t total = (size_t)pk;
     for (int i = 1; i < iovcnt && (size_t)pk == iov[i - 1].iov_len; i++) {
       ssize_t k = peek_take(fd, iov[i].iov_base, iov[i].iov_len);
-      if (k <= 0) break;
+      if (k <= 0)
+        break;
       total += (size_t)k;
       pk = k;
     }
@@ -6486,16 +7641,21 @@ long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
 static int g_writev_dbg;
 long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (fd == eom_session_fd()) return fail(9);
-  if (iovcnt < 0 || iovcnt > 1024) return fail(22);
-  if (iovcnt && !iov) return fail(14);
-  if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
+  if (fd == eom_session_fd())
+    return fail(9);
+  if (iovcnt < 0 || iovcnt > 1024)
+    return fail(22);
+  if (iovcnt && !iov)
+    return fail(14);
+  if (eom_is_full_fd(fd))
+    return fail(28); /* ENOSPC: /dev/full */
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
     size_t n = 0;
     for (int i = 0; i < iovcnt && n < sizeof(tmp); i++) {
       size_t c = iov[i].iov_len;
-      if (n + c > sizeof(tmp)) c = sizeof(tmp) - n;
+      if (n + c > sizeof(tmp))
+        c = sizeof(tmp) - n;
       memcpy(tmp + n, iov[i].iov_base, c);
       n += c;
     }
@@ -6504,9 +7664,8 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   long r = RET(writev(fd, iov, iovcnt));
   if (elf_debug() && g_writev_dbg++ < 12 && iovcnt > 0) {
     unsigned char c = iov[0].iov_len ? *(unsigned char *)iov[0].iov_base : 0;
-    fprintf(stderr, "[DBG] writev fd=%d n=%d len=%zu len2=%zu first=%#x -> %ld [",
-            fd, iovcnt, iov[0].iov_len,
-            iovcnt > 1 ? iov[1].iov_len : 0, c, r);
+    fprintf(stderr, "[DBG] writev fd=%d n=%d len=%zu len2=%zu first=%#x -> %ld [", fd, iovcnt,
+            iov[0].iov_len, iovcnt > 1 ? iov[1].iov_len : 0, c, r);
     for (size_t k = 0; k < 16 && k < iov[0].iov_len; k++)
       fprintf(stderr, "%02x", ((unsigned char *)iov[0].iov_base)[k]);
     fprintf(stderr, "]\n");
@@ -6514,11 +7673,13 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   return r;
 }
 long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   return RET(preadv(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   return RET(pwritev(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pipe2(int fds[2], int flags) {
@@ -6526,81 +7687,117 @@ long hook_pipe2(int fds[2], int flags) {
     fprintf(stderr, "[EXECDBG] pipe2 flags=%x\n", flags);
   if (elf_debug())
     fprintf(stderr, "[DBG] pipe2 pid=%d flags=%x\n", getpid(), flags);
-  if (!fds) return fail(14); /* EFAULT */
+  if (!fds)
+    return fail(14); /* EFAULT */
   if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC))
     return fail(22); /* EINVAL */
   int mflags = 0;
   int dbg_pipe = elf_debug();
-  if (flags & LINUX_O_NONBLOCK) mflags |= O_NONBLOCK;
-  if (flags & LINUX_O_CLOEXEC) mflags |= O_CLOEXEC;
+  if (flags & LINUX_O_NONBLOCK)
+    mflags |= O_NONBLOCK;
+  if (flags & LINUX_O_CLOEXEC)
+    mflags |= O_CLOEXEC;
   long r = RET(eom_host_pipe2(fds, mflags));
   if (dbg_pipe)
-    fprintf(stderr, "[DBG] pipe2 pid=%d -> %ld fds=%d,%d\n", getpid(), r,
-            r ? -1 : fds[0], r ? -1 : fds[1]);
+    fprintf(stderr, "[DBG] pipe2 pid=%d -> %ld fds=%d,%d\n", getpid(), r, r ? -1 : fds[0],
+            r ? -1 : fds[1]);
   return r;
 }
 long hook_dup(int fd) {
-  if (fd == eom_session_fd()) return fail(9);
+  if (fd == eom_session_fd())
+    return fail(9);
   long r = RET(dup(fd));
-  if (r >= 0 && r < 1024 && eom_is_full_fd(fd)) g_eom_full_fds[r] = 1;
-  long d = eventfd_duplicate(fd,r);
-  timerfd_duplicate(fd,d);
-  inotify_duplicate(fd,d);
-  sfd_duplicate(fd,d);
+  if (r >= 0) {
+    seal_copy(fd, (int)r);
+    if (r < 1024 && eom_is_full_fd(fd))
+      g_eom_full_fds[r] = 1;
+  }
+  long d = eventfd_duplicate(fd, r);
+  timerfd_duplicate(fd, d);
+  inotify_duplicate(fd, d);
+  sfd_duplicate(fd, d);
   return d;
 }
 long hook_dup3(int oldfd, int newfd, int flags) {
-  if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
-  if (oldfd == newfd || flags & ~LINUX_O_CLOEXEC) return fail(22);
+  if (oldfd == eom_session_fd() || newfd == eom_session_fd())
+    return fail(9);
+  if (oldfd == newfd || flags & ~LINUX_O_CLOEXEC)
+    return fail(22);
   int was_full = eom_is_full_fd(oldfd);
   int r = dup2(oldfd, newfd);
-  if (r == -1) return RET(r);
-  if (newfd >= 0 && newfd < 1024) g_eom_full_fds[newfd] = was_full ? 1 : 0;
-  if (flags & LINUX_O_CLOEXEC) fcntl(newfd, F_SETFD, FD_CLOEXEC);
-  long d = eventfd_duplicate(oldfd,r);
-  timerfd_duplicate(oldfd,d);
-  inotify_duplicate(oldfd,d);
-  sfd_duplicate(oldfd,d);
+  if (r == -1)
+    return RET(r);
+  seal_copy(oldfd, newfd);
+  if (newfd >= 0 && newfd < 1024)
+    g_eom_full_fds[newfd] = was_full ? 1 : 0;
+  if (flags & LINUX_O_CLOEXEC)
+    fcntl(newfd, F_SETFD, FD_CLOEXEC);
+  long d = eventfd_duplicate(oldfd, r);
+  timerfd_duplicate(oldfd, d);
+  inotify_duplicate(oldfd, d);
+  sfd_duplicate(oldfd, d);
   return d;
 }
 long hook_dup2(int oldfd, int newfd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] dup2(%d,%d) pid=%d\n", oldfd, newfd, getpid());
-  if (oldfd == eom_session_fd() || newfd == eom_session_fd()) return fail(9);
+  if (oldfd == eom_session_fd() || newfd == eom_session_fd())
+    return fail(9);
   int was_full = eom_is_full_fd(oldfd);
   long r = RET(dup2(oldfd, newfd));
-  if (r >= 0 && newfd >= 0 && newfd < 1024)
-    g_eom_full_fds[newfd] = was_full ? 1 : 0;
-  long d = eventfd_duplicate(oldfd,r);
-  timerfd_duplicate(oldfd,d);
-  inotify_duplicate(oldfd,d);
-  sfd_duplicate(oldfd,d);
+  if (r >= 0) {
+    seal_copy(oldfd, newfd);
+    if (newfd >= 0 && newfd < 1024)
+      g_eom_full_fds[newfd] = was_full ? 1 : 0;
+  }
+  long d = eventfd_duplicate(oldfd, r);
+  timerfd_duplicate(oldfd, d);
+  inotify_duplicate(oldfd, d);
+  sfd_duplicate(oldfd, d);
   return d;
 }
-long hook_fcntl_cmd(int fd,int cmd,long arg){
-  if(fd==eom_session_fd())return fail(9);
-  tls_guard_t tp __attribute__((cleanup(tls_guard_restore)))=tls_guard_enter();
-  if(cmd==8 && (arg<0 || arg>INT32_MAX))return fail(1);
-  if(cmd==8 && arg && eom_guest_kill((pid_t)arg,0)<0)return RET(-1);
-  errno=0;
-  long rc=eom_fcntl(fd,cmd,arg);
+long hook_fcntl_cmd(int fd, int cmd, long arg) {
+  if (fd == eom_session_fd())
+    return fail(9);
+  if (eom_eventfd_write_end(fd) >= 0) {
+    if (cmd == 3) /* F_GETFL */
+      return g_eventfd_nonblock[fd] ? O_NONBLOCK : 0;
+    if (cmd == 4) { /* F_SETFL */
+      g_eventfd_nonblock[fd] = (arg & O_NONBLOCK) != 0;
+      return 0;
+    }
+  }
+  if (cmd == 1033 || cmd == 1034) /* F_ADD_SEALS / F_GET_SEALS */
+    return seal_cmd(fd, cmd, arg);
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (cmd == 8 && (arg < 0 || arg > INT32_MAX))
+    return fail(1);
+  if (cmd == 8 && arg && eom_guest_kill((pid_t)arg, 0) < 0)
+    return RET(-1);
+  errno = 0;
+  long rc = eom_fcntl(fd, cmd, arg);
   if (elf_debug())
-    fprintf(stderr, "[DBG] fcntl(fd=%d,cmd=%d,arg=%ld) -> %ld errno=%d\n", fd,
-            cmd, arg, rc, rc == -1 ? errno : 0);
-  if(rc==-1 && errno)return RET(-1);
-  if(cmd==0 || cmd==1030){
-    long d = eventfd_duplicate(fd,rc);
-    timerfd_duplicate(fd,d);
-  inotify_duplicate(fd,d);
-  sfd_duplicate(fd,d);
+    fprintf(stderr, "[DBG] fcntl(fd=%d,cmd=%d,arg=%ld) -> %ld errno=%d\n", fd, cmd, arg, rc,
+            rc == -1 ? errno : 0);
+  if (rc == -1 && errno)
+    return RET(-1);
+  if (cmd == 0 || cmd == 1030) {
+    if (rc >= 0)
+      seal_copy(fd, (int)rc);
+    long d = eventfd_duplicate(fd, rc);
+    timerfd_duplicate(fd, d);
+    inotify_duplicate(fd, d);
+    sfd_duplicate(fd, d);
     return d;
   }
   return rc;
 }
 long hook_flock(int fd, int operation) {
   int op = operation & ~4; /* Linux LOCK_NB */
-  if (operation & ~15) return fail(22);
-  if (op != 1 && op != 2 && op != 8) return fail(22);
+  if (operation & ~15)
+    return fail(22);
+  if (op != 1 && op != 2 && op != 8)
+    return fail(22);
   return RET(flock(fd, operation));
 }
 /* struct termios do KERNEL Linux (asm-generic/termbits.h): exatamente
@@ -6618,39 +7815,39 @@ struct linux_termios {
 #define LIN_BRKINT 0x2
 #define LIN_IGNPAR 0x4
 #define LIN_PARMRK 0x8
-#define LIN_INPCK  0x10
+#define LIN_INPCK 0x10
 #define LIN_ISTRIP 0x20
-#define LIN_INLCR  0x40
-#define LIN_IGNCR  0x80
-#define LIN_ICRNL  0x100
-#define LIN_IXON   0x400
-#define LIN_IXANY  0x800
-#define LIN_IXOFF  0x1000
+#define LIN_INLCR 0x40
+#define LIN_IGNCR 0x80
+#define LIN_ICRNL 0x100
+#define LIN_IXON 0x400
+#define LIN_IXANY 0x800
+#define LIN_IXOFF 0x1000
 #define LIN_IMAXBEL 0x2000
-#define LIN_IUTF8  0x4000
-#define LIN_OPOST  0x1
-#define LIN_OLCUC  0x2
-#define LIN_ONLCR  0x4
-#define LIN_OCRNL  0x8
-#define LIN_ONOCR  0x10
+#define LIN_IUTF8 0x4000
+#define LIN_OPOST 0x1
+#define LIN_OLCUC 0x2
+#define LIN_ONLCR 0x4
+#define LIN_OCRNL 0x8
+#define LIN_ONOCR 0x10
 #define LIN_ONLRET 0x20
-#define LIN_OFILL  0x40
-#define LIN_OFDEL  0x80
-#define LIN_CSIZE  0x30
-#define LIN_CS6    0x10
-#define LIN_CS7    0x20
+#define LIN_OFILL 0x40
+#define LIN_OFDEL 0x80
+#define LIN_CSIZE 0x30
+#define LIN_CS6 0x10
+#define LIN_CS7 0x20
 #define LIN_CSTOPB 0x40
-#define LIN_CREAD  0x80
+#define LIN_CREAD 0x80
 #define LIN_PARENB 0x100
 #define LIN_PARODD 0x200
-#define LIN_HUPCL  0x400
+#define LIN_HUPCL 0x400
 #define LIN_CLOCAL 0x800
-#define LIN_ISIG   0x1
+#define LIN_ISIG 0x1
 #define LIN_ICANON 0x2
-#define LIN_XCASE  0x4
-#define LIN_ECHO   0x8
-#define LIN_ECHOE  0x10
-#define LIN_ECHOK  0x20
+#define LIN_XCASE 0x4
+#define LIN_ECHO 0x8
+#define LIN_ECHOE 0x10
+#define LIN_ECHOK 0x20
 #define LIN_ECHONL 0x40
 #define LIN_NOFLSH 0x80
 #define LIN_TOSTOP 0x100
@@ -6662,9 +7859,10 @@ struct linux_termios {
 #define LIN_IEXTEN 0x8000
 #define LIN_B38400 0xf
 
-#define MAP_BIT(l, d, LB, DB)                                                  \
-  do {                                                                        \
-    if ((l) & (LB)) (d) |= (DB);                                               \
+#define MAP_BIT(l, d, LB, DB)                                                                      \
+  do {                                                                                             \
+    if ((l) & (LB))                                                                                \
+      (d) |= (DB);                                                                                 \
   } while (0)
 
 static void lin2mac_termios(const struct linux_termios *l, struct termios *m) {
@@ -6693,9 +7891,12 @@ static void lin2mac_termios(const struct linux_termios *l, struct termios *m) {
   MAP_BIT(l->c_oflag, m->c_oflag, LIN_OFILL, OFILL);
   MAP_BIT(l->c_oflag, m->c_oflag, LIN_OFDEL, OFDEL);
   m->c_cflag = 0;
-  if ((l->c_cflag & LIN_CSIZE) == LIN_CS6) m->c_cflag |= CS6;
-  else if ((l->c_cflag & LIN_CSIZE) == LIN_CS7) m->c_cflag |= CS7;
-  else m->c_cflag |= CS8;
+  if ((l->c_cflag & LIN_CSIZE) == LIN_CS6)
+    m->c_cflag |= CS6;
+  else if ((l->c_cflag & LIN_CSIZE) == LIN_CS7)
+    m->c_cflag |= CS7;
+  else
+    m->c_cflag |= CS8;
   MAP_BIT(l->c_cflag, m->c_cflag, LIN_CSTOPB, CSTOPB);
   MAP_BIT(l->c_cflag, m->c_cflag, LIN_CREAD, CREAD);
   MAP_BIT(l->c_cflag, m->c_cflag, LIN_PARENB, PARENB);
@@ -6717,15 +7918,15 @@ static void lin2mac_termios(const struct linux_termios *l, struct termios *m) {
   MAP_BIT(l->c_lflag, m->c_lflag, LIN_FLUSHO, FLUSHO);
   MAP_BIT(l->c_lflag, m->c_lflag, LIN_PENDIN, PENDIN);
   MAP_BIT(l->c_lflag, m->c_lflag, LIN_IEXTEN, IEXTEN);
-  static const struct { int lin, mac; } cc[] = {
-      {0 /*VINTR*/, VINTR},       {1 /*VQUIT*/, VQUIT},
-      {2 /*VERASE*/, VERASE},     {3 /*VKILL*/, VKILL},
-      {4 /*VEOF*/, VEOF},         {5 /*VTIME*/, VTIME},
-      {6 /*VMIN*/, VMIN},         {8 /*VSTART*/, VSTART},
-      {9 /*VSTOP*/, VSTOP},       {10 /*VSUSP*/, VSUSP},
-      {11 /*VEOL*/, VEOL},        {12 /*VREPRINT*/, VREPRINT},
-      {13 /*VDISCARD*/, VDISCARD},{14 /*VWERASE*/, VWERASE},
-      {15 /*VLNEXT*/, VLNEXT},     {16 /*VEOL2*/, VEOL2},
+  static const struct {
+    int lin, mac;
+  } cc[] = {
+      {0 /*VINTR*/, VINTR},        {1 /*VQUIT*/, VQUIT},      {2 /*VERASE*/, VERASE},
+      {3 /*VKILL*/, VKILL},        {4 /*VEOF*/, VEOF},        {5 /*VTIME*/, VTIME},
+      {6 /*VMIN*/, VMIN},          {8 /*VSTART*/, VSTART},    {9 /*VSTOP*/, VSTOP},
+      {10 /*VSUSP*/, VSUSP},       {11 /*VEOL*/, VEOL},       {12 /*VREPRINT*/, VREPRINT},
+      {13 /*VDISCARD*/, VDISCARD}, {14 /*VWERASE*/, VWERASE}, {15 /*VLNEXT*/, VLNEXT},
+      {16 /*VEOL2*/, VEOL2},
   };
   for (size_t i = 0; i < sizeof(cc) / sizeof(cc[0]); i++)
     m->c_cc[cc[i].mac] = l->c_cc[cc[i].lin];
@@ -6756,9 +7957,12 @@ static void mac2lin_termios(const struct termios *m, struct linux_termios *l) {
   MAP_BIT(m->c_oflag, l->c_oflag, OFILL, LIN_OFILL);
   MAP_BIT(m->c_oflag, l->c_oflag, OFDEL, LIN_OFDEL);
   l->c_cflag = LIN_B38400;
-  if ((m->c_cflag & CSIZE) == CS6) l->c_cflag |= LIN_CS6;
-  else if ((m->c_cflag & CSIZE) == CS7) l->c_cflag |= LIN_CS7;
-  else l->c_cflag |= LIN_CSIZE;
+  if ((m->c_cflag & CSIZE) == CS6)
+    l->c_cflag |= LIN_CS6;
+  else if ((m->c_cflag & CSIZE) == CS7)
+    l->c_cflag |= LIN_CS7;
+  else
+    l->c_cflag |= LIN_CSIZE;
   MAP_BIT(m->c_cflag, l->c_cflag, CSTOPB, LIN_CSTOPB);
   MAP_BIT(m->c_cflag, l->c_cflag, CREAD, LIN_CREAD);
   MAP_BIT(m->c_cflag, l->c_cflag, PARENB, LIN_PARENB);
@@ -6780,15 +7984,15 @@ static void mac2lin_termios(const struct termios *m, struct linux_termios *l) {
   MAP_BIT(m->c_lflag, l->c_lflag, FLUSHO, LIN_FLUSHO);
   MAP_BIT(m->c_lflag, l->c_lflag, PENDIN, LIN_PENDIN);
   MAP_BIT(m->c_lflag, l->c_lflag, IEXTEN, LIN_IEXTEN);
-  static const struct { int lin, mac; } cc[] = {
-      {0 /*VINTR*/, VINTR},       {1 /*VQUIT*/, VQUIT},
-      {2 /*VERASE*/, VERASE},     {3 /*VKILL*/, VKILL},
-      {4 /*VEOF*/, VEOF},         {5 /*VTIME*/, VTIME},
-      {6 /*VMIN*/, VMIN},         {8 /*VSTART*/, VSTART},
-      {9 /*VSTOP*/, VSTOP},       {10 /*VSUSP*/, VSUSP},
-      {11 /*VEOL*/, VEOL},        {12 /*VREPRINT*/, VREPRINT},
-      {13 /*VDISCARD*/, VDISCARD},{14 /*VWERASE*/, VWERASE},
-      {15 /*VLNEXT*/, VLNEXT},     {16 /*VEOL2*/, VEOL2},
+  static const struct {
+    int lin, mac;
+  } cc[] = {
+      {0 /*VINTR*/, VINTR},        {1 /*VQUIT*/, VQUIT},      {2 /*VERASE*/, VERASE},
+      {3 /*VKILL*/, VKILL},        {4 /*VEOF*/, VEOF},        {5 /*VTIME*/, VTIME},
+      {6 /*VMIN*/, VMIN},          {8 /*VSTART*/, VSTART},    {9 /*VSTOP*/, VSTOP},
+      {10 /*VSUSP*/, VSUSP},       {11 /*VEOL*/, VEOL},       {12 /*VREPRINT*/, VREPRINT},
+      {13 /*VDISCARD*/, VDISCARD}, {14 /*VWERASE*/, VWERASE}, {15 /*VLNEXT*/, VLNEXT},
+      {16 /*VEOL2*/, VEOL2},
   };
   for (size_t i = 0; i < sizeof(cc) / sizeof(cc[0]); i++)
     l->c_cc[cc[i].lin] = m->c_cc[cc[i].mac];
@@ -6797,8 +8001,16 @@ static void mac2lin_termios(const struct termios *m, struct linux_termios *l) {
 /* --net: nega ifreq de interfaces que o chroot nao expoe. */
 static int ioctl_iface_allowed(unsigned long req, unsigned long arg) {
   switch (req) {
-  case 0x8913: case 0x8915: case 0x8917: case 0x8919: case 0x891b:
-  case 0x891d: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
+  case 0x8913:
+  case 0x8915:
+  case 0x8917:
+  case 0x8919:
+  case 0x891b:
+  case 0x891d:
+  case 0x8921:
+  case 0x8927:
+  case 0x8933:
+  case 0x8942:
     break;
   default:
     return 1;
@@ -6821,7 +8033,8 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   long out;
   {
     long pv = perf_ioctl((int)fd, req, arg);
-    if (pv != -2) return pv;
+    if (pv != -2)
+      return pv;
   }
   if (!ioctl_iface_allowed(req, arg))
     return fail(19); /* ENODEV */
@@ -6831,12 +8044,17 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
       return fail(14); /* EFAULT */
     *(int *)(uintptr_t)arg = 0;
     return 0;
-  case 0x5413: r = TIOCGWINSZ; break;
-  case 0x5414: r = TIOCSWINSZ; break;
+  case 0x5413:
+    r = TIOCGWINSZ;
+    break;
+  case 0x5414:
+    r = TIOCSWINSZ;
+    break;
   case 0x5401: /* TCGETS */
     out = ioctl(fd, TIOCGETA, &mt);
-    if (out == 0) mac2lin_termios(&mt, lt);
-      return RET(out);
+    if (out == 0)
+      mac2lin_termios(&mt, lt);
+    return RET(out);
   case 0x5402: /* TCSETS */
     lin2mac_termios(lt, &mt);
     return RET(ioctl(fd, TIOCSETA, &mt));
@@ -6851,29 +8069,53 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     int mq = q == 0 ? 1 : q == 1 ? 2 : 3; /* FREAD/FWRITE */
     return RET(ioctl(fd, TIOCFLUSH, &mq));
   }
-  case 0x540F: r = TIOCGPGRP; break; /* TCGETPGRP */
-  case 0x8913: r = SIOCGIFFLAGS; break;  /* SIOCGIFFLAGS */
-  case 0x8915: r = SIOCGIFADDR; break;   /* SIOCGIFADDR */
-  case 0x8917: r = SIOCGIFDSTADDR; break; /* SIOCGIFDSTADDR */
-  case 0x8919: r = SIOCGIFBRDADDR; break; /* SIOCGIFBRDADDR */
-  case 0x891b: r = SIOCGIFNETMASK; break; /* SIOCGIFNETMASK */
-  case 0x891d: r = SIOCGIFMETRIC; break; /* SIOCGIFMETRIC */
-  case 0x8921: r = SIOCGIFMTU; break;    /* SIOCGIFMTU */
+  case 0x540F:
+    r = TIOCGPGRP;
+    break; /* TCGETPGRP */
+  case 0x8913:
+    r = SIOCGIFFLAGS;
+    break; /* SIOCGIFFLAGS */
+  case 0x8915:
+    r = SIOCGIFADDR;
+    break; /* SIOCGIFADDR */
+  case 0x8917:
+    r = SIOCGIFDSTADDR;
+    break; /* SIOCGIFDSTADDR */
+  case 0x8919:
+    r = SIOCGIFBRDADDR;
+    break; /* SIOCGIFBRDADDR */
+  case 0x891b:
+    r = SIOCGIFNETMASK;
+    break; /* SIOCGIFNETMASK */
+  case 0x891d:
+    r = SIOCGIFMETRIC;
+    break; /* SIOCGIFMETRIC */
+  case 0x8921:
+    r = SIOCGIFMTU;
+    break;       /* SIOCGIFMTU */
   case 0x8933: { /* SIOCGIFINDEX */
     char name[IFNAMSIZ + 1];
     memcpy(name, (void *)arg, IFNAMSIZ);
     name[IFNAMSIZ] = 0;
-    if (!strcmp(name, "lo")) strcpy(name, "lo0"); /* nome Linux -> Darwin */
+    if (!strcmp(name, "lo"))
+      strcpy(name, "lo0"); /* nome Linux -> Darwin */
     unsigned idx = if_nametoindex(name);
-    if (!idx) return fail(19); /* ENODEV */
+    if (!idx)
+      return fail(19);                              /* ENODEV */
     *(int *)((unsigned char *)arg + 16) = (int)idx; /* ifru_ivalue */
     return 0;
   }
-  case 0x8914: case 0x8916: case 0x8918: case 0x891a: case 0x891c:
-  case 0x8922: case 0x8924:
+  case 0x8914:
+  case 0x8916:
+  case 0x8918:
+  case 0x891a:
+  case 0x891c:
+  case 0x8922:
+  case 0x8924:
     return fail(1); /* SIOCS*: EPERM (sem privilegio p/ mudar iface) */
-  case 0x8942: { /* SIOCGIFTXQLEN: o Darwin nao tem equivalente */
-    if (!arg) return fail(14);
+  case 0x8942: {    /* SIOCGIFTXQLEN: o Darwin nao tem equivalente */
+    if (!arg)
+      return fail(14);
     int qlen = 1000;
     memcpy((unsigned char *)arg + 16, &qlen, sizeof(qlen)); /* ifr_qlen */
     return 0;
@@ -6883,16 +8125,17 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     char name[IFNAMSIZ + 1];
     memcpy(name, (void *)arg, IFNAMSIZ);
     name[IFNAMSIZ] = 0;
-    if (!strcmp(name, "lo")) strcpy(name, "lo0"); /* nome Linux -> Darwin */
+    if (!strcmp(name, "lo"))
+      strcpy(name, "lo0"); /* nome Linux -> Darwin */
     unsigned char mac[6] = {0};
     unsigned short hwtype = 1; /* ARPHRD_ETHER */
     if ((ifap = lfs_ifaddrs())) {
       for (struct ifaddrs *i = ifap; i; i = i->ifa_next) {
-        if (strcmp(i->ifa_name, name) || !i->ifa_addr ||
-            i->ifa_addr->sa_family != AF_LINK)
+        if (strcmp(i->ifa_name, name) || !i->ifa_addr || i->ifa_addr->sa_family != AF_LINK)
           continue;
         struct sockaddr_dl *dl = (struct sockaddr_dl *)i->ifa_addr;
-        if (dl->sdl_type == 24 /* IFT_LOOP; IFT_ETHER e 6 */) hwtype = 772;
+        if (dl->sdl_type == 24 /* IFT_LOOP; IFT_ETHER e 6 */)
+          hwtype = 772;
         if (dl->sdl_alen >= 6)
           memcpy(mac, LLADDR(dl), 6);
         break;
@@ -6901,66 +8144,92 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
     unsigned char *out = (unsigned char *)arg;
     *(unsigned short *)(out + 16) = hwtype;
     memcpy(out + 18, mac, 6);
-      return 0;
+    return 0;
   }
   case 0x8912: { /* SIOCGIFCONF: lista de interfaces via os_ioctl (os.c) */
     int r2 = os_ioctl(fd, req, arg);
     return r2 < 0 ? -to_linux_errno(errno) : 0;
   }
-  case 0x5410: r = TIOCSPGRP; break; /* TCSETPGRP */
-  case 0x540E: r = TIOCSCTTY; break;  /* TIOCSCTTY */
+  case 0x5410: { /* TCSETPGRP */
+    int pgid = arg ? *(int *)(uintptr_t)arg : 0;
+    if (arg && pgid > 0 && pgid != getpgrp() && !eom_guest_pid_visible(pgid))
+      return fail(1); /* nao entrega o terminal a um grupo de fora da raiz */
+    r = TIOCSPGRP;
+    break;
+  }
+  case 0x540E:
+    r = TIOCSCTTY;
+    break;           /* TIOCSCTTY */
   case 0x40045431: { /* TIOCSPTLCK: o grantpt do musl e no-op */
     int lock = arg ? *(int *)(uintptr_t)arg : 0;
-    if (lock) return 0; /* o macOS nao mantem lock no pty */
+    if (lock)
+      return 0;                 /* o macOS nao mantem lock no pty */
     ioctl(fd, TIOCPTYGRANT, 0); /* dono do slave passa a ser o chamador */
     return RET(ioctl(fd, TIOCPTYUNLK, 0));
   }
-  case 0x80045430: /* TIOCGPTN -> TIOCPTYGNAME */
+  case 0x80045430:           /* TIOCGPTN -> TIOCPTYGNAME */
   case 0xffffffff80045430UL: /* pedido sign-extended pela ABI do convidado */
   {
     unsigned int n;
-    if (eom_pty_fd_number(fd, &n) < 0) return fail(25); /* ENOTTY */
-    if (!arg) return fail(14);
+    if (eom_pty_fd_number(fd, &n) < 0)
+      return fail(25); /* ENOTTY */
+    if (!arg)
+      return fail(14);
     *(unsigned int *)(uintptr_t)arg = n;
     return 0;
   }
-  case 0x541B: r = FIONREAD; break;
-  case 0x5452: r = FIOASYNC; break; /* FIOASYNC: valor difere no Darwin */
+  case 0x541B:
+    r = FIONREAD;
+    break;
+  case 0x5420: /* TIOCPKT: packet mode on the pty master */
+    r = TIOCPKT;
+    break;
+  case 0x5452:
+    r = FIOASYNC;
+    break;       /* FIOASYNC: valor difere no Darwin */
   case 0x5421: { /* FIONBIO: o valor do request difere no Darwin */
     int *on = (int *)(uintptr_t)arg;
-    if (!on) return fail(14);
+    if (!on)
+      return fail(14);
     int fl = fcntl(fd, F_GETFL);
-    if (fl < 0) return RET(-1);
+    if (fl < 0)
+      return RET(-1);
     fl = *on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK);
     return RET(fcntl(fd, F_SETFL, fl));
   }
-  default: r = req; break;
+  default:
+    r = req;
+    break;
   }
   /* BusyBox chama a interface de loopback de "lo" (nome Linux); o host
    * conhece "lo0". Ajusta so durante a chamada e restaura depois. */
-  int fix_lo = arg && (req == 0x8913 || req == 0x8915 || req == 0x8917 ||
-                       req == 0x8919 || req == 0x891b || req == 0x891d ||
-                       req == 0x8921) &&
+  int fix_lo = arg &&
+               (req == 0x8913 || req == 0x8915 || req == 0x8917 || req == 0x8919 || req == 0x891b ||
+                req == 0x891d || req == 0x8921) &&
                !memcmp((void *)arg, "lo\0", 3);
-  if (fix_lo) ((char *)arg)[2] = '0';
+  if (fix_lo)
+    ((char *)arg)[2] = '0';
   out = RET(ioctl(fd, r, (void *)arg));
-  if (fix_lo) ((char *)arg)[2] = 0;
-  if (out == 0 && arg &&
-      (req == 0x8915 || req == 0x8917 || req == 0x8919 || req == 0x891b)) {
+  if (fix_lo)
+    ((char *)arg)[2] = 0;
+  if (out == 0 && arg && (req == 0x8915 || req == 0x8917 || req == 0x8919 || req == 0x891b)) {
     /* sockaddr do Darwin: len@0 fam@1; Linux: family u16@0. Porta/addr
      * ficam nos mesmos offsets (2/4). AF_INET6: Darwin 30 -> Linux 10. */
     unsigned char *a = (unsigned char *)arg + 16;
     uint16_t fam = a[1];
-    if (fam == 30) fam = 10;
+    if (fam == 30)
+      fam = 10;
     *(uint16_t *)a = fam;
   }
   if (out == -1 && req == 0x5413 && arg) {
     struct winsize *ws = (struct winsize *)arg;
-    ws->ws_row = 24; ws->ws_col = 80;
+    ws->ws_row = 24;
+    ws->ws_col = 80;
     ws->ws_xpixel = ws->ws_ypixel = 0;
     out = 0;
   }
-  if (elf_debug()) fprintf(stderr, "[DBG] ioctl(%d,%#lx) -> %ld\n", fd, req, out);
+  if (elf_debug())
+    fprintf(stderr, "[DBG] ioctl(%d,%#lx) -> %ld\n", fd, req, out);
   return out;
 }
 long hook_faccessat2(int dirfd, const char *path, int mode, int flags) {
@@ -6969,16 +8238,31 @@ long hook_faccessat2(int dirfd, const char *path, int mode, int flags) {
 long hook_faccessat(int dirfd, const char *path, int mode, int flags) {
   int mflags = 0;
   char mapped[EOM_PATH_CAP];
-  if (flags & LINUX_AT_SYMLINK_NOFOLLOW) mflags |= AT_SYMLINK_NOFOLLOW;
-  if (flags & LINUX_AT_EACCESS) mflags |= AT_EACCESS;
-  path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
-  if (!path) return RET(-1);
+  if (flags & LINUX_AT_SYMLINK_NOFOLLOW)
+    mflags |= AT_SYMLINK_NOFOLLOW;
+  if (flags & LINUX_AT_EACCESS)
+    mflags |= AT_EACCESS;
+  path =
+      map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path)
+    return RET(-1);
   return RET(faccessat(mac_dirfd(dirfd), path, mode, mflags));
 }
 long hook_chdir(const char *path) {
   char mapped[EOM_PATH_CAP];
   const char *host = map_guest_path(path, mapped, sizeof(mapped));
-  return host ? RET(chdir(host)) : RET(-1);
+  if (!host)
+    return RET(-1);
+  long r = RET(chdir(host));
+  if (r == 0) {
+    /* Keep the lfs view in sync: after cd /dev/x11, "." must list the
+     * masked entries instead of the empty host directory. */
+    char real[EOM_PATH_CAP], guest[EOM_PATH_CAP];
+    if (realpath(host, real) &&
+        !eom_path_reverse(g_chroot_dir, g_proc_root, real, guest, sizeof(guest)))
+      lfs_setcwd(guest);
+  }
+  return r;
 }
 long hook_chroot(const char *path) {
   char mapped[EOM_PATH_CAP];
@@ -6986,25 +8270,42 @@ long hook_chroot(const char *path) {
   if (eom_hard_mode() == EOM_HARD_MACOS) {
     /* Ja estamos num chroot(2) nativo: o pedido do convidado vira um
      * chroot real relativo a raiz atual (o processo roda como root). */
-    if (!path) return fail(14);
-    if (chroot(path)) return RET(-1);
+    if (!path)
+      return fail(14);
+    if (chroot(path))
+      return RET(-1);
     return RET(chdir("/"));
   }
-  if (eom_bind_count()) return fail(16); /* do not silently remap existing binds */
+  if (eom_bind_count())
+    return fail(16); /* do not silently remap existing binds */
   const char *p = map_guest_path(path, mapped, sizeof(mapped));
-  if (!p) return RET(-1);
-  if (!realpath(p, real)) return fail(2); /* ENOENT */
+  if (!p)
+    return RET(-1);
+  if (!realpath(p, real))
+    return fail(2); /* ENOENT */
   struct stat st;
-  if (stat(real, &st) < 0) return fail(2);
-  if (!S_ISDIR(st.st_mode)) return fail(20); /* ENOTDIR */
+  if (stat(real, &st) < 0)
+    return fail(2);
+  if (!S_ISDIR(st.st_mode))
+    return fail(20); /* ENOTDIR */
   /* Emulacao: nao mudamos a raiz do processo host, so a traducao de
    * caminhos do convidado. */
   g_chroot_dir = strdup(real);
   return 0;
 }
-long hook_fchdir(int fd) { return RET(fchdir(fd)); }
+long hook_fchdir(int fd) {
+  if (fd >= LFS_FD_BASE) {
+    char guest[EOM_PATH_CAP], host[EOM_PATH_CAP];
+    if (lfs_fd_path(fd, guest, sizeof(guest)))
+      return fail(9); /* EBADF */
+    const char *p = map_guest_path(guest, host, sizeof(host));
+    return p ? RET(chdir(p)) : RET(-1);
+  }
+  return RET(fchdir(fd));
+}
 long hook_lseek(int fd, long offset, int whence) {
-  if (fd >= LFS_FD_BASE) return RET(lfs_lseek(fd, offset, whence));
+  if (fd >= LFS_FD_BASE)
+    return RET(lfs_lseek(fd, offset, whence));
   long r = RET(lseek(fd, offset, whence));
   if (elf_debug())
     fprintf(stderr, "[DBG] lseek(%d,%ld,%d) -> %ld\n", fd, offset, whence, r);
@@ -7012,22 +8313,26 @@ long hook_lseek(int fd, long offset, int whence) {
 }
 long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   char mapped[EOM_PATH_CAP];
-  if (!path) return fail(14);
+  if (!path)
+    return fail(14);
   /* Estes caminhos sao devices (nao symlinks) do ponto de vista do
    * convidado: readlink deve dar EINVAL, senao o realpath do screen
    * desiste ao tentar resolver /dev/pts/N. */
-  if (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx") ||
-      !strcmp(path, "/dev/tty") || !strncmp(path, "/dev/pts/", 9))
+  if (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx") || !strcmp(path, "/dev/tty") ||
+      !strncmp(path, "/dev/pts/", 9))
     return fail(22);
   /* /proc/self/fd/N: o ttyname compara o stat do alvo com fstat(fd).
    * Para ptys devolvemos /dev/pts/N, que o resto dos hooks resolve. */
   const char *fdp = NULL;
-  if (!strncmp(path, "/proc/self/fd/", 14)) fdp = path + 14;
-  else if (!strncmp(path, "/proc/thread-self/fd/", 21)) fdp = path + 21;
+  if (!strncmp(path, "/proc/self/fd/", 14))
+    fdp = path + 14;
+  else if (!strncmp(path, "/proc/thread-self/fd/", 21))
+    fdp = path + 21;
   else if (!strncmp(path, "/proc/", 6)) {
     char *end;
     strtoul(path + 6, &end, 10);
-    if (end != path + 6 && !strncmp(end, "/fd/", 4)) fdp = end + 4;
+    if (end != path + 6 && !strncmp(end, "/fd/", 4))
+      fdp = end + 4;
   }
   if (fdp && *fdp) {
     char *end;
@@ -7035,7 +8340,8 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
     if (!*end && fd >= 0 && fd <= 0x7fffffff) {
       unsigned int n;
       if (eom_pty_fd_number((int)fd, &n) == 0) {
-        if (!bufsiz) return fail(22);
+        if (!bufsiz)
+          return fail(22);
         char tmp[32];
         int len = snprintf(tmp, sizeof(tmp), "/dev/pts/%u", n);
         size_t c = (size_t)len < bufsiz ? (size_t)len : bufsiz;
@@ -7045,16 +8351,39 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
     }
   }
   long v = lfs_readlink(path, buf, bufsiz);
-  if (v >= 0) return v;
+  if (v >= 0)
+    return v;
+  /* /proc entries are materialized on open; refresh them here too so
+   * readlink("/proc/self/fd/N") finds the symlink. */
+  if (path[0] == '/')
+    proc_refresh(path);
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
-  if (!path) return RET(-1);
-  return RET(readlinkat(mac_dirfd(dirfd), path, buf, bufsiz));
+  if (!path)
+    return RET(-1);
+  char target[EOM_PATH_CAP];
+  ssize_t n = readlinkat(mac_dirfd(dirfd), path, target, sizeof(target) - 1);
+  if (n < 0)
+    return RET(n);
+  target[n] = 0;
+  /* The proc tree links to host paths; report the guest view instead so
+   * callers can reopen the result through the VFS. */
+  char guest[EOM_PATH_CAP];
+  if (eom_path_reverse(g_chroot_dir, g_proc_root, target, guest, sizeof(guest)))
+    memcpy(guest, target, (size_t)n + 1);
+  n = (ssize_t)strlen(guest);
+  size_t c = (size_t)n < bufsiz ? (size_t)n : bufsiz;
+  if (c)
+    memcpy(buf, guest, c);
+  return (long)c;
 }
 long hook_getcwd(char *buf, size_t size) {
-  if (!buf) return fail(14);
+  if (!buf)
+    return fail(14);
   char host[EOM_PATH_CAP];
-  if (!getcwd(host, sizeof(host))) return RET(-1);
-  if (eom_path_reverse(g_chroot_dir, g_proc_root, host, buf, size)) return RET(-1);
+  if (!getcwd(host, sizeof(host)))
+    return RET(-1);
+  if (eom_path_reverse(g_chroot_dir, g_proc_root, host, buf, size))
+    return RET(-1);
   return strlen(buf) + 1;
 }
 long hook_mkdirat(int dirfd, const char *path, int mode) {
@@ -7066,47 +8395,53 @@ long hook_mkdirat(int dirfd, const char *path, int mode) {
    * existir". Removemos as barras finais so para o mkdir. */
   if (path) {
     size_t n = strlen(path);
-    if (n >= sizeof(clean)) return fail(36); /* ENAMETOOLONG */
+    if (n >= sizeof(clean))
+      return fail(36); /* ENAMETOOLONG */
     memcpy(clean, path, n + 1);
-    while (n > 1 && clean[n - 1] == '/') clean[--n] = 0;
+    while (n > 1 && clean[n - 1] == '/')
+      clean[--n] = 0;
     path = clean;
   }
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
   if (!path) {
     if (elf_debug())
-      fprintf(stderr, "[DBG] mkdirat(dir=%d,'%s') map failed errno=%d\n",
-              dirfd, guest ? guest : "?", errno);
+      fprintf(stderr, "[DBG] mkdirat(dir=%d,'%s') map failed errno=%d\n", dirfd,
+              guest ? guest : "?", errno);
     return RET(-1);
   }
   long rc = RET(mkdirat(mac_dirfd(dirfd), path, (mode_t)mode));
   if (elf_debug())
-    fprintf(stderr, "[DBG] mkdirat(dir=%d,'%s'->'%s') -> %ld\n", dirfd,
-            guest ? guest : "?", path, rc);
+    fprintf(stderr, "[DBG] mkdirat(dir=%d,'%s'->'%s') -> %ld\n", dirfd, guest ? guest : "?", path,
+            rc);
   return rc;
 }
 long hook_unlinkat(int dirfd, const char *path, int flags) {
   int mflags = (flags & LINUX_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
-  if (!path) return RET(-1);
+  if (!path)
+    return RET(-1);
   return RET(unlinkat(mac_dirfd(dirfd), path, mflags));
 }
-long hook_renameat(int olddir, const char *oldpath, int newdir,
-                   const char *newpath) {
+long hook_renameat(int olddir, const char *oldpath, int newdir, const char *newpath) {
   char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
   oldpath = map_guest_path_at(olddir, oldpath, 0, m1, sizeof(m1));
-  if (!oldpath) return RET(-1);
+  if (!oldpath)
+    return RET(-1);
   newpath = map_guest_path_at(newdir, newpath, 0, m2, sizeof(m2));
-  if (!newpath) return RET(-1);
+  if (!newpath)
+    return RET(-1);
   return RET(renameat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath));
 }
-long hook_renameat2(int olddir, const char *oldpath, int newdir,
-                    const char *newpath, unsigned flags) {
+long hook_renameat2(int olddir, const char *oldpath, int newdir, const char *newpath,
+                    unsigned flags) {
   char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
   oldpath = map_guest_path_at(olddir, oldpath, 0, m1, sizeof(m1));
-  if (!oldpath) return RET(-1);
+  if (!oldpath)
+    return RET(-1);
   newpath = map_guest_path_at(newdir, newpath, 0, m2, sizeof(m2));
-  if (!newpath) return RET(-1);
+  if (!newpath)
+    return RET(-1);
   if (!flags)
     return RET(renameat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath));
 #ifdef RENAME_EXCL
@@ -7118,11 +8453,18 @@ long hook_renameat2(int olddir, const char *oldpath, int newdir,
   return fail(22); /* EINVAL: RENAME_WHITEOUT nao existe no Darwin */
 }
 long hook_fadvise64(int fd, long long off, long long len, int advice) {
-  (void)fd; (void)off; (void)len; (void)advice;
+  (void)fd;
+  (void)off;
+  (void)len;
+  (void)advice;
   /* Darwin nao tem posix_fadvise; a dica nao pode virar erro. */
   return 0;
 }
-long hook_syncfs(int fd) { (void)fd; sync(); return 0; }
+long hook_syncfs(int fd) {
+  (void)fd;
+  sync();
+  return 0;
+}
 long hook_mlock(const void *addr, size_t len) { return RET(mlock(addr, len)); }
 long hook_mlock2(const void *addr, size_t len, int flags) {
   (void)flags; /* MLOCK_ONFAULT: o Darwin trava tudo, semantica mais forte */
@@ -7135,7 +8477,9 @@ long hook_mlockall(int flags) {
 }
 long hook_munlockall(void) { return 0; }
 long hook_membarrier(int cmd, unsigned flags, int cpu) {
-  (void)cmd; (void)flags; (void)cpu;
+  (void)cmd;
+  (void)flags;
+  (void)cpu;
   /* Barreiras de memoria sao dicas de desempenho: o Darwin ja garante a
    * coerencia. QUERY responde "nenhum comando" e os demais viram no-op. */
   return 0;
@@ -7145,58 +8489,65 @@ long hook_pkey_mprotect(void *addr, size_t len, int prot, int pkey) {
   return RET(mprotect(addr, len, prot));
 }
 long hook_pkey_alloc(unsigned flags, unsigned long init_val) {
-  (void)flags; (void)init_val;
+  (void)flags;
+  (void)init_val;
   return 1; /* chave ficticia; pkey_free aceita qualquer valor */
 }
-long hook_pkey_free(int pkey) { (void)pkey; return 0; }
+long hook_pkey_free(int pkey) {
+  (void)pkey;
+  return 0;
+}
 
 /* ---- xattr: ABI Linux -> API Darwin ---------------------------------- */
 enum { XA_SET, XA_GET, XA_LIST, XA_REMOVE };
-static long xattr_do(int op, int fd, const char *path, const char *name,
-                     void *value, size_t size, int flags, int nofollow) {
+static long xattr_do(int op, int fd, const char *path, const char *name, void *value, size_t size,
+                     int flags, int nofollow) {
   int mflags = nofollow ? XATTR_NOFOLLOW : 0;
   char mapped[EOM_PATH_CAP];
   const char *hp = path;
   if (fd < 0) {
-    if (!path) return fail(14);
+    if (!path)
+      return fail(14);
     hp = map_guest_path_at(-100, path, !nofollow, mapped, sizeof(mapped));
-    if (!hp) return RET(-1);
+    if (!hp)
+      return RET(-1);
   }
   switch (op) {
   case XA_SET:
-    if (flags & 1) mflags |= XATTR_CREATE;   /* XATTR_CREATE */
-    if (flags & 2) mflags |= XATTR_REPLACE;  /* XATTR_REPLACE */
-    if (fd >= 0) return RET(fsetxattr(fd, name, value, size, 0, mflags));
+    if (flags & 1)
+      mflags |= XATTR_CREATE; /* XATTR_CREATE */
+    if (flags & 2)
+      mflags |= XATTR_REPLACE; /* XATTR_REPLACE */
+    if (fd >= 0)
+      return RET(fsetxattr(fd, name, value, size, 0, mflags));
     return RET(setxattr(hp, name, value, size, 0, mflags));
   case XA_GET:
-    if (fd >= 0) return RET(fgetxattr(fd, name, value, size, 0, mflags));
+    if (fd >= 0)
+      return RET(fgetxattr(fd, name, value, size, 0, mflags));
     return RET(getxattr(hp, name, value, size, 0, mflags));
   case XA_LIST:
-    if (fd >= 0) return RET(flistxattr(fd, value, size, mflags));
+    if (fd >= 0)
+      return RET(flistxattr(fd, value, size, mflags));
     return RET(listxattr(hp, value, size, mflags));
   default:
-    if (fd >= 0) return RET(fremovexattr(fd, name, mflags));
+    if (fd >= 0)
+      return RET(fremovexattr(fd, name, mflags));
     return RET(removexattr(hp, name, mflags));
   }
 }
-long hook_setxattr(const char *path, const char *name, const void *value,
-                   size_t size, int flags) {
+long hook_setxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
   return xattr_do(XA_SET, -1, path, name, (void *)value, size, flags, 0);
 }
-long hook_lsetxattr(const char *path, const char *name, const void *value,
-                    size_t size, int flags) {
+long hook_lsetxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
   return xattr_do(XA_SET, -1, path, name, (void *)value, size, flags, 1);
 }
-long hook_fsetxattr(int fd, const char *name, const void *value, size_t size,
-                    int flags) {
+long hook_fsetxattr(int fd, const char *name, const void *value, size_t size, int flags) {
   return xattr_do(XA_SET, fd, NULL, name, (void *)value, size, flags, 0);
 }
-long hook_getxattr(const char *path, const char *name, void *value,
-                   size_t size) {
+long hook_getxattr(const char *path, const char *name, void *value, size_t size) {
   return xattr_do(XA_GET, -1, path, name, value, size, 0, 0);
 }
-long hook_lgetxattr(const char *path, const char *name, void *value,
-                    size_t size) {
+long hook_lgetxattr(const char *path, const char *name, void *value, size_t size) {
   return xattr_do(XA_GET, -1, path, name, value, size, 0, 1);
 }
 long hook_fgetxattr(int fd, const char *name, void *value, size_t size) {
@@ -7222,12 +8573,14 @@ long hook_fremovexattr(int fd, const char *name) {
 }
 
 /* ---- splice/vmsplice: copia entre fds (pipes inclusos) ---------------- */
-long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out,
-                 size_t len, unsigned flags) {
+long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out, size_t len,
+                 unsigned flags) {
   (void)flags;
-  if (len > (1u << 20)) len = 1u << 20;
+  if (len > (1u << 20))
+    len = 1u << 20;
   char *b = malloc(len ? len : 1);
-  if (!b) return fail(12);
+  if (!b)
+    return fail(12);
   ssize_t r;
   if (!off_in) {
     ssize_t pk = peek_take(fd_in, b, len);
@@ -7239,11 +8592,12 @@ long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out,
     free(b);
     return r == 0 ? 0 : RET(-1);
   }
-  ssize_t w = off_out ? pwrite(fd_out, b, (size_t)r, (off_t)*off_out)
-                     : write(fd_out, b, (size_t)r);
+  ssize_t w = off_out ? pwrite(fd_out, b, (size_t)r, (off_t)*off_out) : write(fd_out, b, (size_t)r);
   if (w > 0) {
-    if (off_in) *off_in += r;
-    if (off_out) *off_out += w;
+    if (off_in)
+      *off_in += r;
+    if (off_out)
+      *off_out += w;
   }
   free(b);
   return w < 0 ? RET(-1) : (long)w;
@@ -7284,32 +8638,47 @@ typedef struct {
   char __rest[128 - 48];
 } linux_siginfo_t;
 long hook_waitid(int idtype, int id, void *infop, int options) {
-  if (!infop) return fail(14);
+  if (!infop)
+    return fail(14);
   linux_siginfo_t *si = (linux_siginfo_t *)infop;
   memset(si, 0, sizeof(*si));
   int pid;
   switch (idtype) {
-  case 0: pid = -1; break;  /* P_ALL */
-  case 1: pid = id; break;   /* P_PID */
-  case 2: pid = -id; break;  /* P_PGID */
-  case 3: {                 /* P_PIDFD */
+  case 0:
+    pid = -1;
+    break; /* P_ALL */
+  case 1:
+    pid = id;
+    break; /* P_PID */
+  case 2:
+    pid = -id;
+    break;  /* P_PGID */
+  case 3: { /* P_PIDFD */
     int p = pidfd_pid(id);
-    if (p < 0) return fail(9);
+    if (p < 0)
+      return fail(9);
     pid = p;
     break;
   }
-  default: return fail(22);
+  default:
+    return fail(22);
   }
   int wopt = 0;
-  if (options & 1) wopt |= WNOHANG;      /* WNOHANG */
-  if (options & 2) wopt |= WUNTRACED;    /* WSTOPPED */
+  if (options & 1)
+    wopt |= WNOHANG; /* WNOHANG */
+  if (options & 2)
+    wopt |= WUNTRACED; /* WSTOPPED */
   int status = 0;
   pid_t r = waitpid(pid, &status, wopt);
-  if (r < 0) return RET(-1);
-  if (r == 0) return 0;
+  if (r < 0)
+    return RET(-1);
+  if (r == 0)
+    return 0;
   si->si_signo = 17; /* SIGCHLD */
-  if (WIFEXITED(status)) { si->si_code = 1; si->si_status = WEXITSTATUS(status); }
-  else if (WIFSIGNALED(status)) {
+  if (WIFEXITED(status)) {
+    si->si_code = 1;
+    si->si_status = WEXITSTATUS(status);
+  } else if (WIFSIGNALED(status)) {
     si->si_code = WCOREDUMP(status) ? 3 : 2;
     si->si_status = WTERMSIG(status);
   } else if (WIFSTOPPED(status)) {
@@ -7317,7 +8686,9 @@ long hook_waitid(int idtype, int id, void *infop, int options) {
     si->si_status = WSTOPSIG(status);
   }
 #ifdef WIFCONTINUED
-  else if (WIFCONTINUED(status)) { si->si_code = 6; }
+  else if (WIFCONTINUED(status)) {
+    si->si_code = 6;
+  }
 #endif
   si->si_pid = (int)r;
   si->si_uid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
@@ -7325,25 +8696,27 @@ long hook_waitid(int idtype, int id, void *infop, int options) {
 }
 
 /* ---- execveat -------------------------------------------------------- */
-long hook_execveat(int dirfd, const char *path, const char **argv,
-                   const char **envp, int flags) {
-  if (!path) return fail(14);
+long hook_execveat(int dirfd, const char *path, const char **argv, const char **envp, int flags) {
+  if (!path)
+    return fail(14);
   char host[EOM_PATH_CAP], guest[EOM_PATH_CAP];
   if (!*path) {
-    if (!(flags & 0x1000)) return fail(2); /* AT_EMPTY_PATH */
-    if (fcntl(dirfd, F_GETPATH, host) < 0) return RET(-1);
+    if (!(flags & 0x1000))
+      return fail(2); /* AT_EMPTY_PATH */
+    if (fcntl(dirfd, F_GETPATH, host) < 0)
+      return RET(-1);
     if (eom_path_reverse(g_chroot_dir, g_proc_root, host, guest, sizeof(guest)))
       return fail(2);
     return hook_execve(guest, argv, envp);
   }
   if (dirfd == -100)
     return hook_execve(path, argv, envp);
-  if (fcntl(dirfd, F_GETPATH, host) < 0) return RET(-1);
+  if (fcntl(dirfd, F_GETPATH, host) < 0)
+    return RET(-1);
   if (eom_path_reverse(g_chroot_dir, g_proc_root, host, guest, sizeof(guest)))
     return fail(2);
   char full[EOM_PATH_CAP];
-  if (snprintf(full, sizeof(full), "%s/%s", guest, path) >=
-      (int)sizeof(full))
+  if (snprintf(full, sizeof(full), "%s/%s", guest, path) >= (int)sizeof(full))
     return fail(36);
   return hook_execve(full, argv, envp);
 }
@@ -7352,8 +8725,10 @@ typedef struct {
   uint64_t flags, mode, resolve;
 } linux_open_how_t;
 long hook_openat2(int dirfd, const char *path, const void *how, size_t size) {
-  if (!path) return fail(14);
-  if (!how || size < sizeof(linux_open_how_t)) return fail(22);
+  if (!path)
+    return fail(14);
+  if (!how || size < sizeof(linux_open_how_t))
+    return fail(22);
   const linux_open_how_t *h = how;
   /* RESOLVE_* nao tem equivalente: o mapeamento de caminhos ja resolve
    * symlinks no namespace do convidado. */
@@ -7364,16 +8739,21 @@ long hook_noop(void) { return 0; }
 
 /* ---- close_range ----------------------------------------------------- */
 long hook_close_range(unsigned first, unsigned last, unsigned flags) {
-  if (first > last) return fail(22);
-  if (flags & ~(2u | 4u)) return fail(22);
+  if (first > last)
+    return fail(22);
+  if (flags & ~(2u | 4u))
+    return fail(22);
   int maxfd = getdtablesize();
-  if (maxfd < 0) maxfd = 1024;
-  if (last >= (unsigned)maxfd) last = (unsigned)maxfd - 1;
+  if (maxfd < 0)
+    maxfd = 1024;
+  if (last >= (unsigned)maxfd)
+    last = (unsigned)maxfd - 1;
   for (unsigned fd = first; fd <= last; fd++) {
     if (flags & 4) { /* CLOSE_RANGE_CLOEXEC */
       fcntl((int)fd, F_SETFD, FD_CLOEXEC);
     } else {
-      if ((int)fd == eom_session_fd()) continue;
+      if ((int)fd == eom_session_fd())
+        continue;
       hook_close_fd((int)fd);
     }
   }
@@ -7389,18 +8769,20 @@ struct linux_file_handle {
   int handle_type;
   unsigned char f_handle[];
 };
-long hook_name_to_handle_at(int dirfd, const char *path, void *handle,
-                            int *mount_id, int flags) {
-  if (!handle) return fail(14);
+long hook_name_to_handle_at(int dirfd, const char *path, void *handle, int *mount_id, int flags) {
+  if (!handle)
+    return fail(14);
   struct linux_file_handle *fh = handle;
   char hp[EOM_PATH_CAP], gp[EOM_PATH_CAP];
   const char *host;
   if (path && !*path && (flags & 0x1000)) { /* AT_EMPTY_PATH */
-    if (fcntl(dirfd, F_GETPATH, hp) < 0) return RET(-1);
+    if (fcntl(dirfd, F_GETPATH, hp) < 0)
+      return RET(-1);
     host = hp;
   } else {
     host = map_guest_path_at(dirfd, path, !(flags & 0x100), hp, sizeof(hp));
-    if (!host) return RET(-1);
+    if (!host)
+      return RET(-1);
   }
   if (eom_path_reverse(g_chroot_dir, g_proc_root, host, gp, sizeof(gp)))
     snprintf(gp, sizeof(gp), "%s", host);
@@ -7412,23 +8794,26 @@ long hook_name_to_handle_at(int dirfd, const char *path, void *handle,
   memcpy(fh->f_handle, gp, need);
   fh->handle_bytes = (unsigned)need;
   fh->handle_type = EOM_HANDLE_MAGIC;
-  if (mount_id) *mount_id = 1;
+  if (mount_id)
+    *mount_id = 1;
   return 0;
 }
 long hook_open_by_handle_at(int mount_fd, void *handle, int flags) {
   (void)mount_fd;
   struct linux_file_handle *fh = handle;
-  if (!fh || fh->handle_type != EOM_HANDLE_MAGIC) return fail(22);
+  if (!fh || fh->handle_type != EOM_HANDLE_MAGIC)
+    return fail(22);
   const char *p = (const char *)fh->f_handle;
-  if (!memchr(p, 0, fh->handle_bytes)) return fail(22);
+  if (!memchr(p, 0, fh->handle_bytes))
+    return fail(22);
   return hook_openat(-100, p, flags, 0);
 }
 
 /* ---- process_vm_readv/writev ---------------------------------------- */
-static long process_vm_copy(int pid, const struct iovec *liov,
-                            unsigned long liovcnt, const struct iovec *riov,
-                            unsigned long riovcnt, int to_remote) {
-  if (pid != 0 && pid != getpid()) return fail(1); /* sem task port */
+static long process_vm_copy(int pid, const struct iovec *liov, unsigned long liovcnt,
+                            const struct iovec *riov, unsigned long riovcnt, int to_remote) {
+  if (pid != 0 && pid != getpid())
+    return fail(1); /* sem task port */
   size_t done = 0;
   unsigned long li = 0, ri = 0;
   size_t loff = 0, roff = 0;
@@ -7438,38 +8823,46 @@ static long process_vm_copy(int pid, const struct iovec *liov,
     size_t n = lrem < rrem ? lrem : rrem;
     char *l = (char *)liov[li].iov_base + loff;
     char *r = (char *)riov[ri].iov_base + roff;
-    if (to_remote) memcpy(r, l, n);
-    else memcpy(l, r, n);
+    if (to_remote)
+      memcpy(r, l, n);
+    else
+      memcpy(l, r, n);
     done += n;
     loff += n;
     roff += n;
-    if (loff == liov[li].iov_len) { li++; loff = 0; }
-    if (roff == riov[ri].iov_len) { ri++; roff = 0; }
+    if (loff == liov[li].iov_len) {
+      li++;
+      loff = 0;
+    }
+    if (roff == riov[ri].iov_len) {
+      ri++;
+      roff = 0;
+    }
   }
   return (long)done;
 }
-long hook_process_vm_readv(int pid, const struct iovec *liov,
-                           unsigned long liovcnt, const struct iovec *riov,
-                           unsigned long riovcnt, unsigned long flags) {
+long hook_process_vm_readv(int pid, const struct iovec *liov, unsigned long liovcnt,
+                           const struct iovec *riov, unsigned long riovcnt, unsigned long flags) {
   (void)flags;
   return process_vm_copy(pid, liov, liovcnt, riov, riovcnt, 0);
 }
-long hook_process_vm_writev(int pid, const struct iovec *liov,
-                            unsigned long liovcnt, const struct iovec *riov,
-                            unsigned long riovcnt, unsigned long flags) {
+long hook_process_vm_writev(int pid, const struct iovec *liov, unsigned long liovcnt,
+                            const struct iovec *riov, unsigned long riovcnt, unsigned long flags) {
   (void)flags;
   return process_vm_copy(pid, liov, liovcnt, riov, riovcnt, 1);
 }
 
 /* ---- get_mempolicy (NUMA nao existe no Darwin: default) -------------- */
-long hook_get_mempolicy(int *mode, unsigned long *nodemask,
-                        unsigned long maxnode, void *addr,
+long hook_get_mempolicy(int *mode, unsigned long *nodemask, unsigned long maxnode, void *addr,
                         unsigned long flags) {
-  (void)addr; (void)flags;
-  if (mode) *mode = 0; /* MPOL_DEFAULT */
+  (void)addr;
+  (void)flags;
+  if (mode)
+    *mode = 0; /* MPOL_DEFAULT */
   if (nodemask && maxnode) {
     unsigned long bytes = (maxnode + 7) / 8;
-    if (bytes > 128) bytes = 128;
+    if (bytes > 128)
+      bytes = 128;
     memset(nodemask, 0, bytes);
   }
   return 0;
@@ -7486,7 +8879,8 @@ struct linux_sched_attr {
 };
 long hook_sched_getattr(int pid, void *attr, unsigned size, unsigned flags) {
   (void)flags;
-  if (!attr || size < 48) return fail(22);
+  if (!attr || size < 48)
+    return fail(22);
   struct linux_sched_attr *a = attr;
   unsigned copy = size < sizeof(*a) ? size : (unsigned)sizeof(*a);
   memset(a, 0, copy);
@@ -7497,72 +8891,99 @@ long hook_sched_getattr(int pid, void *attr, unsigned size, unsigned flags) {
 }
 long hook_sched_setattr(int pid, void *attr, unsigned flags) {
   (void)flags;
-  if (!attr) return fail(14);
+  if (!attr)
+    return fail(14);
   struct linux_sched_attr *a = attr;
-  if (a->size < 48) return fail(22);
+  if (a->size < 48)
+    return fail(22);
   setpriority(PRIO_PROCESS, pid, a->sched_nice);
   return 0;
 }
 
 /* ---- pidfd ----------------------------------------------------------- */
 long hook_pidfd_open(int pid, unsigned flags) {
-  if (flags) return fail(22);
-  if (pid <= 0) return fail(22);
-  if (kill(pid, 0) < 0 && errno != EPERM) return RET(-1);
+  if (flags)
+    return fail(22);
+  if (pid <= 0)
+    return fail(22);
+  /* Mesma visibilidade do /proc: dentro de um chroot, um pidfd so pode
+   * apontar para processos da raiz (propria sessao ou irmaos). */
+  if (g_chroot_dir && *g_chroot_dir && !eom_guest_pid_visible(pid))
+    return fail(3);
+  if (kill(pid, 0) < 0 && errno != EPERM)
+    return RET(-1);
   int pfd = eom_pidfd_make(pid);
   return pfd < 0 ? RET(-1) : pfd;
 }
 long hook_pidfd_send_signal(int pidfd, int sig, void *info, unsigned flags) {
   (void)info;
   int pid = pidfd_pid(pidfd);
-  if (pid < 0) return fail(9);
-  if (flags) return fail(22);
+  if (elf_debug())
+    fprintf(stderr, "[DBG] pidfd_send_signal(fd=%d sig=%d flags=%u pid=%d)\n",
+            pidfd, sig, flags, pid);
+  if (pid < 0)
+    return fail(9);
+  if (flags)
+    return fail(22);
+  if (g_chroot_dir && *g_chroot_dir && !eom_guest_pid_visible(pid))
+    return fail(3);
   return RET(kill(pid, sig));
 }
 long hook_pidfd_getfd(int pidfd, int targetfd, unsigned flags) {
-  (void)targetfd; (void)flags;
-  if (pidfd_pid(pidfd) < 0) return fail(9);
+  (void)targetfd;
+  (void)flags;
+  if (pidfd_pid(pidfd) < 0)
+    return fail(9);
   return fail(1); /* sem task port para duplicar fd de outro processo */
 }
-long hook_sync_file_range(int fd, long long off, long long nbytes,
-                          unsigned flags) {
-  (void)off; (void)nbytes;
+long hook_sync_file_range(int fd, long long off, long long nbytes, unsigned flags) {
+  (void)off;
+  (void)nbytes;
   if (flags & 4) /* SYNC_FILE_RANGE_WAIT_AFTER */
     return RET(fsync(fd));
   return 0;
 }
-long hook_remap_file_pages(void *addr, size_t size, int prot, size_t pgoff,
-                           int flags) {
-  (void)addr; (void)size; (void)prot; (void)pgoff; (void)flags;
+long hook_remap_file_pages(void *addr, size_t size, int prot, size_t pgoff, int flags) {
+  (void)addr;
+  (void)size;
+  (void)prot;
+  (void)pgoff;
+  (void)flags;
   return 0; /* obsoleto no Linux; o mapeamento atual permanece */
 }
 long hook_sched_rr_get_interval(int pid, struct timespec *tp) {
   (void)pid;
-  if (!tp) return fail(14);
+  if (!tp)
+    return fail(14);
   tp->tv_sec = 0;
   tp->tv_nsec = 1000000; /* fatia round-robin ficticia de 1 ms */
   return 0;
 }
-long hook_kcmp(int pid1, int pid2, int type, unsigned long idx1,
-               unsigned long idx2) {
-  (void)type; (void)idx1; (void)idx2;
-  if (pid1 == pid2) return 0; /* mesmos recursos */
-  return fail(1);            /* EPERM: sem task port para inspecionar outro */
+long hook_kcmp(int pid1, int pid2, int type, unsigned long idx1, unsigned long idx2) {
+  (void)type;
+  (void)idx1;
+  (void)idx2;
+  if (pid1 == pid2)
+    return 0;     /* mesmos recursos */
+  return fail(1); /* EPERM: sem task port para inspecionar outro */
 }
-long hook_mbind(void *addr, unsigned long len, int mode,
-                unsigned long *nodemask, unsigned long maxnode,
-                unsigned flags) {
-  (void)addr; (void)len; (void)mode; (void)nodemask; (void)maxnode;
+long hook_mbind(void *addr, unsigned long len, int mode, unsigned long *nodemask,
+                unsigned long maxnode, unsigned flags) {
+  (void)addr;
+  (void)len;
+  (void)mode;
+  (void)nodemask;
+  (void)maxnode;
   (void)flags;
   return 0; /* NUMA nao existe no host: politica e dica */
 }
-long hook_set_mempolicy(int mode, unsigned long *nodemask,
-                        unsigned long maxnode) {
-  (void)mode; (void)nodemask; (void)maxnode;
+long hook_set_mempolicy(int mode, unsigned long *nodemask, unsigned long maxnode) {
+  (void)mode;
+  (void)nodemask;
+  (void)maxnode;
   return 0;
 }
-long hook_select(int nfds, void *rfds, void *wfds, void *efds,
-                 struct timeval *tv) {
+long hook_select(int nfds, void *rfds, void *wfds, void *efds, struct timeval *tv) {
   struct timespec ts, *tsp = NULL;
   if (tv) {
     if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000)
@@ -7574,7 +8995,8 @@ long hook_select(int nfds, void *rfds, void *wfds, void *efds,
   return hook_pselect6(nfds, rfds, wfds, efds, tsp, NULL);
 }
 long hook_utime(const char *path, const void *times) {
-  if (!times) return hook_utimensat(-100, path, NULL, 0);
+  if (!times)
+    return hook_utimensat(-100, path, NULL, 0);
   const long *t = times; /* struct utimbuf { time_t actime, modtime } */
   struct timespec ts[2];
   ts[0].tv_sec = t[0];
@@ -7583,44 +9005,52 @@ long hook_utime(const char *path, const void *times) {
   ts[1].tv_nsec = 0;
   return hook_utimensat(-100, path, ts, 0);
 }
-long hook_copy_file_range(int fd_in, long long *off_in, int fd_out,
-                          long long *off_out, size_t len, unsigned flags) {
+long hook_copy_file_range(int fd_in, long long *off_in, int fd_out, long long *off_out, size_t len,
+                          unsigned flags) {
   (void)flags;
   char b[65536];
   size_t total = 0;
   while (total < len) {
     size_t want = len - total;
-    if (want > sizeof(b)) want = sizeof(b);
-    ssize_t r = off_in ? pread(fd_in, b, want, (off_t)*off_in)
-                       : read(fd_in, b, want);
+    if (want > sizeof(b))
+      want = sizeof(b);
+    ssize_t r = off_in ? pread(fd_in, b, want, (off_t)*off_in) : read(fd_in, b, want);
     if (r < 0) {
-      if (!total) return RET(-1);
+      if (!total)
+        return RET(-1);
       break;
     }
-    if (r == 0) break;
-    ssize_t w = off_out ? pwrite(fd_out, b, (size_t)r, (off_t)*off_out)
-                        : write(fd_out, b, (size_t)r);
+    if (r == 0)
+      break;
+    ssize_t w =
+        off_out ? pwrite(fd_out, b, (size_t)r, (off_t)*off_out) : write(fd_out, b, (size_t)r);
     if (w < 0) {
-      if (!total) return RET(-1);
+      if (!total)
+        return RET(-1);
       break;
     }
-    if (off_in) *off_in += r;
-    if (off_out) *off_out += w;
+    if (off_in)
+      *off_in += r;
+    if (off_out)
+      *off_out += w;
     total += (size_t)w;
-    if (w < r) break;
+    if (w < r)
+      break;
   }
   return (long)total;
 }
-long hook_preadv2(int fd, const struct iovec *iov, int iovcnt, long off,
-                  long off_hi, int flags) {
-  (void)off_hi; (void)flags;
-  if (off == -1) return RET(readv(fd, iov, iovcnt));
+long hook_preadv2(int fd, const struct iovec *iov, int iovcnt, long off, long off_hi, int flags) {
+  (void)off_hi;
+  (void)flags;
+  if (off == -1)
+    return RET(readv(fd, iov, iovcnt));
   return hook_preadv(fd, iov, iovcnt, off);
 }
-long hook_pwritev2(int fd, const struct iovec *iov, int iovcnt, long off,
-                   long off_hi, int flags) {
-  (void)off_hi; (void)flags;
-  if (off == -1) return RET(writev(fd, iov, iovcnt));
+long hook_pwritev2(int fd, const struct iovec *iov, int iovcnt, long off, long off_hi, int flags) {
+  (void)off_hi;
+  (void)flags;
+  if (off == -1)
+    return RET(writev(fd, iov, iovcnt));
   return hook_pwritev(fd, iov, iovcnt, off);
 }
 struct linux_mmsghdr {
@@ -7628,11 +9058,10 @@ struct linux_mmsghdr {
   unsigned int msg_len;
   unsigned int __pad;
 };
-long hook_recvmmsg(int fd, void *vec, unsigned vlen, unsigned flags,
-                   struct timespec *timeout) {
+long hook_recvmmsg(int fd, void *vec, unsigned vlen, unsigned flags, struct timespec *timeout) {
   struct linux_mmsghdr *mm = vec;
   unsigned done = 0;
-  int waitforone = (flags & 0x10000) != 0; /* MSG_WAITFORONE */
+  int waitforone = (flags & 0x10000) != 0;             /* MSG_WAITFORONE */
   unsigned gflags = flags & ~(0x10000u | 0x40000000u); /* + MSG_CMSG_CLOEXEC */
   for (unsigned i = 0; i < vlen; i++) {
     if (timeout) {
@@ -7640,59 +9069,74 @@ long hook_recvmmsg(int fd, void *vec, unsigned vlen, unsigned flags,
       struct pollfd p = {fd, POLLIN, 0};
       int pr = poll(&p, 1, ms);
       if (pr == 0) {
-        if (!done) return fail(11); /* EAGAIN */
+        if (!done)
+          return fail(11); /* EAGAIN */
         break;
       }
       if (pr < 0) {
-        if (!done) return RET(-1);
+        if (!done)
+          return RET(-1);
         break;
       }
     }
     long r = hook_recvmsg(fd, &mm[i].msg_hdr, (int)gflags);
     if (r < 0) {
-      if (!done) return r;
+      if (!done)
+        return r;
       break;
     }
     mm[i].msg_len = (unsigned)r;
     done++;
-    if (waitforone) break;
+    if (waitforone)
+      break;
   }
   return (long)done;
 }
 long hook_fchmodat2(int dirfd, const char *path, int mode, int flags) {
-  if (flags & ~0x100) return fail(22);
+  if (flags & ~0x100)
+    return fail(22);
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, !(flags & 0x100), mapped, sizeof(mapped));
-  if (!path) return RET(-1);
-  return RET(fchmodat(mac_dirfd(dirfd), path, (mode_t)mode,
-                      flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0));
+  if (!path)
+    return RET(-1);
+  return RET(
+      fchmodat(mac_dirfd(dirfd), path, (mode_t)mode, flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0));
 }
-long hook_cachestat(int fd, unsigned long cstart, unsigned long clen,
-                    void *cstat, unsigned flags) {
-  (void)fd; (void)cstart; (void)clen; (void)flags;
-  if (cstat) memset(cstat, 0, 32); /* struct cachestat: hits/misses/evicted/recent */
+long hook_cachestat(int fd, unsigned long cstart, unsigned long clen, void *cstat, unsigned flags) {
+  (void)fd;
+  (void)cstart;
+  (void)clen;
+  (void)flags;
+  if (cstat)
+    memset(cstat, 0, 32); /* struct cachestat: hits/misses/evicted/recent */
   return 0;
 }
 long hook_mseal(void *addr, size_t len, unsigned long flags) {
-  (void)addr; (void)len; (void)flags;
+  (void)addr;
+  (void)len;
+  (void)flags;
   return 0; /* selagem e uma protecao extra: nao ha equivalente no Darwin */
 }
-long hook_process_madvise(int pidfd, const struct iovec *iov, size_t vlen,
-                          int advice, unsigned flags) {
+long hook_process_madvise(int pidfd, const struct iovec *iov, size_t vlen, int advice,
+                          unsigned flags) {
   (void)flags;
   int pid = pidfd_pid(pidfd);
-  if (pid < 0) return fail(9);
-  if (pid != getpid()) return fail(1);
+  if (pid < 0)
+    return fail(9);
+  if (pid != getpid())
+    return fail(1);
   long total = 0;
   for (size_t i = 0; i < vlen; i++) {
-    if (madvise(iov[i].iov_base, iov[i].iov_len, advice) < 0) return RET(-1);
+    if (madvise(iov[i].iov_base, iov[i].iov_len, advice) < 0)
+      return RET(-1);
     total += (long)iov[i].iov_len;
   }
   return total;
 }
 long hook_sched_setparam(int pid, const void *param) {
   int policy = (int)hook_sched_getscheduler(pid);
-  if (policy < 0) return policy;
+  if (policy < 0)
+    return policy;
   return hook_sched_setscheduler(pid, policy, (void *)param);
 }
 
@@ -7704,9 +9148,7 @@ typedef struct {
   uint32_t magic, maxmsg, msgsize, head, tail, count, pad[2];
 } eom_mq_hdr_t;
 
-static unsigned mq_slot(const eom_mq_hdr_t *h) {
-  return (8u + h->msgsize + 7u) & ~7u;
-}
+static unsigned mq_slot(const eom_mq_hdr_t *h) { return (8u + h->msgsize + 7u) & ~7u; }
 static int mq_host_path(const char *name, char *out, size_t n) {
   if (!name || name[0] != '/' || !name[1]) {
     errno = EINVAL;
@@ -7728,7 +9170,8 @@ static int mq_host_path(const char *name, char *out, size_t n) {
   }
   char qdir[EOM_PATH_CAP];
   snprintf(qdir, sizeof(qdir), "%s/mqueue", dev);
-  if (mkdir(qdir, 01777) && errno != EEXIST) return -1;
+  if (mkdir(qdir, 01777) && errno != EEXIST)
+    return -1;
   if (snprintf(out, n, "%s%s", qdir, name) >= (int)n) {
     errno = ENAMETOOLONG;
     return -1;
@@ -7739,31 +9182,38 @@ static int mq_init_file(int fd, const void *attr) {
   unsigned maxmsg = 10, msgsize = 8192;
   if (attr) {
     const long *a = attr; /* mq_attr: flags, maxmsg, msgsize, curmsgs */
-    if (a[1] > 0) maxmsg = (unsigned)a[1];
-    if (a[2] > 0) msgsize = (unsigned)a[2];
+    if (a[1] > 0)
+      maxmsg = (unsigned)a[1];
+    if (a[2] > 0)
+      msgsize = (unsigned)a[2];
   }
-  if (maxmsg > 65536) maxmsg = 65536;
-  if (msgsize > (1u << 20)) msgsize = 1u << 20;
+  if (maxmsg > 65536)
+    maxmsg = 65536;
+  if (msgsize > (1u << 20))
+    msgsize = 1u << 20;
   eom_mq_hdr_t h;
   memset(&h, 0, sizeof(h));
   h.magic = EOM_MQ_MAGIC;
   h.maxmsg = maxmsg;
   h.msgsize = msgsize;
   unsigned slot = mq_slot(&h);
-  if (ftruncate(fd, (off_t)sizeof(h) + (off_t)maxmsg * slot) < 0) return -1;
+  if (ftruncate(fd, (off_t)sizeof(h) + (off_t)maxmsg * slot) < 0)
+    return -1;
   return pwrite(fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h) ? 0 : -1;
 }
 static int mq_expired(const struct timespec *abs) {
-  if (!abs) return 0;
+  if (!abs)
+    return 0;
   struct timespec now;
   clock_gettime(CLOCK_REALTIME, &now);
-  return now.tv_sec > abs->tv_sec ||
-         (now.tv_sec == abs->tv_sec && now.tv_nsec >= abs->tv_nsec);
+  return now.tv_sec > abs->tv_sec || (now.tv_sec == abs->tv_sec && now.tv_nsec >= abs->tv_nsec);
 }
 static int mq_lock(int fd, const struct timespec *abs, int nonblock) {
   for (;;) {
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
-    if (errno != EWOULDBLOCK && errno != EAGAIN) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+      return 0;
+    if (errno != EWOULDBLOCK && errno != EAGAIN)
+      return -1;
     if (nonblock || mq_expired(abs)) {
       errno = EAGAIN;
       return -1;
@@ -7772,8 +9222,7 @@ static int mq_lock(int fd, const struct timespec *abs, int nonblock) {
   }
 }
 static int mq_read_hdr(int fd, eom_mq_hdr_t *h) {
-  if (pread(fd, h, sizeof(*h), 0) != (ssize_t)sizeof(*h) ||
-      h->magic != EOM_MQ_MAGIC) {
+  if (pread(fd, h, sizeof(*h), 0) != (ssize_t)sizeof(*h) || h->magic != EOM_MQ_MAGIC) {
     errno = EBADF;
     return -1;
   }
@@ -7781,7 +9230,8 @@ static int mq_read_hdr(int fd, eom_mq_hdr_t *h) {
 }
 long hook_mq_open(const char *name, int oflag, int mode, void *attr) {
   char path[EOM_PATH_CAP];
-  if (mq_host_path(name, path, sizeof(path)) < 0) return RET(-1);
+  if (mq_host_path(name, path, sizeof(path)) < 0)
+    return RET(-1);
   int acc = oflag & 3;
   int nbf = (oflag & 0x800) ? O_NONBLOCK : 0;
   int cef = (oflag & 0x80000) ? O_CLOEXEC : 0;
@@ -7796,7 +9246,8 @@ long hook_mq_open(const char *name, int oflag, int mode, void *attr) {
   } else {
     return RET(open(path, acc | nbf | cef));
   }
-  if (fd < 0) return RET(-1);
+  if (fd < 0)
+    return RET(-1);
   if (flock(fd, LOCK_EX) == 0) {
     struct stat st;
     if (fstat(fd, &st) == 0 && st.st_size == 0 && mq_init_file(fd, attr) < 0) {
@@ -7813,22 +9264,27 @@ long hook_mq_open(const char *name, int oflag, int mode, void *attr) {
     close(fd);
     fd = nf;
   } else {
-    if (nbf) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    if (cef) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (nbf)
+      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    if (cef)
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
   }
   return RET(fd);
 }
 long hook_mq_unlink(const char *name) {
   char path[EOM_PATH_CAP];
-  if (mq_host_path(name, path, sizeof(path)) < 0) return RET(-1);
+  if (mq_host_path(name, path, sizeof(path)) < 0)
+    return RET(-1);
   return RET(unlink(path));
 }
 long hook_mq_timedsend(int mqd, const char *msg, size_t len, unsigned prio,
                        const struct timespec *abs) {
-  if (!msg && len) return fail(14);
+  if (!msg && len)
+    return fail(14);
   int nonblock = (fcntl(mqd, F_GETFL) & O_NONBLOCK) != 0;
   for (;;) {
-    if (mq_lock(mqd, abs, nonblock) < 0) return RET(-1);
+    if (mq_lock(mqd, abs, nonblock) < 0)
+      return RET(-1);
     eom_mq_hdr_t h;
     if (mq_read_hdr(mqd, &h) < 0) {
       flock(mqd, LOCK_UN);
@@ -7850,28 +9306,33 @@ long hook_mq_timedsend(int mqd, const char *msg, size_t len, unsigned prio,
       int was_empty = h.count == 0;
       int notify_pid = was_empty ? (int)h.pad[0] : 0;
       int notify_sig = was_empty ? (int)h.pad[1] : 0;
-      if (notify_pid) h.pad[0] = h.pad[1] = 0;
+      if (notify_pid)
+        h.pad[0] = h.pad[1] = 0;
       h.tail = (h.tail + 1) % h.maxmsg;
       h.count++;
       pwrite(mqd, &h, sizeof(h), 0);
       flock(mqd, LOCK_UN);
       if (notify_pid) {
         int hs = lin_to_mac_sig(notify_sig);
-        if (hs > 0) kill(notify_pid, hs);
+        if (hs > 0)
+          kill(notify_pid, hs);
       }
       return 0;
     }
     flock(mqd, LOCK_UN);
-    if (nonblock || mq_expired(abs)) return fail(11); /* EAGAIN */
+    if (nonblock || mq_expired(abs))
+      return fail(11); /* EAGAIN */
     usleep(1000);
   }
 }
 long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
                           const struct timespec *abs) {
-  if (!msg) return fail(14);
+  if (!msg)
+    return fail(14);
   int nonblock = (fcntl(mqd, F_GETFL) & O_NONBLOCK) != 0;
   for (;;) {
-    if (mq_lock(mqd, abs, nonblock) < 0) return RET(-1);
+    if (mq_lock(mqd, abs, nonblock) < 0)
+      return RET(-1);
     eom_mq_hdr_t h;
     if (mq_read_hdr(mqd, &h) < 0) {
       flock(mqd, LOCK_UN);
@@ -7884,13 +9345,13 @@ long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
       }
       uint32_t rh[2];
       off_t off = (off_t)sizeof(h) + (off_t)h.head * mq_slot(&h);
-      if (pread(mqd, rh, sizeof(rh), off) != (ssize_t)sizeof(rh) ||
-          rh[1] > len ||
+      if (pread(mqd, rh, sizeof(rh), off) != (ssize_t)sizeof(rh) || rh[1] > len ||
           (rh[1] && pread(mqd, msg, rh[1], off + 8) != (ssize_t)rh[1])) {
         flock(mqd, LOCK_UN);
         return RET(-1);
       }
-      if (prio) *prio = rh[0];
+      if (prio)
+        *prio = rh[0];
       h.head = (h.head + 1) % h.maxmsg;
       h.count--;
       pwrite(mqd, &h, sizeof(h), 0);
@@ -7898,12 +9359,14 @@ long hook_mq_timedreceive(int mqd, char *msg, size_t len, unsigned *prio,
       return (long)rh[1];
     }
     flock(mqd, LOCK_UN);
-    if (nonblock || mq_expired(abs)) return fail(11);
+    if (nonblock || mq_expired(abs))
+      return fail(11);
     usleep(1000);
   }
 }
 long hook_mq_notify(int mqd, const void *sevp) {
-  if (mq_lock(mqd, NULL, 0) < 0) return RET(-1);
+  if (mq_lock(mqd, NULL, 0) < 0)
+    return RET(-1);
   eom_mq_hdr_t h;
   if (mq_read_hdr(mqd, &h) < 0) {
     flock(mqd, LOCK_UN);
@@ -7937,11 +9400,12 @@ long hook_mq_notify(int mqd, const void *sevp) {
 /* rt_sigtimedwait: o Darwin so tem sigwait (sem timeout nem siginfo), entao
  * consultamos sigpending e usamos sigwait quando o sinal esta pendente. O
  * convidado ja bloqueou o conjunto via rt_sigprocmask. */
-long hook_rt_sigtimedwait(const uint64_t *set, void *info,
-                          const struct timespec *timeout,
+long hook_rt_sigtimedwait(const uint64_t *set, void *info, const struct timespec *timeout,
                           size_t sigsetsize) {
-  if (!set) return fail(14);
-  if (sigsetsize != 8) return fail(22);
+  if (!set)
+    return fail(14);
+  if (sigsetsize != 8)
+    return fail(22);
   uint32_t m = linux_sigset_to_mac(set);
   sigset_t ms;
   sigemptyset(&ms);
@@ -7951,14 +9415,12 @@ long hook_rt_sigtimedwait(const uint64_t *set, void *info,
   uint64_t deadline = 0;
   int has_deadline = 0;
   if (timeout) {
-    if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
-        timeout->tv_nsec >= 1000000000L)
+    if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
       return fail(22);
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
-               (uint64_t)timeout->tv_sec * 1000000000ull +
-               (uint64_t)timeout->tv_nsec;
+               (uint64_t)timeout->tv_sec * 1000000000ull + (uint64_t)timeout->tv_nsec;
     has_deadline = 1;
   }
   for (;;) {
@@ -7986,14 +9448,16 @@ long hook_rt_sigtimedwait(const uint64_t *set, void *info,
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
       uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-      if (n >= deadline) return fail(11); /* EAGAIN */
+      if (n >= deadline)
+        return fail(11); /* EAGAIN */
     }
     usleep(1000);
   }
 }
 
 long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr) {
-  if (mq_lock(mqd, NULL, 0) < 0) return RET(-1);
+  if (mq_lock(mqd, NULL, 0) < 0)
+    return RET(-1);
   eom_mq_hdr_t h;
   if (mq_read_hdr(mqd, &h) < 0) {
     flock(mqd, LOCK_UN);
@@ -8008,14 +9472,15 @@ long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr) {
   }
   if (newattr) {
     const long *na = newattr; /* mq_attr: flags, maxmsg, msgsize, curmsgs */
-    if ((na[1] && (unsigned)na[1] != h.maxmsg) ||
-        (na[2] && (unsigned)na[2] != h.msgsize)) {
+    if ((na[1] && (unsigned)na[1] != h.maxmsg) || (na[2] && (unsigned)na[2] != h.msgsize)) {
       flock(mqd, LOCK_UN);
       return fail(22);
     }
     int fl = fcntl(mqd, F_GETFL);
-    if (na[0] & 0x800) fl |= O_NONBLOCK;
-    else fl &= ~O_NONBLOCK;
+    if (na[0] & 0x800)
+      fl |= O_NONBLOCK;
+    else
+      fl &= ~O_NONBLOCK;
     fcntl(mqd, F_SETFL, fl);
   }
   flock(mqd, LOCK_UN);
@@ -8024,18 +9489,19 @@ long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr) {
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   char mapped[EOM_PATH_CAP];
   linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));
-  if (!linkpath) return RET(-1);
+  if (!linkpath)
+    return RET(-1);
   return RET(symlinkat(target, mac_dirfd(dirfd), linkpath));
 }
-long hook_linkat(int olddir, const char *oldpath, int newdir,
-                 const char *newpath, int flags) {
+long hook_linkat(int olddir, const char *oldpath, int newdir, const char *newpath, int flags) {
   char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
   oldpath = map_guest_path_at(olddir, oldpath, !!(flags & 0x400), m1, sizeof(m1));
-  if (!oldpath) return RET(-1);
+  if (!oldpath)
+    return RET(-1);
   newpath = map_guest_path_at(newdir, newpath, 0, m2, sizeof(m2));
-  if (!newpath) return RET(-1);
-  return RET(linkat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath,
-                    flags));
+  if (!newpath)
+    return RET(-1);
+  return RET(linkat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath, flags));
 }
 long hook_fchmod(int fd, int mode) { return RET(fchmod(fd, (mode_t)mode)); }
 long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
@@ -8043,34 +9509,44 @@ long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
   /* Linux AArch64 fchmodat is a three-argument syscall; x3 is unspecified. */
   flags = 0;
   const char *slave = eom_pty_slave_path(path);
-  if (slave) return RET(fchmodat(AT_FDCWD, slave, (mode_t)mode, 0));
+  if (slave)
+    return RET(fchmodat(AT_FDCWD, slave, (mode_t)mode, 0));
   char mapped[EOM_PATH_CAP];
-  path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
-  if (!path) return RET(-1);
+  path =
+      map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path)
+    return RET(-1);
   return RET(fchmodat(mac_dirfd(dirfd), path, (mode_t)mode, flags));
 }
 long hook_fchown(int fd, int uid, int gid) {
   if (g_chroot_dir && *g_chroot_dir) {
     /* Credenciais do convidado sao virtuais; o dono real no host e o
      * usuario que executa o ElfOnMac. */
-    if (uid >= 0) uid = getuid();
-    if (gid >= 0) gid = getgid();
+    if (uid >= 0)
+      uid = getuid();
+    if (gid >= 0)
+      gid = getgid();
   }
   return RET(fchown(fd, (uid_t)uid, (gid_t)gid));
 }
 long hook_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
   char mapped[PATH_MAX];
   if (g_chroot_dir && *g_chroot_dir) {
-    if (uid >= 0) uid = getuid();
-    if (gid >= 0) gid = getgid();
+    if (uid >= 0)
+      uid = getuid();
+    if (gid >= 0)
+      gid = getgid();
   }
   const char *slave = eom_pty_slave_path(path);
-  if (slave) return RET(fchownat(AT_FDCWD, slave, (uid_t)uid, (gid_t)gid, 0));
-  if (flags & ~LINUX_AT_SYMLINK_NOFOLLOW) return fail(22);
-  path = map_guest_path_at(dirfd,path,!flags,mapped,sizeof(mapped));
-  if (!path) return RET(-1);
-  return RET(fchownat(mac_dirfd(dirfd), path, (uid_t)uid, (gid_t)gid,
-                     flags ? AT_SYMLINK_NOFOLLOW : 0));
+  if (slave)
+    return RET(fchownat(AT_FDCWD, slave, (uid_t)uid, (gid_t)gid, 0));
+  if (flags & ~LINUX_AT_SYMLINK_NOFOLLOW)
+    return fail(22);
+  path = map_guest_path_at(dirfd, path, !flags, mapped, sizeof(mapped));
+  if (!path)
+    return RET(-1);
+  return RET(
+      fchownat(mac_dirfd(dirfd), path, (uid_t)uid, (gid_t)gid, flags ? AT_SYMLINK_NOFOLLOW : 0));
 }
 struct linux_statfs {
   unsigned long f_type, f_bsize;
@@ -8092,55 +9568,67 @@ static void fill_statfs(struct linux_statfs *ls, const struct statfs *ms) {
 }
 long hook_statfs(const char *path, struct linux_statfs *buf) {
   char mapped[EOM_PATH_CAP];
-  if (!path) return fail(14);
+  if (!path)
+    return fail(14);
   const char *original = path;
   /* Com chroot, mapeia antes de statfs: statfs("/") no host responderia pelo
    * volume do sistema, nao pelo volume que hospeda o chroot. /proc e /sys
    * continuam no lfs (arquivos virtuais). */
   if (!(g_chroot_dir && *g_chroot_dir) || eom_lfs_namespace(path)) {
-    if (lfs_statfs(path, buf) == 0) return 0;
+    if (lfs_statfs(path, buf) == 0)
+      return 0;
   }
   path = map_guest_path(path, mapped, sizeof(mapped));
-  if (!path) return RET(-1);
+  if (!path)
+    return RET(-1);
   struct statfs st;
   long r = RET(statfs(path, &st));
-  if (r == -1) return r;
+  if (r == -1)
+    return r;
   fill_statfs(buf, &st);
   /* Ferramentas (lsblk/udev) validam a magia do fs de /sys e /proc. */
-  if (!strncmp(original, "/sys", 4)) buf->f_type = 0x62656572UL;
-  else if (!strncmp(original, "/proc", 5)) buf->f_type = 0x9fa0UL;
+  if (!strncmp(original, "/sys", 4))
+    buf->f_type = 0x62656572UL;
+  else if (!strncmp(original, "/proc", 5))
+    buf->f_type = 0x9fa0UL;
   return 0;
 }
 long hook_fstatfs(int fd, struct linux_statfs *buf) {
-  if (!buf) return fail(14);
-  if (fd >= LFS_FD_BASE) return RET(lfs_fstatfs(fd, buf));
+  if (!buf)
+    return fail(14);
+  if (fd >= LFS_FD_BASE)
+    return RET(lfs_fstatfs(fd, buf));
   struct statfs st;
   long r = RET(fstatfs(fd, &st));
-  if (r == -1) return r;
+  if (r == -1)
+    return r;
   fill_statfs(buf, &st);
   return 0;
 }
-long hook_utimensat(int dirfd, const char *path, const struct timespec *ts,
-                    int flags) {
+long hook_utimensat(int dirfd, const char *path, const struct timespec *ts, int flags) {
   char mapped[EOM_PATH_CAP];
   int nofollow = !!(flags & LINUX_AT_SYMLINK_NOFOLLOW);
-  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)) return fail(22);
+  if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH))
+    return fail(22);
   /* AT_EMPTY_PATH com path vazio age sobre o proprio dirfd. */
-  if (path && !*path && (flags & LINUX_AT_EMPTY_PATH)) path = NULL;
+  if (path && !*path && (flags & LINUX_AT_EMPTY_PATH))
+    path = NULL;
   const char *p = path ? map_guest_path_at(dirfd, path, !nofollow, mapped, sizeof(mapped)) : NULL;
-  if (path && !p) return RET(-1);
+  if (path && !p)
+    return RET(-1);
   /* O Darwin nao aceita path NULL em utimensat: usa futimens. Os bits de
    * flag do Linux nao coincidem com os do Darwin (0x100 vs 0x20). */
-  long r = p ? RET(utimensat(mac_dirfd(dirfd), p, ts,
-                             nofollow ? AT_SYMLINK_NOFOLLOW : 0))
+  long r = p ? RET(utimensat(mac_dirfd(dirfd), p, ts, nofollow ? AT_SYMLINK_NOFOLLOW : 0))
              : RET(futimens(dirfd, ts));
   if (elf_debug())
-    fprintf(stderr, "[DBG] utimensat(%d,'%s',%p%s%s, %d) -> %ld\n", dirfd, p,
-            (const void *)ts,
+    fprintf(stderr, "[DBG] utimensat(%d,'%s',%p%s%s, %d) -> %ld\n", dirfd, p, (const void *)ts,
             ts ? " [" : "", ts ? "times]" : "", flags, r);
   return r;
 }
-long hook_sync(void) { sync(); return 0; }
+long hook_sync(void) {
+  sync();
+  return 0;
+}
 long hook_fsync(int fd) { return RET(fsync(fd)); }
 long hook_readahead(int fd, int64_t offset, size_t count) {
   (void)offset;
@@ -8167,8 +9655,10 @@ static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   ls->st_uid = ms->st_uid;
   ls->st_gid = ms->st_gid;
   if (g_chroot_dir && *g_chroot_dir) {
-    if (ms->st_uid == getuid()) ls->st_uid = 0;
-    if (ms->st_gid == getgid()) ls->st_gid = 0;
+    if (ms->st_uid == getuid())
+      ls->st_uid = 0;
+    if (ms->st_gid == getgid())
+      ls->st_gid = 0;
     /* chroot nativo: o dono original do rootfs tambem e root. */
     if (eom_hard_mode() == EOM_HARD_MACOS) {
       if (eom_hard_owner_uid() >= 0 && (int)ms->st_uid == eom_hard_owner_uid())
@@ -8204,33 +9694,37 @@ static void fill_guest_stat(void *out, const struct stat *ms) {
 }
 
 long hook_fstat(int fd, struct linux_stat *buf) {
-  if (!buf) return fail(14);
+  if (!buf)
+    return fail(14);
   if (fd >= LFS_FD_BASE) {
-    if (lfs_fstat(fd, (linux_stat_t *)buf) == 0) return 0;
+    if (lfs_fstat(fd, (linux_stat_t *)buf) == 0)
+      return 0;
     return fail(9); /* EBADF */
   }
   struct stat st;
   long r = RET(fstat(fd, &st));
   if (elf_debug())
-    fprintf(stderr, "[DBG] fstat(%d) size=%lld -> %p\n", fd,
-            (long long)st.st_size, buf);
-  if (r < 0) return r;
+    fprintf(stderr, "[DBG] fstat(%d) size=%lld -> %p\n", fd, (long long)st.st_size, buf);
+  if (r < 0)
+    return r;
   fill_guest_stat(buf, &st);
   return 0;
 }
-long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
-                     int flags) {
-  if (!buf) return fail(14);
+long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int flags) {
+  if (!buf)
+    return fail(14);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (path && !strcmp(path, "/dev/null")) {
     struct stat st;
-    if (stat("/dev/null", &st)) return RET(-1);
+    if (stat("/dev/null", &st))
+      return RET(-1);
     fill_guest_stat(buf, &st);
     return 0;
   }
   if (path && (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/pts/ptmx"))) {
     struct stat st;
-    if (stat("/dev/ptmx", &st)) return RET(-1);
+    if (stat("/dev/ptmx", &st))
+      return RET(-1);
     fill_guest_stat(buf, &st);
     return 0;
   }
@@ -8238,16 +9732,16 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
     const char *slave = eom_pty_slave_path(path);
     if (slave) {
       struct stat st;
-      if (stat(slave, &st)) return RET(-1);
+      if (stat(slave, &st))
+        return RET(-1);
       fill_guest_stat(buf, &st);
       return 0;
     }
   }
-  if (path && dirfd == -100 &&
-      (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0))
+  if (path && dirfd == -100 && (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0))
     proc_refresh(path);
-  if (path && !strcmp(path, "/dev/full") &&
-      !(g_chroot_dir && g_chroot_dir[0]) && !(flags & 0x100)) {
+  if (path && !strcmp(path, "/dev/full") && !(g_chroot_dir && g_chroot_dir[0]) &&
+      !(flags & 0x100)) {
     /* stat sintetico de /dev/full (major 1, minor 7) */
     struct linux_stat ls;
     memset(&ls, 0, sizeof(ls));
@@ -8267,7 +9761,8 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
     return 0;
   }
   char mapped[EOM_PATH_CAP];
-  if (!path) return fail(14);
+  if (!path)
+    return fail(14);
   /* AT_EMPTY_PATH sobre um fd virtual (/proc, /sys): o fstat do Darwin nao
    * conhece estes fds, que vivem na tabela do lfs. */
   if (!path[0] && (flags & LINUX_AT_EMPTY_PATH) && dirfd >= LFS_FD_BASE)
@@ -8288,21 +9783,24 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
       root = root_real;
       rootlen = strlen(root);
     }
-    if (hd && !strncmp(hd, root, rootlen) &&
-        (hd[rootlen] == '/' || hd[rootlen] == 0)) {
+    if (hd && !strncmp(hd, root, rootlen) && (hd[rootlen] == '/' || hd[rootlen] == 0)) {
       char guest[1200];
       snprintf(guest, sizeof(guest), "/proc%s/%s", hd + rootlen, path);
       proc_refresh(guest);
       struct stat st;
       long r = RET(fstatat(mac_dirfd(dirfd), path, &st, 0));
-      if (r < 0) return r;
+      if (r < 0)
+        return r;
       fill_guest_stat(buf, &st);
       return 0;
     }
   }
-  if (lfs_stat(path, (linux_stat_t *)buf) == 0) return 0;
-  path = map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
-  if (!path) return RET(-1);
+  if (lfs_stat(path, (linux_stat_t *)buf) == 0)
+    return 0;
+  path =
+      map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
+  if (!path)
+    return RET(-1);
   struct stat st;
   int mflags = (flags & LINUX_AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0;
   long r;
@@ -8319,13 +9817,14 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf,
       fprintf(stderr, " %llx", (unsigned long long)w[k]);
     fprintf(stderr, "\n");
   }
-  if (r < 0) return r;
+  if (r < 0)
+    return r;
   fill_guest_stat(buf, &st);
   if (elf_debug()) {
-    fprintf(stderr, "[DBG] filled st_size=%ld words:",
-            ((struct linux_stat *)buf)->st_size);
+    fprintf(stderr, "[DBG] filled st_size=%ld words:", ((struct linux_stat *)buf)->st_size);
     uint64_t *w = (uint64_t *)buf;
-    for (int k = 0; k < 16; k++) fprintf(stderr, " %llx", (unsigned long long)w[k]);
+    for (int k = 0; k < 16; k++)
+      fprintf(stderr, " %llx", (unsigned long long)w[k]);
     fprintf(stderr, "\n");
   }
   return 0;
@@ -8350,12 +9849,12 @@ struct linux_statx {
 };
 #define STATX_BASIC_STATS 0x7ff
 
-long hook_statx(int dirfd, const char *path, int flags, unsigned int mask,
-                void *buf) {
+long hook_statx(int dirfd, const char *path, int flags, unsigned int mask, void *buf) {
   (void)mask;
   struct linux_stat ls;
   long r = hook_newfstatat(dirfd, path, &ls, flags);
-  if (r < 0) return r;
+  if (r < 0)
+    return r;
   struct linux_statx *sx = (struct linux_statx *)buf;
   memset(sx, 0, sizeof(*sx));
   uint64_t dev = (uint64_t)ls.st_dev;
@@ -8400,16 +9899,23 @@ long hook_getdents64(int fd, void *buf, size_t count) {
  * tem de avançar entre chamadas (fdopendir() faz rewind se aberto de novo). */
 long impl_getdents64(int fd, void *buf, size_t count) {
   if (fd >= LFS_FD_BASE) {
-    if(count>LONG_MAX)return fail(22);
-    return RET(lfs_getdents(fd,buf,(long)count));
+    if (count > LONG_MAX)
+      return fail(22);
+    return RET(lfs_getdents(fd, buf, (long)count));
   }
-  if (fd < 0 || fd >= MAX_DIRFDS) return fail(9); /* EBADF */
+  if (fd < 0 || fd >= MAX_DIRFDS)
+    return fail(9); /* EBADF */
   DIR *dir = g_dirs[fd];
   if (!dir) {
     int dupfd = dup(fd);
-    if (dupfd == -1) return RET(dupfd);
+    if (dupfd == -1)
+      return RET(dupfd);
     dir = fdopendir(dupfd);
-    if (!dir) { int e = errno; close(dupfd); return -to_linux_errno(e); }
+    if (!dir) {
+      int e = errno;
+      close(dupfd);
+      return -to_linux_errno(e);
+    }
     g_dirs[fd] = dir;
   }
 
@@ -8421,12 +9927,13 @@ long impl_getdents64(int fd, void *buf, size_t count) {
      * position so a full buffer never loses entries. */
     long pos = telldir(dir);
     de = readdir(dir);
-    if (!de) break;
+    if (!de)
+      break;
     size_t namelen = strlen(de->d_name);
-    size_t reclen =
-        (offsetof(struct linux_dirent64, d_name) + namelen + 1 + 7) & ~7UL;
+    size_t reclen = (offsetof(struct linux_dirent64, d_name) + namelen + 1 + 7) & ~7UL;
     if (used + reclen > count) {
-      if (pos >= 0) seekdir(dir, pos);
+      if (pos >= 0)
+        seekdir(dir, pos);
       break;
     }
     struct linux_dirent64 *ld = (struct linux_dirent64 *)(out + used);
@@ -8436,9 +9943,8 @@ long impl_getdents64(int fd, void *buf, size_t count) {
     ld->d_type = de->d_type;
     memcpy(ld->d_name, de->d_name, namelen + 1);
     if (elf_debug())
-      fprintf(stderr, "[DBG] dent '%s' type=%d off=%lld reclen=%u used=%zu/%zu\n",
-              de->d_name, de->d_type, (long long)ld->d_off, ld->d_reclen, used,
-              count);
+      fprintf(stderr, "[DBG] dent '%s' type=%d off=%lld reclen=%u used=%zu/%zu\n", de->d_name,
+              de->d_type, (long long)ld->d_off, ld->d_reclen, used, count);
     used += reclen;
   }
   return (long)used;
@@ -8449,7 +9955,8 @@ long impl_getdents64(int fd, void *buf, size_t count) {
  * ============================================================ */
 static int elf_debug(void) {
   static int v = -1;
-  if (v < 0) v = getenv("ELFONMAC_DEBUG") != NULL;
+  if (v < 0)
+    v = getenv("ELFONMAC_DEBUG") != NULL;
   return v;
 }
 
@@ -8461,14 +9968,15 @@ long hook_munmap_g(void *addr, size_t len) {
    * Move the trampoline marker to a per-thread landing stack before
    * dropping the mapping, so the next svc can stage its save frame. */
   uint64_t *frame = g_in_guest_thread ? eom_cur_frame() : NULL;
-  if (frame && frame[480/8] - (uintptr_t)addr < len) {
+  if (frame && frame[480 / 8] - (uintptr_t)addr < len) {
     static __thread _Alignas(16) uint8_t landing[16384];
     uint8_t *marker = landing + sizeof(landing) - 16;
-    memcpy(marker,(void *)(uintptr_t)frame[480/8],16);
-    long rc = RET(eom_vm_unmap(addr,len));
+    memcpy(marker, (void *)(uintptr_t)frame[480 / 8], 16);
+    long rc = RET(eom_vm_unmap(addr, len));
     if (!rc) {
-      frame[480/8] = (uintptr_t)marker;
-      if ((uintptr_t)g_clear_child_tid - (uintptr_t)addr < len) g_clear_child_tid = NULL;
+      frame[480 / 8] = (uintptr_t)marker;
+      if ((uintptr_t)g_clear_child_tid - (uintptr_t)addr < len)
+        g_clear_child_tid = NULL;
     }
     return rc;
   }
@@ -8536,8 +10044,8 @@ static void eom_record_guest_map(void *addr, size_t len) {
 
 static int eom_range_is_guest_owned(uintptr_t start, uintptr_t end) {
   uintptr_t heap = (uintptr_t)guest_heap_base;
-  if (guest_heap_base && heap <= UINTPTR_MAX - guest_heap_size &&
-      start >= heap && end <= heap + guest_heap_size)
+  if (guest_heap_base && heap <= UINTPTR_MAX - guest_heap_size && start >= heap &&
+      end <= heap + guest_heap_size)
     return 1;
   int owned = 0;
   pthread_mutex_lock(&eom_guest_maps_lock);
@@ -8571,9 +10079,8 @@ static int eom_fixed_overlaps_host(void *addr, size_t len) {
     vm_region_basic_info_data_64_t info;
     mach_port_t object = MACH_PORT_NULL;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    kern_return_t kr = mach_vm_region(
-        mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-        (vm_region_info_t)&info, &count, &object);
+    kern_return_t kr = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &count, &object);
     if (object != MACH_PORT_NULL)
       mach_port_deallocate(mach_task_self(), object);
     if (kr != KERN_SUCCESS || region >= end)
@@ -8599,27 +10106,26 @@ static int eom_fixed_overlaps_host(void *addr, size_t len) {
 /* ELF PT_LOAD may end mid-page while the file continues with section data.
  * Linux loaders zero the remainder of that page for the segment's BSS; a
  * plain Darwin file mmap exposes those following file bytes instead. */
-static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len,
-                                       int prot, int flags, off_t off) {
+static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len, int prot, int flags,
+                                       off_t off) {
   uint64_t ps = g_guest_page_size;
-  if (fd < 0 || !addr || !len || !(prot & PROT_WRITE) ||
-      !(flags & 0x02) || (flags & 0x20) || ps < 4096 ||
-      (ps & (ps - 1)) || off < 0)
+  /* A MAP_FIXED address identifies a virtual segment, but the file offset
+   * alone cannot distinguish PT_LOAD segments that share the same page.
+   * ELF loaders zero their own segment tails with the correct load bias. */
+  if (fd < 0 || !addr || !len || !(prot & PROT_WRITE) || !(flags & 0x02) ||
+      (flags & (0x10 | 0x20)) ||
+      ps < 4096 || (ps & (ps - 1)) || off < 0)
     return;
   Elf64_Ehdr eh;
-  if (pread(fd, &eh, sizeof(eh), 0) != sizeof(eh) ||
-      memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
-      eh.e_phentsize != sizeof(Elf64_Phdr) || !eh.e_phnum ||
-      eh.e_phnum > 256)
+  if (pread(fd, &eh, sizeof(eh), 0) != sizeof(eh) || memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
+      eh.e_phentsize != sizeof(Elf64_Phdr) || !eh.e_phnum || eh.e_phnum > 256)
     return;
   uint64_t page_mask = ps - 1;
   for (uint16_t i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
-    if (pread(fd, &ph, sizeof(ph),
-              (off_t)eh.e_phoff + (off_t)i * sizeof(ph)) != sizeof(ph))
+    if (pread(fd, &ph, sizeof(ph), (off_t)eh.e_phoff + (off_t)i * sizeof(ph)) != sizeof(ph))
       return;
-    if (ph.p_type != PT_LOAD || !ph.p_filesz ||
-        (ph.p_offset & ~page_mask) != (uint64_t)off)
+    if (ph.p_type != PT_LOAD || !ph.p_filesz || (ph.p_offset & ~page_mask) != (uint64_t)off)
       continue;
     uint64_t va_page = ph.p_vaddr & ~page_mask;
     uint64_t file_page = ph.p_offset & ~page_mask;
@@ -8637,11 +10143,10 @@ static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len,
       if (j == i)
         continue;
       Elf64_Phdr other;
-      if (pread(fd, &other, sizeof(other),
-                (off_t)eh.e_phoff + (off_t)j * sizeof(other)) != sizeof(other))
+      if (pread(fd, &other, sizeof(other), (off_t)eh.e_phoff + (off_t)j * sizeof(other)) !=
+          sizeof(other))
         return;
-      if (other.p_type == PT_LOAD && other.p_filesz &&
-          other.p_vaddr < va_page + tail_end &&
+      if (other.p_type == PT_LOAD && other.p_filesz && other.p_vaddr < va_page + tail_end &&
           other.p_vaddr + other.p_filesz > seg_end) {
         shared_tail = 1;
         break;
@@ -8651,55 +10156,57 @@ static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len,
       continue;
     memset((uint8_t *)addr + tail_start, 0, (size_t)(tail_end - tail_start));
     if (getenv("EOM_DEBUG_MMAP"))
-      fprintf(stderr, "[MMAP] zero ELF PT_LOAD tail @%p +%#llx..%#llx\n",
-              addr, (unsigned long long)tail_start,
-              (unsigned long long)tail_end);
+      fprintf(stderr, "[MMAP] zero ELF PT_LOAD tail @%p +%#llx..%#llx\n", addr,
+              (unsigned long long)tail_start, (unsigned long long)tail_end);
   }
 }
-
 
 static int io_uring_is_ring(int fd);
 static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off);
 static void io_uring_close(int fd);
-void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
-                 off_t off) {
+void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_MMAP"))
-    fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n",
-            addr, len, prot, flags, fd, (unsigned long long)off);
+    fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n", addr, len,
+            prot, flags, fd, (unsigned long long)off);
   int noreplace = !!(flags & 0x100000);
-  if (fd >= 0 && fd == eom_session_fd()) return (void *)(long)-9;
-  if (!len || off < 0 || (uint64_t)off > INT64_MAX - len ||
-      len > EOM_VM_MAX_IMAGE * 2)
+  if (fd >= 0 && fd == eom_session_fd())
+    return (void *)(long)-9;
+  if (!len || off < 0 || (uint64_t)off > INT64_MAX - len || len > EOM_VM_MAX_IMAGE * 2)
     return (void *)(long)-22;
   if ((flags & 3) != 1 && (flags & 3) != 2)
     return (void *)(long)-22;
   int mf = 0;
-  if (flags & 0x01) mf |= MAP_SHARED;
-  if (flags & 0x02) mf |= MAP_PRIVATE;
+  if (flags & 0x01)
+    mf |= MAP_SHARED;
+  if (flags & 0x02)
+    mf |= MAP_PRIVATE;
   int fixed = (flags & 0x10) != 0;
-  if (fixed) mf |= MAP_FIXED;
+  if (fixed)
+    mf |= MAP_FIXED;
   /* MAP_ANONYMOUS do Linux e 0x20; no Darwin 0x20 e MAP_RENAME e o
    * anonimo e MAP_ANON (0x1000). MAP_DENYWRITE(0x800) e
    * MAP_EXECUTABLE(0x1000) do Linux colidem com MAP_JIT/MAP_ANON do
    * Darwin: so traduzimos o que tem significado equivalente. */
   int linux_anon = (flags & 0x20) != 0;
-  if (linux_anon) mf |= MAP_ANON;
-  if (!(mf & (MAP_SHARED | MAP_PRIVATE))) mf |= MAP_PRIVATE;
+  if (linux_anon)
+    mf |= MAP_ANON;
+  if (!(mf & (MAP_SHARED | MAP_PRIVATE)))
+    mf |= MAP_PRIVATE;
 
   /* Linux ignora o endereço sugerido quando MAP_FIXED não foi pedido. */
-  if (!fixed && !noreplace) addr = NULL;
+  if (!fixed && !noreplace)
+    addr = NULL;
   if (fd >= 0 && io_uring_is_ring(fd))
     return io_uring_mmap(fd, addr, len, prot, off);
 
   /* The brk image cannot be replaced by guest MAP_FIXED. A legitimate
    * anonymous guard request may only change permissions inside that image. */
-  if (fixed && !noreplace && linux_anon && prot == PROT_NONE && addr &&
-      guest_heap_base && (uintptr_t)addr >= (uintptr_t)guest_heap_base &&
+  if (fixed && !noreplace && linux_anon && prot == PROT_NONE && addr && guest_heap_base &&
+      (uintptr_t)addr >= (uintptr_t)guest_heap_base &&
       (uintptr_t)addr - (uintptr_t)guest_heap_base < guest_heap_size &&
       len <= guest_heap_size - ((uintptr_t)addr - (uintptr_t)guest_heap_base)) {
-    return eom_vm_protect(addr, len, PROT_NONE) == 0 ? addr :
-           (void *)(long)-to_linux_errno(errno);
+    return eom_vm_protect(addr, len, PROT_NONE) == 0 ? addr : (void *)(long)-to_linux_errno(errno);
   }
   if (fixed && addr && eom_fixed_overlaps_host(addr, len)) {
     if (getenv("EOM_DEBUG_MMAP"))
@@ -8717,7 +10224,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
    * e depois patcheado pelo JIT. */
   if ((prot & PROT_EXEC) && fd >= 0 && !(mf & MAP_ANON)) {
     int af = (mf & ~MAP_SHARED) | MAP_PRIVATE | MAP_ANON;
-    void *r = eom_vm_map(addr, len, PROT_READ | PROT_WRITE, af, -1, 0, noreplace);
+    void *r;
+#if defined(__aarch64__) || defined(__arm64__)
+    if (!fixed && !noreplace && len >= 64ULL * 1024 * 1024)
+      r = eom_vm_map_code_image(len);
+    else
+#endif
+      r = eom_vm_map(addr, len, PROT_READ | PROT_WRITE, af, -1, 0, noreplace);
     if (r != MAP_FAILED) {
       /* Loop: a single pread may return short (signal/EOF tail), which
        * would silently zero the tail of large segments (mode tables,
@@ -8725,13 +10238,15 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
       size_t done = 0;
       while (done < len) {
         ssize_t n = pread(fd, (uint8_t *)r + done, len - done, off + done);
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EINTR)
+          continue;
         if (n < 0) {
           int saved = errno;
           eom_vm_unmap(r, len);
           return (void *)(long)-to_linux_errno(saved);
         }
-        if (!n) break;
+        if (!n)
+          break;
         done += (size_t)n;
       }
       eom_record_guest_map(r, len);
@@ -8745,36 +10260,38 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
         if (ieh.e_shoff && ieh.e_shentsize == sizeof(Elf64_Shdr)) {
           for (int i = 0; i < ieh.e_shnum; i++) {
             Elf64_Shdr ish;
-            if (pread(fd, &ish, sizeof(ish),
-                      ieh.e_shoff + (off_t)i * sizeof(ish)) != sizeof(ish))
+            if (pread(fd, &ish, sizeof(ish), ieh.e_shoff + (off_t)i * sizeof(ish)) != sizeof(ish))
               break;
             if (ish.sh_flags & SHF_EXECINSTR)
               arch_add_exec_range(ish.sh_addr, ish.sh_size);
           }
         }
+        uint64_t page_mask = g_guest_page_size - 1;
         Elf64_Phdr iph;
         for (int i = 0; i < ieh.e_phnum; i++) {
-          if (pread(fd, &iph, sizeof(iph),
-                    ieh.e_phoff + (off_t)i * sizeof(iph)) != sizeof(iph))
+          if (pread(fd, &iph, sizeof(iph), ieh.e_phoff + (off_t)i * sizeof(iph)) != sizeof(iph))
             break;
           if (iph.p_type != PT_LOAD || !(iph.p_flags & PF_X))
             continue;
-          if ((iph.p_offset & ~0xfffULL) == (uint64_t)off) {
+          if ((iph.p_offset & ~page_mask) == (uint64_t)off) {
+            uint64_t segment_start = iph.p_vaddr & ~page_mask;
 #if defined(__x86_64__)
             /* Per-image ISA lists: this library has its own %fs: sites. */
             char modpath[4096];
             if (fcntl(fd, F_GETPATH, modpath) == 0) {
               arch_reset_isa_lists();
-              eom_auto_instruction_lists(modpath, iph.p_vaddr & ~0xfffULL,
-                                         (iph.p_vaddr & ~0xfffULL) + len, 0);
+              eom_auto_instruction_lists(modpath, segment_start, segment_start + len, 0);
             }
 #endif
-            arch_patch_module(r, iph.p_vaddr & ~0xfffULL, len);
+#if defined(__aarch64__) || defined(__arm64__)
+            arch_patch_module_sections(r, segment_start, len);
+#else
+            arch_patch_module(r, segment_start, len);
+#endif
             /* Sandbox the x18 rewrite to libraries too: Darwin restores the
              * platform x18 on exception returns and libraries mapped by the
              * guest's ld.so never pass through the main load path. */
-            if (getenv("EOM_X18_REWRITE_LIBS") &&
-                !strcmp(getenv("EOM_X18_REWRITE_LIBS"), "1"))
+            if (getenv("EOM_X18_REWRITE_LIBS") && !strcmp(getenv("EOM_X18_REWRITE_LIBS"), "1"))
               (void)eom_x18_rewrite_mapping(fd, &ieh, r, (uint64_t)off, len);
             break;
           }
@@ -8796,14 +10313,15 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
       if (r == MAP_FAILED && getenv("EOM_DEBUG_MMAP")) {
         char mp[1024] = "?";
         fcntl(fd, F_GETPATH, mp, sizeof(mp));
-        fprintf(stderr, "[MMAP] exec-copy FAIL %s fd=%d addr=%p len=%#zx off=%#llx errno=%d\n",
-                mp, fd, addr, len, (unsigned long long)off, errno);
+        fprintf(stderr, "[MMAP] exec-copy FAIL %s fd=%d addr=%p len=%#zx off=%#llx errno=%d\n", mp,
+                fd, addr, len, (unsigned long long)off, errno);
       }
       if (elf_debug() || getenv("EOM_DEBUG_MMAP")) {
         char mp[1024] = "?";
         fcntl(fd, F_GETPATH, mp, sizeof(mp));
-        fprintf(stderr, "[MMAP] exec-copy %s fd=%d addr=%p len=%#zx off=%#llx prot=%x flags=%x -> %p\n",
-                mp, fd, addr, len, (unsigned long long)off, prot, flags, r);
+        fprintf(stderr,
+                "[MMAP] exec-copy %s fd=%d addr=%p len=%#zx off=%#llx prot=%x flags=%x -> %p\n", mp,
+                fd, addr, len, (unsigned long long)off, prot, flags, r);
       }
     }
     return r == MAP_FAILED ? (void *)(long)-to_linux_errno(errno) : r;
@@ -8814,14 +10332,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
    * varios candidatos. */
   if (g_prefer_low_mmap && prot == PROT_NONE && !noreplace && !(mf & MAP_FIXED) &&
       (mf & MAP_ANON) && len >= 0x10000 && jit_region_external) {
-    uintptr_t start = (uintptr_t)jit_region_external +
-                      jit_region_external_size + 0x1000000;
+    uintptr_t start = (uintptr_t)jit_region_external + jit_region_external_size + 0x1000000;
     for (int t = 0; t < 24; t++) {
       void *want = (void *)((start + (uintptr_t)t * 0x400000ULL) & ~0xfffffULL);
       void *r = eom_vm_map(want, len, prot, mf & ~MAP_FIXED, -1, 0, 0);
-      if (r == MAP_FAILED) continue;
-      int64_t d = (int64_t)(uintptr_t)r -
-                  (int64_t)(uintptr_t)jit_region_external;
+      if (r == MAP_FAILED)
+        continue;
+      int64_t d = (int64_t)(uintptr_t)r - (int64_t)(uintptr_t)jit_region_external;
       if (d > -0x6000000 && d < 0x6000000) {
         eom_record_guest_map(r, len);
         eom_add_module((uintptr_t)r, len, "lib-reserva");
@@ -8842,8 +10359,8 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
   if (getenv("EOM_DEBUG_MMAP") && fd >= 0) {
     char mp[1024] = "?";
     fcntl(fd, F_GETPATH, mp, sizeof(mp));
-    fprintf(stderr, "[MMAP] file %s fd=%d addr=%p len=%#zx off=%#llx prot=%x flags=%x -> %p\n",
-            mp, fd, addr, len, (unsigned long long)off, prot, flags, r);
+    fprintf(stderr, "[MMAP] file %s fd=%d addr=%p len=%#zx off=%#llx prot=%x flags=%x -> %p\n", mp,
+            fd, addr, len, (unsigned long long)off, prot, flags, r);
   }
   int saved_errno = errno;
   if (r != MAP_FAILED && fd >= 0) {
@@ -8858,25 +10375,24 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd,
   if (elf_debug() && len > (1ULL << 30))
     fprintf(stderr, "[DBG] HUGE mmap len=%#zx lr=%p\n", len, guest_lr());
   if (elf_debug())
-    fprintf(stderr,
-            "[DBG] mmap(%p,%#zx,prot=%x,flags=%x,fd=%d,off=%#llx) -> %p errno=%d\n",
-            addr, len, prot, flags, fd, (unsigned long long)off, res,
-            r == MAP_FAILED ? saved_errno : 0);
+    fprintf(stderr, "[DBG] mmap(%p,%#zx,prot=%x,flags=%x,fd=%d,off=%#llx) -> %p errno=%d\n", addr,
+            len, prot, flags, fd, (unsigned long long)off, res, r == MAP_FAILED ? saved_errno : 0);
   return res;
 }
-long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
-                 void *newaddr) {
+long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags, void *newaddr) {
   (void)newaddr;
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
-  if (!oldsize || !newsize || flags & ~1 ||
-      oldsize > SIZE_MAX - (page-1) || newsize > SIZE_MAX - (page-1))
+  if (!oldsize || !newsize || flags & ~1 || oldsize > SIZE_MAX - (page - 1) ||
+      newsize > SIZE_MAX - (page - 1))
     return fail(22);
-  size_t old = (oldsize + page-1) & ~(page-1);
-  size_t new = (newsize + page-1) & ~(page-1);
-  if (!eom_vm_can_read(oldaddr, old)) return fail(14);
-  if (new == old) return (long)oldaddr;
+  size_t old = (oldsize + page - 1) & ~(page - 1);
+  size_t new = (newsize + page - 1) & ~(page - 1);
+  if (!eom_vm_can_read(oldaddr, old))
+    return fail(14);
+  if (new == old)
+    return (long)oldaddr;
   if (new < old) {
-    long rc = RET(eom_vm_unmap((char *)oldaddr + new, old-new));
+    long rc = RET(eom_vm_unmap((char *)oldaddr + new, old - new));
     return rc < 0 ? rc : (long)oldaddr;
   }
   /* Do not copy arbitrary guest pointers to host malloc memory. Growing
@@ -8886,63 +10402,81 @@ long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags,
 long hook_madvise(void *addr, size_t len, int advice) {
   return RET(eom_vm_advise(addr, len, advice));
 }
-long hook_msync(void *addr, size_t len, int flags) {
-  return RET(eom_vm_sync(addr, len, flags));
-}
+long hook_msync(void *addr, size_t len, int flags) { return RET(eom_vm_sync(addr, len, flags)); }
 long hook_mincore(void *addr, size_t len, unsigned char *vec) {
   return RET(eom_vm_mincore(addr, len, vec));
 }
 
 static int linux_resource(int r) {
   switch (r) {
-  case 0: return RLIMIT_CPU;
-  case 1: return RLIMIT_FSIZE;
-  case 2: return RLIMIT_DATA;
-  case 3: return RLIMIT_STACK;
-  case 4: return RLIMIT_CORE;
-  case 5: return RLIMIT_RSS;
-  case 6: return RLIMIT_NPROC;
-  case 7: return RLIMIT_NOFILE;
-  case 8: return RLIMIT_MEMLOCK;
-  case 9: return RLIMIT_AS;
-  default: return -1;
+  case 0:
+    return RLIMIT_CPU;
+  case 1:
+    return RLIMIT_FSIZE;
+  case 2:
+    return RLIMIT_DATA;
+  case 3:
+    return RLIMIT_STACK;
+  case 4:
+    return RLIMIT_CORE;
+  case 5:
+    return RLIMIT_RSS;
+  case 6:
+    return RLIMIT_NPROC;
+  case 7:
+    return RLIMIT_NOFILE;
+  case 8:
+    return RLIMIT_MEMLOCK;
+  case 9:
+    return RLIMIT_AS;
+  default:
+    return -1;
   }
 }
 /* Linux struct rlimit: 2 x 64-bit; macOS: 2 x 64-bit -- same layout */
-struct linux_rlimit { uint64_t rlim_cur, rlim_max; };
+struct linux_rlimit {
+  uint64_t rlim_cur, rlim_max;
+};
 
 /* Darwin's poll()/select() treat descriptors at or above RLIMIT_NOFILE as
  * invalid, while Linux keeps already-open descriptors usable after a process
  * lowers the limit (sshd's sandbox sets it to zero). Track the guest's value
  * and keep a host floor so existing descriptors stay valid. */
-static struct { uint64_t cur, max; int set; } g_guest_nofile;
+static struct {
+  uint64_t cur, max;
+  int set;
+} g_guest_nofile;
 #define EOM_NOFILE_FLOOR 1024
 static int nofile_host_set(uint64_t cur, uint64_t max) {
   struct rlimit hard;
-  if (getrlimit(RLIMIT_NOFILE, &hard)) return -1;
+  if (getrlimit(RLIMIT_NOFILE, &hard))
+    return -1;
   /* Never lower the host hard limit: it cannot be raised again and Darwin
    * would start rejecting every descriptor above it. The guest sees its
    * own value through hook_getrlimit instead. */
   struct rlimit rl;
   rl.rlim_max = max > hard.rlim_max ? max : hard.rlim_max;
   rl.rlim_cur = cur < EOM_NOFILE_FLOOR ? EOM_NOFILE_FLOOR : cur;
-  if (rl.rlim_cur > rl.rlim_max) rl.rlim_cur = rl.rlim_max;
+  if (rl.rlim_cur > rl.rlim_max)
+    rl.rlim_cur = rl.rlim_max;
   int r = setrlimit(RLIMIT_NOFILE, &rl);
   if (r && rl.rlim_max > hard.rlim_max) {
     rl.rlim_max = hard.rlim_max;
-    if (rl.rlim_cur > rl.rlim_max) rl.rlim_cur = rl.rlim_max;
+    if (rl.rlim_cur > rl.rlim_max)
+      rl.rlim_cur = rl.rlim_max;
     r = setrlimit(RLIMIT_NOFILE, &rl);
   }
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[DBG] nofile guest=%llu/%llu host=%llu/%llu r=%d\n",
-            (unsigned long long)cur, (unsigned long long)max,
-            (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max, r);
+    fprintf(stderr, "[DBG] nofile guest=%llu/%llu host=%llu/%llu r=%d\n", (unsigned long long)cur,
+            (unsigned long long)max, (unsigned long long)rl.rlim_cur,
+            (unsigned long long)rl.rlim_max, r);
   return r;
 }
 
 long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
                     struct linux_rlimit *oldlim) {
-  if (pid != 0 && pid != getpid()) return fail(1);
+  if (pid != 0 && pid != getpid())
+    return fail(1);
 
   if (resource == 3 && getenv("EOM_DEBUG_CC1SLOT")) {
     /* glibc uses prlimit64 for getrlimit. Capture the guest arguments and
@@ -8953,43 +10487,44 @@ long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
             "[SLOT] prlimit64 pid=%d resource=%d new=%p old=%p "
             "x0=%#llx x1=%#llx x2=%#llx x3=%#llx fp=%#llx\n",
             pid, resource, (const void *)newlim, (void *)oldlim,
-            (unsigned long long)(fr ? fr[520 / 8] : 0),
-            (unsigned long long)(fr ? fr[256 / 8] : 0),
-            (unsigned long long)(fr ? fr[272 / 8] : 0),
-            (unsigned long long)(fr ? fr[280 / 8] : 0),
+            (unsigned long long)(fr ? fr[520 / 8] : 0), (unsigned long long)(fr ? fr[256 / 8] : 0),
+            (unsigned long long)(fr ? fr[272 / 8] : 0), (unsigned long long)(fr ? fr[280 / 8] : 0),
             (unsigned long long)fp);
-    for (int s = 0; s < 8 && fp > 0x100000000ULL &&
-                    fp < 0x80000000000ULL && !(fp & 7); s++) {
+    for (int s = 0; s < 8 && fp > 0x100000000ULL && fp < 0x80000000000ULL && !(fp & 7); s++) {
       uint64_t prev = 0, ret = 0;
       memcpy(&prev, (void *)(uintptr_t)fp, 8);
       memcpy(&ret, (void *)(uintptr_t)(fp + 8), 8);
       uintptr_t off = 0;
       const char *mod = eom_module_name((uintptr_t)ret, &off);
-      fprintf(stderr, "[SLOT] frame%d fp=%#llx prev=%#llx ret=%s+%#llx\n",
-              s, (unsigned long long)fp, (unsigned long long)prev,
-              mod ? mod : "?", (unsigned long long)off);
+      fprintf(stderr, "[SLOT] frame%d fp=%#llx prev=%#llx ret=%s+%#llx\n", s,
+              (unsigned long long)fp, (unsigned long long)prev, mod ? mod : "?",
+              (unsigned long long)off);
       if (prev <= fp || prev - fp > 0x100000)
         break;
       fp = prev;
     }
   }
   int res = linux_resource(resource);
-  if (res < 0) return fail(22);
+  if (res < 0)
+    return fail(22);
   struct rlimit rl;
   if (newlim) {
     struct rlimit current;
-    if (getrlimit(res, &current)) return RET(-1);
-    if (newlim->rlim_max > current.rlim_max) return fail(1);
+    if (getrlimit(res, &current))
+      return RET(-1);
+    if (newlim->rlim_max > current.rlim_max)
+      return fail(1);
     if (resource == 7) {
-      g_guest_nofile =
-          (typeof(g_guest_nofile)){newlim->rlim_cur, newlim->rlim_max, 1};
+      g_guest_nofile = (typeof(g_guest_nofile)){newlim->rlim_cur, newlim->rlim_max, 1};
       long r = RET(nofile_host_set(newlim->rlim_cur, newlim->rlim_max));
-      if (r != 0) return r;
+      if (r != 0)
+        return r;
     } else {
       rl.rlim_cur = newlim->rlim_cur;
       rl.rlim_max = newlim->rlim_max;
       long r = RET(setrlimit(res, &rl));
-      if (r != 0) return r;
+      if (r != 0)
+        return r;
     }
   }
   if (oldlim) {
@@ -9000,26 +10535,25 @@ long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
     }
     int trace_prlimit = resource == 3 && getenv("EOM_DEBUG_CC1SLOT");
     if (trace_prlimit)
-      fprintf(stderr, "[SLOT] getrlimit begin host-resource=%d old=%p\n",
-              res, (void *)oldlim);
+      fprintf(stderr, "[SLOT] getrlimit begin host-resource=%d old=%p\n", res, (void *)oldlim);
     long r = RET(getrlimit(res, &rl));
     if (trace_prlimit)
       fprintf(stderr, "[SLOT] getrlimit end rc=%ld cur=%llu max=%llu\n", r,
-              (unsigned long long)rl.rlim_cur,
-              (unsigned long long)rl.rlim_max);
-    if (r != 0) return r;
+              (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+    if (r != 0)
+      return r;
     oldlim->rlim_cur = rl.rlim_cur;
     oldlim->rlim_max = rl.rlim_max;
     if (trace_prlimit)
       fprintf(stderr, "[SLOT] oldlim written cur=%llu max=%llu\n",
-              (unsigned long long)oldlim->rlim_cur,
-              (unsigned long long)oldlim->rlim_max);
+              (unsigned long long)oldlim->rlim_cur, (unsigned long long)oldlim->rlim_max);
   }
   return 0;
 }
 long hook_getrlimit(int resource, struct linux_rlimit *buf) {
   int res = linux_resource(resource);
-  if (res < 0) return fail(22);
+  if (res < 0)
+    return fail(22);
   if (resource == 7 && g_guest_nofile.set) {
     buf->rlim_cur = g_guest_nofile.cur;
     buf->rlim_max = g_guest_nofile.max;
@@ -9027,18 +10561,23 @@ long hook_getrlimit(int resource, struct linux_rlimit *buf) {
   }
   struct rlimit rl;
   long r = RET(getrlimit(res, &rl));
-  if (r != 0) return r;
+  if (r != 0)
+    return r;
   buf->rlim_cur = rl.rlim_cur;
   buf->rlim_max = rl.rlim_max;
   return 0;
 }
 long hook_setrlimit(int resource, const struct linux_rlimit *buf) {
   int res = linux_resource(resource);
-  if (res < 0) return fail(22);
-  if (!buf) return fail(14);
+  if (res < 0)
+    return fail(22);
+  if (!buf)
+    return fail(14);
   struct rlimit current;
-  if (getrlimit(res, &current)) return RET(-1);
-  if (buf->rlim_max > current.rlim_max) return fail(1);
+  if (getrlimit(res, &current))
+    return RET(-1);
+  if (buf->rlim_max > current.rlim_max)
+    return fail(1);
   if (resource == 7) { /* RLIMIT_NOFILE */
     g_guest_nofile = (typeof(g_guest_nofile)){buf->rlim_cur, buf->rlim_max, 1};
     return RET(nofile_host_set(buf->rlim_cur, buf->rlim_max));
@@ -9057,28 +10596,25 @@ long hook_uname(void *buf) {
   struct utsname u;
   memset(&u, 0, sizeof(u));
   uname(&u);
-  int p32 = getenv("EOM_LINUX_PERSONALITY") &&
-            strtoul(getenv("EOM_LINUX_PERSONALITY"), NULL, 0) == 8;
+  int p32 =
+      getenv("EOM_LINUX_PERSONALITY") && strtoul(getenv("EOM_LINUX_PERSONALITY"), NULL, 0) == 8;
 #if defined(__x86_64__)
   const char *machine = p32 ? "i686" : "x86_64";
 #else
   const char *machine = p32 ? "armv8l" : "aarch64";
 #endif
-  const char *fields[6] = {"Linux", u.nodename, "6.6.0",
-                           "#1 SMP ElfOnMac", machine, ""};
+  const char *fields[6] = {"Linux", u.nodename, "6.6.0", "#1 SMP ElfOnMac", machine, ""};
   for (int i = 0; i < 6; i++) {
     strncpy(p + i * 65, fields[i], 64);
     p[i * 65 + 64] = '\0';
   }
   EOM_READ_TP(dbg_tp);
   if (elf_debug()) {
-    fprintf(stderr, "[DBG] uname end tp=%#llx sys=%s node=%s rel=%s\n",
-            (unsigned long long)dbg_tp, (char *)buf, (char *)buf + 65,
-            (char *)buf + 130);
+    fprintf(stderr, "[DBG] uname end tp=%#llx sys=%s node=%s rel=%s\n", (unsigned long long)dbg_tp,
+            (char *)buf, (char *)buf + 65, (char *)buf + 130);
   }
   return 0;
 }
-
 
 /* ---- IPC SysV: memoria compartilhada (shmget/shmat/shmdt/shmctl) -----
  * O registro (id, chave, tamanho) fica em <tmp>/sysvipc/shm/idmap e cada
@@ -9114,7 +10650,8 @@ static int ipc_dir(const char *kind, char *out, size_t n) {
     errno = ENAMETOOLONG;
     return -1;
   }
-  if (mkdir(out, 0755) && errno != EEXIST) return -1;
+  if (mkdir(out, 0755) && errno != EEXIST)
+    return -1;
   return 0;
 }
 static int shm_dir(char *out, size_t n) { return ipc_dir("shm", out, n); }
@@ -9126,16 +10663,17 @@ static int ipc_reg_open(const char *dir) {
 static int ipc_reg_load(int fd, eom_shm_t *v, int max) {
   char b[8192];
   ssize_t n = pread(fd, b, sizeof(b) - 1, 0);
-  if (n < 0) return -1;
+  if (n < 0)
+    return -1;
   b[n] = 0;
   int count = 0;
   for (char *p = b; *p && count < max;) {
     char *e = strchr(p, '\n');
-    if (e) *e = 0;
+    if (e)
+      *e = 0;
     int id, key, mode, uid, gid, cpid;
     unsigned long long size;
-    if (sscanf(p, "%d %d %llu %d %d %d %d", &id, &key, &size, &mode, &uid,
-               &gid, &cpid) == 7 &&
+    if (sscanf(p, "%d %d %llu %d %d %d %d", &id, &key, &size, &mode, &uid, &gid, &cpid) == 7 &&
         id > 0) {
       v[count].id = id;
       v[count].key = (uint32_t)key;
@@ -9146,7 +10684,8 @@ static int ipc_reg_load(int fd, eom_shm_t *v, int max) {
       v[count].cpid = (uint32_t)cpid;
       count++;
     }
-    if (!e) break;
+    if (!e)
+      break;
     p = e + 1;
   }
   return count;
@@ -9155,14 +10694,13 @@ static int ipc_reg_save(int fd, eom_shm_t *v, int count) {
   char b[8192];
   size_t k = 0;
   for (int i = 0; i < count && k < sizeof(b); i++)
-    k += (size_t)snprintf(b + k, sizeof(b) - k, "%d %u %llu %u %u %u %u\n",
-                         v[i].id, v[i].key, (unsigned long long)v[i].size,
-                         v[i].mode, v[i].uid, v[i].gid, v[i].cpid);
-  if (ftruncate(fd, 0) < 0) return -1;
+    k += (size_t)snprintf(b + k, sizeof(b) - k, "%d %u %llu %u %u %u %u\n", v[i].id, v[i].key,
+                          (unsigned long long)v[i].size, v[i].mode, v[i].uid, v[i].gid, v[i].cpid);
+  if (ftruncate(fd, 0) < 0)
+    return -1;
   return pwrite(fd, b, k, 0) == (ssize_t)k ? 0 : -1;
 }
-static int shm_find(eom_shm_t *v, int count, int id, uint32_t key,
-                    eom_shm_t *out) {
+static int shm_find(eom_shm_t *v, int count, int id, uint32_t key, eom_shm_t *out) {
   for (int i = 0; i < count; i++)
     if ((id && v[i].id == id) || (!id && key && v[i].key == key)) {
       *out = v[i];
@@ -9174,13 +10712,15 @@ static int ipc_next_id(const char *dir) {
   char p[EOM_PATH_CAP], b[32], o[32];
   snprintf(p, sizeof(p), "%s/next_id", dir);
   int fd = open(p, O_RDWR | O_CREAT, 0600);
-  if (fd < 0) return -1;
+  if (fd < 0)
+    return -1;
   ssize_t n = pread(fd, b, sizeof(b) - 1, 0);
   int id = 1;
   if (n > 0) {
     b[n] = 0;
     id = atoi(b);
-    if (id < 1) id = 1;
+    if (id < 1)
+      id = 1;
   }
   int l = snprintf(o, sizeof(o), "%d\n", id + 1);
   ftruncate(fd, 0);
@@ -9191,18 +10731,17 @@ static int ipc_next_id(const char *dir) {
   close(fd);
   return id;
 }
-static uint32_t shm_uid(void) {
-  return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getuid();
-}
-static uint32_t shm_gid(void) {
-  return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getgid();
-}
+static uint32_t shm_uid(void) { return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getuid(); }
+static uint32_t shm_gid(void) { return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getgid(); }
 long hook_shmget(uint32_t key, size_t size, int shmflg) {
-  if (!size) return fail(22);
+  if (!size)
+    return fail(22);
   char dir[EOM_PATH_CAP];
-  if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
+  if (shm_dir(dir, sizeof(dir)) < 0)
+    return RET(-1);
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return RET(-1);
+  if (reg < 0)
+    return RET(-1);
   flock(reg, LOCK_EX);
   eom_shm_t v[EOM_SHM_MAX], e;
   int count = ipc_reg_load(reg, v, EOM_SHM_MAX);
@@ -9238,7 +10777,8 @@ long hook_shmget(uint32_t key, size_t size, int shmflg) {
   int fd = open(seg, O_RDWR | O_CREAT | O_TRUNC, 0600);
   if (fd < 0 || ftruncate(fd, (off_t)size) < 0) {
     int er = errno;
-    if (fd >= 0) close(fd);
+    if (fd >= 0)
+      close(fd);
     flock(reg, LOCK_UN);
     close(reg);
     errno = er;
@@ -9260,23 +10800,29 @@ long hook_shmget(uint32_t key, size_t size, int shmflg) {
 }
 long hook_shmat(int shmid, void *shmaddr, int shmflg) {
   char dir[EOM_PATH_CAP];
-  if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
+  if (shm_dir(dir, sizeof(dir)) < 0)
+    return RET(-1);
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return RET(-1);
+  if (reg < 0)
+    return RET(-1);
   flock(reg, LOCK_SH);
   eom_shm_t v[EOM_SHM_MAX], e;
   int count = ipc_reg_load(reg, v, EOM_SHM_MAX);
   int found = shm_find(v, count, shmid, 0, &e);
   flock(reg, LOCK_UN);
   close(reg);
-  if (!found) return fail(22);
+  if (!found)
+    return fail(22);
   char seg[EOM_PATH_CAP];
   snprintf(seg, sizeof(seg), "%s/%d", dir, shmid);
   int fd = open(seg, O_RDWR);
-  if (fd < 0) return RET(-1);
+  if (fd < 0)
+    return RET(-1);
   int prot = PROT_READ;
-  if (!(shmflg & 0x1000)) prot |= PROT_WRITE; /* SHM_RDONLY */
-  if (shmflg & 0x8000) prot |= PROT_EXEC;     /* SHM_EXEC */
+  if (!(shmflg & 0x1000))
+    prot |= PROT_WRITE; /* SHM_RDONLY */
+  if (shmflg & 0x8000)
+    prot |= PROT_EXEC; /* SHM_EXEC */
   void *addr = mmap(shmaddr, e.size, prot, MAP_SHARED, fd, 0);
   if (addr == MAP_FAILED) {
     close(fd);
@@ -9318,8 +10864,7 @@ long hook_shmdt(void *addr) {
   return fail(22);
 }
 /* struct shmid64_ds do Linux: ipc64_perm (48) + campos abaixo. */
-static void shm_fill_ds(unsigned char *b, const eom_shm_t *e, int id,
-                        unsigned long nattch) {
+static void shm_fill_ds(unsigned char *b, const eom_shm_t *e, int id, unsigned long nattch) {
   memset(b, 0, 112);
   int32_t key = (int32_t)e->key;
   memcpy(b + 0, &key, 4);
@@ -9343,9 +10888,11 @@ static void shm_fill_ds(unsigned char *b, const eom_shm_t *e, int id,
 }
 long hook_shmctl(int shmid, int cmd, void *buf) {
   char dir[EOM_PATH_CAP];
-  if (shm_dir(dir, sizeof(dir)) < 0) return RET(-1);
+  if (shm_dir(dir, sizeof(dir)) < 0)
+    return RET(-1);
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return RET(-1);
+  if (reg < 0)
+    return RET(-1);
   flock(reg, LOCK_EX);
   if (cmd == 3) { /* IPC_INFO: limites do sistema */
     if (!buf) {
@@ -9354,11 +10901,11 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
       return fail(14);
     }
     unsigned long *si = buf;
-    memset(si, 0, 9 * sizeof(unsigned long)); /* struct shminfo */
-    si[0] = (unsigned long)1 << 30; /* shmmax */
-    si[1] = 1;                     /* shmmin */
-    si[2] = EOM_SHM_MAX;           /* shmmni */
-    si[3] = EOM_SHM_MAX;           /* shmseg */
+    memset(si, 0, 9 * sizeof(unsigned long));  /* struct shminfo */
+    si[0] = (unsigned long)1 << 30;            /* shmmax */
+    si[1] = 1;                                 /* shmmin */
+    si[2] = EOM_SHM_MAX;                       /* shmmni */
+    si[3] = EOM_SHM_MAX;                       /* shmseg */
     si[4] = (unsigned long)EOM_SHM_MAX * 4096; /* shmall */
     flock(reg, LOCK_UN);
     close(reg);
@@ -9376,11 +10923,13 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
     memset(b, 0, 48);
     memcpy(b + 0, &ic, 4);
     unsigned long total = 0;
-    for (int i = 0; i < ic; i++) total += iv[i].size;
+    for (int i = 0; i < ic; i++)
+      total += iv[i].size;
     memcpy(b + 8, &total, 8);
     int maxid = 0;
     for (int i = 0; i < ic; i++)
-      if (iv[i].id > maxid) maxid = iv[i].id;
+      if (iv[i].id > maxid)
+        maxid = iv[i].id;
     flock(reg, LOCK_UN);
     close(reg);
     return maxid;
@@ -9411,18 +10960,20 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
   }
   case 1: { /* IPC_SET */
     const unsigned char *b = buf;
-    if (b) memcpy(&v[pos].mode, b + 20, 4);
+    if (b)
+      memcpy(&v[pos].mode, b + 20, 4);
     ipc_reg_save(reg, v, count);
     break;
   }
-  case 2: /* IPC_STAT */
+  case 2:  /* IPC_STAT */
   case 13: /* SHM_STAT */
     if (!buf) {
       r = fail(14);
       break;
     }
     shm_fill_ds(buf, &e, shmid, 0);
-    if (cmd == 13) r = shmid;
+    if (cmd == 13)
+      r = shmid;
     break;
   case 11: /* SHM_LOCK */
   case 12: /* SHM_UNLOCK */
@@ -9451,9 +11002,11 @@ typedef struct {
 
 long hook_msgget(uint32_t key, int msgflg) {
   char dir[EOM_PATH_CAP];
-  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0)
+    return RET(-1);
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return RET(-1);
+  if (reg < 0)
+    return RET(-1);
   flock(reg, LOCK_EX);
   eom_shm_t v[EOM_MSG_MAX], e;
   int count = ipc_reg_load(reg, v, EOM_MSG_MAX);
@@ -9512,8 +11065,8 @@ static int msg_totals(int fd, size_t size, uint64_t *bytes, unsigned *count) {
   *count = 0;
   while (pos + sizeof(eom_msgh_t) <= size) {
     eom_msgh_t h;
-    if (pread(fd, &h, sizeof(h), (off_t)pos) != (ssize_t)sizeof(h) ||
-        h.len > EOM_MSGMAX || pos + sizeof(h) + h.len > size)
+    if (pread(fd, &h, sizeof(h), (off_t)pos) != (ssize_t)sizeof(h) || h.len > EOM_MSGMAX ||
+        pos + sizeof(h) + h.len > size)
       break;
     *bytes += h.len;
     (*count)++;
@@ -9522,17 +11075,22 @@ static int msg_totals(int fd, size_t size, uint64_t *bytes, unsigned *count) {
   return 0;
 }
 long hook_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
-  if (!msgp) return fail(14);
-  if (msgsz > EOM_MSGMAX) return fail(90); /* EMSGSIZE */
+  if (!msgp)
+    return fail(14);
+  if (msgsz > EOM_MSGMAX)
+    return fail(90); /* EMSGSIZE */
   int64_t mtype;
   memcpy(&mtype, msgp, 8);
-  if (mtype <= 0) return fail(22);
+  if (mtype <= 0)
+    return fail(22);
   const char *mtext = (const char *)msgp + 8;
   char dir[EOM_PATH_CAP], q[EOM_PATH_CAP];
-  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0)
+    return RET(-1);
   snprintf(q, sizeof(q), "%s/%d", dir, msqid);
   int fd = open(q, O_RDWR);
-  if (fd < 0) return RET(-1);
+  if (fd < 0)
+    return RET(-1);
   for (;;) {
     flock(fd, LOCK_EX);
     struct stat st;
@@ -9547,8 +11105,7 @@ long hook_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
     if (bytes + msgsz <= EOM_MSGMNB) {
       eom_msgh_t h = {mtype, (uint32_t)msgsz, 0};
       int ok = pwrite(fd, &h, sizeof(h), st.st_size) == (ssize_t)sizeof(h) &&
-               (!msgsz || pwrite(fd, mtext, msgsz, st.st_size + sizeof(h)) ==
-                                (ssize_t)msgsz);
+               (!msgsz || pwrite(fd, mtext, msgsz, st.st_size + sizeof(h)) == (ssize_t)msgsz);
       flock(fd, LOCK_UN);
       close(fd);
       return ok ? 0 : RET(-1);
@@ -9562,12 +11119,15 @@ long hook_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
   }
 }
 long hook_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
-  if (!msgp) return fail(14);
+  if (!msgp)
+    return fail(14);
   char dir[EOM_PATH_CAP], q[EOM_PATH_CAP];
-  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0)
+    return RET(-1);
   snprintf(q, sizeof(q), "%s/%d", dir, msqid);
   int fd = open(q, O_RDWR);
-  if (fd < 0) return RET(-1);
+  if (fd < 0)
+    return RET(-1);
   for (;;) {
     flock(fd, LOCK_EX);
     struct stat st;
@@ -9592,15 +11152,15 @@ long hook_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
     while (pos + sizeof(eom_msgh_t) <= size) {
       eom_msgh_t h;
       memcpy(&h, b + pos, sizeof(h));
-      if (h.len > EOM_MSGMAX || pos + sizeof(h) + h.len > size) break;
+      if (h.len > EOM_MSGMAX || pos + sizeof(h) + h.len > size)
+        break;
       int match;
       if (msgflg & 0x4000) /* MSG_COPY: msgtyp e o indice */
         match = index == (unsigned)msgtyp;
       else if (msgtyp == 0)
         match = 1;
       else if (msgtyp > 0)
-        match = (msgflg & 0x2000) ? (h.mtype != msgtyp)
-                                 : (h.mtype == msgtyp); /* MSG_EXCEPT */
+        match = (msgflg & 0x2000) ? (h.mtype != msgtyp) : (h.mtype == msgtyp); /* MSG_EXCEPT */
       else
         match = h.mtype <= -msgtyp;
       if (match && !any) {
@@ -9647,9 +11207,11 @@ long hook_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
 }
 long hook_msgctl(int msqid, int cmd, void *buf) {
   char dir[EOM_PATH_CAP];
-  if (ipc_dir("msg", dir, sizeof(dir)) < 0) return RET(-1);
+  if (ipc_dir("msg", dir, sizeof(dir)) < 0)
+    return RET(-1);
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return RET(-1);
+  if (reg < 0)
+    return RET(-1);
   flock(reg, LOCK_EX);
   eom_shm_t v[EOM_MSG_MAX], e;
   int count = ipc_reg_load(reg, v, EOM_MSG_MAX);
@@ -9676,7 +11238,8 @@ long hook_msgctl(int msqid, int cmd, void *buf) {
     mi[6] = EOM_MSGMNB / 8;
     int maxid = 0;
     for (int i = 0; i < count; i++)
-      if (v[i].id > maxid) maxid = v[i].id;
+      if (v[i].id > maxid)
+        maxid = v[i].id;
     flock(reg, LOCK_UN);
     close(reg);
     return cmd == 3 ? EOM_MSG_MAX - 1 : maxid;
@@ -9695,7 +11258,8 @@ long hook_msgctl(int msqid, int cmd, void *buf) {
     ipc_reg_save(reg, v, count - 1);
   } else if (cmd == 1) { /* IPC_SET */
     const unsigned char *b = buf;
-    if (b) memcpy(&v[pos].mode, b + 20, 4);
+    if (b)
+      memcpy(&v[pos].mode, b + 20, 4);
     ipc_reg_save(reg, v, count);
   } else if (cmd == 2 || cmd == 11) { /* IPC_STAT / MSG_STAT */
     if (!buf) {
@@ -9729,7 +11293,8 @@ long hook_msgctl(int msqid, int cmd, void *buf) {
       memcpy(b + 72, &bytes, 8);
       memcpy(b + 80, &qn, 8);
       memcpy(b + 88, &qb, 8);
-      if (cmd == 11) r = msqid;
+      if (cmd == 11)
+        r = msqid;
     }
   } else {
     r = fail(22);
@@ -9758,23 +11323,20 @@ static int sem_state_path(const char *dir, int id, char *out, size_t n) {
   return 0;
 }
 static int sem_read_vals(int fd, uint16_t *v, unsigned nsems) {
-  return pread(fd, v, nsems * sizeof(uint16_t), 0) ==
-                 (ssize_t)(nsems * sizeof(uint16_t))
-             ? 0
-             : -1;
+  return pread(fd, v, nsems * sizeof(uint16_t), 0) == (ssize_t)(nsems * sizeof(uint16_t)) ? 0 : -1;
 }
 static int sem_write_vals(int fd, const uint16_t *v, unsigned nsems) {
-  return pwrite(fd, v, nsems * sizeof(uint16_t), 0) ==
-                 (ssize_t)(nsems * sizeof(uint16_t))
-             ? 0
-             : -1;
+  return pwrite(fd, v, nsems * sizeof(uint16_t), 0) == (ssize_t)(nsems * sizeof(uint16_t)) ? 0 : -1;
 }
 long hook_semget(uint32_t key, int nsems, int semflg) {
-  if (nsems < 0 || nsems > EOM_SEM_NSEMS) return fail(22);
+  if (nsems < 0 || nsems > EOM_SEM_NSEMS)
+    return fail(22);
   char dir[EOM_PATH_CAP];
-  if (ipc_dir("sem", dir, sizeof(dir)) < 0) return RET(-1);
+  if (ipc_dir("sem", dir, sizeof(dir)) < 0)
+    return RET(-1);
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return RET(-1);
+  if (reg < 0)
+    return RET(-1);
   flock(reg, LOCK_EX);
   eom_shm_t v[EOM_SEM_MAX], e;
   int count = ipc_reg_load(reg, v, EOM_SEM_MAX);
@@ -9814,7 +11376,8 @@ long hook_semget(uint32_t key, int nsems, int semflg) {
   int fd = open(q, O_RDWR | O_CREAT | O_TRUNC, 0600);
   if (fd < 0 || ftruncate(fd, (off_t)nsems * 2) < 0) {
     int er = errno;
-    if (fd >= 0) close(fd);
+    if (fd >= 0)
+      close(fd);
     flock(reg, LOCK_UN);
     close(reg);
     errno = er;
@@ -9836,20 +11399,23 @@ long hook_semget(uint32_t key, int nsems, int semflg) {
 }
 static long sem_op_common(int semid, const eom_sembuf_t *sops, size_t nsops,
                           const struct timespec *timeout) {
-  if (!sops || !nsops || nsops > 64) return fail(22);
+  if (!sops || !nsops || nsops > 64)
+    return fail(22);
   char dir[EOM_PATH_CAP], q[EOM_PATH_CAP];
-  if (ipc_dir("sem", dir, sizeof(dir)) < 0) return RET(-1);
-  if (sem_state_path(dir, semid, q, sizeof(q)) < 0) return RET(-1);
+  if (ipc_dir("sem", dir, sizeof(dir)) < 0)
+    return RET(-1);
+  if (sem_state_path(dir, semid, q, sizeof(q)) < 0)
+    return RET(-1);
   int fd = open(q, O_RDWR);
-  if (fd < 0) return fail(22);
+  if (fd < 0)
+    return fail(22);
   uint64_t deadline = 0;
   int has = timeout != NULL;
   if (has) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec +
-               (uint64_t)timeout->tv_sec * 1000000000ull +
-               (uint64_t)timeout->tv_nsec;
+               (uint64_t)timeout->tv_sec * 1000000000ull + (uint64_t)timeout->tv_nsec;
   }
   struct stat st;
   if (fstat(fd, &st) < 0 || st.st_size > (off_t)EOM_SEM_NSEMS * 2) {
@@ -9874,9 +11440,11 @@ static long sem_op_common(int semid, const eom_sembuf_t *sops, size_t nsops,
       int v = vals[sops[i].num];
       int op = sops[i].op;
       if (op > 0) {
-        if (v + op > EOM_SEMVMX) bad = 34; /* ERANGE */
+        if (v + op > EOM_SEMVMX)
+          bad = 34; /* ERANGE */
       } else if (op == 0) {
-        if (v != 0) block = 1;
+        if (v != 0)
+          block = 1;
       } else if (v < -op) {
         block = 1;
       }
@@ -9920,8 +11488,7 @@ static long sem_op_common(int semid, const eom_sembuf_t *sops, size_t nsops,
 long hook_semop(int semid, const void *sops, size_t nsops) {
   return sem_op_common(semid, sops, nsops, NULL);
 }
-long hook_semtimedop(int semid, const void *sops, size_t nsops,
-                     const struct timespec *timeout) {
+long hook_semtimedop(int semid, const void *sops, size_t nsops, const struct timespec *timeout) {
   return sem_op_common(semid, sops, nsops, timeout);
 }
 /* ---- SEM_UNDO: ajustes invertidos na saida do processo ---------------- */
@@ -9931,12 +11498,15 @@ static struct {
 } g_sem_undo[EOM_SEM_UNDO_MAX];
 static int g_sem_undo_count;
 static void sem_undo_record(int semid, int semnum, int adj) {
-  if (!adj) return;
+  if (!adj)
+    return;
   for (int i = 0; i < g_sem_undo_count; i++)
     if (g_sem_undo[i].semid == semid && g_sem_undo[i].semnum == semnum) {
       int nv = g_sem_undo[i].adj + adj;
-      if (!nv) g_sem_undo[i] = g_sem_undo[--g_sem_undo_count];
-      else g_sem_undo[i].adj = nv;
+      if (!nv)
+        g_sem_undo[i] = g_sem_undo[--g_sem_undo_count];
+      else
+        g_sem_undo[i].adj = nv;
       return;
     }
   if (g_sem_undo_count < EOM_SEM_UNDO_MAX) {
@@ -9951,18 +11521,21 @@ static void sem_undo_apply(void) {
   if (g_sem_undo_count && ipc_dir("sem", dir, sizeof(dir)) == 0) {
     for (int i = 0; i < g_sem_undo_count; i++) {
       char q[EOM_PATH_CAP];
-      if (sem_state_path(dir, g_sem_undo[i].semid, q, sizeof(q)) < 0) continue;
+      if (sem_state_path(dir, g_sem_undo[i].semid, q, sizeof(q)) < 0)
+        continue;
       int fd = open(q, O_RDWR);
-      if (fd < 0) continue;
+      if (fd < 0)
+        continue;
       struct stat st;
       uint16_t vals[EOM_SEM_NSEMS];
       if (fstat(fd, &st) == 0 && st.st_size <= (off_t)EOM_SEM_NSEMS * 2) {
         unsigned nsems = (unsigned)(st.st_size / 2);
-        if ((unsigned)g_sem_undo[i].semnum < nsems &&
-            sem_read_vals(fd, vals, nsems) == 0) {
+        if ((unsigned)g_sem_undo[i].semnum < nsems && sem_read_vals(fd, vals, nsems) == 0) {
           int v = (int)vals[g_sem_undo[i].semnum] + g_sem_undo[i].adj;
-          if (v < 0) v = 0;
-          if (v > EOM_SEMVMX) v = EOM_SEMVMX;
+          if (v < 0)
+            v = 0;
+          if (v > EOM_SEMVMX)
+            v = EOM_SEMVMX;
           vals[g_sem_undo[i].semnum] = (uint16_t)v;
           sem_write_vals(fd, vals, nsems);
         }
@@ -9974,9 +11547,11 @@ static void sem_undo_apply(void) {
 }
 long hook_semctl(int semid, int semnum, int cmd, long arg) {
   char dir[EOM_PATH_CAP];
-  if (ipc_dir("sem", dir, sizeof(dir)) < 0) return RET(-1);
+  if (ipc_dir("sem", dir, sizeof(dir)) < 0)
+    return RET(-1);
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return RET(-1);
+  if (reg < 0)
+    return RET(-1);
   flock(reg, LOCK_EX);
   eom_shm_t v[EOM_SEM_MAX], e;
   int count = ipc_reg_load(reg, v, EOM_SEM_MAX);
@@ -9995,19 +11570,20 @@ long hook_semctl(int semid, int semnum, int cmd, long arg) {
     }
     int *si = (int *)arg;
     memset(si, 0, 40);
-    si[0] = EOM_SEM_MAX;   /* semmap */
-    si[1] = EOM_SEM_MAX;   /* semmni */
+    si[0] = EOM_SEM_MAX;                 /* semmap */
+    si[1] = EOM_SEM_MAX;                 /* semmni */
     si[2] = EOM_SEM_MAX * EOM_SEM_NSEMS; /* semmns */
-    si[3] = EOM_SEM_MAX;   /* semmnu */
-    si[4] = EOM_SEM_NSEMS; /* semmsl */
-    si[5] = 64;            /* semopm */
-    si[6] = EOM_SEM_MAX;   /* semume */
-    si[7] = 16;            /* semusz */
-    si[8] = EOM_SEMVMX;    /* semvmx */
-    si[9] = EOM_SEMVMX;    /* semaem */
+    si[3] = EOM_SEM_MAX;                 /* semmnu */
+    si[4] = EOM_SEM_NSEMS;               /* semmsl */
+    si[5] = 64;                          /* semopm */
+    si[6] = EOM_SEM_MAX;                 /* semume */
+    si[7] = 16;                          /* semusz */
+    si[8] = EOM_SEMVMX;                  /* semvmx */
+    si[9] = EOM_SEMVMX;                  /* semaem */
     int maxid = 0;
     for (int i = 0; i < count; i++)
-      if (v[i].id > maxid) maxid = v[i].id;
+      if (v[i].id > maxid)
+        maxid = v[i].id;
     flock(reg, LOCK_UN);
     close(reg);
     return cmd == 3 ? EOM_SEM_MAX - 1 : maxid;
@@ -10026,7 +11602,8 @@ long hook_semctl(int semid, int semnum, int cmd, long arg) {
     ipc_reg_save(reg, v, count - 1);
   } else if (cmd == 1) { /* IPC_SET */
     const unsigned char *b = (const unsigned char *)arg;
-    if (b) memcpy(&v[pos].mode, b + 20, 4);
+    if (b)
+      memcpy(&v[pos].mode, b + 20, 4);
     ipc_reg_save(reg, v, count);
   } else if (cmd == 2 || cmd == 18) { /* IPC_STAT / SEM_STAT */
     if (!arg) {
@@ -10045,7 +11622,8 @@ long hook_semctl(int semid, int semnum, int cmd, long arg) {
       memcpy(b + 48, &now, 8);
       memcpy(b + 56, &now, 8);
       memcpy(b + 64, &e.size, 8);
-      if (cmd == 18) r = semid;
+      if (cmd == 18)
+        r = semid;
     }
   } else {
     int fd = open(q, O_RDWR);
@@ -10076,18 +11654,21 @@ long hook_semctl(int semid, int semnum, int cmd, long arg) {
         }
       } else if (cmd == 13) { /* GETALL */
         unsigned short *ua = (unsigned short *)arg;
-        if (!ua) r = fail(14);
+        if (!ua)
+          r = fail(14);
         else {
           memcpy(ua, vals, nsems * 2);
           r = 0;
         }
       } else if (cmd == 17) { /* SETALL */
         unsigned short *ua = (unsigned short *)arg;
-        if (!ua) r = fail(14);
+        if (!ua)
+          r = fail(14);
         else {
           memcpy(vals, ua, nsems * 2);
           for (unsigned i = 0; i < nsems; i++)
-            if (vals[i] > EOM_SEMVMX) vals[i] = EOM_SEMVMX;
+            if (vals[i] > EOM_SEMVMX)
+              vals[i] = EOM_SEMVMX;
           r = sem_write_vals(fd, vals, nsems) < 0 ? RET(-1) : 0;
         }
       } else {
@@ -10102,26 +11683,27 @@ long hook_semctl(int semid, int semnum, int cmd, long arg) {
 }
 
 /* ---- clone3: traduz struct clone_args para o clone(2) existente ---- */
-long hook_clone3(void *uargs, size_t size, unsigned long resume_pc,
-                 void *frame) {
-  if (!uargs) return fail(14);
-  if (size < 64) return fail(22);
+long hook_clone3(void *uargs, size_t size, unsigned long resume_pc, void *frame) {
+  if (!uargs)
+    return fail(14);
+  if (size < 64)
+    return fail(22);
   struct {
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal;
     uint64_t stack, stack_size, tls, set_tid, set_tid_size, cgroup;
   } ca;
   memset(&ca, 0, sizeof(ca));
   memcpy(&ca, uargs, size < sizeof(ca) ? size : sizeof(ca));
-  unsigned long flags =
-      (unsigned long)ca.flags | (unsigned long)(ca.exit_signal & 0xff);
-  void *stack =
-      ca.stack ? (void *)(uintptr_t)(ca.stack + ca.stack_size) : NULL;
-  long r = hook_clone(flags, stack, (int *)(uintptr_t)ca.parent_tid,
-                      (unsigned long)ca.tls, (int *)(uintptr_t)ca.child_tid, 0,
-                      resume_pc, frame);
+  if (ca.flags & EOM_CLONE_NEWTIME)
+    return fail(38);
+  unsigned long flags = (unsigned long)ca.flags | (unsigned long)(ca.exit_signal & 0xff);
+  void *stack = ca.stack ? (void *)(uintptr_t)(ca.stack + ca.stack_size) : NULL;
+  long r = hook_clone(flags, stack, (int *)(uintptr_t)ca.parent_tid, (unsigned long)ca.tls,
+                      (int *)(uintptr_t)ca.child_tid, 0, resume_pc, frame);
   if (r > 0 && (ca.flags & 0x1000) && ca.pidfd) { /* CLONE_PIDFD */
     int pfd = eom_pidfd_make((int)r);
-    if (pfd >= 0) *(int *)(uintptr_t)ca.pidfd = pfd;
+    if (pfd >= 0)
+      *(int *)(uintptr_t)ca.pidfd = pfd;
   }
   return r;
 }
@@ -10151,11 +11733,13 @@ static int32_t g_session_keyring, g_process_keyring, g_thread_keyring;
 
 static eom_key_t *key_by_serial(int32_t serial) {
   for (int i = 0; i < g_key_count; i++)
-    if (g_keys[i].serial == serial) return &g_keys[i];
+    if (g_keys[i].serial == serial)
+      return &g_keys[i];
   return NULL;
 }
 static int32_t key_new_keyring(const char *descr) {
-  if (g_key_count >= EOM_KEY_MAX) return -28; /* ENOSPC */
+  if (g_key_count >= EOM_KEY_MAX)
+    return -28; /* ENOSPC */
   eom_key_t *k = &g_keys[g_key_count++];
   memset(k, 0, sizeof(*k));
   k->serial = g_key_next++;
@@ -10167,65 +11751,79 @@ static int32_t key_new_keyring(const char *descr) {
 }
 static int32_t keyring_get(int32_t spec, int create) {
   int32_t *slot = NULL;
-  if (spec == EOM_KEY_SPEC_THREAD) slot = &g_thread_keyring;
-  else if (spec == EOM_KEY_SPEC_PROCESS) slot = &g_process_keyring;
-  else if (spec == EOM_KEY_SPEC_SESSION) slot = &g_session_keyring;
-  else if (spec <= -4 && spec >= -7) slot = &g_session_keyring;
-  else if (spec > 0) return key_by_serial(spec) ? spec : -126; /* ENOKEY */
-  else return -22;
+  if (spec == EOM_KEY_SPEC_THREAD)
+    slot = &g_thread_keyring;
+  else if (spec == EOM_KEY_SPEC_PROCESS)
+    slot = &g_process_keyring;
+  else if (spec == EOM_KEY_SPEC_SESSION)
+    slot = &g_session_keyring;
+  else if (spec <= -4 && spec >= -7)
+    slot = &g_session_keyring;
+  else if (spec > 0)
+    return key_by_serial(spec) ? spec : -126; /* ENOKEY */
+  else
+    return -22;
   if (!*slot && create) {
-    int32_t s = key_new_keyring(spec == EOM_KEY_SPEC_THREAD
-                                    ? "_thr"
-                                    : spec == EOM_KEY_SPEC_PROCESS ? "_prs"
-                                                                   : "_ses");
-    if (s < 0) return s;
+    int32_t s = key_new_keyring(spec == EOM_KEY_SPEC_THREAD    ? "_thr"
+                                : spec == EOM_KEY_SPEC_PROCESS ? "_prs"
+                                                               : "_ses");
+    if (s < 0)
+      return s;
     *slot = s;
   }
   return *slot ? *slot : -126;
 }
-static int32_t key_search(int32_t keyring, const char *type,
-                          const char *descr, int depth) {
-  if (depth > 8) return -126;
+static int32_t key_search(int32_t keyring, const char *type, const char *descr, int depth) {
+  if (depth > 8)
+    return -126;
   for (int i = 0; i < g_key_count; i++) {
     eom_key_t *k = &g_keys[i];
-    if (k->parent != keyring || k->revoked) continue;
-    if (!k->is_keyring && type && descr && !strcmp(k->type, type) &&
-        !strcmp(k->descr, descr))
+    if (k->parent != keyring || k->revoked)
+      continue;
+    if (!k->is_keyring && type && descr && !strcmp(k->type, type) && !strcmp(k->descr, descr))
       return k->serial;
   }
   for (int i = 0; i < g_key_count; i++) {
     eom_key_t *k = &g_keys[i];
-    if (k->parent != keyring || k->revoked || !k->is_keyring) continue;
+    if (k->parent != keyring || k->revoked || !k->is_keyring)
+      continue;
     int32_t r = key_search(k->serial, type, descr, depth + 1);
-    if (r > 0) return r;
+    if (r > 0)
+      return r;
   }
   return -126;
 }
-long hook_add_key(const char *type, const char *descr, const void *payload,
-                  size_t plen, int32_t keyring) {
-  if (!type || !descr) return fail(14);
+long hook_add_key(const char *type, const char *descr, const void *payload, size_t plen,
+                  int32_t keyring) {
+  if (!type || !descr)
+    return fail(14);
   if (!*type || !*descr || strlen(type) >= 16 || strlen(descr) >= 64)
     return fail(22);
   int32_t kr = keyring_get(keyring, 1);
-  if (kr < 0) return fail(-kr);
+  if (kr < 0)
+    return fail(-kr);
   if (!strcmp(type, "keyring")) {
     int32_t sk = key_new_keyring(descr);
-    if (sk < 0) return fail(-sk);
+    if (sk < 0)
+      return fail(-sk);
     eom_key_t *k = key_by_serial(sk);
-    if (k) k->parent = kr;
+    if (k)
+      k->parent = kr;
     return sk;
   }
-  if (plen > EOM_KEY_PAYLOAD) return fail(7); /* E2BIG */
+  if (plen > EOM_KEY_PAYLOAD)
+    return fail(7); /* E2BIG */
   for (int i = 0; i < g_key_count; i++) {
     eom_key_t *k = &g_keys[i];
-    if (k->parent == kr && !k->revoked && !k->is_keyring &&
-        !strcmp(k->type, type) && !strcmp(k->descr, descr)) {
+    if (k->parent == kr && !k->revoked && !k->is_keyring && !strcmp(k->type, type) &&
+        !strcmp(k->descr, descr)) {
       memcpy(k->payload, payload, plen);
       k->plen = plen;
       return k->serial;
     }
   }
-  if (g_key_count >= EOM_KEY_MAX) return fail(28);
+  if (g_key_count >= EOM_KEY_MAX)
+    return fail(28);
   eom_key_t *k = &g_keys[g_key_count++];
   memset(k, 0, sizeof(*k));
   k->serial = g_key_next++;
@@ -10233,27 +11831,31 @@ long hook_add_key(const char *type, const char *descr, const void *payload,
   k->perm = 0x3f3f0000;
   snprintf(k->type, sizeof(k->type), "%s", type);
   snprintf(k->descr, sizeof(k->descr), "%s", descr);
-  if (plen) memcpy(k->payload, payload, plen);
+  if (plen)
+    memcpy(k->payload, payload, plen);
   k->plen = plen;
   return k->serial;
 }
-long hook_request_key(const char *type, const char *descr,
-                      const char *callout_info, int32_t dest_keyring) {
+long hook_request_key(const char *type, const char *descr, const char *callout_info,
+                      int32_t dest_keyring) {
   (void)callout_info;
-  if (!type || !descr) return fail(14);
+  if (!type || !descr)
+    return fail(14);
   int32_t kr = keyring_get(EOM_KEY_SPEC_SESSION, 1);
-  if (kr < 0) return fail(-kr);
+  if (kr < 0)
+    return fail(-kr);
   int32_t serial = key_search(kr, type, descr, 0);
-  if (serial < 0) return fail(126); /* ENOKEY */
+  if (serial < 0)
+    return fail(126); /* ENOKEY */
   if (dest_keyring) {
     int32_t d = keyring_get(dest_keyring, 1);
     eom_key_t *k = key_by_serial(serial);
-    if (d > 0 && k) k->parent = d;
+    if (d > 0 && k)
+      k->parent = d;
   }
   return serial;
 }
-long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
-                 unsigned long a5) {
+long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5) {
   (void)a5;
   switch (op) {
   case 0: { /* GET_KEYRING_ID */
@@ -10264,18 +11866,22 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
     return keyring_get(EOM_KEY_SPEC_SESSION, 1);
   case 2: { /* UPDATE */
     eom_key_t *k = key_by_serial((int32_t)a2);
-    if (!k) return fail(126);
-    if (k->revoked) return fail(128);
-    if (a4 > EOM_KEY_PAYLOAD) return fail(7);
+    if (!k)
+      return fail(126);
+    if (k->revoked)
+      return fail(128);
+    if (a4 > EOM_KEY_PAYLOAD)
+      return fail(7);
     memcpy(k->payload, (const void *)a3, a4);
     k->plen = a4;
     return 0;
   }
-  case 3: /* REVOKE */
-  case 13: /* NEGATE */
+  case 3:    /* REVOKE */
+  case 13:   /* NEGATE */
   case 21: { /* INVALIDATE */
     eom_key_t *k = key_by_serial((int32_t)a2);
-    if (!k) return fail(126);
+    if (!k)
+      return fail(126);
     k->revoked = 1;
     return 0;
   }
@@ -10283,17 +11889,18 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
     return key_by_serial((int32_t)a2) ? 0 : fail(126);
   case 5: { /* SETPERM */
     eom_key_t *k = key_by_serial((int32_t)a2);
-    if (!k) return fail(126);
+    if (!k)
+      return fail(126);
     k->perm = (uint32_t)a3;
     return 0;
   }
   case 6: { /* DESCRIBE */
     eom_key_t *k = key_by_serial((int32_t)a2);
-    if (!k) return fail(126);
+    if (!k)
+      return fail(126);
     char tmp[160];
-    int n = snprintf(tmp, sizeof(tmp), "%s;%u;%u;%08x;%s", k->type,
-                     (unsigned)shm_uid(), (unsigned)shm_gid(), k->perm,
-                     k->descr);
+    int n = snprintf(tmp, sizeof(tmp), "%s;%u;%u;%08x;%s", k->type, (unsigned)shm_uid(),
+                     (unsigned)shm_gid(), k->perm, k->descr);
     if (a3 && a4) {
       size_t c = (size_t)n < a4 ? (size_t)n : a4;
       memcpy((void *)a3, tmp, c);
@@ -10302,40 +11909,49 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
   }
   case 7: { /* CLEAR */
     int32_t kr = keyring_get((int32_t)a2, 0);
-    if (kr < 0) return fail(-kr);
+    if (kr < 0)
+      return fail(-kr);
     for (int i = 0; i < g_key_count; i++)
-      if (g_keys[i].parent == kr) g_keys[i].parent = 0;
+      if (g_keys[i].parent == kr)
+        g_keys[i].parent = 0;
     return 0;
   }
   case 8: { /* LINK */
     eom_key_t *k = key_by_serial((int32_t)a2);
     int32_t kr = keyring_get((int32_t)a3, 1);
-    if (!k) return fail(126);
-    if (kr < 0) return fail(-kr);
+    if (!k)
+      return fail(126);
+    if (kr < 0)
+      return fail(-kr);
     k->parent = kr;
     return 0;
   }
   case 9: { /* UNLINK */
     eom_key_t *k = key_by_serial((int32_t)a2);
-    if (!k) return fail(126);
+    if (!k)
+      return fail(126);
     k->parent = 0;
     return 0;
   }
   case 10: { /* SEARCH */
     int32_t kr = keyring_get((int32_t)a2, 0);
-    if (kr < 0) return fail(-kr);
+    if (kr < 0)
+      return fail(-kr);
     int32_t s = key_search(kr, (const char *)a3, (const char *)a4, 0);
     return s < 0 ? fail(-s) : s;
   }
   case 11: { /* READ */
     eom_key_t *k = key_by_serial((int32_t)a2);
-    if (!k) return fail(126);
-    if (k->revoked) return fail(128);
+    if (!k)
+      return fail(126);
+    if (k->revoked)
+      return fail(128);
     if (k->is_keyring) {
       int32_t list[EOM_KEY_MAX];
       int n = 0;
       for (int i = 0; i < g_key_count; i++)
-        if (g_keys[i].parent == k->serial) list[n++] = g_keys[i].serial;
+        if (g_keys[i].parent == k->serial)
+          list[n++] = g_keys[i].serial;
       if (a3 && a4) {
         size_t c = (size_t)n * 4 < a4 ? (size_t)n * 4 : a4;
         memcpy((void *)a3, list, c);
@@ -10348,9 +11964,9 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
     }
     return (long)k->plen;
   }
-  case 14: /* SET_REQKEY_KEYRING */
+  case 14:    /* SET_REQKEY_KEYRING */
     return 5; /* KEY_REQKEY_DEFL_DEFAULT anterior */
-  case 15: /* SET_TIMEOUT */
+  case 15:    /* SET_TIMEOUT */
     return key_by_serial((int32_t)a2) ? 0 : fail(126);
   case 17: /* GET_SECURITY */
     return 0;
@@ -10371,10 +11987,11 @@ struct eom_futex_waitv {
   uint32_t flags;
   uint32_t reserved;
 };
-long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
-                      const struct timespec *timeout, int clkid) {
+long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags, const struct timespec *timeout,
+                      int clkid) {
   (void)clkid;
-  if (!waiters || !nr || nr > 128) return fail(22);
+  if (!waiters || !nr || nr > 128)
+    return fail(22);
   struct eom_futex_waitv *w = waiters;
   uint64_t deadline = 0;
   int has = timeout != NULL;
@@ -10382,8 +11999,7 @@ long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
   if (has) {
     if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
       return fail(22);
-    deadline = (uint64_t)timeout->tv_sec * 1000000000ull +
-               (uint64_t)timeout->tv_nsec;
+    deadline = (uint64_t)timeout->tv_sec * 1000000000ull + (uint64_t)timeout->tv_nsec;
     struct timespec now;
     clock_gettime(hc, &now);
     if ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec >= deadline)
@@ -10393,7 +12009,8 @@ long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
   for (unsigned i = 0; i < nr; i++) {
     uint32_t cur = 0;
     memcpy(&cur, (void *)(uintptr_t)w[i].uaddr, 4);
-    if (cur != (uint32_t)w[i].val) return fail(11);
+    if (cur != (uint32_t)w[i].val)
+      return fail(11);
   }
   for (;;) {
     for (unsigned i = 0; i < nr; i++) {
@@ -10401,9 +12018,9 @@ long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
       if (has) {
         struct timespec now;
         clock_gettime(hc, &now);
-        uint64_t n =
-            (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-        if (n >= deadline) return fail(11);
+        uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+        if (n >= deadline)
+          return fail(11);
         uint64_t rem = deadline - n;
         if (rem < 10000000) {
           slice.tv_sec = (time_t)(rem / 1000000000ull);
@@ -10411,15 +12028,15 @@ long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
         }
       }
       int op = (int)(w[i].flags & 128); /* FUTEX_PRIVATE_FLAG */
-      long r = hook_futex((void *)(uintptr_t)w[i].uaddr, op, (int)w[i].val,
-                          &slice, NULL, 0);
-      if (r == 0 || r == -11) return (long)i; /* acordado / valor mudou */
-      if (r != -110 && r != -4) return r;
+      long r = hook_futex((void *)(uintptr_t)w[i].uaddr, op, (int)w[i].val, &slice, NULL, 0);
+      if (r == 0 || r == -11)
+        return (long)i; /* acordado / valor mudou */
+      if (r != -110 && r != -4)
+        return r;
       if (r == -110 && has) {
         struct timespec now;
         clock_gettime(hc, &now);
-        if ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec >=
-            deadline)
+        if ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec >= deadline)
           return fail(11);
       }
     }
@@ -10439,21 +12056,56 @@ struct eom_rseq {
   uint32_t __pad;
 };
 static __thread void *g_rseq_area;
+/* Acesso valido a memoria do convidado: usa o registro do guest_vm e, se o
+ * endereco nao estiver la (pilha do convidado, .bss estatico...), consulta o
+ * mapeamento real do host. want usa os bits 1=leitura 2=escrita 4=exec. */
+static int guest_addr_access(const void *addr, size_t len, int want) {
+  if (!addr || !len)
+    return 0;
+  uintptr_t lo = 0, hi = 0;
+  int prot = 0, sh = 0, an = 0;
+  if (eom_vm_query(addr, &lo, &hi, &prot, &sh, &an) && (prot & want) && (uintptr_t)addr + len <= hi)
+    return 1;
+  mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)addr;
+  mach_vm_size_t sz = 0;
+  vm_region_basic_info_data_64_t bi;
+  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t obj = MACH_PORT_NULL;
+  kern_return_t kr = mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&bi, &cnt, &obj);
+  if (obj != MACH_PORT_NULL)
+    mach_port_deallocate(mach_task_self(), obj);
+  if (kr != KERN_SUCCESS || (uintptr_t)addr < a || (uintptr_t)addr + len > a + sz)
+    return 0;
+  int hp = 0;
+  if (bi.protection & VM_PROT_READ)
+    hp |= 1;
+  if (bi.protection & VM_PROT_WRITE)
+    hp |= 2;
+  if (bi.protection & VM_PROT_EXECUTE)
+    hp |= 4;
+  return (hp & want) != 0;
+}
 long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig) {
   (void)sig;
-  if (flags & ~1) return fail(22);
+  if (elf_debug())
+    fprintf(stderr, "[RSEQ] call area=%p len=%u flags=%d slot=%p val=%p\n", area, len, flags,
+            (void *)&g_rseq_area, g_rseq_area);
+  if (flags & ~1)
+    return fail(22);
   if (flags & 1) { /* RSEQ_FLAG_UNREGISTER */
-    if (area || !g_rseq_area) return fail(22);
+    if (area || !g_rseq_area)
+      return fail(22);
     g_rseq_area = NULL;
     return 0;
   }
-  if (!area) return fail(14);
-  if (len < 32 || (len & 31)) return fail(22);
-  if ((uintptr_t)area & 31) return fail(22);
-  uintptr_t lo = 0, hi = 0;
-  int prot = 0, sh = 0, an = 0;
-  if (!eom_vm_query(area, &lo, &hi, &prot, &sh, &an) || !(prot & 2) ||
-      (uintptr_t)area + len > hi)
+  if (!area)
+    return fail(14);
+  if (len < 32 || (len & 31))
+    return fail(22);
+  if ((uintptr_t)area & 31)
+    return fail(22);
+  if (!guest_addr_access(area, len, 2))
     return fail(14); /* EFAULT: area do convidado invalida */
   struct eom_rseq *r = area;
   size_t cpu = 0;
@@ -10480,33 +12132,34 @@ struct eom_rseq_cs {
   uint64_t abort_ip;
 };
 static void rseq_abort_pc(void *uctx) {
-  if (!g_rseq_area || !uctx) return;
+  if (!g_rseq_area || !uctx)
+    return;
   struct eom_rseq *r = g_rseq_area;
   uint64_t cs = r->rseq_cs;
-  if (!cs) return;
+  if (!cs)
+    return;
   ucontext_t *uc = uctx;
 #if defined(__aarch64__) || defined(__arm64__)
   /* No arm64 os enderecos do convidado sao os do host. */
   struct eom_rseq_cs *c = (struct eom_rseq_cs *)(uintptr_t)cs;
   uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
-  if (c->version != 0 || c->flags != 0 ||
-      c->start_ip + c->post_commit_offset < c->start_ip)
+  if (c->version != 0 || c->flags != 0 || c->start_ip + c->post_commit_offset < c->start_ip)
     return;
-  if (pc < c->start_ip || pc - c->start_ip >= c->post_commit_offset) return;
+  if (pc < c->start_ip || pc - c->start_ip >= c->post_commit_offset)
+    return;
   r->rseq_cs = 0;
   uc->uc_mcontext->__ss.__pc = (uintptr_t)c->abort_ip;
 #else
   /* No x86-64 a imagem e rebaseada: traduz os enderecos do convidado. */
   int64_t bias = guest_bias();
-  struct eom_rseq_cs *c =
-      (struct eom_rseq_cs *)(uintptr_t)(cs + (uint64_t)bias);
+  struct eom_rseq_cs *c = (struct eom_rseq_cs *)(uintptr_t)(cs + (uint64_t)bias);
   uint64_t start = c->start_ip + (uint64_t)bias;
   uint64_t abort_ip = c->abort_ip + (uint64_t)bias;
   uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__rip;
-  if (c->version != 0 || c->flags != 0 ||
-      c->start_ip + c->post_commit_offset < c->start_ip)
+  if (c->version != 0 || c->flags != 0 || c->start_ip + c->post_commit_offset < c->start_ip)
     return;
-  if (pc < start || pc - start >= c->post_commit_offset) return;
+  if (pc < start || pc - start >= c->post_commit_offset)
+    return;
   r->rseq_cs = 0;
   uc->uc_mcontext->__ss.__rip = (uintptr_t)abort_ip;
 #endif
@@ -10571,14 +12224,15 @@ typedef struct eom_uring {
 static eom_uring_t *g_uring[EOM_URING_MAX];
 static unsigned g_uring_seq;
 
-static int io_uring_is_ring(int fd) {
-  return fd >= 0 && fd < EOM_URING_MAX && g_uring[fd] != NULL;
-}
+static int io_uring_is_ring(int fd) { return fd >= 0 && fd < EOM_URING_MAX && g_uring[fd] != NULL; }
 static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off) {
   off_t base;
-  if (off == 0) base = EOM_URING_SQ_OFF;
-  else if (off == (off_t)0x8000000) base = EOM_URING_CQ_OFF;
-  else if (off == (off_t)0x10000000) base = EOM_URING_SQE_OFF;
+  if (off == 0)
+    base = EOM_URING_SQ_OFF;
+  else if (off == (off_t)0x8000000)
+    base = EOM_URING_CQ_OFF;
+  else if (off == (off_t)0x10000000)
+    base = EOM_URING_SQE_OFF;
   else {
     errno = EINVAL;
     return (void *)(long)-to_linux_errno(errno);
@@ -10591,7 +12245,8 @@ static void uring_release(eom_uring_t *u) {
   pthread_mutex_lock(&u->lock);
   int last = --u->refs <= 0;
   pthread_mutex_unlock(&u->lock);
-  if (!last) return;
+  if (!last)
+    return;
   munmap(u->sq, 0x10000);
   munmap(u->cq, 0x20000);
   munmap(u->sqes, (size_t)u->entries * 64);
@@ -10600,7 +12255,8 @@ static void uring_release(eom_uring_t *u) {
   free(u);
 }
 static void io_uring_close(int fd) {
-  if (!io_uring_is_ring(fd)) return;
+  if (!io_uring_is_ring(fd))
+    return;
   eom_uring_t *u = g_uring[fd];
   g_uring[fd] = NULL;
   pthread_mutex_lock(&u->lock);
@@ -10623,26 +12279,62 @@ struct eom_uring_params {
   } cq_off;
 };
 
-static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s,
-                           int64_t res);
-static void uring_post_cqe_flags(eom_uring_t *u, uint64_t user_data,
-                                int64_t res, uint32_t cflags);
+static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s, int64_t res);
+static void uring_post_cqe_flags(eom_uring_t *u, uint64_t user_data, int64_t res, uint32_t cflags);
 static int uring_op_supported(unsigned op) {
   switch (op) {
-  case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 8: case 9:
-  case 10: case 11: case 13: case 14: case 16: case 17: case 18: case 19:
-  case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27:
-  case 28: case 29: case 30: case 31: case 32: case 33: case 34: case 35:
-  case 36: case 37:
-  case 38: case 39: case 40: case 41: case 42: case 43: case 44: case 45:
+  case 0:
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+  case 5:
+  case 6:
+  case 8:
+  case 9:
+  case 10:
+  case 11:
+  case 13:
+  case 14:
+  case 16:
+  case 17:
+  case 18:
+  case 19:
+  case 20:
+  case 21:
+  case 22:
+  case 23:
+  case 24:
+  case 25:
+  case 26:
+  case 27:
+  case 28:
+  case 29:
+  case 30:
+  case 31:
+  case 32:
+  case 33:
+  case 34:
+  case 35:
+  case 36:
+  case 37:
+  case 38:
+  case 39:
+  case 40:
+  case 41:
+  case 42:
+  case 43:
+  case 44:
+  case 45:
     return 1;
   default:
     return 0;
   }
 }
-static int uring_pop_buf(eom_uring_t *u, unsigned group, uint64_t *addr,
-                         uint32_t *len, uint32_t *bid) {
-  if (group >= 16 || !u->pbuf_count[group]) return -1;
+static int uring_pop_buf(eom_uring_t *u, unsigned group, uint64_t *addr, uint32_t *len,
+                         uint32_t *bid) {
+  if (group >= 16 || !u->pbuf_count[group])
+    return -1;
   *addr = u->pbuf[group][0].addr;
   *len = u->pbuf[group][0].len;
   *bid = u->pbuf[group][0].bid;
@@ -10655,7 +12347,8 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   ssize_t r;
   int fd = s->fd;
   if (s->flags & 1) { /* IOSQE_FIXED_FILE */
-    if ((unsigned)fd >= u->n_files) return -9; /* EBADF */
+    if ((unsigned)fd >= u->n_files)
+      return -9; /* EBADF */
     fd = u->reg_files[fd];
   }
   switch (s->opcode) {
@@ -10664,108 +12357,96 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   case 1: /* READV */
     r = s->off == (uint64_t)-1
             ? readv(fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len)
-            : preadv(fd, (const struct iovec *)(uintptr_t)s->addr,
-                     (int)s->len, (off_t)s->off);
+            : preadv(fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 2: /* WRITEV */
     r = s->off == (uint64_t)-1
-            ? writev(fd, (const struct iovec *)(uintptr_t)s->addr,
-                     (int)s->len)
-            : pwritev(fd, (const struct iovec *)(uintptr_t)s->addr,
-                      (int)s->len, (off_t)s->off);
+            ? writev(fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len)
+            : pwritev(fd, (const struct iovec *)(uintptr_t)s->addr, (int)s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 3: { /* FSYNC */
     int rc = (s->rw_flags & 1) ? fdatasync(fd) : fsync(fd);
     return rc < 0 ? -to_linux_errno(errno) : 0;
   }
   case 8: /* SYNC_FILE_RANGE */
-    return hook_sync_file_range(fd, (long long)s->off, (long long)s->len,
-                                s->rw_flags);
+    return hook_sync_file_range(fd, (long long)s->off, (long long)s->len, s->rw_flags);
   case 9: /* SENDMSG */
-    return hook_sendmsg(fd, (const void *)(uintptr_t)s->addr,
-                        (int)s->rw_flags);
+    return hook_sendmsg(fd, (const void *)(uintptr_t)s->addr, (int)s->rw_flags);
   case 10: /* RECVMSG */
     return hook_recvmsg(fd, (void *)(uintptr_t)s->addr, (int)s->rw_flags);
   case 13: /* ACCEPT */
-    return s->rw_flags
-               ? hook_accept4(fd, (void *)(uintptr_t)s->addr,
-                              (void *)(uintptr_t)s->off, (int)s->rw_flags)
-               : hook_accept(fd, (void *)(uintptr_t)s->addr,
-                             (void *)(uintptr_t)s->off);
+    return s->rw_flags ? hook_accept4(fd, (void *)(uintptr_t)s->addr, (void *)(uintptr_t)s->off,
+                                      (int)s->rw_flags)
+                       : hook_accept(fd, (void *)(uintptr_t)s->addr, (void *)(uintptr_t)s->off);
   case 16: /* CONNECT */
     return hook_connect(fd, (const void *)(uintptr_t)s->addr, (long)s->len);
   case 17: { /* FALLOCATE */
     struct stat st;
-    if (fstat(fd, &st) < 0) return -to_linux_errno(errno);
+    if (fstat(fd, &st) < 0)
+      return -to_linux_errno(errno);
     off_t end = (off_t)s->off + (off_t)s->addr;
     if (end > st.st_size && ftruncate(fd, end) < 0)
       return -to_linux_errno(errno);
     return 0;
   }
   case 18: /* OPENAT */
-    return hook_openat(fd, (const char *)(uintptr_t)s->addr,
-                       (int)s->rw_flags, (int)s->len);
+    return hook_openat(fd, (const char *)(uintptr_t)s->addr, (int)s->rw_flags, (int)s->len);
   case 19: /* CLOSE */
     return hook_close_fd(fd);
   case 21: /* STATX */
-    return hook_statx(fd, (const char *)(uintptr_t)s->addr, (int)s->rw_flags,
-                      (unsigned)s->len, (void *)(uintptr_t)s->off);
+    return hook_statx(fd, (const char *)(uintptr_t)s->addr, (int)s->rw_flags, (unsigned)s->len,
+                      (void *)(uintptr_t)s->off);
   case 22: { /* READ (com IOSQE_BUFFER_SELECT opcional) */
     void *ba = (void *)(uintptr_t)s->addr;
     size_t bl = s->len;
     if (s->flags & 0x20) {
       uint64_t pa;
       uint32_t pl, bid;
-      if (uring_pop_buf(u, s->buf_index, &pa, &pl, &bid) < 0) return -105;
+      if (uring_pop_buf(u, s->buf_index, &pa, &pl, &bid) < 0)
+        return -105;
       ba = (void *)(uintptr_t)pa;
       bl = pl;
       u->last_cqe_flags = (bid << 16) | 1; /* IORING_CQE_F_BUFFER */
     }
-    r = s->off == (uint64_t)-1 ? read(fd, ba, bl)
-                              : pread(fd, ba, bl, (off_t)s->off);
+    r = s->off == (uint64_t)-1 ? read(fd, ba, bl) : pread(fd, ba, bl, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   }
   case 23: /* WRITE */
-    r = s->off == (uint64_t)-1
-            ? write(fd, (void *)(uintptr_t)s->addr, s->len)
-            : pwrite(fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
+    r = s->off == (uint64_t)-1 ? write(fd, (void *)(uintptr_t)s->addr, s->len)
+                               : pwrite(fd, (void *)(uintptr_t)s->addr, s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 24: /* FADVISE */
     return hook_fadvise64(fd, (long)s->off, (long)s->len, (int)s->rw_flags);
   case 25: /* MADVISE */
-    return madvise((void *)(uintptr_t)s->addr, (size_t)s->len,
-                   (int)s->rw_flags) < 0
+    return madvise((void *)(uintptr_t)s->addr, (size_t)s->len, (int)s->rw_flags) < 0
                ? -to_linux_errno(errno)
                : 0;
   case 26: /* SEND */
-    r = send(fd, (const void *)(uintptr_t)s->addr, (size_t)s->len,
-             (int)s->rw_flags);
+    r = send(fd, (const void *)(uintptr_t)s->addr, (size_t)s->len, (int)s->rw_flags);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 27: /* RECV */
-    r = recv(fd, (void *)(uintptr_t)s->addr, (size_t)s->len,
-             (int)s->rw_flags);
+    r = recv(fd, (void *)(uintptr_t)s->addr, (size_t)s->len, (int)s->rw_flags);
     return r < 0 ? -to_linux_errno(errno) : r;
   case 11: { /* TIMEOUT: dorme (worker serial) e respeita count ja pronto */
-    if (!s->addr) return -14;
+    if (!s->addr)
+      return -14;
     struct timespec *ts = (struct timespec *)(uintptr_t)s->addr;
     uint32_t *tail = (uint32_t *)((char *)u->cq + 4);
     uint32_t *chead = (uint32_t *)((char *)u->cq + 0);
     uint32_t ct = __atomic_load_n(tail, __ATOMIC_ACQUIRE);
     uint32_t ch = __atomic_load_n(chead, __ATOMIC_ACQUIRE);
-    if (s->off && ct - ch >= (uint32_t)s->off) return 0;
+    if (s->off && ct - ch >= (uint32_t)s->off)
+      return 0;
     struct timespec req = *ts;
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L)
       return -22;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t nowv =
-        (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+    uint64_t nowv = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
     /* IORING_TIMEOUT_ABS: timespec absoluto em vez de relativo. */
-    uint64_t deadline =
-        (s->rw_flags & 2)
-            ? (uint64_t)req.tv_sec * 1000000000ull + (uint64_t)req.tv_nsec
-            : nowv + (uint64_t)req.tv_sec * 1000000000ull +
-                  (uint64_t)req.tv_nsec;
+    uint64_t deadline = (s->rw_flags & 2)
+                            ? (uint64_t)req.tv_sec * 1000000000ull + (uint64_t)req.tv_nsec
+                            : nowv + (uint64_t)req.tv_sec * 1000000000ull + (uint64_t)req.tv_nsec;
     pthread_mutex_lock(&u->lock);
     u->timeout_running = 1;
     u->timeout_udata = s->user_data;
@@ -10778,13 +12459,14 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
       deadline = u->timeout_deadline;
       canceled = u->timeout_cancel;
       pthread_mutex_unlock(&u->lock);
-      if (canceled) break;
+      if (canceled)
+        break;
       clock_gettime(CLOCK_MONOTONIC, &now);
       uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-      if (n >= deadline) break;
+      if (n >= deadline)
+        break;
       uint64_t rem = deadline - n;
-      struct timespec sl = {(time_t)(rem / 1000000000ull),
-                            (long)(rem % 1000000000ull)};
+      struct timespec sl = {(time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull)};
       if (sl.tv_sec > 0 || sl.tv_nsec > 10000000L) {
         sl.tv_sec = 0;
         sl.tv_nsec = 10000000L;
@@ -10810,15 +12492,14 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     pthread_mutex_unlock(&u->lock);
     return found ? 0 : -2; /* ENOENT */
   }
-  case 14: { /* ASYNC_CANCEL: por user_data ou fd pendente */
+  case 14: {                            /* ASYNC_CANCEL: por user_data ou fd pendente */
     int by_fd = (s->rw_flags & 2) != 0; /* IORING_ASYNC_CANCEL_FD */
     int found = 0;
     pthread_mutex_lock(&u->lock);
     for (unsigned i = 0; i < u->jcount; i++) {
       unsigned pos = (u->jhead + i) % EOM_URING_JOBS;
       eom_uring_sqe_t *j = &u->jobs[pos];
-      if ((by_fd && (uint64_t)j->fd == s->addr) ||
-          (!by_fd && j->user_data == s->addr)) {
+      if ((by_fd && (uint64_t)j->fd == s->addr) || (!by_fd && j->user_data == s->addr)) {
         j->opcode = 0xfe;
         found = 1;
         break;
@@ -10847,9 +12528,18 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
       canceled = u->poll_cancel;
       uint64_t cur_udata = u->poll_udata;
       pthread_mutex_unlock(&u->lock);
-      if (canceled) { final_res = -125; break; }
-      if (rc < 0) { final_res = -to_linux_errno(errno); break; }
-      if (rc == 0) { last = 0; continue; } /* condicao sumiu: rearma */
+      if (canceled) {
+        final_res = -125;
+        break;
+      }
+      if (rc < 0) {
+        final_res = -to_linux_errno(errno);
+        break;
+      }
+      if (rc == 0) {
+        last = 0;
+        continue;
+      } /* condicao sumiu: rearma */
       int rv = (int)(uint16_t)pf.revents;
       if (!multishot || (rv & (POLLERR | POLLHUP | POLLNVAL))) {
         final_res = rv;
@@ -10876,16 +12566,19 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   }
   case 20: { /* FILES_UPDATE: atualiza a tabela de arquivos fixos */
     const int *src = (const int *)(uintptr_t)s->addr;
-    if (!src) return -14;
+    if (!src)
+      return -14;
     for (uint32_t i = 0; i < s->len; i++) {
       uint64_t idx = s->off + i;
-      if (idx < u->n_files) u->reg_files[idx] = src[i];
+      if (idx < u->n_files)
+        u->reg_files[idx] = src[i];
     }
     return 0;
   }
   case 31: { /* PROVIDE_BUFFERS: fd = nr, addr = base, len = tamanho */
     unsigned group = s->buf_index;
-    if (group >= 16) return -22;
+    if (group >= 16)
+      return -22;
     unsigned nr = (unsigned)s->fd;
     for (unsigned i = 0; i < nr && u->pbuf_count[group] < 32; i++) {
       unsigned pos = u->pbuf_count[group]++;
@@ -10897,17 +12590,16 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   }
   case 32: { /* REMOVE_BUFFERS */
     unsigned group = s->buf_index;
-    if (group >= 16) return -22;
+    if (group >= 16)
+      return -22;
     unsigned nr = (unsigned)s->fd;
-    u->pbuf_count[group] =
-        nr >= u->pbuf_count[group] ? 0 : u->pbuf_count[group] - nr;
+    u->pbuf_count[group] = nr >= u->pbuf_count[group] ? 0 : u->pbuf_count[group] - nr;
     return (int64_t)nr;
   }
   case 34: /* SHUTDOWN */
     return hook_shutdown(fd, (int)s->len);
   case 47: /* SEND_ZC: sem zerocopy, entrega normal + CQE de notificacao */
-    r = send(fd, (const void *)(uintptr_t)s->addr, (size_t)s->len,
-             (int)s->rw_flags);
+    r = send(fd, (const void *)(uintptr_t)s->addr, (size_t)s->len, (int)s->rw_flags);
     if (r >= 0) {
       u->last_cqe_flags = 2; /* IORING_CQE_F_MORE */
       u->notif_after = 1;
@@ -10921,12 +12613,12 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     }
     return rc;
   }
-  case 46: /* URING_CMD: sem driver */
+  case 46:      /* URING_CMD: sem driver */
     return -95; /* EOPNOTSUPP */
-  case 40: { /* MSG_RING: entrega um CQE direto no anel alvo */
-    eom_uring_t *t =
-        (s->fd >= 0 && s->fd < EOM_URING_MAX) ? g_uring[s->fd] : NULL;
-    if (!t) return -9; /* EBADF */
+  case 40: {    /* MSG_RING: entrega um CQE direto no anel alvo */
+    eom_uring_t *t = (s->fd >= 0 && s->fd < EOM_URING_MAX) ? g_uring[s->fd] : NULL;
+    if (!t)
+      return -9; /* EBADF */
     eom_uring_sqe_t tmp;
     memset(&tmp, 0, sizeof(tmp));
     tmp.user_data = s->off; /* dado transportado */
@@ -10934,35 +12626,34 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     return 0;
   }
   case 4: /* READ_FIXED */ {
-    if (s->buf_index >= u->n_bufs) return -22;
+    if (s->buf_index >= u->n_bufs)
+      return -22;
     struct iovec *b = &u->reg_bufs[s->buf_index];
     if ((uint64_t)s->len > b->iov_len || s->addr > b->iov_len - s->len)
       return -22;
     void *dst = (char *)b->iov_base + s->addr;
-    r = s->off == (uint64_t)-1 ? read(fd, dst, s->len)
-                              : pread(fd, dst, s->len, (off_t)s->off);
+    r = s->off == (uint64_t)-1 ? read(fd, dst, s->len) : pread(fd, dst, s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   }
   case 5: /* WRITE_FIXED */ {
-    if (s->buf_index >= u->n_bufs) return -22;
+    if (s->buf_index >= u->n_bufs)
+      return -22;
     struct iovec *b = &u->reg_bufs[s->buf_index];
     if ((uint64_t)s->len > b->iov_len || s->addr > b->iov_len - s->len)
       return -22;
     void *src = (char *)b->iov_base + s->addr;
-    r = s->off == (uint64_t)-1 ? write(fd, src, s->len)
-                              : pwrite(fd, src, s->len, (off_t)s->off);
+    r = s->off == (uint64_t)-1 ? write(fd, src, s->len) : pwrite(fd, src, s->len, (off_t)s->off);
     return r < 0 ? -to_linux_errno(errno) : r;
   }
   case 28: /* OPENAT2 */
-    return hook_openat2(fd, (const char *)(uintptr_t)s->addr,
-                        (const void *)(uintptr_t)s->off, s->len);
+    return hook_openat2(fd, (const char *)(uintptr_t)s->addr, (const void *)(uintptr_t)s->off,
+                        s->len);
   case 29: /* EPOLL_CTL */
-    return hook_epoll_ctl(fd, (int)s->len, (int)s->off,
-                          (void *)(uintptr_t)s->addr);
+    return hook_epoll_ctl(fd, (int)s->len, (int)s->off, (void *)(uintptr_t)s->addr);
   case 30: { /* SPLICE */
     long long oi = (long long)s->addr3, oo = (long long)s->off;
-    return hook_splice(s->splice_fd_in, oi == -1 ? NULL : &oi, fd,
-                       oo == -1 ? NULL : &oo, s->len, s->rw_flags);
+    return hook_splice(s->splice_fd_in, oi == -1 ? NULL : &oi, fd, oo == -1 ? NULL : &oo, s->len,
+                       s->rw_flags);
   }
   case 33: /* TEE */
     return hook_tee(s->splice_fd_in, fd, s->len, s->rw_flags);
@@ -10974,26 +12665,20 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
   case 37: /* MKDIRAT */
     return hook_mkdirat(fd, (const char *)(uintptr_t)s->addr, (int)s->len);
   case 38: /* SYMLINKAT */
-    return hook_symlinkat((const char *)(uintptr_t)s->addr, fd,
-                          (const char *)(uintptr_t)s->off);
+    return hook_symlinkat((const char *)(uintptr_t)s->addr, fd, (const char *)(uintptr_t)s->off);
   case 39: /* LINKAT */
     return hook_linkat(fd, (const char *)(uintptr_t)s->addr, (int)s->len,
                        (const char *)(uintptr_t)s->off, (int)s->rw_flags);
   case 41: /* FSETXATTR */
-    return hook_fsetxattr(fd, (const char *)(uintptr_t)s->addr,
-                          (const void *)(uintptr_t)s->off, s->len,
-                          (int)s->rw_flags);
+    return hook_fsetxattr(fd, (const char *)(uintptr_t)s->addr, (const void *)(uintptr_t)s->off,
+                          s->len, (int)s->rw_flags);
   case 42: /* SETXATTR */
-    return hook_setxattr((const char *)(uintptr_t)s->addr3,
-                         (const char *)(uintptr_t)s->addr,
-                         (const void *)(uintptr_t)s->off, s->len,
-                         (int)s->rw_flags);
+    return hook_setxattr((const char *)(uintptr_t)s->addr3, (const char *)(uintptr_t)s->addr,
+                         (const void *)(uintptr_t)s->off, s->len, (int)s->rw_flags);
   case 43: /* FGETXATTR */
-    return hook_fgetxattr(fd, (const char *)(uintptr_t)s->addr,
-                          (void *)(uintptr_t)s->off, s->len);
+    return hook_fgetxattr(fd, (const char *)(uintptr_t)s->addr, (void *)(uintptr_t)s->off, s->len);
   case 44: /* GETXATTR */
-    return hook_getxattr((const char *)(uintptr_t)s->addr3,
-                         (const char *)(uintptr_t)s->addr,
+    return hook_getxattr((const char *)(uintptr_t)s->addr3, (const char *)(uintptr_t)s->addr,
                          (void *)(uintptr_t)s->off, s->len);
   case 45: /* SOCKET */
     return hook_socket((int)s->fd, (int)s->off, (int)s->len);
@@ -11001,13 +12686,11 @@ static int64_t uring_exec(eom_uring_t *u, eom_uring_sqe_t *s) {
     return -22; /* EINVAL */
   }
 }
-static void uring_post_cqe_flags(eom_uring_t *u, uint64_t user_data,
-                                int64_t res, uint32_t cflags) {
+static void uring_post_cqe_flags(eom_uring_t *u, uint64_t user_data, int64_t res, uint32_t cflags) {
   pthread_mutex_lock(&u->lock);
   uint32_t *tail = (uint32_t *)((char *)u->cq + 4);
   uint32_t ct = __atomic_load_n(tail, __ATOMIC_RELAXED);
-  eom_uring_cqe_t *cqe =
-      (eom_uring_cqe_t *)((char *)u->cq + 24) + (ct & u->cq_mask);
+  eom_uring_cqe_t *cqe = (eom_uring_cqe_t *)((char *)u->cq + 24) + (ct & u->cq_mask);
   cqe->user_data = user_data;
   cqe->res = (int32_t)res;
   cqe->flags = cflags;
@@ -11024,14 +12707,13 @@ static void uring_post_cqe_flags(eom_uring_t *u, uint64_t user_data,
     }
   }
 }
-static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s,
-                           int64_t res) {
+static void uring_post_cqe(eom_uring_t *u, const eom_uring_sqe_t *s, int64_t res) {
   if ((s->flags & 0x40) && res >= 0) /* IOSQE_CQE_SKIP_SUCCESS */
     return;
   uring_post_cqe_flags(u, s->user_data, res, 0);
 }
-static void uring_post_cqe2(eom_uring_t *u, const eom_uring_sqe_t *s,
-                            int64_t res, uint32_t cflags) {
+static void uring_post_cqe2(eom_uring_t *u, const eom_uring_sqe_t *s, int64_t res,
+                            uint32_t cflags) {
   if ((s->flags & 0x40) && res >= 0) /* IOSQE_CQE_SKIP_SUCCESS */
     return;
   uring_post_cqe_flags(u, s->user_data, res, cflags);
@@ -11039,6 +12721,7 @@ static void uring_post_cqe2(eom_uring_t *u, const eom_uring_sqe_t *s,
 static void *uring_worker(void *arg) {
   eom_uring_t *u = arg;
   int chain_cancel = 0;
+  pthread_setname_np("eom-uring");
   for (;;) {
     pthread_mutex_lock(&u->lock);
     while (!u->jcount && !u->stop)
@@ -11052,21 +12735,24 @@ static void *uring_worker(void *arg) {
     u->jcount--;
     pthread_cond_broadcast(&u->cond);
     pthread_mutex_unlock(&u->lock);
-    if (s.opcode == 0xfe) { /* marcado por ASYNC_CANCEL/TIMEOUT_REMOVE */
+    if (s.opcode == 0xfe) {        /* marcado por ASYNC_CANCEL/TIMEOUT_REMOVE */
       uring_post_cqe(u, &s, -125); /* ECANCELED */
       continue;
     }
-    if (chain_cancel) { /* IOSQE_IO_LINK: elo seguinte cancelado */
+    if (chain_cancel) {   /* IOSQE_IO_LINK: elo seguinte cancelado */
       int64_t res = -125; /* ECANCELED */
-      if (!(s.flags & 4)) chain_cancel = 0;
+      if (!(s.flags & 4))
+        chain_cancel = 0;
       uring_post_cqe(u, &s, res);
       continue;
     }
     u->last_cqe_flags = 0;
     u->notif_after = 0;
     int64_t res = uring_exec(u, &s);
-    if (res == EOM_URING_NO_CQE) continue; /* CQE ja publicado pelo hook */
-    if (res < 0 && (s.flags & 4)) chain_cancel = 1;
+    if (res == EOM_URING_NO_CQE)
+      continue; /* CQE ja publicado pelo hook */
+    if (res < 0 && (s.flags & 4))
+      chain_cancel = 1;
     uring_post_cqe2(u, &s, res, u->last_cqe_flags);
     if (u->notif_after) { /* par MORE/NOTIF do SEND_ZC */
       uring_post_cqe_flags(u, s.user_data, 0, 8 /* IORING_CQE_F_NOTIF */);
@@ -11077,30 +12763,38 @@ static void *uring_worker(void *arg) {
   return NULL;
 }
 long hook_io_uring_setup(unsigned entries, void *params) {
-  if (!params) return fail(14);
-  if (!entries) return fail(22);
-  if (entries > 1024) entries = 1024;
+  if (!params)
+    return fail(14);
+  if (!entries)
+    return fail(22);
+  if (entries > 1024)
+    entries = 1024;
   unsigned e = 1;
-  while (e < entries) e <<= 1;
+  while (e < entries)
+    e <<= 1;
   entries = e;
   unsigned cqe = entries * 2;
   {
     uint32_t req_flags = 0, req_cqe = 0;
-    memcpy(&req_cqe, (char *)params + 4, 4); /* cq_entries */
+    memcpy(&req_cqe, (char *)params + 4, 4);   /* cq_entries */
     memcpy(&req_flags, (char *)params + 8, 4); /* flags */
-    if ((req_flags & 8) && req_cqe > cqe) { /* IORING_SETUP_CQSIZE */
+    if ((req_flags & 8) && req_cqe > cqe) {    /* IORING_SETUP_CQSIZE */
       unsigned c = 1;
-      while (c < req_cqe) c <<= 1;
-      if (c > 4096) c = 4096;
+      while (c < req_cqe)
+        c <<= 1;
+      if (c > 4096)
+        c = 4096;
       cqe = c;
     }
   }
   const char *tmp = eom_tmp_root();
-  if (!tmp || !*tmp) return fail(2);
+  if (!tmp || !*tmp)
+    return fail(2);
   char path[EOM_PATH_CAP];
   snprintf(path, sizeof(path), "%s/uring.%d.%u", tmp, getpid(), g_uring_seq++);
   int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
-  if (fd < 0) return RET(-1);
+  if (fd < 0)
+    return RET(-1);
   unlink(path);
   if (fd >= EOM_URING_MAX) {
     close(fd);
@@ -11124,17 +12818,18 @@ long hook_io_uring_setup(unsigned entries, void *params) {
   u->cq_entries = cqe;
   u->sq_mask = entries - 1;
   u->cq_mask = cqe - 1;
-  u->sq = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-               EOM_URING_SQ_OFF);
-  u->cq = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-               EOM_URING_CQ_OFF);
-  u->sqes = mmap(NULL, (size_t)entries * 64, PROT_READ | PROT_WRITE, MAP_SHARED,
-                 fd, EOM_URING_SQE_OFF);
+  u->sq = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, EOM_URING_SQ_OFF);
+  u->cq = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, EOM_URING_CQ_OFF);
+  u->sqes =
+      mmap(NULL, (size_t)entries * 64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, EOM_URING_SQE_OFF);
   if (u->sq == MAP_FAILED || u->cq == MAP_FAILED || u->sqes == MAP_FAILED) {
     int er = errno;
-    if (u->sq != MAP_FAILED) munmap(u->sq, 0x10000);
-    if (u->cq != MAP_FAILED) munmap(u->cq, 0x20000);
-    if (u->sqes != MAP_FAILED) munmap(u->sqes, (size_t)entries * 64);
+    if (u->sq != MAP_FAILED)
+      munmap(u->sq, 0x10000);
+    if (u->cq != MAP_FAILED)
+      munmap(u->cq, 0x20000);
+    if (u->sqes != MAP_FAILED)
+      munmap(u->sqes, (size_t)entries * 64);
     pthread_mutex_destroy(&u->lock);
     pthread_cond_destroy(&u->cond);
     free(u);
@@ -11147,7 +12842,8 @@ long hook_io_uring_setup(unsigned entries, void *params) {
   s32[2] = u->sq_mask;
   s32[3] = entries;
   s32[4] = s32[5] = 0;
-  for (unsigned i = 0; i < entries; i++) s32[6 + i] = i; /* sq_array */
+  for (unsigned i = 0; i < entries; i++)
+    s32[6 + i] = i; /* sq_array */
   c32[0] = c32[1] = 0;
   c32[2] = u->cq_mask;
   c32[3] = cqe;
@@ -11182,12 +12878,12 @@ long hook_io_uring_setup(unsigned entries, void *params) {
   p->cq_off.cqes = 24;
   return fd;
 }
-long hook_io_uring_enter(unsigned fd, unsigned to_submit,
-                         unsigned min_complete, unsigned flags, const void *sig,
-                         size_t sigsz) {
+long hook_io_uring_enter(unsigned fd, unsigned to_submit, unsigned min_complete, unsigned flags,
+                         const void *sig, size_t sigsz) {
   (void)sig;
   (void)sigsz;
-  if (!io_uring_is_ring((int)fd)) return fail(9);
+  if (!io_uring_is_ring((int)fd))
+    return fail(9);
   eom_uring_t *u = g_uring[fd];
   uint32_t *sq = u->sq;
   uint32_t *sq_array = (uint32_t *)((char *)u->sq + 24);
@@ -11195,7 +12891,8 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
   for (unsigned n = 0; n < to_submit; n++) {
     uint32_t head = __atomic_load_n(&sq[0], __ATOMIC_ACQUIRE);
     uint32_t tail = __atomic_load_n(&sq[1], __ATOMIC_ACQUIRE);
-    if (head == tail) break;
+    if (head == tail)
+      break;
     uint32_t idx = __atomic_load_n(&sq_array[head & u->sq_mask], __ATOMIC_RELAXED);
     eom_uring_sqe_t s;
     memcpy(&s, (char *)u->sqes + (size_t)idx * 64, sizeof(s));
@@ -11209,14 +12906,11 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
             if (nts) {
               struct timespec now;
               clock_gettime(CLOCK_MONOTONIC, &now);
-              uint64_t nowv = (uint64_t)now.tv_sec * 1000000000ull +
-                              (uint64_t)now.tv_nsec;
+              uint64_t nowv = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
               u->timeout_deadline =
                   (s.rw_flags & 2)
-                      ? (uint64_t)nts->tv_sec * 1000000000ull +
-                            (uint64_t)nts->tv_nsec
-                      : nowv + (uint64_t)nts->tv_sec * 1000000000ull +
-                            (uint64_t)nts->tv_nsec;
+                      ? (uint64_t)nts->tv_sec * 1000000000ull + (uint64_t)nts->tv_nsec
+                      : nowv + (uint64_t)nts->tv_sec * 1000000000ull + (uint64_t)nts->tv_nsec;
               found = 1;
             }
           } else {
@@ -11227,8 +12921,10 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
       } else {
         if (u->poll_running && u->poll_udata == s.addr) {
           if (s.len & (2 | 4)) { /* IORING_POLL_UPDATE_* em sqe->len */
-            if (s.len & 4) u->poll_udata = s.off;      /* novo user_data */
-            if (s.len & 2) u->poll_events = (uint32_t)s.rw_flags; /* mascara */
+            if (s.len & 4)
+              u->poll_udata = s.off; /* novo user_data */
+            if (s.len & 2)
+              u->poll_events = (uint32_t)s.rw_flags; /* mascara */
             found = 1;
           } else {
             u->poll_cancel = 1;
@@ -11240,8 +12936,7 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
         for (unsigned i = 0; i < u->jcount; i++) {
           unsigned pos = (u->jhead + i) % EOM_URING_JOBS;
           eom_uring_sqe_t *j = &u->jobs[pos];
-          if (j->user_data == s.addr &&
-              j->opcode == (s.opcode == 12 ? 11u : 6u)) {
+          if (j->user_data == s.addr && j->opcode == (s.opcode == 12 ? 11u : 6u)) {
             j->opcode = 0xfe;
             found = 1;
             break;
@@ -11276,23 +12971,25 @@ long hook_io_uring_enter(unsigned fd, unsigned to_submit,
     for (;;) {
       uint32_t ct = __atomic_load_n(&cq[1], __ATOMIC_ACQUIRE);
       uint32_t ch = __atomic_load_n(&cq[0], __ATOMIC_ACQUIRE);
-      if (ct - ch >= min_complete) break;
+      if (ct - ch >= min_complete)
+        break;
       pthread_cond_wait(&u->cond, &u->lock);
     }
     pthread_mutex_unlock(&u->lock);
   }
   return done;
 }
-long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
-                            unsigned nr_args) {
-  if (!io_uring_is_ring((int)fd)) return fail(9);
+long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg, unsigned nr_args) {
+  if (!io_uring_is_ring((int)fd))
+    return fail(9);
   (void)arg;
   (void)nr_args;
   eom_uring_t *u = g_uring[fd];
   switch (opcode) {
   case 0: { /* IORING_REGISTER_BUFFERS */
     const struct iovec *iov = arg;
-    if (!iov || nr_args > 16) return fail(12);
+    if (!iov || nr_args > 16)
+      return fail(12);
     memcpy(u->reg_bufs, iov, nr_args * sizeof(u->reg_bufs[0]));
     u->n_bufs = nr_args;
     return 0;
@@ -11302,7 +12999,8 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
     return 0;
   case 2: { /* IORING_REGISTER_FILES */
     const int *fds = arg;
-    if (!fds || nr_args > 64) return fail(12);
+    if (!fds || nr_args > 64)
+      return fail(12);
     memcpy(u->reg_files, fds, nr_args * sizeof(u->reg_files[0]));
     u->n_files = nr_args;
     return 0;
@@ -11318,12 +13016,18 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
     u->eventfd = -1;
     return 0;
   case 6: { /* IORING_REGISTER_FILES_UPDATE */
-    struct { uint32_t offset; int32_t resv; uint64_t fds; } *up = arg;
-    if (!up || !up->fds) return fail(14);
+    struct {
+      uint32_t offset;
+      int32_t resv;
+      uint64_t fds;
+    } *up = arg;
+    if (!up || !up->fds)
+      return fail(14);
     const int *fds = (const int *)(uintptr_t)up->fds;
     for (unsigned i = 0; i < nr_args; i++) {
       uint64_t idx = up->offset + i;
-      if (idx < u->n_files) u->reg_files[idx] = fds[i];
+      if (idx < u->n_files)
+        u->reg_files[idx] = fds[i];
     }
     return 0;
   }
@@ -11332,9 +13036,14 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
       uint8_t last_op, ops_len;
       uint16_t resv;
       uint32_t resv2[3];
-      struct { uint8_t op, resv; uint16_t flags; uint32_t resv2; } ops[];
+      struct {
+        uint8_t op, resv;
+        uint16_t flags;
+        uint32_t resv2;
+      } ops[];
     } *pb = arg;
-    if (!pb) return fail(14);
+    if (!pb)
+      return fail(14);
     unsigned n = nr_args > 64 ? 64 : nr_args;
     pb->last_op = 45;
     pb->ops_len = (uint8_t)n;
@@ -11355,12 +13064,19 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
   case 11: /* IORING_REGISTER_RESTRICTIONS: nao aplicadas */
     return fail(95);
   case 12: /* IORING_REGISTER_ENABLE_RINGS */
-  case 13: case 14: case 15: case 16: /* FILES2/UPDATE2/BUFFERS2/UPDATE */
-  case 17: case 18: case 19: /* IOWQ affinity / max workers */
-  case 20: case 21: /* RING_FDS */
+  case 13:
+  case 14:
+  case 15:
+  case 16: /* FILES2/UPDATE2/BUFFERS2/UPDATE */
+  case 17:
+  case 18:
+  case 19: /* IOWQ affinity / max workers */
+  case 20:
+  case 21: /* RING_FDS */
   case 25: /* FILE_ALLOC_RANGE */
     return 0;
-  case 22: case 23: /* PBUF_RING */
+  case 22:
+  case 23: /* PBUF_RING */
   case 24: /* SYNC_CANCEL */
     return fail(95);
   default:
@@ -11371,56 +13087,59 @@ long hook_io_uring_register(unsigned fd, unsigned opcode, void *arg,
 /* ---- ptrace: subconjunto para o proprio processo --------------------
  * TRACEME, PEEK/POKE e GETREGS/SETREGS (arm64) a partir da save frame da
  * trampoline. Attach/detach/cont em outros processos exigem task port. */
-long hook_ptrace(int request, int pid, void *addr, void *data,
-                 unsigned long unused_x4, unsigned long unused_x5,
-                 unsigned long resume_pc, void *frame) {
+long hook_ptrace(int request, int pid, void *addr, void *data, unsigned long unused_x4,
+                 unsigned long unused_x5, unsigned long resume_pc, void *frame) {
   (void)unused_x4;
   (void)unused_x5;
-  if (pid != 0 && pid != getpid()) return fail(1); /* EPERM */
+  if (pid != 0 && pid != getpid())
+    return fail(1); /* EPERM */
   switch (request) {
   case 0: /* PTRACE_TRACEME */
     return 0;
-  case 3: case 6: { /* PEEKUSER/POKEUSER: offset no struct user */
+  case 3:
+  case 6: { /* PEEKUSER/POKEUSER: offset no struct user */
     uint64_t regs[34];
-    long r = hook_ptrace(request == 3 ? 12 : 13, pid, NULL, regs, 0, 0,
-                         resume_pc, frame);
-    if (r < 0) return r;
-    if ((unsigned long)addr % 8 || addr >= (void *)(34 * 8)) return fail(5);
+    long r = hook_ptrace(request == 3 ? 12 : 13, pid, NULL, regs, 0, 0, resume_pc, frame);
+    if (r < 0)
+      return r;
+    if ((unsigned long)addr % 8 || addr >= (void *)(34 * 8))
+      return fail(5);
     unsigned idx = (unsigned long)addr / 8;
-    if (request == 3) return (long)regs[idx];
+    if (request == 3)
+      return (long)regs[idx];
     regs[idx] = (long)data;
     return hook_ptrace(13, pid, NULL, regs, 0, 0, resume_pc, frame);
   }
-  case 1: case 2: { /* PEEKTEXT/PEEKDATA */
-    uintptr_t lo = 0, hi = 0;
-    int prot = 0, sh = 0, an = 0;
-    if (!addr || !eom_vm_query(addr, &lo, &hi, &prot, &sh, &an) ||
-        !(prot & 1) || (uintptr_t)addr + sizeof(long) > hi)
+  case 1:
+  case 2: { /* PEEKTEXT/PEEKDATA */
+    if (!guest_addr_access(addr, sizeof(long), 1))
       return fail(5); /* EIO */
     long v;
     memcpy(&v, addr, sizeof(v));
     return v;
   }
-  case 4: case 5: { /* POKETEXT/POKEDATA */
-    uintptr_t lo = 0, hi = 0;
-    int prot = 0, sh = 0, an = 0;
-    if (!addr || !eom_vm_query(addr, &lo, &hi, &prot, &sh, &an) ||
-        !(prot & 2) || (uintptr_t)addr + sizeof(long) > hi)
-      return fail(5);
+  case 4:
+  case 5: { /* POKETEXT/POKEDATA */
+    if (!guest_addr_access(addr, sizeof(long), 2))
+      return fail(5); /* EIO */
     long v = (long)data;
     memcpy(addr, &v, sizeof(v));
     return 0;
   }
-  case 12: case 13: { /* GETREGS/SETREGS */
-    if (!data) return fail(14);
+  case 12:
+  case 13: { /* GETREGS/SETREGS */
+    if (!data)
+      return fail(14);
 #if defined(__aarch64__) || defined(__arm64__)
     uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
-    if (!sa) return fail(3);
+    if (!sa)
+      return fail(3);
     uint64_t *r = data; /* struct user_regs_struct: x0..x30, sp, pc, pstate */
     if (request == 12) {
       r[0] = 0; /* x0 nao e preservado pela trampoline */
       r[1] = sa[256 / 8];
-      for (int i = 2; i <= 27; i++) r[i] = sa[(272 + (i - 2) * 8) / 8];
+      for (int i = 2; i <= 27; i++)
+        r[i] = sa[(272 + (i - 2) * 8) / 8];
       r[28] = sa[480 / 8] ? *(uint64_t *)(uintptr_t)sa[480 / 8] : 0;
       r[29] = sa[488 / 8];
       r[30] = sa[496 / 8];
@@ -11429,8 +13148,10 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
       r[33] = 0; /* pstate */
     } else {
       sa[256 / 8] = r[1];
-      for (int i = 2; i <= 27; i++) sa[(272 + (i - 2) * 8) / 8] = r[i];
-      if (sa[480 / 8]) *(uint64_t *)(uintptr_t)sa[480 / 8] = r[28];
+      for (int i = 2; i <= 27; i++)
+        sa[(272 + (i - 2) * 8) / 8] = r[i];
+      if (sa[480 / 8])
+        *(uint64_t *)(uintptr_t)sa[480 / 8] = r[28];
       sa[488 / 8] = r[29];
       sa[496 / 8] = r[30];
       sa[536 / 8] = r[31];
@@ -11438,23 +13159,29 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     }
     return 0;
 #else
-    (void)resume_pc; (void)frame;
+    (void)resume_pc;
+    (void)frame;
     return fail(3); /* ESRCH: sem frame de registradores nesta metade */
 #endif
   }
-  case 0x4204: case 0x4205: { /* GETREGSET/SETREGSET */
-    if (!data) return fail(14);
+  case 0x4204:
+  case 0x4205: { /* GETREGSET/SETREGSET */
+    if (!data)
+      return fail(14);
     struct iovec *iov = data;
-    if (!iov->iov_base) return fail(14);
+    if (!iov->iov_base)
+      return fail(14);
     if ((int)addr == 2) { /* NT_PRFPREG: fpsimd do aarch64 */
 #if defined(__aarch64__) || defined(__arm64__)
-      if (iov->iov_len < 520) return fail(22);
+      if (iov->iov_len < 520)
+        return fail(22);
       uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
-      if (!sa) return fail(3);
+      if (!sa)
+        return fail(3);
       unsigned char *fp = iov->iov_base;
       if (request == 0x4204) {
-        memcpy(fp, sa, 128);                      /* q0-q7  @0 */
-        memcpy(fp + 128, (char *)sa + 768, 384);  /* q8-q31 @768 */
+        memcpy(fp, sa, 128);                     /* q0-q7  @0 */
+        memcpy(fp + 128, (char *)sa + 768, 384); /* q8-q31 @768 */
         uint64_t fpsr = 0, fpcr = 0;
         __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr));
         __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
@@ -11472,15 +13199,18 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
       iov->iov_len = 520;
       return 0;
 #else
-      (void)resume_pc; (void)frame;
+      (void)resume_pc;
+      (void)frame;
       return fail(3);
 #endif
     }
     if ((int)addr == 6) { /* NT_ARM_SYSTEM_CALL: x8 (numero da syscall) */
 #if defined(__aarch64__) || defined(__arm64__)
       uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
-      if (!sa) return fail(3);
-      if (iov->iov_len < 4) return fail(22);
+      if (!sa)
+        return fail(3);
+      if (iov->iov_len < 4)
+        return fail(22);
       int *sc = iov->iov_base;
       if (request == 0x4204)
         *sc = (int)sa[320 / 8];
@@ -11495,8 +13225,10 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     if ((int)addr == 5) { /* NT_ARM_TLS */
 #if defined(__aarch64__) || defined(__arm64__)
       uint64_t *sa = frame ? (uint64_t *)frame : (uint64_t *)cur_save_frame();
-      if (!sa) return fail(3);
-      if (iov->iov_len < 8) return fail(22);
+      if (!sa)
+        return fail(3);
+      if (iov->iov_len < 8)
+        return fail(22);
       uint64_t *tls = iov->iov_base;
       if (request == 0x4204)
         *tls = sa[512 / 8]; /* TP do convidado na entrada */
@@ -11508,26 +13240,29 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
       return fail(3);
 #endif
     }
-    if ((int)addr != 1) return fail(22); /* so NT_PRSTATUS/NT_PRFPREG */
-    if (iov->iov_len < 27 * 8) return fail(22);
-    return hook_ptrace(request == 0x4204 ? 12 : 13, pid, NULL, iov->iov_base,
-                       0, 0, resume_pc, frame);
+    if ((int)addr != 1)
+      return fail(22); /* so NT_PRSTATUS/NT_PRFPREG */
+    if (iov->iov_len < 27 * 8)
+      return fail(22);
+    return hook_ptrace(request == 0x4204 ? 12 : 13, pid, NULL, iov->iov_base, 0, 0, resume_pc,
+                       frame);
   }
-  case 7:  /* PTRACE_CONT */
-  case 9:  /* PTRACE_KILL */
-  case 17: /* PTRACE_DETACH */
-  case 22: /* PTRACE_SYSCALL */
-  case 24: /* PTRACE_SINGLESTEP */
-  case 0x4200: /* PTRACE_SETOPTIONS */
-  case 0x4202: /* PTRACE_GETEVENTMSG */
-    return 0; /* nao ha parada real: controle vira no-op */
+  case 7:        /* PTRACE_CONT */
+  case 9:        /* PTRACE_KILL */
+  case 17:       /* PTRACE_DETACH */
+  case 22:       /* PTRACE_SYSCALL */
+  case 24:       /* PTRACE_SINGLESTEP */
+  case 0x4200:   /* PTRACE_SETOPTIONS */
+  case 0x4202:   /* PTRACE_GETEVENTMSG */
+    return 0;    /* nao ha parada real: controle vira no-op */
   case 0x420e: { /* PTRACE_GET_SYSCALL_INFO */
-    if (!data) return fail(14);
+    if (!data)
+      return fail(14);
     size_t cap = (size_t)addr;
     unsigned char *b = data;
     size_t n = cap < 88 ? cap : 88;
     memset(b, 0, n);
-    b[0] = 0; /* PTRACE_SYSCALL_INFO_NONE */
+    b[0] = 0;                   /* PTRACE_SYSCALL_INFO_NONE */
     uint32_t arch = 0xC00000B7; /* AUDIT_ARCH_AARCH64 */
 #if !defined(__aarch64__) && !defined(__arm64__)
     arch = 0xC000003E; /* AUDIT_ARCH_X86_64 */
@@ -11535,14 +13270,16 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     memcpy(b + 4, &arch, 4);
     uint64_t ip = resume_pc, sp = 0;
 #if defined(__aarch64__) || defined(__arm64__)
-    if (frame) sp = ((uint64_t *)frame)[536 / 8];
+    if (frame)
+      sp = ((uint64_t *)frame)[536 / 8];
 #endif
     memcpy(b + 8, &ip, 8);
     memcpy(b + 16, &sp, 8);
     return (long)n;
   }
   case 0x4209: { /* PTRACE_PEEKSIGINFO: nao remove da fila */
-    if (!addr || !data) return fail(14);
+    if (!addr || !data)
+      return fail(14);
     const unsigned char *args = addr;
     uint64_t off;
     uint32_t flags;
@@ -11550,7 +13287,8 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
     memcpy(&off, args, 8);
     memcpy(&flags, args + 8, 4);
     memcpy(&nr, args + 12, 4);
-    if (flags || off || nr <= 0 || !g_last_sig_valid) return 0;
+    if (flags || off || nr <= 0 || !g_last_sig_valid)
+      return 0;
     memcpy(data, g_last_siginfo, sizeof(g_last_siginfo));
     return 1;
   }
@@ -11558,19 +13296,23 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
   case 0x420c: /* PTRACE_SYSEMU */
   case 0x420d: /* PTRACE_SYSEMU_SINGLESTEP */
   case 21:     /* PTRACE_OLDSETOPTIONS */
-    return 0; /* sem parada real: no-op */
+    return 0;  /* sem parada real: no-op */
   case 0x420a: /* PTRACE_GETSIGMASK */
-    if ((size_t)addr != 8 || !data) return fail(22);
+    if ((size_t)addr != 8 || !data)
+      return fail(22);
     return hook_rt_sigprocmask(0, NULL, data, 8);
   case 0x420b: /* PTRACE_SETSIGMASK */
-    if ((size_t)addr != 8 || !data) return fail(22);
+    if ((size_t)addr != 8 || !data)
+      return fail(22);
     return hook_rt_sigprocmask(2, data, NULL, 8);
   case 0x4201: /* PTRACE_GETSIGINFO */
-    if (!data) return fail(14);
-    if (!g_last_sig_valid) return fail(22);
+    if (!data)
+      return fail(14);
+    if (!g_last_sig_valid)
+      return fail(22);
     memcpy(data, g_last_siginfo, sizeof(g_last_siginfo));
     return 0;
-  case 0x4203: /* PTRACE_SETSIGINFO */
+  case 0x4203:       /* PTRACE_SETSIGINFO */
     return fail(22); /* EINVAL: sem sinal de parada para substituir */
   default:
     return fail(1); /* EPERM */
@@ -11578,22 +13320,25 @@ long hook_ptrace(int request, int pid, void *addr, void *data,
 }
 
 /* perf_event_open: so contadores de software tem equivalente no host. */
-long hook_perf_event_open(void *attr_ptr, int pid, int cpu, int group_fd,
-                          unsigned long flags) {
+long hook_perf_event_open(void *attr_ptr, int pid, int cpu, int group_fd, unsigned long flags) {
   (void)group_fd;
   (void)flags;
-  if (!attr_ptr) return fail(14);
+  if (!attr_ptr)
+    return fail(14);
   const unsigned char *a = attr_ptr;
   uint32_t type = 0, size = 0;
   uint64_t config = 0, read_format = 0;
   memcpy(&type, a + 0, 4);
   memcpy(&size, a + 4, 4);
-  if (size < 64) return fail(22);
+  if (size < 64)
+    return fail(22);
   memcpy(&config, a + 8, 8);
   memcpy(&read_format, a + 32, 8);
-  if (type != 1 /* PERF_TYPE_SOFTWARE */) return fail(1); /* EPERM */
+  if (type != 1 /* PERF_TYPE_SOFTWARE */)
+    return fail(1); /* EPERM */
   int p[2];
-  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return RET(-1);
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0)
+    return RET(-1);
   if (p[0] >= EOM_PERF_MAX) {
     close(p[0]);
     close(p[1]);
@@ -11649,7 +13394,8 @@ static int g_bpf_wr[EOM_BPF_MAX] = {[0 ... EOM_BPF_MAX - 1] = -1};
 static uint32_t g_bpf_next_id = 1;
 
 static void bpf_close(int fd) {
-  if (fd < 0 || fd >= EOM_BPF_MAX) return;
+  if (fd < 0 || fd >= EOM_BPF_MAX)
+    return;
   if (g_bpf_wr[fd] >= 0) {
     close(g_bpf_wr[fd]);
     g_bpf_wr[fd] = -1;
@@ -11675,7 +13421,8 @@ static void bpf_close(int fd) {
 }
 static int bpf_fd_new(void) {
   int p[2];
-  if (eom_host_pipe2(p, O_CLOEXEC) < 0) return -1;
+  if (eom_host_pipe2(p, O_CLOEXEC) < 0)
+    return -1;
   if (p[0] >= EOM_BPF_MAX) {
     close(p[0]);
     close(p[1]);
@@ -11697,25 +13444,25 @@ static uint64_t bpf_attr_u64(const void *a, size_t off) {
   memcpy(&v, (const char *)a + off, 8);
   return v;
 }
-static void bpf_attr_set_u32(void *a, size_t off, uint32_t v) {
-  memcpy((char *)a + off, &v, 4);
-}
+static void bpf_attr_set_u32(void *a, size_t off, uint32_t v) { memcpy((char *)a + off, &v, 4); }
 /* LPM_TRIE: compara os primeiros plen bits de dois blocos de dados. */
-static int lpm_match(const unsigned char *a, const unsigned char *b,
-                     uint32_t plen, uint32_t bytes) {
+static int lpm_match(const unsigned char *a, const unsigned char *b, uint32_t plen,
+                     uint32_t bytes) {
   uint32_t full = plen / 8, rem = plen % 8;
-  if (full > bytes) return 0;
-  if (full && memcmp(a, b, full)) return 0;
+  if (full > bytes)
+    return 0;
+  if (full && memcmp(a, b, full))
+    return 0;
   if (rem && full < bytes) {
     unsigned char mask = (unsigned char)(0xff << (8 - rem));
-    if ((a[full] ^ b[full]) & mask) return 0;
+    if ((a[full] ^ b[full]) & mask)
+      return 0;
   }
   return 1;
 }
 static int bpf_map_find_exact(eom_bpf_map_t *m, const void *key) {
   for (unsigned i = 0; i < m->max_entries; i++)
-    if (m->used[i] && !memcmp(m->keys + (size_t)i * m->key_size, key,
-                              m->key_size))
+    if (m->used[i] && !memcmp(m->keys + (size_t)i * m->key_size, key, m->key_size))
       return (int)i;
   return -1;
 }
@@ -11726,12 +13473,15 @@ static int bpf_map_find(eom_bpf_map_t *m, const void *key) {
     int best = -1;
     uint32_t bestlen = 0, bytes = m->key_size - 4;
     for (unsigned i = 0; i < m->max_entries; i++) {
-      if (!m->used[i]) continue;
+      if (!m->used[i])
+        continue;
       const unsigned char *ek = m->keys + (size_t)i * m->key_size;
       uint32_t epl;
       memcpy(&epl, ek, 4);
-      if (epl > lpl) continue;
-      if (best >= 0 && epl <= bestlen) continue;
+      if (epl > lpl)
+        continue;
+      if (best >= 0 && epl <= bestlen)
+        continue;
       if (!lpm_match(ek + 4, (const unsigned char *)key + 4, epl, bytes))
         continue;
       best = (int)i;
@@ -11741,40 +13491,43 @@ static int bpf_map_find(eom_bpf_map_t *m, const void *key) {
   }
   if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 /* PROG_ARRAY */ ||
       m->type == 4 /* PERF_EVENT_ARRAY */ || m->type == 8 /* CGROUP_ARRAY */ ||
-        m->type == 6 /* PERCPU_ARRAY */) {
+      m->type == 6 /* PERCPU_ARRAY */) {
     uint32_t idx;
     memcpy(&idx, key, 4);
     /* Arrays sao pre-alocados: qualquer indice valido existe (valor 0). */
     return idx < m->max_entries ? (int)idx : -1;
   }
   for (unsigned i = 0; i < m->max_entries; i++)
-    if (m->used[i] && !memcmp(m->keys + (size_t)i * m->key_size, key,
-                              m->key_size))
+    if (m->used[i] && !memcmp(m->keys + (size_t)i * m->key_size, key, m->key_size))
       return (int)i;
   return -1;
 }
 static int bpf_map_free(eom_bpf_map_t *m) {
   for (unsigned i = 0; i < m->max_entries; i++)
-    if (!m->used[i]) return (int)i;
+    if (!m->used[i])
+      return (int)i;
   return -1;
 }
-static int bpf_map_update(eom_bpf_map_t *m, const void *key, const void *val,
-                          uint64_t flags) {
+static int bpf_map_update(eom_bpf_map_t *m, const void *key, const void *val, uint64_t flags) {
   int pos = m->type == 11 ? bpf_map_find_exact(m, key) : bpf_map_find(m, key);
   if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 /* PROG_ARRAY */ ||
-        m->type == 6 /* PERCPU_ARRAY */) {
+      m->type == 6 /* PERCPU_ARRAY */) {
     uint32_t idx;
     memcpy(&idx, key, 4);
-    if (idx >= m->max_entries) return -2; /* ENOENT */
+    if (idx >= m->max_entries)
+      return -2; /* ENOENT */
     pos = (int)idx;
   }
   if (pos >= 0) {
-    if (flags == 1) return -17; /* BPF_NOEXIST -> EEXIST */
+    if (flags == 1)
+      return -17; /* BPF_NOEXIST -> EEXIST */
   } else {
-    if (flags == 2) return -2; /* BPF_EXIST -> ENOENT */
+    if (flags == 2)
+      return -2; /* BPF_EXIST -> ENOENT */
     pos = bpf_map_free(m);
     if (pos < 0) {
-      if (m->type != 9 /* LRU_HASH */) return -7; /* E2BIG */
+      if (m->type != 9 /* LRU_HASH */)
+        return -7;                              /* E2BIG */
       pos = (int)(m->evict++ % m->max_entries); /* descarta o mais antigo */
       memcpy(m->keys + (size_t)pos * m->key_size, key, m->key_size);
       m->used[pos] = 1;
@@ -11789,18 +13542,22 @@ static int bpf_map_update(eom_bpf_map_t *m, const void *key, const void *val,
 
 static eom_bpf_map_t *bpf_map_from_reg(uint64_t v) {
   int fd = (int)(uint32_t)v;
-  if (fd >= 0 && fd < EOM_BPF_MAX && g_bpf_maps[fd]) return g_bpf_maps[fd];
+  if (fd >= 0 && fd < EOM_BPF_MAX && g_bpf_maps[fd])
+    return g_bpf_maps[fd];
   /* map-of-maps: r0 do lookup e um ponteiro para o id do mapa interno. */
   for (int i = 0; i < EOM_BPF_MAX; i++) {
     eom_bpf_map_t *m = g_bpf_maps[i];
-    if (!m || !m->vals) continue;
+    if (!m || !m->vals)
+      continue;
     uintptr_t lo = (uintptr_t)m->vals;
     uintptr_t hi = lo + (uintptr_t)m->max_entries * m->stride;
-    if (v < lo || v + 4 > hi) continue;
+    if (v < lo || v + 4 > hi)
+      continue;
     uint32_t id = 0;
     memcpy(&id, (void *)(uintptr_t)v, 4);
     for (int j = 0; j < EOM_BPF_MAX; j++)
-      if (g_bpf_maps[j] && g_bpf_maps[j]->id == id) return g_bpf_maps[j];
+      if (g_bpf_maps[j] && g_bpf_maps[j]->id == id)
+        return g_bpf_maps[j];
     return NULL;
   }
   return NULL;
@@ -11814,18 +13571,16 @@ static uint32_t eom_csum_partial(const void *d, unsigned n, uint32_t sum) {
     sum += *p++;
     n -= 2;
   }
-  if (n) sum += *(const uint8_t *)p;
+  if (n)
+    sum += *(const uint8_t *)p;
   return sum;
 }
 static uint32_t eom_csum_add(uint32_t a, uint32_t b) {
   uint32_t r = a + b;
   return r + (r < b);
 }
-static uint32_t eom_csum_sub(uint32_t a, uint32_t b) {
-  return eom_csum_add(a, ~b);
-}
-static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
-                       unsigned data_len, int *status) {
+static uint32_t eom_csum_sub(uint32_t a, uint32_t b) { return eom_csum_add(a, ~b); }
+static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data, unsigned data_len, int *status) {
   (void)data_len;
   uint64_t reg[11];
   unsigned char stack[512];
@@ -11852,41 +13607,75 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
       }
       uint64_t res = dv;
       switch (op & 0xf0) {
-      case 0x00: res = dv + sv; break;
-      case 0x10: res = dv - sv; break;
-      case 0x20: res = dv * sv; break;
-      case 0x30: res = sv ? dv / sv : 0; break;
-      case 0x40: res = dv | sv; break;
-      case 0x50: res = dv & sv; break;
-      case 0x60: res = dv << (sv & (is64 ? 63 : 31)); break;
-      case 0x70: res = dv >> (sv & (is64 ? 63 : 31)); break;
-      case 0x80: res = (uint64_t)(-(int64_t)dv); break;
-      case 0x90: res = sv ? dv % sv : dv; break;
-      case 0xa0: res = dv ^ sv; break;
-      case 0xb0: res = sv; break;
-      case 0xc0: res = (uint64_t)((int64_t)dv >> (sv & (is64 ? 63 : 31))); break;
+      case 0x00:
+        res = dv + sv;
+        break;
+      case 0x10:
+        res = dv - sv;
+        break;
+      case 0x20:
+        res = dv * sv;
+        break;
+      case 0x30:
+        res = sv ? dv / sv : 0;
+        break;
+      case 0x40:
+        res = dv | sv;
+        break;
+      case 0x50:
+        res = dv & sv;
+        break;
+      case 0x60:
+        res = dv << (sv & (is64 ? 63 : 31));
+        break;
+      case 0x70:
+        res = dv >> (sv & (is64 ? 63 : 31));
+        break;
+      case 0x80:
+        res = (uint64_t)(-(int64_t)dv);
+        break;
+      case 0x90:
+        res = sv ? dv % sv : dv;
+        break;
+      case 0xa0:
+        res = dv ^ sv;
+        break;
+      case 0xb0:
+        res = sv;
+        break;
+      case 0xc0:
+        res = (uint64_t)((int64_t)dv >> (sv & (is64 ? 63 : 31)));
+        break;
       case 0xd0: { /* END: converte endianness para 16/32/64 bits */
         int bits = in.imm;
         uint64_t x = dv;
-        if (bits == 16) x = (uint16_t)x;
-        else if (bits == 32) x = (uint32_t)x;
+        if (bits == 16)
+          x = (uint16_t)x;
+        else if (bits == 32)
+          x = (uint32_t)x;
         if (op & 0x08) { /* BPF_TO_BE */
-          if (bits == 16) x = __builtin_bswap16((uint16_t)x);
-          else if (bits == 32) x = __builtin_bswap32((uint32_t)x);
-          else x = __builtin_bswap64(x);
+          if (bits == 16)
+            x = __builtin_bswap16((uint16_t)x);
+          else if (bits == 32)
+            x = __builtin_bswap32((uint32_t)x);
+          else
+            x = __builtin_bswap64(x);
         }
         res = x;
         break;
       }
-      default: *status = -22; return -1;
+      default:
+        *status = -22;
+        return -1;
       }
       reg[dst] = is64 ? res : (uint32_t)res;
     } else if (cls == 0x00) { /* LD */
-      if (op == 0x18) { /* LD IMM64 */
-        uint64_t imm = (uint32_t)in.imm |
-                       ((uint64_t)(uint32_t)cur->insns[pc + 1].imm << 32);
-        if (src == 1) reg[dst] = (uint32_t)in.imm; /* BPF_PSEUDO_MAP_FD */
-        else reg[dst] = imm;
+      if (op == 0x18) {       /* LD IMM64 */
+        uint64_t imm = (uint32_t)in.imm | ((uint64_t)(uint32_t)cur->insns[pc + 1].imm << 32);
+        if (src == 1)
+          reg[dst] = (uint32_t)in.imm; /* BPF_PSEUDO_MAP_FD */
+        else
+          reg[dst] = imm;
         pc++;
       } else if ((op & 0xe0) == 0x20 || (op & 0xe0) == 0x40) {
         /* BPF_LD ABS/IND: leitura do "pacote" (data_in); X = r7. */
@@ -11924,7 +13713,8 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           }
           break;
         }
-        if (!ok) return 0; /* falha de load: filtro retorna 0 (drop) */
+        if (!ok)
+          return 0; /* falha de load: filtro retorna 0 (drop) */
         reg[0] = v;
       } else {
         *status = -22;
@@ -11932,23 +13722,56 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
       }
     } else if (cls == 0x01 || cls == 0x02 || cls == 0x03) { /* LDX/ST/STX */
       /* LDX usa src como base; ST/STX usam dst. */
-      uint64_t addr =
-          (cls == 0x01 ? reg[src] : reg[dst]) + (int64_t)in.off;
-      if (cls == 0x01) { /* LDX MEM */
+      uint64_t addr = (cls == 0x01 ? reg[src] : reg[dst]) + (int64_t)in.off;
+      if (cls == 0x01) {                 /* LDX MEM */
         int memsx = (op & 0xe0) == 0x80; /* BPF_MEMSX: estende o sinal */
         switch (op & 0x18) {
-        case 0x00: { uint32_t v; memcpy(&v, (void *)(uintptr_t)addr, 4); reg[dst] = memsx ? (uint64_t)(int64_t)(int32_t)v : v; break; }
-        case 0x08: { uint16_t v; memcpy(&v, (void *)(uintptr_t)addr, 2); reg[dst] = memsx ? (uint64_t)(int64_t)(int16_t)v : v; break; }
-        case 0x10: { uint8_t v; memcpy(&v, (void *)(uintptr_t)addr, 1); reg[dst] = memsx ? (uint64_t)(int64_t)(int8_t)v : v; break; }
-        default: { uint64_t v; memcpy(&v, (void *)(uintptr_t)addr, 8); reg[dst] = v; break; }
+        case 0x00: {
+          uint32_t v;
+          memcpy(&v, (void *)(uintptr_t)addr, 4);
+          reg[dst] = memsx ? (uint64_t)(int64_t)(int32_t)v : v;
+          break;
+        }
+        case 0x08: {
+          uint16_t v;
+          memcpy(&v, (void *)(uintptr_t)addr, 2);
+          reg[dst] = memsx ? (uint64_t)(int64_t)(int16_t)v : v;
+          break;
+        }
+        case 0x10: {
+          uint8_t v;
+          memcpy(&v, (void *)(uintptr_t)addr, 1);
+          reg[dst] = memsx ? (uint64_t)(int64_t)(int8_t)v : v;
+          break;
+        }
+        default: {
+          uint64_t v;
+          memcpy(&v, (void *)(uintptr_t)addr, 8);
+          reg[dst] = v;
+          break;
+        }
         }
       } else if (cls == 0x02) { /* ST IMM */
         uint64_t v = (uint64_t)(int64_t)in.imm;
         switch (op & 0x18) {
-        case 0x00: { uint32_t x = (uint32_t)v; memcpy((void *)(uintptr_t)addr, &x, 4); break; }
-        case 0x08: { uint16_t x = (uint16_t)v; memcpy((void *)(uintptr_t)addr, &x, 2); break; }
-        case 0x10: { uint8_t x = (uint8_t)v; memcpy((void *)(uintptr_t)addr, &x, 1); break; }
-        default: memcpy((void *)(uintptr_t)addr, &v, 8); break;
+        case 0x00: {
+          uint32_t x = (uint32_t)v;
+          memcpy((void *)(uintptr_t)addr, &x, 4);
+          break;
+        }
+        case 0x08: {
+          uint16_t x = (uint16_t)v;
+          memcpy((void *)(uintptr_t)addr, &x, 2);
+          break;
+        }
+        case 0x10: {
+          uint8_t x = (uint8_t)v;
+          memcpy((void *)(uintptr_t)addr, &x, 1);
+          break;
+        }
+        default:
+          memcpy((void *)(uintptr_t)addr, &v, 8);
+          break;
         }
       } else if (op == 0xc3 || op == 0xdb) { /* STX atomico (BPF_ATOMIC) */
         int is64 = op == 0xdb;
@@ -11956,44 +13779,40 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         int fetch = in.imm & 1;
         uintptr_t ap = (uintptr_t)addr;
         uint64_t sv = reg[src];
-        if (!is64) sv = (uint32_t)sv;
+        if (!is64)
+          sv = (uint32_t)sv;
         uint64_t old = 0;
         switch (aop) {
         case 0x00: /* BPF_ADD */
           old = is64 ? __atomic_fetch_add((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
-                     : __atomic_fetch_add((uint32_t *)ap, (uint32_t)sv,
-                                          __ATOMIC_SEQ_CST);
+                     : __atomic_fetch_add((uint32_t *)ap, (uint32_t)sv, __ATOMIC_SEQ_CST);
           break;
         case 0x40: /* BPF_OR */
           old = is64 ? __atomic_fetch_or((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
-                     : __atomic_fetch_or((uint32_t *)ap, (uint32_t)sv,
-                                         __ATOMIC_SEQ_CST);
+                     : __atomic_fetch_or((uint32_t *)ap, (uint32_t)sv, __ATOMIC_SEQ_CST);
           break;
         case 0x50: /* BPF_AND */
           old = is64 ? __atomic_fetch_and((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
-                     : __atomic_fetch_and((uint32_t *)ap, (uint32_t)sv,
-                                          __ATOMIC_SEQ_CST);
+                     : __atomic_fetch_and((uint32_t *)ap, (uint32_t)sv, __ATOMIC_SEQ_CST);
           break;
         case 0xa0: /* BPF_XOR */
           old = is64 ? __atomic_fetch_xor((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
-                     : __atomic_fetch_xor((uint32_t *)ap, (uint32_t)sv,
-                                          __ATOMIC_SEQ_CST);
+                     : __atomic_fetch_xor((uint32_t *)ap, (uint32_t)sv, __ATOMIC_SEQ_CST);
           break;
         case 0xe0: /* BPF_XCHG: sempre devolve o antigo em src */
           old = is64 ? __atomic_exchange_n((uint64_t *)ap, sv, __ATOMIC_SEQ_CST)
-                     : __atomic_exchange_n((uint32_t *)ap, (uint32_t)sv,
-                                           __ATOMIC_SEQ_CST);
+                     : __atomic_exchange_n((uint32_t *)ap, (uint32_t)sv, __ATOMIC_SEQ_CST);
           reg[src] = is64 ? old : (uint32_t)old;
           break;
         case 0xf0: /* BPF_CMPXCHG: compara com r0 e devolve o antigo em r0 */
           if (is64) {
             old = reg[0];
-            __atomic_compare_exchange_n((uint64_t *)ap, &old, sv, 0,
-                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            __atomic_compare_exchange_n((uint64_t *)ap, &old, sv, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST);
           } else {
             uint32_t o32 = (uint32_t)reg[0];
-            __atomic_compare_exchange_n((uint32_t *)ap, &o32, (uint32_t)sv, 0,
-                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            __atomic_compare_exchange_n((uint32_t *)ap, &o32, (uint32_t)sv, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST);
             old = o32;
           }
           reg[0] = old;
@@ -12007,10 +13826,24 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
       } else { /* STX: valor em src */
         uint64_t v = reg[src];
         switch (op & 0x18) {
-        case 0x00: { uint32_t x = (uint32_t)v; memcpy((void *)(uintptr_t)addr, &x, 4); break; }
-        case 0x08: { uint16_t x = (uint16_t)v; memcpy((void *)(uintptr_t)addr, &x, 2); break; }
-        case 0x10: { uint8_t x = (uint8_t)v; memcpy((void *)(uintptr_t)addr, &x, 1); break; }
-        default: memcpy((void *)(uintptr_t)addr, &v, 8); break;
+        case 0x00: {
+          uint32_t x = (uint32_t)v;
+          memcpy((void *)(uintptr_t)addr, &x, 4);
+          break;
+        }
+        case 0x08: {
+          uint16_t x = (uint16_t)v;
+          memcpy((void *)(uintptr_t)addr, &x, 2);
+          break;
+        }
+        case 0x10: {
+          uint8_t x = (uint8_t)v;
+          memcpy((void *)(uintptr_t)addr, &x, 1);
+          break;
+        }
+        default:
+          memcpy((void *)(uintptr_t)addr, &v, 8);
+          break;
         }
       }
     } else if (cls == 0x06) { /* JMP32 */
@@ -12023,21 +13856,47 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
       uint32_t sv = (op & 0x08) ? (uint32_t)reg[src] : (uint32_t)in.imm;
       int cond = 0;
       switch (jop) {
-      case 0x10: cond = dv == sv; break;
-      case 0x20: cond = dv > sv; break;
-      case 0x30: cond = dv >= sv; break;
-      case 0x40: cond = (dv & sv) != 0; break;
-      case 0x50: cond = dv != sv; break;
-      case 0x60: cond = (int32_t)dv > (int32_t)sv; break;
-      case 0x70: cond = (int32_t)dv >= (int32_t)sv; break;
-      case 0xa0: cond = dv < sv; break;
-      case 0xb0: cond = dv <= sv; break;
-      case 0xc0: cond = (int32_t)dv < (int32_t)sv; break;
-      case 0xd0: cond = (int32_t)dv <= (int32_t)sv; break;
-      default: *status = -22; return -1;
+      case 0x10:
+        cond = dv == sv;
+        break;
+      case 0x20:
+        cond = dv > sv;
+        break;
+      case 0x30:
+        cond = dv >= sv;
+        break;
+      case 0x40:
+        cond = (dv & sv) != 0;
+        break;
+      case 0x50:
+        cond = dv != sv;
+        break;
+      case 0x60:
+        cond = (int32_t)dv > (int32_t)sv;
+        break;
+      case 0x70:
+        cond = (int32_t)dv >= (int32_t)sv;
+        break;
+      case 0xa0:
+        cond = dv < sv;
+        break;
+      case 0xb0:
+        cond = dv <= sv;
+        break;
+      case 0xc0:
+        cond = (int32_t)dv < (int32_t)sv;
+        break;
+      case 0xd0:
+        cond = (int32_t)dv <= (int32_t)sv;
+        break;
+      default:
+        *status = -22;
+        return -1;
       }
-      if (cond) pc = (unsigned)((int)pc + 1 + in.off);
-      else pc++;
+      if (cond)
+        pc = (unsigned)((int)pc + 1 + in.off);
+      else
+        pc++;
       continue;
     } else if (cls == 0x05) { /* JMP64 */
       uint8_t jop = op & 0xf0;
@@ -12079,16 +13938,16 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           uint64_t ret = 0;
           if (m) {
             int pos = bpf_map_find(m, (void *)(uintptr_t)reg[2]);
-            if (pos >= 0) ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->stride);
+            if (pos >= 0)
+              ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->stride);
           }
           reg[0] = ret;
           break;
         }
         case 2: { /* map_update_elem(map, key, val, flags) */
           eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
-          reg[0] = m ? (uint64_t)(int64_t)bpf_map_update(
-                                 m, (void *)(uintptr_t)reg[2],
-                                 (void *)(uintptr_t)reg[3], reg[4])
+          reg[0] = m ? (uint64_t)(int64_t)bpf_map_update(m, (void *)(uintptr_t)reg[2],
+                                                         (void *)(uintptr_t)reg[3], reg[4])
                      : (uint64_t)(int64_t)-9;
           break;
         }
@@ -12097,8 +13956,11 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           int rc = -9;
           if (m) {
             int pos = bpf_map_find(m, (void *)(uintptr_t)reg[2]);
-            if (pos >= 0) { m->used[pos] = 0; rc = 0; }
-            else rc = -2;
+            if (pos >= 0) {
+              m->used[pos] = 0;
+              rc = 0;
+            } else
+              rc = -2;
           }
           reg[0] = (uint64_t)(int64_t)rc;
           break;
@@ -12115,7 +13977,7 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           reg[0] = 0;
           break;
         }
-        case 10: /* l3_csum_replace */
+        case 10:   /* l3_csum_replace */
         case 11: { /* l4_csum_replace(skb, offset, from, to, flags) */
           uint32_t boff = (uint32_t)reg[2];
           uint32_t bfrom = (uint32_t)reg[3], bto = (uint32_t)reg[4];
@@ -12133,17 +13995,18 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           reg[0] = 0;
           break;
         }
-        case 4:   /* probe_read */
-        case 112: /* probe_read_user */
+        case 4:     /* probe_read */
+        case 112:   /* probe_read_user */
         case 113: { /* probe_read_kernel */
           void *dp = (void *)(uintptr_t)reg[1];
           size_t n = (size_t)reg[2];
           const void *sp = (const void *)(uintptr_t)reg[3];
-          if (dp && sp && n) memcpy(dp, sp, n);
+          if (dp && sp && n)
+            memcpy(dp, sp, n);
           reg[0] = 0;
           break;
         }
-        case 114: /* probe_read_user_str */
+        case 114:   /* probe_read_user_str */
         case 115: { /* probe_read_kernel_str */
           char *dp = (char *)(uintptr_t)reg[1];
           size_t n = (size_t)reg[2];
@@ -12181,8 +14044,7 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           int pfd = -1;
           if (pos >= 0)
             memcpy(&pfd, m->vals + (size_t)pos * m->stride, sizeof(pfd));
-          eom_bpf_prog_t *np =
-              (pfd >= 0 && pfd < EOM_BPF_MAX) ? g_bpf_progs[pfd] : NULL;
+          eom_bpf_prog_t *np = (pfd >= 0 && pfd < EOM_BPF_MAX) ? g_bpf_progs[pfd] : NULL;
           if (!np) { /* sem destino: o chamador continua */
             reg[0] = (uint64_t)(int64_t)-2;
             break;
@@ -12214,10 +14076,12 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
           char *b = (char *)(uintptr_t)reg[1];
           size_t n = (size_t)reg[2];
           const char *nm = getprogname();
-          if (!nm || !*nm) nm = "guest";
+          if (!nm || !*nm)
+            nm = "guest";
           if (b && n) {
             size_t l = strlen(nm);
-            if (l >= n) l = n - 1;
+            if (l >= n)
+              l = n - 1;
             memcpy(b, nm, l);
             b[l] = 0;
           }
@@ -12254,9 +14118,18 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         case 87: { /* map_push_elem(map, value, flags) */
           eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
           const void *val = (const void *)(uintptr_t)reg[2];
-          if (!m || !val) { reg[0] = (uint64_t)(int64_t)-9; break; }
-          if (m->type != 22 && m->type != 23) { reg[0] = (uint64_t)(int64_t)-22; break; }
-          if (m->qcount >= m->max_entries) { reg[0] = (uint64_t)(int64_t)-7; break; }
+          if (!m || !val) {
+            reg[0] = (uint64_t)(int64_t)-9;
+            break;
+          }
+          if (m->type != 22 && m->type != 23) {
+            reg[0] = (uint64_t)(int64_t)-22;
+            break;
+          }
+          if (m->qcount >= m->max_entries) {
+            reg[0] = (uint64_t)(int64_t)-7;
+            break;
+          }
           memcpy(m->vals + (size_t)m->qcount * m->stride, val, m->stride);
           m->qcount++;
           reg[0] = 0;
@@ -12266,15 +14139,23 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         case 89: { /* map_peek_elem(map, value) */
           eom_bpf_map_t *m = bpf_map_from_reg(reg[1]);
           void *val = (void *)(uintptr_t)reg[2];
-          if (!m || !val) { reg[0] = (uint64_t)(int64_t)-9; break; }
-          if (m->type != 22 && m->type != 23) { reg[0] = (uint64_t)(int64_t)-22; break; }
-          if (!m->qcount) { reg[0] = (uint64_t)(int64_t)-2; break; }
+          if (!m || !val) {
+            reg[0] = (uint64_t)(int64_t)-9;
+            break;
+          }
+          if (m->type != 22 && m->type != 23) {
+            reg[0] = (uint64_t)(int64_t)-22;
+            break;
+          }
+          if (!m->qcount) {
+            reg[0] = (uint64_t)(int64_t)-2;
+            break;
+          }
           unsigned qi = m->type == 22 ? 0 : m->qcount - 1;
           memcpy(val, m->vals + (size_t)qi * m->stride, m->stride);
           if (in.imm == 88) { /* pop remove */
             if (m->type == 22)
-              memmove(m->vals, m->vals + m->stride,
-                      (size_t)(m->qcount - 1) * m->stride);
+              memmove(m->vals, m->vals + m->stride, (size_t)(m->qcount - 1) * m->stride);
             m->qcount--;
           }
           reg[0] = 0;
@@ -12288,20 +14169,20 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
             int pos = bpf_map_find(m, (void *)(uintptr_t)reg[2]);
             uint32_t per = (m->value_size + 7u) & ~7u;
             if (pos >= 0 && per && cpu < m->stride / per)
-              ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->stride +
-                                         (size_t)cpu * per);
+              ret = (uint64_t)(uintptr_t)(m->vals + (size_t)pos * m->stride + (size_t)cpu * per);
           }
           reg[0] = ret;
           break;
         }
-        case 109: /* send_signal */
+        case 109:   /* send_signal */
         case 117: { /* send_signal_thread */
           int hs = lin_to_mac_sig((int)reg[1]);
-          if (hs > 0) kill(getpid(), hs);
+          if (hs > 0)
+            kill(getpid(), hs);
           reg[0] = 0;
           break;
         }
-        case 125: /* ktime_get_boot_ns */
+        case 125:   /* ktime_get_boot_ns */
         case 160: { /* ktime_get_coarse_ns */
           struct timespec ts;
           clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -12318,21 +14199,47 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
         uint64_t sv = (op & 0x08) ? reg[src] : (uint64_t)(int64_t)in.imm;
         int cond = 0;
         switch (jop) {
-        case 0x10: cond = reg[dst] == sv; break;
-        case 0x20: cond = reg[dst] > sv; break;
-        case 0x30: cond = reg[dst] >= sv; break;
-        case 0x40: cond = (reg[dst] & sv) != 0; break;
-        case 0x50: cond = reg[dst] != sv; break;
-        case 0x60: cond = (int64_t)reg[dst] > (int64_t)sv; break;
-        case 0x70: cond = (int64_t)reg[dst] >= (int64_t)sv; break;
-        case 0xa0: cond = reg[dst] < sv; break;
-        case 0xb0: cond = reg[dst] <= sv; break;
-        case 0xc0: cond = (int64_t)reg[dst] < (int64_t)sv; break;
-        case 0xd0: cond = (int64_t)reg[dst] <= (int64_t)sv; break;
-        default: *status = -22; return -1;
+        case 0x10:
+          cond = reg[dst] == sv;
+          break;
+        case 0x20:
+          cond = reg[dst] > sv;
+          break;
+        case 0x30:
+          cond = reg[dst] >= sv;
+          break;
+        case 0x40:
+          cond = (reg[dst] & sv) != 0;
+          break;
+        case 0x50:
+          cond = reg[dst] != sv;
+          break;
+        case 0x60:
+          cond = (int64_t)reg[dst] > (int64_t)sv;
+          break;
+        case 0x70:
+          cond = (int64_t)reg[dst] >= (int64_t)sv;
+          break;
+        case 0xa0:
+          cond = reg[dst] < sv;
+          break;
+        case 0xb0:
+          cond = reg[dst] <= sv;
+          break;
+        case 0xc0:
+          cond = (int64_t)reg[dst] < (int64_t)sv;
+          break;
+        case 0xd0:
+          cond = (int64_t)reg[dst] <= (int64_t)sv;
+          break;
+        default:
+          *status = -22;
+          return -1;
         }
-        if (cond) pc = (unsigned)((int)pc + 1 + in.off);
-        else pc++;
+        if (cond)
+          pc = (unsigned)((int)pc + 1 + in.off);
+        else
+          pc++;
         continue;
       }
     } else {
@@ -12349,15 +14256,18 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data,
  * programa, LD_IMM64 com segunda metade, r10 somente leitura, divisao por
  * zero imediata e EXIT final. Tipos/pilha ficam para o interpretador. */
 static int bpf_verify(const struct eom_bpf_insn *ins, uint32_t cnt) {
-  if (!cnt) return -22;
+  if (!cnt)
+    return -22;
   for (uint32_t pc = 0; pc < cnt; pc++) {
     const struct eom_bpf_insn *in = &ins[pc];
     int dst = in->dst_src & 0xf, src = in->dst_src >> 4;
     uint8_t cls = in->code & 0x07;
-    if (dst > 10 || src > 10) return -22;
+    if (dst > 10 || src > 10)
+      return -22;
     if (cls == 0x00) { /* LD */
       if (in->code == 0x18) {
-        if (pc + 1 >= cnt || ins[pc + 1].code != 0) return -22;
+        if (pc + 1 >= cnt || ins[pc + 1].code != 0)
+          return -22;
         pc++;
       } else if ((in->code & 0xe0) != 0x20 && (in->code & 0xe0) != 0x40) {
         return -22;
@@ -12366,17 +14276,20 @@ static int bpf_verify(const struct eom_bpf_insn *ins, uint32_t cnt) {
     }
     if (cls == 0x05 || cls == 0x06) { /* JMP/JMP32 */
       uint8_t jop = in->code & 0xf0;
-      if (jop == 0x90) continue; /* EXIT (pode haver mais de um) */
-      if (jop == 0x80) continue; /* CALL */
+      if (jop == 0x90)
+        continue; /* EXIT (pode haver mais de um) */
+      if (jop == 0x80)
+        continue; /* CALL */
       long tgt = (long)pc + 1 + in->off;
-      if (tgt < 0 || tgt >= (long)cnt) return -22;
+      if (tgt < 0 || tgt >= (long)cnt)
+        return -22;
       continue;
     }
     /* r10 e somente leitura, exceto como base de ST/STX. */
-    if (dst == 10 && cls != 0x02 && cls != 0x03) return -22;
+    if (dst == 10 && cls != 0x02 && cls != 0x03)
+      return -22;
     if ((cls == 0x07 || cls == 0x04) && (in->code & 0x08) == 0 &&
-        ((in->code & 0xf0) == 0x30 || (in->code & 0xf0) == 0x90) &&
-        in->imm == 0)
+        ((in->code & 0xf0) == 0x30 || (in->code & 0xf0) == 0x90) && in->imm == 0)
       return -22; /* divisao/modulo por zero imediato */
   }
   return ins[cnt - 1].code == 0x95 ? 0 : -22; /* ultima instrucao EXIT */
@@ -12384,26 +14297,28 @@ static int bpf_verify(const struct eom_bpf_insn *ins, uint32_t cnt) {
 
 long hook_bpf(int cmd, void *attr, unsigned int size) {
   (void)size;
-  if (!attr) return fail(14);
+  if (!attr)
+    return fail(14);
   switch (cmd) {
   case 0: { /* BPF_MAP_CREATE */
     uint32_t type = bpf_attr_u32(attr, 0), ks = bpf_attr_u32(attr, 4);
     uint32_t vs = bpf_attr_u32(attr, 8), me = bpf_attr_u32(attr, 12);
-    if (type != EOM_BPF_MAP_HASH && type != EOM_BPF_MAP_ARRAY &&
-        type != 3 /* PROG_ARRAY */ && type != 9 /* LRU_HASH */ &&
-        type != 12 /* ARRAY_OF_MAPS */ && type != 13 /* HASH_OF_MAPS */ &&
-        type != 5 /* PERCPU_HASH */ && type != 6 /* PERCPU_ARRAY */ &&
-        type != 11 /* LPM_TRIE */ && type != 4 /* PERF_EVENT_ARRAY */ &&
-        type != 8 /* CGROUP_ARRAY */ &&
+    if (type != EOM_BPF_MAP_HASH && type != EOM_BPF_MAP_ARRAY && type != 3 /* PROG_ARRAY */ &&
+        type != 9 /* LRU_HASH */ && type != 12 /* ARRAY_OF_MAPS */ &&
+        type != 13 /* HASH_OF_MAPS */ && type != 5 /* PERCPU_HASH */ &&
+        type != 6 /* PERCPU_ARRAY */ && type != 11 /* LPM_TRIE */ &&
+        type != 4 /* PERF_EVENT_ARRAY */ && type != 8 /* CGROUP_ARRAY */ &&
         type != 22 /* QUEUE */ && type != 23 /* STACK */)
       return fail(22);
     if (type == 22 || type == 23) {
-      if (ks || !vs || vs > 1024 || !me || me > 1024) return fail(22);
+      if (ks || !vs || vs > 1024 || !me || me > 1024)
+        return fail(22);
     } else if (!ks || ks > 64 || !vs || vs > 1024 || !me || me > 1024) {
       return fail(22);
     }
     eom_bpf_map_t *m = calloc(1, sizeof(*m));
-    if (!m) return fail(12);
+    if (!m)
+      return fail(12);
     m->refs = 1;
     m->id = g_bpf_next_id++;
     m->type = type;
@@ -12412,8 +14327,10 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (type == 5 || type == 6) { /* percpu: valor arredondado por CPU */
       int ncpu = 1;
       size_t ncl = sizeof(ncpu);
-      if (sysctlbyname("hw.ncpu", &ncpu, &ncl, NULL, 0) || ncpu < 1) ncpu = 1;
-      if (ncpu > 128) ncpu = 128;
+      if (sysctlbyname("hw.ncpu", &ncpu, &ncl, NULL, 0) || ncpu < 1)
+        ncpu = 1;
+      if (ncpu > 128)
+        ncpu = 128;
       m->stride = ((vs + 7u) & ~7u) * (uint32_t)ncpu;
     } else {
       m->stride = vs;
@@ -12442,36 +14359,43 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
   }
   case 1: { /* BPF_MAP_LOOKUP_ELEM */
     int fd = (int)bpf_attr_u32(attr, 0);
-    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd])
+      return fail(9);
     eom_bpf_map_t *m = g_bpf_maps[fd];
     void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
     void *val = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
-    if (!val) return fail(14);
+    if (!val)
+      return fail(14);
     if (m->type == 22 || m->type == 23) { /* peek sem remover */
-      if (!m->qcount) return fail(2);
+      if (!m->qcount)
+        return fail(2);
       unsigned idx = m->type == 22 ? 0 : m->qcount - 1;
       memcpy(val, m->vals + (size_t)idx * m->stride, m->stride);
       return 0;
     }
-    if (!key) return fail(14);
+    if (!key)
+      return fail(14);
     int pos = bpf_map_find(m, key);
-    if (pos < 0) return fail(2); /* ENOENT */
-    if ((m->type == 12 || m->type == 13) &&
-        *(uint32_t *)(m->vals + (size_t)pos * m->stride) == 0)
+    if (pos < 0)
+      return fail(2); /* ENOENT */
+    if ((m->type == 12 || m->type == 13) && *(uint32_t *)(m->vals + (size_t)pos * m->stride) == 0)
       return fail(2); /* mapa interno ainda nao definido */
     memcpy(val, m->vals + (size_t)pos * m->stride, m->stride);
     return 0;
   }
   case 2: { /* BPF_MAP_UPDATE_ELEM */
     int fd = (int)bpf_attr_u32(attr, 0);
-    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd])
+      return fail(9);
     void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
     void *val = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
     uint64_t flags = bpf_attr_u64(attr, 24);
     eom_bpf_map_t *m = g_bpf_maps[fd];
-    if (!val) return fail(14);
+    if (!val)
+      return fail(14);
     if (m->type == 22 || m->type == 23) { /* push */
-      if (m->qcount >= m->max_entries) return fail(7); /* E2BIG */
+      if (m->qcount >= m->max_entries)
+        return fail(7); /* E2BIG */
       memcpy(m->vals + (size_t)m->qcount * m->stride, val, m->stride);
       m->qcount++;
       return 0;
@@ -12479,51 +14403,59 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (m->type == 12 || m->type == 13) { /* map-of-maps: valor = fd interno */
       uint32_t inner = 0;
       memcpy(&inner, val, 4);
-      if (inner >= EOM_BPF_MAX || !g_bpf_maps[inner]) return fail(9);
+      if (inner >= EOM_BPF_MAX || !g_bpf_maps[inner])
+        return fail(9);
       uint32_t iid = g_bpf_maps[inner]->id;
       memcpy(val, &iid, 4);
     }
-    if (!key) return fail(14);
+    if (!key)
+      return fail(14);
     int rc = bpf_map_update(m, key, val, flags);
     return rc < 0 ? fail(-rc) : 0;
   }
   case 3: { /* BPF_MAP_DELETE_ELEM */
     int fd = (int)bpf_attr_u32(attr, 0);
-    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd])
+      return fail(9);
     eom_bpf_map_t *m = g_bpf_maps[fd];
     void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
     if (m->type == 22 || m->type == 23) { /* pop */
-      if (!m->qcount) return fail(2);
+      if (!m->qcount)
+        return fail(2);
       if (m->type == 22)
-        memmove(m->vals, m->vals + m->stride,
-                (size_t)(m->qcount - 1) * m->stride);
+        memmove(m->vals, m->vals + m->stride, (size_t)(m->qcount - 1) * m->stride);
       m->qcount--;
       return 0;
     }
-    if (!key) return fail(14);
+    if (!key)
+      return fail(14);
     int pos = m->type == 11 ? bpf_map_find_exact(m, key) : bpf_map_find(m, key);
-    if (pos < 0) return fail(2);
+    if (pos < 0)
+      return fail(2);
     m->used[pos] = 0;
     return 0;
   }
   case 4: { /* BPF_MAP_GET_NEXT_KEY */
     int fd = (int)bpf_attr_u32(attr, 0);
-    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd])
+      return fail(9);
     eom_bpf_map_t *m = g_bpf_maps[fd];
     void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
     void *next = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
-    if (m->type == 22 || m->type == 23) return fail(22);
+    if (m->type == 22 || m->type == 23)
+      return fail(22);
     unsigned start = 0;
     if (key) {
       int pos = m->type == 11 ? bpf_map_find_exact(m, key) : bpf_map_find(m, key);
-      if (pos < 0) return fail(2);
+      if (pos < 0)
+        return fail(2);
       start = (unsigned)pos + 1;
     }
     for (unsigned i = start; i < m->max_entries; i++)
-      if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
-          m->type == 4 || m->type == 8 || m->used[i]) {
-        if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
-          m->type == 4 || m->type == 8) {
+      if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 || m->type == 4 ||
+          m->type == 8 || m->used[i]) {
+        if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 || m->type == 4 ||
+            m->type == 8) {
           uint32_t idx = i; /* em arrays a chave e o proprio indice */
           memcpy(next, &idx, sizeof(idx));
         } else {
@@ -12536,12 +14468,15 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
   case 5: { /* BPF_PROG_LOAD */
     uint32_t type = bpf_attr_u32(attr, 0), cnt = bpf_attr_u32(attr, 4);
     uint64_t insns = bpf_attr_u64(attr, 8), lic = bpf_attr_u64(attr, 16);
-    if (!insns || !lic) return fail(14);
-    if (!cnt || cnt > EOM_BPF_INSNS) return fail(22);
+    if (!insns || !lic)
+      return fail(14);
+    if (!cnt || cnt > EOM_BPF_INSNS)
+      return fail(22);
     if (bpf_verify((const struct eom_bpf_insn *)(uintptr_t)insns, cnt) < 0)
       return fail(22);
     eom_bpf_prog_t *p = calloc(1, sizeof(*p));
-    if (!p) return fail(12);
+    if (!p)
+      return fail(12);
     p->refs = 1;
     p->id = g_bpf_next_id++;
     p->type = type;
@@ -12563,37 +14498,47 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
   }
   case 22: { /* BPF_MAP_LOOKUP_AND_DELETE_ELEM */
     int fd = (int)bpf_attr_u32(attr, 0);
-    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd])
+      return fail(9);
     eom_bpf_map_t *m = g_bpf_maps[fd];
     void *val = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
-    if (!val) return fail(14);
+    if (!val)
+      return fail(14);
     if (m->type == 22 || m->type == 23) { /* fila/pilha */
-      if (!m->qcount) return fail(2);
+      if (!m->qcount)
+        return fail(2);
       unsigned idx = m->type == 22 ? 0 : m->qcount - 1;
       memcpy(val, m->vals + (size_t)idx * m->stride, m->stride);
       if (m->type == 22)
-        memmove(m->vals, m->vals + m->stride,
-                (size_t)(m->qcount - 1) * m->stride);
+        memmove(m->vals, m->vals + m->stride, (size_t)(m->qcount - 1) * m->stride);
       m->qcount--;
       return 0;
     }
-    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
-          m->type == 4 || m->type == 8) return fail(22);
+    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 || m->type == 4 ||
+        m->type == 8)
+      return fail(22);
     void *key = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
-    if (!key) return fail(14);
+    if (!key)
+      return fail(14);
     int pos = bpf_map_find(m, key);
-    if (pos < 0) return fail(2);
+    if (pos < 0)
+      return fail(2);
     memcpy(val, m->vals + (size_t)pos * m->stride, m->stride);
     m->used[pos] = 0;
     return 0;
   }
   case 23: /* BPF_MAP_FREEZE */
     return 0;
-  case 24: case 25: case 26: case 27: { /* batches de mapa */
+  case 24:
+  case 25:
+  case 26:
+  case 27: { /* batches de mapa */
     int fd = (int)bpf_attr_u32(attr, 36);
-    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd]) return fail(9);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_maps[fd])
+      return fail(9);
     eom_bpf_map_t *m = g_bpf_maps[fd];
-    if (m->type == 22 || m->type == 23) return fail(22);
+    if (m->type == 22 || m->type == 23)
+      return fail(22);
     uint64_t in_batch = bpf_attr_u64(attr, 0);
     void *out_batch = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
     void *keys = (void *)(uintptr_t)bpf_attr_u64(attr, 16);
@@ -12612,21 +14557,22 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
       idx = start;
       while (idx < m->max_entries && done < count) {
         int exists = (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
-          m->type == 4 || m->type == 8)
+                      m->type == 4 || m->type == 8)
                          ? 1
                          : m->used[idx];
         if (exists) {
-          if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
-          m->type == 4 || m->type == 8) {
+          if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 || m->type == 4 ||
+              m->type == 8) {
             uint32_t kk = idx;
             memcpy((char *)keys + (size_t)done * m->key_size, &kk, 4);
           } else {
-            memcpy((char *)keys + (size_t)done * m->key_size,
-                   m->keys + (size_t)idx * m->key_size, m->key_size);
+            memcpy((char *)keys + (size_t)done * m->key_size, m->keys + (size_t)idx * m->key_size,
+                   m->key_size);
           }
-          memcpy((char *)values + (size_t)done * m->stride,
-                 m->vals + (size_t)idx * m->stride, m->stride);
-          if (cmd == 25) m->used[idx] = 0;
+          memcpy((char *)values + (size_t)done * m->stride, m->vals + (size_t)idx * m->stride,
+                 m->stride);
+          if (cmd == 25)
+            m->used[idx] = 0;
           done++;
         }
         idx++;
@@ -12640,41 +14586,51 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     if (cmd == 26) { /* UPDATE_BATCH */
       for (uint32_t i = 0; i < count; i++) {
         int rc = bpf_map_update(m, (char *)keys + (size_t)i * m->key_size,
-                                (char *)values + (size_t)i * m->stride,
-                                elem_flags);
-        if (rc < 0) return (long)i;
+                                (char *)values + (size_t)i * m->stride, elem_flags);
+        if (rc < 0)
+          return (long)i;
       }
       return (long)count;
     }
     /* DELETE_BATCH */
-    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 ||
-          m->type == 4 || m->type == 8) return fail(22);
+    if (m->type == EOM_BPF_MAP_ARRAY || m->type == 3 || m->type == 6 || m->type == 4 ||
+        m->type == 8)
+      return fail(22);
     for (uint32_t i = 0; i < count; i++) {
       int pos = bpf_map_find(m, (char *)keys + (size_t)i * m->key_size);
-      if (pos >= 0) m->used[pos] = 0;
+      if (pos >= 0)
+        m->used[pos] = 0;
     }
     return (long)count;
   }
-  case 12: case 13: { /* PROG/MAP_GET_NEXT_ID */
+  case 12:
+  case 13: { /* PROG/MAP_GET_NEXT_ID */
     uint32_t start = bpf_attr_u32(attr, 0), best = 0;
     for (int i = 0; i < EOM_BPF_MAX; i++) {
       uint32_t id = 0;
-      if (cmd == 12 && g_bpf_progs[i]) id = g_bpf_progs[i]->id;
-      else if (cmd == 13 && g_bpf_maps[i]) id = g_bpf_maps[i]->id;
-      if (id > start && (!best || id < best)) best = id;
+      if (cmd == 12 && g_bpf_progs[i])
+        id = g_bpf_progs[i]->id;
+      else if (cmd == 13 && g_bpf_maps[i])
+        id = g_bpf_maps[i]->id;
+      if (id > start && (!best || id < best))
+        best = id;
     }
-    if (!best) return fail(2); /* ENOENT */
+    if (!best)
+      return fail(2); /* ENOENT */
     bpf_attr_set_u32(attr, 4, best);
     return 0;
   }
-  case 14: case 15: { /* PROG/MAP_GET_FD_BY_ID */
+  case 14:
+  case 15: { /* PROG/MAP_GET_FD_BY_ID */
     uint32_t id = bpf_attr_u32(attr, 0);
     for (int i = 0; i < EOM_BPF_MAX; i++) {
       int match = cmd == 14 ? (g_bpf_progs[i] && g_bpf_progs[i]->id == id)
                             : (g_bpf_maps[i] && g_bpf_maps[i]->id == id);
-      if (!match) continue;
+      if (!match)
+        continue;
       int nfd = fcntl(i, F_DUPFD_CLOEXEC, 0);
-      if (nfd < 0) return RET(-1);
+      if (nfd < 0)
+        return RET(-1);
       if (nfd >= EOM_BPF_MAX) {
         close(nfd);
         return fail(24);
@@ -12694,7 +14650,8 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
     int fd = (int)bpf_attr_u32(attr, 0);
     uint32_t ilen = bpf_attr_u32(attr, 4);
     void *info = (void *)(uintptr_t)bpf_attr_u64(attr, 8);
-    if (!info) return fail(14);
+    if (!info)
+      return fail(14);
     unsigned char tmp[128];
     memset(tmp, 0, sizeof(tmp));
     uint32_t avail;
@@ -12724,31 +14681,36 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
   case 19: { /* BPF_BTF_LOAD: aceita o blob e devolve um fd */
     uint64_t btf = bpf_attr_u64(attr, 0);
     uint32_t bsz = bpf_attr_u32(attr, 16);
-    if (!btf) return fail(14);
-    if (bsz < 24) return fail(22);
+    if (!btf)
+      return fail(14);
+    if (bsz < 24)
+      return fail(22);
     int fd = bpf_fd_new();
     return fd < 0 ? RET(-1) : fd;
   }
   case 10: { /* BPF_PROG_TEST_RUN */
     int fd = (int)bpf_attr_u32(attr, 0);
-    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_progs[fd]) return fail(9);
+    if (fd < 0 || fd >= EOM_BPF_MAX || !g_bpf_progs[fd])
+      return fail(9);
     eom_bpf_prog_t *p = g_bpf_progs[fd];
     uint32_t dsz_in = bpf_attr_u32(attr, 8), dsz_out = bpf_attr_u32(attr, 12);
     uint64_t din = bpf_attr_u64(attr, 16), dout = bpf_attr_u64(attr, 24);
-    if (dsz_in > 4096) dsz_in = 4096;
+    if (dsz_in > 4096)
+      dsz_in = 4096;
     unsigned char data[4096];
     memset(data, 0, sizeof(data));
-    if (din && dsz_in) memcpy(data, (void *)(uintptr_t)din, dsz_in);
+    if (din && dsz_in)
+      memcpy(data, (void *)(uintptr_t)din, dsz_in);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int status = 0;
     int64_t ret = bpf_run(p, data, dsz_in, &status);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    if (status) return fail(-status);
+    if (status)
+      return fail(-status);
     bpf_attr_set_u32(attr, 4, (uint32_t)ret); /* retval */
-    bpf_attr_set_u32(attr, 36,
-                     (uint32_t)(((t1.tv_sec - t0.tv_sec) * 1000000000LL +
-                                 (t1.tv_nsec - t0.tv_nsec))));
+    bpf_attr_set_u32(
+        attr, 36, (uint32_t)(((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec))));
     if (dout && dsz_out) {
       uint32_t n = dsz_in < dsz_out ? dsz_in : dsz_out;
       memcpy((void *)(uintptr_t)dout, data, n);
@@ -12763,22 +14725,20 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
 /* ---- futex_wake/wait/requeue (ABI nova, 454-456) --------------------
  * Mapeiam para o futex(2) classico; a mascara de bitset e ignorada (o
  * conjunto de waiters do host nao filtra por bits). */
-long hook_futex_wake(void *uaddr, unsigned int flags, int nr_wake,
-                     unsigned long mask) {
+long hook_futex_wake(void *uaddr, unsigned int flags, int nr_wake, unsigned long mask) {
   (void)mask;
   int op = 1 | ((flags & 128) ? 128 : 0); /* FUTEX_WAKE[_PRIVATE] */
   return hook_futex(uaddr, op, nr_wake, NULL, NULL, 0);
 }
-long hook_futex_wait(void *uaddr, unsigned long val, unsigned long mask,
-                     unsigned int flags, const struct timespec *timeout,
-                     int clockid) {
+long hook_futex_wait(void *uaddr, unsigned long val, unsigned long mask, unsigned int flags,
+                     const struct timespec *timeout, int clockid) {
   (void)mask;
   (void)clockid;
   int op = ((flags & 128) ? 128 : 0); /* FUTEX_WAIT[_PRIVATE] */
   return hook_futex(uaddr, op, (int)val, (void *)timeout, NULL, 0);
 }
-long hook_futex_requeue(void *uaddr, unsigned int flags, int nr_wake,
-                        int nr_requeue, void *uaddr2, unsigned long mask) {
+long hook_futex_requeue(void *uaddr, unsigned int flags, int nr_wake, int nr_requeue, void *uaddr2,
+                        unsigned long mask) {
   (void)mask;
   int op = 3 | ((flags & 128) ? 128 : 0); /* FUTEX_REQUEUE[_PRIVATE] */
   return hook_futex(uaddr, op, nr_wake, NULL, uaddr2, nr_requeue);
@@ -12790,7 +14750,8 @@ long hook_restart_syscall(void) { return fail(4); /* EINTR: nada a reiniciar */ 
 long hook_rt_sigqueueinfo(int pid, int sig, void *info) {
   (void)info; /* o payload sigqueue nao e transportado */
   int hs = lin_to_mac_sig(sig);
-  if (hs <= 0) return fail(22);
+  if (hs <= 0)
+    return fail(22);
   return RET(kill(pid, hs));
 }
 long hook_rt_tgsigqueueinfo(int tgid, int tid, int sig, void *info) {
@@ -12801,9 +14762,11 @@ long hook_rt_tgsigqueueinfo(int tgid, int tid, int sig, void *info) {
 /* ---- /proc/sysvipc/<kind>: visao dos IPC SysV para o ipcs ----------- */
 int eom_ipc_dump(const char *kind, char *buf, size_t cap) {
   char dir[EOM_PATH_CAP];
-  if (!kind || ipc_dir(kind, dir, sizeof(dir)) < 0) return -1;
+  if (!kind || ipc_dir(kind, dir, sizeof(dir)) < 0)
+    return -1;
   int reg = ipc_reg_open(dir);
-  if (reg < 0) return -1;
+  if (reg < 0)
+    return -1;
   flock(reg, LOCK_SH);
   eom_shm_t v[EOM_SHM_MAX];
   int n = ipc_reg_load(reg, v, EOM_SHM_MAX);
@@ -12813,26 +14776,26 @@ int eom_ipc_dump(const char *kind, char *buf, size_t cap) {
   int is_shm = !strcmp(kind, "shm"), is_msg = !strcmp(kind, "msg");
   if (is_shm)
     k += (size_t)snprintf(buf + k, cap - k,
-        "       key      shmid perms       size  cpid  lpid nattch   uid   "
-        "gid  cuid  cgid      atime      dtime      ctime        rss       "
-        "swap\n");
+                          "       key      shmid perms       size  cpid  lpid nattch   uid   "
+                          "gid  cuid  cgid      atime      dtime      ctime        rss       "
+                          "swap\n");
   else if (is_msg)
     k += (size_t)snprintf(buf + k, cap - k,
-        "        key      msqid perms      cbytes       qnum lspid lrpid   "
-        "uid   gid  cuid  cgid      stime      rtime      ctime\n");
+                          "        key      msqid perms      cbytes       qnum lspid lrpid   "
+                          "uid   gid  cuid  cgid      stime      rtime      ctime\n");
   else
     k += (size_t)snprintf(buf + k, cap - k,
-        "        key      semid perms      nsems   uid   gid  cuid  cgid      "
-        "otime      ctime\n");
+                          "        key      semid perms      nsems   uid   gid  cuid  cgid      "
+                          "otime      ctime\n");
   long now = (long)time(NULL);
   for (int i = 0; i < n && k < cap; i++) {
     if (is_shm)
       k += (size_t)snprintf(buf + k, cap - k,
-          "%10u %10d %4o %10llu %6u %6d %6li %6u %6u %6u %6u %10ld %10ld "
-          "%10ld %10li %10li\n",
-          v[i].key, v[i].id, v[i].mode & 0777,
-          (unsigned long long)v[i].size, v[i].cpid, 0, 0L, v[i].uid, v[i].gid,
-          v[i].uid, v[i].gid, now, now, now, 0L, 0L);
+                            "%10u %10d %4o %10llu %6u %6d %6li %6u %6u %6u %6u %10ld %10ld "
+                            "%10ld %10li %10li\n",
+                            v[i].key, v[i].id, v[i].mode & 0777, (unsigned long long)v[i].size,
+                            v[i].cpid, 0, 0L, v[i].uid, v[i].gid, v[i].uid, v[i].gid, now, now, now,
+                            0L, 0L);
     else if (is_msg) {
       char q[EOM_PATH_CAP];
       uint64_t bytes = 0;
@@ -12846,15 +14809,14 @@ int eom_ipc_dump(const char *kind, char *buf, size_t cap) {
         close(qfd);
       }
       k += (size_t)snprintf(buf + k, cap - k,
-          "%10u %10d %4o %10llu %10u %6d %6d %6u %6u %6u %6u %10ld %10ld "
-          "%10ld\n",
-          v[i].key, v[i].id, v[i].mode & 0777, (unsigned long long)bytes,
-          qnum, 0, 0, v[i].uid, v[i].gid, v[i].uid, v[i].gid, now, now, now);
+                            "%10u %10d %4o %10llu %10u %6d %6d %6u %6u %6u %6u %10ld %10ld "
+                            "%10ld\n",
+                            v[i].key, v[i].id, v[i].mode & 0777, (unsigned long long)bytes, qnum, 0,
+                            0, v[i].uid, v[i].gid, v[i].uid, v[i].gid, now, now, now);
     } else
-      k += (size_t)snprintf(buf + k, cap - k,
-          "%10u %10d %4o %10llu %6u %6u %6u %6u %10ld %10ld\n", v[i].key,
-          v[i].id, v[i].mode & 0777, (unsigned long long)v[i].size, v[i].uid,
-          v[i].gid, v[i].uid, v[i].gid, now, now);
+      k += (size_t)snprintf(buf + k, cap - k, "%10u %10d %4o %10llu %6u %6u %6u %6u %10ld %10ld\n",
+                            v[i].key, v[i].id, v[i].mode & 0777, (unsigned long long)v[i].size,
+                            v[i].uid, v[i].gid, v[i].uid, v[i].gid, now, now);
   }
   return (int)k;
 }

@@ -38,7 +38,7 @@ struct ifaddrs *lfs_ifaddrs(void);
 void lfs_ifaddrs_warm(void);
 /* --net: "all", "none" ou lista separada por virgula. Sem configuracao, o
  * chroot nao expoe interface nenhuma e o modo host expoe todas. */
-void lfs_net_config(const char *spec);
+int lfs_net_config(const char *spec);
 int lfs_iface_allowed(const char *name);
 /* Especificacao canonica para reentrada do loader via execve (NULL = padrao). */
 const char *lfs_net_spec(void);
@@ -53,6 +53,7 @@ ssize_t lfs_read(int fd, void *buf, size_t count);
 off_t lfs_lseek(int fd, off_t off, int whence);
 int lfs_close(int fd);
 int lfs_stat(const char *path, linux_stat_t *st);
+int lfs_fd_path(int fd, char *out, size_t cap);
 int lfs_statfs(const char *path, void *buf);
 int lfs_readlink(const char *path, char *buf, size_t bufsiz);
 long lfs_getdents(int fd, void *buf, long count);

@@ -40,95 +40,6 @@ struct ifaddrs *lfs_ifaddrs(void) {
 }
 void lfs_ifaddrs_warm(void) { (void)lfs_ifaddrs(); }
 
-/* --net: por padrao o chroot nao expoe nenhuma interface do host; fora dele
- * tudo continua visivel. "all"/"none" e uma lista separada por virgula
- * (repetivel no argv) sobrepoem esse padrao. */
-#define LFS_MAX_NET 32
-static char g_net_allow[LFS_MAX_NET][IFNAMSIZ];
-static int g_net_allow_count;
-static int g_net_mode; /* 0 automatico, 1 todas, 2 lista */
-
-void lfs_net_config(const char *spec) {
-  if (!spec || !*spec)
-    return;
-  if (!strcmp(spec, "all")) {
-    g_net_mode = 1;
-    g_net_allow_count = 0;
-    return;
-  }
-  if (!strcmp(spec, "none")) {
-    g_net_mode = 2;
-    g_net_allow_count = 0;
-    return;
-  }
-  g_net_mode = 2;
-  const char *p = spec;
-  while (*p && g_net_allow_count < LFS_MAX_NET) {
-    while (*p == ',' || *p == ' ' || *p == '\t')
-      p++;
-    const char *start = p;
-    while (*p && *p != ',' && *p != ' ' && *p != '\t')
-      p++;
-    size_t n = (size_t)(p - start);
-    if (!n || n >= IFNAMSIZ)
-      continue;
-    char name[IFNAMSIZ];
-    memcpy(name, start, n);
-    name[n] = 0;
-    if (!strcmp(name, "lo")) /* nome Linux do loopback; o host usa lo0 */
-      snprintf(name, sizeof(name), "lo0");
-    int dup = 0;
-    for (int i = 0; i < g_net_allow_count; i++)
-      if (!strcmp(g_net_allow[i], name))
-        dup = 1;
-    if (!dup)
-      snprintf(g_net_allow[g_net_allow_count++], IFNAMSIZ, "%s", name);
-  }
-}
-
-int lfs_iface_allowed(const char *name) {
-  if (!name)
-    name = "";
-  if (g_net_mode == 1)
-    return 1;
-  if (g_net_mode == 2) {
-    for (int i = 0; i < g_net_allow_count; i++)
-      if (!strcmp(g_net_allow[i], name))
-        return 1;
-    return 0;
-  }
-  return !(g_chroot_dir && *g_chroot_dir);
-}
-
-const char *lfs_net_spec(void) {
-  static char spec[LFS_MAX_NET * (IFNAMSIZ + 1)];
-  if (g_net_mode == 1)
-    return "all";
-  if (g_net_mode != 2)
-    return NULL;
-  if (!g_net_allow_count)
-    return "none";
-  spec[0] = 0;
-  for (int i = 0; i < g_net_allow_count; i++) {
-    if (i)
-      strlcat(spec, ",", sizeof(spec));
-    strlcat(spec, g_net_allow[i], sizeof(spec));
-  }
-  return spec;
-}
-
-int lfs_net_all(void) {
-  return g_net_mode == 1 ||
-         (g_net_mode == 0 && !(g_chroot_dir && *g_chroot_dir));
-}
-
-int lfs_net_count(void) {
-  return g_net_mode == 2 ? g_net_allow_count : 0;
-}
-
-const char *lfs_net_iface(int i) {
-  return i >= 0 && i < g_net_allow_count ? g_net_allow[i] : NULL;
-}
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/user.h>
@@ -145,6 +56,8 @@ const char *lfs_net_iface(int i) {
 #include <mach/mach_init.h>
 #include <mach/host_info.h>
 #include <mach/vm_statistics.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
 
 #ifndef S_IFREG
 #define S_IFREG 0100000
@@ -455,6 +368,42 @@ static int iflist_info(const char *name, uint64_t *ibytes, uint64_t *ipackets,
   return 0;
 }
 
+/* Numero real de threads do processo. Cada thread do convidado e uma pthread
+ * do mesmo processo host, mas o runtime tambem cria threads proprias
+ * (demand pager, io_uring, helpers de diagnostico) nomeadas "eom-*": elas
+ * existem no Darwin e nao no Linux do convidado, entao ficam fora da conta. */
+static int proc_thread_count(int pid) {
+  int total = 1;
+  {
+    struct proc_taskinfo ti;
+    memset(&ti, 0, sizeof(ti));
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) ==
+            (int)sizeof(ti) &&
+        ti.pti_threadnum > 0)
+      total = (int)ti.pti_threadnum;
+  }
+  if (total <= 1)
+    return total;
+  uint64_t tids[1024];
+  int bytes = proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, tids, sizeof(tids));
+  if (bytes <= 0)
+    return total;
+  int shown = 0;
+  int n = bytes / (int)sizeof(tids[0]);
+  if (n >= (int)(sizeof(tids) / sizeof(tids[0])))
+    return total; /* lista truncada: nao arrisca subcontar */
+  for (int i = 0; i < n; i++) {
+    struct proc_threadinfo th;
+    memset(&th, 0, sizeof(th));
+    if (proc_pidinfo(pid, PROC_PIDTHREADINFO, tids[i], &th, sizeof(th)) !=
+        (int)sizeof(th))
+      return total; /* thread saiu no meio da varredura: mantem o total */
+    if (strncmp(th.pth_name, "eom-", 4) != 0)
+      shown++;
+  }
+  return shown > 0 ? shown : total;
+}
+
 /* Gera /proc/<pid>/stat real via rusage do host (ticks de 10ms / USER_HZ). */
 static int pid_stat_string(int pid, const char *comm, char *buf, size_t n) {
   struct rusage_info_v4 ri;
@@ -490,8 +439,9 @@ static int pid_stat_string(int pid, const char *comm, char *buf, size_t n) {
   }
   int used = snprintf(buf, n,
                       "%d (%s) R %d %d 0 -1 0 0 0 0 0 0 %lu %lu 0 0 20 "
-                      "0 1 0 %lld %lu %lu",
-                      pid, name, ppid, pgrp, ut, st, start_ticks, vs, rs);
+                      "0 %d 0 %lld %lu %lu",
+                      pid, name, ppid, pgrp, ut, st, proc_thread_count(pid),
+                      start_ticks, vs, rs);
   if (used < 0 || (size_t)used >= n)
     return used;
   /* Linux exposes /proc/<pid>/stat fields through exit_code (field 52).
@@ -867,12 +817,94 @@ static void proc_limits_string(char *out, size_t cap) {
                          "Max realtime timeout", "unlimited", "unlimited", "us");
 }
 
+static char *power_supply_value(const char *entry, int *is_dir) {
+  CFTypeRef info = IOPSCopyPowerSourcesInfo();
+  if (!info)
+    return NULL;
+  CFArrayRef sources = IOPSCopyPowerSourcesList(info);
+  char *value = NULL;
+  for (CFIndex i = 0; sources && i < CFArrayGetCount(sources); i++) {
+    CFDictionaryRef battery =
+        IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(sources, i));
+    if (!battery)
+      continue;
+    CFStringRef type = CFDictionaryGetValue(battery, CFSTR(kIOPSTypeKey));
+    if (!type || !CFEqual(type, CFSTR(kIOPSInternalBatteryType)) ||
+        CFDictionaryGetValue(battery, CFSTR(kIOPSIsPresentKey)) == kCFBooleanFalse)
+      continue;
+    CFStringRef state = CFDictionaryGetValue(battery, CFSTR(kIOPSPowerSourceStateKey));
+    int on_ac = state && CFEqual(state, CFSTR(kIOPSACPowerValue));
+    int charging = CFDictionaryGetValue(battery, CFSTR(kIOPSIsChargingKey)) == kCFBooleanTrue;
+    int current = 0, maximum = 0;
+    CFNumberRef current_number = CFDictionaryGetValue(battery, CFSTR(kIOPSCurrentCapacityKey));
+    CFNumberRef maximum_number = CFDictionaryGetValue(battery, CFSTR(kIOPSMaxCapacityKey));
+    int has_capacity = current_number && maximum_number &&
+                       CFNumberGetValue(current_number, kCFNumberIntType, &current) &&
+                       CFNumberGetValue(maximum_number, kCFNumberIntType, &maximum) &&
+                       current >= 0 && maximum > 0 && current <= maximum;
+    const char *status = "Not charging";
+    if (charging)
+      status = "Charging";
+    else if (!on_ac)
+      status = "Discharging";
+    else if (has_capacity && current == maximum)
+      status = "Full";
+    if (!*entry || !strcmp(entry, "/BAT0") || !strcmp(entry, "/AC0")) {
+      *is_dir = 1;
+      if (!*entry)
+        value = strdup("BAT0\nAC0\n");
+      else if (!strcmp(entry, "/AC0"))
+        value = strdup("type\nonline\n");
+      else
+        value = strdup(has_capacity ? "type\nstatus\ncapacity\n" : "type\nstatus\n");
+    } else if (!strcmp(entry, "/BAT0/type"))
+      value = strdup("Battery\n");
+    else if (!strcmp(entry, "/BAT0/status"))
+      value = xasprintf("%s\n", status);
+    else if (!strcmp(entry, "/BAT0/capacity") && has_capacity)
+      value = xasprintf("%lld\n", 100LL * current / maximum);
+    else if (!strcmp(entry, "/AC0/type"))
+      value = strdup("Mains\n");
+    else if (!strcmp(entry, "/AC0/online"))
+      value = strdup(on_ac ? "1\n" : "0\n");
+    break;
+  }
+  if (sources)
+    CFRelease(sources);
+  CFRelease(info);
+  return value;
+}
+
 /* Gera o conteudo de um arquivo virtual. */
 static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   *is_dir = 0;
+  /* /dev/x11 and /dev/pulseaudio are virtual directories: their entries come
+   * from the path resolver masks, never from symlinks on disk. */
+  if (!strcmp(p, "/dev/x11") || !strcmp(p, "/dev/pulseaudio")) {
+    char list[1024];
+    if (eom_mask_dir_list(p, list, sizeof(list)))
+      return -1;
+    char *dup = strdup(list);
+    if (!dup)
+      return -1;
+    *out = dup;
+    *len = strlen(dup);
+    *is_dir = 1;
+    return 0;
+  }
   char buf[4096];
   int ncpu = sysctl_int("hw.ncpu", 1);
   uint64_t mem = sysctl_u64("hw.memsize", 512ULL * 1024 * 1024);
+
+  const char power_supply[] = "/sys/class/power_supply";
+  if (!strncmp(p, power_supply, sizeof(power_supply) - 1) &&
+      (!p[sizeof(power_supply) - 1] || p[sizeof(power_supply) - 1] == '/')) {
+    *out = power_supply_value(p + sizeof(power_supply) - 1, is_dir);
+    if (!*out)
+      return -1;
+    *len = strlen(*out);
+    return 0;
+  }
 
   if (!strcmp(p, "/proc") || !strcmp(p, "/proc/self") ||
       !strcmp(p, "/sys") || !strcmp(p, "/sys/bus") ||
@@ -917,7 +949,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     else if (!strcmp(p, "/sys/firmware/devicetree"))
       names = "base\n";
     else if (!strcmp(p, "/sys/firmware/devicetree/base"))
-      names = "compatible\n";
+      names = "compatible\nmodel\n";
     else
       names = "online\noffline\npresent\ncpu0\n";
     *out = strdup(names);
@@ -980,6 +1012,16 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   if (!strcmp(p, "/proc/sys/kernel/domainname")) {
     *out = strdup("(none)\n");
     *len = strlen(*out);
+    return 0;
+  }
+  if (!strcmp(p, "/sys/firmware/devicetree/base/model")) {
+    *out = read_sysctl_str("hw.model", "");
+    if (!*out || !**out) {
+      free(*out);
+      *out = NULL;
+      return -1;
+    }
+    *len = strlen(*out) + 1; /* Device-tree string properties are NUL-terminated. */
     return 0;
   }
   if (!strcmp(p, "/sys/firmware/devicetree/base/compatible")) {
@@ -1137,9 +1179,10 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     if (dot) *dot = 0;
     snprintf(buf, sizeof(buf),
              "Name:\t%s\nState:\tS (sleeping)\nPid:\t%d\nPPid:\t%d\n"
-             "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nThreads:\t1\n",
+             "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nThreads:\t%d\n",
              comm, getpid(), getppid(), lfs_uid(), lfs_uid(), lfs_uid(),
-             lfs_uid(), lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid());
+             lfs_uid(), lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid(),
+             proc_thread_count(getpid()));
     *out = strdup(buf);
     *len = strlen(*out);
     return 0;
@@ -1225,8 +1268,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     return 0;
   }
   if (!strcmp(p, "/proc/cpuinfo")) {
-    /* Campos no formato do Linux ARM64: fastfetch/lscpu identificam o SoC
-     * por CPU implementer + CPU part e pelo Hardware. */
+    /* Report the host brand without inventing per-core MIDR values. */
     char *brand = read_sysctl_str("machdep.cpu.brand_string", "Apple CPU");
     size_t cap = 256 + (size_t)ncpu * 420;
     char *ci = malloc(cap);
@@ -1242,11 +1284,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                            "Features\t: fp asimd evtstrm aes pmull sha1 sha2 "
                            "crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc "
                            "dcpop asimddp\n"
-                           "CPU implementer\t: 0x61\n"
                            "CPU architecture: 8\n"
-                           "CPU variant\t: 0x0\n"
-                           "CPU part\t: 0x022\n"
-                           "CPU revision\t: 0\n"
                            "Hardware\t: %s\n"
                            "model name\t: %s\n"
                            "cpu cores\t: %d\n\n",
@@ -1608,7 +1646,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         char name[32];
         host_proc_comm(pid, name, sizeof(name));
         if (!strcmp(what, "status")) {
-          int ppid = 1, uid = 501, gid = 20, threads = 1;
+          int ppid = 1, uid = 501, gid = 20;
+          int threads = proc_thread_count(pid);
           struct proc_bsdinfo bi;
           memset(&bi, 0, sizeof(bi));
           if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) ==
@@ -1625,7 +1664,6 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
               sizeof(ti)) {
             vsize = ti.pti_virtual_size / 1024;
             rss = ti.pti_resident_size / 1024;
-            if (ti.pti_threadnum > 0) threads = ti.pti_threadnum;
           }
           unsigned long long cap = uid == 0 ? 0x1ffffffffffULL : 0;
           unsigned long long mask =
@@ -1769,9 +1807,10 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             snprintf(buf, sizeof(buf),
                      "Name:\tproc%d\nState:\tS (sleeping)\nPid:\t%d\n"
                      "PPid:\t1\nUid:\t%d\t%d\t%d\t%d\n"
-                     "Gid:\t%d\t%d\t%d\t%d\nThreads:\t1\n",
+                     "Gid:\t%d\t%d\t%d\t%d\nThreads:\t%d\n",
                      pid, pid, lfs_uid(), lfs_uid(), lfs_uid(), lfs_uid(),
-                     lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid());
+                     lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid(),
+                     proc_thread_count(pid));
             *out = strdup(buf); *len = strlen(*out); return 0;
           }
           *is_dir = 1;
@@ -1860,6 +1899,13 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         }
         if (!strcmp(what, "cgroup")) {
           *out = strdup("0::/\n");
+          *len = strlen(*out);
+          return 0;
+        }
+        if (!strcmp(what, "ionice")) {
+          /* psutil (used by Terminator) aborts the app when this is
+           * missing; the default scheduling class is none/prio 0. */
+          *out = strdup("none: prio 0\n");
           *len = strlen(*out);
           return 0;
         }
@@ -1990,7 +2036,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                                   : !strcmp(p, "/sys/devices/system")
                                         ? "cpu\n"
                                         : !strcmp(p, "/sys/class")
-                                              ? "block\nnet\n"
+                                              ? "block\nnet\npower_supply\n"
                                               : !strcmp(p, "/sys/dev")
                                                     ? "block\nchar\n"
                                                     : "";
@@ -2245,12 +2291,18 @@ static char g_cwd[256] = "/";
 
 void lfs_setcwd(const char *path) {
   LFS_GUARD;
-  if (path && path[0] == '/' && is_virtual_path(path)) {
-    snprintf(g_cwd, sizeof(g_cwd), "%s", path);
-    size_t n = strlen(g_cwd);
-    while (n > 1 && g_cwd[n - 1] == '/')
-      g_cwd[--n] = 0;
+  if (!path || path[0] != '/')
+    return;
+  /* Um cwd fora do namespace virtual nao pode continuar emprestando o
+   * ultimo diretorio virtual para resolver caminhos relativos. */
+  if (!is_virtual_path(path)) {
+    snprintf(g_cwd, sizeof(g_cwd), "/");
+    return;
   }
+  snprintf(g_cwd, sizeof(g_cwd), "%s", path);
+  size_t n = strlen(g_cwd);
+  while (n > 1 && g_cwd[n - 1] == '/')
+    g_cwd[--n] = 0;
 }
 
 /* Resolve caminhos relativos usando o cwd virtual (/proc/...). */
@@ -2324,6 +2376,17 @@ static vfile_t *get_file(int fd) {
     return NULL;
   vfile_t *f=&files[fd-LFS_FD_BASE];
   return f->data?f:NULL;
+}
+
+int lfs_fd_path(int fd, char *out, size_t cap) {
+  LFS_GUARD;
+  vfile_t *f = get_file(fd);
+  if (!f) { errno = EBADF; return -1; }
+  if (!out || !cap) { errno = EFAULT; return -1; }
+  size_t n = strlen(f->path);
+  if (n >= cap) { errno = ENAMETOOLONG; return -1; }
+  memcpy(out, f->path, n + 1);
+  return 0;
 }
 
 int lfs_fstat(int fd, linux_stat_t *st) {

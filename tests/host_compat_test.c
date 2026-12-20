@@ -66,7 +66,11 @@ int main(void) {
   assert(eom_poll_milliseconds(1000001) == 2);
   assert(eom_poll_milliseconds(UINT64_MAX) == INT_MAX);
   assert(eom_host_memfd(NULL, 0) == -1 && errno == EFAULT);
-  assert(eom_host_memfd("unsupported", 2) == -1 && errno == EINVAL);
+  assert(eom_host_memfd("unsupported", 4) == -1 && errno == EINVAL);
+  /* MFD_ALLOW_SEALING (2) is accepted; only unknown flag bits fail. */
+  int sealing = eom_host_memfd("sealing", 3);
+  assert(sealing >= 0 && (fcntl(sealing, F_GETFD) & FD_CLOEXEC));
+  close(sealing);
   int mem = eom_host_memfd("test", 1);
   assert(mem >= 0 && (fcntl(mem, F_GETFD) & FD_CLOEXEC));
   assert(write(mem, "M", 1) == 1 && lseek(mem, 0, SEEK_SET) == 0);

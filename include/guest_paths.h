@@ -6,6 +6,25 @@
 
 /* Startup configuration; immutable while guest threads are running. */
 int eom_bind_add(const char *spec);
+/* Bind the X11 Unix socket named by DISPLAY under /dev/x11 and return the
+ * guest path of the socket (empty when --x11 did not set it up). */
+int eom_x11_enable(void);
+const char *eom_x11_socket(void);
+/* Mask Xauthority under /dev/x11 (guest: /dev/x11/Xauthority). */
+int eom_x11_authority(const char *host_path);
+/* Mask the PulseAudio native socket at /dev/pulseaudio/native and return its
+ * guest path; the host socket is exposed for the startup probe. */
+int eom_pulseaudio_enable(void);
+const char *eom_pulseaudio_socket(void);
+const char *eom_pulseaudio_host_socket(void);
+/* Expose an extra PulseAudio file (cookie, client.conf) in /dev/pulseaudio. */
+int eom_pulseaudio_forward_file(const char *name, const char *host_path);
+/* Lista os nomes mascarados sob um diretorio virtual (/dev/x11,
+ * /dev/pulseaudio), um por linha. -1 quando nao ha entradas. */
+int eom_mask_dir_list(const char *dir, char *out, size_t cap);
+/* Rebuilds the /dev/x11 and /dev/pulseaudio masks after a real exec: the
+ * fresh loader has an empty mask table but keeps the EOM_* environment. */
+int eom_forwarded_replay(void);
 size_t eom_bind_count(void);
 const char *eom_bind_spec(size_t i);
 const char *eom_bind_source(size_t i);

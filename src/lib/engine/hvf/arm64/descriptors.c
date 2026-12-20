@@ -4,6 +4,7 @@
 #include "host_compat.h"
 #include "guest_fcntl.h"
 #include <limits.h>
+#include <pthread.h>
 #include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,8 +12,31 @@
 
 static int err(int e) { errno = e; return -1; }
 
+/* The descriptor table is shared by every vCPU of a guest. A recursive
+ * mutex serializes mutations; the cleanup guard unlocks on every return. */
+static pthread_mutex_t g_fd_lock;
+static pthread_once_t g_fd_once = PTHREAD_ONCE_INIT;
+static void fd_lock_init(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_fd_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+void hvf_fd_lock(void) {
+    pthread_once(&g_fd_once, fd_lock_init);
+    pthread_mutex_lock(&g_fd_lock);
+}
+void hvf_fd_unlock(void) { pthread_mutex_unlock(&g_fd_lock); }
+static void fd_lock_cleanup(int *unused) { (void)unused; hvf_fd_unlock(); }
+#define FD_LOCK() \
+    hvf_fd_lock(); \
+    __attribute__((cleanup(fd_lock_cleanup))) int fd_guard = 0; \
+    (void)fd_guard
+
 void hvf_fd_init(struct hvf_descriptors *d)
 {
+    FD_LOCK();
     for (int i = 0; i < HVF_FD_MAX; i++) {
         d->host[i] = -1;
         d->cloexec[i] = 0;
@@ -21,6 +45,7 @@ void hvf_fd_init(struct hvf_descriptors *d)
 }
 void hvf_fd_destroy(struct hvf_descriptors *d)
 {
+    FD_LOCK();
     for (int i = 0; i < HVF_FD_MAX; i++) {
         if (d->host[i] >= 0) close(d->host[i]);
         d->host[i] = -1;
@@ -29,11 +54,13 @@ void hvf_fd_destroy(struct hvf_descriptors *d)
 }
 int hvf_fd_get(const struct hvf_descriptors *d, unsigned long long fd)
 {
+    FD_LOCK();
     if (fd >= HVF_FD_MAX || d->host[fd] < 0) return err(EBADF);
     return d->host[fd];
 }
 int hvf_fd_close(struct hvf_descriptors *d, unsigned long long fd)
 {
+    FD_LOCK();
     int host = hvf_fd_get(d, fd);
     if (host < 0) return -1;
     d->host[fd] = -1;
@@ -49,6 +76,7 @@ static int slot(const struct hvf_descriptors *d, int after)
 /* Adopt a host descriptor only on success, keeping host CLOEXEC independent. */
 int hvf_fd_adopt(struct hvf_descriptors *d, int host, int cloexec)
 {
+    FD_LOCK();
     if (host < 0) return err(EBADF);
     int n = slot(d, 0);
     if (n < 0) return -1;
@@ -72,6 +100,7 @@ static int duplicate_min(struct hvf_descriptors *d, int old,
 
 int hvf_fd_dup(struct hvf_descriptors *d, unsigned long long fd)
 {
+    FD_LOCK();
     int old = hvf_fd_get(d, fd);
     if (old < 0) return -1;
     return duplicate_min(d, old, 0, 0);
@@ -79,6 +108,7 @@ int hvf_fd_dup(struct hvf_descriptors *d, unsigned long long fd)
 int hvf_fd_dup3(struct hvf_descriptors *d, unsigned long long oldfd,
                 unsigned long long newfd, unsigned long long flags)
 {
+    FD_LOCK();
     if (oldfd == newfd || (flags & ~0x80000ULL)) return err(EINVAL);
     int old = hvf_fd_get(d, oldfd);
     if (old < 0) return -1;
@@ -93,6 +123,7 @@ int hvf_fd_dup3(struct hvf_descriptors *d, unsigned long long oldfd,
 }
 int hvf_fd_pipe(struct hvf_descriptors *d, int out[2], unsigned long long flags)
 {
+    FD_LOCK();
     if (!out) return err(EFAULT);
     if (flags & ~(0x80000ULL | 0x800ULL)) return err(EINVAL);
     int a = slot(d, 0);
@@ -115,6 +146,7 @@ int hvf_fd_pipe(struct hvf_descriptors *d, int out[2], unsigned long long flags)
 long hvf_fd_fcntl(struct hvf_descriptors *d, unsigned long long fd,
                   unsigned long long cmd, unsigned long long arg)
 {
+    FD_LOCK();
     int host = hvf_fd_get(d, fd);
     if (host < 0) return -1;
     switch (cmd) {

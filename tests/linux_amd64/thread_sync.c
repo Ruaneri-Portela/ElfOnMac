@@ -67,9 +67,26 @@ static void csignal(void) {
 
 static char st0[8192], st1[8192];
 
-/* funcao separada: o compilador nao pode juntar os dois clones */
-static s64 spawn(char *stack) {
-  return sys6(56, 0, (s64)(stack + 8192), 0, 0, 0, 0);
+static void child(void) __attribute__((used));
+
+/* Trampoline de entrada da thread: o filho do clone retoma logo apos o
+ * syscall na NOVA pilha, entao nao pode voltar pelo epilogo do wrapper.
+ * Chama child() e sai com exit(0). CLONE_VM|FS|FILES|SIGHAND|THREAD. */
+__attribute__((naked)) static s64 spawn(char *stack) {
+  __asm__(
+      "lea 8192(%rdi), %rsi\n\t" /* topo da pilha da thread */
+      "mov $0x10F00, %rdi\n\t"
+      "mov $56, %rax\n\t"
+      "syscall\n\t"
+      "test %rax, %rax\n\t"
+      "jnz 1f\n\t"
+      "and $-16, %rsp\n\t"
+      "call child\n\t"
+      "mov $60, %rax\n\t"
+      "xor %rdi, %rdi\n\t"
+      "syscall\n"
+      "1:\n\t"
+      "ret\n");
 }
 
 static void child(void) {
@@ -83,12 +100,8 @@ static void child(void) {
 
 __attribute__((force_align_arg_pointer)) void _start(void) {
   mux = 1; /* travado pelo pai */
-  s64 t0 = spawn(st0);
-  if (t0 == 0)
-    child();
-  s64 t1 = spawn(st1);
-  if (t1 == 0)
-    child();
+  spawn(st0); /* o filho entra na trampoline e chama child() */
+  spawn(st1);
   munlock();
   mlock();
   while (shared < 2)

@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include "guest_limits.h"
+#include "guest_root_session.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -82,7 +83,7 @@ int eom_session_init(void){
   unsigned forks,threads,cpu,nice_value;
   if(setting("EOM_MAX_FORKS",32,MAX_CHILDREN,&forks)||
      setting("EOM_MAX_THREADS",64,1024,&threads)||
-     setting("EOM_CPU_SECONDS",120,86400,&cpu)||
+     setting("EOM_CPU_SECONDS",0,86400,&cpu) /* 0 = sem limite (opt-in) */||
      setting("EOM_NICE",5,19,&nice_value))return -1;
   /* Apply a per-process CPU ceiling, inherited across forks/exec. Never
    * raise a pre-existing tighter host limit. */
@@ -141,8 +142,15 @@ pid_t eom_guest_fork(void){
   int saved=errno;
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] eom_guest_fork pid=%d ret=%d\n", getpid(), (int)pid);
-  if(pid==0)memset(children,0,sizeof(children));
-  else if(pid>0){children[slot]=pid;guest_pid_add(pid);}
+  if(pid==0){
+    memset(children,0,sizeof(children));
+    (void)eom_root_pid_add(getpid());
+  }
+  else if(pid>0){
+    children[slot]=pid;
+    guest_pid_add(pid);
+    (void)eom_root_pid_add(pid);
+  }
   else __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);
   pthread_mutex_unlock(&child_lock);
   errno=saved;return pid;
@@ -150,6 +158,7 @@ pid_t eom_guest_fork(void){
 void eom_guest_reaped(pid_t pid){
   if(pid<=0)return;
   guest_pid_remove(pid);
+  eom_root_pid_remove(pid);
   pthread_mutex_lock(&child_lock);
   int tracked=0;
   for(size_t i=0;i<MAX_CHILDREN;i++)if(children[i]==pid){children[i]=0;tracked=1;break;}
@@ -161,19 +170,63 @@ void eom_guest_reaped(pid_t pid){
     __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);
 }
 int eom_guest_pid_visible(pid_t pid){
-  if(!session)return 1;
-  if(pid==getpid())return 1;
-  return guest_pid_allowed(pid);
+  if(session&&guest_pid_allowed(pid))return 1;
+  if(eom_root_pid_visible(pid))return 1;
+  return !session;
+}
+static int guest_pid_listed(const pid_t *pids,size_t n,pid_t pid){
+  for(size_t i=0;i<n;i++)if(pids[i]==pid)return 1;
+  return 0;
+}
+/* kill(-pgid) ou kill(0): sinaliza apenas membros do grupo visiveis nesta
+ * raiz (sessao local ou registro compartilhado), nunca o grupo do host
+ * inteiro. Numero negativo de PID nunca chega ao kill(2) do Darwin. */
+static int guest_kill_group(pid_t pgid,int sig){
+  if(pgid<=0)return fail(ESRCH);
+  int dbg=getenv("ELFONMAC_DEBUG")!=NULL;
+  pid_t pids[MAX_CHILDREN+1+EOM_ROOT_SESSION_PIDS];
+  size_t n=0;
+  if(session)
+    for(size_t i=0;i<MAX_CHILDREN+1;i++){
+      pid_t pid=__atomic_load_n(&session->guest_pids[i],__ATOMIC_ACQUIRE);
+      if(pid>0&&!guest_pid_listed(pids,n,pid))pids[n++]=pid;
+    }
+  size_t total=n+eom_root_pid_list(pids+n,EOM_ROOT_SESSION_PIDS);
+  n=0;
+  for(size_t i=0;i<total;i++)
+    if(!guest_pid_listed(pids,n,pids[i]))pids[n++]=pids[i];
+  int delivered=0,saved=0;
+  for(size_t i=0;i<n;i++){
+    if(getpgid(pids[i])!=pgid)continue;
+    if(kill(pids[i],sig)<0){saved=errno;continue;}
+    delivered++;
+  }
+  if(dbg)fprintf(stderr,"[DBG] guest_kill_group pgid=%d sig=%d candidates=%zu delivered=%d errno=%d\n",
+                 pgid,sig,n,delivered,delivered?saved:0);
+  if(delivered)return 0;
+  return fail(saved?saved:ESRCH);
 }
 int eom_guest_kill(pid_t pid,int sig){
   int dbg = getenv("ELFONMAC_DEBUG") != NULL;
-  if(pid<=0)return fail(EPERM); /* no host process-group or broadcast signals */
+  if(pid==-1)return fail(EPERM); /* broadcast (exclui init) nao suportado */
+  if(pid<=0)return guest_kill_group(pid==0?getpgrp():-pid,sig);
   if(pid==getpid())return kill(pid,sig);
   /* Guest watchdogs (for example BusyBox timeout) may signal another guest
    * process. The shared session registry excludes unrelated host processes. */
   if(guest_pid_allowed(pid)){
     int r=kill(pid,sig);
     if(dbg&&r<0)fprintf(stderr,"[DBG] guest_kill(%d,%d) self=%d via registry errno=%d\n",pid,sig,getpid(),errno);
+    return r;
+  }
+  /* Mesmo chroot: sessoes independentes compartilham um registro de
+   * processos, entao um convidado pode sinalizar irmaos iniciados por
+   * outra instancia. Raizes diferentes ficam isoladas porque o registro
+   * e por raiz (o token de inicio evita reuso de PID). */
+  if (eom_root_pid_visible(pid)) {
+    int r = kill(pid, sig);
+    if (dbg && r < 0)
+      fprintf(stderr, "[DBG] guest_kill(%d,%d) self=%d via root session errno=%d\n", pid, sig,
+              getpid(), errno);
     return r;
   }
   pthread_mutex_lock(&child_lock);

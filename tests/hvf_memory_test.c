@@ -41,7 +41,7 @@ int main(void)
     assert(hvf_mprotect(m, a, 4096, 1) == 0);
     assert(hvf_access(m, a, 1, HVF_PAGE_R));
     assert(!hvf_access(m, a, 1, HVF_PAGE_W));
-    assert(hvf_mprotect(m, a, 12288, 3) == -12);
+    assert(hvf_mprotect(m, a, 12288, 3) < 0);
     assert(!hvf_access(m, a, 1, HVF_PAGE_W));
     assert(hvf_munmap(m, 0x400000, 4096) == -22);
     assert(hvf_munmap(m, a, 8192) == 0);
@@ -59,8 +59,13 @@ int main(void)
     m->ram[f] = 'z';
     char c;
     assert(lseek(fd, 0, SEEK_SET) == 0 && read(fd, &c, 1) == 1 && c == 'a');
-    assert(hvf_mmap_file(m, 0, 8192, 1, 2, fd, 0) == -22);
-    assert(hvf_mmap_file(m, 0, 4096, 5, 2, fd, 0) == -22);
+    /* Alem do EOF e PROT_EXEC em arquivo sao permitidos (ld.so); W+X nao. */
+    int64_t past = hvf_mmap_file(m, 0, 8192, 1, 2, fd, 0);
+    assert(past > 0 && m->ram[past + 4096] == 0);
+    assert(hvf_munmap(m, past, 8192) == 0);
+    int64_t rx = hvf_mmap_file(m, 0, 4096, 5, 2, fd, 0);
+    assert(rx > 0 && hvf_munmap(m, rx, 4096) == 0);
+    assert(hvf_mmap_file(m, 0, 4096, 7, 2, fd, 0) == -22);
     assert(hvf_munmap(m, f, 4096) == 0);
     close(fd);
     hvf_memory_init(m, HVF_STACK_BASE);

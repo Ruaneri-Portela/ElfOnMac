@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 int main(void) {
   char temp[] = "/tmp/eom-paths-XXXXXX";
@@ -15,7 +17,7 @@ int main(void) {
   char *base = realpath(temp, NULL);
   assert(base);
   char root[EOM_PATH_CAP], src[EOM_PATH_CAP], nested[EOM_PATH_CAP];
-  char mount[EOM_PATH_CAP], link[EOM_PATH_CAP], out[EOM_PATH_CAP], spec[2*EOM_PATH_CAP+2];
+  char mount[EOM_PATH_CAP], link[EOM_PATH_CAP], out[EOM_PATH_CAP], spec[2 * EOM_PATH_CAP + 2];
   snprintf(root, sizeof(root), "%s/root", base);
   snprintf(src, sizeof(src), "%s/src", base);
   snprintf(nested, sizeof(nested), "%s/nested", base);
@@ -38,8 +40,7 @@ int main(void) {
   assert(!eom_path_map(root, NULL, -100, "/mnt2", 1, out, sizeof(out)) && strcmp(out, src));
   assert(!eom_path_reverse(root, NULL, nested, out, sizeof(out)) && !strcmp(out, "/mnt/deep"));
 #ifdef __APPLE__
-  assert(!eom_path_reverse(NULL, NULL, base, out, sizeof(out)) &&
-         !strcmp(out, temp));
+  assert(!eom_path_reverse(NULL, NULL, base, out, sizeof(out)) && !strcmp(out, temp));
 #endif
   char probe[EOM_PATH_CAP];
   snprintf(probe, sizeof(probe), "%s/probe", src);
@@ -49,14 +50,135 @@ int main(void) {
   fclose(fixture);
   snprintf(spec, sizeof(spec), "%s:/mnt/eom-paths-bind", src);
   assert(!eom_bind_add(spec));
-  assert(!eom_path_map(NULL, NULL, -100, "/mnt/eom-paths-bind/probe", 1,
-                       out, sizeof(out)));
+  assert(!eom_path_map(NULL, NULL, -100, "/mnt/eom-paths-bind/probe", 1, out, sizeof(out)));
   assert(!strcmp(out, probe));
+  char x11dir[EOM_PATH_CAP], x11socket[EOM_PATH_CAP];
+  snprintf(x11dir, sizeof(x11dir), "%s/x11", base);
+  assert(!mkdir(x11dir, 0700));
+  snprintf(x11socket, sizeof(x11socket), "%s/X11:0", x11dir);
+  int xfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  assert(xfd >= 0);
+  struct sockaddr_un xaddr = {0};
+  xaddr.sun_family = AF_UNIX;
+  assert(strlen(x11socket) < sizeof(xaddr.sun_path));
+  strcpy(xaddr.sun_path, x11socket);
+  assert(!bind(xfd, (struct sockaddr *)&xaddr, sizeof(xaddr)));
+  assert(!setenv("DISPLAY", x11socket, 1));
+  assert(!eom_x11_enable());
+  assert(!strcmp(eom_x11_socket(), "/dev/x11/X11:0"));
+  size_t x11_bind_count = eom_bind_count();
+  assert(!eom_x11_enable() && eom_bind_count() == x11_bind_count);
+  /* Masked in the VFS: the guest path resolves to the host socket and no
+   * mount is added. */
+  assert(!eom_path_map(NULL, NULL, -100, "/dev/x11/X11:0", 1, out, sizeof(out)));
+  assert(!strcmp(out, x11socket));
+  {
+    char listing[EOM_PATH_CAP];
+    assert(!eom_mask_dir_list("/dev/x11", listing, sizeof(listing)));
+    assert(strstr(listing, "X11:0\n"));
+  }
+  {
+    /* Xauthority lives inside the same /dev/x11 mount. */
+    char auth[EOM_PATH_CAP], authpath[EOM_PATH_CAP], buf[32] = {0};
+    snprintf(auth, sizeof(auth), "%s/auth", base);
+    FILE *af = fopen(auth, "w");
+    assert(af);
+    fputs("cookie\n", af);
+    fclose(af);
+    assert(!eom_x11_authority(auth));
+    assert(eom_bind_count() == x11_bind_count);
+    assert(!eom_path_map(NULL, NULL, -100, "/dev/x11/Xauthority", 1, authpath, sizeof(authpath)));
+    assert(!strcmp(authpath, auth));
+    int rf = open(authpath, O_RDONLY);
+    assert(rf >= 0 && read(rf, buf, sizeof(buf) - 1) == 7 && !strcmp(buf, "cookie\n"));
+    close(rf);
+    unlink(auth);
+  }
+  /* Without :N in the socket name, /dev/x11 gets an explicit display suffix
+   * in the same staged mount. */
+  char plaindir[EOM_PATH_CAP], plainsock[EOM_PATH_CAP];
+  snprintf(plaindir, sizeof(plaindir), "%s/plain", base);
+  assert(!mkdir(plaindir, 0700));
+  snprintf(plainsock, sizeof(plainsock), "%s/X0", plaindir);
+  int pfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  assert(pfd >= 0);
+  struct sockaddr_un paddr = {0};
+  paddr.sun_family = AF_UNIX;
+  assert(strlen(plainsock) < sizeof(paddr.sun_path));
+  strcpy(paddr.sun_path, plainsock);
+  assert(!bind(pfd, (struct sockaddr *)&paddr, sizeof(paddr)));
+  assert(!setenv("DISPLAY", plainsock, 1));
+  size_t plain_bind_count = eom_bind_count();
+  assert(!eom_x11_enable() && eom_bind_count() == plain_bind_count);
+  assert(!strcmp(eom_x11_socket(), "/dev/x11/X0:0"));
+  close(pfd);
+  unlink(plainsock);
+  rmdir(plaindir);
+  /* PulseAudio socket and cookie are masked under /dev/pulseaudio. */
+  {
+    char pulsedir[EOM_PATH_CAP], pulsesock[EOM_PATH_CAP], cookie[EOM_PATH_CAP];
+    snprintf(pulsedir, sizeof(pulsedir), "%s/pulse", base);
+    assert(!mkdir(pulsedir, 0700));
+    snprintf(pulsesock, sizeof(pulsesock), "%s/native", pulsedir);
+    int pfd2 = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(pfd2 >= 0);
+    struct sockaddr_un paddr2 = {0};
+    paddr2.sun_family = AF_UNIX;
+    assert(strlen(pulsesock) < sizeof(paddr2.sun_path));
+    strcpy(paddr2.sun_path, pulsesock);
+    assert(!bind(pfd2, (struct sockaddr *)&paddr2, sizeof(paddr2)));
+    char server[EOM_PATH_CAP + 8];
+    snprintf(server, sizeof(server), "unix:%s", pulsesock);
+    assert(!setenv("PULSE_SERVER", server, 1));
+    assert(!eom_pulseaudio_enable());
+    assert(!strcmp(eom_pulseaudio_socket(), "/dev/pulseaudio/native"));
+    assert(!eom_path_map(NULL, NULL, -100, "/dev/pulseaudio/native", 1, out, sizeof(out)));
+    assert(!strcmp(out, pulsesock));
+    snprintf(cookie, sizeof(cookie), "%s/cookie", pulsedir);
+    FILE *cf = fopen(cookie, "w");
+    assert(cf);
+    fputs("ck\n", cf);
+    fclose(cf);
+    assert(!eom_pulseaudio_forward_file("cookie", cookie));
+    assert(!eom_path_map(NULL, NULL, -100, "/dev/pulseaudio/cookie", 1, out, sizeof(out)));
+    assert(!strcmp(out, cookie));
+    {
+      char listing[EOM_PATH_CAP];
+      assert(!eom_mask_dir_list("/dev/pulseaudio", listing, sizeof(listing)));
+      assert(strstr(listing, "native\n") && strstr(listing, "cookie\n"));
+    }
+    close(pfd2);
+    unlink(pulsesock);
+    unlink(cookie);
+    rmdir(pulsedir);
+  }
+  close(xfd);
+  unlink(x11socket);
+  rmdir(x11dir);
   int fd = open(src, O_RDONLY);
   assert(fd >= 0);
   assert(!eom_path_map(root, NULL, fd, "..", 1, out, sizeof(out)) && !strcmp(out, root));
   close(fd);
   assert(eom_path_map(root, NULL, -100, "/mnt/child", 1, out, 2) == -1 && errno == ENAMETOOLONG);
+  /* --block is an explicit, narrow allow-list; malformed lists do not
+   * partially widen the policy. */
+  assert(!eom_block_allowed("sda"));
+  assert(!eom_block_add("sdb"));
+  assert(eom_block_allowed("sdb"));
+  assert(eom_block_allowed("sdb1"));
+  assert(eom_block_allowed("sdb15"));
+  assert(!eom_block_allowed("sdb16"));
+  assert(!eom_block_allowed("sdc"));
+  assert(eom_block_add("sdc,../../etc") == -1 && errno == EINVAL);
+  assert(!eom_block_allowed("sdc"));
+  assert(!eom_block_add("none"));
+  assert(!eom_block_allowed("sdb"));
+  assert(!eom_block_add("/dev/sda,sdc2"));
+  assert(eom_block_allowed("sda") && eom_block_allowed("sda1"));
+  assert(eom_block_allowed("sdc2") && !eom_block_allowed("sdb"));
+  assert(eom_block_add("sda0") == -1 && errno == EINVAL);
+  assert(eom_block_add("sda16") == -1 && errno == EINVAL);
+  assert(!eom_block_add("none"));
   /* --chroot-hard: parsing de modos e recusa sem root */
   assert(eom_hard_mode() == EOM_HARD_NONE);
   assert(!eom_hard_mode_set("one-shot") && eom_hard_mode() == EOM_HARD_ONESHOT);
@@ -72,8 +194,14 @@ int main(void) {
     assert(eom_hard_enter(root) == -1 && errno == EPERM);
     assert(!eom_hard_entered());
   }
-  unlink(probe); unlink(link); rmdir(mount); rmdir(root); rmdir(src);
-  rmdir(nested); rmdir(base); free(base);
+  unlink(probe);
+  unlink(link);
+  rmdir(mount);
+  rmdir(root);
+  rmdir(src);
+  rmdir(nested);
+  rmdir(base);
+  free(base);
   puts("guest path and bind regression tests passed");
   return 0;
 }

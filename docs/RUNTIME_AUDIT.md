@@ -1,5 +1,7 @@
 # Runtime compatibility audit — 2026-12-17
 
+**English** · [Português (BR)](RUNTIME_AUDIT.pt-BR.md) · [Documentation](README.md)
+
 Baseline: `b7e00f43ce7a2b3f4ce202fd4d46b4cbfc26ffa3`. This is a source review and targeted correction, not a full native validation.
 
 ## Changes

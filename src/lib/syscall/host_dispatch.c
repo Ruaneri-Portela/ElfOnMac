@@ -476,6 +476,8 @@ extern __thread int *g_clear_child_tid;
 extern __thread int g_guest_tid;
 extern void eom_unregister_guest_tid(int tid);
 void os_exit(int code) {
+  if (!g_in_guest_thread)
+    eom_tty_restore();
   if (g_in_guest_thread) {
     /* Thread exit (exit syscall, not exit_group): CLONE_CHILD_CLEARTID
      * semantics -- clear the tid word and wake any futex waiter (join). */

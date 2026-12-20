@@ -9,6 +9,32 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* Darwin's real kernel futex for process-local addresses: an atomic
+ * compare-and-wait without the user-space condvar queue. Mixed safely with
+ * the queue below because every waker signals both. */
+extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout_us);
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t flags);
+#define EOM_UL_COMPARE_AND_WAIT 1u
+#define EOM_ULF_WAKE_ALL 0x100u
+/* ulock returns 0, a positive errno or -1 with errno set depending on the
+ * libsyscall build; normalize all of them. */
+static int ulock_errno(int r) {
+  int e = r == -1 ? errno : r;
+  e = e < 0 ? -e : e;
+  /* Darwin errno numbers differ from the Linux ABI the guest expects. */
+  switch (e) {
+  case EAGAIN: return 11;
+  case ETIMEDOUT: return 110;
+  case EINTR: return 4;
+  case EFAULT: return 14;
+  case EINVAL: return 22;
+  case ENOMEM: return 12;
+  default: return e;
+  }
+}
+#endif
+
 typedef struct waiter {
   uint64_t magic_head;
   uint32_t *addr;
@@ -195,6 +221,21 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
   if (!mask)
     return -22;
   if (base == FUTEX_WAIT || base == FUTEX_WAIT_BITSET) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Full-mask untimed waits have plain wait semantics and map onto the
+     * kernel's ulock, which cannot lose a wakeup. Timed waits (the ulock
+     * timeout ABI is not stable here), bitset masks and the legacy escape
+     * hatch stay on the queue. Wakers signal both, so mixing is safe. */
+    if (mask == UINT32_MAX && !timeout && getenv("EOM_FUTEX_ULOCK") &&
+        !getenv("EOM_FUTEX_LEGACY")) {
+      if (atomic_load((_Atomic uint32_t *)uaddr) != val)
+        return -11; /* ulock's mismatch return is not EAGAIN */
+      int r = __ulock_wait(EOM_UL_COMPARE_AND_WAIT, uaddr, val, 0);
+      if (r == 0)
+        return 0;
+      return -ulock_errno(r);
+    }
+#endif
     clockid_t clock = CLOCK_MONOTONIC;
     struct timespec deadline, poll_deadline;
     int poll_ms = 0;
@@ -318,6 +359,24 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       wake_count = INT32_MAX;
     if (getenv("EOM_SKIP_FUTEX_WAKE"))
       return 0; /* diagnostic: wake without touching the queue */
+    int ulock_woken = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Any nonzero bitset mask matches a full-mask ulock waiter, so always
+     * signal the kernel waiters too. */
+    if (getenv("EOM_FUTEX_ULOCK") && !getenv("EOM_FUTEX_LEGACY")) {
+      if (wake_count >= INT32_MAX) {
+        if (__ulock_wake(EOM_UL_COMPARE_AND_WAIT, uaddr, EOM_ULF_WAKE_ALL) == 0)
+          ulock_woken = 1;
+      } else {
+        while (ulock_woken < wake_count &&
+               __ulock_wake(EOM_UL_COMPARE_AND_WAIT, uaddr, 0) == 0)
+          ulock_woken++;
+      }
+      wake_count -= ulock_woken;
+      if (wake_count <= 0)
+        return ulock_woken;
+    }
+#endif
     if (queue_depth) {
       /* Reentrant wake: only possible from the outer wait's cond_wait,
        * where the lock is free. If it is not free, skip the wake instead
@@ -326,14 +385,14 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         return 0;
       int n = wake_locked(uaddr, wake_count, mask);
       pthread_mutex_unlock(&queue_lock);
-      return n;
+      return n + ulock_woken;
     }
     pthread_mutex_lock(&queue_lock);
     queue_depth = 1;
     int n = wake_locked(uaddr, wake_count, mask);
     queue_depth = 0;
     pthread_mutex_unlock(&queue_lock);
-    return n;
+    return n + ulock_woken;
   }
   if (base == FUTEX_REQUEUE || base == FUTEX_CMP_REQUEUE) {
     uint32_t *dst = (uint32_t *)val2;
@@ -358,6 +417,13 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       }
     }
     pthread_mutex_unlock(&queue_lock);
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* ulock waiters cannot be requeued: wake them spuriously; condvar
+     * waits re-check their predicate and wait again. */
+    if (getenv("EOM_FUTEX_ULOCK") && !getenv("EOM_FUTEX_LEGACY") &&
+        __ulock_wake(EOM_UL_COMPARE_AND_WAIT, uaddr, EOM_ULF_WAKE_ALL) == 0)
+      n++;
+#endif
     return n;
   }
   return -38;

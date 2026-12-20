@@ -1,0 +1,291 @@
+/*
+ * src/lib/bind/egl_shim.c - EGL (libEGL.so.1) do ElfOnMac.
+ *
+ * O EGL e mapeado sobre o modulo OpenGL do host (contexto CGL + janela X11 do
+ * convidado): eglMakeCurrent/eglSwapBuffers reutilizam as operacoes GL do
+ * shim de libGL. Sem pbuffers, imagens ou configs reais: uma unica config
+ * artificial basta para SDL/mpv/Irrlicht pedirem uma janela.
+ */
+#include "common.h"
+
+typedef void *EGLDisplay;
+typedef void *EGLConfig;
+typedef void *EGLContext;
+typedef void *EGLSurface;
+typedef unsigned int EGLBoolean;
+typedef unsigned int EGLint;
+typedef unsigned int EGLenum;
+typedef int EGLNativeDisplayType;
+typedef unsigned long EGLNativeWindowType;
+typedef void *EGLImageKHR;
+
+#define EGL_SUCCESS 0x3000
+#define EGL_NOT_INITIALIZED 0x3001
+#define EGL_BAD_ATTRIBUTE 0x3004
+#define EGL_BAD_PARAMETER 0x300C
+#define EGL_NONE 0x3038
+#define EGL_VENDOR 0x3053
+#define EGL_VERSION 0x3054
+#define EGL_EXTENSIONS 0x3055
+#define EGL_CLIENT_APIS 0x308D
+#define EGL_OPENGL_ES_API 0x30A0
+#define EGL_OPENGL_API 0x30A2
+#define EGL_WIDTH 0x3057
+#define EGL_HEIGHT 0x3056
+#define EGL_RED_SIZE 0x3024
+#define EGL_GREEN_SIZE 0x3023
+#define EGL_BLUE_SIZE 0x3022
+#define EGL_ALPHA_SIZE 0x3021
+#define EGL_DEPTH_SIZE 0x3025
+#define EGL_SURFACE_TYPE 0x3033
+#define EGL_WINDOW_BIT 0x0004
+#define EGL_RENDERABLE_TYPE 0x3040
+#define EGL_OPENGL_ES2_BIT 0x0004
+#define EGL_OPENGL_BIT 0x0008
+#define EGL_CONFIG_ID 0x3028
+#define EGL_NATIVE_VISUAL_ID 0x302E
+#define EGL_BUFFER_SIZE 0x3020
+#define EGL_STENCIL_SIZE 0x3026
+#define EGL_SAMPLES 0x3031
+#define EGL_SAMPLE_BUFFERS 0x3032
+#define EGL_CONFIG_CAVEAT 0x3027
+#define EGL_LEVEL 0x3029
+#define EGL_MAX_PBUFFER_HEIGHT 0x302A
+#define EGL_MAX_PBUFFER_PIXMAP 0x302B
+#define EGL_MAX_PBUFFER_WIDTH 0x302C
+#define EGL_NATIVE_RENDERABLE 0x302D
+#define EGL_TRANSPARENT_TYPE 0x3034
+#define EGL_BIND_TO_TEXTURE_RGB 0x3039
+#define EGL_BIND_TO_TEXTURE_RGBA 0x303A
+#define EGL_MIN_SWAP_INTERVAL 0x303B
+#define EGL_MAX_SWAP_INTERVAL 0x303C
+#define EGL_CONFORMANT 0x3042
+#define EGL_PBUFFER_BIT 0x0001
+
+/* Must match include/opengl.h: EGL entry points use the core-profile path. */
+enum { EGL_MAKECURRENT = 253, EGL_SWAP = 254 };
+static s64 gl_call(u32 op, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+  return mod_sys6(0x1000 + op, (s64)a, (s64)b, (s64)c, (s64)d, (s64)e, (s64)f);
+}
+
+extern char *getenv(const char *);
+extern long write(int, const void *, unsigned long);
+static void trace(const char *fn, long a, long b) {
+  if (!getenv("EOM_EGL_TRACE"))
+    return;
+  char buf[96];
+  unsigned n = 0;
+  const char *p = "[EGL] ";
+  while (*p) buf[n++] = *p++;
+  while (*fn) buf[n++] = *fn++;
+  buf[n++] = ' ';
+  for (int k = 0; k < 2; k++) {
+    unsigned long long v = (unsigned long long)(k ? b : a);
+    char tmp[20];
+    int t = 0;
+    do { tmp[t++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
+    buf[n++] = '0'; buf[n++] = 'x';
+    while (t) buf[n++] = tmp[--t];
+    buf[n++] = ' ';
+  }
+  buf[n++] = '\n';
+  write(2, buf, n);
+}
+
+static EGLDisplay current_display;
+static EGLSurface current_draw, current_read;
+static EGLContext current_context;
+static EGLSurface window_surface;
+static unsigned surface_width = 320, surface_height = 240;
+
+/* libGL may not be loaded yet: weak so libEGL can load alone. */
+extern void *glXGetProcAddressARB(const char *name) __attribute__((weak));
+
+static int name_eq(const char *a, const char *b) {
+  while (*a && *a == *b) { a++; b++; }
+  return *a == *b;
+}
+EGLDisplay eglGetDisplay(EGLNativeDisplayType display) {
+  (void)display;
+  return (EGLDisplay)1;
+}
+EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native, const EGLint *attrib) {
+  (void)platform; (void)native; (void)attrib;
+  return (EGLDisplay)1;
+}
+EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void *native, const EGLint *attrib) {
+  return eglGetPlatformDisplay(platform, native, attrib);
+}
+EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor) {
+  trace("eglInitialize", (long)(dpy), (long)(0));
+  if (dpy != (EGLDisplay)1)
+    return 0;
+  if (major) *major = 1;
+  if (minor) *minor = 5;
+  return 1;
+}
+EGLBoolean eglTerminate(EGLDisplay dpy) { return dpy == (EGLDisplay)1; }
+const char *eglQueryString(EGLDisplay dpy, EGLint name) {
+  if (dpy != (EGLDisplay)1)
+    return 0;
+  switch (name) {
+  case EGL_VENDOR: return "ElfOnMac";
+  case EGL_VERSION: return "1.5 ElfOnMac";
+  case EGL_EXTENSIONS: return "EGL_KHR_create_context";
+  case EGL_CLIENT_APIS: return "OpenGL_ES OpenGL";
+  default: return "";
+  }
+}
+EGLBoolean eglBindAPI(EGLenum api) {
+  trace("eglBindAPI", (long)(api), (long)(0));
+  return api == EGL_OPENGL_ES_API || api == EGL_OPENGL_API;
+}
+EGLenum eglQueryAPI(void) { return EGL_OPENGL_ES_API; }
+EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrib, EGLConfig *configs,
+                           EGLint size, EGLint *num) {
+  trace("eglChooseConfig", (long)(dpy), (long)(num ? *num : -1));
+  (void)attrib;
+  if (dpy != (EGLDisplay)1)
+    return 0;
+  if (configs && size > 0)
+    configs[0] = (EGLConfig)1;
+  if (num)
+    *num = 1;
+  return 1;
+}
+EGLBoolean eglGetConfigs(EGLDisplay dpy, EGLConfig *configs, EGLint size, EGLint *num) {
+  return eglChooseConfig(dpy, 0, configs, size, num);
+}
+EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig cfg, EGLint attr, EGLint *value) {
+  trace("eglGetConfigAttrib", (long)(attr), (long)(value ? *value : -1));
+  if (dpy != (EGLDisplay)1 || cfg != (EGLConfig)1 || !value)
+    return 0;
+  switch (attr) {
+  case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE: case EGL_ALPHA_SIZE:
+    *value = 8; break;
+  case EGL_BUFFER_SIZE: *value = 32; break;
+  case EGL_DEPTH_SIZE: *value = 24; break;
+  case EGL_STENCIL_SIZE: *value = 8; break;
+  case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: *value = 0; break;
+  case EGL_SURFACE_TYPE: *value = EGL_WINDOW_BIT | EGL_PBUFFER_BIT; break;
+  case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT:
+    *value = EGL_OPENGL_ES2_BIT | EGL_OPENGL_BIT; break;
+  case EGL_CONFIG_ID: *value = 1; break;
+  case EGL_NATIVE_VISUAL_ID: *value = 0; break;
+  case EGL_CONFIG_CAVEAT: case EGL_TRANSPARENT_TYPE: *value = EGL_NONE; break;
+  case EGL_LEVEL: *value = 0; break;
+  case EGL_MAX_PBUFFER_WIDTH: case EGL_MAX_PBUFFER_HEIGHT: case EGL_MAX_PBUFFER_PIXMAP:
+    *value = 4096; break;
+  case EGL_NATIVE_RENDERABLE: *value = 1; break;
+  case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA: *value = 1; break;
+  case EGL_MIN_SWAP_INTERVAL: *value = 0; break;
+  case EGL_MAX_SWAP_INTERVAL: *value = 1; break;
+  default: *value = 0; break;
+  }
+  return 1;
+}
+EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativeWindowType win,
+                                  const EGLint *attrib) {
+  trace("eglCreateWindowSurface", (long)(win), (long)(0));
+  (void)attrib;
+  if (dpy != (EGLDisplay)1 || cfg != (EGLConfig)1)
+    return 0;
+  window_surface = (EGLSurface)win;
+  return window_surface;
+}
+EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig cfg, const EGLint *attrib) {
+  (void)attrib;
+  return dpy == (EGLDisplay)1 && cfg == (EGLConfig)1 ? (EGLSurface)1 : 0;
+}
+EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig cfg, EGLContext share,
+                            const EGLint *attrib) {
+  trace("eglCreateContext", (long)(dpy), (long)(attrib ? attrib[1] : -1));
+  (void)share; (void)attrib;
+  return dpy == (EGLDisplay)1 && cfg == (EGLConfig)1 ? (EGLContext)1 : 0;
+}
+EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
+  (void)dpy; (void)ctx;
+  return 1;
+}
+EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surf) {
+  (void)dpy;
+  if (surf == window_surface)
+    window_surface = 0;
+  return 1;
+}
+EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
+  trace("eglMakeCurrent", (long)(draw), (long)(ctx));
+  if (dpy != (EGLDisplay)1)
+    return 0;
+  current_display = dpy;
+  current_draw = draw;
+  current_read = read;
+  current_context = ctx;
+  if (ctx && draw)
+    gl_call(EGL_MAKECURRENT, (u64)draw, 0, 0, 0, 0, 0);
+  return 1;
+}
+EGLContext eglGetCurrentContext(void) { return current_context; }
+EGLSurface eglGetCurrentSurface(EGLint readdraw) {
+  return readdraw == 0x305A ? current_read : current_draw; /* EGL_READ */
+}
+EGLDisplay eglGetCurrentDisplay(void) { return current_display; }
+EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+  (void)dpy; (void)surf;
+  return gl_call(EGL_SWAP, 0, 0, 0, 0, 0, 0) != 0;
+}
+EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
+  (void)dpy; (void)interval;
+  return 1;
+}
+EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attr, EGLint *value) {
+  (void)dpy; (void)surf;
+  if (!value)
+    return 0;
+  if (attr == EGL_WIDTH)
+    *value = (EGLint)surface_width;
+  else if (attr == EGL_HEIGHT)
+    *value = (EGLint)surface_height;
+  else
+    *value = 0;
+  return 1;
+}
+EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surf, EGLint attr, EGLint value) {
+  (void)dpy; (void)surf; (void)attr; (void)value;
+  return 1;
+}
+EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attr, EGLint *value) {
+  (void)dpy; (void)ctx; (void)attr;
+  if (value) *value = 0;
+  return 1;
+}
+void *eglGetProcAddress(const char *name) {
+  if (!name)
+    return 0;
+  /* EGL's own entry points are answered locally. */
+  if (name[0] == 'e' && name[1] == 'g' && name[2] == 'l')
+    return name_eq(name, "eglGetProcAddress") ? (void *)eglGetProcAddress : 0;
+  return glXGetProcAddressARB ? glXGetProcAddressARB(name) : 0;
+}
+EGLint eglGetError(void) { return EGL_SUCCESS; }
+EGLBoolean eglReleaseThread(void) { return 1; }
+EGLBoolean eglWaitClient(void) { return 1; }
+EGLBoolean eglWaitGL(void) { return 1; }
+EGLBoolean eglWaitNative(EGLint engine) { (void)engine; return 1; }
+EGLBoolean eglBindTexImage(EGLDisplay dpy, EGLSurface surf, EGLint buffer) {
+  (void)dpy; (void)surf; (void)buffer;
+  return 0;
+}
+EGLBoolean eglReleaseTexImage(EGLDisplay dpy, EGLSurface surf, EGLint buffer) {
+  (void)dpy; (void)surf; (void)buffer;
+  return 0;
+}
+EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
+                              void *buffer, const EGLint *attrib) {
+  (void)dpy; (void)ctx; (void)target; (void)buffer; (void)attrib;
+  return 0;
+}
+EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
+  (void)dpy; (void)image;
+  return 0;
+}

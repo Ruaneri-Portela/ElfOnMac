@@ -7,11 +7,16 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | Topic | Reference |
 | --- | --- |
 | Installation, launch options, environment and limits | [Usage](USAGE.md) |
+| Display and audio forwarding (X11, PulseAudio) | [X11 and PulseAudio](X11_PULSEAUDIO.md) |
 | Loader, JIT, ABI adapters and subsystem boundaries | [Architecture](ARCHITECTURE.md) |
 | ELF loading, initial stack and syscall ABI | [Process startup](PROCESS_STARTUP.md) |
+| Syscall families and documented subsets | [Syscall coverage](SYSCALL_COVERAGE.md) |
 | Current support, historical results and roadmap | [Compatibility](COMPATIBILITY.md) |
+| OpenCL binding status and limits | [OpenCL](OPENCL.md) |
+| Runtime audit notes and follow-ups | [Runtime audit](RUNTIME_AUDIT.md) |
 | Portable unit tests and macOS integration | [Testing](TESTING.md) |
 | Dynamic linking and libc bridge | [ELF internals](../src/lib/core/elf/README.md) |
+| Source layout and subsystem ownership | [Source architecture](../src/README.md) |
 | Contribution rules | [Contributing](../CONTRIBUTING.md) |
 
 English is the canonical documentation language. Update the corresponding `.pt-BR.md` page in the same change. The old architecture, startup and ARM64 README paths remain as link-preserving redirects. The old [Portuguese SVG](arquitetura.svg) is a historical Intel-only diagram, not a current implementation reference.

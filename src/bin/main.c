@@ -1,4 +1,5 @@
 #include "elfonmac.h"
+#include "linuxfs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,8 @@ int main(int argc, const char **argv)
             filt[n++] = argv[i++];
         }
     }
+    if (guest_start >= 0)
+        eom_title_reexec(filt[guest_start], argc, argv);
     if (!strcmp(eng, "native")) {
         int rc = eom_main(n, filt);
         free(filt);
@@ -68,14 +71,22 @@ int main(int argc, const char **argv)
             if (!strcmp(a, "--root") || !strcmp(a, "--chroot")) root = filt[++i];
             else if (!strncmp(a, "--root=", 7)) root = a + 7;
             else if (!strncmp(a, "--chroot=", 9)) root = a + 9;
+            else if (!strcmp(a, "--net")) {
+                if (i + 1 >= end) { fprintf(stderr, "hvf: missing --net value\n"); free(filt); return 2; }
+                if (lfs_net_config(filt[++i])) { free(filt); return 2; }
+            }
+            else if (!strncmp(a, "--net=", 6)) {
+                if (lfs_net_config(a + 6)) { free(filt); return 2; }
+            }
             else {
                 fprintf(stderr, "hvf: unsupported loader option %s\n", a);
                 free(filt); return 2;
             }
-            if (hvf_set_root(root) < 0) { free(filt); return 1; }
+            if (root && hvf_set_root(root) < 0) { free(filt); return 1; }
         }
         int rc = guest_start < 0 ? eom_hvf_run(0, NULL) :
-                 eom_hvf_run(n - guest_start, filt + guest_start);
+                 (eom_set_process_title(n, filt, filt[guest_start]),
+                  eom_hvf_run(n - guest_start, filt + guest_start));
         free(filt);
         return rc;
     }

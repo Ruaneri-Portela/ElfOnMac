@@ -9,7 +9,7 @@ An experimental, same-architecture Linux ELF64 userland launcher for macOS. ElfO
 | macOS host | Linux guest | Status |
 | --- | --- | --- |
 | Apple Silicon (arm64) | AArch64 ELF64 | Active development; static and selected dynamic guests historically demonstrated |
-| Intel (x86-64) | x86-64 ELF64 | Active development; static guests and selected graphics shims historically demonstrated; threads opt-in |
+| Intel (x86-64) | x86-64 ELF64 | Active development; static guests and selected graphics shims historically demonstrated; threads experimental |
 
 Cross-architecture and 32-bit guests are unsupported. See the [compatibility matrix](docs/COMPATIBILITY.md) for implemented subsets, validation and remaining gaps.
 
@@ -73,6 +73,7 @@ A missing Linux interpreter or libc can trigger the built-in libc fallback. Use 
 | `src/lib/net/` | Networking and netlink |
 | `src/lib/sys/` | Memory, resource limits and Mach/Darwin services |
 | `src/lib/proc/` | Processes, credentials, threads and futex |
+| `src/lib/engine/` | Native JIT engines (ARM64, x86-64) and the experimental HVF backend |
 | `include/` | Shared interfaces |
 | `cmake/`, `scripts/` | Launcher build, bundling and supervision |
 | `tests/`, `assets/` | Regression tests, guest fixtures and historical sweep outputs |
@@ -87,6 +88,7 @@ A missing Linux interpreter or libc can trigger the built-in libc fallback. Use 
 | ELF entry and ABI | [Process startup](docs/PROCESS_STARTUP.md) | [Inicialização](docs/PROCESS_STARTUP.pt-BR.md) |
 | Support and limitations | [Compatibility](docs/COMPATIBILITY.md) | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) |
 | Host and native guest tests | [Testing](docs/TESTING.md) | [Testes](docs/TESTING.pt-BR.md) |
+| Display and audio forwarding | [X11 and PulseAudio](docs/X11_PULSEAUDIO.md) | [X11 e PulseAudio](docs/X11_PULSEAUDIO.pt-BR.md) |
 | Linker implementation | [ELF loader](src/lib/core/elf/README.md) | [Loader ELF](src/lib/core/elf/README.pt-BR.md) |
 | Development and contribution | [Contributing](CONTRIBUTING.md) | [Contribuição](CONTRIBUTING.pt-BR.md) |
 

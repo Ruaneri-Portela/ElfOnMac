@@ -1,5 +1,8 @@
 #include "elf.h"
 #include "elfonmac.h"
+#include "opencl_bridge.h"
+#include "openal_bridge.h"
+#include "vulkan_bridge.h"
 #include "src/lib/bind/libc/libc_stub.h"
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
@@ -49,8 +52,8 @@ void *eom_jit_stack_top(void) {
   void *top = pthread_getspecific(eom_jit_key);
   if (top)
     return top;
-  void *base = mmap(NULL, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON, -1, 0);
+  void *base =
+      mmap(NULL, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (base == MAP_FAILED)
     abort();
   top = (char *)base + EOM_JIT_SLICE_SIZE;
@@ -91,16 +94,21 @@ static int64_t img_bias;
 
 int64_t guest_bias(void) { return img_bias; }
 void arch_image_range(uint64_t *lo, uint64_t *hi) {
-  if (lo) *lo = img_vmin;
-  if (hi) *hi = img_vmax;
+  if (lo)
+    *lo = img_vmin;
+  if (hi)
+    *hi = img_vmax;
 }
 uint64_t guest_to_host(uint64_t a) {
-  if (!img_bias) return a;
+  if (!img_bias)
+    return a;
   uint64_t lo = img_vmin + (uint64_t)img_bias;
   uint64_t hi = img_vmax + (uint64_t)img_bias + 0x10000;
-  if (a >= lo && a < hi) return a;
+  if (a >= lo && a < hi)
+    return a;
   uint64_t b = a + (uint64_t)img_bias;
-  if (b >= lo && b < hi) return b;
+  if (b >= lo && b < hi)
+    return b;
   return a;
 }
 
@@ -112,12 +120,15 @@ extern size_t jit_region_external_size;
 #define JIT_REGION_SIZE (16ULL * 1024 * 1024)
 #define EOM_JIT_MAX_BYTES (64ULL * 1024 * 1024)
 static size_t jit_total_bytes;
-static struct { uintptr_t start; size_t left; } arena_pool[2];
+static struct {
+  uintptr_t start;
+  size_t left;
+} arena_pool[2];
 static unsigned pool_count;
 void arch_reserve_pool(uintptr_t start, size_t bytes) {
-  if (pool_count < 2) arena_pool[pool_count++] = (typeof(arena_pool[0])){start,bytes};
+  if (pool_count < 2)
+    arena_pool[pool_count++] = (typeof(arena_pool[0])){start, bytes};
 }
-
 
 /* The loader's own arena is a PROT_NONE reservation we own; once the free
  * address space around a site is exhausted, near JIT pools are carved from
@@ -162,11 +173,11 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
   }
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
   for (unsigned i = 0; i < pool_count; i++) {
-    if (arena_pool[i].left < size) continue;
+    if (arena_pool[i].left < size)
+      continue;
     uintptr_t p = arena_pool[i].start + arena_pool[i].left - size;
     uintptr_t dist = p > anchor ? p - anchor : anchor - p;
-    if (dist < 0x7800000 &&
-        !mprotect((void *)p, size, PROT_READ | PROT_WRITE) &&
+    if (dist < 0x7800000 && !mprotect((void *)p, size, PROT_READ | PROT_WRITE) &&
         !mprotect((void *)p, page, PROT_READ | PROT_EXEC)) {
       arena_pool[i].left -= size;
       jit_total_bytes += size;
@@ -185,15 +196,14 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
   for (int pass = 0; pass < 2; pass++) {
     uintptr_t step = pass ? (uintptr_t)0x40000 : (uintptr_t)JIT_REGION_SIZE;
     for (uintptr_t delta = step; delta < 0x7800000; delta += step) {
-      if (pass && !(delta % JIT_REGION_SIZE)) continue; /* ja tentado */
+      if (pass && !(delta % JIT_REGION_SIZE))
+        continue; /* ja tentado */
       for (int dir = 0; dir < 2; dir++) {
-        if ((!dir && origin > UINTPTR_MAX - delta) ||
-            (dir && origin < delta))
+        if ((!dir && origin > UINTPTR_MAX - delta) || (dir && origin < delta))
           continue;
         uintptr_t hint = dir ? origin - delta : origin + delta;
         if (!pass) {
-          void *p = mmap((void *)hint, size,
-                         PROT_READ | PROT_WRITE | PROT_EXEC,
+          void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                          MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
           if (p != MAP_FAILED) {
             uintptr_t addr = (uintptr_t)p;
@@ -210,8 +220,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
           }
         }
         mach_vm_address_t addr = hint;
-        if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) !=
-            KERN_SUCCESS) {
+        if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) != KERN_SUCCESS) {
           mv_fail++;
           continue;
         }
@@ -225,8 +234,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
           *plain = 1;
           jit_total_bytes += size;
           if (getenv("ELFONMAC_DEBUG"))
-            fprintf(stderr, "[NEAR] mach %p size=%zu\n", (void *)(uintptr_t)addr,
-                    size);
+            fprintf(stderr, "[NEAR] mach %p size=%zu\n", (void *)(uintptr_t)addr, size);
           return (void *)(uintptr_t)addr;
         }
         mprot_fail++;
@@ -234,27 +242,60 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       }
     }
   }
+  /* Fixed-stride probes miss gaps that are smaller than the stride or
+   * start between probes. Walk the VM regions to find those gaps. */
+  const uintptr_t reach = 0x7800000;
+  mach_vm_address_t cursor = origin > reach ? origin - reach + page : page;
+  mach_vm_address_t limit = origin + reach;
+  while (cursor < limit && size <= limit - cursor) {
+    mach_vm_address_t next = cursor;
+    mach_vm_size_t span = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &next, &span, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &count, &object);
+    if (object != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), object);
+    if (kr == KERN_INVALID_ADDRESS ||
+        (kr == KERN_SUCCESS && next > cursor && size <= next - cursor)) {
+      mach_vm_address_t addr = cursor;
+      if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+        if (mprotect((void *)(uintptr_t)addr, page, PROT_READ | PROT_EXEC) == 0) {
+          *plain = 1;
+          jit_total_bytes += size;
+          return (void *)(uintptr_t)addr;
+        }
+        mach_vm_deallocate(mach_task_self(), addr, size);
+      }
+    }
+    if (kr != KERN_SUCCESS || next + span <= cursor)
+      break;
+    cursor = next + span;
+  }
   void *carved = carve_from_arena(anchor, size, plain);
   if (dbg)
     fprintf(stderr,
             "[NEAR] anchor=%#lx size=%zu mm_far=%d mv_fail=%d mv_far=%d "
             "mprot_fail=%d arena=%p+%zu carved=%p\n",
-            (unsigned long)anchor, size, mm_far, mv_fail, mv_far,
-            mprot_fail, (void *)g_arena_base, g_arena_size, carved);
+            (unsigned long)anchor, size, mm_far, mv_fail, mv_far, mprot_fail, (void *)g_arena_base,
+            g_arena_size, carved);
   return carved;
 }
 
 static void init_jit_region(size_t size) {
-  if (jit_region) return;
+  if (jit_region)
+    return;
   if (jit_region_external && jit_region_external_size >= size) {
     jit_region = jit_region_external;
     jit_region_size = jit_region_external_size;
     jit_region_plain = jit_region_external_plain;
     jit_total_bytes += jit_region_size;
   } else {
-    if (size < JIT_REGION_SIZE) size = JIT_REGION_SIZE;
-    jit_region = allocate_near_jit((uintptr_t)(img_vmin + (uint64_t)img_bias),
-                                   size, &jit_region_plain);
+    if (size < JIT_REGION_SIZE)
+      size = JIT_REGION_SIZE;
+    jit_region =
+        allocate_near_jit((uintptr_t)(img_vmin + (uint64_t)img_bias), size, &jit_region_plain);
     if (!jit_region) {
       fprintf(stderr, "[-] cannot allocate ARM64 JIT in branch range\n");
       abort();
@@ -262,8 +303,8 @@ static void init_jit_region(size_t size) {
     jit_region_size = size;
   }
   jit_region_used = 0;
-  EOM_LOG("[+] JIT region @ %p (%zu KB, %s)\n", jit_region,
-           jit_region_size >> 10, jit_region_plain ? "RW/RX" : "MAP_JIT");
+  EOM_LOG("[+] JIT region @ %p (%zu KB, %s)\n", jit_region, jit_region_size >> 10,
+          jit_region_plain ? "RW/RX" : "MAP_JIT");
 }
 
 // ============================================================
@@ -291,8 +332,7 @@ static int encode_branch(uintptr_t from, uintptr_t to, uint32_t *instruction) {
   int64_t delta = (int64_t)to - (int64_t)from;
   if ((delta & 3) || delta < -(1LL << 27) || delta >= (1LL << 27))
     return -1;
-  *instruction = 0x14000000u |
-                 ((uint32_t)(delta / 4) & 0x03ffffffu); /* B imm26 */
+  *instruction = 0x14000000u | ((uint32_t)(delta / 4) & 0x03ffffffu); /* B imm26 */
   return 0;
 }
 
@@ -322,21 +362,18 @@ static int jit_write_callback(void *context) {
     return -1;
   if (code->length > jit_region_size - code->offset) {
     if (getenv("EOM_JITDBG"))
-      fprintf(stderr, "[JITDBG] region overflow len=%#zx off=%#zx size=%#zx\n",
-              code->length, code->offset, jit_region_size);
+      fprintf(stderr, "[JITDBG] region overflow len=%#zx off=%#zx size=%#zx\n", code->length,
+              code->offset, jit_region_size);
     return -1;
   }
 
   uint8_t *dst = (uint8_t *)jit_region + code->offset;
   uint32_t return_branch = 0;
-  if (code->patch_offset_retaddr &&
-      encode_branch((uintptr_t)(dst + code->patch_offset_retaddr),
-                    code->patch_retaddr, &return_branch)) {
+  if (code->patch_offset_retaddr && encode_branch((uintptr_t)(dst + code->patch_offset_retaddr),
+                                                  code->patch_retaddr, &return_branch)) {
     if (getenv("EOM_JITDBG"))
-      fprintf(stderr,
-              "[JITDBG] branch out of range from=%p to=%p delta=%lld\n",
-              (void *)(dst + code->patch_offset_retaddr),
-              (void *)code->patch_retaddr,
+      fprintf(stderr, "[JITDBG] branch out of range from=%p to=%p delta=%lld\n",
+              (void *)(dst + code->patch_offset_retaddr), (void *)code->patch_retaddr,
               (long long)((int64_t)code->patch_retaddr -
                           (int64_t)(uintptr_t)(dst + code->patch_offset_retaddr)));
     return -1;
@@ -347,36 +384,30 @@ static int jit_write_callback(void *context) {
   if (jit_region_plain) {
     if (mprotect((void *)begin, end - begin, PROT_READ | PROT_WRITE)) {
       if (getenv("EOM_JITDBG"))
-        fprintf(stderr, "[JITDBG] mprotect RW failed @%p errno=%d\n",
-                (void *)begin, errno);
+        fprintf(stderr, "[JITDBG] mprotect RW failed @%p errno=%d\n", (void *)begin, errno);
       return -1;
     }
   } else if (pthread_jit_write_protect_supported_np()) {
     pthread_jit_write_protect_np(0);
   }
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[JIT] slot off=%#zx len=%#zx @%p handler=%p ret=%p\n",
-            code->offset, code->length, dst, (void *)code->patch_handler,
-            (void *)code->patch_retaddr);
+    fprintf(stderr, "[JIT] slot off=%#zx len=%#zx @%p handler=%p ret=%p\n", code->offset,
+            code->length, dst, (void *)code->patch_handler, (void *)code->patch_retaddr);
 
   // Copia código para o slot JIT
   memcpy(dst, code->instructions, code->length);
 
   // patch x16 = eom_jit_stack_top / eom_guest_tp_fallback
   if (code->patch_offset_jit_top_fn)
-    patch_load_imm64(dst + code->patch_offset_jit_top_fn, 16,
-                     code->patch_jit_top_fn);
+    patch_load_imm64(dst + code->patch_offset_jit_top_fn, 16, code->patch_jit_top_fn);
   if (code->patch_offset_fallback_fn)
-    patch_load_imm64(dst + code->patch_offset_fallback_fn, 16,
-                     code->patch_fallback_fn);
+    patch_load_imm64(dst + code->patch_offset_fallback_fn, 16, code->patch_fallback_fn);
   if (code->patch_offset_retaddr_arg)
-    patch_load_imm64(dst + code->patch_offset_retaddr_arg, 6,
-                     code->patch_retaddr_arg);
+    patch_load_imm64(dst + code->patch_offset_retaddr_arg, 6, code->patch_retaddr_arg);
 
   // patch x27 = handler
   if (code->patch_offset_handler)
-    patch_load_imm64(dst + code->patch_offset_handler, 16,
-                     code->patch_handler);
+    patch_load_imm64(dst + code->patch_offset_handler, 16, code->patch_handler);
   // Return with a direct branch so restoring x16 does not consume a scratch reg.
   if (code->patch_offset_retaddr) {
     uint32_t *ret = (uint32_t *)(dst + code->patch_offset_retaddr);
@@ -384,7 +415,6 @@ static int jit_write_callback(void *context) {
     for (unsigned i = 1; i < 5; i++)
       ret[i] = 0xd503201f; /* NOP */
   }
-
 
   if (jit_region_plain) {
     if (mprotect((void *)begin, end - begin, PROT_READ | PROT_EXEC))
@@ -409,8 +439,7 @@ static int jit_relay_write_callback(void *context) {
   memcpy(write->destination, &ldr_x16, sizeof(ldr_x16));
   memcpy(write->destination + 4, &br_x16, sizeof(br_x16));
   memcpy(write->destination + 8, &write->target, sizeof(write->target));
-  __builtin___clear_cache((char *)write->destination,
-                          (char *)write->destination + 16);
+  __builtin___clear_cache((char *)write->destination, (char *)write->destination + 16);
   return 0;
 }
 
@@ -428,14 +457,12 @@ static size_t alloc_jit_slot(size_t length) {
 }
 
 // Adiciona callback à allowlist Hardened Runtime
-PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(jit_write_callback,
-                                     jit_relay_write_callback);
+PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(jit_write_callback, jit_relay_write_callback);
 
 // ============================================================
 //  CLONE TRAMPOLINE TEMPORÁRIO
 // ============================================================
-static void *clone_trampoline(const uint8_t *start, const uint8_t *end,
-                              size_t *size) {
+static void *clone_trampoline(const uint8_t *start, const uint8_t *end, size_t *size) {
   *size = (size_t)(end - start);
   void *tmp = malloc(*size);
   memcpy(tmp, start, *size);
@@ -445,11 +472,10 @@ static void *clone_trampoline(const uint8_t *start, const uint8_t *end,
 // ============================================================
 //  BUILD TRAMPOLINES (JIT-SAFE)
 // ============================================================
-static void *build_defined_trampoline(void *handler, void *return_addr,
-                                      void *stack) {
+static void *build_defined_trampoline(void *handler, void *return_addr, void *stack) {
   size_t tramp_size;
-  uint8_t *tr = clone_trampoline(trampoline_defined_syscall,
-                                 trampoline_defined_syscall_end, &tramp_size);
+  uint8_t *tr =
+      clone_trampoline(trampoline_defined_syscall, trampoline_defined_syscall_end, &tramp_size);
 
   struct jit_code code = {
       .instructions = tr,
@@ -461,17 +487,16 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
       .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
       .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
       .patch_offset_retaddr_arg =
-          trampoline_defined_syscall_patch_retaddr_arg -
-          trampoline_defined_syscall,
+          trampoline_defined_syscall_patch_retaddr_arg - trampoline_defined_syscall,
       .patch_offset_jit_top_fn =
           trampoline_defined_syscall_patch_jit_top_fn - trampoline_defined_syscall,
-      .patch_offset_fallback_fn = trampoline_defined_syscall_patch_fallback_fn -
-                                  trampoline_defined_syscall,
-      .patch_offset_handler = trampoline_defined_syscall_patch_point_handler -
-                              trampoline_defined_syscall,
-      .patch_offset_retaddr = trampoline_defined_syscall_patch_point_retaddr -
-                              trampoline_defined_syscall,
-      };
+      .patch_offset_fallback_fn =
+          trampoline_defined_syscall_patch_fallback_fn - trampoline_defined_syscall,
+      .patch_offset_handler =
+          trampoline_defined_syscall_patch_point_handler - trampoline_defined_syscall,
+      .patch_offset_retaddr =
+          trampoline_defined_syscall_patch_point_retaddr - trampoline_defined_syscall,
+  };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   if (jit_write_callback(&code)) {
@@ -485,8 +510,8 @@ static void *build_defined_trampoline(void *handler, void *return_addr,
 
 static void *build_undefined_trampoline(void *return_addr, void *stack) {
   size_t tramp_size;
-  uint8_t *tr = clone_trampoline(trampoline_undefined_syscall,
-                                 trampoline_undefined_syscall_end, &tramp_size);
+  uint8_t *tr =
+      clone_trampoline(trampoline_undefined_syscall, trampoline_undefined_syscall_end, &tramp_size);
 
   struct jit_code code = {
       .instructions = tr,
@@ -497,17 +522,17 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .patch_retaddr_arg = (uintptr_t)return_addr,
       .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
       .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
-      .patch_offset_retaddr_arg = trampoline_undefined_syscall_patch_retaddr_arg -
-                                  trampoline_undefined_syscall,
-      .patch_offset_jit_top_fn = trampoline_undefined_syscall_patch_jit_top_fn -
-                                 trampoline_undefined_syscall,
-      .patch_offset_fallback_fn = trampoline_undefined_syscall_patch_fallback_fn -
-                                  trampoline_undefined_syscall,
-      .patch_offset_handler = trampoline_undefined_syscall_patch_function -
-                              trampoline_undefined_syscall,
-      .patch_offset_retaddr = trampoline_undefined_syscall_patch_point -
-                              trampoline_undefined_syscall,
-      };
+      .patch_offset_retaddr_arg =
+          trampoline_undefined_syscall_patch_retaddr_arg - trampoline_undefined_syscall,
+      .patch_offset_jit_top_fn =
+          trampoline_undefined_syscall_patch_jit_top_fn - trampoline_undefined_syscall,
+      .patch_offset_fallback_fn =
+          trampoline_undefined_syscall_patch_fallback_fn - trampoline_undefined_syscall,
+      .patch_offset_handler =
+          trampoline_undefined_syscall_patch_function - trampoline_undefined_syscall,
+      .patch_offset_retaddr =
+          trampoline_undefined_syscall_patch_point - trampoline_undefined_syscall,
+  };
 
   /* mapeamento RW comum: escrita direta (sem JIT callback do macOS) */
   if (jit_write_callback(&code)) {
@@ -596,25 +621,56 @@ static void patch_to_b(void *from, void *to) {
     dst = alloc_relay(from, to);
   delta = (int64_t)(uintptr_t)dst - (int64_t)pc;
   if (delta > 0x7ffffff || delta < -0x8000000) {
-    fprintf(stderr, "[-] branch out of range: %p -> %p (delta=%lld)\n",
-            from, dst, (long long)delta);
+    fprintf(stderr, "[-] branch out of range: %p -> %p (delta=%lld)\n", from, dst,
+            (long long)delta);
     abort();
   }
   int32_t imm26 = (int32_t)((delta >> 2) & 0x03FFFFFF);
   uint32_t b = 0x14000000 | imm26;
+  int jit_write = pthread_jit_write_protect_supported_np();
+  if (jit_write)
+    pthread_jit_write_protect_np(0);
   memcpy(from, &b, 4);
   __builtin___clear_cache((char *)from, (char *)from + 4);
+  if (jit_write)
+    pthread_jit_write_protect_np(1);
 }
 
 // ============================================================
 //  SYS CALL TABLE
 // ============================================================
 int g_runtime_syscalls = 0;
+extern int64_t elf_x11_call(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+extern int64_t elf_gl_regcall(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+/* The GL shim encodes the operation in the syscall number, but the
+ * trampoline only passes x0-x5 to the returned function. Keep the pending
+ * operation per thread between the lookup and the call. */
+static __thread uint32_t g_gl_op;
+static int64_t arm64_gl_call(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                             uint64_t a5) {
+  return elf_gl_regcall(g_gl_op, a0, a1, a2, a3, a4, a5);
+}
 
 void *get_syscall_function(int nr) {
   g_eom_syscalls++;
+  if (nr >= 0x1001 && nr <= 0x1100) {
+    g_gl_op = (uint32_t)(nr - 0x1000);
+    return (void *)arm64_gl_call;
+  }
+  if (nr == 0x2000)
+    return (void *)elf_x11_call;
+  if (nr == EOM_OPENAL_SYSCALL)
+    return (void *)eom_openal_syscall;
+  if (nr == EOM_OPENCL_SYSCALL) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[OPENCL-SYSCALL] nr=%d\n", nr);
+    return (void *)eom_opencl_syscall;
+  }
+  if (nr == EOM_VULKAN_SYSCALL)
+    return (void *)eom_vulkan_syscall;
   eom_libc_fn libc = eom_libc_hook(nr);
-  if (libc) return (void *)libc;
+  if (libc)
+    return (void *)libc;
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] dispatch pid=%d nr=%d\n", getpid(), nr);
   if (getenv("ELFONMAC_DEBUG")) {
@@ -622,354 +678,679 @@ void *get_syscall_function(int nr) {
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
     void *fr = eom_cur_frame();
     uint64_t cs = fr ? (uint64_t)*(void **)((char *)fr + 496) - 4 : 0;
-    fprintf(stderr, "[DBG] syscall %d pid=%d tp=%#llx @ %p gv=0x%llx\n", nr,
-            getpid(),
-            (unsigned long long)tp, (void *)cs,
-            (unsigned long long)(cs - (uint64_t)guest_bias()));
+    fprintf(stderr, "[DBG] syscall %d pid=%d tp=%#llx @ %p gv=0x%llx\n", nr, getpid(),
+            (unsigned long long)tp, (void *)cs, (unsigned long long)(cs - (uint64_t)guest_bias()));
   }
   switch (nr) {
   /* I/O */
-  case 63: return hook_read_g;
-  case 64: return hook_write_g;
-  case 67: return hook_pread64;
-  case 68: return hook_pwrite64;
-  case 65: return hook_readv;
-  case 66: return hook_writev;
-  case 69: return hook_preadv;
-  case 70: return hook_pwritev;
-  case 56: return hook_openat;
-  case 57: return hook_close_fd;
-  case 61: return hook_getdents64;
-  case 62: return hook_lseek;
-  case 25: return hook_fcntl_cmd;
-  case 29: return hook_ioctl;
-  case 17: return hook_getcwd;
-  case 48: return hook_faccessat;
-  case 49: return hook_chdir;
-  case 50: return hook_fchdir;
-  case 51: return hook_chroot;
-  case 34: return hook_mkdirat;
-  case 35: return hook_unlinkat;
-  case 36: return hook_symlinkat;
-  case 37: return hook_linkat;
-  case 38: return hook_renameat;
-  case 52: return hook_fchmod;
-  case 53: return hook_fchmodat;
-  case 54: return hook_fchownat;
-  case 55: return hook_fchown;
-  case 43: return hook_statfs;
-  case 44: return hook_fstatfs;
-  case 78: return hook_readlinkat;
-  case 79: return hook_newfstatat;
-  case 80: return hook_fstat;
-  case 82: return hook_fsync;
-  case 83: return hook_fdatasync;
-  case 88: return hook_utimensat;
-  case 166: return hook_umask;
-  case 216: return hook_mremap;
+  case 63:
+    return hook_read_g;
+  case 64:
+    return hook_write_g;
+  case 67:
+    return hook_pread64;
+  case 68:
+    return hook_pwrite64;
+  case 65:
+    return hook_readv;
+  case 66:
+    return hook_writev;
+  case 69:
+    return hook_preadv;
+  case 70:
+    return hook_pwritev;
+  case 56:
+    return hook_openat;
+  case 57:
+    return hook_close_fd;
+  case 61:
+    return hook_getdents64;
+  case 62:
+    return hook_lseek;
+  case 25:
+    return hook_fcntl_cmd;
+  case 29:
+    return hook_ioctl;
+  case 17:
+    return hook_getcwd;
+  case 48:
+    return hook_faccessat;
+  case 49:
+    return hook_chdir;
+  case 50:
+    return hook_fchdir;
+  case 51:
+    return hook_chroot;
+  case 34:
+    return hook_mkdirat;
+  case 35:
+    return hook_unlinkat;
+  case 36:
+    return hook_symlinkat;
+  case 37:
+    return hook_linkat;
+  case 38:
+    return hook_renameat;
+  case 52:
+    return hook_fchmod;
+  case 53:
+    return hook_fchmodat;
+  case 54:
+    return hook_fchownat;
+  case 55:
+    return hook_fchown;
+  case 43:
+    return hook_statfs;
+  case 44:
+    return hook_fstatfs;
+  case 78:
+    return hook_readlinkat;
+  case 79:
+    return hook_newfstatat;
+  case 80:
+    return hook_fstat;
+  case 82:
+    return hook_fsync;
+  case 83:
+    return hook_fdatasync;
+  case 88:
+    return hook_utimensat;
+  case 166:
+    return hook_umask;
+  case 216:
+    return hook_mremap;
 
   /* process */
-  case 93: return hook_exit;
-  case 94: return hook_exit_group;
-  case 96: return hook_set_tid_address;
-  case 99: return hook_set_robust_list;
-  case 100: return hook_get_robust_list;
-  case 172: return hook_getpid;
-  case 173: return hook_getppid;
-  case 174: return hook_getuid;
-  case 175: return hook_geteuid;
-  case 176: return hook_getgid;
-  case 177: return hook_getegid;
-  case 178: return hook_gettid;
-  case 32: return hook_flock;
-  case 143: return hook_setregid;
-  case 144: return hook_setgid;
-  case 145: return hook_setreuid;
-  case 146: return hook_setuid;
-  case 147: return hook_setresuid;
-  case 148: return hook_getresuid;
-  case 149: return hook_setresgid;
-  case 150: return hook_getresgid;
-  case 151: return hook_setfsuid;
-  case 152: return hook_setfsgid;
-  case 159: return hook_setgroups;
-  case 156: return hook_getsid;
-  case 157: return hook_setsid;
-  case 154: return hook_setpgid;
-  case 155: return hook_getpgid;
-  case 160: return hook_uname;
-  case 158: return hook_getgroups;
-  case 167: return hook_prctl;
-  case 129: return hook_kill;
-  case 130: return hook_tkill;
-  case 131: return hook_tgkill;
+  case 93:
+    return hook_exit;
+  case 94:
+    return hook_exit_group;
+  case 96:
+    return hook_set_tid_address;
+  case 99:
+    return hook_set_robust_list;
+  case 100:
+    return hook_get_robust_list;
+  case 172:
+    return hook_getpid;
+  case 173:
+    return hook_getppid;
+  case 174:
+    return hook_getuid;
+  case 175:
+    return hook_geteuid;
+  case 176:
+    return hook_getgid;
+  case 177:
+    return hook_getegid;
+  case 178:
+    return hook_gettid;
+  case 32:
+    return hook_flock;
+  case 143:
+    return hook_setregid;
+  case 144:
+    return hook_setgid;
+  case 145:
+    return hook_setreuid;
+  case 146:
+    return hook_setuid;
+  case 147:
+    return hook_setresuid;
+  case 148:
+    return hook_getresuid;
+  case 149:
+    return hook_setresgid;
+  case 150:
+    return hook_getresgid;
+  case 151:
+    return hook_setfsuid;
+  case 152:
+    return hook_setfsgid;
+  case 159:
+    return hook_setgroups;
+  case 156:
+    return hook_getsid;
+  case 157:
+    return hook_setsid;
+  case 154:
+    return hook_setpgid;
+  case 155:
+    return hook_getpgid;
+  case 160:
+    return hook_uname;
+  case 158:
+    return hook_getgroups;
+  case 167:
+    return hook_prctl;
+  case 129:
+    return hook_kill;
+  case 130:
+    return hook_tkill;
+  case 131:
+    return hook_tgkill;
 
   /* signals */
-  case 132: return hook_sigaltstack;
-  case 134: return hook_rt_sigaction;
-  case 135: return hook_rt_sigprocmask;
-  case 139: return hook_rt_sigreturn;
+  case 132:
+    return hook_sigaltstack;
+  case 134:
+    return hook_rt_sigaction;
+  case 135:
+    return hook_rt_sigprocmask;
+  case 139:
+    return hook_rt_sigreturn;
 
   /* scheduling */
-  case 124: return hook_sched_yield;
-  case 119: return hook_sched_setscheduler;
-  case 120: return hook_sched_getscheduler;
-  case 121: return hook_sched_getparam;
-  case 125: return hook_sched_get_priority_max;
-  case 126: return hook_sched_get_priority_min;
-  case 123: return hook_sched_getaffinity;
+  case 124:
+    return hook_sched_yield;
+  case 119:
+    return hook_sched_setscheduler;
+  case 120:
+    return hook_sched_getscheduler;
+  case 121:
+    return hook_sched_getparam;
+  case 125:
+    return hook_sched_get_priority_max;
+  case 126:
+    return hook_sched_get_priority_min;
+  case 123:
+    return hook_sched_getaffinity;
 
   /* time / random */
-  case 101: return hook_nanosleep;
-  case 113: return hook_clock_gettime;
-  case 114: return hook_clock_getres;
-  case 115: return hook_clock_nanosleep;
-  case 169: return hook_gettimeofday;
-  case 278: return hook_getrandom;
-  case 153: return hook_times;
-  case 179: return hook_sysinfo;
-  case 71: return hook_sendfile;
-  case 165: return hook_getrusage;
-  case 260: return hook_wait4;
-  case 90: return hook_capget;
-  case 91: return hook_capset;
-  case 141: return hook_getpriority;
-  case 140: return hook_setpriority;
-  case 97: return hook_unshare;
-  case 142: return hook_reboot;
-  case 161: return hook_sethostname;
-  case 168: return hook_getcpu;
-  case 47: return hook_fallocate;
-  case 33: return hook_mknodat;
-  case 279: return hook_memfd_create;
-  case 72: return hook_pselect6;
-  case 73: return hook_ppoll;
-  case 133: return hook_rt_sigsuspend;
-  case 136: return hook_rt_sigpending;
-  case 221: return hook_execve;
-  case 220: return hook_clone;
-  case 198: return hook_socket;
-  case 199: return hook_socketpair;
-  case 200: return hook_bind;
-  case 201: return hook_listen;
-  case 202: return hook_accept;
-  case 203: return hook_connect;
-  case 204: return hook_getsockname;
-  case 205: return hook_getpeername;
-  case 206: return hook_sendto;
-  case 207: return hook_recvfrom;
-  case 208: return hook_setsockopt;
-  case 209: return hook_getsockopt;
-  case 210: return hook_shutdown;
-  case 211: return hook_sendmsg;
-  case 212: return hook_recvmsg;
-  case 269: return hook_sendmmsg;
+  case 101:
+    return hook_nanosleep;
+  case 113:
+    return hook_clock_gettime;
+  case 114:
+    return hook_clock_getres;
+  case 115:
+    return hook_clock_nanosleep;
+  case 169:
+    return hook_gettimeofday;
+  case 278:
+    return hook_getrandom;
+  case 153:
+    return hook_times;
+  case 179:
+    return hook_sysinfo;
+  case 71:
+    return hook_sendfile;
+  case 165:
+    return hook_getrusage;
+  case 260:
+    return hook_wait4;
+  case 90:
+    return hook_capget;
+  case 91:
+    return hook_capset;
+  case 141:
+    return hook_getpriority;
+  case 140:
+    return hook_setpriority;
+  case 97:
+    return hook_unshare;
+  case 142:
+    return hook_reboot;
+  case 161:
+    return hook_sethostname;
+  case 168:
+    return hook_getcpu;
+  case 47:
+    return hook_fallocate;
+  case 33:
+    return hook_mknodat;
+  case 279:
+    return hook_memfd_create;
+  case 72:
+    return hook_pselect6;
+  case 73:
+    return hook_ppoll;
+  case 133:
+    return hook_rt_sigsuspend;
+  case 136:
+    return hook_rt_sigpending;
+  case 221:
+    return hook_execve;
+  case 220:
+    return hook_clone;
+  case 198:
+    return hook_socket;
+  case 199:
+    return hook_socketpair;
+  case 200:
+    return hook_bind;
+  case 201:
+    return hook_listen;
+  case 202:
+    return hook_accept;
+  case 203:
+    return hook_connect;
+  case 204:
+    return hook_getsockname;
+  case 205:
+    return hook_getpeername;
+  case 206:
+    return hook_sendto;
+  case 207:
+    return hook_recvfrom;
+  case 208:
+    return hook_setsockopt;
+  case 209:
+    return hook_getsockopt;
+  case 210:
+    return hook_shutdown;
+  case 211:
+    return hook_sendmsg;
+  case 212:
+    return hook_recvmsg;
+  case 269:
+    return hook_sendmmsg;
 
   /* memory */
-  case 222: return hook_mmap2;
-  case 226: return hook_mprotect_g;
-  case 215: return hook_munmap_g;
-  case 214: return hook_brk_g;
-  case 233: return hook_madvise;
-  case 227: return hook_msync;
-  case 232: return hook_mincore;
-  case 261: return hook_prlimit64;
-  case 163: return hook_getrlimit;
-  case 164: return hook_setrlimit;
+  case 222:
+    return hook_mmap2;
+  case 226:
+    return hook_mprotect_g;
+  case 215:
+    return hook_munmap_g;
+  case 214:
+    return hook_brk_g;
+  case 233:
+    return hook_madvise;
+  case 227:
+    return hook_msync;
+  case 232:
+    return hook_mincore;
+  case 261:
+    return hook_prlimit64;
+  case 163:
+    return hook_getrlimit;
+  case 164:
+    return hook_setrlimit;
 
   /* other */
-  case 98: return hook_futex;
-  case 102: return hook_getitimer;
-  case 103: return hook_setitimer;
-  case 59: return hook_pipe2;
-  case 23: return hook_dup;
-  case 24: return hook_dup3;
-  case 81: return hook_sync;
-  case 291: return hook_statx;
+  case 98:
+    return hook_futex;
+  case 102:
+    return hook_getitimer;
+  case 103:
+    return hook_setitimer;
+  case 59:
+    return hook_pipe2;
+  case 23:
+    return hook_dup;
+  case 24:
+    return hook_dup3;
+  case 81:
+    return hook_sync;
+  case 291:
+    return hook_statx;
 
   /* Linux ABI calls without a safe Darwin equivalent: deliberate ENOSYS. */
-  case 0: /* io_setup */ return hook_io_setup;
-  case 1: /* io_destroy */ return hook_io_destroy;
-  case 2: return hook_io_submit;
-  case 3: return hook_io_cancel;
-  case 4: return hook_io_getevents;
-  case 5: return hook_setxattr;
-  case 6: return hook_lsetxattr;
-  case 7: return hook_fsetxattr;
-  case 8: return hook_getxattr;
-  case 9: return hook_lgetxattr;
-  case 10: return hook_fgetxattr;
-  case 11: return hook_listxattr;
-  case 12: return hook_llistxattr;
-  case 13: return hook_flistxattr;
-  case 14: return hook_removexattr;
-  case 15: return hook_lremovexattr;
-  case 16: return hook_fremovexattr;
-  case 18: /* lookup_dcookie */ return hook_syscall_enosys;
-  case 19: /* eventfd2 */ return hook_eventfd2;
-  case 20: /* epoll_create1 */ return hook_epoll_create1;
-  case 21: /* epoll_ctl */ return hook_epoll_ctl;
-  case 22: /* epoll_pwait */ return hook_epoll_pwait;
-  case 26: return hook_inotify_init1;
-  case 27: return hook_inotify_add_watch;
-  case 28: return hook_inotify_rm_watch;
-  case 30: /* ioprio_set */ return hook_ioprio_set;
-  case 31: /* ioprio_get */ return hook_ioprio_get;
-  case 39: return hook_eperm;
-  case 40: return hook_eperm;
-  case 41: /* pivot_root */ return hook_syscall_enosys;
-  case 42: /* nfsservctl */ return hook_syscall_enosys;
-  case 45: return hook_truncate;
-  case 46: return hook_ftruncate;
-  case 58: return hook_vhangup;
-  case 60: /* quotactl */ return hook_syscall_enosys;
-  case 74: return hook_signalfd4;
-  case 75: return hook_vmsplice;
-  case 76: return hook_splice;
-  case 77: return hook_tee;
-  case 84: return hook_sync_file_range;
-  case 85: return hook_timerfd_create;
-  case 86: return hook_timerfd_settime;
-  case 87: return hook_timerfd_gettime;
-  case 89: return hook_eperm;
-  case 92: /* personality */ return hook_personality;
-  case 95: return hook_waitid;
-  case 104: return hook_eperm;
-  case 105: return hook_eperm;
-  case 106: return hook_eperm;
-  case 107: /* timer_create */ return hook_syscall_enosys;
-  case 108: /* timer_gettime */ return hook_syscall_enosys;
-  case 109: /* timer_getoverrun */ return hook_syscall_enosys;
-  case 110: /* timer_settime */ return hook_syscall_enosys;
-  case 111: /* timer_delete */ return hook_syscall_enosys;
-  case 112: return hook_eperm;
-  case 116: /* syslog */ return hook_syscall_enosys;
-  case 117: return hook_ptrace;
-  case 118: return hook_sched_setparam;
-  case 122: return hook_noop;
-  case 127: return hook_sched_rr_get_interval;
-  case 128: return hook_restart_syscall;
-  case 137: return hook_rt_sigtimedwait;
-  case 138: return hook_rt_sigqueueinfo;
-  case 162: return hook_noop;
-  case 170: return hook_eperm;
-  case 171: /* adjtimex */ return hook_syscall_enosys;
-  case 180: return hook_mq_open;
-  case 181: return hook_mq_unlink;
-  case 182: return hook_mq_timedsend;
-  case 183: return hook_mq_timedreceive;
-  case 184: return hook_mq_notify;
-  case 185: return hook_mq_getsetattr;
-  case 186: return hook_msgget;
-  case 187: return hook_msgctl;
-  case 188: return hook_msgrcv;
-  case 189: return hook_msgsnd;
-  case 190: return hook_semget;
-  case 191: return hook_semctl;
-  case 192: return hook_semtimedop;
-  case 193: return hook_semop;
-  case 194: return hook_shmget;
-  case 195: return hook_shmctl;
-  case 196: return hook_shmat;
-  case 197: return hook_shmdt;
-  case 213: /* readahead */ return hook_readahead;
-  case 217: return hook_add_key;
-  case 218: return hook_request_key;
-  case 219: return hook_keyctl;
-  case 223: return hook_fadvise64;
-  case 224: return hook_eperm;
-  case 225: return hook_eperm;
-  case 228: return hook_mlock;
-  case 229: return hook_munlock;
-  case 230: return hook_mlockall;
-  case 231: return hook_munlockall;
-  case 234: return hook_remap_file_pages;
-  case 235: return hook_mbind;
-  case 236: return hook_get_mempolicy;
-  case 237: return hook_set_mempolicy;
-  case 238: return hook_noop;
-  case 239: /* move_pages */ return hook_syscall_enosys;
-  case 240: return hook_rt_tgsigqueueinfo;
-  case 241: return hook_perf_event_open;
-  case 242: return hook_accept4;
-  case 243: return hook_recvmmsg;
-  case 262: /* fanotify_init */ return hook_syscall_enosys;
-  case 263: /* fanotify_mark */ return hook_syscall_enosys;
-  case 264: return hook_name_to_handle_at;
-  case 265: return hook_open_by_handle_at;
-  case 266: /* clock_adjtime */ return hook_syscall_enosys;
-  case 267: return hook_syncfs;
-  case 268: /* setns */ return hook_syscall_enosys;
-  case 270: return hook_process_vm_readv;
-  case 271: return hook_process_vm_writev;
-  case 272: return hook_kcmp;
-  case 273: return hook_eperm;
-  case 274: return hook_sched_setattr;
-  case 275: return hook_sched_getattr;
-  case 276: return hook_renameat2;
-  case 277: return hook_seccomp;
-  case 280: return hook_bpf;
-  case 281: return hook_execveat;
-  case 282: /* userfaultfd */ return hook_syscall_enosys;
-  case 283: return hook_membarrier;
-  case 284: return hook_mlock2;
-  case 285: return hook_copy_file_range;
-  case 286: return hook_preadv2;
-  case 287: return hook_pwritev2;
-  case 288: return hook_pkey_mprotect;
-  case 289: return hook_pkey_alloc;
-  case 290: return hook_pkey_free;
-  case 292: return hook_io_pgetevents;
-  case 293: return hook_rseq;
-  case 294: /* kexec_file_load */ return hook_syscall_enosys;
-  case 424: return hook_pidfd_send_signal;
-  case 425: return hook_io_uring_setup;
-  case 426: return hook_io_uring_enter;
-  case 427: return hook_io_uring_register;
-  case 428: /* open_tree */ return hook_syscall_enosys;
-  case 429: /* move_mount */ return hook_syscall_enosys;
-  case 430: /* fsopen */ return hook_syscall_enosys;
-  case 431: /* fsconfig */ return hook_syscall_enosys;
-  case 432: /* fsmount */ return hook_syscall_enosys;
-  case 433: /* fspick */ return hook_syscall_enosys;
-  case 434: return hook_pidfd_open;
-  case 435: return hook_clone3;
-  case 436: return hook_close_range;
-  case 437: return hook_openat2;
-  case 438: return hook_pidfd_getfd;
-  case 439: return hook_faccessat2;
-  case 440: return hook_process_madvise;
-  case 441: /* epoll_pwait2 */ return hook_epoll_pwait2;
-  case 442: /* mount_setattr */ return hook_syscall_enosys;
-  case 443: /* quotactl_fd */ return hook_syscall_enosys;
-  case 444: /* landlock_create_ruleset */ return hook_syscall_enosys;
-  case 445: /* landlock_add_rule */ return hook_syscall_enosys;
-  case 446: /* landlock_restrict_self */ return hook_syscall_enosys;
-  case 448: /* process_mrelease */ return hook_syscall_enosys;
-  case 449: return hook_futex_waitv;
-  case 450: return hook_noop;
-  case 451: return hook_cachestat;
-  case 452: return hook_fchmodat2;
-  case 453: /* map_shadow_stack */ return hook_syscall_enosys;
-  case 454: return hook_futex_wake;
-  case 455: return hook_futex_wait;
-  case 456: return hook_futex_requeue;
-  case 457: /* statmount */ return hook_syscall_enosys;
-  case 458: /* listmount */ return hook_syscall_enosys;
-  case 459: /* lsm_get_self_attr */ return hook_syscall_enosys;
-  case 460: /* lsm_set_self_attr */ return hook_syscall_enosys;
-  case 461: /* lsm_list_modules */ return hook_syscall_enosys;
-  case 462: return hook_mseal;
-  case 463: /* setxattrat */ return hook_syscall_enosys;
-  case 464: /* getxattrat */ return hook_syscall_enosys;
-  case 465: /* listxattrat */ return hook_syscall_enosys;
-  case 466: /* removexattrat */ return hook_syscall_enosys;
-  case 467: /* open_tree_attr */ return hook_syscall_enosys;
-  case 468: /* file_getattr */ return hook_syscall_enosys;
-  case 469: /* file_setattr */ return hook_syscall_enosys;
-  case 470: /* listns */ return hook_syscall_enosys;
-  case 471: return hook_noop;
-  case 472: /* fchroot */ return hook_syscall_enosys;
+  case 0: /* io_setup */
+    return hook_io_setup;
+  case 1: /* io_destroy */
+    return hook_io_destroy;
+  case 2:
+    return hook_io_submit;
+  case 3:
+    return hook_io_cancel;
+  case 4:
+    return hook_io_getevents;
+  case 5:
+    return hook_setxattr;
+  case 6:
+    return hook_lsetxattr;
+  case 7:
+    return hook_fsetxattr;
+  case 8:
+    return hook_getxattr;
+  case 9:
+    return hook_lgetxattr;
+  case 10:
+    return hook_fgetxattr;
+  case 11:
+    return hook_listxattr;
+  case 12:
+    return hook_llistxattr;
+  case 13:
+    return hook_flistxattr;
+  case 14:
+    return hook_removexattr;
+  case 15:
+    return hook_lremovexattr;
+  case 16:
+    return hook_fremovexattr;
+  case 18: /* lookup_dcookie */
+    return hook_syscall_enosys;
+  case 19: /* eventfd2 */
+    return hook_eventfd2;
+  case 20: /* epoll_create1 */
+    return hook_epoll_create1;
+  case 21: /* epoll_ctl */
+    return hook_epoll_ctl;
+  case 22: /* epoll_pwait */
+    return hook_epoll_pwait;
+  case 26:
+    return hook_inotify_init1;
+  case 27:
+    return hook_inotify_add_watch;
+  case 28:
+    return hook_inotify_rm_watch;
+  case 30: /* ioprio_set */
+    return hook_ioprio_set;
+  case 31: /* ioprio_get */
+    return hook_ioprio_get;
+  case 39:
+    return hook_eperm;
+  case 40:
+    return hook_eperm;
+  case 41: /* pivot_root */
+    return hook_syscall_enosys;
+  case 42: /* nfsservctl */
+    return hook_syscall_enosys;
+  case 45:
+    return hook_truncate;
+  case 46:
+    return hook_ftruncate;
+  case 58:
+    return hook_vhangup;
+  case 60: /* quotactl */
+    return hook_syscall_enosys;
+  case 74:
+    return hook_signalfd4;
+  case 75:
+    return hook_vmsplice;
+  case 76:
+    return hook_splice;
+  case 77:
+    return hook_tee;
+  case 84:
+    return hook_sync_file_range;
+  case 85:
+    return hook_timerfd_create;
+  case 86:
+    return hook_timerfd_settime;
+  case 87:
+    return hook_timerfd_gettime;
+  case 89:
+    return hook_eperm;
+  case 92: /* personality */
+    return hook_personality;
+  case 95:
+    return hook_waitid;
+  case 104:
+    return hook_eperm;
+  case 105:
+    return hook_eperm;
+  case 106:
+    return hook_eperm;
+  case 107: /* timer_create */
+    return hook_syscall_enosys;
+  case 108: /* timer_gettime */
+    return hook_syscall_enosys;
+  case 109: /* timer_getoverrun */
+    return hook_syscall_enosys;
+  case 110: /* timer_settime */
+    return hook_syscall_enosys;
+  case 111: /* timer_delete */
+    return hook_syscall_enosys;
+  case 112:
+    return hook_eperm;
+  case 116: /* syslog */
+    return hook_syscall_enosys;
+  case 117:
+    return hook_ptrace;
+  case 118:
+    return hook_sched_setparam;
+  case 122:
+    return hook_noop;
+  case 127:
+    return hook_sched_rr_get_interval;
+  case 128:
+    return hook_restart_syscall;
+  case 137:
+    return hook_rt_sigtimedwait;
+  case 138:
+    return hook_rt_sigqueueinfo;
+  case 162:
+    return hook_noop;
+  case 170:
+    return hook_eperm;
+  case 171: /* adjtimex */
+    return hook_syscall_enosys;
+  case 180:
+    return hook_mq_open;
+  case 181:
+    return hook_mq_unlink;
+  case 182:
+    return hook_mq_timedsend;
+  case 183:
+    return hook_mq_timedreceive;
+  case 184:
+    return hook_mq_notify;
+  case 185:
+    return hook_mq_getsetattr;
+  case 186:
+    return hook_msgget;
+  case 187:
+    return hook_msgctl;
+  case 188:
+    return hook_msgrcv;
+  case 189:
+    return hook_msgsnd;
+  case 190:
+    return hook_semget;
+  case 191:
+    return hook_semctl;
+  case 192:
+    return hook_semtimedop;
+  case 193:
+    return hook_semop;
+  case 194:
+    return hook_shmget;
+  case 195:
+    return hook_shmctl;
+  case 196:
+    return hook_shmat;
+  case 197:
+    return hook_shmdt;
+  case 213: /* readahead */
+    return hook_readahead;
+  case 217:
+    return hook_add_key;
+  case 218:
+    return hook_request_key;
+  case 219:
+    return hook_keyctl;
+  case 223:
+    return hook_fadvise64;
+  case 224:
+    return hook_eperm;
+  case 225:
+    return hook_eperm;
+  case 228:
+    return hook_mlock;
+  case 229:
+    return hook_munlock;
+  case 230:
+    return hook_mlockall;
+  case 231:
+    return hook_munlockall;
+  case 234:
+    return hook_remap_file_pages;
+  case 235:
+    return hook_mbind;
+  case 236:
+    return hook_get_mempolicy;
+  case 237:
+    return hook_set_mempolicy;
+  case 238:
+    return hook_noop;
+  case 239: /* move_pages */
+    return hook_syscall_enosys;
+  case 240:
+    return hook_rt_tgsigqueueinfo;
+  case 241:
+    return hook_perf_event_open;
+  case 242:
+    return hook_accept4;
+  case 243:
+    return hook_recvmmsg;
+  case 262: /* fanotify_init */
+    return hook_syscall_enosys;
+  case 263: /* fanotify_mark */
+    return hook_syscall_enosys;
+  case 264:
+    return hook_name_to_handle_at;
+  case 265:
+    return hook_open_by_handle_at;
+  case 266: /* clock_adjtime */
+    return hook_syscall_enosys;
+  case 267:
+    return hook_syncfs;
+  case 268: /* setns */
+    return hook_syscall_enosys;
+  case 270:
+    return hook_process_vm_readv;
+  case 271:
+    return hook_process_vm_writev;
+  case 272:
+    return hook_kcmp;
+  case 273:
+    return hook_eperm;
+  case 274:
+    return hook_sched_setattr;
+  case 275:
+    return hook_sched_getattr;
+  case 276:
+    return hook_renameat2;
+  case 277:
+    return hook_seccomp;
+  case 280:
+    return hook_bpf;
+  case 281:
+    return hook_execveat;
+  case 282: /* userfaultfd */
+    return hook_syscall_enosys;
+  case 283:
+    return hook_membarrier;
+  case 284:
+    return hook_mlock2;
+  case 285:
+    return hook_copy_file_range;
+  case 286:
+    return hook_preadv2;
+  case 287:
+    return hook_pwritev2;
+  case 288:
+    return hook_pkey_mprotect;
+  case 289:
+    return hook_pkey_alloc;
+  case 290:
+    return hook_pkey_free;
+  case 292:
+    return hook_io_pgetevents;
+  case 293:
+    return hook_rseq;
+  case 294: /* kexec_file_load */
+    return hook_syscall_enosys;
+  case 424:
+    return hook_pidfd_send_signal;
+  case 425:
+    return hook_io_uring_setup;
+  case 426:
+    return hook_io_uring_enter;
+  case 427:
+    return hook_io_uring_register;
+  case 428: /* open_tree */
+    return hook_syscall_enosys;
+  case 429: /* move_mount */
+    return hook_syscall_enosys;
+  case 430: /* fsopen */
+    return hook_syscall_enosys;
+  case 431: /* fsconfig */
+    return hook_syscall_enosys;
+  case 432: /* fsmount */
+    return hook_syscall_enosys;
+  case 433: /* fspick */
+    return hook_syscall_enosys;
+  case 434:
+    return hook_pidfd_open;
+  case 435:
+    return hook_clone3;
+  case 436:
+    return hook_close_range;
+  case 437:
+    return hook_openat2;
+  case 438:
+    return hook_pidfd_getfd;
+  case 439:
+    return hook_faccessat2;
+  case 440:
+    return hook_process_madvise;
+  case 441: /* epoll_pwait2 */
+    return hook_epoll_pwait2;
+  case 442: /* mount_setattr */
+    return hook_syscall_enosys;
+  case 443: /* quotactl_fd */
+    return hook_syscall_enosys;
+  case 444: /* landlock_create_ruleset */
+    return hook_syscall_enosys;
+  case 445: /* landlock_add_rule */
+    return hook_syscall_enosys;
+  case 446: /* landlock_restrict_self */
+    return hook_syscall_enosys;
+  case 448: /* process_mrelease */
+    return hook_syscall_enosys;
+  case 449:
+    return hook_futex_waitv;
+  case 450:
+    return hook_noop;
+  case 451:
+    return hook_cachestat;
+  case 452:
+    return hook_fchmodat2;
+  case 453: /* map_shadow_stack */
+    return hook_syscall_enosys;
+  case 454:
+    return hook_futex_wake;
+  case 455:
+    return hook_futex_wait;
+  case 456:
+    return hook_futex_requeue;
+  case 457: /* statmount */
+    return hook_syscall_enosys;
+  case 458: /* listmount */
+    return hook_syscall_enosys;
+  case 459: /* lsm_get_self_attr */
+    return hook_syscall_enosys;
+  case 460: /* lsm_set_self_attr */
+    return hook_syscall_enosys;
+  case 461: /* lsm_list_modules */
+    return hook_syscall_enosys;
+  case 462:
+    return hook_mseal;
+  case 463: /* setxattrat */
+    return hook_syscall_enosys;
+  case 464: /* getxattrat */
+    return hook_syscall_enosys;
+  case 465: /* listxattrat */
+    return hook_syscall_enosys;
+  case 466: /* removexattrat */
+    return hook_syscall_enosys;
+  case 467: /* open_tree_attr */
+    return hook_syscall_enosys;
+  case 468: /* file_getattr */
+    return hook_syscall_enosys;
+  case 469: /* file_setattr */
+    return hook_syscall_enosys;
+  case 470: /* listns */
+    return hook_syscall_enosys;
+  case 471:
+    return hook_noop;
+  case 472: /* fchroot */
+    return hook_syscall_enosys;
   default:
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[DBG] syscall %d -> ENOSYS\n", nr);
@@ -1000,16 +1381,14 @@ void arch_add_exec_range(uint64_t addr, size_t size) {
     exec_ranges[n_exec_ranges].size = size;
     n_exec_ranges++;
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[EXEC-RANGE] tid=%p add %#llx+%#zx n=%d\n",
-              (void *)pthread_self(), (unsigned long long)addr, size,
-              n_exec_ranges);
+      fprintf(stderr, "[EXEC-RANGE] tid=%p add %#llx+%#zx n=%d\n", (void *)pthread_self(),
+              (unsigned long long)addr, size, n_exec_ranges);
   }
 }
 
 void arch_reset_exec_ranges(void) {
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[EXEC-RANGE] tid=%p reset (n=%d)\n", (void *)pthread_self(),
-            n_exec_ranges);
+    fprintf(stderr, "[EXEC-RANGE] tid=%p reset (n=%d)\n", (void *)pthread_self(), n_exec_ranges);
   n_exec_ranges = 0;
 }
 
@@ -1017,8 +1396,7 @@ static int is_exec_addr(uint64_t vaddr) {
   if (!n_exec_ranges)
     return 1; /* sem informacao: comportamento antigo */
   for (int i = 0; i < n_exec_ranges; i++)
-    if (vaddr >= exec_ranges[i].addr &&
-        vaddr < exec_ranges[i].addr + exec_ranges[i].size)
+    if (vaddr >= exec_ranges[i].addr && vaddr < exec_ranges[i].addr + exec_ranges[i].size)
       return 1;
   return 0;
 }
@@ -1032,7 +1410,11 @@ int arch_is_exec_addr(uint64_t vaddr) { return is_exec_addr(vaddr); }
 /* Cada trampoline tem ~0x264 bytes; 1MB por regiao proxima da ~4000 slots
  * e multiplica por 4 o numero de regioes dentro do teto de 64MB. */
 #define EOM_NEAR_REGION_SIZE (1ULL << 20)
-static struct { void *region; size_t size, used; int plain; } near_pool[EOM_NEAR_MAX];
+static struct {
+  void *region;
+  size_t size, used;
+  int plain;
+} near_pool[EOM_NEAR_MAX];
 static int near_pool_n = -1;
 /* Set while patching one module: its first pool allocation is dedicated to
  * that module so images at distant addresses do not compete for pools. */
@@ -1057,14 +1439,12 @@ void arch_set_module_jit(void *region, size_t size) {
   module_jit_size = size;
 }
 
-static int near_pool_get(uintptr_t site, size_t need, int *plain,
-                         int force_new) {
+static int near_pool_get(uintptr_t site, size_t need, int *plain, int force_new) {
   for (int i = 0; i <= near_pool_n; i++) {
     if (force_new || near_force_new)
       break;
     int64_t d = (int64_t)site - (int64_t)(uintptr_t)near_pool[i].region;
-    if (d > -0x7800000 && d < 0x7800000 &&
-        near_pool[i].size - near_pool[i].used >= need) {
+    if (d > -0x7800000 && d < 0x7800000 && near_pool[i].size - near_pool[i].used >= need) {
       *plain = near_pool[i].plain;
       return i;
     }
@@ -1076,8 +1456,7 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain,
   size_t got = 0;
   /* A full region is 1 MiB but a trampoline is a few hundred bytes: shrink
    * the reservation until the address space accepts one. */
-  static const size_t tries[] = {EOM_NEAR_REGION_SIZE, 256 * 1024, 64 * 1024,
-                                 16 * 1024};
+  static const size_t tries[] = {EOM_NEAR_REGION_SIZE, 256 * 1024, 64 * 1024, 16 * 1024};
   for (size_t t = 0; t < sizeof(tries) / sizeof(tries[0]) && !m; t++) {
     if (tries[t] < need)
       continue;
@@ -1094,7 +1473,9 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain,
 
 /* TPIDR_EL0 is not stable across Darwin kernel entries. Key the guest
  * shadow by the opaque host thread identity, never by a TLS offset. */
-static struct { uintptr_t id, tp, x18, reserved; } guest_tp_slots[1025];
+static struct {
+  uintptr_t id, tp, x18, reserved;
+} guest_tp_slots[1025];
 uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
   uintptr_t id;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
@@ -1109,16 +1490,26 @@ uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
   return 0;
 }
 
+/* Guest x18 shadow of the calling thread, for fault recovery. */
+uintptr_t eom_shadow_x18(void) {
+  uintptr_t id;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
+  for (size_t i = 0; i < 1025; i++)
+    if (guest_tp_slots[i].id == id)
+      return guest_tp_slots[i].x18;
+  return 0;
+}
+
 void arch_register_tp(uintptr_t tp) {
   uintptr_t id;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[TP] register tpidrro=%#llx tp=%#llx\n",
-            (unsigned long long)id, (unsigned long long)tp);
+    fprintf(stderr, "[TP] register tpidrro=%#llx tp=%#llx\n", (unsigned long long)id,
+            (unsigned long long)tp);
   for (size_t i = 0; i < 1024; i++) {
     uintptr_t empty = 0;
-    if (__atomic_compare_exchange_n(&guest_tp_slots[i].id, &empty, id, 0,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED) ||
+    if (__atomic_compare_exchange_n(&guest_tp_slots[i].id, &empty, id, 0, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED) ||
         empty == id) {
       guest_tp_slots[i].tp = tp;
       guest_tp_slots[i].x18 = 0;
@@ -1131,98 +1522,107 @@ void arch_register_tp(uintptr_t tp) {
 /* Return the bit positions of integer operands, excluding immediates,
  * vector registers and PC-relative forms. */
 static unsigned x18_fields(uint32_t w) {
-  const unsigned d=1, n=1<<5, m=1<<16, t=1<<10;
+  const unsigned d = 1, n = 1 << 5, m = 1 << 16, t = 1 << 10;
   if ((w & 0x3a000000) == 0x38000000)
-    return n | ((w & (1<<26)) ? 0 : d) |
-           ((w & 0x01200c00) == 0x00200800 ? m : 0);
+    return n | ((w & (1 << 26)) ? 0 : d) | ((w & 0x01200c00) == 0x00200800 ? m : 0);
   if ((w & 0x3a000000) == 0x28000000)
-    return n | ((w & (1<<26)) ? 0 : d|t);
-  if ((w & 0x1f000000) == 0x10000000 ||
-      (w & 0x1f800000) == 0x12800000 || (w & 0x7c000000) == 0x34000000)
+    return n | ((w & (1 << 26)) ? 0 : d | t);
+  if ((w & 0x1f000000) == 0x10000000 || (w & 0x1f800000) == 0x12800000 ||
+      (w & 0x7c000000) == 0x34000000)
     return d;
   if ((w & 0x1f800000) == 0x11000000 || (w & 0x1f800000) == 0x12000000 ||
       (w & 0x1f800000) == 0x13000000 || (w & 0x7fe00000) == 0x5ac00000)
-    return d|n;
+    return d | n;
   if ((w & 0x1e000000) == 0x0a000000 || (w & 0x1f800000) == 0x13800000 ||
       (w & 0x7fe00000) == 0x1ac00000 || (w & 0x3fe00000) == 0x1a800000 ||
-      (w & 0x1fe00000) == 0x1a000000) return d|n|m;
-  if ((w & 0x1f000000) == 0x1b000000) return d|n|m|t;
-  if ((w & 0x3fe00000) == 0x3a400000) return n | ((w & 0x800) ? 0 : m);
+      (w & 0x1fe00000) == 0x1a000000)
+    return d | n | m;
+  if ((w & 0x1f000000) == 0x1b000000)
+    return d | n | m | t;
+  if ((w & 0x3fe00000) == 0x3a400000)
+    return n | ((w & 0x800) ? 0 : m);
   return 0;
 }
 
 static uint32_t branch_word(uintptr_t src, uintptr_t dst) {
-  intptr_t delta = dst-src;
-  if ((delta & 3) || delta < -0x8000000 || delta >= 0x8000000) abort();
+  intptr_t delta = dst - src;
+  if ((delta & 3) || delta < -0x8000000 || delta >= 0x8000000)
+    abort();
   return 0x14000000 | ((delta >> 2) & 0x03ffffff);
 }
 
 static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) {
   unsigned rt = ins & 31, used = 1u << rt;
-  for (unsigned bits=fields; bits; bits &= bits-1)
+  for (unsigned bits = fields; bits; bits &= bits - 1)
     used |= 1u << ((ins >> __builtin_ctz(bits)) & 31);
   unsigned a = __builtin_ctz(~used & 0x1fe00);
-  unsigned b = __builtin_ctz(~(used | (1u<<a)) & 0x1fe00);
-  unsigned c = __builtin_ctz(~(used | (1u<<a) | (1u<<b)) & 0x1fe00);
+  unsigned b = __builtin_ctz(~(used | (1u << a)) & 0x1fe00);
+  unsigned c = __builtin_ctz(~(used | (1u << a) | (1u << b)) & 0x1fe00);
   int read_tp = !!(ins & 0x200000);
   uint32_t words[22] = {
-    0xa9be03e0 | b<<10 | a,                 /* stp a,b,[sp,#-32]! */
-    0xf9000be0 | c,                         /* str c,[sp,#16] */
-    0xd53bd060 | a,                         /* mrs a,tpidrro_el0 */
-    0x580001e0 | b,                         /* ldr b, literal @18 */
-    0xf8420400 | b<<5 | c,                  /* ldr c,[b],#32 */
-    0xca000000 | a<<16 | c<<5 | c,          /* eor c,c,a */
-    0xb5ffffc0 | c,                         /* cbnz c, -2 */
-    (read_tp ? 0xf85e8000 : 0xf81e8000) | b<<5 | rt,
-    0xd503201f, 0xd503201f, 0xd503201f,
-    0xf9400be0 | c, 0xa8c203e0 | b<<10 | a,
+      0xa9be03e0 | b << 10 | a,          /* stp a,b,[sp,#-32]! */
+      0xf9000be0 | c,                    /* str c,[sp,#16] */
+      0xd53bd060 | a,                    /* mrs a,tpidrro_el0 */
+      0x580001e0 | b,                    /* ldr b, literal @18 */
+      0xf8420400 | b << 5 | c,           /* ldr c,[b],#32 */
+      0xca000000 | a << 16 | c << 5 | c, /* eor c,c,a */
+      0xb5ffffc0 | c,                    /* cbnz c, -2 */
+      (read_tp ? 0xf85e8000 : 0xf81e8000) | b << 5 | rt,
+      0xd503201f,
+      0xd503201f,
+      0xd503201f,
+      0xf9400be0 | c,
+      0xa8c203e0 | b << 10 | a,
   };
   if (!read_tp)
-    words[9] = 0xf81f8000u | b<<5 | 30u; /* stur x30,[slot+24]: LR do MSR */
+    words[9] = 0xf81f8000u | b << 5 | 30u; /* stur x30,[slot+24]: LR do MSR */
   uintptr_t dst = (uintptr_t)jit_region + jit_region_used;
   if (fields) {
     uint32_t op = ins;
-    for (unsigned bits=fields; bits; bits &= bits-1) {
+    for (unsigned bits = fields; bits; bits &= bits - 1) {
       unsigned s = __builtin_ctz(bits);
-      if (((ins>>s)&31)==18) op ^= (c^18)<<s;
+      if (((ins >> s) & 31) == 18)
+        op ^= (c ^ 18) << s;
     }
-    words[7] = 0xf85f0000 | b<<5 | c; /* ldur c,[b,#-16] */
-    if ((ins & 0x7c000000)==0x34000000) {
-      unsigned width = (ins & (1<<25)) ? 14 : 19;
-      unsigned mask = ((1u<<width)-1)<<5;
-      int32_t offset = (int32_t)((ins & mask) << (27-width)) >> (30-width);
-      words[9] = (op & ~mask) | (5<<5);
+    words[7] = 0xf85f0000 | b << 5 | c; /* ldur c,[b,#-16] */
+    if ((ins & 0x7c000000) == 0x34000000) {
+      unsigned width = (ins & (1 << 25)) ? 14 : 19;
+      unsigned mask = ((1u << width) - 1) << 5;
+      int32_t offset = (int32_t)((ins & mask) << (27 - width)) >> (30 - width);
+      words[9] = (op & ~mask) | (5 << 5);
       words[14] = words[11];
       words[15] = words[12];
-      words[16] = branch_word(dst+64, resume-4+offset);
+      words[16] = branch_word(dst + 64, resume - 4 + offset);
     } else {
-      if (((ins>>5)&31)==31 && (fields & 32) &&
-          ((ins & 0x0a000000)==0x08000000 || (ins & 0x1f800000)==0x11000000 ||
-           (ins & 0x1fe00000)==0x0b200000)) {
+      if (((ins >> 5) & 31) == 31 && (fields & 32) &&
+          ((ins & 0x0a000000) == 0x08000000 || (ins & 0x1f800000) == 0x11000000 ||
+           (ins & 0x1fe00000) == 0x0b200000)) {
         words[8] = 0x910083e0 | a; /* original SP */
-        op ^= (31^a)<<5;
+        op ^= (31 ^ a) << 5;
       }
-      if ((ins & 0x1f000000)==0x10000000) {
+      if ((ins & 0x1f000000) == 0x10000000) {
         unsigned imm = ((ins >> 5) & 0x7ffff) << 2 | ((ins >> 29) & 3);
         int64_t delta = (int32_t)(imm << 11) >> 11;
-        uintptr_t pc = resume-4;
-        uintptr_t target = ins >> 31 ? (pc & ~(uintptr_t)4095) + delta*4096 : pc+delta;
-        memcpy(words+20, &target, sizeof(target));
+        uintptr_t pc = resume - 4;
+        uintptr_t target = ins >> 31 ? (pc & ~(uintptr_t)4095) + delta * 4096 : pc + delta;
+        memcpy(words + 20, &target, sizeof(target));
         op = 0x58000160 | c;
       }
       words[9] = op;
-      words[10] = 0xf81f0000 | b<<5 | c;
-      words[11] = 0xaa0003f2 | c<<16;
+      words[10] = 0xf81f0000 | b << 5 | c;
+      words[11] = 0xaa0003f2 | c << 16;
       words[12] = 0xf9400be0 | c;
-      words[13] = 0xa8c203e0 | b<<10 | a;
+      words[13] = 0xa8c203e0 | b << 10 | a;
     }
   }
-  unsigned back = fields && (ins & 0x7c000000)!=0x34000000 ? 14 : 13;
-  words[back] = branch_word(dst+4*back, resume);
+  unsigned back = fields && (ins & 0x7c000000) != 0x34000000 ? 14 : 13;
+  words[back] = branch_word(dst + 4 * back, resume);
   uintptr_t slots = (uintptr_t)guest_tp_slots;
-  memcpy(words+18, &slots, sizeof(slots));
-  struct jit_code code = {.instructions=words, .length=sizeof(words), .offset=jit_region_used};
-  if (jit_write_callback(&code)) abort();
+  memcpy(words + 18, &slots, sizeof(slots));
+  struct jit_code code = {
+      .instructions = words, .length = sizeof(words), .offset = jit_region_used};
+  if (jit_write_callback(&code))
+    abort();
   sys_icache_invalidate((void *)dst, sizeof(words));
   jit_region_used += sizeof(words);
   return (void *)dst;
@@ -1232,34 +1632,43 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
  * For a mapped ELF with a GNU sdata4 unwind index, require a matching
  * PC-relative FDE before translating an apparent x18 instruction. */
 static const int32_t *unwind_index(const uint8_t *seg, size_t size) {
-  if (size < sizeof(Elf64_Ehdr)) return NULL;
+  if (size < sizeof(Elf64_Ehdr))
+    return NULL;
   const Elf64_Ehdr *eh = (const void *)seg;
   if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_phentsize != sizeof(Elf64_Phdr) ||
       eh->e_phoff % 8 || eh->e_phoff > size ||
-      eh->e_phnum > (size-eh->e_phoff)/sizeof(Elf64_Phdr)) return NULL;
-  const Elf64_Phdr *ph = (const void *)(seg+eh->e_phoff);
-  for (unsigned i=0; i<eh->e_phnum; i++) {
+      eh->e_phnum > (size - eh->e_phoff) / sizeof(Elf64_Phdr))
+    return NULL;
+  const Elf64_Phdr *ph = (const void *)(seg + eh->e_phoff);
+  for (unsigned i = 0; i < eh->e_phnum; i++) {
     size_t off = ph[i].p_offset;
-    if (ph[i].p_type != PT_GNU_EH_FRAME || off%4 || off > size-12) continue;
-    const int32_t *h = (const void *)(seg+off);
-    if (h[0]==0x3b031b01 && h[2]>0 && (size_t)h[2] <= (size-off-12)/8) return h;
+    if (ph[i].p_type != PT_GNU_EH_FRAME || off % 4 || off > size - 12)
+      continue;
+    const int32_t *h = (const void *)(seg + off);
+    if (h[0] == 0x3b031b01 && h[2] > 0 && (size_t)h[2] <= (size - off - 12) / 8)
+      return h;
   }
   return NULL;
 }
 
 static int in_function(const uint8_t *seg, size_t size, const int32_t *h, size_t off) {
-  int64_t base = (const uint8_t *)h-seg;
-  size_t lo=0, hi=h[2];
-  while (lo<hi) {
-    size_t mid=lo+(hi-lo)/2;
-    if (base+h[3+2*mid] <= (int64_t)off) lo=mid+1;
-    else hi=mid;
+  int64_t base = (const uint8_t *)h - seg;
+  size_t lo = 0, hi = h[2];
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (base + h[3 + 2 * mid] <= (int64_t)off)
+      lo = mid + 1;
+    else
+      hi = mid;
   }
-  if (!lo) return 0;
-  int64_t start=base+h[1+2*lo], fr=base+h[2+2*lo];
-  if (fr<0 || (fr&3) || (size_t)fr>size-16) return 0;
-  const int32_t *fde=(const void *)(seg+fr);
-  return start>=0 && fr+8+fde[2]==start && fde[3]>0 && off-(size_t)start<(size_t)fde[3];
+  if (!lo)
+    return 0;
+  int64_t start = base + h[1 + 2 * lo], fr = base + h[2 + 2 * lo];
+  if (fr < 0 || (fr & 3) || (size_t)fr > size - 16)
+    return 0;
+  const int32_t *fde = (const void *)(seg + fr);
+  return start >= 0 && fr + 8 + fde[2] == start && fde[3] > 0 &&
+         off - (size_t)start < (size_t)fde[3];
 }
 
 void scan_for_syscalls(void *seg, size_t size, void *stack) {
@@ -1275,15 +1684,17 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
 
     int tp_op = (instr & 0xffdfffe0) == 0xd51bd040;
     unsigned fields = x18_fields(instr), shadow = 0;
-    for (unsigned bits=fields; bits; bits &= bits-1)
-      if (((instr >> __builtin_ctz(bits)) & 31)==18) shadow = fields;
+    for (unsigned bits = fields; bits; bits &= bits - 1)
+      if (((instr >> __builtin_ctz(bits)) & 31) == 18)
+        shadow = fields;
     if (shadow && getenv("EOM_X18_SHADOW") && !strcmp(getenv("EOM_X18_SHADOW"), "0"))
       shadow = 0;
     if (!tp_op && !shadow && (instr & 0xFFE0001F) != 0xD4000001)
       continue; // não SVC
     if (!is_exec_addr((uint64_t)((int64_t)(uintptr_t)p - img_bias)))
       continue;
-    if (shadow && index && !in_function(seg,size,index,p-(uint8_t *)seg)) continue;
+    if (shadow && index && !in_function(seg, size, index, p - (uint8_t *)seg))
+      continue;
 
     int nr = -1;
     if (p != (uint8_t *)seg) {
@@ -1310,20 +1721,18 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       if (idx < 0) {
         fprintf(stderr,
                 "[-] cannot allocate ARM64 JIT near syscall site %p "
-                "(total=%zu errno=%d)\n", p, jit_total_bytes, errno);
+                "(total=%zu errno=%d)\n",
+                p, jit_total_bytes, errno);
         if (getenv("ELFONMAC_DEBUG")) {
           fprintf(stderr,
                   "[JITDBG] need=%zu jit=%p+%zu/%zu arena=%p+%zu "
                   "img=[%#llx,%#llx) bias=%#llx near_n=%d\n",
-                  needed, jit_region, jit_region_used, jit_region_size,
-                  (void *)g_arena_base, g_arena_size,
-                  (unsigned long long)img_vmin,
-                  (unsigned long long)img_vmax, (unsigned long long)img_bias,
-                  near_pool_n);
+                  needed, jit_region, jit_region_used, jit_region_size, (void *)g_arena_base,
+                  g_arena_size, (unsigned long long)img_vmin, (unsigned long long)img_vmax,
+                  (unsigned long long)img_bias, near_pool_n);
           for (int i = 0; i <= near_pool_n; i++)
-            fprintf(stderr, "  near[%d]=%p size=%zu used=%zu plain=%d\n", i,
-                    near_pool[i].region, near_pool[i].size, near_pool[i].used,
-                    near_pool[i].plain);
+            fprintf(stderr, "  near[%d]=%p size=%zu used=%zu plain=%d\n", i, near_pool[i].region,
+                    near_pool[i].size, near_pool[i].used, near_pool[i].plain);
         }
         abort();
       }
@@ -1352,8 +1761,7 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       trampoline = build_undefined_trampoline(return_addr, stack);
     }
     if (!trampoline) {
-      fprintf(stderr,
-              "[-] cannot build ARM64 JIT trampoline for syscall site %p\n", p);
+      fprintf(stderr, "[-] cannot build ARM64 JIT trampoline for syscall site %p\n", p);
       abort();
     }
 
@@ -1377,7 +1785,7 @@ void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias) {
   img_bias = bias;
 }
 
-void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
+static void patch_module(void *base, uint64_t vaddr_lo, size_t size, int use_section_ranges) {
   pthread_mutex_lock(&jit_patch_lock);
   uint64_t ovmin = img_vmin, ovmax = img_vmax;
   int64_t obias = img_bias;
@@ -1392,13 +1800,14 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   if (jit_region && jit_region_plain && g_runtime_syscalls) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     jit_region_used = (jit_region_used + page - 1) & ~(page - 1);
-    if (jit_region_used > jit_region_size) jit_region_used = jit_region_size;
+    if (jit_region_used > jit_region_size)
+      jit_region_used = jit_region_size;
   }
   if (g_runtime_syscalls) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     for (int i = 0; i <= near_pool_n; i++)
       if (near_pool[i].plain)
-        near_pool[i].used = (near_pool[i].used + page-1) & ~(page-1);
+        near_pool[i].used = (near_pool[i].used + page - 1) & ~(page - 1);
   }
   img_vmin = vaddr_lo;
   img_vmax = vaddr_lo + size;
@@ -1410,11 +1819,15 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
     jit_region_used = 0;
     jit_region_plain = 0; /* MAP_JIT arena: W^X toggled around writes */
   }
-  if (!n_exec_ranges) arch_add_exec_range(vaddr_lo, size);
+  /* A file-backed executable segment can include ELF metadata and rodata. */
+  if (!use_section_ranges || !n_exec_ranges)
+    arch_add_exec_range(vaddr_lo, size);
   arch_patch_segment(base, size);
   n_exec_ranges = saved_nranges;
   memcpy(exec_ranges, saved_ranges, sizeof(exec_ranges));
-  img_vmin = ovmin; img_vmax = ovmax; img_bias = obias;
+  img_vmin = ovmin;
+  img_vmax = ovmax;
+  img_bias = obias;
   if (saved_region && saved_region != jit_region) {
     jit_region = saved_region;
     jit_region_size = saved_size;
@@ -1424,26 +1837,36 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   pthread_mutex_unlock(&jit_patch_lock);
 }
 
+void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
+  patch_module(base, vaddr_lo, size, 0);
+}
+
+void arch_patch_module_sections(void *base, uint64_t vaddr_lo, size_t size) {
+  patch_module(base, vaddr_lo, size, 1);
+}
 
 void arch_add_imm_addr(uint64_t vaddr) { (void)vaddr; }
 void arch_add_fs_addr(uint64_t vaddr) { (void)vaddr; }
 void arch_reset_isa_lists(void) {}
 
 void arch_get_guest_args(const char ***argv, int *argc) {
-  if (argv) *argv = NULL;
-  if (argc) *argc = 0;
+  if (argv)
+    *argv = NULL;
+  if (argc)
+    *argc = 0;
 }
 
-void arch_set_auxv(uint64_t phdr, uint64_t phent, uint64_t phnum,
-                   uint64_t entry) {
-  (void)phdr; (void)phent; (void)phnum; (void)entry;
+void arch_set_auxv(uint64_t phdr, uint64_t phent, uint64_t phnum, uint64_t entry) {
+  (void)phdr;
+  (void)phent;
+  (void)phnum;
+  (void)entry;
 }
 
 void arch_patch_segment(void *seg, size_t size) {
   if (!jit_stack_top) {
     const size_t alt_size = 32ULL * 1024 * 1024;
-    void *base = mmap(NULL, alt_size, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *base = mmap(NULL, alt_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base == MAP_FAILED) {
       perror("mmap alt stack");
       abort();
@@ -1505,8 +1928,7 @@ static uint8_t *x18_page_near(uintptr_t pc) {
   if (!jit_region || jit_region_size < page * 2)
     return NULL;
   size_t off = alloc_jit_slot((size_t)page * 2);
-  uint8_t *aligned = (uint8_t *)(((uintptr_t)jit_region + off + page - 1) &
-                                ~(uintptr_t)(page - 1));
+  uint8_t *aligned = (uint8_t *)(((uintptr_t)jit_region + off + page - 1) & ~(uintptr_t)(page - 1));
   if ((uintptr_t)aligned + page > (uintptr_t)jit_region + jit_region_size)
     return NULL;
   if (mprotect(aligned, (size_t)page, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
@@ -1523,10 +1945,9 @@ static uint8_t *x18_page_near(uintptr_t pc) {
 uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
   if (!pc || !x18)
     return 0;
-  int reusable =
-      x18_stub_page && x18_stub_used + EOM_X18_STUB_SIZE <= x18_stub_len &&
-      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
-      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
+  int reusable = x18_stub_page && x18_stub_used + EOM_X18_STUB_SIZE <= x18_stub_len &&
+                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
+                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
   if (!reusable) {
     /* Do not spend a JIT slot when the PC is outside the branch range:
      * host code in the dyld shared cache can be far beyond +/-128 MiB. */
@@ -1544,10 +1965,8 @@ uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
   if (delta < -(120LL << 20) || delta >= (120LL << 20))
     return 0;
   if (getenv("EOM_DEBUG_X18"))
-    fprintf(stderr,
-            "[X18-STUB] pc=%#llx x18=%#llx stub=%p delta=%lld\n",
-            (unsigned long long)pc, (unsigned long long)x18, (void *)s,
-            (long long)delta);
+    fprintf(stderr, "[X18-STUB] pc=%#llx x18=%#llx stub=%p delta=%lld\n", (unsigned long long)pc,
+            (unsigned long long)x18, (void *)s, (long long)delta);
   /* The stub page may live in a MAP_JIT arena: the writing thread must be in
    * "write" mode for the store to be allowed. */
   int toggle = pthread_jit_write_protect_supported_np();
@@ -1561,15 +1980,51 @@ uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
   return (uintptr_t)s;
 }
 
+/* Stub para um salto que perdeu o x18: recarrega o x18 do shadow desta
+ * thread e salta para ele; sem valor, retorna ao chamador (x30). Usado pelo
+ * servidor de demand paging quando o pc caiu num endereco nulo.
+ * Layout: mrs x9,tpidrro; ldr x10,=slots; loop; br x11 / ret. */
+uintptr_t eom_x18_lookup_stub(void) {
+  static uintptr_t cached;
+  if (cached)
+    return cached;
+  if (!jit_region || jit_region_size - jit_region_used < 64)
+    return 0;
+  uintptr_t dst = (uintptr_t)jit_region + jit_region_used;
+  uint32_t words[12] = {
+      0xd53bd069, /* mrs x9, tpidrro_el0 */
+      0x5800012a, /* ldr x10, =slots (word 10) */
+      0xf842054b, /* ldr x11, [x10], #32 */
+      0xca09016c, /* eor x12, x11, x9 */
+      0xb5ffffcc, /* cbnz x12, -8 */
+      0xf85f014b, /* ldur x11, [x10, #-16] */
+      0xb500004b, /* cbnz x11, +8 */
+      0xd65f03c0, /* ret */
+      0xd61f0160, /* br x11 */
+      0xd503201f, /* nop */
+  };
+  uintptr_t slots = (uintptr_t)guest_tp_slots;
+  memcpy(words + 10, &slots, sizeof(slots));
+  int toggle = pthread_jit_write_protect_supported_np();
+  if (toggle)
+    pthread_jit_write_protect_np(0);
+  memcpy((void *)dst, words, sizeof(words));
+  __builtin___clear_cache((char *)dst, (char *)dst + sizeof(words));
+  if (toggle)
+    pthread_jit_write_protect_np(1);
+  jit_region_used += sizeof(words);
+  cached = dst;
+  return cached;
+}
+
 /* Stub de retomada: devolve x10 do convidado e salta para pc.
  * Layout: ldr x10,[pc,#8]; b pc; .quad x10 */
 uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10) {
   if (!pc)
     return 0;
-  int reusable =
-      x18_stub_page && x18_stub_used + 24 <= x18_stub_len &&
-      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
-      (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
+  int reusable = x18_stub_page && x18_stub_used + 24 <= x18_stub_len &&
+                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
+                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
   if (!reusable) {
     /* Never spend a JIT slot on a PC outside the branch range: host code
      * (dyld shared cache, libsystem) can be far beyond +/-128 MiB. */
@@ -1604,8 +2059,7 @@ int eom_hw_watch(uintptr_t addr) {
   arm_debug_state64_t ds;
   mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
   thread_t th = mach_thread_self();
-  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
-      KERN_SUCCESS)
+  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) != KERN_SUCCESS)
     return -1;
   ds.__wvr[0] = addr & ~7ULL;
   /* E | PAC=EL0+EL1 | store-only | BAS covering all 8 bytes */
@@ -1621,13 +2075,14 @@ int eom_hw_singlestep(int enable) {
   arm_debug_state64_t ds;
   mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
   thread_t th = mach_thread_self();
-  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
-      KERN_SUCCESS) {
+  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) != KERN_SUCCESS) {
     mach_port_deallocate(mach_task_self(), th);
     return -1;
   }
-  if (enable) ds.__mdscr_el1 |= 1ULL;       /* SS: hardware single step */
-  else ds.__mdscr_el1 &= ~1ULL;
+  if (enable)
+    ds.__mdscr_el1 |= 1ULL; /* SS: hardware single step */
+  else
+    ds.__mdscr_el1 &= ~1ULL;
   cnt = ARM_DEBUG_STATE64_COUNT;
   int rc = thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt);
   mach_port_deallocate(mach_task_self(), th);
@@ -1638,8 +2093,7 @@ int eom_hw_watch_clear(void) {
   arm_debug_state64_t ds;
   mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
   thread_t th = mach_thread_self();
-  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) !=
-      KERN_SUCCESS) {
+  if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) != KERN_SUCCESS) {
     mach_port_deallocate(mach_task_self(), th);
     return -1;
   }
@@ -1662,8 +2116,8 @@ int arch_restore_x18_on_resume(void *uctx) {
   uintptr_t stub = eom_x18_stub(pc, x18);
   if (!stub) {
     if (getenv("EOM_DEBUG_X18"))
-      fprintf(stderr, "[X18-STUB] skip pc=%#llx x18=%#llx\n",
-              (unsigned long long)pc, (unsigned long long)x18);
+      fprintf(stderr, "[X18-STUB] skip pc=%#llx x18=%#llx\n", (unsigned long long)pc,
+              (unsigned long long)x18);
     return 0;
   }
   uc->uc_mcontext->__ss.__pc = (uint64_t)stub;

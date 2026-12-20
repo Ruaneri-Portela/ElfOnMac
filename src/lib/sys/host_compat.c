@@ -141,8 +141,10 @@ int eom_poll_milliseconds(uint64_t ns) {
 }
 
 int eom_host_memfd(const char *name, unsigned flags) {
+  /* MFD_CLOEXEC (1) is honoured; MFD_ALLOW_SEALING (2) is accepted because
+   * the backing file is a plain temp file that cannot be sealed. */
   if (!name) { errno = EFAULT; return -1; }
-  if (flags & ~1u) { errno = EINVAL; return -1; }
+  if (flags & ~3u) { errno = EINVAL; return -1; }
   if (strnlen(name, 250) == 250) { errno = EINVAL; return -1; }
   char path[] = "/tmp/eom.memfd.XXXXXX";
   int fd = mkstemp(path);

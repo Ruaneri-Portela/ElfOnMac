@@ -14,11 +14,13 @@ typedef struct { double v[4][4]; } mat4;
 typedef struct { double x,y,z; unsigned char r,g,b; } vert;
 
 #define MAXV 200000
+#define MAX_PIXELS (16u * 1024u * 1024u)
+#define MAX_LISTS 64
 static mat4 mv, proj;
 static mat4 mvstack[32];
 static int mvsp;
-static vert lists[64][MAXV];
-static int listn[64], listcur = -1;
+static vert lists[MAX_LISTS][MAXV];
+static int listn[MAX_LISTS], listcur = -1;
 static unsigned char cur[3] = {255,255,255};
 static unsigned char mat[3] = {200,200,200};
 static int prim;
@@ -102,17 +104,38 @@ static void tri(vert *a,vert *b,vert *c) {
   }
 }
 static void drawlist(int id) {
+  if(id<0||id>=MAX_LISTS)return;
   vert *v=lists[id]; int n=listn[id];
   for(int i=0;i+2<n;i+=3) tri(&v[i],&v[i+1],&v[i+2]);
 }
 void glsw_init(int ww,int hh) {
-  w=ww;h=hh; fb=malloc((size_t)w*h*4); zb=malloc((size_t)w*h*4);
-  memset(fb,0,(size_t)w*h*4);
-  for(int i=0;i<w*h;i++) zb[i]=1e9f;
+  if(ww<=0||hh<=0)return;
+  size_t sw=(size_t)ww, sh=(size_t)hh;
+  if(sw>SIZE_MAX/sh)return;
+  size_t pixels=sw*sh;
+  if(pixels>MAX_PIXELS||pixels>SIZE_MAX/sizeof(*fb)||
+     pixels>SIZE_MAX/sizeof(*zb))return;
+  if(ww!=w||hh!=h||!fb||!zb) {
+    uint32_t *new_fb=malloc(pixels*sizeof(*new_fb));
+    float *new_zb=malloc(pixels*sizeof(*new_zb));
+    if(!new_fb||!new_zb) {
+      free(new_fb);
+      free(new_zb);
+      return;
+    }
+    free(fb);
+    free(zb);
+    fb=new_fb;
+    zb=new_zb;
+    w=ww;
+    h=hh;
+  }
+  memset(fb,0,pixels*sizeof(*fb));
+  for(size_t i=0;i<pixels;i++)zb[i]=1e9f;
   mv=ident(); proj=ident(); mvsp=0;
 }
 void glsw_clear(void) {
-  if(!fb)return;
+  if(!fb||!zb)return;
   memset(fb,0,(size_t)w*h*4);
   for(int i=0;i<w*h;i++) zb[i]=1e9f;
 }
@@ -130,7 +153,12 @@ void glsw_frustum(double a,double b,double c,double d,double e,double f) {
 }
 static vert quad[4]; static int qn;
 static void emit(vert a,vert b,vert c) {
-  if(listcur<0||listn[listcur]+3>=MAXV)return;
+  if(listcur==-1) {
+    tri(&a,&b,&c);
+    return;
+  }
+  if(listcur<0||listcur>=MAX_LISTS)return;
+  if(listn[listcur]+3>=MAXV)return;
   lists[listcur][listn[listcur]++]=a;
   lists[listcur][listn[listcur]++]=b;
   lists[listcur][listn[listcur]++]=c;
@@ -138,7 +166,7 @@ static void emit(vert a,vert b,vert c) {
 void glsw_begin(int mode) { prim=mode; qn=0; }
 void glsw_end(void) { prim=0; qn=0; }
 void glsw_vertex(double x,double y,double z) {
-  if(listcur<0||prim==0||qn>=4)return;
+  if(prim==0||qn>=4)return;
   vert *v=&quad[qn++];
   v->x=x;v->y=y;v->z=z;v->r=mat[0];v->g=mat[1];v->b=mat[2];
   if(prim==8 && qn==4) { emit(quad[0],quad[1],quad[2]); emit(quad[1],quad[2],quad[3]); quad[0]=quad[2];quad[1]=quad[3];qn=2; }
@@ -154,10 +182,19 @@ void glsw_material3(double r,double g,double b) {
   mat[1]=(unsigned char)(g*255);
   mat[2]=(unsigned char)(b*255);
 }
-void glsw_genlist(int n) { listcur=n; listn[n]=0; }
+void glsw_genlist(int n) {
+  if(n<0||n>=MAX_LISTS) {
+    listcur=-2;
+    return;
+  }
+  listcur=n;
+  listn[n]=0;
+}
 void glsw_endlist(void) { listcur=-1; }
 void glsw_calllist(int n) { drawlist(n); }
-void glsw_deletelist(int n) { listn[n]=0; }
+void glsw_deletelist(int n) {
+  if(n>=0&&n<MAX_LISTS)listn[n]=0;
+}
 void glsw_force(int on,double r,double g,double b) {
   force=on; frc[0]=(unsigned char)(r*255); frc[1]=(unsigned char)(g*255);
   frc[2]=(unsigned char)(b*255);

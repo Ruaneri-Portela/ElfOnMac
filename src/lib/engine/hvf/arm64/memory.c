@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "memory.h"
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string.h>
@@ -87,27 +89,71 @@ static int data_prot(uint64_t prot)
            (prot & 2 ? HVF_PAGE_R | HVF_PAGE_W : 0);
 }
 
-static int64_t allocate(struct hvf_memory *m, uint64_t hint, uint64_t len,
-                        uint64_t prot, int fd, uint64_t offset, uint64_t file_size)
+/* Mapeamentos com PROT_EXEC: apenas respaldados por arquivo, nunca W+X.
+ * Mapeamentos anonimos continuam somente dados (sem JIT). */
+static int exec_prot(uint64_t prot)
 {
-    if (data_prot(prot) < 0 || !len || len > LIMIT) return -22;
-    uint64_t n = up(len), start = m->heap_limit;
-    if (start >= LIMIT || n > LIMIT - start) return -12;
+    if (prot & ~7ULL) return -1;
+    int f = 0;
+    if (prot & 1) f |= HVF_PAGE_R;
+    if (prot & 2) f |= HVF_PAGE_W;
+    if (prot & 4) f |= HVF_PAGE_X;
+    if ((f & (HVF_PAGE_W | HVF_PAGE_X)) == (HVF_PAGE_W | HVF_PAGE_X)) return -1;
+    if ((f & HVF_PAGE_X) && !(f & HVF_PAGE_R)) f |= HVF_PAGE_R;
+    return f;
+}
+
+static int64_t allocate(struct hvf_memory *m, uint64_t hint, uint64_t len,
+                        uint64_t prot, int fd, uint64_t offset, uint64_t file_size,
+                        int fixed)
+{
+    int perm = fd >= 0 ? exec_prot(prot) : data_prot(prot);
+    if (perm < 0 || !len || len > LIMIT) return -22;
+    uint64_t n = up(len), base = 0;
+    if (fixed) {
+        /* MAP_FIXED nao destrutivo: so substitui paginas livres ou
+         * reservas inacessiveis (PROT_NONE) do proprio convidado. */
+        uint64_t end;
+        if (!page_range(hint, len, HVF_USER_BASE, LIMIT, &end)) return -22;
+        /* Pode substituir apenas mapeamentos dinamicos do proprio
+         * convidado (o ld.so remapeia segmentos do mesmo arquivo);
+         * imagem e stack nunca sao sobrescritas. */
+        for (uint64_t a = hint; a < end; a += PAGE) {
+            unsigned f = m->flags[a / PAGE];
+            if ((f & (HVF_PAGE_R | HVF_PAGE_W | HVF_PAGE_X)) &&
+                !(f & HVF_PAGE_DYNAMIC)) {
+                if (getenv("ELFONMAC_DEBUG"))
+                    fprintf(stderr, "[HVF] fixed conflict at %#llx flags=%#x\n",
+                            (unsigned long long)a, f);
+                return -22;
+            }
+        }
+        for (uint64_t a = hint; a < end; a += PAGE) set_page(m, a, 0);
+        base = hint;
+    } else {
+    /* Topo para baixo dentro da faixa do heap: o brk cresce para cima a
+     * partir da imagem e mmap desce do topo, sem disputar a mesma area. */
+    uint64_t lower = m->heap_limit;
+    if (lower >= LIMIT || n > LIMIT - lower) return -12;
     uint64_t end;
-    if (page_range(hint, len, start, LIMIT, &end)) {
+    int found = 0;
+    if (page_range(hint, len, lower, LIMIT, &end)) {
         uint64_t a;
         for (a = hint; a < end && !m->flags[a / PAGE]; a += PAGE) {}
-        if (a == end) start = hint;
+        if (a == end) { base = hint; found = 1; }
     }
-    uint64_t run = 0, base = 0;
-    for (uint64_t a = start; a < LIMIT; a += PAGE) {
-        if (m->flags[a / PAGE]) { run = 0; continue; }
-        if (!run) base = a;
-        run += PAGE;
-        if (run != n) continue;
+    for (uint64_t start = LIMIT - n; !found; start -= PAGE) {
+        uint64_t a;
+        for (a = start; a < start + n && !m->flags[a / PAGE]; a += PAGE) {}
+        if (a == start + n) { base = start; found = 1; break; }
+        if (start <= lower) break;
+    }
+    if (!found) return -12;
+    }
+    {
         memset(m->ram + base, 0, (size_t)n);
         if (fd >= 0) {
-            uint64_t available = file_size - offset;
+            uint64_t available = file_size > offset ? file_size - offset : 0;
             uint64_t count = available < n ? available : n;
             uint64_t done = 0;
             while (done < count) {
@@ -122,47 +168,51 @@ static int64_t allocate(struct hvf_memory *m, uint64_t hint, uint64_t len,
             }
         }
         for (uint64_t p = base; p < base + n; p += PAGE)
-            set_page(m, p, HVF_PAGE_DYNAMIC | (unsigned)data_prot(prot));
+            set_page(m, p, HVF_PAGE_DYNAMIC | (unsigned)perm);
         return (int64_t)base;
     }
-    return -12;
 }
 
 int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t len,
                  uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset)
 {
     (void)fd;
-    if (flags != 0x22 || offset) return -22;
-    return allocate(m, hint, len, prot, -1, 0, 0);
+    if ((flags != 0x22 && flags != 0x32) || offset) return -22;
+    return allocate(m, hint, len, prot, -1, 0, 0, flags == 0x32);
 }
 
 int64_t hvf_mmap_file(struct hvf_memory *m, uint64_t hint, uint64_t len,
                      uint64_t prot, uint64_t flags, int fd, uint64_t offset)
 {
-    if (flags != 2 || (offset & (PAGE - 1)) || offset > INT64_MAX ||
-        !len || len > LIMIT || data_prot(prot) < 0) return -22;
+    if ((flags != 2 && flags != 0x12) || (offset & (PAGE - 1)) ||
+        offset > INT64_MAX || !len || len > LIMIT || exec_prot(prot) < 0)
+        return -22;
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) return -9;
     if (!S_ISREG(st.st_mode) || st.st_size < 0) return -19;
     uint64_t size = (uint64_t)st.st_size;
-    /* A private snapshot cannot model SIGBUS on whole pages past EOF.
-     * Reject such ranges rather than silently exposing zero pages. */
-    if (offset >= size || up(len) > up(size - offset)) return -22;
-    return allocate(m, hint, len, prot, fd, offset, size);
+    /* Mapeia ate o fim do arquivo: paginas alem do EOF ficam zeradas (o
+     * ld.so mapeia a extensao .bss junto com a biblioteca). Sem SIGBUS. */
+    if (offset >= size) return -22;
+    return allocate(m, hint, len, prot, fd, offset, size, flags == 0x12);
 }
 
 int64_t hvf_mprotect(struct hvf_memory *m, uint64_t a, uint64_t len,
                      uint64_t prot)
 {
-    int f = data_prot(prot);
+    int f = exec_prot(prot);
     uint64_t end;
     if (f < 0 || (a & (PAGE - 1))) return -22;
+    if ((f & (HVF_PAGE_W | HVF_PAGE_X)) == (HVF_PAGE_W | HVF_PAGE_X))
+        return -22; /* nunca W+X */
     if (!len) return 0;
-    if (!page_range(a, len, m->heap_limit, LIMIT, &end)) return -22;
+    /* Paginas de imagem tambem podem mudar de permissao (RELRO do ld.so);
+     * so paginas realmente mapeadas sao aceitas. */
+    if (!page_range(a, len, HVF_USER_BASE, LIMIT, &end)) return -22;
     for (uint64_t p = a; p < end; p += PAGE)
-        if (!(m->flags[p / PAGE] & HVF_PAGE_DYNAMIC)) return -12;
+        if (!m->flags[p / PAGE]) return -12;
     for (uint64_t p = a; p < end; p += PAGE)
-        set_page(m, p, HVF_PAGE_DYNAMIC | (unsigned)f);
+        set_page(m, p, (m->flags[p / PAGE] & HVF_PAGE_DYNAMIC) | (unsigned)f);
     return 0;
 }
 

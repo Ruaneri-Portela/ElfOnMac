@@ -13,9 +13,11 @@
  * signal and the existing crash handler still sees it. */
 #define _DARWIN_C_SOURCE
 #include "mach_demand.h"
+#include "elfonmac.h"
 #include <errno.h>
 #include <stdio.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/thread_act.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -99,8 +101,77 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
         mprotect((void *)page, page_size, prot) == 0)
       rc = KERN_SUCCESS;
   }
+  int mrs_done = 0;
+  /* Salto que perdeu o x18 num retorno de excecao: o pc caiu num endereco
+   * nulo. Retoma num stub que recarrega o x18 do shadow desta thread e
+   * salta para ele (ou retorna, se o shadow estiver vazio). */
+  if (req->Head.msgh_id == EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY &&
+      req->exception == EXC_BAD_ACCESS && req->flavor == ARM_THREAD_STATE64 &&
+      req->old_stateCnt >= ARM_THREAD_STATE64_COUNT) {
+    uint64_t pc = 0;
+    memcpy(&pc, &req->old_state[64], sizeof(pc));
+    static unsigned x18_recoveries;
+    if (pc < 0x10000 && x18_recoveries < 100000) {
+      extern uintptr_t eom_x18_lookup_stub(void);
+      uintptr_t stub = eom_x18_lookup_stub();
+      if (stub) {
+        x18_recoveries++;
+        rep->flavor = ARM_THREAD_STATE64;
+        rep->new_stateCnt = ARM_THREAD_STATE64_COUNT;
+        memcpy(rep->new_state, req->old_state,
+               ARM_THREAD_STATE64_COUNT * sizeof(natural_t));
+        memcpy(&rep->new_state[64], &stub, sizeof(stub));
+        rc = KERN_SUCCESS;
+        mrs_done = 1;
+      }
+    }
+  }
+  /* Instrucoes ilegais: MRS de registradores ID (o Linux emula a EL0, o
+   * macOS levanta EXC_BAD_INSTRUCTION). Emula e retoma em pc+4. */
+  if (req->Head.msgh_id == EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY &&
+      req->exception == EXC_BAD_INSTRUCTION &&
+      req->flavor == ARM_THREAD_STATE64 &&
+      req->old_stateCnt >= ARM_THREAD_STATE64_COUNT) {
+    uint64_t pc = 0;
+    memcpy(&pc, &req->old_state[64], sizeof(pc));
+    uint32_t ins = 0;
+    mach_vm_size_t got = 0;
+    /* A task port do request e a do processo que falhou: apos fork o
+     * filho herda o exception port do pai, entao mach_task_self() aqui
+     * pode ser o pai e ler a instrucao errada. */
+    mach_port_t fault_task = req->task.name ? req->task.name
+                                            : mach_task_self();
+    if (pc && (pc & 3) == 0 &&
+        mach_vm_read_overwrite(fault_task,
+                               (mach_vm_address_t)pc, sizeof(ins),
+                               (mach_vm_address_t)(uintptr_t)&ins,
+                               &got) == KERN_SUCCESS && got == sizeof(ins)) {
+      if (getenv("EOM_DEMAND_DEBUG"))
+        fprintf(stderr, "[ILL] pc=%#llx ins=%#x\n",
+                (unsigned long long)pc, ins);
+      uint32_t op = ins & 0xffffffe0u;
+      if (op == 0xd5380000u || op == 0xd53b0020u || op == 0xd53b00e0u ||
+          (op & 0xfffff000u) == 0xd5380000u) {
+        unsigned rt = ins & 31;
+        uint64_t val = op == 0xd5380000u ? 0x410fd034ULL
+                     : op == 0xd53b0020u ? 0x8444c004ULL
+                     : op == 0xd53b00e0u ? 0x4ULL
+                     : op == 0xd5380400u ? 0xff0011ULL : 0ULL;
+        rep->flavor = ARM_THREAD_STATE64;
+        rep->new_stateCnt = ARM_THREAD_STATE64_COUNT;
+        memcpy(rep->new_state, req->old_state,
+               ARM_THREAD_STATE64_COUNT * sizeof(natural_t));
+        if (rt < 31)
+          memcpy(&rep->new_state[rt * 2], &val, sizeof(val));
+        uint64_t npc = pc + 4;
+        memcpy(&rep->new_state[64], &npc, sizeof(npc));
+        rc = KERN_SUCCESS;
+        mrs_done = 1;
+      }
+    }
+  }
   rep->RetCode = rc;
-  if (rc == KERN_SUCCESS) {
+  if (rc == KERN_SUCCESS && !mrs_done) {
     rep->flavor = ARM_THREAD_STATE64;
     rep->new_stateCnt = ARM_THREAD_STATE64_COUNT;
     memcpy(rep->new_state, req->old_state,
@@ -116,16 +187,31 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
     if (stub)
       memcpy(&rep->new_state[64], &stub, sizeof(stub));
   }
-  if (getenv("EOM_DEMAND_DEBUG"))
+  if (getenv("EOM_DEMAND_DEBUG")) {
+    uint64_t pc = 0, lr = 0, x18 = 0;
+    if (req->flavor == ARM_THREAD_STATE64 && req->old_stateCnt >= ARM_THREAD_STATE64_COUNT) {
+      memcpy(&pc, &req->old_state[64], sizeof(pc));
+      memcpy(&lr, &req->old_state[60], sizeof(lr));
+      memcpy(&x18, &req->old_state[18], sizeof(x18));
+    }
+    uintptr_t offset = 0, lr_offset = 0;
+    const char *module = pc ? eom_module_name((uintptr_t)pc, &offset) : NULL;
+    const char *caller = lr ? eom_module_name((uintptr_t)lr, &lr_offset) : NULL;
     fprintf(stderr,
-            "[DEMAND] id=%u exc=%d code=%llu/%#llx flavor=%d stateCnt=%u -> %d\n",
+            "[DEMAND] id=%u exc=%d code=%llu/%#llx pc=%#llx (%s+%#llx) "
+            "lr=%#llx (%s+%#llx) x18=%#llx flavor=%d stateCnt=%u -> %d\n",
             req->Head.msgh_id, (int)req->exception,
-            (unsigned long long)code0, (unsigned long long)code1,
+            (unsigned long long)code0, (unsigned long long)code1, (unsigned long long)pc,
+            module ? module : "?", (unsigned long long)offset,
+            (unsigned long long)lr, caller ? caller : "?", (unsigned long long)lr_offset,
+            (unsigned long long)x18,
             (int)req->flavor, req->old_stateCnt, (int)rc);
+  }
 }
 
 static void *server_main(void *unused) {
   (void)unused;
+  pthread_setname_np("eom-demand");
   for (;;) {
     union {
       exc_state_request_t req;

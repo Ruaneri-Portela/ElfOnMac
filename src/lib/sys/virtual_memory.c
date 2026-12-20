@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #define MAX_REGIONS 4096
@@ -45,12 +47,15 @@ static int covered(uintptr_t lo,uintptr_t hi,int dynamic,int require,int anonymo
   }
   return cur>=hi;
 }
+static int vmdbg(void){return getenv("EOM_VMDEBUG")!=NULL;}
 static void insert(region r){
+  if(vmdbg())fprintf(stderr,"[VM] insert %#lx-%#lx prot=%d\n",(unsigned long)r.lo,(unsigned long)r.hi,r.prot);
   size_t i=0;while(i<count&&regions[i].lo<r.lo)i++;
   memmove(regions+i+1,regions+i,(count-i)*sizeof(region));
   regions[i]=r;count++;
 }
 static void split(uintptr_t pos){
+  if(vmdbg())fprintf(stderr,"[VM] split at %#lx\n",(unsigned long)pos);
   for(size_t i=0;i<count;i++){
     region r=regions[i];
     if(r.lo<pos&&pos<r.hi){
@@ -59,6 +64,7 @@ static void split(uintptr_t pos){
   }
 }
 static void erase(uintptr_t lo,uintptr_t hi){
+  if(vmdbg())fprintf(stderr,"[VM] erase %#lx-%#lx\n",(unsigned long)lo,(unsigned long)hi);
   split(lo);split(hi);
   for(size_t i=0;i<count;){
     region r=regions[i];
@@ -88,8 +94,13 @@ int eom_vm_register_image(void *addr,size_t len){
   uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
   pthread_mutex_lock(&lock);
   int rc=0;
+  if(vmdbg())fprintf(stderr,"[VM] register_image %#lx-%#lx\n",(unsigned long)lo,(unsigned long)hi);
   if(count>=MAX_REGIONS||overlap(lo,hi))rc=err(EINVAL);
-  else insert((region){lo,hi,1,0,0,0});
+  /* O intervalo registrado cobre segmentos R-X e R-W da imagem (e a heap):
+   * representa memoria possuida pelo convidado, com as permissoes finas
+   * aplicadas nos mapeamentos reais. So READ fazia rseq/ptrace-POKE
+   * recusarem enderecos estaticos (.bss) validos. */
+  else insert((region){lo,hi,1 /*image*/,PROT_READ|PROT_WRITE|PROT_EXEC,0,0});
   pthread_mutex_unlock(&lock);return rc;
 }
 /* Deterministic bump allocator for debugging (EOM_FIXED_LAYOUT=1): mmap at
@@ -113,7 +124,8 @@ static void *fixed_alloc(size_t n,int prot,int flags,int fd,off_t off){
   return MAP_FAILED;
 }
 
-void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace){
+static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace,
+                    size_t padding){
   pthread_once(&once,init_once);
   uintptr_t lo,hi;
   int fixed=!!(flags&MAP_FIXED);
@@ -143,7 +155,17 @@ void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int n
   if(!fixed&&n>budget-used){errno=ENOMEM;goto done;}
   if(!fixed&&!noreplace&&fixed_layout())
     p=fixed_alloc(n,prot,flags,fd,off);
-  else
+  else if (padding) {
+    /* Leave gaps on both sides for ARM64 branch trampolines. One end
+     * of a large image can be outside branch range of the other. */
+    p = mmap(NULL, n + 2 * padding, prot, flags, fd, off);
+    if (p != MAP_FAILED) {
+      char *image = (char *)p + padding;
+      munmap(p, padding);
+      munmap(image + n, padding);
+      p = image;
+    }
+  } else
     p=mmap(addr,n,prot,flags,fd,off);
   if(p==MAP_FAILED)goto done;
   if(noreplace&&p!=addr){munmap(p,n);p=MAP_FAILED;errno=EEXIST;goto done;}
@@ -154,6 +176,15 @@ void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int n
 done:
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
   return p;
+}
+void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace){
+  return eom_vm_map_region(addr,len,prot,flags,fd,off,noreplace,0);
+}
+
+void *eom_vm_map_code_image(size_t len) {
+  const size_t padding = 8ULL * 1024 * 1024;
+  return eom_vm_map_region(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                -1, 0, 0, padding);
 }
 int eom_vm_unmap(void *addr,size_t len){
   pthread_once(&once,init_once);
@@ -240,7 +271,13 @@ size_t eom_vm_find_word(uint64_t needle,uintptr_t *out,size_t max,size_t budget)
     for(uintptr_t a=r->lo;a+8<=r->hi&&n<max&&scanned<budget;a+=4096){
       size_t chunk=r->hi-a<4096?r->hi-a:4096;
       unsigned char buf[4096];
-      memcpy(buf,(void *)a,chunk);
+      /* The registry can be more optimistic than the real mapping (a
+       * file-backed page past EOF raises SIGBUS on a plain read). */
+      mach_vm_size_t got=0;
+      if(mach_vm_read_overwrite(mach_task_self(),(mach_vm_address_t)a,
+                                (mach_vm_size_t)chunk,
+                                (mach_vm_address_t)(uintptr_t)buf,&got)!=KERN_SUCCESS||
+         got!=chunk){scanned+=chunk;continue;}
       for(size_t o=0;o+8<=chunk;o+=8)
         if(*(uint64_t *)(buf+o)==needle&&n<max)out[n++]=a+o;
       scanned+=chunk;
@@ -257,11 +294,23 @@ int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *sha
   uintptr_t a=(uintptr_t)addr;int r=0;
   pthread_once(&once,init_once);
   pthread_mutex_lock(&lock);
+  /* Registros podem se sobrepor (arena PROT_NONE reservada + imagem
+   * montada dentro dela). Prefira a maior protecao e, em empate, a regiao
+   * mais especifica, em vez da primeira na ordem de endereco. */
+  int best=-1;
+  uintptr_t bestspan=~0;
   for(size_t i=0;i<count;i++)if(a>=regions[i].lo&&a<regions[i].hi){
-    if(lo)*lo=regions[i].lo;if(hi)*hi=regions[i].hi;
-    if(prot)*prot=regions[i].prot;if(shared)*shared=regions[i].shared;
-    if(anon)*anon=regions[i].anonymous;
-    r=1;break;
+    uintptr_t span=regions[i].hi-regions[i].lo;
+    if(best<0||regions[i].prot>regions[best].prot||
+       (regions[i].prot==regions[best].prot&&span<bestspan)){
+      best=(int)i;bestspan=span;
+    }
+  }
+  if(best>=0){
+    if(lo)*lo=regions[best].lo;if(hi)*hi=regions[best].hi;
+    if(prot)*prot=regions[best].prot;if(shared)*shared=regions[best].shared;
+    if(anon)*anon=regions[best].anonymous;
+    r=1;
   }
   pthread_mutex_unlock(&lock);
   return r;

@@ -37,7 +37,9 @@ int main(int argc,char **argv){
   assert(!eom_thread_reserve());assert(!eom_thread_reserve());
   assert(eom_thread_reserve()==-1&&errno==EAGAIN);
   eom_thread_refund();assert(!eom_thread_reserve());
-  assert(eom_guest_kill(0,0)==-1&&errno==EPERM);
+  /* pid 0: proprio grupo de processos, restrito a membros visiveis nesta
+   * raiz; -1 (broadcast) continua recusado. */
+  assert(!eom_guest_kill(0,0));
   assert(eom_guest_kill(-1,0)==-1&&errno==EPERM);
   /* Unknown pids report "no such process", as the Linux kernel does for a
    * reaped child, without revealing whether the host pid exists. */

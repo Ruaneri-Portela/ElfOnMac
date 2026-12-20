@@ -17,8 +17,16 @@ def elf(code, pie=False):
                      OFFSET + len(code), OFFSET + len(code), 4096)
     return (eh + ph).ljust(OFFSET, b"\0") + code
 
-# getpid() -> 1; exit(getpid() + 41) -> 42, distinct from runtime failure.
-code = struct.pack("<IIIII", 0xd2801588, 0xd4000001, 0x9100a400, 0xd2800ba8, 0xd4000001)
+# getpid() must be nonzero; a success path exits 42, distinct from runtime failure.
+code = struct.pack("<IIIIIIII",
+                   0xd2801588,  # mov x8, #172 (getpid)
+                   0xd4000001,  # svc #0
+                   0xb4000060,  # cbz x0, fail
+                   0xd2800540,  # mov x0, #42
+                   0x14000002,  # b exit
+                   0xd2800020,  # fail: mov x0, #1
+                   0xd2800bc8,  # exit: mov x8, #94
+                   0xd4000001)  # svc #0
 exe = str(pathlib.Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory() as tmp:
     guest = pathlib.Path(tmp) / "guest.elf"

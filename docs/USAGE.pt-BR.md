@@ -11,15 +11,38 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 4
 ```
 
-Use `-DCMAKE_OSX_ARCHITECTURES=arm64` ou `x86_64` para um alvo único e execute no Mac correspondente. Builds universais não são suportados. Para dependências em prefixos diferentes, passe `-DCMAKE_PREFIX_PATH="$(brew --prefix)"`. Se a detecção falhar, defina `X11_INCLUDE_DIR`, `X11_LIBRARY`, `X11_PROTO_INCLUDE_DIR` e, no Intel, `CAPSTONE_INCLUDE_DIR` / `CAPSTONE_LIBRARY`. O build rejeita o stub X11 incompleto do Tk.framework.
+Use `-DCMAKE_OSX_ARCHITECTURES=arm64` ou `x86_64` para uma compilação de ISA única. Para criar um bundle universal, compile os dois slices com dependências X11 e Capstone correspondentes à arquitetura e combine-os:
 
-O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxiliar legado de empacotamento Intel/MacPorts; inspecione as dependências das dylibs com `otool -L` antes de distribuir. Não é um empacotador genérico Homebrew/Apple Silicon validado.
+Outros switches do CMake: `-DEOM_ENABLE_HVF=OFF` (desativa o runner HVF
+experimental), `-DEOM_PORTABLE_TESTS_ONLY=ON` (só regressões de host) e
+`-DEOM_TEST_SANITIZERS=ON` (ASan/UBSan nos testes portáveis).
+
+```sh
+EOM_ARM64_PREFIX="$(brew --prefix)" \
+EOM_X86_64_PREFIX="/caminho/para/dependencias-x86_64" \
+  scripts/universal-bundle.sh
+```
+
+O script executa builds CMake separados, combina o executável e cada dylib empacotada com `lipo` e falha se os conjuntos de dependências divergirem. O prefixo x86_64 deve conter versões x86_64 das dependências necessárias; compilar no Apple Silicon não cria esses slices automaticamente.
+
+Se as arquiteturas forem compiladas em Macs separados, copie os dois diretórios de build completos para um dos Macs e combine os slices pré-compilados:
+
+```sh
+EOM_ARM64_BUILD_DIR="$PWD/build-arm64" \
+EOM_X86_64_BUILD_DIR="$PWD/build-x86_64" \
+  scripts/universal-bundle.sh
+```
+
+Cada diretório precisa conter `ElfOnMac` e suas dependências `lib/*.dylib`. O script verifica a arquitetura de cada slice antes de combiná-los. Valide o bundle resultante nos dois hosts antes de distribuir. O build rejeita o stub X11 incompleto do Tk.framework.
+
+O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxiliar legado de empacotamento Intel/MacPorts; inspecione as dependências das dylibs com `otool -L` antes de distribuir.
 
 ## Interface de execução
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
-         [--block DEV[,DEV...]] [--chroot-hard MODE] [--tmp DIR]
+ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gl]
+         [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
+         [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
 ```
 
@@ -28,8 +51,12 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 | `--root DIR`, `--chroot DIR` | Traduz caminhos relativos à raiz do convidado |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Mapeamento repetível de diretórios para caminho absoluto do convidado |
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
+| `--x11` | Verifica o display X11 indicado por `DISPLAY` (XQuartz) e expõe no `--root` o socket e o `XAUTHORITY`; aborta antes do convidado se o display não abrir |
+| `--pulseaudio` | Verifica o servidor PulseAudio (socket Unix de `PULSE_SERVER`, `PULSE_RUNTIME_PATH` ou `XDG_RUNTIME_DIR`) com `PULSE_COOKIE`, mascara o socket em `/dev/pulseaudio/native` com cookie e configuração do cliente e os encaminha; aborta antes do convidado se o servidor não responder |
+| `--gl` | Expõe o shim GL do convidado: monta o diretório em `/run/eom/gl`, força OpenGL na GPU do host (`EOM_GL_HARDWARE`) e expõe o shim Vulkan/MoltenVK quando presente; aborta antes do convidado se o shim não existir. Execs do convidado mantêm o caminho em processo a menos que o processo já tenha criado um contexto CGL ou que o ELF alvo linke GL/EGL/Vulkan; `EOM_NO_INPROC_EXEC=1` força um re-exec real |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
+| `--backend native\|hvf` | Seleciona a engine de execução (padrão `native`). `hvf` é o runner experimental ARM64 sobre Hypervisor.framework, disponível em builds Apple Silicon com `EOM_ENABLE_HVF` (ligado por padrão); aceita apenas `--root`/`--chroot` e rejeita outras opções do loader |
 | `--chroot-hard MODE` | Modo de isolamento: `one-shot` (sem chroot), `userland` (chroot emulado no processo) ou `macos` (`chroot(2)` nativo do macOS, exige root) |
 | `--tmp DIR`, `--tmp_path DIR` | Força o diretório `/tmp` do convidado (criado se preciso); vale também dentro de `--root` |
 | `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
@@ -39,13 +66,34 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--net IFACE[,IFACE...]]
 
 Opções com valor também aceitam a forma `--opcao=valor`.
 
+Com o XQuartz aberto, use `--x11` para iniciar um aplicativo X11 em uma raiz
+emulada. Por exemplo, com o HardInfo2 e um pacote de fontes como `font-dejavu`
+instalados na raiz Alpine. Se essa raiz tiver o wrapper de compatibilidade
+do HardInfo2, inicie pelo shell do convidado:
+
+```sh
+./build/ElfOnMac --root assets/eom-alpine --x11 /bin/sh \
+  -c 'hardinfo2 --skip-benchmarks'
+```
+
+Nas versões do Alpine que usam Glycin com Bubblewrap, o wrapper seleciona uma
+versão compatível do GdkPixbuf para o HardInfo2. Chamar `/usr/bin/hardinfo2`
+diretamente ignora o wrapper. O motor nativo rejeita a criação de namespaces
+com `ENOSYS`; `--root` e `--bind` não fornecem o isolamento dos namespaces Linux.
+
+O HardInfo2 lê o modelo do Mac e, nos hosts com bateria, a carga e o estado
+da alimentação elétrica no `/sys` sintético da sessão. Os dados de rede e
+de dispositivos de bloco seguem as opções `--net` e `--block`.
+
 `--exec` é um protocolo interno de reentrada usado por `execve`, não a interface pública. Sem root/binds, um alvo inicial não ELF pode ser encaminhado ao `execv` Darwin; o exec convidado não usa esse fallback nativo. O exec convidado resolve cadeias limitadas de shebang (um argumento opcional por interpretador) e transporta argv/envp, root e binds. A entrada inicial espera ELF, não é um executor genérico de scripts.
 
 ## Rede
 
 Dentro de `--root`, nenhuma interface do host é exposta sem `--net`; sem raiz, todas continuam visíveis como antes. `--net en4` (ou uma lista separada por vírgula, ou opções repetidas) expõe apenas as interfaces escolhidas em `/proc/net/dev`, `/proc/net/route`, `/sys/class/net` e nas chamadas emuladas de netlink/ioctl, incluindo endereços MAC e contadores de tráfego. `--net all` expõe tudo e `--net none` não expõe nada. O loopback usa o nome Linux `lo` (`--net lo`).
 
-A mesma lista limita o acesso a sockets IP: sem interface permitida, `socket()` IPv4/IPv6 falha com `EACCES`; com exatamente uma interface, o socket é preso a ela via `IP_BOUND_IF`/`IPV6_BOUND_IF`; com várias, `bind` de endereço específico e `connect`/`sendto` são conferidos pelo endereço ou pela rota. Listeners em wildcard com várias interfaces não ficam confinados ao conjunto; use uma única interface para confinamento total. `SO_BINDTODEVICE` é traduzido para o mesmo mecanismo e recusado para interfaces fora da lista. Sockets AF_UNIX não são afetados. É uma política visível ao convidado, não uma barreira de segurança contra o processo convidado, que ainda roda com as permissões do host.
+Os hooks nativos de syscall também negam sockets IP quando a allowlist está vazia, prendem sockets à interface quando apenas uma é selecionada e verificam a interface de rota/origem em connect/send e binds explícitos. Com várias interfaces selecionadas, listeners wildcard são negados porque este caminho não consegue prender um socket Darwin a várias interfaces. Isso é mediação no processo, não um namespace de rede do kernel nem uma fronteira de segurança; APIs host não mediadas e corridas não são cobertas.
+
+A mesma lista limita o acesso a sockets IP: sem interface permitida, `socket()` IPv4/IPv6 falha com `EACCES`; com exatamente uma interface, o socket é preso a ela via `IP_BOUND_IF`/`IPV6_BOUND_IF`; com várias, `bind` de endereço específico e `connect`/`sendto` são conferidos pelo endereço ou pela rota, enquanto listeners wildcard são recusados. `SO_BINDTODEVICE` é traduzido para o mesmo mecanismo e recusado para interfaces fora da lista. Sockets AF_UNIX não são afetados. É uma política visível ao convidado, não uma barreira de segurança contra o processo convidado, que ainda roda com as permissões do host.
 
 ## Dispositivos de bloco
 
@@ -78,15 +126,22 @@ Sem `--root` o convidado roda como um processo macOS normal: enxerga `/dev`, `/t
 Com `--root DIR` o convidado fica restrito a `DIR` mais os binds declarados:
 
 - **Caminhos**: caminhos absolutos do convidado resolvem sob `DIR`; binds vencem pelo maior prefixo; `/Users/<user>` é traduzido para `/home/<user>` (e `HOME` é reescrito).
-- **/dev**: diretório sintético (estável por raiz, em `/tmp/eom.dev.<hash>`) com os devices do host em nomes Linux: `null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`, `pts/N` (mapeado para `ttysNNN`), `stdin`/`stdout`/`stderr` e aliases `sd[a-z][N]` para `/dev/disk*`. O conteúdo de `/dev` do rootfs não aparece.
+- **/dev**: diretório sintético sob o tmp root da sessão (`EOM_TMP_DIR`, estável entre execs) com os devices do host em nomes Linux: `null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`, `pts/N` (mapeado para `ttysNNN`), `stdin`/`stdout`/`stderr` e aliases `sd[a-z][N]` para `/dev/disk*`. O conteúdo de `/dev` do rootfs não aparece.
 - **/tmp**: o `DIR/tmp` do rootfs por padrão; `--tmp DIR2` força `DIR2` (também fora do chroot).
 - **Mounts**: `/proc/mounts`, `/proc/self/mounts` e `/proc/<pid>/mountinfo` listam apenas `/dev/root /` e os binds, nunca a tabela de mounts do host.
-- **Processos**: `/proc` lista apenas os processos da sessão do convidado (mais o pid 1 virtual), e `/proc/<pid>` de processos do host não é materializado.
+- **Processos**: `/proc` lista processos de sessões convidadas que usam o mesmo diretório raiz (mais o pid 1 virtual), inclusive entre instâncias separadas do launcher; sessões com raízes diferentes ficam ocultas. `/proc/<pid>` de processos do host sem relação não é materializado. Isso emula visibilidade, não é uma barreira de segurança.
 - **Blocks**: `/proc/partitions` e `/sys/block` derivam do `/dev` mapeado (`sd*`), não dos discos do host.
 - **Credenciais**: os arquivos de status do `/proc` reportam uid/gid 0 (root); `id`, `setuid` e afins usam a camada de credenciais virtuais.
 - **Rede**: governada por `--net` (padrão: nenhuma dentro de `--root`).
 
 Essa emulação é uma camada de conveniência, não uma barreira de segurança: binds e permissões do usuário do host continuam valendo.
+
+Em um host ARM64, a integração com BusyBox abaixo exercita `/proc` por meio de dois processos independentes do launcher: a mesma raiz consegue ler o PID do convidado ativo, outra raiz não consegue, e o PID desaparece após a saída.
+
+```sh
+python3 tests/root_process_visibility_integration.py \
+  --launcher ./build/ElfOnMac --guest ./assets/busybox.elf
+```
 
 ## Ambiente e diagnóstico
 
@@ -104,7 +159,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_GUEST_NO_NEW_PRIVS` | Estado virtual de no_new_privs |
 | `EOM_TMP_DIR` | Diretório temporário do convidado compartilhado entre execs |
 | `EOM_NATIVE_HELPERS=1` | Usa helpers legados do host (dump/traceroute) fora de root/binds |
-| `EOM_INPROC_EXEC=1` | Força exec em processo |
+| `EOM_INPROC_EXEC=1` | Força exec em processo (também sobrepõe a exceção de re-exec do `--gl`; inseguro para filhos GL após fork) |
 | `EOM_NO_INPROC_EXEC=1` | Desativa exec em processo (é o padrão dentro de chroots) |
 | `EOM_BLOCK_SIGCHLD=1` | Semântica POSIX estrita da máscara de SIGCHLD |
 | `EOM_NO_SIGALTSTACK=1` | Não expõe a pilha alternativa de sinais do convidado |
@@ -154,7 +209,8 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_CRASH_FULL=1` | Dump completo de registradores no crash |
 | `EOM_CRASH_KEEP_SEGV=1` | Mantém o handler do loader para SEGV/BUS/ILL |
 | **Substituições de estabilidade (diagnóstico)** | |
-| `EOM_NO_PTR_RECOVER=1` | Desativa recuperação de ponteiros do crash handler |
+| `EOM_PTR_RECOVER=1` | Habilita recuperação de ponteiros do crash handler (desligada por padrão) |
+| `EOM_NO_PTR_RECOVER=1` | Desativa a recuperação de ponteiro de imagem bruta no dispatcher de syscalls |
 | `EOM_NO_PTR_BOUND_FIXUP=1` | Desativa fixup de ponteiro de imagem delimitado |
 | `EOM_NO_TP_RECOVER=1` | Desativa a recuperação de TP-lixo |
 | `EOM_NO_BRIDGE=1` | Desativa a ponte de sinais do convidado |
@@ -171,6 +227,9 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_X18_NO_CACHE=1` | Desativa o cache da lista de patches do rewriter |
 | **Ferramentas avançadas de layout/debug** | |
 | `EOM_FIXED_LAYOUT=1` | Layout determinístico do convidado |
+| `EOM_VMDEBUG=1` | Rastros de mapeamento de memória virtual |
+| `EOM_RO_GUARD_ADDR` | Torna somente-leitura a página de ADDR para capturar o primeiro escritor (diagnóstico) |
+| `EOM_CRASH_LOG` | Anexa o diagnóstico de crash neste arquivo |
 | `EOM_GUARD_SEM=1` | Protege a página do campo sem_t (com SEM_ADDR) |
 | `EOM_GUARD_SEM_ADDR` | Endereço absoluto do campo protegido |
 | `EOM_GUARD_UCTX=1` | Protege páginas do ucontext durante handlers |
@@ -185,10 +244,16 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_SKIP_HANDLER=1` | Pula a execução de handlers do convidado |
 | `EOM_SKIP_FUTEX_WAKE=1` | Ignora chamadas de futex wake |
 | `EOM_ALLOC_CHECK=1` | Canários de alocação |
+| `EOM_GL_HARDWARE=1` | Força o caminho OpenGL de hardware (CGL); definido por `--gl` |
+| `ELFONMAC_VULKAN_LIBRARY` | Dylib do MoltenVK usada pelo shim Vulkan (detectada quando ausente) |
 
-Variáveis padrão herdam o valor do host: `HOME`, `TMPDIR`, `DISPLAY`, `LD_LIBRARY_PATH`, `LD_BIND_NOW`, `POSIXLY_CORRECT`.
+Variáveis padrão herdam o valor do host: `HOME`, `TMPDIR`, `DISPLAY`,
+`XAUTHORITY`, `LD_LIBRARY_PATH`, `LD_BIND_NOW`, `POSIXLY_CORRECT` e as
+variáveis de descoberta do PulseAudio (`PULSE_SERVER`, `PULSE_COOKIE`,
+`PULSE_CLIENTCONFIG`, `PULSE_RUNTIME_PATH`, `XDG_RUNTIME_DIR`,
+`XDG_CONFIG_HOME`).
 
-`EOM_SESSION_FD`, `EOM_CRED_STATE`, `EOM_TMP_DIR` e `EOM_SUPERVISED` são controles internos, não configurações de usuário. O adaptador exec reserva `EOM_*`, `ELFONMAC_*` e `DYLD_*` contra substituições no envp convidado. Não é uma barreira de segurança.
+`EOM_SESSION_FD`, `EOM_CRED_STATE`, `EOM_TMP_DIR`, `EOM_TMP_FORCED` e `EOM_SUPERVISED` são controles internos, não configurações de usuário. `EOM_TMP_DIR` realoca o tmp root privado da sessão; apenas `EOM_TMP_FORCED` (definido por `--tmp`/`--tmp_path`) faz o `/tmp` do convidado segui-lo dentro de `--root`. O adaptador exec reserva `EOM_*`, `ELFONMAC_*` e `DYLD_*` contra substituições no envp convidado. Não é uma barreira de segurança.
 
 ## Limites de recursos e testes seguros
 
@@ -213,6 +278,116 @@ python3 scripts/supervise.py --wall-seconds 120 --rss-mib 1536 \
 
 O supervisor opcional cria um grupo de processos, amostra RSS/CPU e encerra o grupo ao atingir timeout, limite, interrupção ou saída do líder. Páginas compartilhadas podem ser contadas várias vezes; filhos breves podem escapar da amostragem de CPU. Mudanças de grupo/sessão do convidado supervisionado são restringidas; job control interativo é incompleto. Não é sandbox, limite rígido de memória ou garantia contra falhas do host. Sempre limite os testes e não execute ELFs não confiáveis nem testes que esgotem recursos do host.
 
+### Serviço local de processos
+
+`scripts/elfonmac_service.py` pode gerenciar o ciclo de vida de várias execuções do launcher sob um único serviço por usuário. Rode `serve` em primeiro plano (ou via `launchd`) e use `start`, `list` e `stop` em outro terminal:
+
+```sh
+mkdir -p "$HOME/.elfonmac"
+python3 scripts/elfonmac_service.py serve --socket "$HOME/.elfonmac/service.sock"
+# Em outro terminal:
+python3 scripts/elfonmac_service.py start --socket "$HOME/.elfonmac/service.sock" \
+  --name app -- ./build/ElfOnMac --root ./rootfs /bin/program
+python3 scripts/elfonmac_service.py list --socket "$HOME/.elfonmac/service.sock"
+python3 scripts/elfonmac_service.py stop --socket "$HOME/.elfonmac/service.sock" SESSION_ID
+```
+
+O socket usa modo `0600`; o serviço inicia cada comando em seu próprio grupo de processos e limpa descendentes quando o líder termina ou a sessão é parada. `shutdown` encerra todas as sessões e sai. É um serviço de ciclo de vida para o mesmo usuário, não um daemon privilegiado nem sandbox: código nativo pode escapar da limpeza do grupo, e o serviço não impõe limites agregados rígidos de recursos.
+
 ## Gráficos
 
-Com XQuartz ativo, compile os shims experimentais x86-64 com `ZIG=/path/to/zig sh src/lib/bind/build.sh`. A saída padrão é `/tmp/elfonmac_lib`. Consulte [Testes](TESTING.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md).
+Com XQuartz ativo, compile os shims experimentais com `ZIG=/path/to/zig sh src/lib/bind/build.sh` (X11/GL x86-64; saída padrão `/tmp/elfonmac_lib`). No Apple Silicon, `scripts/build-gl-shim.sh` compila os shims GL/Vulkan AArch64. Este caminho experimental usa X11/OpenGL por software e está disponível para convidados ARM64 e x86-64: implementa um subconjunto pequeno de Xlib/GL fixo e não significa que ambientes desktop completos funcionem.
+
+Para iniciar o `glxgears` dentro de um rootfs Debian ou Alpine x86-64 (instale, por exemplo, `mesa-utils` no Debian ou `mesa-demos` no Alpine):
+
+```sh
+EOM_GUEST_ROOT="$PWD/rootfs" sh tests/linux_amd64/run_glxgears.sh
+```
+
+O script inicia/verifica o XQuartz, define `DISPLAY=:0` para o convidado e executa `/usr/bin/glxgears` dentro de `--root`, sob supervisão. Use `EOM_GUEST_APP=/caminho/no/rootfs` para escolher outro executável. O rootfs deve corresponder à ISA x86-64 do host e conter as dependências Linux do aplicativo; XQuartz e os shims do convidado também são necessários. Consulte [Testes](TESTING.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md) para limitações.
+
+### Alpine ARM64: glxgears com Mesa
+
+No Apple Silicon, instale `mesa-demos`, `binutils` e `musl-dev` no rootfs
+Alpine. Com o XQuartz aberto, compile e pré-carregue o shim do convidado:
+
+```sh
+sh scripts/build-mesa-x18-shim.sh
+DISPLAY=unix/:0 LD_PRELOAD=/mnt/mesa-x18/mesa_x18_shim.so \
+MESA_SHADER_CACHE_DISABLE=true \
+timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 \
+  --bind "$PWD/build/mesa-x18:/mnt/mesa-x18" /usr/bin/glxgears
+```
+
+O shim reserva o registrador `x18` do Darwin nas funções LLVM geradas pelo
+renderizador llvmpipe do Mesa. Desativar o cache de shaders do Mesa impede
+que o teste carregue código gerado sem o shim. Validado com Mesa 26.3.1 e
+LLVM 23.1 do Alpine.
+
+### OpenGL da GPU do host com `--gl`
+
+`--gl` encaminha chamadas OpenGL/GLX de função fixa do convidado para um
+contexto CGL do macOS na GPU do host. Compile os shims ARM64 do convidado com
+`binutils` e `musl-dev` instalados no rootfs Alpine e execute com `--gl`:
+
+```sh
+sh scripts/build-gl-shim.sh            # saída: build/gl-shim/{libGL.so.1,libvulkan.so.1}
+DISPLAY=unix/:0 ELFONMAC_LIB_PATH="$PWD/build/gl-shim" \
+timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gl \
+  /usr/bin/glxgears
+```
+
+A opção verifica que o CGL cria um contexto 3.2 Core e que
+`$ELFONMAC_LIB_PATH/libGL.so.1` existe, monta o diretório em `/run/eom/gl`,
+o adiciona ao `LD_LIBRARY_PATH` e define `EOM_GL_HARDWARE`. Cada quadro é
+renderizado pelo OpenGL do macOS num FBO e apresentado na janela X11 do
+próprio convidado via `XPutImage`. Um shim `libvulkan.so.1` no mesmo
+diretório é exposto junto com o MoltenVK (`ELFONMAC_VULKAN_LIBRARY`), e
+aplicativos OpenGL ES/EGL usam o shim EGL/GLES que estiver colocado ali. A
+ponte implementa o subconjunto GL de função fixa (suficiente para o
+`glxgears`); os renderizadores modernos EGL/GLES e Vulkan do `mpv` ainda
+precisam dos pontos de entrada completos de shader/Vulkan e continuam no
+caminho Mesa (software) do rootfs por enquanto. Validado com `glxgears` no
+Alpine ARM64: a janela renderiza as engrenagens (captura `xwd`: 9975/10000
+pixels amostrados não pretos) pelo contexto CGL do host.
+
+Programas GL iniciados a partir de um shell do convidado também funcionam:
+com `EOM_GL_HARDWARE` definido, o ElfOnMac reexecuta o loader para o filho em
+vez de reentrar na imagem herdada do fork (CGL/Objective-C não é seguro após
+fork), e as máscaras encaminhadas de X11/PulseAudio são reconstruídas a partir
+dos caminhos `EOM_*` salvos. O `glxinfo` é suportado pelos pontos de entrada
+GLX 1.3/1.4 do shim.
+
+### Aplicativos gráficos com `--x11` e `--pulseaudio`
+
+Veja [X11 e PulseAudio](X11_PULSEAUDIO.pt-BR.md) para o guia completo
+(iniciar XQuartz e PulseAudio, verificação e solução de problemas).
+
+`--x11` verifica que o display do XQuartz em `DISPLAY` pode ser aberto,
+encaminha o socket e o `XAUTHORITY` para a raiz e falha com uma mensagem clara
+antes de iniciar o convidado quando isso não é possível. Os dois são
+mascarados na VFS do convidado (sem bind mount e sem symlink): `/dev/x11`
+contém o socket do display e o `Xauthority` (o `XAUTHORITY` do convidado).
+`--pulseaudio` verifica que o servidor PulseAudio responde com o
+`PULSE_COOKIE` e expõe o socket nativo em `/dev/pulseaudio/native` dentro da
+raiz, com cookie e configuração do cliente em `/dev/pulseaudio`; o convidado o
+alcança pela VFS, então nenhuma interface de rede (nem o loopback) precisa ser
+aberta. As duas opções podem ser combinadas:
+
+```sh
+./build/ElfOnMac --root assets/eom-alpine --x11 --pulseaudio \
+  /usr/bin/mpv --no-config --vo=x11 --ao=pulse /tmp/video.mp4
+```
+
+Inicie antes o PulseAudio do Mac (Homebrew) e aponte `PULSE_SERVER` para o
+socket Unix nativo quando ele não estiver num local padrão; por exemplo:
+
+```sh
+pulseaudio -n --daemonize=yes --exit-idle-time=-1 --disable-shm=yes \
+  -L module-coreaudio-detect
+export PULSE_SERVER=unix:${XDG_RUNTIME_DIR:-$HOME/.config/pulse}/pulse/native
+```
+
+Use `DISPLAY=unix/:0` quando o aplicativo recorrer ao MIT-SHM: desenho Xlib
+comum funciona, mas imagens de memória compartilhada não conseguem se anexar
+aos segmentos SysV emulados do convidado.

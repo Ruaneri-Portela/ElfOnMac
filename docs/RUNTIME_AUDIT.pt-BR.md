@@ -1,5 +1,7 @@
 # Auditoria de compatibilidade — 2026-12-17
 
+[English](RUNTIME_AUDIT.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
+
 Base: `b7e00f43ce7a2b3f4ce202fd4d46b4cbfc26ffa3`. Revisão de código e correções pontuais; não é validação nativa completa.
 
 ## Alterações

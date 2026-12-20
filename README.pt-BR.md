@@ -9,7 +9,7 @@ Launcher experimental de userland Linux ELF64 para macOS na mesma arquitetura. O
 | Host macOS | Convidado Linux | Estado |
 | --- | --- | --- |
 | Apple Silicon (arm64) | AArch64 ELF64 | Desenvolvimento ativo; convidados estáticos e dinâmicos selecionados demonstrados historicamente |
-| Intel (x86-64) | x86-64 ELF64 | Desenvolvimento ativo; convidados estáticos e shims gráficos selecionados demonstrados historicamente; threads opt-in |
+| Intel (x86-64) | x86-64 ELF64 | Desenvolvimento ativo; convidados estáticos e shims gráficos selecionados demonstrados historicamente; threads experimentais |
 
 Convidados de outra arquitetura ou de 32 bits não são suportados. Consulte a [matriz de compatibilidade](docs/COMPATIBILITY.pt-BR.md) para conhecer os subconjuntos implementados, a validação e as lacunas.
 
@@ -75,6 +75,7 @@ A ausência do interpretador Linux ou da libc pode acionar o fallback de libc in
 | `src/lib/net/` | Rede e netlink |
 | `src/lib/sys/` | Memória, limites e serviços Mach/Darwin |
 | `src/lib/proc/` | Processos, credenciais, threads e futex |
+| `src/lib/engine/` | Engines JIT nativas (ARM64, x86-64) e o backend HVF experimental |
 | `include/` | Interfaces compartilhadas |
 | `cmake/`, `scripts/` | Build do launcher, empacotamento e supervisão |
 | `tests/`, `assets/` | Regressões, fixtures e resultados históricos de sweeps |
@@ -89,6 +90,7 @@ A ausência do interpretador Linux ou da libc pode acionar o fallback de libc in
 | Entrada ELF e ABI | [Inicialização](docs/PROCESS_STARTUP.pt-BR.md) | [Process startup](docs/PROCESS_STARTUP.md) |
 | Suporte e limitações | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) | [Compatibility](docs/COMPATIBILITY.md) |
 | Testes host e convidados | [Testes](docs/TESTING.pt-BR.md) | [Testing](docs/TESTING.md) |
+| Encaminhamento de display e áudio | [X11 e PulseAudio](docs/X11_PULSEAUDIO.pt-BR.md) | [X11 and PulseAudio](docs/X11_PULSEAUDIO.md) |
 | Implementação do linker | [Loader ELF](src/lib/core/elf/README.pt-BR.md) | [ELF loader](src/lib/core/elf/README.md) |
 | Desenvolvimento e contribuição | [Contribuição](CONTRIBUTING.pt-BR.md) | [Contributing](CONTRIBUTING.md) |
 

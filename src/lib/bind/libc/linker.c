@@ -362,10 +362,17 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     const char *name=str+k;
     if(libc_name(name))continue;
     if(shimmed_name(name))continue;
-    if(im.eh->e_machine==EM_X86_64 && !strchr(name,'/')){
+    if((im.eh->e_machine==EM_X86_64 || im.eh->e_machine==EM_AARCH64) &&
+       !strchr(name,'/')){
       const char *dir=getenv("ELFONMAC_LIB_PATH");if(!dir)dir="/tmp/elfonmac_lib";
       char path[EOM_PATH_CAP];
-      if(snprintf(path,sizeof(path),"%s/%s",dir,name)<(int)sizeof(path)&&!elf_dyn_load(path))continue;
+      if(snprintf(path,sizeof(path),"%s/%s",dir,name)<(int)sizeof(path)){
+        int load_rc=elf_dyn_load(path);
+        if(!load_rc)continue;
+        if(getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr,"[DYN] dependency load failed path=%s machine=%u\n",
+                  path,im.eh->e_machine);
+      }
     }
     fprintf(stderr,"[-] libc stub: unsupported dependency %s\n",name);
     failure="unsupported dependency";

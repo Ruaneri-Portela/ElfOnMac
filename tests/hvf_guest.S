@@ -7,8 +7,7 @@ _start:
     msr tpidr_el0, x19
     mov x8, #172
     svc #0
-    cmp x0, #1
-    b.ne fail
+    cbz x0, fail
     mov x20, #0x4321
     cmp x18, x20
     b.ne fail

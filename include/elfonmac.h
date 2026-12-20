@@ -34,6 +34,9 @@ extern int elfonmac_verbose;
 int eom_main(int argc, const char **argv);
 /* 1 quando a engine HVF esta executando o convidado. */
 extern int g_engine_is_hvf;
+/* Restaura o termios original do host na saida/crash do convidado. */
+void eom_tty_save(void);
+void eom_tty_restore(void);
 
 /* ------------------------------------------------------------------ */
 /*  Interface da camada especifica por arquitetura                     */
@@ -54,6 +57,14 @@ void arch_reset_isa_lists(void);
 /* Popula as listas de instrucoes %fs:/immediatos a partir do objdump. */
 void eom_auto_instruction_lists(const char *path, uint64_t vmin,
                                 uint64_t vmax, int collect_imm);
+/* Renomeia o processo host (ps/Activity Monitor) com o nome do binario
+ * convidado. Precisa do argv original ainda intacto. */
+void eom_set_process_title(int argc, const char **argv, const char *guest_path);
+/* Reexecuta o launcher por um hardlink com o nome do convidado para que o
+ * p_comm do macOS tambem mude; best-effort. */
+void eom_title_reexec(const char *guest_path, int argc, const char **argv);
+/* Caminho real do launcher (sobrevive ao reexec de titulo). */
+const char *eom_launcher_path(void);
 uint64_t guest_to_host(uint64_t a);
 int64_t guest_bias(void);
 void arch_image_range(uint64_t *lo, uint64_t *hi);
@@ -222,6 +233,10 @@ long hook_capget(void *header, void *data);
 long hook_capset(void *header, void *data);
 long hook_getpriority(int which, int who);
 long hook_setpriority(int which, int who, int niceval);
+/* Linux clone namespace bits. NEWTIME shares the legacy clone exit-signal
+ * field, so it is checked separately for clone3. */
+#define EOM_CLONE_NAMESPACE_FLAGS 0x7e020000UL
+#define EOM_CLONE_NEWTIME 0x80UL
 long hook_unshare(int flags);
 long hook_reboot(int magic1, int magic2, int cmd, void *arg);
 long hook_sethostname(const char *name, size_t len);
@@ -618,4 +633,7 @@ long hook_munmap_g(void *addr, size_t len);
 
 /* Patch de syscalls em modulo compartilhado carregado. */
 void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size);
+#if defined(__aarch64__) || defined(__arm64__)
+void arch_patch_module_sections(void *base, uint64_t vaddr_lo, size_t size);
+#endif
 

@@ -1,4 +1,4 @@
-/* Minimal ELF64 x86-64 loader for the project's trusted shim modules.
+/* Minimal native-ISA ELF64 loader for the project's trusted shim modules.
  * This is not a general-purpose ld.so or a sandbox. */
 #define _GNU_SOURCE
 #include "dynamic_loader.h"
@@ -6,8 +6,24 @@
 #include "elf.h"
 #include "elfonmac.h"
 
+#include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sys/stat.h>
+
+#if defined(__arm64__) || defined(__aarch64__)
+#define EOM_R_NONE R_AARCH64_NONE
+#define EOM_R_RELATIVE R_AARCH64_RELATIVE
+#define EOM_R_GLOB_DAT R_AARCH64_GLOB_DAT
+#define EOM_R_JUMP_SLOT R_AARCH64_JUMP_SLOT
+#define EOM_R_ABS64 R_AARCH64_ABS64
+#else
+#define EOM_R_NONE R_X86_64_NONE
+#define EOM_R_RELATIVE R_X86_64_RELATIVE
+#define EOM_R_GLOB_DAT R_X86_64_GLOB_DAT
+#define EOM_R_JUMP_SLOT R_X86_64_JUMP_SLOT
+#define EOM_R_ABS64 R_X86_64_64
+#endif
 
 #define MAX_SO 8
 
@@ -204,15 +220,15 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
     memcpy(&r, table + off, sizeof(r));
     uint32_t type = ELF64_R_TYPE(r.r_info);
     uint64_t index = ELF64_R_SYM(r.r_info);
-    if (type == R_X86_64_NONE) continue;
+    if (type == EOM_R_NONE) continue;
     void *site = image_ptr(so, r.r_offset, sizeof(uint64_t));
     if (!site || !loaded_range(ph, n, r.r_offset, sizeof(uint64_t), PF_W))
       return -1;
     uint64_t value;
-    if (type == R_X86_64_RELATIVE) {
+    if (type == EOM_R_RELATIVE) {
       value = (uintptr_t)so->base - so->lo + (uint64_t)r.r_addend;
-    } else if (type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT ||
-               type == R_X86_64_64) {
+    } else if (type == EOM_R_GLOB_DAT || type == EOM_R_JUMP_SLOT ||
+               type == EOM_R_ABS64) {
       if (index >= so->nsym) return -1;
       const Elf64_Sym *s = &so->sym[index];
       if(ELF64_ST_TYPE(s->st_info)==STT_TLS||ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)
@@ -224,7 +240,7 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
           fprintf(stderr, "[DYN] unresolved symbol: %s\n", so->str + s->st_name);
         return -1;
       }
-      if (type == R_X86_64_64) value += (uint64_t)r.r_addend;
+      if (type == EOM_R_ABS64) value += (uint64_t)r.r_addend;
     } else {
       if (getenv("ELFONMAC_DEBUG"))
         fprintf(stderr, "[DYN] unsupported relocation: %u\n", type);
@@ -249,36 +265,63 @@ static int relocate_relr(so_t *so,const Elf64_Phdr *ph,unsigned n,const dyn_t *d
                         (uintptr_t)so->base-so->lo,relr_slot,&ctx);
 }
 int elf_dyn_load(const char *path) {
-  if (!path || arch_machine() != EM_X86_64) return -1;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[DYN] load request path=%s host-machine=%d nso=%d\n",
+            path ? path : "(null)", arch_machine(), nso);
+  if (!path) return -1;
   for (int i = 0; i < nso; i++)
     if (!strcmp(sos[i].name, path)) return 0;
-  if (nso >= MAX_SO) return -1;
+  if (nso >= MAX_SO) {
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] shared-object table full\n");
+    return -1;
+  }
   FILE *f = fopen(path, "rb");
-  if (!f) return -1;
+  if (!f) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] cannot open shared object %s: errno=%d\n", path,
+              errno);
+    return -1;
+  }
   int rc = -1;
+  const char *failure_stage = "ELF inspection";
   struct stat st;
   Elf64_Ehdr eh;
   Elf64_Phdr *ph = NULL;
   so_t so = {0};
   uint8_t *page_prot = NULL;
+#if defined(__arm64__) || defined(__aarch64__)
+  int jit_write_enabled = 0;
+#endif
   long page = sysconf(_SC_PAGESIZE);
   if (page <= 0 || ((unsigned long)page & ((unsigned long)page - 1)) ||
       fstat(fileno(f), &st) || st.st_size < 0 || !S_ISREG(st.st_mode) ||
-      !read_at(f, 0, &eh, sizeof(eh)))
+      !read_at(f, 0, &eh, sizeof(eh))) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] cannot inspect shared object %s page=%ld size=%lld mode=%o errno=%d\n",
+              path, page, (long long)st.st_size, (unsigned)st.st_mode, errno);
     goto done;
+  }
   uint64_t fsz = st.st_size;
   if (memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
       eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
       eh.e_ident[EI_VERSION] != EV_CURRENT || eh.e_version != EV_CURRENT ||
-      eh.e_ehsize != sizeof(eh) || eh.e_type != ET_DYN || eh.e_machine != EM_X86_64 ||
+       eh.e_ehsize != sizeof(eh) || eh.e_type != ET_DYN ||
+       eh.e_machine != arch_machine() ||
       !eh.e_phnum || eh.e_phnum == PN_XNUM || eh.e_phentsize != sizeof(Elf64_Phdr) ||
-      !within(eh.e_phoff, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr), fsz))
+       !within(eh.e_phoff, (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr), fsz)) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] bad ELF type=%u machine=%u expected=%d phnum=%u phentsize=%u\n",
+              eh.e_type, eh.e_machine, arch_machine(), eh.e_phnum,
+              eh.e_phentsize);
     goto done;
+  }
   size_t phsize = eh.e_phnum * sizeof(Elf64_Phdr);
+  failure_stage = "program headers";
   ph = malloc(phsize);
   if (!ph || !read_at(f, eh.e_phoff, ph, phsize)) goto done;
   uint64_t lo = UINT64_MAX, hi = 0, mask = (uint64_t)page - 1;
   for (unsigned i = 0; i < eh.e_phnum; i++) {
+    failure_stage = "load segment bounds";
     if (ph[i].p_type != PT_LOAD) continue;
     if (ph[i].p_filesz > ph[i].p_memsz ||
         !within(ph[i].p_offset, ph[i].p_filesz, fsz) ||
@@ -296,11 +339,26 @@ int elf_dyn_load(const char *path) {
   if (hi <= lo || hi - lo > 256ULL * 1024 * 1024) goto done;
   so.lo = lo;
   so.size = hi - lo;
-  so.base = mmap(NULL, so.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  failure_stage = "image mapping";
+  int map_prot = PROT_READ | PROT_WRITE;
+  int map_flags = MAP_PRIVATE | MAP_ANON;
+#if defined(__arm64__) || defined(__aarch64__)
+  map_prot |= PROT_EXEC;
+  map_flags |= MAP_JIT;
+#endif
+  so.base = mmap(NULL, so.size, map_prot, map_flags, -1, 0);
   if (so.base == MAP_FAILED) { so.base = NULL; goto done; }
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[DYN] mapped %s at %p size=%#zx flags=%#x prot=%#x\n",
+            path, so.base, so.size, map_flags, map_prot);
+#if defined(__arm64__) || defined(__aarch64__)
+  jit_write_enabled = pthread_jit_write_protect_supported_np();
+  if (jit_write_enabled) pthread_jit_write_protect_np(0);
+#endif
   size_t pages = so.size / (size_t)page;
   page_prot = calloc(pages, 1);
   if (!page_prot) goto done;
+  failure_stage = "load segment copy";
   for (unsigned i = 0; i < eh.e_phnum; i++) {
     if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz) continue;
     uint8_t *seg = image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz);
@@ -314,25 +372,56 @@ int elf_dyn_load(const char *path) {
     for (size_t p = first; p < end; p++) page_prot[p] |= prot;
   }
   dyn_t d = {0};
-  if (parse_dynamic(&so, ph, eh.e_phnum, &d) ||
-      load_symbols(&so, &d, f, &eh, fsz, ph) ||
-      d.relaent != sizeof(Elf64_Rela) ||
-      (d.pltrelsz && d.pltrel != DT_RELA) ||
-      relocate_relr(&so,ph,eh.e_phnum,&d) ||
-      relocate_table(&so, ph, eh.e_phnum, d.rela, d.relasz) ||
-      relocate_table(&so, ph, eh.e_phnum, d.jmprel, d.pltrelsz))
+  failure_stage = "dynamic tables and relocations";
+  if (parse_dynamic(&so, ph, eh.e_phnum, &d)) {
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid dynamic table\n");
     goto done;
+  }
+  if (load_symbols(&so, &d, f, &eh, fsz, ph)) {
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid symbol tables\n");
+    goto done;
+  }
+  if (d.relaent != sizeof(Elf64_Rela) ||
+      (d.pltrelsz && d.pltrel != DT_RELA)) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] unsupported relocation table format\n");
+    goto done;
+  }
+  if (relocate_relr(&so,ph,eh.e_phnum,&d)) {
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid RELR table\n");
+    goto done;
+  }
+  if (relocate_table(&so, ph, eh.e_phnum, d.rela, d.relasz)) {
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] RELA relocation failed\n");
+    goto done;
+  }
+  if (relocate_table(&so, ph, eh.e_phnum, d.jmprel, d.pltrelsz)) {
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] PLT relocation failed\n");
+    goto done;
+  }
   so.name = strdup(path);
   if (!so.name) goto done;
+  failure_stage = "executable page protection";
   /* Validate executable protection before registering trampolines. */
+  /* Darwin does not allow per-page mprotect changes on MAP_JIT mappings.
+   * Keep the trusted shim in its JIT mapping; writes still obey thread W^X. */
+#if defined(__arm64__) || defined(__aarch64__)
+  (void)pages;
+#else
   for (size_t p = 0; p < pages;) {
     size_t end = p + 1;
     while (end < pages && page_prot[end] == page_prot[p]) end++;
     int prot = page_prot[p];
     if (prot & PROT_EXEC) prot |= PROT_WRITE;
-    if (mprotect(so.base + p * page, (end - p) * page, prot)) goto done;
+    if (mprotect(so.base + p * page, (end - p) * page, prot)) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[DYN] mprotect failed page=%zu prot=%#x errno=%d\n",
+                p, prot, errno);
+      goto done;
+    }
     p = end;
   }
+#endif
 #if defined(__x86_64__)
   /* Per-image ISA lists: the shim has its own %fs: sites. */
   arch_reset_isa_lists();
@@ -343,7 +432,11 @@ int elf_dyn_load(const char *path) {
       arch_patch_module(image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz),
                         ph[i].p_vaddr, ph[i].p_memsz);
     }
+#if defined(__arm64__) || defined(__aarch64__)
+  if (jit_write_enabled) pthread_jit_write_protect_np(1);
+#endif
   /* Drop temporary write permission from executable pages when possible. */
+#if !defined(__arm64__) && !defined(__aarch64__)
   for (size_t p = 0; p < pages;) {
     size_t end = p + 1;
     while (end < pages && page_prot[end] == page_prot[p]) end++;
@@ -354,10 +447,16 @@ int elf_dyn_load(const char *path) {
     }
     p = end;
   }
+#endif
   sos[nso++] = so;
   rc = 0;
 done:
+#if defined(__arm64__) || defined(__aarch64__)
+  if (jit_write_enabled) pthread_jit_write_protect_np(1);
+#endif
   if (rc) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] load failed during %s\n", failure_stage);
     if (so.base) munmap(so.base, so.size);
     free(so.name);
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] rejected shim: %s\n", path);

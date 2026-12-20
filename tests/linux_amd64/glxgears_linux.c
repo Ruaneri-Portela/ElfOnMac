@@ -195,9 +195,14 @@ static void delay(void) {
 
 int main(void) {
   Display *dpy=XOpenDisplay(NULL);
+  if (!dpy) { wr("GLX: XOpenDisplay failed\n"); return 2; }
   Window win=XCreateWindow(dpy,0,100,80,640,480,0,24,InputOutput,0x22,0,0);
+  if (!win) { wr("GLX: XCreateWindow failed\n"); return 3; }
   XMapWindow(dpy,win);
-  glXMakeCurrent(dpy,win,(GLXContext)1);
+  if (!glXMakeCurrent(dpy,win,(GLXContext)1)) {
+    wr("GLX: glXMakeCurrent failed\n");
+    return 4;
+  }
   init(); reshape(640,480);
   wr("GLX: rodando glxgears Linux no XQuartz\n");
   for (int i=0;i<120;i++) {
@@ -211,4 +216,4 @@ int main(void) {
   wr("GLX: glxgears terminou\n");
   return 0;
 }
-__attribute__((noreturn)) void _start(void) { main(); exit(0); }
+__attribute__((noreturn)) void _start(void) { exit(main()); }

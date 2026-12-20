@@ -8,6 +8,9 @@ struct hvf_descriptors {
     unsigned char cloexec[HVF_FD_MAX]; /* Linux FD_CLOEXEC, separate from host */
 };
 void hvf_fd_init(struct hvf_descriptors *d);
+/* Serializa mutacoes da tabela entre vCPUs (mutex recursivo). */
+void hvf_fd_lock(void);
+void hvf_fd_unlock(void);
 void hvf_fd_destroy(struct hvf_descriptors *d);
 int hvf_fd_get(const struct hvf_descriptors *d, unsigned long long fd);
 /* Takes ownership on success only. */

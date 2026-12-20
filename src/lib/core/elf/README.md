@@ -26,8 +26,8 @@ a guest:
 
 | File | Library | Role |
 |---|---|---|
-| `src/bind/x11_shim.c` | `libX11.so.6` | minimal Xlib over the raw X11 protocol |
-| `src/bind/gl_shim.c` | `libGL.so.1` | GL/GLX → host OpenGL module (`src/bind/graphics/opengl.c`) |
+| `src/lib/bind/x11_shim.c` | `libX11.so.6` | minimal Xlib over the raw X11 protocol |
+| `src/lib/bind/gl_shim.c` | `libGL.so.1` | GL/GLX → host OpenGL module (`src/lib/bind/graphics/opengl.c`) |
 
 The host OpenGL lives in `../../bind/graphics/opengl.c` and uses the macOS
 OpenGL.framework (CGL context) presented via `XPutImage` on XQuartz; see
@@ -36,23 +36,23 @@ also the software rasterizer in `../../bind/graphics/software_renderer.c`.
 ## Flow
 
 ```
-src/core/loader.c  → reads the ELF, maps PT_LOAD, applies the bias
-        → src/core/elf/dynamic_loader.c loads libGL.so.1 and libX11.so.6 (DT_NEEDED)
+src/lib/core/loader.c  → reads the ELF, maps PT_LOAD, applies the bias
+        → src/lib/core/elf/dynamic_loader.c loads libGL.so.1 and libX11.so.6 (DT_NEEDED)
         → connector resolves GL/X symbols to the shims
         → syscall 0x1000 forwards GL to the host OpenGL module
         → arch_enter() jumps to the guest entry point
 ```
 
-Build the modules with: `sh src/bind/build.sh`
+Build the modules with: `sh src/lib/bind/build.sh`
 (output goes to `${ELFONMAC_LIB_PATH:-/tmp/elfonmac_lib}`).
 
 ## Static guests
 
 Statically linked guests (the common case today — e.g. the musl BusyBox
-binaries) skip `dynamic_loader.c` entirely: `src/core/loader.c` maps their `PT_LOAD`
+binaries) skip `dynamic_loader.c` entirely: `src/lib/core/loader.c` maps their `PT_LOAD`
 segments, applies relocations, patches the syscall sites via
 `arch_patch_segment()`, and enters the guest. See
-[`../PROCESS_STARTUP.md`](../PROCESS_STARTUP.md) for the full checklist.
+[`docs/PROCESS_STARTUP.md`](../../../../docs/PROCESS_STARTUP.md) for the full checklist.
 
 The shim loader now validates ELF headers, segment ranges, symbol strings and
 relocation tables, resolves both regular and PLT RELA entries, rejects unsupported

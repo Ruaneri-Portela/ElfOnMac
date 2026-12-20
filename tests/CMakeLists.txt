@@ -33,13 +33,46 @@ eom_regression(guest_cred_exec guest_cred_wire_test.c ${EOM_ROOT}/src/lib/proc/c
 eom_regression(guest_cred guest_cred_test.c ${EOM_ROOT}/src/lib/proc/credentials.c)
 eom_regression(guest_process guest_process_test.c ${EOM_ROOT}/src/lib/proc/process.c)
 eom_regression(guest_exec guest_exec_test.c ${EOM_ROOT}/src/lib/proc/exec.c)
-eom_regression(guest_limits guest_limits_test.c ${EOM_ROOT}/src/lib/sys/resource_limits.c)
+eom_regression(guest_limits guest_limits_test.c
+  ${EOM_ROOT}/src/lib/sys/resource_limits.c
+  ${EOM_ROOT}/src/lib/proc/root_session.c)
+eom_regression(guest_root_session guest_root_session_test.c
+  ${EOM_ROOT}/src/lib/sys/resource_limits.c
+  ${EOM_ROOT}/src/lib/proc/root_session.c)
 eom_regression(guest_vm guest_vm_test.c ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
 eom_regression(lfs_cursor lfs_cursor_test.c)
 eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/fs/path_resolver.c)
+eom_regression(network_policy network_policy_test.c
+  ${EOM_ROOT}/src/lib/net/interface_policy.c)
 eom_regression(host_compat host_compat_test.c ${EOM_ROOT}/src/lib/sys/host_compat.c)
 eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
 eom_regression(dynload dynload_test.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
+eom_regression(software_gl software_gl_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
+target_link_libraries(software_gl_test PRIVATE m)
+eom_regression(opencl_handles opencl_handles_test.c
+  ${EOM_ROOT}/src/lib/bind/graphics/opencl_handles.c)
+if(APPLE)
+  find_package(Vulkan QUIET)
+  if(Vulkan_FOUND)
+    eom_regression(vulkan_host_probe vulkan_host_probe.c)
+    target_link_libraries(vulkan_host_probe_test PRIVATE Vulkan::Vulkan)
+    set_tests_properties(vulkan_host_probe_regression PROPERTIES
+      SKIP_RETURN_CODE 77)
+  endif()
+  eom_regression(vulkan_dispatch vulkan_dispatch_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
+    ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+  target_link_libraries(vulkan_dispatch_test PRIVATE
+    "-framework AppKit" "-framework QuartzCore" "-framework Metal")
+  eom_regression(opencl_memory opencl_memory_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+  eom_regression(opencl_dispatch opencl_dispatch_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl.c
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_handles.c
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+  target_link_libraries(opencl_dispatch_test PRIVATE "-framework OpenCL")
+endif()
 
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
   eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/emitter.c)
@@ -50,6 +83,9 @@ if(EOM_PYTHON3)
   add_test(NAME guest_supervisor_regression
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/supervisor_test.py")
   set_tests_properties(guest_supervisor_regression PROPERTIES TIMEOUT 30)
+  add_test(NAME guest_service_regression
+    COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/service_test.py")
+  set_tests_properties(guest_service_regression PROPERTIES TIMEOUT 30)
 endif()
 
 eom_regression(hvf_memory hvf_memory_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/memory.c)

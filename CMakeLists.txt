@@ -23,6 +23,7 @@ else()
   if(NOT APPLE)
     message(FATAL_ERROR "The launcher requires macOS. Use -DEOM_PORTABLE_TESTS_ONLY=ON for Linux host tests.")
   endif()
+  enable_language(OBJC)
   include(cmake/Launcher.cmake)
 endif()
 

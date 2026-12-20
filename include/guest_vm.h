@@ -8,6 +8,7 @@
  * allocations must not. This prevents accidental destructive syscalls,
  * not arbitrary native guest instructions (ElfOnMac is not a sandbox). */
 int eom_vm_init(size_t budget, size_t single);
+void *eom_vm_map_code_image(size_t len);
 int eom_vm_register_image(void *addr, size_t len);
 void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,
                  int noreplace);

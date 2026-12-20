@@ -9,24 +9,49 @@
 #include <unistd.h>
 
 #define VA UINT64_C(0x10000)
-enum { DYN = 0x200, SYM = 0x400, STR = 0x450, HASH = 0x480,
-       RELA = 0x500, JMP = 0x540, SLOT = 0x600, DATA = 0x608, PLT = 0x610 };
+enum {
+  DYN = 0x200,
+  SYM = 0x400,
+  STR = 0x450,
+  HASH = 0x480,
+  RELA = 0x500,
+  JMP = 0x540,
+  SLOT = 0x600,
+  DATA = 0x608,
+  PLT = 0x610
+};
 static unsigned char bytes[2048];
 
-int arch_machine(void) { return EM_X86_64; }
+#if defined(__arm64__) || defined(__aarch64__)
+#define EOM_TEST_MACHINE EM_AARCH64
+#define EOM_TEST_WRONG_MACHINE EM_X86_64
+#define EOM_TEST_RELATIVE R_AARCH64_RELATIVE
+#define EOM_TEST_JUMP_SLOT R_AARCH64_JUMP_SLOT
+#else
+#define EOM_TEST_MACHINE EM_X86_64
+#define EOM_TEST_WRONG_MACHINE EM_AARCH64
+#define EOM_TEST_RELATIVE R_X86_64_RELATIVE
+#define EOM_TEST_JUMP_SLOT R_X86_64_JUMP_SLOT
+#endif
+
+int arch_machine(void) { return EOM_TEST_MACHINE; }
 void arch_patch_module(void *base, uint64_t lo, size_t size) {
-  (void)base; (void)lo; (void)size;
+  (void)base;
+  (void)lo;
+  (void)size;
   assert(!"data-only test fixture must not be patched");
 }
 /* The loader rescans ISA lists of the interpreter on both architectures;
  * this data-only fixture must never reach that code. */
 void arch_reset_isa_lists(void) {}
-void eom_auto_instruction_lists(const char *path, uint64_t vmin,
-                                uint64_t vmax, int collect_imm) {
-  (void)path; (void)vmin; (void)vmax; (void)collect_imm;
+void eom_auto_instruction_lists(const char *path, uint64_t vmin, uint64_t vmax, int collect_imm) {
+  (void)path;
+  (void)vmin;
+  (void)vmax;
+  (void)collect_imm;
 }
 
-static void fixture(int bad,int modern) {
+static void fixture(int bad, int modern) {
   memset(bytes, 0, sizeof(bytes));
   Elf64_Ehdr eh = {0};
   memcpy(eh.e_ident, ELFMAG, SELFMAG);
@@ -35,62 +60,76 @@ static void fixture(int bad,int modern) {
   eh.e_ident[EI_VERSION] = EV_CURRENT;
   eh.e_version = EV_CURRENT;
   eh.e_type = ET_DYN;
-  eh.e_machine = bad == 1 ? EM_AARCH64 : EM_X86_64;
+  eh.e_machine = bad == 1 ? EOM_TEST_WRONG_MACHINE : EOM_TEST_MACHINE;
   eh.e_ehsize = sizeof(eh);
   eh.e_phoff = sizeof(eh);
   eh.e_phentsize = sizeof(Elf64_Phdr);
   eh.e_phnum = 2;
   memcpy(bytes, &eh, sizeof(eh));
   Elf64_Dyn dyn[] = {
-    {.d_tag = DT_SYMTAB, .d_un.d_ptr = VA + SYM},
-    {.d_tag = DT_STRTAB, .d_un.d_ptr = VA + STR},
-    {.d_tag = DT_STRSZ, .d_un.d_val = 15},
-    {.d_tag = DT_SYMENT, .d_un.d_val = sizeof(Elf64_Sym)},
-    {.d_tag = modern ? DT_GNU_HASH : DT_HASH, .d_un.d_ptr = VA + HASH},
-    {.d_tag = DT_RELA, .d_un.d_ptr = VA + RELA},
-    {.d_tag = DT_RELASZ, .d_un.d_val = sizeof(Elf64_Rela)},
-    {.d_tag = DT_RELAENT, .d_un.d_val = bad == 2 ? 0 : sizeof(Elf64_Rela)},
-    {.d_tag = DT_JMPREL, .d_un.d_ptr = VA + JMP},
-    {.d_tag = DT_PLTRELSZ, .d_un.d_val = sizeof(Elf64_Rela)},
-    {.d_tag = DT_PLTREL, .d_un.d_val = DT_RELA},
-    {.d_tag = modern?DT_RELR:DT_DEBUG,.d_un.d_ptr=VA+0x580},
-    {.d_tag = modern?DT_RELRSZ:DT_DEBUG,.d_un.d_val=modern?8:0},
-    {.d_tag = modern?DT_RELRENT:DT_DEBUG,.d_un.d_val=8},
-    {.d_tag = bad == 3 ? DT_DEBUG : DT_NULL},
+      {.d_tag = DT_SYMTAB, .d_un.d_ptr = VA + SYM},
+      {.d_tag = DT_STRTAB, .d_un.d_ptr = VA + STR},
+      {.d_tag = DT_STRSZ, .d_un.d_val = 15},
+      {.d_tag = DT_SYMENT, .d_un.d_val = sizeof(Elf64_Sym)},
+      {.d_tag = modern ? DT_GNU_HASH : DT_HASH, .d_un.d_ptr = VA + HASH},
+      {.d_tag = DT_RELA, .d_un.d_ptr = VA + RELA},
+      {.d_tag = DT_RELASZ, .d_un.d_val = sizeof(Elf64_Rela)},
+      {.d_tag = DT_RELAENT, .d_un.d_val = bad == 2 ? 0 : sizeof(Elf64_Rela)},
+      {.d_tag = DT_JMPREL, .d_un.d_ptr = VA + JMP},
+      {.d_tag = DT_PLTRELSZ, .d_un.d_val = sizeof(Elf64_Rela)},
+      {.d_tag = DT_PLTREL, .d_un.d_val = DT_RELA},
+      {.d_tag = modern ? DT_RELR : DT_DEBUG, .d_un.d_ptr = VA + 0x580},
+      {.d_tag = modern ? DT_RELRSZ : DT_DEBUG, .d_un.d_val = modern ? 8 : 0},
+      {.d_tag = modern ? DT_RELRENT : DT_DEBUG, .d_un.d_val = 8},
+      {.d_tag = bad == 3 ? DT_DEBUG : DT_NULL},
   };
   Elf64_Phdr ph[] = {
-    {.p_type = PT_LOAD, .p_flags = PF_R | PF_W, .p_vaddr = VA,
-     .p_filesz = sizeof(bytes), .p_memsz = bad == 4 ? 1 : sizeof(bytes)},
-    {.p_type = PT_DYNAMIC, .p_flags = PF_R | PF_W,
-     .p_offset = DYN, .p_vaddr = VA + DYN,
-     .p_filesz = sizeof(dyn), .p_memsz = sizeof(dyn)},
+      {.p_type = PT_LOAD,
+       .p_flags = PF_R | PF_W,
+       .p_vaddr = VA,
+       .p_filesz = sizeof(bytes),
+       .p_memsz = bad == 4 ? 1 : sizeof(bytes)},
+      {.p_type = PT_DYNAMIC,
+       .p_flags = PF_R | PF_W,
+       .p_offset = DYN,
+       .p_vaddr = VA + DYN,
+       .p_filesz = sizeof(dyn),
+       .p_memsz = sizeof(dyn)},
   };
   memcpy(bytes + eh.e_phoff, ph, sizeof(ph));
   memcpy(bytes + DYN, dyn, sizeof(dyn));
   Elf64_Sym symbols[] = {
-    {0},
-    {.st_name = bad == 5 ? 999 : 1, .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
-     .st_shndx = 1, .st_value = VA + SLOT, .st_size = 8},
-    {.st_name = 6, .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
-     .st_shndx = 1, .st_value = VA + DATA, .st_size = 8},
+      {0},
+      {.st_name = bad == 5 ? 999 : 1,
+       .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+       .st_shndx = 1,
+       .st_value = VA + SLOT,
+       .st_size = 8},
+      {.st_name = 6,
+       .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+       .st_shndx = 1,
+       .st_value = VA + DATA,
+       .st_size = 8},
   };
   memcpy(bytes + SYM, symbols, sizeof(symbols));
-  memcpy(bytes+STR,modern?"\0next\0more\0plt\0":"\0slot\0data\0plt\0",15);
+  memcpy(bytes + STR, modern ? "\0next\0more\0plt\0" : "\0slot\0data\0plt\0", 15);
   uint32_t hash[] = {1, 3, 1, 0, 2, 0};
-  if(modern){
-    uint32_t gnu[]={1,1,1,5,0,0,1,0x100,0x101};
-    memcpy(bytes+HASH,gnu,sizeof(gnu));
-    uint64_t relr=VA+0x618,addend=VA+DATA;
-    memcpy(bytes+0x580,&relr,8);memcpy(bytes+0x618,&addend,8);
-  }else memcpy(bytes + HASH, hash, sizeof(hash));
+  if (modern) {
+    uint32_t gnu[] = {1, 1, 1, 5, 0, 0, 1, 0x100, 0x101};
+    memcpy(bytes + HASH, gnu, sizeof(gnu));
+    uint64_t relr = VA + 0x618, addend = VA + DATA;
+    memcpy(bytes + 0x580, &relr, 8);
+    memcpy(bytes + 0x618, &addend, 8);
+  } else
+    memcpy(bytes + HASH, hash, sizeof(hash));
   Elf64_Rela relative = {
-    .r_offset = bad == 6 ? VA + 0x100000 : VA + SLOT,
-    .r_info = ELF64_R_INFO(0, R_X86_64_RELATIVE),
-    .r_addend = VA + DATA,
+      .r_offset = bad == 6 ? VA + 0x100000 : VA + SLOT,
+      .r_info = ELF64_R_INFO(0, EOM_TEST_RELATIVE),
+      .r_addend = VA + DATA,
   };
   Elf64_Rela jump = {
-    .r_offset = VA + PLT,
-    .r_info = ELF64_R_INFO(bad == 7 ? 99 : 2, R_X86_64_JUMP_SLOT),
+      .r_offset = VA + PLT,
+      .r_info = ELF64_R_INFO(bad == 7 ? 99 : 2, EOM_TEST_JUMP_SLOT),
   };
   memcpy(bytes + RELA, &relative, sizeof(relative));
   memcpy(bytes + JMP, &jump, sizeof(jump));
@@ -105,13 +144,13 @@ int main(void) {
   FILE *f = fdopen(fd, "wb");
   assert(f);
   for (int bad = 1; bad <= 7; bad++) {
-    fixture(bad,0);
+    fixture(bad, 0);
     rewind(f);
     assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
     assert(fflush(f) == 0);
     assert(elf_dyn_load(path) == -1);
   }
-  fixture(0,0);
+  fixture(0, 0);
   rewind(f);
   assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
   assert(fclose(f) == 0);
@@ -129,14 +168,19 @@ int main(void) {
   assert(elf_dyn_resolve("slot") == slot);
   assert(elf_dyn_resolve("missing") == 0);
   unlink(path);
-  char modern[]="/tmp/elfonmac-modern-shim-XXXXXX";
-  fd=mkstemp(modern);assert(fd>=0);
-  fixture(0,1);assert(write(fd,bytes,sizeof(bytes))==sizeof(bytes));close(fd);
-  assert(elf_dyn_load(modern)==0);
-  uint64_t next=elf_dyn_resolve("next"),more=elf_dyn_resolve("more");
-  assert(next&&more);
-  memcpy(&actual,(void *)(uintptr_t)next,8);assert(actual==more);
-  memcpy(&actual,(void *)(uintptr_t)(more+0x10),8);assert(actual==more);
+  char modern[] = "/tmp/elfonmac-modern-shim-XXXXXX";
+  fd = mkstemp(modern);
+  assert(fd >= 0);
+  fixture(0, 1);
+  assert(write(fd, bytes, sizeof(bytes)) == sizeof(bytes));
+  close(fd);
+  assert(elf_dyn_load(modern) == 0);
+  uint64_t next = elf_dyn_resolve("next"), more = elf_dyn_resolve("more");
+  assert(next && more);
+  memcpy(&actual, (void *)(uintptr_t)next, 8);
+  assert(actual == more);
+  memcpy(&actual, (void *)(uintptr_t)(more + 0x10), 8);
+  assert(actual == more);
   unlink(modern);
   puts("shim loader regression tests passed");
   return 0;

@@ -17,6 +17,7 @@
 #include "guest_paths.h"
 #include "guest_vm.h"
 #include "guest_limits.h"
+#include "guest_root_session.h"
 
 static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
   return v >= lo + (uint64_t)bias ? v - (uint64_t)bias : v;
@@ -33,6 +34,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <libkern/OSCacheControl.h>
 #include "mach_demand.h"
 #include "x18_rewrite.h"
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <termios.h>
 #include <ucontext.h>
@@ -41,6 +43,9 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <sys/wait.h>
 #include <spawn.h>
 #include <errno.h>
+#include <X11/Xlib.h>
+#include <OpenGL/OpenGL.h>
+#include "x11_window.h"
 
 #ifndef MAP_ANON
 #define MAP_ANON 0x1000
@@ -79,13 +84,38 @@ static int crash_address_mapped(uint64_t address) {
 }
 #endif
 
+/* O convidado pode deixar o terminal em modo raw (apt, ncurses) e morrer
+ * antes de restaurar; devolve o termios original na saida e no crash. */
+static struct termios g_saved_tty;
+static int g_have_tty;
+void eom_tty_restore(void) {
+  if (g_have_tty)
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_tty);
+}
+void eom_tty_save(void) {
+  if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &g_saved_tty) == 0) {
+    g_have_tty = 1;
+    atexit(eom_tty_restore);
+  }
+}
+
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
+  eom_tty_restore();
+  if (getenv("EOM_CRASH_LOG")) {
+    static int opened;
+    if (!opened) { opened = 1; freopen(getenv("EOM_CRASH_LOG"), "a", stderr); }
+  }
   ucontext_t *uc = (ucontext_t *)ctx;
 #if defined(__aarch64__) || defined(__arm64__)
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[CRASH-HANDLER] pid=%d sig=%d addr=%p pc=%#llx\n",
-            getpid(), sig, si->si_addr,
-            (unsigned long long)uc->uc_mcontext->__ss.__pc);
+    {
+      uint32_t ci = 0;
+      int cr = crash_read(uc->uc_mcontext->__ss.__pc, &ci, sizeof(ci));
+      fprintf(stderr, "[CRASH-HANDLER] pid=%d sig=%d addr=%p pc=%#llx ins=%s%08x\n",
+              getpid(), sig, si->si_addr,
+              (unsigned long long)uc->uc_mcontext->__ss.__pc,
+              cr ? "" : "?", ci);
+    }
 #endif
 #if defined(__x86_64__)
   fprintf(stderr, "[CRASH] sig=%d addr=%p rip=0x%llx rsp=0x%llx\n", sig,
@@ -195,6 +225,9 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       uint32_t ins = 0;
       int readable = crash_read(pc, &ins, sizeof(ins));
       uint32_t op = ins & 0xffffffe0u;
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[MRSDBG] sig=%d pc=%#llx ins=%#x readable=%d op=%#x\n",
+                sig, (unsigned long long)pc, ins, readable, op);
       /* MIDR/CTR/DCZID are emulated explicitly; the whole ID register space
        * (S3_0_C0_*) is answered conservatively with 0 so feature probing
        * never dies with SIGILL. */
@@ -393,7 +426,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
      * culpado no contexto guardado e retomamos a instrucao. */
     if ((sig == SIGSEGV || sig == SIGBUS) && g_prefer_low_mmap &&
         far >= 0x10000 && !deliberate_trap &&
-        !getenv("EOM_NO_PTR_RECOVER")) {
+        getenv("EOM_PTR_RECOVER")) {
       uint64_t vlo = 0, vhi = 0;
       arch_image_range(&vlo, &vhi);
       if (b && vlo && far >= vlo && far < vhi) {
@@ -771,6 +804,31 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       if (!hit) fprintf(stderr, " none");
       fprintf(stderr, "\n");
     }
+    /* Frame-pointer chain: unlike the linear scan, this follows the real
+     * call chain (musl and most guest code keep x29). */
+    {
+      uint64_t fp = (uint64_t)uc->uc_mcontext->__ss.__fp;
+      int shown = 0;
+      fprintf(stderr, "[CRASH] guest frame chain:");
+      for (int depth = 0; depth < 16 && fp; depth++) {
+        uint64_t next = 0, lr = 0;
+        if (!crash_read(fp, &next, sizeof(next)) || !crash_read(fp + 8, &lr, sizeof(lr)))
+          break;
+        uintptr_t module_off = 0;
+        const char *module =
+            lr ? eom_module_name((uintptr_t)(lr - 4), &module_off) : NULL;
+        if (module)
+          fprintf(stderr, " %s+0x%llx", module, (unsigned long long)module_off);
+        else
+          fprintf(stderr, " ?");
+        shown++;
+        if (next <= fp)
+          break;
+        fp = next;
+      }
+      if (!shown) fprintf(stderr, " none");
+      fprintf(stderr, "\n");
+    }
     uint32_t ins[4], fault_ins = 0;
     if (pc >= sizeof(ins) && crash_read(pc - sizeof(ins), ins, sizeof(ins)))
       fprintf(stderr, "[CRASH] ins: %08x %08x %08x %08x\n", ins[0], ins[1],
@@ -789,7 +847,7 @@ static void install_crash_handler(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = crash_handler;
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
   /* Run the crash handler on a dedicated host altstack: guest thread
    * stacks can be tiny (128 KiB), and a handler fault on an exhausted
    * stack dies silently with no diagnostics. */
@@ -806,6 +864,9 @@ static void install_crash_handler(void) {
   sigaction(SIGFPE, &sa, NULL);
   sigaction(SIGABRT, &sa, NULL);
   sigaction(SIGTRAP, &sa, NULL);
+#ifdef SIGSYS
+  sigaction(SIGSYS, &sa, NULL);
+#endif
 }
 
 /* One disassembly pass for both x86-64 fixup lists. No shell interpolation
@@ -896,6 +957,248 @@ static void setup_tty(void) {
   pid_t fg = tcgetpgrp(0);
   if (fg > 0 && fg != getpgrp())
     setpgid(0, fg);
+}
+
+static int wait_graphics_probe(pid_t pid) {
+  /* A stalled display or audio server must not hang guest startup. */
+  const struct timespec pause = {0, 20 * 1000 * 1000};
+  for (unsigned i = 0; i < 150; i++) {
+    int status;
+    pid_t result = waitpid(pid, &status, WNOHANG);
+    if (result == pid) {
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        return 0;
+      errno = ECONNREFUSED;
+      return -1;
+    }
+    if (result < 0 && errno != EINTR)
+      return -1;
+    nanosleep(&pause, NULL);
+  }
+  kill(pid, SIGKILL);
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+  errno = ETIMEDOUT;
+  return -1;
+}
+
+/* Forward a host file into the guest under a fixed guest path. Binding to
+ * the host path itself is not enough: /tmp and /Users are rewritten inside
+ * the guest namespace, so the guest would look for the file elsewhere. */
+static int forward_config_file(const char *name, const char *path, int rooted,
+                               const char *guest_target) {
+  if (!path || !*path)
+    return 0;
+  char resolved[EOM_PATH_CAP];
+  if (!realpath(path, resolved) || access(resolved, R_OK))
+    return -1;
+  if (rooted) {
+    struct stat st;
+    if (stat(resolved, &st))
+      return -1;
+    if (!S_ISREG(st.st_mode) || !guest_target) {
+      errno = EINVAL;
+      return -1;
+    }
+    char spec[2 * EOM_PATH_CAP + 2];
+    if (snprintf(spec, sizeof(spec), "%s:%s", resolved, guest_target) >=
+        (int)sizeof(spec)) {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
+    if (eom_bind_add(spec) != 0)
+      return -1;
+    return setenv(name, guest_target, 1);
+  }
+  return setenv(name, resolved, 1);
+}
+
+static int enable_guest_x11(int rooted) {
+  const char *display = getenv("DISPLAY");
+  if (!display || !*display) {
+    errno = ENOENT;
+    return -1;
+  }
+  char local[64];
+  const char *number = NULL;
+  if (display[0] == '/' || display[0] == ':' || !strncmp(display, "unix:", 5))
+    number = strrchr(display, ':');
+  if (number && number[1]) {
+    int n = snprintf(local, sizeof(local), "unix/%s", number);
+    if (n < 0 || (size_t)n >= sizeof(local)) {
+      errno = EINVAL;
+      return -1;
+    }
+    display = local;
+  }
+  pid_t probe = fork();
+  if (probe < 0)
+    return -1;
+  if (probe == 0) {
+    Display *connection = XOpenDisplay(display);
+    _exit(connection ? 0 : 1);
+  }
+  if (wait_graphics_probe(probe))
+    return -1;
+  /* Open the host connection now: once the guest VFS is active its path
+   * translation would hide /tmp/.X11-unix from host Xlib. */
+  Display *host_display = NULL;
+  if (rooted) {
+    XInitThreads();
+    host_display = XOpenDisplay(display);
+  }
+  /* The bind uses the original display socket path; the rewritten
+   * unix/:N form is only for the host Xlib below. */
+  if ((rooted && eom_x11_enable()) || setenv("DISPLAY", display, 1))
+    return -1;
+  const char *authority = getenv("XAUTHORITY");
+  char default_authority[EOM_PATH_CAP];
+  const char *home = getenv("HOME");
+  if ((!authority || !*authority) && home) {
+    int n = snprintf(default_authority, sizeof(default_authority), "%s/.Xauthority", home);
+    if (n > 0 && (size_t)n < sizeof(default_authority) && !access(default_authority, R_OK))
+      authority = default_authority;
+  }
+  if (rooted) {
+    if (authority && *authority) {
+      if (eom_x11_authority(authority) || setenv("XAUTHORITY", "/dev/x11/Xauthority", 1))
+        return -1;
+    }
+  } else if (forward_config_file("XAUTHORITY", authority, 0, NULL)) {
+    return -1;
+  }
+  if (host_display)
+    eom_gl_set_host_display(host_display);
+  /* --x11 forwards X11: keep SDL from probing (and half-initializing)
+   * Wayland first, which leaves some apps unable to create a window. */
+  setenv("SDL_VIDEODRIVER", "x11", 0);
+  setenv("SDL_VIDEO_DRIVER", "x11", 0);
+  return setenv("EOM_X11", "1", 1);
+}
+
+static int enable_guest_pulseaudio(int rooted) {
+  /* The native socket is exposed at /dev/pulseaudio in the guest VFS:
+   * no network interface (not even loopback) has to be opened. */
+  if (eom_pulseaudio_enable())
+    return -1;
+  const char *host_server = eom_pulseaudio_host_socket();
+  char probe_server[EOM_PATH_CAP + 8];
+  if (snprintf(probe_server, sizeof(probe_server), "unix:%s", host_server) >=
+      (int)sizeof(probe_server)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (setenv("PULSE_SERVER", probe_server, 1))
+    return -1;
+  const char *cookie = getenv("PULSE_COOKIE");
+  char default_cookie[EOM_PATH_CAP];
+  if (!cookie || !*cookie) {
+    const char *config = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = config && *config
+                ? snprintf(default_cookie, sizeof(default_cookie), "%s/pulse/cookie", config)
+                : home ? snprintf(default_cookie, sizeof(default_cookie),
+                                  "%s/.config/pulse/cookie", home) : -1;
+    if (n > 0 && (size_t)n < sizeof(default_cookie) && !access(default_cookie, R_OK))
+      cookie = default_cookie;
+  }
+  char *args[] = {"pactl", "get-default-sink", NULL};
+  posix_spawn_file_actions_t actions;
+  int err = posix_spawn_file_actions_init(&actions);
+  if (err) {
+    errno = err;
+    return -1;
+  }
+  err = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  pid_t probe;
+  extern char **environ;
+  if (!err)
+    err = posix_spawnp(&probe, args[0], &actions, NULL, args, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (err) {
+    errno = err;
+    return -1;
+  }
+  if (wait_graphics_probe(probe))
+    return -1;
+  /* The probe uses the host paths; only now point the guest variables at
+   * the masked copies under /dev/pulseaudio. Without --root the guest runs
+   * in the host namespace and child execs do not carry --pulseaudio, so the
+   * real host paths are used instead. */
+  const char *clientconf = getenv("PULSE_CLIENTCONFIG");
+  if (!rooted)
+    return forward_config_file("PULSE_COOKIE", cookie, 0, NULL) ||
+                   forward_config_file("PULSE_CLIENTCONFIG", clientconf, 0, NULL)
+               ? -1
+               : setenv("PULSE_SERVER", probe_server, 1);
+  if (cookie && *cookie) {
+    if (eom_pulseaudio_forward_file("cookie", cookie) ||
+        setenv("PULSE_COOKIE", "/dev/pulseaudio/cookie", 1) ||
+        setenv("EOM_PULSE_HOST_COOKIE", cookie, 1))
+      return -1;
+  }
+  if (clientconf && *clientconf) {
+    if (eom_pulseaudio_forward_file("client.conf", clientconf) ||
+        setenv("PULSE_CLIENTCONFIG", "/dev/pulseaudio/client.conf", 1) ||
+        setenv("EOM_PULSE_HOST_CLIENTCONF", clientconf, 1))
+      return -1;
+  }
+  return setenv("PULSE_SERVER", eom_pulseaudio_socket(), 1);
+}
+
+/* Expose the host GPU's OpenGL to the guest through the ElfOnMac GL shim.
+ * Vulkan (MoltenVK) and OpenGL ES shims in the same directory are picked up
+ * by the guest loader through LD_LIBRARY_PATH. */
+static int enable_guest_gl(int rooted) {
+  /* No eager CGL probe here: touching CGL/ObjC in the launcher makes every
+   * later fork+exec child unsafe and would force the slow re-exec path for
+   * all guest execs under --gl. The GL module creates and validates its
+   * context lazily in the guest process (eom_host_gl_active() then flips the
+   * exec policy). The shim directory check below still fails early. */
+
+  const char *shim = getenv("ELFONMAC_LIB_PATH");
+  if (!shim || !*shim)
+    shim = "/tmp/elfonmac_lib";
+  char probe_path[EOM_PATH_CAP];
+  struct stat st;
+  if (snprintf(probe_path, sizeof(probe_path), "%s/libGL.so.1", shim) >=
+          (int)sizeof(probe_path) ||
+      stat(probe_path, &st)) {
+    errno = ENOENT;
+    return -1;
+  }
+  const char *shim_guest = shim;
+  if (rooted) {
+    char spec[2 * EOM_PATH_CAP + 2];
+    if (snprintf(spec, sizeof(spec), "%s:/run/eom/gl", shim) >= (int)sizeof(spec)) {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
+    if (eom_bind_add(spec))
+      return -1;
+    shim_guest = "/run/eom/gl";
+  }
+  const char *old = getenv("LD_LIBRARY_PATH");
+  char joined[2 * EOM_PATH_CAP];
+  if (snprintf(joined, sizeof(joined), "%s%s%s", shim_guest,
+               old && *old ? ":" : "", old ? old : "") >= (int)sizeof(joined)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  const char *mvk = getenv("ELFONMAC_VULKAN_LIBRARY");
+  static const char moltenvk[] = "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib";
+  if ((!mvk || !*mvk) && access(moltenvk, R_OK) == 0)
+    setenv("ELFONMAC_VULKAN_LIBRARY", moltenvk, 1);
+  /* Force the host GPU path in the OpenGL module. Vulkan (MoltenVK) and
+   * GLES shims in the same directory are exposed to the guest by the
+   * LD_LIBRARY_PATH entry above. */
+  if (setenv("LD_LIBRARY_PATH", joined, 1) || setenv("EOM_GL_HARDWARE", "1", 1) ||
+      setenv("EOM_GL", "1", 1))
+    return -1;
+  /* SDL defaults to EGL; the shim provides GLX, so let SDL use it unless the
+   * caller asked for EGL explicitly. */
+  if (!getenv("SDL_VIDEO_FORCE_EGL"))
+    setenv("SDL_VIDEO_FORCE_EGL", "0", 1);
+  return 0;
 }
 
 static void die(const char *msg) {
@@ -1257,6 +1560,7 @@ static void eom_sample_threads(void) {}
 #endif
 
 static void *eom_progress_thread(void *arg) {
+  pthread_setname_np("eom-progress");
   long secs = (long)(intptr_t)arg;
   unsigned long last_sys = 0, last_ro = 0, last_slot = 0;
   for (;;) {
@@ -1279,6 +1583,7 @@ static void *eom_progress_thread(void *arg) {
  * for spinning guests where a debugger's batch commands cannot read regs. */
 static void *eom_spin_dump_thread(void *arg) {
 #if defined(__aarch64__) || defined(__arm64__)
+  pthread_setname_np("eom-spin");
   long secs = (long)(intptr_t)arg;
   struct timespec remaining = {.tv_sec = secs, .tv_nsec = 0};
   while (nanosleep(&remaining, &remaining) < 0 && errno == EINTR) {}
@@ -1322,6 +1627,7 @@ static void *eom_spin_dump_thread(void *arg) {
 }
 
 static void *eom_watchdog_thread(void *arg) {
+  pthread_setname_np("eom-watchdog");
   long secs = (long)(intptr_t)arg;
   struct timespec remaining={.tv_sec=secs,.tv_nsec=0};
   while(nanosleep(&remaining,&remaining)<0&&errno==EINTR){}
@@ -1341,6 +1647,7 @@ static int x18_rewrite_enabled(void) {
  * similar listings show the guest program instead of ElfOnMac. */
 static char *g_title_span;
 static size_t g_title_span_len;
+static char g_launcher_path[EOM_PATH_CAP];
 static void title_prepare(int argc, const char **argv) {
   if (argc <= 0 || !argv[0] || !argv[argc - 1]) return;
   char *start = (char *)argv[0];
@@ -1365,6 +1672,76 @@ static void title_apply(const char *title) {
   memcpy(g_title_span, title, n);
   setprogname(title);
   pthread_setname_np(title);
+}
+
+void eom_set_process_title(int argc, const char **argv, const char *guest_path) {
+  if (!guest_path || !*guest_path) return;
+  title_prepare(argc, argv);
+  const char *name = strrchr(guest_path, '/');
+  title_apply(name ? name + 1 : guest_path);
+}
+
+/* O p_comm do macOS (ps -o ucomm, Activity Monitor) vem do nome do arquivo
+ * executado e nao pode ser trocado em processo. Reexecuta o launcher por um
+ * hardlink com o nome do convidado, no mesmo diretorio para preservar
+ * @loader_path. Best-effort: qualquer falha mantem o comportamento atual. */
+void eom_title_reexec(const char *guest_path, int argc, const char **argv) {
+  if (!guest_path || !*guest_path || argc <= 0 || !argv) return;
+  if (getenv("EOM_NO_TITLE_REEXEC")) return;
+  const char *marker = getenv("EOM_TITLE_REEXEC");
+  if (marker) {
+    unlink(marker);
+    unsetenv("EOM_TITLE_REEXEC");
+    const char *original = getenv("EOM_LAUNCHER_PATH");
+    if (original) {
+      snprintf(g_launcher_path, sizeof(g_launcher_path), "%s", original);
+      unsetenv("EOM_LAUNCHER_PATH");
+    }
+    return;
+  }
+  char exe[EOM_PATH_CAP], real[EOM_PATH_CAP];
+  uint32_t size = sizeof(exe);
+  if (_NSGetExecutablePath(exe, &size) || !realpath(exe, real)) return;
+  const char *base = strrchr(guest_path, '/');
+  base = base ? base + 1 : guest_path;
+  if (!*base || !strcmp(base, ".") || !strcmp(base, "..") ||
+      strchr(base, ':')) return;
+  struct stat self;
+  if (stat(real, &self)) return;
+  char dir[EOM_PATH_CAP];
+  if (snprintf(dir, sizeof(dir), "%s", real) >= (int)sizeof(dir)) return;
+  char *slash = strrchr(dir, '/');
+  if (!slash) return;
+  *slash = 0;
+  char linkpath[EOM_PATH_CAP];
+  if (snprintf(linkpath, sizeof(linkpath), "%s/%s", dir, base) >=
+      (int)sizeof(linkpath))
+    return;
+  if (!strcmp(linkpath, real)) return;
+  struct stat existing;
+  if (!lstat(linkpath, &existing)) {
+    if (existing.st_dev != self.st_dev || existing.st_ino != self.st_ino) return;
+  } else if (link(real, linkpath)) {
+    return;
+  }
+  if (setenv("EOM_TITLE_REEXEC", linkpath, 1)) return;
+  setenv("EOM_LAUNCHER_PATH", real, 1);
+  execv(linkpath, (char *const *)argv);
+  unsetenv("EOM_TITLE_REEXEC");
+  unsetenv("EOM_LAUNCHER_PATH");
+}
+
+const char *eom_launcher_path(void) {
+  if (g_launcher_path[0])
+    return g_launcher_path;
+  static char path[EOM_PATH_CAP], real[EOM_PATH_CAP];
+  uint32_t size = sizeof(path);
+  if (_NSGetExecutablePath(path, &size))
+    return NULL;
+  if (!realpath(path, real))
+    return path;
+  snprintf(path, sizeof(path), "%s", real);
+  return path;
 }
 
 #ifndef EOM_VERSION
@@ -1392,6 +1769,14 @@ static void print_help(const char *prog) {
 "Options:\n"
 "  --root DIR, --chroot DIR   emulate a chroot: DIR becomes the guest /\n"
 "  --bind HOST:GUEST          mount HOST at GUEST inside the root (repeatable)\n"
+"  --x11                      verify and forward the host X11 display\n"
+"                             (socket and Xauthority under /dev/x11)\n"
+"  --pulseaudio               verify and forward PulseAudio\n"
+"                             (socket, cookie under /dev/pulseaudio)\n"
+"  --gl                       expose the host GPU OpenGL (plus Vulkan/GLES\n"
+"                             shims found in ELFONMAC_LIB_PATH)\n"
+"  --backend native|hvf      select the execution engine (hvf: experimental\n"
+"                            ARM64 Hypervisor.framework runner)\n"
 "  --net IFACE[,IFACE...]     expose only these host interfaces to the guest\n"
 "                            (all, none; default: none inside --root)\n"
 "  --block DEV[,DEV...]      expose only these block devices in /dev\n"
@@ -1412,6 +1797,7 @@ static void print_help(const char *prog) {
 "\n"
 " Guest behaviour:\n"
 "  ELFONMAC_LIB_PATH=DIR      guest .so shim lookup dir\n"
+"  ELFONMAC_VULKAN_LIBRARY=FILE  MoltenVK dylib for the Vulkan shim\n"
 "  ELFONMAC_LIBC_STUB=1|0     force/disable the libc bridge\n"
 "  ELFONMAC_GUEST_PAGE_SIZE=N page size reported to the guest (4096..65536)\n"
 "  EOM_HWCAP=MASK            HWCAP reported to the guest\n"
@@ -1471,9 +1857,13 @@ static void print_help(const char *prog) {
 "  EOM_SPIN_DUMP=N           dump spinning registers after N seconds\n"
 "  EOM_CRASH_FULL=1          full register dump on crash\n"
 "  EOM_CRASH_KEEP_SEGV=1     keep the loader handler for SEGV/BUS/ILL\n"
+"  EOM_NO_CRASH_HANDLER=1    do not install the SEGV/BUS/ILL handler (for gdb)\n"
+"  EOM_CRASH_LOG=FILE        append crash diagnostics to FILE\n"
+"  EOM_VMDEBUG=1             virtual-memory registry traces\n"
 "\n"
 " Stability overrides (diagnostics):\n"
-"  EOM_NO_PTR_RECOVER=1      disable crash-handler pointer recovery\n"
+"  EOM_PTR_RECOVER=1        enable crash-handler pointer recovery (default off)\n"
+"  EOM_NO_PTR_RECOVER=1     disable raw image-pointer recovery in the dispatcher\n"
 "  EOM_NO_PTR_BOUND_FIXUP=1 disable bounded image-pointer fixup\n"
 "  EOM_NO_TP_RECOVER=1       disable junk-TP recovery\n"
 "  EOM_NO_BRIDGE=1           disable the guest signal bridge\n"
@@ -1492,6 +1882,7 @@ static void print_help(const char *prog) {
 "\n"
 " Advanced layout/debug tools:\n"
 "  EOM_FIXED_LAYOUT=1        deterministic guest address layout\n"
+"  EOM_RO_GUARD_ADDR=ADDR    make the page at ADDR read-only (first-writer trap)\n"
 "  EOM_GUARD_SEM=1           guard the sem_t field page (with SEM_ADDR)\n"
 "  EOM_GUARD_SEM_ADDR=ADDR   absolute address of the guarded field\n"
 "  EOM_GUARD_UCTX=1          guard ucontext pages during handlers\n"
@@ -1532,9 +1923,14 @@ static const char *opt_inline_value(const char *opt, char *name,
 
 int eom_main(int argc, const char **argv) {
   title_prepare(argc, argv);
+  eom_tty_save();
   setvbuf(stdout, NULL, _IONBF, 0);
-  install_crash_handler();
-  if (getenv("EOM_DEMAND_STACK")) eom_demand_start();
+  /* EOM_NO_CRASH_HANDLER leaves SEGV/BUS/ILL to an outer debugger. */
+  if (!getenv("EOM_NO_CRASH_HANDLER"))
+    install_crash_handler();
+  /* Servidor de excecoes Mach ativo por padrao no arm64: demanda de
+   * paginas e emulacao de instrucoes ilegais (MRS de ID regs). */
+  eom_demand_start();
   {
     const char *pr = getenv("EOM_PROGRESS_REPORT");
     if (pr && *pr) {
@@ -1572,13 +1968,20 @@ int eom_main(int argc, const char **argv) {
   /* --root DIR: chroot emulado antes de carregar o convidado */
   const char *loader_path_saved = argv[0];
   {
-    char real[1024];
-    if (realpath(argv[0], real)) g_loader_abs = strdup(real);
-    else g_loader_abs = argv[0];
+    char real[1024], exe[1024];
+    uint32_t exe_len = sizeof(exe);
+    if (realpath(argv[0], real) ||
+        (_NSGetExecutablePath(exe, &exe_len) == 0 && realpath(exe, real)))
+      g_loader_abs = strdup(real);
+    else
+      g_loader_abs = argv[0];
   }
   /* Opcoes do loader antes do binario do convidado. */
   int exec_mode = 0;
   int exec_argv0 = 0;
+  int enable_x11 = 0;
+  int enable_pulseaudio = 0;
+  int enable_gl = 0;
   const char *tmp_dir = NULL;
   while (argc > 1) {
     const char *opt = argv[1];
@@ -1595,6 +1998,21 @@ int eom_main(int argc, const char **argv) {
     if (!strcmp(opt, "-V") || !strcmp(opt, "--version")) {
       print_version();
       return 0;
+    }
+    if (!strcmp(opt, "--x11") || !strcmp(opt, "--pulseaudio") ||
+        !strcmp(opt, "--gl")) {
+      if (inline_val) {
+        fprintf(stderr, "[-] %s takes no argument\n", opt);
+        return 1;
+      }
+      if (!strcmp(opt, "--x11"))
+        enable_x11 = 1;
+      else if (!strcmp(opt, "--pulseaudio"))
+        enable_pulseaudio = 1;
+      else
+        enable_gl = 1;
+      argv++; argc--;
+      continue;
     }
     if (!strcmp(opt, "--root") || !strcmp(opt, "--chroot") ||
         !strcmp(opt, "--bind") || !strcmp(opt, "--net") ||
@@ -1627,7 +2045,10 @@ int eom_main(int argc, const char **argv) {
       } else if (!strcmp(opt, "--bind")) {
         if (eom_bind_add(val)) { perror("--bind HOST:GUEST"); return 1; }
       } else if (!strcmp(opt, "--net")) {
-        lfs_net_config(val);
+        if (lfs_net_config(val)) {
+          fprintf(stderr, "[-] invalid --net policy: %s\n", val);
+          return 2;
+        }
       } else if (!strcmp(opt, "--block")) {
         if (eom_block_add(val)) {
           fprintf(stderr, "[-] invalid --block list: %s\n", val);
@@ -1665,6 +2086,41 @@ int eom_main(int argc, const char **argv) {
       break;
     }
     fprintf(stderr, "[-] unknown option: %s (try --help)\n", opt);
+    return 1;
+  }
+  int rooted = g_chroot_dir && *g_chroot_dir;
+  /* Forwarded services stage their mounts under the session tmp root. */
+  if ((rooted || tmp_dir || getenv("EOM_TMP_DIR") || enable_x11 || enable_pulseaudio) &&
+      eom_tmp_init(tmp_dir))
+    die("init /tmp");
+  if ((enable_x11 || enable_pulseaudio || enable_gl) &&
+      eom_hard_mode() == EOM_HARD_MACOS) {
+    fprintf(stderr, "[-] graphics forwarding requires an emulated root, not --chroot-hard macos\n");
+    return 1;
+  }
+  /* Reexec of a guest: the forwarded-service masks lived in the previous
+   * process image. Rebuild them from the EOM_* environment. */
+  if (exec_mode && eom_forwarded_replay()) {
+    fprintf(stderr, "[-] exec: cannot rebuild forwarded services: %s\n", strerror(errno));
+    return 1;
+  }
+  /* Probe GL first: enable_guest_gl forks a short-lived CGL probe child,
+   * and forking after X11/PulseAudio setup is unsafe (the ObjC runtime may
+   * be mid-initialization in another thread, which aborts the child). */
+  if (enable_gl && enable_guest_gl(rooted)) {
+    fprintf(stderr, "[-] --gl: cannot expose the host GPU OpenGL: %s "
+                    "(build the guest shims and point ELFONMAC_LIB_PATH at them)\n",
+            strerror(errno));
+    return 1;
+  }
+  if (enable_x11 && enable_guest_x11(rooted)) {
+    fprintf(stderr, "[-] --x11: cannot use DISPLAY=%s: %s (check XQuartz and XAUTHORITY)\n",
+            getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)", strerror(errno));
+    return 1;
+  }
+  if (enable_pulseaudio && enable_guest_pulseaudio(rooted)) {
+    fprintf(stderr, "[-] --pulseaudio: %s (check pactl, PULSE_COOKIE and PULSE_SERVER)\n",
+            strerror(errno));
     return 1;
   }
   /* Sem chroot o convidado acessa tudo como um processo macOS normal: /dev,
@@ -1709,7 +2165,6 @@ int eom_main(int argc, const char **argv) {
       return 1;
     }
   }
-  int rooted = g_chroot_dir && *g_chroot_dir;
   if (hard == EOM_HARD_MACOS && !exec_mode) {
     /* Modo macOS: binario nativo da raiz e execv direto; um ELF segue para
      * o carregador do ElfOnMac (exec em processo para os filhos). */
@@ -1734,8 +2189,6 @@ int eom_main(int argc, const char **argv) {
       return 1;
     }
   }
-  if ((rooted || tmp_dir || getenv("EOM_TMP_DIR")) && eom_tmp_init(tmp_dir))
-    die("init /tmp");
   if (rooted && eom_dev_init(g_chroot_dir))
     die("init /dev");
   if (g_chroot_dir && !exec_mode && chdir(g_chroot_dir) != 0)
@@ -1794,6 +2247,9 @@ int eom_main(int argc, const char **argv) {
   }
 
   if (eom_session_init()) die("guest session limits");
+  if (g_chroot_dir && *g_chroot_dir &&
+      eom_root_session_open(g_chroot_dir))
+    die("root process registry");
   eom_guest_threads_init();
   eom_guest_cred_init();
   page_size = (uint64_t)sysconf(_SC_PAGESIZE);
@@ -1962,11 +2418,24 @@ int eom_main(int argc, const char **argv) {
                   (unsigned long long)((hi - lo) >> 20));
       } else {
         const char *fixed_arena = getenv("EOM_FIXED_LAYOUT");
-        if (fixed_arena && fixed_arena[0] == '1')
+        if (fixed_arena && fixed_arena[0] == '1') {
+          /* Diagnostico: quem ocupa a ancora deterministica? */
+          mach_vm_address_t qa = 0x140000000ULL;
+          mach_vm_size_t qsz = 0;
+          vm_region_basic_info_data_64_t qi;
+          mach_msg_type_number_t qc = VM_REGION_BASIC_INFO_COUNT_64;
+          mach_port_t qo = MACH_PORT_NULL;
+          if (mach_vm_region(mach_task_self(), &qa, &qsz, VM_REGION_BASIC_INFO_64,
+                             (vm_region_info_t)&qi, &qc, &qo) == KERN_SUCCESS)
+            fprintf(stderr, "[FIXED] %#llx ocupado: regiao %#llx-%#llx prot=%d\n",
+                    (unsigned long long)0x140000000ULL, (unsigned long long)qa,
+                    (unsigned long long)(qa + qsz), qi.protection);
+          if (qo != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), qo);
           /* Deterministic anchor for debugging guest layouts: the hint is
            * honoured only when the range is free, and we verify it. */
           arm_arena = mmap((void *)(uintptr_t)0x140000000ULL, arm_arena_size,
                            PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        }
         else
           arm_arena = mmap(NULL, arm_arena_size, PROT_NONE,
                            MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
@@ -2346,8 +2815,13 @@ int eom_main(int argc, const char **argv) {
       if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)
         continue;
       uint8_t *seg = (uint8_t *)ib + (iph[i].p_vaddr - ilo);
-      if (iph[i].p_flags & PF_X)
+      if (iph[i].p_flags & PF_X) {
+#if defined(__aarch64__) || defined(__arm64__)
+        arch_patch_module_sections(seg, iph[i].p_vaddr, iph[i].p_memsz);
+#else
         arch_patch_module(seg, iph[i].p_vaddr, iph[i].p_memsz);
+#endif
+      }
       int prot = 0;
       if (iph[i].p_flags & PF_R) prot |= PROT_READ;
       if (iph[i].p_flags & PF_W) prot |= PROT_WRITE;
@@ -2911,11 +3385,21 @@ int eom_main(int argc, const char **argv) {
            * "FLT\\0" aponta para .rodata e nao pode ser endereco de codigo). */
           if ((!neighbor_ptr || !arch_is_exec_addr(v)) && !writable &&
               !strncmp(name, ".rodata", 7)) {
+            /* Se o valor aponta para uma string imprimivel valida, ele e um
+             * ponteiro para string, nao um literal empacotado tipo "GiB". */
+            int target_string = 0;
+            if (v >= vmin && v < vmax) {
+              const unsigned char *tp =
+                  (const unsigned char *)((uint8_t *)base + (v - lo));
+              int tn = 0;
+              while (tn < 48 && tp[tn] >= 0x20 && tp[tn] <= 0x7e) tn++;
+              if (tn > 1 && tn < 48 && tp[tn] == 0) target_string = 1;
+            }
             const unsigned char *bytes = (const unsigned char *)&v;
             size_t n = 0;
             while (n < sizeof(v) && bytes[n] >= 0x20 && bytes[n] <= 0x7e)
               n++;
-            if (n >= 2 && n < sizeof(v) && bytes[n] == 0) {
+            if (!target_string && n >= 2 && n < sizeof(v) && bytes[n] == 0) {
               size_t tail = n + 1;
               while (tail < sizeof(v) && bytes[tail] == 0)
                 tail++;
@@ -3190,15 +3674,20 @@ int eom_main(int argc, const char **argv) {
     {
       const char *tmpdir = getenv("TMPDIR");
       const char *home = getenv("HOME");
+      const char *x11 = getenv("EOM_X11") ? eom_x11_socket() : NULL;
       int fix_tmp = tmpdir && strcmp(tmpdir, "/tmp") != 0;
       int fix_home = 0;
       static char fixed_home[EOM_PATH_CAP];
+      static char fixed_display[EOM_PATH_CAP];
       if (g_chroot_dir && g_chroot_dir[0] && home &&
           !strncmp(home, "/Users", 6) && (!home[6] || home[6] == '/')) {
         snprintf(fixed_home, sizeof(fixed_home), "HOME=/home%s", home + 6);
         fix_home = 1;
       }
-      if (fix_tmp || fix_home) {
+      int fix_display = x11 && x11[0] &&
+                        snprintf(fixed_display, sizeof(fixed_display), "DISPLAY=%s", x11) <
+                            (int)sizeof(fixed_display);
+      if (fix_tmp || fix_home || fix_display) {
         static const char fixed_tmp[] = "TMPDIR=/tmp";
         static const char *patched_env[4096];
         int np = 0;
@@ -3207,6 +3696,8 @@ int eom_main(int argc, const char **argv) {
             patched_env[np++] = fixed_tmp;
           else if (fix_home && !strncmp(environ[i], "HOME=", 5))
             patched_env[np++] = fixed_home;
+          else if (fix_display && !strncmp(environ[i], "DISPLAY=", 8))
+            patched_env[np++] = fixed_display;
           else
             patched_env[np++] = environ[i];
         }
@@ -3674,6 +4165,20 @@ int eom_main(int argc, const char **argv) {
     /* /sys ja com todo o estado do loader inicializado: a materializacao no
      * inicio de init_proc_fs pode falhar por depender desse estado. */
     eom_sys_materialize();
+  }
+  {
+    /* Diagnostico: torna somente-leitura a pagina de um endereco do convidado
+     * para capturar o PC do primeiro escritor (usado no caso do cc1). */
+    const char *ga = getenv("EOM_RO_GUARD_ADDR");
+    if (ga && *ga) {
+      size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+      uintptr_t ad = (uintptr_t)strtoull(ga, NULL, 0) & ~(uintptr_t)(pg - 1);
+      if (mprotect((void *)ad, pg, PROT_READ) != 0)
+        fprintf(stderr, "[!] guard RO %#lx: %s\n", (unsigned long)ad,
+                strerror(errno));
+      else if (elfonmac_verbose)
+        fprintf(stderr, "[+] guard RO em %#lx\n", (unsigned long)ad);
+    }
   }
   arch_enter(entry, guest_argc, guest_argv);
   return 0;

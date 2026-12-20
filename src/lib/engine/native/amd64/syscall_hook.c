@@ -26,6 +26,9 @@
 #include "linuxfs.h"
 #include "threading.h"
 #include "opengl.h"
+#include "opencl_bridge.h"
+#include "openal_bridge.h"
+#include "vulkan_bridge.h"
 #include "nethelper.h"
 extern int dumphelper(const char*,int,char**);
 extern int64_t elf_x11_call(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -457,6 +460,8 @@ static void *clone_child(void *arg) {
 }
 
 static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,long tls) {
+  if (flags & EOM_CLONE_NAMESPACE_FLAGS)
+    return -38; /* ENOSYS: guest namespaces are unavailable */
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%#lx ptid=%#lx ctid=%#lx tls=%#lx\n",
             (unsigned long)flags, (unsigned long)stack, (unsigned long)ptid,
@@ -529,6 +534,8 @@ static long do_clone3(amd64_regs_t *r, uint64_t uargs, uint64_t size) {
   memset(&ca, 0, sizeof(ca));
   const void *src = (const void *)(uintptr_t)guest_to_host(uargs);
   memcpy(&ca, src, size < sizeof(ca) ? (size_t)size : sizeof(ca));
+  if (ca.flags & EOM_CLONE_NEWTIME)
+    return -38;
   long flags = (long)(ca.flags | (ca.exit_signal & 0xff));
   long stack = ca.stack ? (long)(ca.stack + ca.stack_size) : 0;
   long ret = do_clone(r, flags, stack, (long)ca.parent_tid,
@@ -670,6 +677,17 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   if (nr == 0x2000)
     return elf_x11_call((uint64_t)a0, (uint64_t)a1, (uint64_t)a2,
                         (uint64_t)a3, (uint64_t)a4);
+  if (nr == EOM_OPENAL_SYSCALL)
+    return eom_openal_syscall((uint64_t)a0, (uint64_t)a1, (uint64_t)a2,
+                              (uint64_t)a3, (uint64_t)a4, (uint64_t)a5);
+  if (nr == EOM_OPENCL_SYSCALL) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[OPENCL-SYSCALL] request=%#lx\n",
+              (unsigned long)a0);
+    return eom_opencl_dispatch((uint64_t)a0);
+  }
+  if (nr == EOM_VULKAN_SYSCALL)
+    return eom_vulkan_dispatch((uint64_t)a0);
   switch (nr) {
   case 41: return hook_socket((int)a0, (int)a1, (int)a2);
   case 42: return hook_connect((int)a0, (const void *)a1, a2); /* connect */
@@ -1090,7 +1108,7 @@ case 319: return hook_memfd_create((const char *)(uintptr_t)a0, (unsigned)a1); /
   case 331: return hook_pkey_free((int)a0);
   case 332: return hook_statx((int)a0, (const char *)a1, (int)a2, (unsigned)a3, (void *)a4);
   case 333: return hook_io_pgetevents((unsigned long)a0, (long)a1, (long)a2, (void *)a3, (struct timespec *)a4, (void *)a5);
-  case 334: return hook_rseq((void *)guest_to_host(a0), (uint32_t)a1, (int)a2, (uint32_t)a3);
+  case 334: return hook_rseq(a0 ? (void *)guest_to_host(a0) : NULL, (uint32_t)a1, (int)a2, (uint32_t)a3);
   case 335: /* uretprobe */ return hook_syscall_enosys();
   case 336: /* uprobe */ return hook_syscall_enosys();
   case 424: return hook_pidfd_send_signal((int)a0, (int)a1, (void *)a2, (unsigned)a3);
@@ -1490,6 +1508,47 @@ static void *emit_arith_helper(uint64_t addr, int reg, int op, uint64_t ret) {
   return jit_cur - 31;
 }
 
+/* Helper para `movq $imm32,disp(%reg)': grava o endereco de 64 bits em
+ * memoria como dois stores de 32 bits (metade baixa primeiro). Nao usa
+ * registrador de apoio, stack nem flags, entao e seguro entre threads e
+ * nao mexe na red zone; a unica diferenca semantica e nao ser atomico. */
+static void *emit_imm_mem_helper(uint64_t addr, int base, int64_t disp,
+                                 uint64_t ret) {
+  if ((jit_cur - jit_base) + 64 > JIT_SIZE)
+    die("JIT region exhausted (imm mem helper)");
+  uint8_t *start = jit_cur, *p = jit_cur;
+  for (int half = 0; half < 2; half++) {
+    int64_t d = disp + 4 * half;
+    uint32_t part = (uint32_t)(addr >> (32 * half));
+    int mod = d == 0 ? 0 : ((d >= INT8_MIN && d <= INT8_MAX) ? 1 : 2);
+    if (mod == 0 && (base & 7) == 5)
+      mod = 2;                          /* rbp/r13: disp32 obrigatorio */
+    if (base >= 8)
+      *p++ = 0x41;                      /* REX.B */
+    *p++ = 0xC7;                        /* movl $imm32,r/m32 */
+    *p++ = (uint8_t)((mod << 6) | (0 << 3) | (base & 7));
+    if ((base & 7) == 4)
+      *p++ = 0x24;                      /* SIB base=rsp/r12 */
+    if (mod == 1) {
+      *p++ = (uint8_t)(int8_t)d;
+    } else if (mod == 2) {
+      int32_t d32 = (int32_t)d;
+      memcpy(p, &d32, 4); p += 4;
+    }
+    memcpy(p, &part, 4); p += 4;
+  }
+  *p++ = 0xFF; *p++ = 0x25;              /* jmp *slot(%rip) */
+  uint8_t *slot_disp = p; p += 4;
+  while (((uintptr_t)p & 7) != 0)
+    *p++ = 0x90;
+  uint8_t *slot = p;
+  memcpy(p, &ret, 8); p += 8;
+  int32_t d = (int32_t)(slot - (slot_disp + 4));
+  memcpy(slot_disp, &d, 4);
+  jit_cur = p;
+  return start;
+}
+
 /* Helper para `mov %fs:0x0,%reg': le o TLS guardado pelo arch_prctl. */
 static uint64_t read_guest_fs(amd64_regs_t *r,uint64_t displacement){
   (void)r;
@@ -1588,6 +1647,27 @@ static void consider_insn(csh h, cs_insn *in, uint8_t *seg,
       fsout[*nfs].reg = r;
       fsout[*nfs].disp = x->operands[1].mem.disp;
       (*nfs)++;
+    }
+    return;
+  }
+
+  /* `movq $imm32,disp(%reg)': guarda um endereco absoluto da imagem em
+   * memoria (musl faz isso em __stdout_write: f->write = __stdio_write).
+   * O bias nao cabe em 32 bits, entao a instrucao vira um helper. */
+  if (op == 0 && x->op_count == 2 && x->operands[0].type == X86_OP_MEM &&
+      x->operands[1].type == X86_OP_IMM && x->operands[0].size == 8 &&
+      x->operands[0].mem.segment == X86_REG_INVALID &&
+      x->operands[0].mem.index == X86_REG_INVALID && *n < max) {
+    uint64_t mv = (uint64_t)x->operands[1].imm;
+    int mb = reg_index(h, x->operands[0].mem.base);
+    if (mv >= img_vmin && mv < img_vmax && mb >= 0) {
+      out[*n].off = (size_t)(in->address - (uint64_t)seg);
+      out[*n].len = in->size;
+      out[*n].reg = mb;
+      out[*n].op = 8;
+      out[*n].disp = x->operands[0].mem.disp;
+      out[*n].addr = mv + (uint64_t)img_bias;
+      (*n)++;
     }
     return;
   }
@@ -1754,7 +1834,9 @@ void arch_patch_segment(void *seg, size_t size) {
     uint8_t *site = (uint8_t *)seg + m->off;
     uint64_t ret = (uint64_t)(site + 5);
     void *h = m->op == 0 ? emit_imm_helper(m->addr, m->reg, ret)
-                         : emit_arith_helper(m->addr, m->reg, m->op, ret);
+                         : m->op == 8
+                               ? emit_imm_mem_helper(m->addr, m->reg, m->disp, ret)
+                               : emit_arith_helper(m->addr, m->reg, m->op, ret);
     /* o E9 tem 5 bytes: RIP apos ele e site+5 (nao site+len) */
     int64_t delta=(int64_t)h-((int64_t)site+5);
     if(delta<INT32_MIN||delta>INT32_MAX)die("x86 immediate helper out of range");

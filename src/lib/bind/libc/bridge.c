@@ -1461,19 +1461,34 @@ static int guest_rpmatch(const char *response) {
   return -1;
 }
 /* SELinux is not enforced on macOS. Report "disabled"/"no context" with
- * Linux errno values instead of forwarding Darwin objects to the guest. */
+ * Linux errno values instead of forwarding Darwin objects to the guest.
+ * Each entry point keeps its real libselinux arity: getfilecon(path, con),
+ * fgetfilecon(fd, con), getcon(con), setfilecon(path, con). */
 static int guest_selinux_enabled(void) { return 0; }
-static int guest_selinux_getcon(char **con) {
+static int guest_selinux_getcon_one(char **con) {
   if(con)*con=NULL;
   guest_errno=61; /* ENODATA */
   return -1;
 }
-static void guest_selinux_freecon(char *con) { (void)con; }
-static int guest_selinux_setcon(const char *con) {
+static int guest_selinux_getfilecon(const char *path,char **con) {
+  (void)path;
+  return guest_selinux_getcon_one(con);
+}
+static int guest_selinux_fgetfilecon(int fd,char **con) {
+  (void)fd;
+  return guest_selinux_getcon_one(con);
+}
+static int guest_selinux_setcon_one(const char *con) {
   (void)con;
   guest_errno=95; /* EOPNOTSUPP */
   return -1;
 }
+static int guest_selinux_setfilecon(const char *path,const char *con) {
+  (void)path;(void)con;
+  guest_errno=95;
+  return -1;
+}
+static void guest_selinux_freecon(char *con) { (void)con; }
 static int guest_selinux_set_callback(int type,void *callback) {
   (void)type;(void)callback;
   return 0;
@@ -2616,7 +2631,7 @@ static int guest_snprintf(char *dst,size_t capacity,const char *format,...) {
   for(unsigned i=0;i<8;i++)memcpy(fp[i],frame+i*16,sizeof(fp[i]));
   uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
   guest_aarch64_va_list ap={
-    .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
+    .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
     .gr_top=(uint8_t *)(gp+5),.vr_top=(uint8_t *)(fp+8),
     .gr_offs=-40,.vr_offs=-128
   };
@@ -2690,7 +2705,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     uint64_t saved_sp=0;
     memcpy(&saved_sp,(uint8_t *)frame+480,8);
     guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
+      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
       .gr_top=(uint8_t *)(gp+6),.vr_top=NULL,
       .gr_offs=-48,.vr_offs=0
     };
@@ -2713,7 +2728,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
       memcpy(fp[i],frame+i*16,sizeof(fp[i])); /* v0..v7 */
     uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
     guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
+      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
       .gr_top=(uint8_t *)(gp+5),.vr_top=(uint8_t *)(fp+8),
       .gr_offs=-40,.vr_offs=-128
     };
@@ -2771,7 +2786,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     for(unsigned i=0;i<8;i++)memcpy(fp[i],frame+i*16,sizeof(fp[i]));
     uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
     guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
+      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
       .gr_top=(uint8_t *)(gp+4),.vr_top=(uint8_t *)(fp+8),
       .gr_offs=-32,.vr_offs=-128
     };
@@ -2797,7 +2812,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     for(unsigned i=0;i<8;i++)memcpy(fp[i],frame+i*16,sizeof(fp[i]));
     uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
     guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+8),
+      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
       .gr_top=(uint8_t *)(gp+3),.vr_top=(uint8_t *)(fp+8),
       .gr_offs=-24,.vr_offs=-128
     };
@@ -2822,7 +2837,21 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_access: return result(hook_faccessat(-100,(const char *)a,(int)b,0));
   case EOM_LC_chdir: return result(hook_chdir((const char *)a));
   case EOM_LC_getcwd:
-    if (!a || b <= 0) { guest_errno = 22; return 0; }
+    if (b < 0) { guest_errno = 22; return 0; }
+    if (!a) {
+      /* glibc extension: getcwd(NULL, 0) allocates a buffer with malloc. */
+      size_t cap = b > 0 ? (size_t)b : 4096;
+      char *buffer = eom_stub_malloc(cap);
+      if (!buffer) { guest_errno = 12; return 0; }
+      if (hook_getcwd(buffer, cap) < 0) {
+        int saved = guest_errno;
+        eom_stub_free(buffer);
+        guest_errno = saved;
+        return 0;
+      }
+      return (long)(uintptr_t)buffer;
+    }
+    if (b <= 0) { guest_errno = 22; return 0; }
     return result(hook_getcwd((char *)a,(size_t)b)) < 0 ? 0 : a;
   case EOM_LC_unlink: return result(hook_unlinkat(-100,(const char *)a,0));
   case EOM_LC_mkdir: return result(hook_mkdirat(-100,(const char *)a,(int)b));
@@ -3347,16 +3376,18 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"is_selinux_enabled")) return (uintptr_t)&guest_selinux_enabled;
   if (!strcmp(name,"getfilecon") || !strcmp(name,"getfilecon_raw") ||
       !strcmp(name,"lgetfilecon") || !strcmp(name,"lgetfilecon_raw"))
-    return (uintptr_t)&guest_selinux_getcon;
+    return (uintptr_t)&guest_selinux_getfilecon;
   if (!strcmp(name,"fgetfilecon") || !strcmp(name,"fgetfilecon_raw"))
-    return (uintptr_t)&guest_selinux_getcon;
+    return (uintptr_t)&guest_selinux_fgetfilecon;
   if (!strcmp(name,"getfscreatecon") || !strcmp(name,"getfscreatecon_raw"))
-    return (uintptr_t)&guest_selinux_getcon;
+    return (uintptr_t)&guest_selinux_getcon_one;
   if (!strcmp(name,"freecon")) return (uintptr_t)&guest_selinux_freecon;
   if (!strcmp(name,"freeconary")) return (uintptr_t)&guest_selinux_freecon;
   if (!strcmp(name,"setfilecon") || !strcmp(name,"setfilecon_raw") ||
-      !strcmp(name,"setfscreatecon") || !strcmp(name,"setfscreatecon_raw"))
-    return (uintptr_t)&guest_selinux_setcon;
+      !strcmp(name,"lsetfilecon") || !strcmp(name,"lsetfilecon_raw"))
+    return (uintptr_t)&guest_selinux_setfilecon;
+  if (!strcmp(name,"setfscreatecon") || !strcmp(name,"setfscreatecon_raw"))
+    return (uintptr_t)&guest_selinux_setcon_one;
   if (!strcmp(name,"selinux_set_callback")) return (uintptr_t)&guest_selinux_set_callback;
   if (!strcmp(name,"security_check_context")) return (uintptr_t)&guest_security_check_context;
   if (!strcmp(name,"security_compute_av")) return (uintptr_t)&guest_security_compute_av;
@@ -3380,10 +3411,9 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"selabel_open")) return (uintptr_t)&guest_selinux_label_open;
   if (!strcmp(name,"selabel_lookup")) return (uintptr_t)&guest_selinux_label_lookup;
   if (!strcmp(name,"getcon") || !strcmp(name,"getcon_raw"))
-    return (uintptr_t)&guest_selinux_getcon;
-  if (!strcmp(name,"fsetfilecon") || !strcmp(name,"fsetfilecon_raw") ||
-      !strcmp(name,"lsetfilecon") || !strcmp(name,"lsetfilecon_raw"))
-    return (uintptr_t)&guest_selinux_setcon;
+    return (uintptr_t)&guest_selinux_getcon_one;
+  if (!strcmp(name,"fsetfilecon") || !strcmp(name,"fsetfilecon_raw"))
+    return (uintptr_t)&guest_selinux_setcon_one;
   if (!strcmp(name,"gmtime_r")) return (uintptr_t)&guest_host_gmtime_r;
   if (!strcmp(name,"tzset")) return (uintptr_t)&guest_tzset;
   if (!strcmp(name,"clock_settime")) return (uintptr_t)&guest_clock_settime;

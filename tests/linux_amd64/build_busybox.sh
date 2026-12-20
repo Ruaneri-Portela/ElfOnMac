@@ -16,8 +16,8 @@ cd "$SRC"
 # CONFIG_TC usa defines removidos nos headers musl atuais
 sed -i '' 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config 2>/dev/null || true
 gmake oldconfig >/dev/null 2>&1
-# lld nao aceita --warn-common / -Map
-sed -i '' 's/-Wl,--warn-common//g; s/ -Wl,--verbose//g; s/-Wl,-Map,[^ ]*//g' scripts/trylink
+# lld nao aceita --warn-common / -Map; nao consumir a aspa final do INFO_OPTS
+sed -i '' 's/-Wl,--warn-common//g; s/ -Wl,--verbose//g; s/-Wl,-Map,[^ "]*//g' scripts/trylink
 
 gmake -j8 \
   CC="/opt/local/bin/zig cc -target x86_64-linux-musl" \
