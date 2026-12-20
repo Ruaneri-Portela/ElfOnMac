@@ -6471,8 +6471,8 @@ long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
   if (fd == eom_session_fd()) return fail(9);
-  if (iovcnt < 0 || iovcnt > 1024) return fail(22);
-  if (iovcnt && !iov) return fail(14);
+  int valid = eom_iov_validate(iov, iovcnt, NULL);
+  if (valid < 0) return valid;
   /* One logical read preserves record and virtual-file semantics. */
   if (fd >= LFS_FD_BASE || sfd_get(fd) || timerfd_entry(fd) ||
       inotify_get(fd) || (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid))
@@ -6494,30 +6494,23 @@ static int g_writev_dbg;
 long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (fd == eom_session_fd()) return fail(9);
-  if (iovcnt < 0 || iovcnt > 1024) return fail(22);
-  if (iovcnt && !iov) return fail(14);
+  int valid = eom_iov_validate(iov, iovcnt, NULL);
+  if (valid < 0) return valid;
   if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
     size_t n = 0;
     for (int i = 0; i < iovcnt && n < sizeof(tmp); i++) {
       size_t c = iov[i].iov_len;
-      if (n + c > sizeof(tmp)) c = sizeof(tmp) - n;
-      memcpy(tmp + n, iov[i].iov_base, c);
+      if (c > sizeof(tmp) - n) c = sizeof(tmp) - n;
+      if (c) memcpy(tmp + n, iov[i].iov_base, c);
       n += c;
     }
     return nl_sendto(fd, tmp, n);
   }
   long r = RET(writev(fd, iov, iovcnt));
-  if (elf_debug() && g_writev_dbg++ < 12 && iovcnt > 0) {
-    unsigned char c = iov[0].iov_len ? *(unsigned char *)iov[0].iov_base : 0;
-    fprintf(stderr, "[DBG] writev fd=%d n=%d len=%zu len2=%zu first=%#x -> %ld [",
-            fd, iovcnt, iov[0].iov_len,
-            iovcnt > 1 ? iov[1].iov_len : 0, c, r);
-    for (size_t k = 0; k < 16 && k < iov[0].iov_len; k++)
-      fprintf(stderr, "%02x", ((unsigned char *)iov[0].iov_base)[k]);
-    fprintf(stderr, "]\n");
-  }
+  if (elf_debug() && g_writev_dbg++ < 12)
+    fprintf(stderr, "[DBG] writev fd=%d n=%d -> %ld\n", fd, iovcnt, r);
   return r;
 }
 long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off) {

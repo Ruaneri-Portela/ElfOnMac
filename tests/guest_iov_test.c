@@ -28,5 +28,12 @@ int main(void)
     v[0] = (struct iovec){NULL, 0};
     assert(eom_iov_read_linear(7, v, 1, reader) == 0);
     assert(calls == 1);
+    size_t total = 99;
+    assert(eom_iov_validate(NULL, 0, &total) == 0 && total == 0);
+    assert(eom_iov_validate(NULL, -1, NULL) == -22);
+    assert(eom_iov_validate(NULL, 1, NULL) == -14);
+    v[0] = (struct iovec){bytes, 3};
+    v[1] = (struct iovec){bytes+3, 2};
+    assert(eom_iov_validate(v, 2, &total) == 0 && total == 5);
     return 0;
 }

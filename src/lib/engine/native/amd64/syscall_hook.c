@@ -733,7 +733,7 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
     return hook_wait4((int)a0, (int *)a1, (int)a2, (void *)a3);
   }
   case 22: return hook_pipe2((int *)(uintptr_t)a0, 0); /* pipe */
-  case 19: { /* Translate all Linux iovecs; retain the Darwin pipe workaround. */
+  case 19: case 20: { /* readv/writev: translate the array and all bases. */
     if (a2 < 0 || a2 > 1024) return -22;
     if (a2 && !a1) return -14;
     const struct iovec *v = (const struct iovec *)(uintptr_t)guest_to_host((uint64_t)a1);
@@ -741,12 +741,14 @@ case 8:  return hook_lseek((int)a0, a1, (int)a2);       /* lseek */
     for (int k = 0; k < (int)a2; k++) {
       local[k] = v[k];
       if (local[k].iov_len && !local[k].iov_base) return -14;
-      local[k].iov_base = (void *)(uintptr_t)guest_to_host(
-          (uint64_t)(uintptr_t)local[k].iov_base);
+      if (local[k].iov_len)
+        local[k].iov_base = (void *)(uintptr_t)guest_to_host(
+            (uint64_t)(uintptr_t)local[k].iov_base);
     }
-    return eom_iov_read_linear((int)a0, local, (int)a2, hook_read_g);
+    /* Preserve the existing linear-read workaround for Darwin pipes. */
+    return nr == 19 ? eom_iov_read_linear((int)a0, local, (int)a2, hook_read_g)
+                    : hook_writev((int)a0, local, (int)a2);
   }
-  case 20: return hook_writev((int)a0, (const struct iovec *)a1, (int)a2);
   case 13: return hook_rt_sigaction((int)a0,(const struct linux_sigaction *)a1,(struct linux_sigaction *)a2,(size_t)a3);
   case 14: return hook_rt_sigprocmask((int)a0,(const uint64_t *)a1,(uint64_t *)a2,(size_t)a3);
   case 35: return hook_nanosleep((const struct timespec *)(uintptr_t)a0, (struct timespec *)(uintptr_t)a1); /* nanosleep */
