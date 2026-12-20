@@ -1789,6 +1789,9 @@ static uintptr_t g_guard_page;
 static volatile int g_guard_active;
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[FUTEX] self=%d uaddr=%p op=%#x val=%d\n", getpid(), uaddr,
+            (unsigned)op, val);
   /* musl probes priority inheritance with FUTEX_LOCK_PI and reports the
    * result directly from pthread_mutexattr_setprotocol(). */
   if ((op & 127) == FUTEX_LOCK_PI)
@@ -4003,7 +4006,7 @@ long hook_getrusage(int who, struct linux_rusage *buf) {
 }
 long hook_wait4(int pid, int *status, int options, void *rusage) {
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[WAIT4] pid=%d opts=%#x\n", pid, (unsigned)options);
+    fprintf(stderr, "[WAIT4] self=%d pid=%d opts=%#x\n", getpid(), pid, (unsigned)options);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   int st = 0, host_opts;
   if (eom_wait_options(options, &host_opts))
