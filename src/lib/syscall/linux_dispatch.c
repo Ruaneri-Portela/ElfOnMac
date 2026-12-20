@@ -1833,36 +1833,45 @@ extern void *g_guest_stack_top;
  * reports its PC before unprotecting. */
 static uintptr_t g_guard_page;
 static volatile int g_guard_active;
+/* Diagnostic (EOM_FRAME_CHECK): the trampoline epilogue restores SP from
+ * [frame+0x1e0] and reads the saved x28/x16 below it. A marker outside mapped
+ * RW memory means the frame was corrupted before this svc. */
+static void frame_check(const char *where) {
+  const char *mode = getenv("EOM_FRAME_CHECK");
+  if (!mode || !eom_cur_frame())
+    return;
+  uint64_t *chk = cur_save_frame();
+  if (!chk)
+    return;
+  static __thread int announced;
+  int verbose = mode[0] == '2' && !announced;
+  uintptr_t marker = chk[0x1e0 / 8], aligned = chk[0x218 / 8];
+  mach_vm_address_t q = marker;
+  mach_vm_size_t span = 0;
+  vm_region_basic_info_data_64_t hinfo;
+  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t obj = MACH_PORT_NULL;
+  kern_return_t kr = mach_vm_region(mach_task_self(), &q, &span, VM_REGION_BASIC_INFO_64,
+                                   (vm_region_info_t)&hinfo, &cnt, &obj);
+  if (obj != MACH_PORT_NULL)
+    mach_port_deallocate(mach_task_self(), obj);
+  int mapped = kr == KERN_SUCCESS && q <= marker && marker < q + span;
+  unsigned prot = mapped ? (unsigned)hinfo.protection : 0u;
+  if (!mapped || !(prot & VM_PROT_WRITE) || (marker & ~(uintptr_t)0xf) != aligned)
+    fprintf(stderr, "[FRAME] %s pid=%d th=%p marker=%#lx aligned=%#lx mapped=%d [%#llx,%#llx) prot=%#x\n",
+            where, (int)getpid(), (void *)pthread_self(), (unsigned long)marker,
+            (unsigned long)aligned, mapped, (unsigned long long)q, (unsigned long long)(q + span),
+            prot);
+  else if (verbose) {
+    announced = 1;
+    fprintf(stderr, "[FRAME] check active %s th=%p marker=%#lx prot=%#x\n", where,
+            (void *)pthread_self(), (unsigned long)marker, prot);
+  }
+}
+
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (getenv("EOM_FRAME_CHECK")) {
-    /* Diagnostic: the trampoline epilogue restores SP from [frame+0x1e0]
-     * and reads the saved x28/x16 below it. A marker outside mapped RW
-     * memory means the frame was corrupted before this svc. */
-    uint64_t *chk = cur_save_frame();
-    if (chk) {
-      uintptr_t marker = chk[0x1e0 / 8], aligned = chk[0x218 / 8];
-      mach_vm_address_t q = marker;
-      mach_vm_size_t span = 0;
-      vm_region_basic_info_data_64_t hinfo;
-      mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-      mach_port_t obj = MACH_PORT_NULL;
-      kern_return_t kr = mach_vm_region(mach_task_self(), &q, &span, VM_REGION_BASIC_INFO_64,
-                                       (vm_region_info_t)&hinfo, &cnt, &obj);
-      if (obj != MACH_PORT_NULL)
-        mach_port_deallocate(mach_task_self(), obj);
-      int mapped = kr == KERN_SUCCESS && q <= marker && marker < q + span;
-      unsigned prot = mapped ? (unsigned)hinfo.protection : 0u;
-      if (!mapped || !(prot & VM_PROT_WRITE) || (marker & ~(uintptr_t)0xf) != aligned) {
-        fprintf(stderr,
-                "[FRAME] pid=%d th=%p futex=%p op=%#x marker=%#lx aligned=%#lx mapped=%d "
-                "[%#llx,%#llx) prot=%#x\n",
-                (int)getpid(), (void *)pthread_self(), uaddr, (unsigned)op, (unsigned long)marker,
-                (unsigned long)aligned, mapped, (unsigned long long)q,
-                (unsigned long long)(q + span), prot);
-      }
-    }
-  }
+  frame_check("futex");
   /* The futex watchdog reports the guest call site: hand it the saved x30
    * and guest SP of this svc frame. */
   if (getenv("EOM_FUTEX_WATCHDOG") || getenv("EOM_FUTEX_DEBUG")) {
@@ -3856,6 +3865,7 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_
 }
 long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  frame_check("sigprocmask");
   if (sigsetsize != 8)
     return fail(22);
   uint64_t adjusted = 0;
@@ -4917,6 +4927,14 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
      * preservado de proposito. */
     int mojo_fd = -1;
     if (getenv("EOM_DEBUG_EXEC")) {
+      for (int fdi = 3; fdi < 256; fdi++) {
+        int ffl = fcntl(fdi, F_GETFD);
+        if (ffl < 0)
+          continue;
+        char fp[512] = "?";
+        fcntl(fdi, F_GETPATH, fp, sizeof(fp));
+        fprintf(stderr, "[EXECDBG] fd=%d cloexec=%d %s\n", fdi, (ffl & FD_CLOEXEC) ? 1 : 0, fp);
+      }
       for (size_t a = 0; a < scratch->plan.argc; a++) {
         const char *arg = scratch->plan.argv[a];
         if (arg && strstr(arg, "mojo-platform-channel-handle")) {
@@ -5225,6 +5243,7 @@ static void *thread_starter(void *arg) {
 long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, int *ctid,
                 unsigned long unused_x5, unsigned long resume_pc, void *frame) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  frame_check("clone");
   if (flags & EOM_CLONE_NAMESPACE_FLAGS)
     return fail(38);
   if (getenv("EOM_DEBUG_EXEC"))
@@ -11016,6 +11035,7 @@ static int io_uring_is_ring(int fd);
 static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off);
 static void io_uring_close(int fd);
 void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+  frame_check("mmap2");
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (getenv("EOM_DEBUG_MMAP"))
     fprintf(stderr, "[MMAP] call addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx\n", addr, len,
