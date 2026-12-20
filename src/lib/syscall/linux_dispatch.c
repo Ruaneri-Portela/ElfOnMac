@@ -856,6 +856,19 @@ static int proc_pid_recent(int pid) {
   cache[slot].ns = now;
   return 0;
 }
+/* Atomically (re)point a symlink: readers see the old or new target, never a
+ * missing link. Concurrent glycin loads resolve /proc/self/fd/N while the lazy
+ * refresh rebuilds that directory, so a plain unlink+symlink loses races. */
+static void proc_replace_symlink(const char *target, const char *linkpath) {
+  char tmp[700];
+  snprintf(tmp, sizeof(tmp), "%s.new%d", linkpath, (int)getpid());
+  unlink(tmp);
+  if (symlink(target, tmp) == 0) {
+    if (rename(tmp, linkpath) != 0)
+      unlink(tmp);
+  }
+}
+
 static void proc_ensure_pid_dir(int pid) {
   if (proc_pid_recent(pid))
     return;
@@ -903,28 +916,18 @@ static void proc_ensure_pid_dir(int pid) {
   if (lstat(lp, &lst) != 0)
     symlink("/", lp);
   if (pid == getpid()) {
-    /* fd/: um symlink por fd aberto do processo host (= convidado) */
+    /* fd/: um symlink por fd aberto do processo host (= convidado). Each link
+     * is replaced atomically; stale ones (closed fd) are removed. */
     char fdpath[600];
     snprintf(fdpath, sizeof(fdpath), "%s/fd", dir);
-    DIR *fdd = opendir(fdpath);
-    if (fdd) {
-      struct dirent *e;
-      while ((e = readdir(fdd)) != NULL) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-          continue;
-        char fp[700];
-        snprintf(fp, sizeof(fp), "%s/%s", fdpath, e->d_name);
-        unlink(fp);
-      }
-      closedir(fdd);
-    }
     for (int fd = 0; fd < 256; fd++) {
       char target[1024];
-      if (fcntl(fd, F_GETPATH, target) == 0) {
-        char fp[700];
-        snprintf(fp, sizeof(fp), "%s/fd/%d", dir, fd);
-        symlink(target, fp);
-      }
+      char fp[700];
+      snprintf(fp, sizeof(fp), "%s/%d", fdpath, fd);
+      if (fcntl(fd, F_GETPATH, target) == 0)
+        proc_replace_symlink(target, fp);
+      else
+        unlink(fp);
     }
   }
 }
@@ -987,13 +990,11 @@ static void proc_ensure_pids(void) {
 static void proc_update_self_links(void) {
   char lp[600], tgt[64];
   snprintf(lp, sizeof(lp), "%s/self", g_proc_root);
-  unlink(lp);
   snprintf(tgt, sizeof(tgt), "%d", getpid());
-  symlink(tgt, lp);
+  proc_replace_symlink(tgt, lp);
   snprintf(lp, sizeof(lp), "%s/thread-self", g_proc_root);
-  unlink(lp);
   snprintf(tgt, sizeof(tgt), "%d/task/%d", getpid(), getpid());
-  symlink(tgt, lp);
+  proc_replace_symlink(tgt, lp);
 }
 
 /* Renova o conteudo de um arquivo /proc/* na arvore temporaria a partir do
@@ -8806,7 +8807,20 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
         memcpy(buf, tmp, c);
         return (long)c;
       }
-    }
+      /* The fd directory is refreshed lazily (proc_pid_recent) and rebuilt
+       * by unlinking every entry: a freshly opened fd may be absent exactly
+       * when gdk-pixbuf resolves it from a glycin loader thread. Create the
+       * link for this fd directly instead of relying on the refresh. */
+      char tgt[1024];
+      if (fcntl((int)fd, F_GETPATH, tgt) == 0) {
+        char lp[EOM_PATH_CAP];
+        snprintf(lp, sizeof(lp), "%s/%d/fd/%ld", g_proc_root, getpid(), fd);
+        pthread_mutex_lock(&proc_link_lock);
+        struct stat st;
+        if (lstat(lp, &st) != 0)
+          symlink(tgt, lp);
+        pthread_mutex_unlock(&proc_link_lock);
+      }    }
   }
   long v = lfs_readlink(path, buf, bufsiz);
   if (v >= 0)
