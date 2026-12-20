@@ -183,6 +183,54 @@ _start:
     cmn x0, #22
     b.ne fail
 
+    // memfd_create + ftruncate + mmap through a virtual descriptor.
+    strb wzr, [x19, #97]
+    mov w9, #109
+    strb w9, [x19, #96]
+    add x0, x19, #96
+    mov x1, #1
+    mov x8, #279
+    svc #0
+    tbnz x0, #63, fail
+    mov x21, x0
+    mov x1, #1
+    mov x8, #25
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    mov x0, x21
+    mov x1, #4096
+    mov x8, #46
+    svc #0
+    cbnz x0, fail
+    mov x0, x21
+    mov x1, x19
+    mov x2, #1
+    mov x8, #64
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    mov x0, #0
+    mov x1, #4096
+    mov x2, #1
+    mov x3, #2
+    mov x4, x21
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    tbnz x0, #63, fail
+    ldrb w9, [x0]
+    cmp w9, #65
+    b.ne fail
+    mov x1, #4096
+    mov x8, #215
+    svc #0
+    cbnz x0, fail
+    mov x0, x21
+    mov x8, #57
+    svc #0
+    cbnz x0, fail
+
     // Read-only mapping must be readable by write().
     mov x0, x19
     mov x1, #4096
