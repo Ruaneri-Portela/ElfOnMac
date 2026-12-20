@@ -60,7 +60,9 @@ def app_command(rootfs, desktop, command):
         args += ["--skip-benchmarks"]
     elif app == "chromium":
         # The sweep runs as root: chromium refuses to start without this.
-        args += ["--no-sandbox"]
+        # The GPU process cannot initialize CGL after the guest fork, so
+        # software rendering keeps the browser usable.
+        args += ["--no-sandbox", "--disable-gpu"]
     elif desktop in ("pcmanfm", "pcmanfm-qt", "thunar"):
         args += ["/usr/share"]
     elif desktop == "xfce4-terminal":
@@ -98,6 +100,7 @@ def run_app(options, base, desktop, command, env):
     app = Path(command[0]).name
     classes = {app.lower()}
     aliases = {"thunar-settings": {"thunar"}, "uxterm": {"xterm"},
+               "mousepad": {"org.xfce.mousepad"},
                "xfce4-taskmanager": {"xfce-taskmanager", "taskmanager"}}
     classes.update(aliases.get(app, ()))
     if app in {"lxshortcut", "libfm-pref-apps", "thunar-settings"}:
