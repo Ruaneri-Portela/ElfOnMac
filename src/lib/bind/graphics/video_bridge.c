@@ -1,6 +1,7 @@
 #include "video_bridge.h"
 #include "opencl_memory.h"
 #include "video_toolbox.h"
+#include <CoreVideo/CVPixelBufferIOSurface.h>
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -104,6 +105,18 @@ static long surface_request(const eom_video_request *req) {
     return -1;
   if (req->operation == EOM_VIDEO_DOWNLOAD_SURFACE)
     return download_surface(surface);
+  if (req->operation == EOM_VIDEO_ALIAS_SURFACE) {
+    struct native_surface *source = req->input ? find_surface(req->input) : NULL;
+    if (!source || !source->frame || source->size != req->input_size ||
+        source->width != surface->width || source->height != surface->height)
+      return -1;
+    CVPixelBufferRef frame = CVPixelBufferRetain(source->frame);
+    drop_frame(surface);
+    surface->frame = frame;
+    if (getenv("EOM_VAAPI_DEBUG"))
+      fprintf(stderr, "[VIDEO] native surface VPP passthrough\n");
+    return 0;
+  }
   drop_frame(surface);
   *surface = (struct native_surface){0};
   return 0;
@@ -228,7 +241,7 @@ long eom_video_dispatch(uint64_t address) {
   eom_video_request req;
   memcpy(&req, (const void *)(uintptr_t)address, sizeof(req));
   if (req.abi != EOM_VIDEO_ABI || req.operation < EOM_VIDEO_OPEN_ENCODER ||
-      req.operation > EOM_VIDEO_UNREGISTER_SURFACE)
+      req.operation > EOM_VIDEO_ALIAS_SURFACE)
     return -1;
   pid_t pid = getpid();
   pid_t expected = 0;
