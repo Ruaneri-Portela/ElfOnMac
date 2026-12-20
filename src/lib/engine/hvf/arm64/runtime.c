@@ -859,26 +859,28 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         if (fd < 0) return -9;
         p = hvf_span(m, a1, 128, HVF_PAGE_W);
         return p ? hook_fstat(fd, p) : -14;
-    case 115: {
-        /* clock_nanosleep: copy the Linux timespec wire data. */
-        uint64_t req = a2;
-        uint64_t rem = a3;
+    case 115: { /* clock_nanosleep */
         if (a0 > 7 || a1 > 1) return -22;
         int absolute = a1 & 1;
-        p = hvf_span(m, req, 16, HVF_PAGE_R);
-        if (!p) return -14;
-        int64_t wire[2];
-        memcpy(wire, p, 16);
-        struct timespec ts = {(time_t)wire[0], (long)wire[1]}, rest = {0};
+        struct timespec request = {0, 0}, remaining = {0, 0};
+        if (a2) {
+            p = hvf_span(m, a2, 16, HVF_PAGE_R);
+            if (!p) return -14;
+            int64_t wire[2];
+            memcpy(wire, p, 16);
+            request.tv_sec = (time_t)wire[0];
+            request.tv_nsec = (long)wire[1];
+        }
         void *out = NULL;
-        if (rem && !absolute) {
-            out = hvf_span(m, rem, 16, HVF_PAGE_W);
+        if (a3 && !absolute) {
+            out = hvf_span(m, a3, 16, HVF_PAGE_W);
             if (!out) return -14;
         }
-        r = hook_clock_nanosleep((int)a0, (int)a1, &ts, out ? &rest : NULL);
+        r = hook_clock_nanosleep((int)a0, (int)a1, a2 ? &request : NULL,
+                                 out ? &remaining : NULL);
         if (r == -4 && out) {
-            int64_t left[2] = {rest.tv_sec, rest.tv_nsec};
-            memcpy(out, left, 16);
+            int64_t wire[2] = {remaining.tv_sec, remaining.tv_nsec};
+            memcpy(out, wire, 16);
         }
         return r;
     }
@@ -890,7 +892,22 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         p = hvf_span(m, a0, 390, HVF_PAGE_W);
         return p ? hook_uname(p) : -14;
     case 163: return guest_limits(m, a0, a1);
-    case 169: return guest_timeofday(m, a0, a1);
+    case 169: { /* gettimeofday */
+        struct timeval tv = {0, 0};
+        r = hook_gettimeofday(a0 ? &tv : NULL, NULL);
+        if (!r && a0) {
+            p = hvf_span(m, a0, 16, HVF_PAGE_W);
+            if (!p) return -14;
+            memcpy(p, &tv, 16);
+        }
+        if (!r && a1) {
+            /* struct timezone is two ints (8 bytes), not a timeval. */
+            p = hvf_span(m, a1, 8, HVF_PAGE_W);
+            if (!p) return -14;
+            memset(p, 0, 8);
+        }
+        return r;
+    }
     case 261: /* prlimit64: query-only, no host resource-limit mutation */
         if (a0 > 1) return -3;
         if (a2) return -95;
