@@ -480,7 +480,8 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
       if(sym.st_name>=d->strsz||
          !memchr(str+sym.st_name,0,d->strsz-sym.st_name))return -1;
       const char *name=str+sym.st_name;
-      uint64_t source=eom_libc_resolve(name);
+      uint64_t source=elf_dyn_resolve(name);
+      if(!source)source=eom_libc_resolve(name);
       void *dst=ptr(im,r.r_offset,sym.st_size,PF_W);
       if(!dst||!sym.st_size||!source){
         fprintf(stderr,"[-] libc stub: unsupported COPY relocation symbol %s\n",

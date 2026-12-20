@@ -2641,6 +2641,11 @@ static int guest_selinux_setfilecon(const char *path,const char *con) {
   return -1;
 }
 static void guest_selinux_freecon(char *con) { (void)con; }
+static int guest_selinux_init_load_policy(int *enforce) {
+  if (enforce) *enforce = 0;
+  return 0;
+}
+static char *guest_selinux_path = (char *)"/etc/selinux";
 static int guest_selinux_set_callback(int type,void *callback) {
   (void)type;(void)callback;
   return 0;
@@ -6025,6 +6030,24 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC___res_context_search:
     guest_errno = 2; /* no resolver context on this host */
     return -1;
+  case EOM_LC_avc_open: return 0; /* SELinux is permissive/absent */
+  case EOM_LC_inet_nsap_ntoa: {
+    int ec = (int)a;
+    const unsigned char *cp = (const unsigned char *)(uintptr_t)b;
+    char *buf = (char *)(uintptr_t)c, *tmp = buf;
+    if (!buf) return 0;
+    if (ec < 0) ec = 0;
+    *tmp++ = '0';
+    *tmp++ = 'x';
+    static const char hexdig[] = "0123456789abcdef";
+    for (int cnt = 0; cp && cnt < ec; cnt++) {
+      if (cnt && (cnt & 1) == 0) *tmp++ = '.';
+      *tmp++ = hexdig[cp[cnt] >> 4];
+      *tmp++ = hexdig[cp[cnt] & 15];
+    }
+    *tmp = 0;
+    return (long)(uintptr_t)buf;
+  }
   case EOM_LC_getpeercon:
     if (b) *(char **)b = NULL;
     return -1;
@@ -7132,7 +7155,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_mlock: return result(hook_mlock((const void *)(uintptr_t)a, (size_t)b));
   case EOM_LC_munlock: return result(hook_munlock((const void *)(uintptr_t)a, (size_t)b));
-  case EOM_LC_lockf: return result(lockf((int)a, (int)b, (off_t)c));
+  case EOM_LC_lockf: case EOM_LC_lockf64: return result(lockf((int)a, (int)b, (off_t)c));
+  case EOM_LC___libc_res_queriesmatch: return 0;
   case EOM_LC_wcscoll: {
     const int *x = (const int *)(uintptr_t)a, *y = (const int *)(uintptr_t)b;
     while (x && y && *x && *x == *y) { x++; y++; }
@@ -8635,6 +8659,12 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"selabel_lookup")) return (uintptr_t)&guest_selinux_label_lookup;
   if (!strcmp(name,"getcon") || !strcmp(name,"getcon_raw"))
     return (uintptr_t)&guest_selinux_getcon_one;
+  if (!strcmp(name,"setcon") || !strcmp(name,"setcon_raw"))
+    return (uintptr_t)&guest_selinux_setcon_one;
+  if (!strcmp(name,"selinux_init_load_policy"))
+    return (uintptr_t)&guest_selinux_init_load_policy;
+  if (!strcmp(name,"selinux_path"))
+    return (uintptr_t)&guest_selinux_path;
   if (!strcmp(name,"fsetfilecon") || !strcmp(name,"fsetfilecon_raw"))
     return (uintptr_t)&guest_selinux_setcon_one;
   if (!strcmp(name,"gmtime_r")) return (uintptr_t)&guest_host_gmtime_r;

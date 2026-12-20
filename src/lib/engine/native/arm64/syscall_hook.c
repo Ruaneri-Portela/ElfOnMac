@@ -1627,9 +1627,10 @@ void eom_jit_pool_dump(uintptr_t addr) {
   extern const char *eom_module_name(uintptr_t, uintptr_t *);
   uintptr_t off = 0;
   const char *mod = eom_module_name(addr, &off);
-  fprintf(stderr, "[SCAN] jit cur=%p+%zu ext=%p+%zu near_n=%d\n", jit_region,
-          jit_region_size, jit_region_external, jit_region_external_size,
-          near_pool_n);
+  fprintf(stderr, "[SCAN] jit cur=%p+%zu ext=%p+%zu near_n=%d plain=%d ext_plain=%d\n",
+          jit_region, jit_region_size, jit_region_external,
+          jit_region_external_size, near_pool_n, jit_region_plain,
+          jit_region_external_plain);
   fprintf(stderr, "[SCAN] addr=%#lx in module %s+%#lx\n", (unsigned long)addr,
           mod ? mod : "?", (unsigned long)off);
   for (int i = 0; i <= near_pool_n; i++) {
@@ -2115,7 +2116,10 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       words[5] = 0xea200000 | a << 16 | c << 5 | 31;
       words[6] = 0x54ffffc1; /* b.ne 4b */
       words[9] = (op & ~mask) | (6 << 5);
-      words[13] = words[12];
+      /* Fallthrough path: words 11-12 already restore c and a,b. A second
+       * ldp here would reload a,b from beyond the save frame (corrupting
+       * e.g. x10) and leave SP 32 bytes high. */
+      words[13] = 0xd503201f;
       words[14] = branch_word(dst + 56, resume);
       words[15] = words[11];
       words[16] = words[12];
