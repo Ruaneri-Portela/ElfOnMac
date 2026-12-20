@@ -627,8 +627,10 @@ int elf_dyn_load(const char *path) {
   if (lo == UINT64_MAX) goto done;
   lo &= ~mask;
   hi = (hi + mask) & ~mask;
-  /* Reject sparse/corrupt ELF spans before committing host memory. */
-  if (hi <= lo || hi - lo > 256ULL * 1024 * 1024) goto done;
+  /* Reject sparse/corrupt ELF spans before committing host memory. Large
+   * allocator runtimes (scudo, sanitizers) legitimately reserve hundreds of
+   * MiB of lazy BSS. */
+  if (hi <= lo || hi - lo > (1ULL << 30)) goto done;
   so.lo = lo;
   so.size = hi - lo;
   failure_stage = "image mapping";
