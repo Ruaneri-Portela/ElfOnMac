@@ -8,6 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #if __has_include(<os/arch/arm64.h>)
 #include <os/arch/arm64.h>
@@ -29,7 +34,6 @@ extern bool os_custom_x18_abi_enabled(void) __attribute__((weak_import));
 
 static _Thread_local unsigned x18_depth;
 static int x18_strategy = -1;
-static const char *x18_requested = "auto";
 
 static int custom_api(void) {
 #ifdef EOM_X18_ABI_API
@@ -39,12 +43,14 @@ static int custom_api(void) {
 #endif
 }
 
-static int custom_available(void) { return EOM_X18_ENABLE_CUSTOM && custom_api(); }
-static int legacy_available(void) { return EOM_X18_ENABLE_LEGACY; }
 static int rewrite_available(void) { return EOM_X18_ENABLE_REWRITE; }
 
 static int x18_enabled(void) {
+#ifdef EOM_X18_ABI_API
   return custom_api() && os_custom_x18_abi_enabled();
+#else
+  return 0;
+#endif
 }
 
 static void x18_set(int enable) {
@@ -54,6 +60,84 @@ static void x18_set(int enable) {
 #else
   (void)enable;
 #endif
+}
+
+/* Test actual kernel preservation, not merely the SDK or API symbols.
+ * Run in an isolated startup child: an unavailable entitlement can abort
+ * inside the public toggle API. A blocking Mach thread_switch forces a
+ * scheduling boundary; a getpid trap checks ordinary BSD syscall return.
+ * No host function is called with a live test value in the platform register. */
+static int probe_register(void) {
+  const uint64_t sentinel = UINT64_C(0x5a18c0de12345678);
+  unsigned ok;
+  __asm__ volatile(
+      "mov x9, x18\n"
+      "mov x18, %x[value]\n"
+      "mov x16, #20\n"       /* Darwin SYS_getpid */
+      "svc #0x80\n"
+      "cmp x18, %x[value]\n"
+      "b.ne 1f\n"
+      "mov x0, #0\n"
+      "mov x1, #2\n"        /* SWITCH_OPTION_WAIT */
+      "mov x2, #10\n"       /* milliseconds */
+      "mov x16, #-61\n"     /* Mach thread_switch */
+      "svc #0x80\n"
+      "cbnz x0, 1f\n"
+      "cmp x18, %x[value]\n"
+      "cset %w[ok], eq\n"
+      "b 2f\n"
+      "1: mov %w[ok], #0\n"
+      "2: mov x18, x9\n"
+      : [ok] "=&r"(ok)
+      : [value] "r"(sentinel)
+      : "x0", "x1", "x2", "x9", "x16", "cc", "memory");
+  return ok != 0;
+}
+
+static int probe_abi(int custom) {
+  pid_t pid = fork();
+  if (pid < 0)
+    return 0;
+  if (pid == 0) {
+    signal(SIGALRM, SIG_DFL);
+    sigset_t unblocked;
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &unblocked, NULL);
+    alarm(3);
+    if (custom) {
+      if (!x18_enabled())
+        x18_set(1);
+      if (!x18_enabled())
+        _exit(1);
+    }
+    int ok = 1;
+    for (unsigned i = 0; i < 3 && ok; ++i)
+      ok = probe_register();
+    if (custom && x18_enabled())
+      x18_set(0);
+    _exit(ok ? 0 : 1);
+  }
+  int status;
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int custom_available(void) {
+  static int result = -1;
+  if (result < 0)
+    result = EOM_X18_ENABLE_CUSTOM && custom_api() && probe_abi(1);
+  return result;
+}
+
+static int legacy_available(void) {
+  static int result = -1;
+  if (result < 0)
+    result = EOM_X18_ENABLE_LEGACY && probe_abi(0);
+  return result;
 }
 
 static int parse_mode(const char *s) {
@@ -134,7 +218,6 @@ int eom_x18_configure(const char *choice) {
     return -1;
   }
   x18_strategy = effective;
-  x18_requested = choice;
   if (getenv("ELFONMAC_VERBOSE") || strcmp(choice, "auto"))
     fprintf(stderr, "[X18] requested=%s effective=%s\n", choice,
             eom_x18_strategy_name(effective));
