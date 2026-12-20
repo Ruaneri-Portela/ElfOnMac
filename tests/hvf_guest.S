@@ -167,6 +167,22 @@ _start:
     svc #0
     cbnz x0, fail
 
+    // Invalid clock ID and invalid sleep timespec.
+    mov x0, #999
+    add x1, x19, #80
+    mov x8, #113
+    svc #0
+    cmn x0, #22
+    b.ne fail
+    mov x9, #-1
+    stp x9, xzr, [x19, #80]
+    add x0, x19, #80
+    mov x1, #0
+    mov x8, #101
+    svc #0
+    cmn x0, #22
+    b.ne fail
+
     // Read-only mapping must be readable by write().
     mov x0, x19
     mov x1, #4096

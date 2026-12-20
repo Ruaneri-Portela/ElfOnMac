@@ -303,7 +303,19 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
                         : hook_pwrite64(fd, p, (size_t)a2, (long)a3);
     case 62:
         fd = guest_fd(g, a0);
-        return fd < 0 ? -9 : a2 > 2 ? -22 : hook_lseek(fd, (long)a1, (int)a2);
+        return fd < 0 ? -9 : a2 > 4 ? -22 : hook_lseek(fd, (long)a1, (int)a2);
+    case 32: case 46: case 47: case 82: case 83:
+        fd = guest_fd(g, a0);
+        if (fd < 0) return -9;
+        if (nr == 32) return hook_flock(fd, (int)a1);
+        if (nr == 46) return hook_ftruncate(fd, (int64_t)a1);
+        if (nr == 47) return hook_fallocate(fd, (int)a1, (long)a2, (long)a3);
+        return nr == 82 ? hook_fsync(fd) : hook_fdatasync(fd);
+    case 279: /* memfd_create: shared unlinked-file fallback */
+        if (a1 & ~1ULL) return -22;
+        r = hvf_string(m, a0, path, 250);
+        if (r < 0) return r == -36 ? -22 : r;
+        return guest_adopt(g, hook_memfd_create(path, (unsigned)a1), a1 & 1);
     case 65: case 66: return guest_iov(g, a0, a1, a2, nr == 66);
     case 73: return guest_ppoll(g, a0, a1, a2, a3);
     case 80:
@@ -311,8 +323,31 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         if (fd < 0) return -9;
         p = hvf_span(m, a1, 128, HVF_PAGE_W);
         return p ? hook_fstat(fd, p) : -14;
+    case 101: case 115: {
+        /* nanosleep / clock_nanosleep: copy the Linux timespec wire data. */
+        uint64_t req = nr == 101 ? a0 : a2;
+        uint64_t rem = nr == 101 ? a1 : a3;
+        int absolute = nr == 115 && (a1 & 1);
+        p = hvf_span(m, req, 16, HVF_PAGE_R);
+        if (!p) return -14;
+        int64_t wire[2];
+        memcpy(wire, p, 16);
+        struct timespec ts = {(time_t)wire[0], (long)wire[1]}, rest = {0};
+        void *out = NULL;
+        if (rem && !absolute) {
+            out = hvf_span(m, rem, 16, HVF_PAGE_W);
+            if (!out) return -14;
+        }
+        r = nr == 101 ? hook_nanosleep(&ts, out ? &rest : NULL) :
+            hook_clock_nanosleep((int)a0, (int)a1, &ts, out ? &rest : NULL);
+        if (r == -4 && out) {
+            int64_t left[2] = {rest.tv_sec, rest.tv_nsec};
+            memcpy(out, left, 16);
+        }
+        return r;
+    }
     case 113: case 114:
-        if (a0 > 4) return -22;
+        if (a0 > 7) return -22;
         if (!a1 && nr == 114) return hook_clock_getres((int)a0, NULL);
         p = hvf_span(m, a1, 16, HVF_PAGE_W);
         if (!p) return -14;

@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <time.h>
+#include <poll.h>
 
 /* Native pipe2 when available; pipe + fcntl on older Darwin SDKs. */
 /* Set requested native descriptor/status flags, preserving existing flags.
@@ -26,4 +27,10 @@ int eom_poll_milliseconds(uint64_t ns);
 /* Unlinked temporary-file approximation for Linux memfd_create.
  * Only MFD_CLOEXEC is supported; sealing/hugetlb are not emulated. */
 int eom_host_memfd(const char *name, unsigned flags);
+// Translate Linux poll bits without altering the caller's events/fd fields.
+short eom_host_poll_events(unsigned short flags);
+short eom_guest_poll_events(short flags, short requested);
+int eom_host_poll_linux(struct pollfd *fds, nfds_t count, int timeout);
+// Linux SEEK_* values are not necessarily the host's values.
+int eom_host_seek_whence(int whence);
 #endif

@@ -129,34 +129,6 @@ long hvf_fd_fcntl(struct hvf_descriptors *d, unsigned long long fd,
 }
 
 _Static_assert(sizeof(struct hvf_pollfd) == 8, "Linux pollfd layout");
-static short native_poll_events(unsigned short f)
-{
-    short out = 0;
-    if (f & 0x1) out |= POLLIN;
-    if (f & 0x2) out |= POLLPRI;
-    if (f & 0x4) out |= POLLOUT;
-    if (f & 0x40) out |= POLLRDNORM;
-    if (f & 0x80) out |= POLLRDBAND;
-    if (f & 0x100) out |= POLLWRNORM;
-    if (f & 0x200) out |= POLLWRBAND;
-    return out;
-}
-static short guest_poll_events(short f, short requested)
-{
-    short out = 0;
-    if ((f & POLLIN) && (requested & 0x1)) out |= 0x1;
-    if ((f & POLLPRI) && (requested & 0x2)) out |= 0x2;
-    if ((f & POLLOUT) && (requested & 0x4)) out |= 0x4;
-    if (f & POLLERR) out |= 0x8;
-    if (f & POLLHUP) out |= 0x10;
-    if (f & POLLNVAL) out |= 0x20;
-    if ((f & POLLRDNORM) && (requested & 0x40)) out |= 0x40;
-    if ((f & POLLRDBAND) && (requested & 0x80)) out |= 0x80;
-    if ((f & POLLWRNORM) && (requested & 0x100)) out |= 0x100;
-    if ((f & POLLWRBAND) && (requested & 0x200)) out |= 0x200;
-    return out;
-}
-
 int hvf_fd_poll(struct hvf_descriptors *d, struct hvf_pollfd *fds,
                 unsigned count, const struct timespec *timeout)
 {
@@ -170,7 +142,7 @@ int hvf_fd_poll(struct hvf_descriptors *d, struct hvf_pollfd *fds,
     for (unsigned i = 0; i < count; i++) {
         int host = fds[i].fd < 0 ? -1 : hvf_fd_get(d, fds[i].fd);
         if (host < 0 && fds[i].fd >= 0) invalid[i] = immediate = 1;
-        native[i] = (struct pollfd){host, native_poll_events(fds[i].events), 0};
+        native[i] = (struct pollfd){host, eom_host_poll_events(fds[i].events), 0};
     }
     for (;;) {
         uint64_t rem = 0;
@@ -185,7 +157,7 @@ int hvf_fd_poll(struct hvf_descriptors *d, struct hvf_pollfd *fds,
         int ready = 0;
         for (unsigned i = 0; i < count; i++) {
             fds[i].revents = invalid[i] ? 0x20 :
-                guest_poll_events(native[i].revents, fds[i].events);
+                eom_guest_poll_events(native[i].revents, fds[i].events);
             if (fds[i].revents) ready++;
         }
         return ready;

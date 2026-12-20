@@ -156,3 +156,72 @@ int eom_host_memfd(const char *name, unsigned flags) {
   }
   return fd;
 }
+
+short eom_host_poll_events(unsigned short f) {
+  short out = 0;
+  if (f & 0x1) out |= POLLIN;
+  if (f & 0x2) out |= POLLPRI;
+  if (f & 0x4) out |= POLLOUT;
+  if (f & 0x40) out |= POLLRDNORM;
+  if (f & 0x80) out |= POLLRDBAND;
+  if (f & 0x100) out |= POLLWRNORM;
+  if (f & 0x200) out |= POLLWRBAND;
+#ifdef POLLRDHUP
+  if (f & 0x2000) out |= POLLRDHUP;
+#endif
+  return out;
+}
+short eom_guest_poll_events(short f, short requested) {
+  short out = 0;
+  if ((f & POLLIN) && (requested & 0x1)) out |= 0x1;
+  if ((f & POLLPRI) && (requested & 0x2)) out |= 0x2;
+  if ((f & POLLOUT) && (requested & 0x4)) out |= 0x4;
+  if (f & POLLERR) out |= 0x8;
+  if (f & POLLHUP) out |= 0x10;
+  if (f & POLLNVAL) out |= 0x20;
+  if ((f & POLLRDNORM) && (requested & 0x40)) out |= 0x40;
+  if ((f & POLLRDBAND) && (requested & 0x80)) out |= 0x80;
+  if ((f & POLLWRNORM) && (requested & 0x100)) out |= 0x100;
+  if ((f & POLLWRBAND) && (requested & 0x200)) out |= 0x200;
+#ifdef POLLRDHUP
+  if ((f & POLLRDHUP) && (requested & 0x2000)) out |= 0x2000;
+#endif
+  return out;
+}
+int eom_host_poll_linux(struct pollfd *fds, nfds_t count, int timeout) {
+  _Static_assert(sizeof(struct pollfd) == 8, "Linux pollfd wire layout");
+  if (count && !fds) { errno = EFAULT; return -1; }
+  if (count > INT_MAX || count > SIZE_MAX / sizeof(*fds)) {
+    errno = EINVAL; return -1;
+  }
+  struct pollfd local[64];
+  struct pollfd *host = count <= 64 ? local : malloc((size_t)count * sizeof(*host));
+  if (!host) { errno = ENOMEM; return -1; }
+  for (nfds_t i = 0; i < count; i++)
+    host[i] = (struct pollfd){fds[i].fd, eom_host_poll_events(fds[i].events), 0};
+  int r = poll(host, count, timeout), saved = errno;
+  if (r >= 0) {
+    r = 0;
+    for (nfds_t i = 0; i < count; i++) {
+      fds[i].revents = eom_guest_poll_events(host[i].revents, fds[i].events);
+      if (fds[i].revents) r++;
+    }
+  }
+  if (host != local) free(host);
+  errno = saved;
+  return r;
+}
+int eom_host_seek_whence(int whence) {
+  switch (whence) {
+  case 0: return SEEK_SET;
+  case 1: return SEEK_CUR;
+  case 2: return SEEK_END;
+#ifdef SEEK_DATA
+  case 3: return SEEK_DATA;
+#endif
+#ifdef SEEK_HOLE
+  case 4: return SEEK_HOLE;
+#endif
+  default: errno = EINVAL; return -1;
+  }
+}

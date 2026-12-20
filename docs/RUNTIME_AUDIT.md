@@ -41,3 +41,7 @@ Both audit PRs were merged, preserving the concurrent HVF PT_INTERP bootstrap. T
 ## 2026-12-18: common-dispatch boundary review
 
 HVF now explicitly marshals supported calls, validates page permissions and strings, copies iovecs without modifying the guest, and consistently resolves descriptors before shared VFS/I/O hooks. Unknown calls return ENOSYS rather than invoking native process/TLS hooks. Native fixes include eventfd flag validation and semaphore metadata duplication, getrandom validation, and argument parser bounds/guest argument preservation. HVF unsupported loader options now fail instead of being ignored. Regression fixtures cover pointer faults and unchanged iovecs. Hardware validation remains pending.
+
+## Follow-up: poll, clock and file descriptor ABI
+
+Shared poll bit translation preserves guest fd/events, maps readiness in both engines, and removes probing sockets in the debug path. Shared lseek maps Linux SEEK_DATA/HOLE to host constants. Clock hooks reject invalid IDs/flags and sleep timespecs; coarse/boottime and absolute realtime sleep remain approximations. HVF adds checked sleep and basic file syscalls, plus rejects write-only file mmap and conflicting fixed flags. Tests cover common helper behavior and native/HVF guest regressions.
