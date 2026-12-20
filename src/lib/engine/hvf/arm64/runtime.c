@@ -96,17 +96,10 @@ static int build_stack(struct guest *g, int argc, const char **argv)
                       5, g->phnum, 7, g->interp_base, 17, 100};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
-    uintptr_t sp;
-    if (eom_stack_build(g->memory.ram + STACK_BASE, STACK_SIZE, argc, argv,
-                        NULL, 0, aux, sizeof(aux) / sizeof(aux[0]) / 2,
-                        random, argv[0], &sp)) return -1;
-    /* The common builder emits host pointers; the guest uses identity GVA/IPA. */
-    uint64_t *v = (uint64_t *)sp;
-    uintptr_t bias = (uintptr_t)g->memory.ram;
-    for (int i = 0; i < argc; i++) v[1+i] -= bias;
-    for (size_t i = (size_t)argc + 3; v[i]; i += 2)
-        if (v[i] == 25 || v[i] == 31) v[i+1] -= bias;
-    g->sp = sp - bias;
+    if (eom_stack_build_at(g->memory.ram + STACK_BASE, STACK_SIZE,
+                           STACK_BASE, argc, argv, NULL, 0, aux,
+                           sizeof(aux) / sizeof(aux[0]) / 2,
+                           random, argv[0], &g->sp)) return -1;
     for (uint64_t p = STACK_BASE / PAGE; p < RAM / PAGE; p++)
         g->memory.flags[p] = PF_R | PF_W;
     return 0;

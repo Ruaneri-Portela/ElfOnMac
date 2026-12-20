@@ -8,4 +8,11 @@ int eom_stack_build(void *mem,size_t size,int argc,const char *const *argv,
                     const char *const *envp,size_t envc,const uint64_t *aux,
                     size_t pairs,const unsigned char random[16],const char *execfn,
                     uintptr_t *sp);
+/* Build at a distinct guest VA. Only owned strings and random data are
+ * translated; caller-supplied aux values are already guest addresses. */
+int eom_stack_build_at(void *mem,size_t size,uint64_t guest_base,int argc,
+                       const char *const *argv,const char *const *envp,
+                       size_t envc,const uint64_t *aux,size_t pairs,
+                       const unsigned char random[16],const char *execfn,
+                       uint64_t *guest_sp);
 #endif
