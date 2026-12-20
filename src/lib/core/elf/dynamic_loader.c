@@ -25,7 +25,7 @@
 #define EOM_R_ABS64 R_X86_64_64
 #endif
 
-#define MAX_SO 128
+#define MAX_SO 512
 
 #if defined(__arm64__) || defined(__aarch64__)
 #ifndef R_AARCH64_TLS_DTPMOD64
