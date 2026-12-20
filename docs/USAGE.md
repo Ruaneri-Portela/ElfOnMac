@@ -393,11 +393,14 @@ NV12 copy, crop and nearest-neighbour scaling through FFmpeg's
 `scale_vaapi` filter. Only scaling and cropping are implemented; filters,
 rotation, mirroring, blending and extra outputs are reported as unsupported.
 
-The current driver supports progressive 8-bit H.264 Main with NV12 buffers,
-VBR encoding without B-frames, and decoding with a single active reference
-per list. DMA-BUF export, zero-copy rendering, Wayland and other codecs and
-profiles are outside this implementation. The round-trip test and desktop
-sweep are described in [Testing](TESTING.md).
+The current driver supports progressive 8-bit 4:2:0 NV12: H.264, HEVC,
+VP9 Profile 0, AV1 Profile 0 and Baseline JPEG decoding, H.264, HEVC and
+JPEG encoding, and single-reference decoding per list. AV1 and VP9
+encode entry points appear only when the running macOS VideoToolbox
+provides such an encoder. DMA-BUF export, zero-copy rendering, Wayland,
+10-bit/4:4:4 profiles and non-4:2:0 JPEG are outside this implementation;
+ProRes has no VA-API profile. The round-trip test and desktop sweep are
+described in [Testing](TESTING.md).
 
 ### Graphical apps with `--x11` and `--pulseaudio`
 

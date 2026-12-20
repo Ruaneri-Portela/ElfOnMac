@@ -32,6 +32,29 @@ static CFDictionaryRef hardware_spec(CFStringRef require_key) {
                             &kCFTypeDictionaryValueCallBacks);
 }
 
+/* Format description extension atoms ("av1C", "vpcC", ...) for a codec whose
+ * configuration is a fixed record rather than in-band parameter sets. */
+static CFDictionaryRef format_atoms(CFStringRef name, const uint8_t *record, size_t size) {
+  CFDataRef config = CFDataCreate(kCFAllocatorDefault, record, (CFIndex)size);
+  if (!config)
+    return NULL;
+  const void *atom_keys[] = {name};
+  const void *atom_values[] = {config};
+  CFDictionaryRef atoms = CFDictionaryCreate(kCFAllocatorDefault, atom_keys, atom_values, 1,
+                                             &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+  CFRelease(config);
+  if (!atoms)
+    return NULL;
+  const void *keys[] = {kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms};
+  const void *values[] = {atoms};
+  CFDictionaryRef extensions = CFDictionaryCreate(
+      kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  CFRelease(atoms);
+  return extensions;
+}
+
 static OSStatus set_number(VTCompressionSessionRef encoder, CFStringRef key, unsigned value) {
   int64_t number = value;
   CFNumberRef ref = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &number);
@@ -76,6 +99,18 @@ eom_video_session *eom_video_encoder(enum eom_video_profile profile, unsigned wi
     codec = kCMVideoCodecType_HEVC;
     level = kVTProfileLevel_HEVC_Main_AutoLevel;
     break;
+  case EOM_VIDEO_VP9_PROFILE_0:
+    codec = kCMVideoCodecType_VP9;
+    level = NULL;
+    break;
+  case EOM_VIDEO_AV1_PROFILE_0:
+    codec = kCMVideoCodecType_AV1;
+    level = NULL;
+    break;
+  case EOM_VIDEO_JPEG_BASELINE:
+    codec = kCMVideoCodecType_JPEG;
+    level = NULL;
+    break;
   default: return NULL;
   }
   eom_video_session *session = session_create(width, height);
@@ -91,16 +126,20 @@ eom_video_session *eom_video_encoder(enum eom_video_profile profile, unsigned wi
                          : -1;
   if (spec)
     CFRelease(spec);
+  /* The JPEG encoder only implements the still-image properties; the rate
+   * control and reordering keys are rejected with kVTVideoEncoderNotAvailableNowErr. */
+  int still_image = profile == EOM_VIDEO_JPEG_BASELINE;
   if (status ||
-      VTSessionSetProperty(session->encoder, kVTCompressionPropertyKey_ProfileLevel, level) ||
+      (level &&
+       VTSessionSetProperty(session->encoder, kVTCompressionPropertyKey_ProfileLevel, level)) ||
       VTSessionSetProperty(session->encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) ||
-      VTSessionSetProperty(session->encoder, kVTCompressionPropertyKey_AllowFrameReordering,
-                           kCFBooleanFalse) ||
-      set_number(session->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, fps) ||
-      set_number(session->encoder, kVTCompressionPropertyKey_AverageBitRate, bitrate) ||
-      set_number(session->encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, gop) ||
-      (constant_bitrate &&
-       set_data_rate(session->encoder, bitrate)) ||
+      (!still_image &&
+       (VTSessionSetProperty(session->encoder, kVTCompressionPropertyKey_AllowFrameReordering,
+                             kCFBooleanFalse) ||
+        set_number(session->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, fps) ||
+        set_number(session->encoder, kVTCompressionPropertyKey_AverageBitRate, bitrate) ||
+        set_number(session->encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, gop) ||
+        (constant_bitrate && set_data_rate(session->encoder, bitrate)))) ||
       VTCompressionSessionPrepareToEncodeFrames(session->encoder)) {
     eom_video_session_destroy(session);
     return NULL;
@@ -167,6 +206,7 @@ eom_video_session *eom_video_hevc_decoder(unsigned width, unsigned height,
 }
 
 eom_video_session *eom_video_vp9_decoder(unsigned width, unsigned height) {
+  VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
   if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9))
     return NULL;
   eom_video_session *session = session_create(width, height);
@@ -175,28 +215,53 @@ eom_video_session *eom_video_vp9_decoder(unsigned width, unsigned height) {
   /* VPCodecConfigurationRecord: profile 0, level unset, 8-bit 4:2:0,
    * unspecified color metadata and no codec initialization bytes. */
   static const uint8_t record[] = {1, 0, 0, 0, 0, 0, 0x82, 2, 2, 2, 0, 0};
-  CFDataRef config = CFDataCreate(kCFAllocatorDefault, record, sizeof(record));
-  const void *atom_keys[] = {CFSTR("vpcC")};
-  const void *atom_values[] = {config};
-  CFDictionaryRef atoms = config ? CFDictionaryCreate(
-      kCFAllocatorDefault, atom_keys, atom_values, 1, &kCFTypeDictionaryKeyCallBacks,
-      &kCFTypeDictionaryValueCallBacks) : NULL;
-  const void *keys[] = {kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms};
-  const void *values[] = {atoms};
-  CFDictionaryRef extensions = atoms ? CFDictionaryCreate(
-      kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
-      &kCFTypeDictionaryValueCallBacks) : NULL;
+  CFDictionaryRef extensions = format_atoms(CFSTR("vpcC"), record, sizeof(record));
   int failed = !extensions ||
       CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_VP9, (int)width,
                                      (int)height, extensions, &session->format) ||
       start_decoder(session);
   if (extensions)
     CFRelease(extensions);
-  if (atoms)
-    CFRelease(atoms);
-  if (config)
-    CFRelease(config);
   if (failed) {
+    eom_video_session_destroy(session);
+    return NULL;
+  }
+  return session;
+}
+
+eom_video_session *eom_video_av1_decoder(unsigned width, unsigned height) {
+  VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1);
+  if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1))
+    return NULL;
+  eom_video_session *session = session_create(width, height);
+  if (!session)
+    return NULL;
+  /* AV1CodecConfigurationRecord: profile 0 (Main), level 0, 8-bit 4:2:0,
+   * no initial presentation delay. The sequence header travels in-band. */
+  static const uint8_t record[] = {0x81, 0x00, 0x0c, 0x00};
+  CFDictionaryRef extensions = format_atoms(CFSTR("av1C"), record, sizeof(record));
+  int failed = !extensions ||
+      CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_AV1, (int)width,
+                                     (int)height, extensions, &session->format) ||
+      start_decoder(session);
+  if (extensions)
+    CFRelease(extensions);
+  if (failed) {
+    eom_video_session_destroy(session);
+    return NULL;
+  }
+  return session;
+}
+
+eom_video_session *eom_video_jpeg_decoder(unsigned width, unsigned height) {
+  if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_JPEG))
+    return NULL;
+  eom_video_session *session = session_create(width, height);
+  if (!session)
+    return NULL;
+  if (CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_JPEG, (int)width,
+                                     (int)height, NULL, &session->format) ||
+      start_decoder(session)) {
     eom_video_session_destroy(session);
     return NULL;
   }
@@ -205,10 +270,19 @@ eom_video_session *eom_video_vp9_decoder(unsigned width, unsigned height) {
 
 unsigned eom_video_capabilities(enum eom_video_profile profile) {
   unsigned caps = 0;
-  if (profile == EOM_VIDEO_VP9_PROFILE_0) {
-    eom_video_session *probe = eom_video_vp9_decoder(320, 240);
+  if (profile == EOM_VIDEO_VP9_PROFILE_0 || profile == EOM_VIDEO_AV1_PROFILE_0 ||
+      profile == EOM_VIDEO_JPEG_BASELINE) {
+    eom_video_session *probe = profile == EOM_VIDEO_VP9_PROFILE_0
+                                   ? eom_video_vp9_decoder(320, 240)
+                               : profile == EOM_VIDEO_AV1_PROFILE_0
+                                   ? eom_video_av1_decoder(320, 240)
+                                   : eom_video_jpeg_decoder(320, 240);
     if (probe)
-      caps = EOM_VIDEO_CAN_DECODE;
+      caps |= EOM_VIDEO_CAN_DECODE;
+    eom_video_session_destroy(probe);
+    probe = eom_video_encoder(profile, 320, 240, 30, 500000, 30, 0);
+    if (probe)
+      caps |= EOM_VIDEO_CAN_ENCODE;
     eom_video_session_destroy(probe);
     return caps;
   }
@@ -306,6 +380,17 @@ static int copy_annex_b(CMVideoCodecType codec, CMSampleBufferRef sample, uint8_
   return *written ? 0 : -1;
 }
 
+static int copy_sample(CMSampleBufferRef sample, uint8_t *out, size_t cap, size_t *written) {
+  CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
+  if (!data)
+    return -1;
+  size_t length = CMBlockBufferGetDataLength(data);
+  if (!length || length > cap || CMBlockBufferCopyDataBytes(data, 0, length, out))
+    return -1;
+  *written = length;
+  return 0;
+}
+
 int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv12_size,
                           int keyframe, uint8_t *output, size_t capacity, size_t *written) {
   if (!session || !session->encoder || !nv12 || !output || !capacity || !written ||
@@ -320,7 +405,10 @@ int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv1
     CVPixelBufferRelease(frame);
     return -1;
   }
-  CFDictionaryRef options = keyframe ? hardware_spec(kVTEncodeFrameOptionKey_ForceKeyFrame) : NULL;
+  CFDictionaryRef options =
+      keyframe && session->codec != kCMVideoCodecType_JPEG
+          ? hardware_spec(kVTEncodeFrameOptionKey_ForceKeyFrame)
+          : NULL;
   __block CMSampleBufferRef encoded = NULL;
   CMTime time = CMTimeMake(session->frame_index++, (int32_t)session->fps);
   OSStatus status = VTCompressionSessionEncodeFrameWithOutputHandler(
@@ -334,7 +422,10 @@ int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv1
   CVPixelBufferRelease(frame);
   if (!status)
     status = VTCompressionSessionCompleteFrames(session->encoder, time);
-  int rc = status || !encoded ? -1 : copy_annex_b(session->codec, encoded, output, capacity, written);
+  int rc = status || !encoded ? -1
+      : (session->codec == kCMVideoCodecType_H264 || session->codec == kCMVideoCodecType_HEVC)
+            ? copy_annex_b(session->codec, encoded, output, capacity, written)
+            : copy_sample(encoded, output, capacity, written);
   if (encoded)
     CFRelease(encoded);
   return rc;

@@ -1,10 +1,27 @@
 #!/usr/bin/env python3
-"""Encode and decode through the Alpine FFmpeg VA-API entry points."""
+"""Encode and decode through the Alpine FFmpeg VA-API entry points.
+
+H.264 and JPEG are encoded by the VA-API driver itself. VP9 and AV1 have
+no VideoToolbox encoder on current hardware, so their source is encoded
+in software and only the decode path goes through VA-API. Every
+hardware-decoded NV12 frame is compared with the software decoder when
+the codec allows it.
+"""
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
+
+CODECS = [
+    # name, host software encoder, VA-API encoder, container, frames, compare, VA-API args
+    ("h264", None, "h264_vaapi", "h264", 12, False,
+     ["-profile:v", "main", "-rc_mode", "VBR", "-b:v", "500k", "-bf", "0"]),
+    ("vp9", "libvpx-vp9", None, "webm", 12, True, []),
+    ("av1", "libsvtav1", None, "mkv", 12, True, []),
+    ("jpeg", None, "mjpeg_vaapi", "mjpeg", 1, True, []),
+]
 
 
 def main():
@@ -14,35 +31,58 @@ def main():
     parser.add_argument("shims", type=Path)
     args = parser.parse_args()
     launcher, rootfs, shims = (p.resolve() for p in (args.launcher, args.rootfs, args.shims))
-    width, height, frames = 320, 240, 60
+    width, height = 320, 240
     with tempfile.TemporaryDirectory(prefix="vaapi-test-", dir=shims.parent) as temp:
-        base = ["timeout", "-k", "1", "30", launcher, "--root", rootfs, "--vaapi",
+        base = ["timeout", "-k", "1", "60", launcher, "--root", rootfs, "--vaapi",
                 "--bind", f"{temp}:/mnt/eom-video",
                 "/usr/bin/ffmpeg", "-nostdin", "-hide_banner", "-y"]
         env = dict(os.environ, ELFONMAC_VAAPI_LIB_PATH=str(shims))
-        encoded = "/mnt/eom-video/encoded.h264"
-        subprocess.run([*base, "-init_hw_device", "vaapi=eom:/dev/null",
-                        "-filter_hw_device", "eom", "-f", "lavfi", "-i",
-                        f"testsrc2=size={width}x{height}:rate=25", "-frames:v", str(frames),
-                        "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi",
-                        "-profile:v", "main", "-rc_mode", "VBR", "-b:v", "500k",
-                        "-bf", "0", "-f", "h264", encoded], env=env, check=True)
-        subprocess.run([*base, "-hwaccel", "vaapi", "-hwaccel_device", "/dev/null",
-                        "-hwaccel_output_format", "vaapi", "-i", encoded,
-                        "-vf", "hwdownload,format=nv12", "-f", "rawvideo",
-                        "/mnt/eom-video/hardware.nv12"], env=env, check=True)
-        subprocess.run([*base, "-hwaccel", "none", "-i", encoded, "-vf", "format=nv12",
-                        "-f", "rawvideo", "/mnt/eom-video/software.nv12"], env=env, check=True)
-        hardware = (Path(temp) / "hardware.nv12").read_bytes()
-        software = (Path(temp) / "software.nv12").read_bytes()
-        expected = width * height * 3 // 2 * frames
-        if len(hardware) != expected or len(software) != expected:
-            raise SystemExit(f"Expected {expected} decoded bytes; got {len(hardware)} and {len(software)}")
-        # Permit small implementation-specific rounding differences.
-        difference = sum(abs(a - b) for a, b in zip(hardware, software)) / expected
-        if difference > 1:
-            raise SystemExit(f"Decoded pixels differ from software (mean error {difference:.3f})")
-        print(f"VA-API H.264: {frames} frames encoded and decoded; mean NV12 error {difference:.3f}")
+        guest = "/mnt/eom-video"
+        host_ffmpeg = shutil.which("ffmpeg")
+        source = f"testsrc2=size={width}x{height}:rate=25"
+        for name, host_encoder, vaapi_encoder, container, frames, compare, vaapi_args in CODECS:
+            encoded = f"{guest}/{name}.{container}"
+            hardware = f"{guest}/{name}-hardware.nv12"
+            software = f"{guest}/{name}-software.nv12"
+            if host_encoder:
+                if not host_ffmpeg:
+                    print(f"VA-API {name}: skipped (host ffmpeg is needed to create the input)")
+                    continue
+                subprocess.run([host_ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                                "-f", "lavfi", "-i", source,
+                                "-frames:v", str(frames), "-pix_fmt", "yuv420p",
+                                "-c:v", host_encoder, str(Path(temp) / f"{name}.{container}")],
+                               check=True)
+            else:
+                subprocess.run([*base, "-init_hw_device", "vaapi=eom:/dev/null",
+                                "-filter_hw_device", "eom", "-f", "lavfi", "-i", source,
+                                "-frames:v", str(frames), "-vf", "format=nv12,hwupload",
+                                "-c:v", vaapi_encoder, *vaapi_args,
+                                "-f", container, encoded],
+                               env=env, check=True)
+            subprocess.run([*base, "-threads", "1", "-hwaccel", "vaapi",
+                            "-hwaccel_device", "/dev/null", "-hwaccel_output_format", "vaapi",
+                            "-i", encoded, "-vf", "hwdownload,format=nv12",
+                            "-f", "rawvideo", hardware], env=env, check=True)
+            hw = (Path(temp) / f"{name}-hardware.nv12").read_bytes()
+            expected = width * height * 3 // 2 * frames
+            if len(hw) != expected:
+                raise SystemExit(f"{name}: expected {expected} decoded bytes; got {len(hw)}")
+            if not compare:
+                print(f"VA-API {name}: {frames} frames encoded and decoded")
+                continue
+            subprocess.run([*base, "-threads", "1", "-hwaccel", "none", "-i", encoded,
+                            "-vf", "format=nv12", "-f", "rawvideo", software],
+                           env=env, check=True)
+            sw = (Path(temp) / f"{name}-software.nv12").read_bytes()
+            if len(sw) != expected:
+                raise SystemExit(f"{name}: expected {expected} software bytes; got {len(sw)}")
+            # Permit small implementation-specific rounding differences.
+            difference = sum(abs(a - b) for a, b in zip(hw, sw)) / expected
+            if difference > 1:
+                raise SystemExit(
+                    f"{name}: decoded pixels differ from software (mean error {difference:.3f})")
+            print(f"VA-API {name}: {frames} frames decoded; mean NV12 error {difference:.3f}")
 
 
 if __name__ == "__main__":

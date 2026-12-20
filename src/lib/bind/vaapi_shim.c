@@ -7,10 +7,16 @@
 #include <va/va_backend_vpp.h>
 #include <va/va_enc_h264.h>
 #include <va/va_enc_hevc.h>
+#include <va/va_enc_vp9.h>
+#include <va/va_enc_av1.h>
+#include <va/va_enc_jpeg.h>
 
 #include "common.h"
+#include "vaapi_av1.h"
 #include "vaapi_h264.h"
 #include "vaapi_hevc.h"
+#include "vaapi_jpeg.h"
+#include "vaapi_vp9.h"
 #include "video_bridge.h"
 
 static int shim_debug(void) { return getenv("EOM_VAAPI_SHIM_DEBUG") != NULL; }
@@ -28,6 +34,9 @@ static const VAProfile va_profiles[] = {
     [EOM_VIDEO_H264_BASELINE] = VAProfileH264ConstrainedBaseline,
     [EOM_VIDEO_H264_HIGH] = VAProfileH264High,
     [EOM_VIDEO_HEVC_MAIN] = VAProfileHEVCMain,
+    [EOM_VIDEO_VP9_PROFILE_0] = VAProfileVP9Profile0,
+    [EOM_VIDEO_AV1_PROFILE_0] = VAProfileAV1Profile0,
+    [EOM_VIDEO_JPEG_BASELINE] = VAProfileJPEGBaseline,
 };
 enum { PROFILE_COUNT = sizeof(va_profiles) / sizeof(va_profiles[0]) };
 
@@ -60,6 +69,9 @@ struct object {
       uint64_t session;
       struct vaapi_h264_decoder *decoder;
       struct vaapi_hevc_decoder *hevc_decoder;
+      struct vaapi_vp9_decoder *vp9_decoder;
+      struct vaapi_av1_decoder *av1_decoder;
+      struct vaapi_jpeg_decoder *jpeg_decoder;
       enum eom_video_profile profile;
       VAEntrypoint entrypoint;
       VASurfaceID source;
@@ -120,6 +132,9 @@ static void release(VADriverContextP ctx, struct object *obj) {
   if (obj->kind == CONTEXT) {
     vaapi_h264_destroy(obj->context.decoder);
     vaapi_hevc_destroy(obj->context.hevc_decoder);
+    vaapi_vp9_destroy(obj->context.vp9_decoder);
+    vaapi_av1_destroy(obj->context.av1_decoder);
+    vaapi_jpeg_destroy(obj->context.jpeg_decoder);
   }
   struct driver *driver = ctx->pDriverData;
   pthread_mutex_lock(&driver->lock);
@@ -181,7 +196,7 @@ static unsigned attribute(VAEntrypoint entry, VAConfigAttribType type) {
   case VAConfigAttribRTFormat:
     return VA_RT_FORMAT_YUV420;
   case VAConfigAttribRateControl:
-    return VA_RC_VBR | VA_RC_CBR;
+    return VA_RC_VBR | VA_RC_CBR | VA_RC_CQP;
   case VAConfigAttribEncPackedHeaders:
     return VA_ENC_PACKED_HEADER_NONE;
   case VAConfigAttribEncMaxRefFrames:
@@ -363,9 +378,16 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int widt
   if (configuration->config.entrypoint == VAEntrypointVLD) {
     if (obj->context.profile == EOM_VIDEO_HEVC_MAIN)
       obj->context.hevc_decoder = vaapi_hevc_create();
+    else if (obj->context.profile == EOM_VIDEO_VP9_PROFILE_0)
+      obj->context.vp9_decoder = vaapi_vp9_create();
+    else if (obj->context.profile == EOM_VIDEO_AV1_PROFILE_0)
+      obj->context.av1_decoder = vaapi_av1_create();
+    else if (obj->context.profile == EOM_VIDEO_JPEG_BASELINE)
+      obj->context.jpeg_decoder = vaapi_jpeg_create();
     else
       obj->context.decoder = vaapi_h264_create(obj->context.profile);
-    if (!obj->context.decoder && !obj->context.hevc_decoder) {
+    if (!obj->context.decoder && !obj->context.hevc_decoder && !obj->context.vp9_decoder &&
+        !obj->context.av1_decoder && !obj->context.jpeg_decoder) {
       release(ctx, obj);
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
@@ -460,6 +482,12 @@ static VAStatus begin_picture(VADriverContextP ctx, VAContextID id, VASurfaceID 
     vaapi_h264_begin(obj->context.decoder);
   if (obj->context.hevc_decoder)
     vaapi_hevc_begin(obj->context.hevc_decoder);
+  if (obj->context.vp9_decoder)
+    vaapi_vp9_begin(obj->context.vp9_decoder);
+  if (obj->context.av1_decoder)
+    vaapi_av1_begin(obj->context.av1_decoder);
+  if (obj->context.jpeg_decoder)
+    vaapi_jpeg_begin(obj->context.jpeg_decoder);
   obj->context.target = target;
   obj->context.source = VA_INVALID_ID;
   obj->context.coded = VA_INVALID_ID;
@@ -597,8 +625,54 @@ static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID 
         return status;
       continue;
     }
+    if (obj->context.vp9_decoder) {
+      VAStatus status = vaapi_vp9_render(obj->context.vp9_decoder, buffer->buffer.type, data,
+                                        buffer->buffer.size, buffer->buffer.elements);
+      if (status)
+        return status;
+      continue;
+    }
+    if (obj->context.av1_decoder) {
+      VAStatus status = vaapi_av1_render(obj->context.av1_decoder, buffer->buffer.type, data,
+                                        buffer->buffer.size, buffer->buffer.elements);
+      if (status)
+        return status;
+      continue;
+    }
+    if (obj->context.jpeg_decoder) {
+      VAStatus status = vaapi_jpeg_render(obj->context.jpeg_decoder, buffer->buffer.type, data,
+                                         buffer->buffer.size, buffer->buffer.elements);
+      if (status)
+        return status;
+      continue;
+    }
     switch (buffer->buffer.type) {
     case VAEncSequenceParameterBufferType: {
+      if (obj->context.profile == EOM_VIDEO_VP9_PROFILE_0) {
+        const VAEncSequenceParameterBufferVP9 *seq = data;
+        if (buffer->buffer.size < sizeof(*seq))
+          return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if (!obj->context.session && seq->bits_per_second)
+          obj->context.bitrate = seq->bits_per_second;
+        if (!obj->context.session && seq->intra_period)
+          obj->context.gop = seq->intra_period;
+        obj->context.visible_width = seq->max_frame_width;
+        obj->context.visible_height = seq->max_frame_height;
+        break;
+      }
+      if (obj->context.profile == EOM_VIDEO_AV1_PROFILE_0) {
+        const VAEncSequenceParameterBufferAV1 *seq = data;
+        if (buffer->buffer.size < sizeof(*seq))
+          return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if (seq->seq_fields.bits.bit_depth_minus8 || !seq->seq_fields.bits.subsampling_x ||
+            !seq->seq_fields.bits.subsampling_y || seq->seq_fields.bits.mono_chrome)
+          return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+        if (!obj->context.session && seq->bits_per_second)
+          obj->context.bitrate = seq->bits_per_second;
+        if (!obj->context.session && seq->intra_period)
+          obj->context.gop = seq->intra_period;
+        break;
+      }
       if (obj->context.profile == EOM_VIDEO_HEVC_MAIN) {
         const VAEncSequenceParameterBufferHEVC *seq = data;
         if (buffer->buffer.size < sizeof(*seq))
@@ -640,6 +714,36 @@ static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID 
       break;
     }
     case VAEncPictureParameterBufferType: {
+      if (obj->context.profile == EOM_VIDEO_JPEG_BASELINE) {
+        const VAEncPictureParameterBufferJPEG *pic = data;
+        if (buffer->buffer.size < sizeof(*pic))
+          return VA_STATUS_ERROR_INVALID_PARAMETER;
+        obj->context.coded = pic->coded_buf;
+        obj->context.idr = 1;
+        obj->context.visible_width = pic->picture_width;
+        obj->context.visible_height = pic->picture_height;
+        break;
+      }
+      if (obj->context.profile == EOM_VIDEO_VP9_PROFILE_0) {
+        const VAEncPictureParameterBufferVP9 *pic = data;
+        if (buffer->buffer.size < sizeof(*pic))
+          return VA_STATUS_ERROR_INVALID_PARAMETER;
+        obj->context.coded = pic->coded_buf;
+        obj->context.idr = pic->ref_flags.bits.force_kf;
+        obj->context.visible_width = pic->frame_width_dst;
+        obj->context.visible_height = pic->frame_height_dst;
+        break;
+      }
+      if (obj->context.profile == EOM_VIDEO_AV1_PROFILE_0) {
+        const VAEncPictureParameterBufferAV1 *pic = data;
+        if (buffer->buffer.size < sizeof(*pic))
+          return VA_STATUS_ERROR_INVALID_PARAMETER;
+        obj->context.coded = pic->coded_buf;
+        obj->context.idr = pic->picture_flags.bits.frame_type == 0;
+        obj->context.visible_width = pic->frame_width_minus_1 + 1;
+        obj->context.visible_height = pic->frame_height_minus_1 + 1;
+        break;
+      }
       if (obj->context.profile == EOM_VIDEO_HEVC_MAIN) {
         const VAEncPictureParameterBufferHEVC *pic = data;
         if (buffer->buffer.size < sizeof(*pic))
@@ -656,6 +760,10 @@ static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID 
       break;
     }
     case VAEncSliceParameterBufferType:
+    case VAQMatrixBufferType:
+    case VAHuffmanTableBufferType:
+    case VAEncPackedHeaderParameterBufferType:
+    case VAEncPackedHeaderDataBufferType:
       break;
     case VAEncMiscParameterBufferType: {
       VAStatus status = rate_parameter(obj, buffer);
@@ -693,6 +801,15 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
   if (obj->context.hevc_decoder)
     return vaapi_hevc_end(obj->context.hevc_decoder, surface->width, surface->height,
                           obj->context.width, obj->context.height, surface->pixels);
+  if (obj->context.vp9_decoder)
+    return vaapi_vp9_end(obj->context.vp9_decoder, surface->width, surface->height,
+                         surface->pixels);
+  if (obj->context.av1_decoder)
+    return vaapi_av1_end(obj->context.av1_decoder, surface->id, surface->width, surface->height,
+                         surface->pixels);
+  if (obj->context.jpeg_decoder)
+    return vaapi_jpeg_end(obj->context.jpeg_decoder, surface->width, surface->height,
+                          surface->pixels);
   struct object *coded = find(ctx, obj->context.coded, BUFFER);
   if (!coded || coded->buffer.context != id || coded->buffer.type != VAEncCodedBufferType)
     return VA_STATUS_ERROR_INVALID_BUFFER;

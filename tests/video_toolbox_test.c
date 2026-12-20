@@ -83,5 +83,23 @@ int main(void) {
 done:
   eom_video_session_destroy(decoder);
   eom_video_session_destroy(encoder);
+  if (!rc) {
+    struct {
+      const char *name;
+      enum eom_video_profile profile;
+      eom_video_session *(*open)(unsigned, unsigned);
+    } probes[] = {
+        {"VP9", EOM_VIDEO_VP9_PROFILE_0, eom_video_vp9_decoder},
+        {"AV1", EOM_VIDEO_AV1_PROFILE_0, eom_video_av1_decoder},
+        {"JPEG", EOM_VIDEO_JPEG_BASELINE, eom_video_jpeg_decoder},
+    };
+    for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+      eom_video_session *session = probes[i].open(WIDTH, HEIGHT);
+      printf("%s decoder %s; capabilities 0x%x\n", probes[i].name,
+             session ? "available" : "unavailable",
+             eom_video_capabilities(probes[i].profile));
+      eom_video_session_destroy(session);
+    }
+  }
   return rc;
 }

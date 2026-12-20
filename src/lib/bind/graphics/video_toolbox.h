@@ -13,9 +13,13 @@ eom_video_session *eom_video_encoder(enum eom_video_profile profile, unsigned wi
                                     int constant_bitrate);
 eom_video_session *eom_video_h264_decoder(unsigned width, unsigned height, const uint8_t *sps,
                                           size_t sps_size, const uint8_t *pps, size_t pps_size);
-/* Encode produces Annex B, including parameter sets on keyframes. Decode
- * accepts one access unit with four-byte, big-endian NAL sizes. */
+/* Encode produces Annex B, including parameter sets on keyframes, for H.264
+ * and HEVC; VP9 and AV1 produce their native elementary stream instead.
+ * Decode accepts one access unit: four-byte, big-endian NAL sizes for H.264
+ * and HEVC, a raw frame for VP9, and a temporal unit of OBUs for AV1. */
 eom_video_session *eom_video_vp9_decoder(unsigned width, unsigned height);
+eom_video_session *eom_video_av1_decoder(unsigned width, unsigned height);
+eom_video_session *eom_video_jpeg_decoder(unsigned width, unsigned height);
 eom_video_session *eom_video_hevc_decoder(unsigned width, unsigned height,
                                          const uint8_t *const parameters[3], const size_t sizes[3]);
 int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv12_size,

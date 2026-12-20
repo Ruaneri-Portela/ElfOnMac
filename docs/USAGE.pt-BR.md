@@ -397,11 +397,15 @@ cópia NV12, recorte e escala vizinho-mais-próximo pelo filtro `scale_vaapi`
 do FFmpeg. Só escala e recorte estão implementados; filtros, rotação,
 espelhamento, blending e saídas extras são reportados como não suportados.
 
-O driver atual suporta H.264 Main progressivo de 8 bits com buffers NV12,
-encode VBR sem B-frames e decode com uma referência ativa por lista.
-Exportação DMA-BUF, renderização sem cópia, Wayland e outros codecs e perfis
-estão fora desta implementação. O teste de ida e volta e a varredura dos
-aplicativos estão em [Testes](TESTING.pt-BR.md).
+O driver atual suporta 4:2:0 progressivo de 8 bits em NV12: decodificação
+H.264, HEVC, VP9 Profile 0, AV1 Profile 0 e JPEG Baseline; codificação
+H.264, HEVC e JPEG; e uma referência ativa por lista na decodificação.
+Entrypoints de encode AV1/VP9 aparecem apenas quando o VideoToolbox do
+macOS em execução oferece esse encoder. Exportação DMA-BUF, renderização
+sem cópia, Wayland, perfis de 10 bits/4:4:4 e JPEG fora de 4:2:0 estão
+fora desta implementação; ProRes não tem perfil VA-API. O teste de ida e
+volta e a varredura dos aplicativos estão em
+[Testes](TESTING.pt-BR.md).
 
 ### Aplicativos gráficos com `--x11` e `--pulseaudio`
 

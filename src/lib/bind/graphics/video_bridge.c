@@ -32,6 +32,10 @@ static long open_session(const eom_video_request *req) {
                                   req->gop, req->reserved == 1);
     } else if (req->profile == EOM_VIDEO_VP9_PROFILE_0) {
       session = eom_video_vp9_decoder(req->width, req->height);
+    } else if (req->profile == EOM_VIDEO_AV1_PROFILE_0) {
+      session = eom_video_av1_decoder(req->width, req->height);
+    } else if (req->profile == EOM_VIDEO_JPEG_BASELINE) {
+      session = eom_video_jpeg_decoder(req->width, req->height);
     } else {
       if (req->input_size > UINT16_MAX || req->pps_size > UINT16_MAX ||
           !valid_buffer(req->input, req->input_size, 0) ||

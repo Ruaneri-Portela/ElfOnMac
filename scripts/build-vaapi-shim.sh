@@ -27,7 +27,7 @@ OUT=$(CDPATH= cd -- "$OUT" && pwd -P)
 WORK=$(mktemp -d "$OUT/.build.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-for name in vaapi_shim vaapi_drm_shim vaapi_h264 vaapi_hevc; do
+for name in vaapi_shim vaapi_drm_shim vaapi_h264 vaapi_hevc vaapi_vp9 vaapi_av1 vaapi_jpeg; do
   xcrun clang -target "$TARGET" -fPIC -ffreestanding -O2 -Wall -Wextra \
     -isystem "$GUEST_ROOT/usr/include" -isystem "$VA_INCLUDE" \
     -I "$ROOT/include" -I "$ROOT/src/lib/bind" \
@@ -38,7 +38,8 @@ GUEST_WORK=/mnt/eom-vaapi-build
 timeout -k 1 30 "$BIN" --root "$GUEST_ROOT" --bind "$WORK:$GUEST_WORK" \
   /usr/bin/ld.bfd -shared -z max-page-size=16384 \
   -o "$GUEST_WORK/elfonmac_drv_video.so" "$GUEST_WORK/vaapi_shim.o" \
-  "$GUEST_WORK/vaapi_h264.o" "$GUEST_WORK/vaapi_hevc.o"
+  "$GUEST_WORK/vaapi_h264.o" "$GUEST_WORK/vaapi_hevc.o" "$GUEST_WORK/vaapi_vp9.o" \
+  "$GUEST_WORK/vaapi_av1.o" "$GUEST_WORK/vaapi_jpeg.o"
 timeout -k 1 30 "$BIN" --root "$GUEST_ROOT" --bind "$WORK:$GUEST_WORK" \
   /usr/bin/ld.bfd -shared -z max-page-size=16384 -soname libva-drm.so.2 \
   -o "$GUEST_WORK/libva-drm.so.2" "$GUEST_WORK/vaapi_drm_shim.o" /usr/lib/libva.so.2

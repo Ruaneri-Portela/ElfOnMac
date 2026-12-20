@@ -67,8 +67,8 @@ given `--root` (or of every root session owned by the current user when
 `--root` is omitted). It is meant for cleaning up leftover guest processes.
 
 The native backend can use the [VA-API shim](docs/USAGE.md#va-api-video-acceleration)
-to encode and decode H.264 Main through macOS VideoToolbox. It is opt-in and
-independent of `--gpu`.
+to encode and decode H.264, HEVC and baseline JPEG, and to decode VP9 and AV1,
+through macOS VideoToolbox. It is opt-in and independent of `--gpu`.
 
 ## Project layout
 

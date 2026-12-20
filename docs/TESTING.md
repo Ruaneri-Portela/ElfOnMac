@@ -141,8 +141,9 @@ python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-sh
 
 Select desktop entries by repeating `--app ID`, or add `--pulseaudio` to
 use a configured PulseAudio server. The VA-API test requires hardware
-VideoToolbox and compares the NV12 frames decoded by the shim against the
-same bitstream decoded in software.
+VideoToolbox: it encodes and decodes H.264 through the shim, and decodes
+VP9, AV1 and JPEG (encoded by the host FFmpeg) comparing the NV12 output
+with software decoding.
 
 ### Intel guests
 

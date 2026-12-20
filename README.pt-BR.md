@@ -69,8 +69,9 @@ A ausência do interpretador Linux ou da libc pode acionar o fallback de libc in
 `--root` é omitido). Serve para limpar processos convidados que sobraram.
 
 O backend nativo pode usar o [shim VA-API](docs/USAGE.pt-BR.md#aceleração-de-vídeo-va-api)
-para codificar e decodificar H.264 Main pelo VideoToolbox do macOS. A ativação é
-explícita e independe de `--gpu`.
+para codificar e decodificar H.264, HEVC e JPEG baseline, e decodificar VP9
+e AV1, pelo VideoToolbox do macOS. A ativação é explícita e independe de
+`--gpu`.
 
 ## Estrutura do projeto
 
