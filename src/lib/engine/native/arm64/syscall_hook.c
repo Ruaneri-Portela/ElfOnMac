@@ -2760,10 +2760,19 @@ int arch_restore_x18_on_resume(void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   if (!uc || !uc->uc_mcontext)
     return 0; /* corrupt frame: never dereference it (nested-fault loop) */
-  uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
-  uint64_t x18 = (uint64_t)uc->uc_mcontext->__ss.__x[18];
   if (getenv("EOM_NO_X18_STUB") && !strcmp(getenv("EOM_NO_X18_STUB"), "1"))
     return 0;
+  /* Prefer Apple's custom x18 ABI over the near stub: with the ABI enabled the
+   * OS preserves x18 across the sigreturn. The stub must fit in the AArch64
+   * branch window around the resume PC; for a large guest image (Chromium) the
+   * allocation often fails and x18 was silently lost after a signal. */
+  if (eom_x18_strategy() == EOM_X18_STRATEGY_CUSTOM && eom_x18_custom_supported() &&
+      !(getenv("EOM_NO_X18_ENTER") && !strcmp(getenv("EOM_NO_X18_ENTER"), "1"))) {
+    eom_x18_guest_enter();
+    return 0;
+  }
+  uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+  uint64_t x18 = (uint64_t)uc->uc_mcontext->__ss.__x[18];
   uintptr_t stub = eom_x18_stub(pc, x18);
   if (!stub) {
     if (getenv("EOM_DEBUG_X18"))

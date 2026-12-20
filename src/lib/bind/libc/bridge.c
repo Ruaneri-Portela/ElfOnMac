@@ -260,6 +260,8 @@ static float guest_strtof_l(const char *text,char **end,void *locale) {
   return strtof(text,end);
 }
 static long guest_lroundf(float x) { return lroundf(x); }
+static long guest_lrintf(float x) { return lrintf(x); }
+static double guest_drand48(void) { return drand48(); }
 /* Linux aarch64 `long double` is IEEE binary128 returned in q0; Darwin's is
  * binary64 in d0. Parse as double and widen exactly to binary128. */
 double eom_strtold_double(const char *text, char **end) {
@@ -7048,6 +7050,34 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC___fgets_chk: if(b<0||(size_t)c>(size_t)b)stub_abort(__LINE__);return (long)guest_fgets((char *)a,(int)c,(void *)d);
   case EOM_LC___fread_chk: if(c&&((size_t)d>SIZE_MAX/(size_t)c||(size_t)c*(size_t)d>(size_t)b))stub_abort(__LINE__);return guest_fread((void *)a,(size_t)c,(size_t)d,(void *)e);
   case EOM_LC_readdir: return (long)guest_readdir64((guest_DIR *)a);
+  case EOM_LC_readdir_r: {
+    guest_dirent64 *src = guest_readdir64((guest_DIR *)a);
+    guest_dirent64 *dst = (guest_dirent64 *)(uintptr_t)b;
+    guest_dirent64 **result = (guest_dirent64 **)(uintptr_t)c;
+    if (!src) { if (result) *result = NULL; return 0; }
+    if (dst) memcpy(dst, src, src->reclen);
+    if (result) *result = dst;
+    return 0;
+  }
+  case EOM_LC_tcgetwinsize:
+    return ioctl((int)a, TIOCGWINSZ, (struct winsize *)(uintptr_t)b);
+  case EOM_LC_tcsetwinsize:
+    return ioctl((int)a, TIOCSWINSZ, (const struct winsize *)(uintptr_t)b);
+  case EOM_LC_fanotify_mark:
+    guest_errno = 38; /* ENOSYS: no fanotify on the host */
+    return -1;
+  case EOM_LC_res_search:
+    guest_errno = 2;
+    return -1;
+  case EOM_LC_verrx: {
+    char msg[1024];
+    guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
+                        (const char *)(uintptr_t)b,
+                        (guest_aarch64_va_list *)(uintptr_t)c);
+    fprintf(stderr, "%s: %s\n",
+            program_invocation_short_name ? program_invocation_short_name : "?", msg);
+    exit((int)a);
+  }
   case EOM_LC_rewinddir: {guest_DIR *dir=(guest_DIR *)a;if(!dir||dir->magic!=GUEST_DIR_MAGIC){guest_errno=9;return 0;}if(result(hook_lseek(dir->fd,0,0))>=0)dir->used=dir->pos=0;return 0;}
   case EOM_LC_sigfillset: if(!a){guest_errno=22;return -1;}memset((void *)a,0,128);*(uint64_t *)a=UINT64_MAX&~(UINT64_C(3)<<31);return 0;
   case EOM_LC_sigpending: {if(!a){guest_errno=14;return -1;}uint64_t bits=0;long rc=hook_rt_sigpending(&bits,8);if(rc<0)return result(rc);memset((void *)a,0,128);memcpy((void *)a,&bits,8);return 0;}
@@ -8819,6 +8849,8 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"strftime")) return (uintptr_t)&guest_host_strftime;
   if (!strcmp(name,"imaxdiv")) return (uintptr_t)&guest_imaxdiv;
   if (!strcmp(name,"lroundf")) return (uintptr_t)&guest_lroundf;
+  if (!strcmp(name,"lrintf")) return (uintptr_t)&guest_lrintf;
+  if (!strcmp(name,"drand48")) return (uintptr_t)&guest_drand48;
   if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
   if (!strcmp(name,"strtof_l") || !strcmp(name,"__strtof_l"))
     return (uintptr_t)&guest_strtof_l;
@@ -9025,6 +9057,8 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"strsignal")) return (uintptr_t)&guest_strsignal;
   if (!strcmp(name,"imaxdiv")) return (uintptr_t)&guest_imaxdiv;
   if (!strcmp(name,"lroundf")) return (uintptr_t)&guest_lroundf;
+  if (!strcmp(name,"lrintf")) return (uintptr_t)&guest_lrintf;
+  if (!strcmp(name,"drand48")) return (uintptr_t)&guest_drand48;
   if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
   if (!strcmp(name,"strtof_l") || !strcmp(name,"__strtof_l"))
     return (uintptr_t)&guest_strtof_l;

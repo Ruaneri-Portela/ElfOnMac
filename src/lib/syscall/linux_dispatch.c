@@ -5692,6 +5692,17 @@ struct linux_cmsghdr {
 #define LIN_CMSG_ALIGN(n) (((n) + 7) & ~(size_t)7)
 #define MAC_CMSG_ALIGN(n) (((n) + 3) & ~(size_t)3)
 
+/* SO_PASSCRED (Linux SOL_SOCKET opt 16): Darwin has no SCM_CREDENTIALS, so
+ * remember which sockets asked for the sender credentials and synthesize the
+ * cmsg on recvmsg from the socket peer. Chromium's zygote pid oracle depends
+ * on it: without the sender pid the browser never acknowledges the forked
+ * child and the zygote kills it (no renderer, blank window). */
+#define EOM_PASSCRED_MAX 4096
+static unsigned char g_passcred[EOM_PASSCRED_MAX];
+static int passcred_fd(long fd) {
+  return fd >= 0 && fd < EOM_PASSCRED_MAX && g_passcred[fd];
+}
+
 static size_t cmsg_lin_to_mac(const void *lin, size_t linlen, void *mac, size_t maclen) {
   size_t off = 0, used = 0;
   while (off + sizeof(struct linux_cmsghdr) <= linlen) {
@@ -5852,6 +5863,27 @@ long hook_recvmsg(int fd, void *msg, int flags) {
                                                          m->msg_name, m->msg_namelen);
     if (m->msg_control)
       m->msg_controllen = cmsg_mac_to_lin(cbuf, mm.msg_controllen, m->msg_control, guest_ctrl);
+    /* SO_PASSCRED: synthesize the Linux SCM_CREDENTIALS cmsg from the peer,
+     * since Darwin never reports sender credentials. */
+    if (r > 0 && passcred_fd(fd) && m->msg_control) {
+      size_t used = m->msg_controllen;
+      size_t need = LIN_CMSG_ALIGN(sizeof(struct linux_cmsghdr) + 12);
+      if (used + need <= guest_ctrl) {
+        int pid = 0;
+        socklen_t pl = sizeof(pid);
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pl) != 0)
+          pid = 0;
+        struct linux_cmsghdr *lc = (struct linux_cmsghdr *)((char *)m->msg_control + used);
+        lc->cmsg_len = sizeof(struct linux_cmsghdr) + 12;
+        lc->cmsg_level = 1; /* Linux SOL_SOCKET */
+        lc->cmsg_type = 2;  /* SCM_CREDENTIALS */
+        int uc[3] = {pid, (int)getuid(), (int)getgid()};
+        if (g_chroot_dir && *g_chroot_dir)
+          uc[1] = uc[2] = 0;
+        memcpy((char *)lc + sizeof(*lc), uc, sizeof(uc));
+        m->msg_controllen = used + need;
+      }
+    }
     m->msg_flags = eom_guest_msg_flags(mm.msg_flags);
   }
   return r;
@@ -5914,6 +5946,14 @@ static int map_ip_opt(int opt) {
 long hook_setsockopt(int fd, int level, int opt, const void *val, long len) {
   if (level == 1)
     level = SOL_SOCKET;
+  if (level == SOL_SOCKET && opt == 16) { /* SO_PASSCRED */
+    int on = 1;
+    if (val && len >= (long)sizeof(on))
+      memcpy(&on, val, sizeof(on));
+    if (fd >= 0 && fd < EOM_PASSCRED_MAX)
+      g_passcred[fd] = on != 0;
+    return 0;
+  }
   /* SO_BINDTODEVICE (Linux 25): traduz para IP_BOUND_IF/IPV6_BOUND_IF. */
   if (level == SOL_SOCKET && opt == 25) {
     char name[IFNAMSIZ] = {0};
@@ -7904,6 +7944,8 @@ static void bpf_close(int fd);
 long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
+  if (fd >= 0 && fd < EOM_PASSCRED_MAX)
+    g_passcred[fd] = 0;
   if (fd == eom_session_fd())
     return fail(9);
   seal_close(fd);

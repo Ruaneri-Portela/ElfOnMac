@@ -288,7 +288,18 @@ GLXContext glXCreateContext(void *d,void *v,GLXContext sh,int dir){
 }
 GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int dir,
                                      const int *attribs){
-  (void)d;(void)c;(void)sh;(void)dir;(void)attribs;
+  (void)d;(void)c;(void)sh;(void)dir;
+  int major = 0, profile = 0;
+  for (const int *a = attribs; a && a[0]; a += 2) {
+    if (a[0] == 0x2091) major = a[1];        /* GLX_CONTEXT_MAJOR_VERSION_ARB */
+    else if (a[0] == 0x9126) profile = a[1]; /* GLX_CONTEXT_PROFILE_MASK_ARB */
+  }
+  /* Apple exposes only a legacy 2.1 compatibility context or a 3.2/4.1 core
+   * one. GLX_ARB_create_context_profile defaults to compatibility when no
+   * profile is requested, and Irrlicht-based apps (luanti) reject a core
+   * context in that case. */
+  if ((profile & 0x1) == 0 || (major > 0 && major < 3))
+    return (GLXContext)1;
   if (!gl_call(CREATE_CONTEXT,0,0,0,0,0,0))
     return 0;
   return EOM_CORE_CONTEXT;

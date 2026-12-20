@@ -241,8 +241,12 @@ static int hw_init(int width, int height) {
     return 0; /* a core context is current: fixed-function setup is invalid */
   if (hw_state < 0 || width <= 0 || height <= 0 || width > 4096 || height > 4096)
     return 0;
-  if (hw_state == 1 && hw_w == width && hw_h == height)
+  if (hw_state == 1 && hw_w == width && hw_h == height) {
+    /* A core attempt may have left its context current: re-select ours. */
+    if (gl_ctx)
+      CGLSetCurrentContext(gl_ctx);
     return 1;
+  }
   if (!gl_ctx) {
     CGLPixelFormatAttribute attrs[] = {kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
                                        kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8,
@@ -1510,11 +1514,30 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       return 0;
     *result = (int64_t)(uintptr_t)glGetString((GLenum)i[0]);
     return 1;
-  case GL_OP_GETINTEGERV:
+  case GL_OP_GETINTEGERV: {
     if (hw_state != 1 || !i[1])
       return 0;
-    glGetIntegerv((GLenum)i[0], (GLint *)(uintptr_t)i[1]);
+    GLint *out = (GLint *)(uintptr_t)i[1];
+    switch ((GLenum)i[0]) {
+    case 0x9126: /* GL_CONTEXT_PROFILE_MASK: the legacy CGL context has no
+                  * profile, and 0 makes Irrlicht reject the driver. */
+      *out = g_core_mode ? 0x1 : 0x2;
+      break;
+    case 0x821B: /* GL_CONTEXT_MAJOR_VERSION */
+      *out = g_core_mode ? 4 : 2;
+      break;
+    case 0x821C: /* GL_CONTEXT_MINOR_VERSION */
+      *out = 1;
+      break;
+    case 0x821E: /* GL_CONTEXT_FLAGS */
+      *out = 0;
+      break;
+    default:
+      glGetIntegerv((GLenum)i[0], out);
+      break;
+    }
     break;
+  }
   case GL_OP_SWAPBUFFERS:
     *result = hw_present();
     return 1;
