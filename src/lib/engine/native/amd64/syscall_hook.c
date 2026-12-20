@@ -28,6 +28,7 @@
 #include "linuxfs.h"
 #include "threading.h"
 #include "opengl.h"
+#include "src/lib/bind/graphics/vulkan_bridge.h"
 #include "nethelper.h"
 extern int dumphelper(const char*,int,char**);
 extern int64_t elf_x11_call(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -679,6 +680,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     fprintf(stderr, "[SYSCALL] nr=%ld a0=%#lx a1=%#lx a2=%#lx rip=%#llx\n",
             nr, (unsigned long)a0, (unsigned long)a1, (unsigned long)a2,
             (unsigned long long)r->rip);
+  if (nr == EOM_VK_SYSCALL) return eom_vk_dispatch(a0,a1,a2,a3,a4,a5);
   eom_libc_fn libc = eom_libc_hook(nr);
   if (libc) return libc(a0,a1,a2,a3,a4,a5);
   if (getenv("ELFONMAC_ALLDBG"))

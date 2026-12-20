@@ -1,5 +1,6 @@
 #include "elf.h"
 #include "elfonmac.h"
+#include "src/lib/bind/graphics/vulkan_bridge.h"
 #include "src/lib/bind/libc/libc_stub.h"
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
@@ -613,6 +614,7 @@ int g_runtime_syscalls = 0;
 
 void *get_syscall_function(int nr) {
   g_eom_syscalls++;
+  if (nr == EOM_VK_SYSCALL) return (void *)eom_vk_dispatch;
   eom_libc_fn libc = eom_libc_hook(nr);
   if (libc) return (void *)libc;
   if (getenv("EOM_DEBUG_EXEC"))

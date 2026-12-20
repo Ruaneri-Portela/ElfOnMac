@@ -86,3 +86,13 @@ target_compile_options(openal_bridge_test PRIVATE -UNDEBUG)
 target_link_libraries(openal_bridge_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 add_test(NAME openal_bridge_regression COMMAND openal_bridge_test $<TARGET_FILE:openal_mock>)
 set_tests_properties(openal_bridge_regression PROPERTIES TIMEOUT 30)
+
+# Guest wrapper regression; no GPU/driver is required.
+find_path(EOM_VULKAN_HEADERS vulkan/vulkan.h
+  HINTS "$ENV{VULKAN_SDK}/include" /opt/homebrew/include /opt/local/include /usr/local/include)
+if(EOM_VULKAN_HEADERS)
+  eom_regression(vulkan_shim vulkan_shim_test.c
+    ${EOM_ROOT}/src/lib/bind/vulkan_shim.c)
+  target_include_directories(vulkan_shim_test PRIVATE ${EOM_VULKAN_HEADERS})
+  target_compile_definitions(vulkan_shim_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
+endif()
