@@ -2682,6 +2682,14 @@ static int guest_selinux_init_load_policy(int *enforce) {
 static char *guest_selinux_path = (char *)"/etc/selinux";
 static int guest_nl_msg_cat_cntr;
 static char *guest_selinux_policy_root = (char *)"/etc/selinux";
+static char guest_selinux_policy_root_buf[4096];
+static int guest_selinux_set_policy_root(const char *path) {
+  if (!path) return -1;
+  snprintf(guest_selinux_policy_root_buf, sizeof(guest_selinux_policy_root_buf),
+           "%s", path);
+  guest_selinux_policy_root = guest_selinux_policy_root_buf;
+  return 0;
+}
 static char *guest_selinux_binary_policy_path =
     (char *)"/etc/selinux/targeted/policy/policy.33";
 static char *guest_selinux_file_context_path =
@@ -3435,6 +3443,15 @@ static char *guest_selinux_boolean_sub(const char *name) {
   return out;
 }
 static int guest_res_dnok(const char *dn) { return dn && *dn ? 1 : 0; }
+static int guest_res_hnok(const char *hn) { return hn && *hn ? 1 : 0; }
+static void guest_res_iclose(void *state, int free_res) { (void)state; (void)free_res; }
+static void *guest_res_get_nsaddr(void *ctx, unsigned n) { (void)ctx; (void)n; return NULL; }
+static long guest_res_context_fail(void) { guest_errno = 2; return -1; }
+static const char *guest_res_context_hostalias(void *ctx, const char *name,
+                                              char *dst, size_t dstsize) {
+  (void)ctx; (void)name; (void)dst; (void)dstsize;
+  return NULL;
+}
 static void *guest_dlsym(void *handle,const char *symbol) {
   LIBC_HOST_TLS_GUARD;
   if(!symbol){guest_dl_error_pending=1;return NULL;}
@@ -9230,6 +9247,10 @@ uint64_t eom_libc_resolve(const char *name) {
     return (uintptr_t)&guest_selinux_path;
   if (!strcmp(name,"selinux_policy_root"))
     return (uintptr_t)&guest_selinux_policy_root;
+  if (!strcmp(name,"selinux_set_policy_root"))
+    return (uintptr_t)&guest_selinux_set_policy_root;
+  if (!strcmp(name,"selinux_usersconf_path"))
+    return (uintptr_t)&guest_selinux_file_context_path;
   if (!strcmp(name,"selinux_binary_policy_path"))
     return (uintptr_t)&guest_selinux_binary_policy_path;
   if (!strcmp(name,"selinux_file_context_path"))
@@ -9246,6 +9267,8 @@ uint64_t eom_libc_resolve(const char *name) {
     return (uintptr_t)&guest_selinux_netfilter_context_path;
   if (!strcmp(name,"__resolv_context_get"))
     return (uintptr_t)&guest_resolv_context_get;
+  if (!strcmp(name,"__resolv_context_get_override"))
+    return (uintptr_t)&guest_resolv_context_get;
   if (!strcmp(name,"__resolv_context_put"))
     return (uintptr_t)&guest_resolv_context_put;
   if (!strcmp(name,"security_get_boolean_active"))
@@ -9256,11 +9279,26 @@ uint64_t eom_libc_resolve(const char *name) {
     return (uintptr_t)&guest_selinux_boolean_sub;
   if (!strcmp(name,"res_dnok"))
     return (uintptr_t)&guest_res_dnok;
+  if (!strcmp(name,"res_hnok"))
+    return (uintptr_t)&guest_res_hnok;
+  if (!strcmp(name,"__res_iclose"))
+    return (uintptr_t)&guest_res_iclose;
+  if (!strcmp(name,"__res_get_nsaddr"))
+    return (uintptr_t)&guest_res_get_nsaddr;
+  if (!strcmp(name,"__res_context_query") ||
+      !strcmp(name,"__res_context_send") ||
+      !strcmp(name,"__res_context_querydomain") ||
+      !strcmp(name,"__res_context_mkquery") ||
+      !strcmp(name,"__libc_ns_makecanon"))
+    return (uintptr_t)&guest_res_context_fail;
+  if (!strcmp(name,"__res_context_hostalias"))
+    return (uintptr_t)&guest_res_context_hostalias;
+  if (!strcmp(name,"__rawmemchr")) return (uintptr_t)&guest_rawmemchr;
   if (!strcmp(name,"security_set_boolean_list"))
     return (uintptr_t)&guest_selinux_set_boolean_list;
   if (!strcmp(name,"fsetfilecon") || !strcmp(name,"fsetfilecon_raw"))
     return (uintptr_t)&guest_selinux_setcon_one;
-  if (!strcmp(name,"gmtime_r")) return (uintptr_t)&guest_host_gmtime_r;
+  if (!strcmp(name,"gmtime_r") || !strcmp(name,"__gmtime_r")) return (uintptr_t)&guest_host_gmtime_r;
   if (!strcmp(name,"tzset")) return (uintptr_t)&guest_tzset;
   if (!strcmp(name,"clock_settime")) return (uintptr_t)&guest_clock_settime;
   if (!strcmp(name,"settimeofday")) return (uintptr_t)&guest_settimeofday;
