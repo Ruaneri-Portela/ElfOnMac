@@ -105,9 +105,24 @@ static void *jit_region = NULL;
 static size_t jit_region_size = 0;
 static int jit_region_plain;
 static pthread_mutex_t jit_patch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A fork child inherits jit_patch_lock but not the thread holding it: the
+ * guest's execve in the child then deadlocks in patch_module (observed with
+ * Parole's posix_spawn children). Re-establish a consistent lock across
+ * fork, like the registry lock does. */
+static void jit_atfork_prepare(void) { pthread_mutex_lock(&jit_patch_lock); }
+static void jit_atfork_parent(void) { pthread_mutex_unlock(&jit_patch_lock); }
+static void jit_atfork_child(void) { pthread_mutex_unlock(&jit_patch_lock); }
+__attribute__((constructor)) static void jit_atfork_register(void) {
+  pthread_atfork(jit_atfork_prepare, jit_atfork_parent, jit_atfork_child);
+}
 extern int g_runtime_syscalls;
 static uint64_t img_vmin, img_vmax;
 static int64_t img_bias;
+/* Whole-segment scans (DSOs) can walk embedded data; section-scoped scans
+ * (main image, interpreter) cannot, and must keep patching hand-written asm
+ * that lacks usable unwind info. */
+static int scan_require_fde;
 
 int64_t guest_bias(void) { return img_bias; }
 void arch_image_range(uint64_t *lo, uint64_t *hi) {
@@ -2254,6 +2269,18 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
         fprintf(stderr, "[X18-SCAN] skip-fde %p ins=%08x\n", (void *)p, instr);
       continue;
     }
+    /* Executable segments also hold read-only data (frozen marshal blobs,
+     * digest tables) whose bytes can look like svc. Patching those corrupts
+     * the data. When the module has unwind info, only patch svc words
+     * covered by an FDE, i.e. real functions. TP accesses are exempt: the
+     * dynamic linker's hand-written asm may lack usable FDEs. */
+    if (!shadow && !tp_op && scan_require_fde &&
+        (instr & 0xFFE0001F) == 0xD4000001 && index &&
+        !in_function(seg, size, index, p - (uint8_t *)seg)) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[SCAN] skip-data %p ins=%08x\n", (void *)p, instr);
+      continue;
+    }
 
     int nr = -1;
     if (p != (uint8_t *)seg) {
@@ -2409,7 +2436,9 @@ static void patch_module(void *base, uint64_t vaddr_lo, size_t size, int use_sec
   /* A file-backed executable segment can include ELF metadata and rodata. */
   if (!use_section_ranges || !n_exec_ranges)
     arch_add_exec_range(vaddr_lo, size);
+  scan_require_fde = !use_section_ranges;
   arch_patch_segment(base, size);
+  scan_require_fde = 0;
   n_exec_ranges = saved_nranges;
   memcpy(exec_ranges, saved_ranges, sizeof(exec_ranges));
   img_vmin = ovmin;
