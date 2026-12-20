@@ -2650,6 +2650,7 @@ static int guest_selinux_init_load_policy(int *enforce) {
   return 0;
 }
 static char *guest_selinux_path = (char *)"/etc/selinux";
+static int guest_nl_msg_cat_cntr;
 static char *guest_selinux_policy_root = (char *)"/etc/selinux";
 static char *guest_selinux_binary_policy_path =
     (char *)"/etc/selinux/targeted/policy/policy.33";
@@ -5877,7 +5878,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     if (!guest_fgets(line, sizeof(line), (void *)a)) return 0;
     return (long)guest_sgetspent(line);
   }
-  case EOM_LC_endspent: return 0;
+  case EOM_LC_endspent: case EOM_LC_setspent: return 0;
   case EOM_LC___strxfrm_l:
     return (long)strxfrm((char *)a, (const char *)b, (size_t)c);
   case EOM_LC_fgetpwent: return (long)guest_fgetpwent((void *)a);
@@ -6205,6 +6206,98 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     guest_errno = 2; /* no resolver context on this host */
     return -1;
   case EOM_LC_avc_open: return 0; /* SELinux is permissive/absent */
+  case EOM_LC_avc_has_perm: return 0;
+  case EOM_LC_avc_destroy: return 0;
+  case EOM_LC_getseuserbyname:
+    if (b) *(char **)(uintptr_t)b = NULL;
+    if (c) *(char **)(uintptr_t)c = NULL;
+    return -1;
+  case EOM_LC___gconv_get_modules_db: return 0;
+  case EOM_LC___gconv_get_alias_db: return 0;
+  case EOM_LC_avc_netlink_check_nb: return 0;
+  case EOM_LC_getaliasent: return 0;
+  case EOM_LC_setaliasent: case EOM_LC_endaliasent: return 0;
+  case EOM_LC_getaliasbyname: return 0;
+  case EOM_LC___gconv_create_spec: return 0;
+  case EOM_LC_avc_sid_to_context:
+    if (b) *(char **)(uintptr_t)b = NULL;
+    return -1;
+  case EOM_LC_avc_netlink_release_fd: return 0;
+  case EOM_LC_getrpcbyname:
+    return (long)(uintptr_t)getrpcbyname((const char *)(uintptr_t)a);
+  case EOM_LC_getrpcbynumber:
+    return (long)(uintptr_t)getrpcbynumber((int)a);
+  case EOM_LC_setrpcent: setrpcent((int)a); return 0;
+  case EOM_LC_endrpcent: endrpcent(); return 0;
+  case EOM_LC_getprotoent: return (long)(uintptr_t)getprotoent();
+  case EOM_LC_endnetgrent: endnetgrent(); return 0;
+  case EOM_LC_getnetgrent:
+    return getnetgrent((char **)(uintptr_t)a, (char **)(uintptr_t)b,
+                       (char **)(uintptr_t)c);
+  case EOM_LC___nss_configure_lookup: return 0;
+  case EOM_LC_getsgnam: return 0;
+  case EOM_LC_gethostent: return (long)(uintptr_t)gethostent();
+  case EOM_LC_get_default_context_with_level:
+    if (d) *(void **)(uintptr_t)d = NULL;
+    return -1;
+  case EOM_LC_get_ordered_context_list_with_level:
+    if (d) *(void **)(uintptr_t)d = NULL;
+    return -1;
+  case EOM_LC___gconv_get_cache: return 0;
+  case EOM_LC_mtrace: return 0;
+  case EOM_LC_setusershell: return 0;
+  case EOM_LC_getutent_r: {
+    unsigned char *e = guest_utmp_next();
+    void *ubuf = (void *)(uintptr_t)a;
+    void **ubufp = (void **)(uintptr_t)b;
+    if (!e) {
+      if (ubufp) *ubufp = NULL;
+      guest_errno = 2; /* ENOENT */
+      return -1;
+    }
+    if (ubuf) memcpy(ubuf, e, sizeof(guest_utmp_entry));
+    if (ubufp) *ubufp = ubuf;
+    return 0;
+  }
+  case EOM_LC_argz_create_sep: {
+    const char *s = (const char *)(uintptr_t)a;
+    int sep = (int)b;
+    char **argz = (char **)(uintptr_t)c;
+    size_t *lenp = (size_t *)(uintptr_t)d;
+    if (!s || !argz || !lenp) return 22;
+    size_t len = strlen(s);
+    if (!len) { *argz = NULL; *lenp = 0; return 0; }
+    char *out = eom_stub_malloc(len + 1);
+    if (!out) return 12;
+    for (size_t i = 0; i < len; i++) out[i] = s[i] == sep ? 0 : s[i];
+    out[len] = 0;
+    *argz = out;
+    *lenp = len + 1;
+    return 0;
+  }
+  case EOM_LC___libc_dynarray_resize: {
+    typedef struct { void *array; size_t element_size, allocated, length; } dynarray;
+    dynarray *d = (dynarray *)(uintptr_t)a;
+    size_t n = (size_t)b;
+    if (!d || !d->element_size) return -1;
+    if (n > d->allocated) {
+      void *p = eom_stub_realloc(d->array, n * d->element_size);
+      if (!p) { guest_errno = 12; return -1; }
+      d->array = p;
+      d->allocated = n;
+    }
+    d->length = n;
+    return 0;
+  }
+  case EOM_LC_vwarnx: {
+    char msg[1024];
+    guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
+                        (const char *)(uintptr_t)a,
+                        (guest_aarch64_va_list *)(uintptr_t)b);
+    fprintf(stderr, "%s: %s\n",
+            program_invocation_short_name ? program_invocation_short_name : "?", msg);
+    return 0;
+  }
   case EOM_LC_inet_nsap_ntoa: {
     int ec = (int)a;
     const unsigned char *cp = (const unsigned char *)(uintptr_t)b;
@@ -8901,6 +8994,8 @@ uint64_t eom_libc_resolve(const char *name) {
     return (uintptr_t)&guest_daylight;
   if (!strcmp(name,"tzname") || !strcmp(name,"__tzname"))
     return (uintptr_t)&guest_tzname;
+  if (!strcmp(name,"_nl_msg_cat_cntr"))
+    return (uintptr_t)&guest_nl_msg_cat_cntr;
   if (!strcmp(name,"error_message_count")) return (uintptr_t)&guest_error_message_count;
   if (!strcmp(name,"error_print_progname")) return (uintptr_t)&guest_error_print_progname;
   if (!strcmp(name,"argp_err_exit_status")) return (uintptr_t)&guest_argp_err_exit_status;
