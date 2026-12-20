@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "elfonmac.h"
 #include "video_bridge.h"
+#include "guest_iov.h"
 #include "elf.h"
 #include "linuxfs.h"
 #include "lfs_cursor.h"
@@ -2170,16 +2171,16 @@ static void sfd_close(int fd) {
     sfd_unref(c);
 }
 static long sfd_duplicate(int src, long dst) {
-  if (dst < 0 || dst >= EOM_SFD_MAX || dst == src)
-    return dst;
-  eom_signalfd_t *c = sfd_get(src);
-  if (!c)
-    return dst;
+  if (dst < 0 || dst >= EOM_SFD_MAX || dst == src) return dst;
   pthread_mutex_lock(&g_sfd_table);
-  c->refs++;
-  g_sfd[dst] = c;
-  g_sfd_live++;
+  eom_signalfd_t *c = sfd_get(src), *old = g_sfd[dst];
+  if (c != old) {
+    if (old) g_sfd_live--;
+    if (c) { c->refs++; g_sfd_live++; }
+    g_sfd[dst] = c;
+  }
   pthread_mutex_unlock(&g_sfd_table);
+  if (old && old != c) sfd_unref(old);
   return dst;
 }
 static int sfd_any(void) {
@@ -6652,12 +6653,14 @@ static void timerfd_close(int fd) {
 }
 /* dup: os dois fds apontam para o mesmo kqueue; a tabela acompanha. */
 static long timerfd_duplicate(int src, long dst) {
-  if (src < 0 || src >= EOM_TIMERFD_MAX || !g_timerfd_valid[src] || dst < 0 ||
-      dst >= EOM_TIMERFD_MAX)
-    return dst;
+  if (dst < 0 || dst >= EOM_TIMERFD_MAX || src == dst) return dst;
   pthread_mutex_lock(&g_timerfd_lock);
-  g_timerfds[dst] = g_timerfds[src];
-  g_timerfd_valid[dst] = 1;
+  g_timerfd_valid[dst] = 0;
+  if (src >= 0 && src < EOM_TIMERFD_MAX && g_timerfd_valid[src]) {
+    g_timerfds[dst] = g_timerfds[src];
+    g_timerfds[dst].kq = (int)dst;
+    g_timerfd_valid[dst] = 1;
+  }
   pthread_mutex_unlock(&g_timerfd_lock);
   return dst;
 }
@@ -7020,10 +7023,14 @@ static long inotify_duplicate(int src, long dst) {
   if (dst < 0 || dst >= EOM_INOTIFY_MAX || dst == src)
     return dst;
   pthread_mutex_lock(&g_inotify_lock);
-  eom_inotify_t *c = inotify_get(src);
-  if (c) {
-    c->refs++;
+  eom_inotify_t *c = inotify_get(src), *old = g_inotify[dst];
+  if (old != c) {
+    if (c) c->refs++;
     g_inotify[dst] = c;
+    if (old && --old->refs <= 0) {
+      for (int i = 0; i < old->nw; i++) close(old->w[i].ffd);
+      free(old);
+    }
   }
   pthread_mutex_unlock(&g_inotify_lock);
   return dst;
@@ -7925,18 +7932,13 @@ long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
   return RET(pwrite(fd, buf, count, (off_t)off));
 }
 long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
-  if (fd == eom_session_fd())
-    return fail(9);
-  /* fds especiais entregam um registro por leitura (8/128/... bytes):
-   * reusa o read para nao devolver o dato bruto do pipe interno. */
-  if (iov && iovcnt == 1 &&
-      (sfd_get(fd) || timerfd_entry(fd) || inotify_get(fd) ||
-       (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid)))
-    return hook_read_g(fd, iov[0].iov_base, iov[0].iov_len);
-  if (iovcnt < 0 || iovcnt > 1024)
-    return fail(22);
-  if (iovcnt && !iov)
-    return fail(14);
+  if (fd == eom_session_fd()) return fail(9);
+  int valid = eom_iov_validate(iov, iovcnt, NULL);
+  if (valid < 0) return valid;
+  /* One logical read preserves record and virtual-file semantics. */
+  if (fd >= LFS_FD_BASE || sfd_get(fd) || timerfd_entry(fd) ||
+      inotify_get(fd) || (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid))
+    return eom_iov_read_linear(fd, iov, iovcnt, hook_read_g);
   ssize_t pk = iovcnt > 0 ? peek_take(fd, iov[0].iov_base, iov[0].iov_len) : -2;
   if (pk >= 0) {
     size_t total = (size_t)pk;
@@ -7954,22 +7956,17 @@ long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
 static int g_writev_dbg;
 long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  if (fd == eom_session_fd())
-    return fail(9);
-  if (iovcnt < 0 || iovcnt > 1024)
-    return fail(22);
-  if (iovcnt && !iov)
-    return fail(14);
-  if (eom_is_full_fd(fd))
-    return fail(28); /* ENOSPC: /dev/full */
+  if (fd == eom_session_fd()) return fail(9);
+  int valid = eom_iov_validate(iov, iovcnt, NULL);
+  if (valid < 0) return valid;
+  if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
     size_t n = 0;
     for (int i = 0; i < iovcnt && n < sizeof(tmp); i++) {
       size_t c = iov[i].iov_len;
-      if (n + c > sizeof(tmp))
-        c = sizeof(tmp) - n;
-      memcpy(tmp + n, iov[i].iov_base, c);
+      if (c > sizeof(tmp) - n) c = sizeof(tmp) - n;
+      if (c) memcpy(tmp + n, iov[i].iov_base, c);
       n += c;
     }
     return nl_sendto(fd, tmp, n);
@@ -8038,17 +8035,20 @@ long hook_dup3(int oldfd, int newfd, int flags) {
     return fail(22);
   int was_full = eom_is_full_fd(oldfd);
   int r = dup2(oldfd, newfd);
-  if (r == -1)
-    return RET(r);
+  if (r == -1) return RET(r);
   seal_copy(oldfd, newfd);
-  if (newfd >= 0 && newfd < 1024)
-    g_eom_full_fds[newfd] = was_full ? 1 : 0;
-  if (flags & LINUX_O_CLOEXEC)
-    fcntl(newfd, F_SETFD, FD_CLOEXEC);
-  long d = eventfd_duplicate(oldfd, r);
-  timerfd_duplicate(oldfd, d);
-  inotify_duplicate(oldfd, d);
-  sfd_duplicate(oldfd, d);
+  if (newfd >= 0 && newfd < 1024) g_eom_full_fds[newfd] = was_full ? 1 : 0;
+  if ((flags & LINUX_O_CLOEXEC) && eom_host_fd_flags(newfd, O_CLOEXEC) < 0) {
+    int saved = errno; hook_close_fd(newfd); return fail(to_linux_errno(saved));
+  }
+  if (newfd >= 0 && newfd < MAX_DIRFDS && g_dirs[newfd]) {
+    closedir(g_dirs[newfd]); g_dirs[newfd] = NULL;
+  }
+  peek_close(newfd);
+  long d = eventfd_duplicate(oldfd,r);
+  timerfd_duplicate(oldfd,d);
+  inotify_duplicate(oldfd,d);
+  sfd_duplicate(oldfd,d);
   return d;
 }
 long hook_dup2(int oldfd, int newfd) {
@@ -8058,15 +8058,18 @@ long hook_dup2(int oldfd, int newfd) {
     return fail(9);
   int was_full = eom_is_full_fd(oldfd);
   long r = RET(dup2(oldfd, newfd));
-  if (r >= 0) {
-    seal_copy(oldfd, newfd);
-    if (newfd >= 0 && newfd < 1024)
-      g_eom_full_fds[newfd] = was_full ? 1 : 0;
+  if (r < 0 || oldfd == newfd) return r;
+  seal_copy(oldfd, newfd);
+  if (newfd >= 0 && newfd < MAX_DIRFDS && g_dirs[newfd]) {
+    closedir(g_dirs[newfd]); g_dirs[newfd] = NULL;
   }
-  long d = eventfd_duplicate(oldfd, r);
-  timerfd_duplicate(oldfd, d);
-  inotify_duplicate(oldfd, d);
-  sfd_duplicate(oldfd, d);
+  peek_close(newfd);
+  if (newfd >= 0 && newfd < 1024)
+    g_eom_full_fds[newfd] = was_full ? 1 : 0;
+  long d = eventfd_duplicate(oldfd,r);
+  timerfd_duplicate(oldfd,d);
+  inotify_duplicate(oldfd,d);
+  sfd_duplicate(oldfd,d);
   return d;
 }
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
@@ -10220,9 +10223,8 @@ long impl_getdents64(int fd, void *buf, size_t count) {
     return fail(9); /* EBADF */
   DIR *dir = g_dirs[fd];
   if (!dir) {
-    int dupfd = dup(fd);
-    if (dupfd == -1)
-      return RET(dupfd);
+    int dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd == -1) return RET(dupfd);
     dir = fdopendir(dupfd);
     if (!dir) {
       int e = errno;

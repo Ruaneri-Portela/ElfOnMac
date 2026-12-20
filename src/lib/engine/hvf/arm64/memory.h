@@ -12,13 +12,14 @@
 #define HVF_PAGE_X 1u
 #define HVF_PAGE_W 2u
 #define HVF_PAGE_R 4u
+#define HVF_PAGE_IMAGE 64u
 #define HVF_PAGE_DYNAMIC 128u
 
 struct hvf_memory {
     unsigned char *ram;
     unsigned char flags[HVF_RAM / HVF_PAGE];
     uint64_t heap_base, heap_end, heap_limit;
-    int dirty;
+    int dirty, icache_dirty;
 };
 
 int hvf_access(const struct hvf_memory *m, uint64_t address, uint64_t size,

@@ -3,8 +3,8 @@
  *
  * O binario Linux chama o shim GL (glshim.c), que empacota cada chamada
  * OpenGL num elf_gl_call_t e dispara a syscall ELF_GL_SYSCALL. Aqui as
- * chamadas sao encaminhadas para o OpenGL.framework do macOS (contexto CGL)
- * e o resultado e apresentado na janela X via XPutImage.
+ * calls are handled by the limited software renderer and presented via XPutImage.
+ * This is not a complete GL implementation or a native CGL backend.
  */
 #include "opengl.h"
 #include "elfonmac.h"
@@ -28,7 +28,9 @@
 #include <sys/mman.h>
 
 /* rasterizador de software */
-extern void glsw_init(int, int);
+extern int glsw_init(int, int);
+extern void glsw_matrix(int);
+extern int glsw_alloclists(int);
 extern void glsw_clear(void);
 extern void glsw_viewport(int, int, int, int);
 extern void glsw_identity(void);
@@ -51,7 +53,6 @@ extern uint32_t *glsw_pixels(void);
 extern int glsw_width(void);
 extern int glsw_height(void);
 static int sw_ready;
-static int next_list = 1;
 
 static CGLContextObj gl_ctx;
 /* Set once a CGL context exists in this process: CGL/ObjC state is not
@@ -86,8 +87,6 @@ static int win_w = 640, win_h = 480;
  * owned by the guest's real libX11, whose size must be queried. */
 static int win_owned;
 static GC xgc;
-static GLXContext glx_ctx;
-static XVisualInfo *glx_vi;
 static int ready;
 
 /* Connection opened by the loader before the guest VFS is active. */
@@ -173,6 +172,61 @@ static void readback_and_put(void) {
   }
   free(px);
   free(pixels);
+}
+
+static void set_window(Window window) {
+  if (window != xwindow && xgc && xdisplay) {
+    XFreeGC(xdisplay,xgc);
+    xgc=0;
+  }
+  xwindow=window;
+}
+static unsigned long component(unsigned int value, unsigned long mask) {
+  if(!mask)return 0;
+  unsigned shift=0;
+  while(!(mask&1UL)){mask>>=1;shift++;}
+  return (((unsigned long)value*mask+127)/255)<<shift;
+}
+static int present(void) {
+  if(!xdisplay || !xwindow || !glsw_pixels())return 0;
+  XWindowAttributes attr;
+  if(!XGetWindowAttributes(xdisplay,xwindow,&attr))return 0;
+  int w=glsw_width(), h=glsw_height();
+  if(w>attr.width)w=attr.width;
+  if(h>attr.height)h=attr.height;
+  if(w<=0 || h<=0 || !attr.visual ||
+     (attr.visual->class!=TrueColor && attr.visual->class!=DirectColor))return 0;
+  XImage *img=XCreateImage(xdisplay,attr.visual,(unsigned)attr.depth,
+                          ZPixmap,0,NULL,w,h,32,0);
+  if(!img)return 0;
+  if(img->bytes_per_line<=0 ||
+     (size_t)img->bytes_per_line>SIZE_MAX/(size_t)h) {
+    XDestroyImage(img);return 0;
+  }
+  img->data=calloc((size_t)h,(size_t)img->bytes_per_line);
+  if(!img->data){XDestroyImage(img);return 0;}
+  const uint32_t *pixels=glsw_pixels();
+  for(int y=0;y<h;y++) {
+    const uint32_t *row=pixels+(size_t)y*glsw_width();
+    if(img->bits_per_pixel==32 && img->byte_order==LSBFirst &&
+       img->red_mask==0xff0000 && img->green_mask==0xff00 &&
+       img->blue_mask==0xff) {
+      memcpy(img->data+(size_t)y*img->bytes_per_line,row,(size_t)w*4);
+    } else {
+      for(int x=0;x<w;x++) {
+        uint32_t px=row[x];
+        unsigned long v=component((px>>16)&255,img->red_mask) |
+                        component((px>>8)&255,img->green_mask) |
+                        component(px&255,img->blue_mask);
+        XPutPixel(img,x,y,v);
+      }
+    }
+  }
+  if(!xgc)xgc=XCreateGC(xdisplay,xwindow,0,NULL);
+  if(xgc)XPutImage(xdisplay,xwindow,xgc,img,0,0,0,0,w,h);
+  XDestroyImage(img);
+  XFlush(xdisplay);
+  return xgc!=0;
 }
 
 static int hw_enabled(void) { return getenv("EOM_GL_HARDWARE") != NULL; }
@@ -1766,6 +1820,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
 static _Thread_local uint64_t glx_current[3];
 
 int64_t elf_gl_dispatch(elf_gl_call_t *c) {
+  if (!c) return 0;
   if (c->op == GL_OP_GLX_CURRENT)
     return (uint64_t)c->i[0] < 3 ? (int64_t)glx_current[c->i[0]] : 0;
   if (c->op == GL_OP_GLX_BIND) {
@@ -1795,129 +1850,60 @@ int64_t elf_gl_dispatch(elf_gl_call_t *c) {
   double *d = c->d;
   int64_t *i = c->i;
   switch (c->op) {
-  case GL_OP_CLEAR:
-    if (!sw_ready) {
-      glsw_init(640, 480);
-      sw_ready = 1;
+    case GL_OP_CLEAR: if(!sw_ready)sw_ready=glsw_init(640,480); glsw_clear(); break;
+    case GL_OP_VIEWPORT: {
+      if(d[2]>=1 && d[2]<=8192 && d[3]>=1 && d[3]<=8192 &&
+         glsw_init((int)d[2],(int)d[3]))sw_ready=1;
+      break;
     }
-    glsw_clear();
-    break;
-  case GL_OP_VIEWPORT: {
-    int vw = (int)d[2], vh = (int)d[3];
-    if (vw > 0 && vh > 0) {
-      glsw_init(vw, vh);
-      sw_ready = 1;
+    case GL_OP_MATRIXMODE: glsw_matrix((int)i[0]); break;
+    case GL_OP_LOADIDENTITY: glsw_identity(); break;
+    case GL_OP_PUSHMATRIX: glsw_push(); break;
+    case GL_OP_POPMATRIX: glsw_pop(); break;
+    case GL_OP_ROTATEF: {
+      int ax = (d[1] >= d[2] && d[1] >= d[3]) ? 0 :
+               (d[2] >= d[3]) ? 1 : 2;
+      glsw_rotate(ax,d[0]); break;
     }
-    break;
-  }
-  case GL_OP_MATRIXMODE:
-    break;
-  case GL_OP_LOADIDENTITY:
-    glsw_identity();
-    break;
-  case GL_OP_PUSHMATRIX:
-    glsw_push();
-    break;
-  case GL_OP_POPMATRIX:
-    glsw_pop();
-    break;
-  case GL_OP_ROTATEF: {
-    int ax = (d[1] >= d[2] && d[1] >= d[3]) ? 0 : (d[2] >= d[3]) ? 1 : 2;
-    glsw_rotate(ax, d[0]);
-    break;
-  }
-  case GL_OP_TRANSLATEF:
-  case GL_OP_TRANSLATED:
-    glsw_translate(d[0], d[1], d[2]);
-    break;
-  case GL_OP_FRUSTUM:
-    glsw_frustum(d[0], d[1], d[2], d[3], d[4], d[5]);
-    break;
-  case GL_OP_BEGIN:
-    glsw_begin((int)i[0]);
-    break;
-  case GL_OP_END:
-    glsw_end();
-    break;
-  case GL_OP_VERTEX3F:
-    glsw_vertex(d[0], d[1], d[2]);
-    break;
-  case GL_OP_NORMAL3F:
-    break;
-  case GL_OP_COLOR3F:
-    glsw_color(d[0], d[1], d[2]);
-    break;
-  case GL_OP_SHADMODEL:
-    break;
-  case GL_OP_GENLISTS:
-    glsw_genlist(next_list);
-    return next_list++;
-  case GL_OP_NEWLIST:
-    glsw_genlist((int)i[0]);
-    break;
-  case GL_OP_ENDLIST:
-    glsw_endlist();
-    break;
-  case GL_OP_CALLLIST: {
-    int id = (int)i[0];
-    if (id == 1)
-      glsw_force(1, 0.85, 0.15, 0.10);
-    else if (id == 2)
-      glsw_force(1, 0.15, 0.85, 0.25);
-    else if (id == 3)
-      glsw_force(1, 0.20, 0.30, 1.00);
-    else
-      glsw_force(0, 0, 0, 0);
-    glsw_calllist(id);
-    break;
-  }
-  case GL_OP_DELETELISTS:
-    glsw_deletelist((int)i[0]);
-    break;
-  case GL_OP_ENABLE:
-  case GL_OP_DISABLE:
-    break;
-  case GL_OP_LIGHTFV:
-    break;
-  case GL_OP_MATERIALFV: {
-    uint32_t rgb = (uint32_t)i[0];
-    glsw_material3((double)((rgb >> 16) & 255), (double)((rgb >> 8) & 255), (double)(rgb & 255));
-    break;
-  }
-  case GL_OP_GETSTRING:
-    return 0;
-  case GL_OP_DRAWBUFFER:
-  case GL_OP_FLUSH:
-    break;
-  case GL_OP_GETINTEGERV:
-    if (i[1])
-      *(int *)(uintptr_t)i[1] = 0;
-    break;
-  case GL_OP_MAKECURRENT:
-    xwindow = (Window)(uintptr_t)i[0];
-    return 1;
-  case GL_OP_SWAPBUFFERS: {
-    if (!sw_ready) {
-      glsw_init(640, 480);
-      sw_ready = 1;
+    case GL_OP_TRANSLATEF: case GL_OP_TRANSLATED:
+      glsw_translate(d[0],d[1],d[2]); break;
+    case GL_OP_FRUSTUM: glsw_frustum(d[0],d[1],d[2],d[3],d[4],d[5]); break;
+    case GL_OP_BEGIN: glsw_begin((int)i[0]); break;
+    case GL_OP_END: glsw_end(); break;
+    case GL_OP_VERTEX3F: glsw_vertex(d[0],d[1],d[2]); break;
+    case GL_OP_NORMAL3F: break;
+    case GL_OP_COLOR3F: glsw_color(d[0],d[1],d[2]); break;
+    case GL_OP_SHADMODEL: break;
+    case GL_OP_GENLISTS:
+      if(i[0]<=0 || i[0]>=64)return 0;
+      return glsw_alloclists((int)i[0]);
+    case GL_OP_NEWLIST: glsw_genlist((int)i[0]); break;
+    case GL_OP_ENDLIST: glsw_endlist(); break;
+    case GL_OP_CALLLIST: glsw_calllist((int)i[0]); break;
+    case GL_OP_DELETELISTS:
+      if(i[0]>0 && i[0]<64 && i[1]>0)
+        for(int k=(int)i[0];k<64 && k-i[0]<i[1];k++)glsw_deletelist(k);
+      break;
+    case GL_OP_ENABLE: case GL_OP_DISABLE: break;
+    case GL_OP_LIGHTFV: break;
+    case GL_OP_MATERIALFV: {
+      uint32_t rgb=(uint32_t)i[0];
+      glsw_material3(((rgb>>16)&255)/255.0,((rgb>>8)&255)/255.0,
+                     (rgb&255)/255.0);
+      break;
     }
-    if (xdisplay && xwindow && sw_ready) {
-      int ww = glsw_width(), hh = glsw_height();
-      if (!xgc)
-        xgc = XCreateGC(xdisplay, xwindow, 0, NULL);
-      XImage *im = XCreateImage(xdisplay, DefaultVisual(xdisplay, 0), 24, ZPixmap, 0,
-                                (char *)glsw_pixels(), ww, hh, 32, ww * 4);
-      if (im) {
-        XPutImage(xdisplay, xwindow, xgc, im, 0, 0, 0, 0, ww, hh);
-        im->data = NULL;
-        XDestroyImage(im);
-      }
-      XFlush(xdisplay);
-    }
-    return 1;
-  }
-  default:
-    break;
+    case GL_OP_GETSTRING: return 0;
+    case GL_OP_DRAWBUFFER: case GL_OP_FLUSH: break;
+    case GL_OP_GETINTEGERV: if(i[1]) *(int *)(uintptr_t)i[1]=0; break;
+    case GL_OP_MAKECURRENT:
+      if(!i[0]) { set_window(0); return 1; }
+      if(!xdisplay)return 0;
+      if(!sw_ready)sw_ready=glsw_init(640,480);
+      if(!sw_ready)return 0;
+      set_window((Window)(uintptr_t)i[0]);
+      return 1;
+    case GL_OP_SWAPBUFFERS: return present();
+    default: break;
   }
   return 0;
 }
@@ -1932,8 +1918,8 @@ int64_t elf_x11_call(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     return 0;
   switch (op) {
   case 1: /* cria janela: x,y,w,h */
-    xwindow = XCreateSimpleWindow(xdisplay, DefaultRootWindow(xdisplay), (int)a0, (int)a1,
-                                  (unsigned int)a2, (unsigned int)a3, 2, 0, 0);
+    set_window(XCreateSimpleWindow(xdisplay, DefaultRootWindow(xdisplay), (int)a0, (int)a1,
+                                  (unsigned int)a2, (unsigned int)a3, 2, 0, 0));
     win_w = (int)a2;
     win_h = (int)a3;
     win_owned = 1;
@@ -1955,7 +1941,9 @@ int64_t elf_x11_call(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     }
     return 0;
   case 5:
-    XDestroyWindow(xdisplay, xwindow);
+    if (xwindow)
+      XDestroyWindow(xdisplay, xwindow);
+    set_window(0);
     return 1;
   case 6: {
     uint64_t window = a0;

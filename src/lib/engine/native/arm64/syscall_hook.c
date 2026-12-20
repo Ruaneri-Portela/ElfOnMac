@@ -533,8 +533,9 @@ static void *build_defined_trampoline(void *handler, void *return_addr, void *st
       .patch_handler = (uintptr_t)handler,
       .patch_retaddr = (uintptr_t)return_addr,
       .patch_retaddr_arg = (uintptr_t)return_addr,
-      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
+      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top_from_guest,
       .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
+      .patch_x18_enter = (uintptr_t)eom_x18_guest_enter,
       .patch_offset_retaddr_arg =
           trampoline_defined_syscall_patch_retaddr_arg - trampoline_defined_syscall,
       .patch_offset_jit_top_fn =
@@ -543,6 +544,8 @@ static void *build_defined_trampoline(void *handler, void *return_addr, void *st
           trampoline_defined_syscall_patch_fallback_fn - trampoline_defined_syscall,
       .patch_offset_handler =
           trampoline_defined_syscall_patch_point_handler - trampoline_defined_syscall,
+      .patch_offset_x18_enter =
+          trampoline_defined_syscall_patch_x18_enter - trampoline_defined_syscall,
       .patch_offset_retaddr =
           trampoline_defined_syscall_patch_point_retaddr - trampoline_defined_syscall,
   };

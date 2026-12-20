@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 #if __has_include(<os/arch/arm64.h>)
 #include <os/arch/arm64.h>
@@ -43,13 +44,23 @@ static void x18_set(int enable) {
 #endif
 }
 
+/* Diagnostic switches (cached on first use, never in a signal context). */
+static int x18_env_off(const char *name) {
+  const char *v = getenv(name);
+  return v && *v == '1';
+}
+
 void eom_x18_guest_enter(void) {
+  if (x18_env_off("EOM_NO_X18_ENTER"))
+    return;
   x18_depth++;
   if (x18_depth == 1 && !x18_enabled())
     x18_set(1);
 }
 
 void eom_x18_guest_leave(void) {
+  if (x18_env_off("EOM_NO_X18_LEAVE"))
+    return;
   if (!x18_depth)
     return;
   if (--x18_depth == 0 && x18_enabled())

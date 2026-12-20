@@ -1,6 +1,7 @@
 /* Experimental hardware-trap runner for bounded, static ARM64 ELF files.
  * No guest instruction rewriting. Not yet a general Linux ABI backend. */
 #include "runtime.h"
+#include "trap.h"
 #include "memory.h"
 #include "image.h"
 #include "descriptors.h"
@@ -64,7 +65,17 @@ static int64_t signal_action(struct guest *g, int sig, uint64_t act_ptr,
 static int load_elf(struct guest *g, const char *path)
 {
     struct hvf_image image;
-    if (hvf_image_load(&g->memory, path, &image)) {
+    int loaded;
+    if (g->root >= 0) {
+        long fd = hook_openat(-100, path, 0x80000 | 0x800, 0);
+        if (fd < 0) {
+            fprintf(stderr, "hvf: cannot open guest ELF %s\n", path);
+            return -1;
+        }
+        loaded = hvf_image_load_fd(&g->memory, (int)fd, &image);
+        hook_close_fd((int)fd);
+    } else loaded = hvf_image_load(&g->memory, path, &image);
+    if (loaded) {
         fprintf(stderr, "hvf: unsupported or malformed static ARM64 ELF\n");
         return -1;
     }
@@ -103,22 +114,10 @@ static int build_stack(struct guest *g, int argc, const char **argv)
                       5, g->phnum, 7, g->interp_base, 17, 100};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
-    uintptr_t sp;
-    extern char **environ;
-    size_t envc = 0;
-    while (environ && environ[envc]) envc++;
-    if (eom_stack_build(g->memory.ram + STACK_BASE, STACK_SIZE, argc, argv,
-                        (const char *const *)environ, envc, aux,
-                        sizeof(aux) / sizeof(aux[0]) / 2,
-                        random, argv[0], &sp)) return -1;
-    /* The common builder emits host pointers; the guest uses identity GVA/IPA. */
-    uint64_t *v = (uint64_t *)sp;
-    uintptr_t bias = (uintptr_t)g->memory.ram;
-    for (int i = 0; i < argc; i++) v[1+i] -= bias;
-    for (size_t i = 0; i < envc; i++) v[(size_t)argc + 2 + i] -= bias;
-    for (size_t i = (size_t)argc + envc + 3; v[i]; i += 2)
-        if (v[i] == 25 || v[i] == 31) v[i+1] -= bias;
-    g->sp = sp - bias;
+    if (eom_stack_build_at(g->memory.ram + STACK_BASE, STACK_SIZE,
+                           STACK_BASE, argc, argv, NULL, 0, aux,
+                           sizeof(aux) / sizeof(aux[0]) / 2,
+                           random, argv[0], &g->sp)) return -1;
     for (uint64_t p = STACK_BASE / PAGE; p < RAM / PAGE; p++)
         g->memory.flags[p] = PF_R | PF_W;
     return 0;
@@ -161,6 +160,14 @@ static void setup_tables(struct guest *g)
     vec[0x410 / 4] = 0xd5033b9f; /* dsb ish */
     vec[0x414 / 4] = 0xd5033fdf; /* isb */
     vec[0x418 / 4] = 0xd69f03e0; /* eret */
+    /* Executable mappings also need guest instruction cache maintenance. */
+    vec[0x420 / 4] = 0xd5033a9f; /* dsb ishst */
+    vec[0x424 / 4] = 0xd508831f; /* tlbi vmalle1is */
+    vec[0x428 / 4] = 0xd5033b9f; /* dsb ish */
+    vec[0x42c / 4] = 0xd508751f; /* ic iallu */
+    vec[0x430 / 4] = 0xd5033b9f; /* dsb ish */
+    vec[0x434 / 4] = 0xd5033fdf; /* isb */
+    vec[0x438 / 4] = 0xd69f03e0; /* eret */
     uint32_t *boot = (uint32_t *)(g->memory.ram + BOOT);
     boot[0] = 0xd4000082; /* hvc #4: enable stage-1 translation */
     boot[1] = 0xd5033fdf; /* isb */
@@ -1446,19 +1453,22 @@ static int hvf_run_loop(struct guest *g, hv_vcpu_t vcpu,
             return 1;
         }
         unsigned hvc = (unsigned)(syndrome & 0xffff);
-        if (!booted && hvc == 4 && (pc == BOOT || pc == BOOT+4)) {
+        if (!booted && hvc == 4 && hvf_trap_at(pc, BOOT)) {
             SYS(SCTLR_EL1, SCTLR_RES1 | 1 | (1ULL << 2) | (1ULL << 12));
             REG(PC, BOOT + 4);
             booted = 1;
             continue;
         }
-        uint64_t esr, nr, a0, a1, a2, a3, a4, a5;
+        uint64_t esr, spsr, elr, nr, a0, a1, a2, a3, a4, a5;
         CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ESR_EL1, &esr));
-        if (!booted || hvc != 5 || (pc != SYNC && pc != SYNC+4) ||
-            (esr >> 26 & 63) != 0x15 || (esr & 0xffff)) {
-            fprintf(stderr, "hvf: unsupported guest exception ESR=0x%llx HVC=%u\n",
-                    (unsigned long long)esr, hvc);
-            return 1;
+        CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &spsr));
+        CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr));
+        if (!booted || !hvf_trap_is_syscall(syndrome, pc, SYNC, esr, spsr, elr) ||
+            !hvf_access(&g->memory, elr - 4, 4, HVF_PAGE_X)) {
+            fprintf(stderr, "hvf: unsupported guest exception ESR=0x%llx HVC=%u SPSR=0x%llx ELR=0x%llx\n",
+                    (unsigned long long)esr, hvc, (unsigned long long)spsr,
+                    (unsigned long long)elr);
+            break;
         }
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X8, &nr));
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X0, &a0));
@@ -1588,8 +1598,8 @@ static int hvf_run_loop(struct guest *g, hv_vcpu_t vcpu,
         default: result = dispatch_guest(g, nr, a0, a1, a2, a3, a4, a5); break;
         }
         REG(X0, (uint64_t)result);
-        REG(PC, SYNC + (g->memory.dirty ? 8 : 4));
-        g->memory.dirty = 0; /* ERET resumes after the original SVC. */
+        REG(PC, SYNC + (g->memory.icache_dirty ? 0x20 : g->memory.dirty ? 8 : 4));
+        g->memory.dirty = g->memory.icache_dirty = 0; /* ERET resumes after the original SVC. */
         if (g->exec_requested)
             return 1;
     }
@@ -1708,7 +1718,7 @@ int eom_hvf_run(int argc, const char **argv)
     }
     g->memory.ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g->memory.ram == MAP_FAILED) { perror("mmap"); if (session) eom_root_session_close(); if (g->root >= 0) close(g->root); hvf_fd_destroy(&g->descriptors); free(g); return 1; }
-    int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0;
+    int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0, cwd = -1;
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *info = NULL;
     if (getenv("ELFONMAC_DEBUG"))
@@ -1752,9 +1762,12 @@ int eom_hvf_run(int argc, const char **argv)
             goto cleanup;
     }
     /* Mesmo CWD do nativo: o convidado enxerga "/" como a raiz do chroot. */
-    if (root && *root && chdir(root)) {
-        perror("hvf: chdir root");
-        goto cleanup;
+    if (root && *root) {
+        cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (cwd < 0 || chdir(root)) {
+            perror("hvf: chdir root");
+            goto cleanup;
+        }
     }
     setup_tables(g);
     CHECK(hv_vm_create(NULL)); vm = 1;
@@ -1807,6 +1820,7 @@ cleanup:
     if (mapped) hv_vm_unmap(0, RAM);
     if (vm) hv_vm_destroy();
     munmap(g->memory.ram, RAM);
+    if (cwd >= 0) { (void)fchdir(cwd); close(cwd); }
     if (session) eom_root_session_close();
     if (g->root >= 0) close(g->root);
     /* Num exec pendente os fds da tabela sao herdados pela nova imagem

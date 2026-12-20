@@ -29,6 +29,7 @@
 .global _trampoline_defined_syscall_patch_jit_top_fn
 .global _trampoline_defined_syscall_patch_fallback_fn
 .global _trampoline_defined_syscall_patch_retaddr_arg
+.global _trampoline_defined_syscall_patch_x18_enter
 .global _trampoline_defined_syscall_patch_exit_tp
 .global _trampoline_defined_syscall_patch_point_handler
 .global _trampoline_defined_syscall_patch_point_retaddr
@@ -561,6 +562,16 @@ _trampoline_defined_syscall_patch_point_handler:
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
     blr     x16
+_trampoline_defined_syscall_patch_x18_enter:
+    /* Back to guest code: re-enable the custom x18 ABI. x0 holds the
+     * syscall result, so keep it in a free frame slot across the call. */
+    str     x0, [sp, #560]
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16                         // eom_x18_guest_enter()
+    ldr     x0, [sp, #560]
 _trampoline_defined_syscall_patch_exit_tp:
     ldr     x16, [sp, #1248]             // slice top
     ldr     x9, [sp, #1240]              // frame top
@@ -697,7 +708,32 @@ _run_linux_entry:
     // estaticos; o ld.so preenche o proprio valor no seu _start). Nunca
     // passe o endereco de entrada aqui: o convidado o registaria no atexit
     // e reentraria em _start no exit.
+    /* Enter the custom x18 ABI, preserving every register the guest entry
+     * may observe (the C call clobbers x0-x18 and x30). x18 is restored
+     * after enabling, as the ABI contract requires. */
+    sub sp, sp, #160
+    stp x0, x1, [sp]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x30, [sp, #144]
     bl _eom_x18_guest_enter
+    ldp x0, x1, [sp]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x30, [sp, #144]
+    add sp, sp, #160
     mov x0, #0
     br x25
 

@@ -24,5 +24,25 @@ int main(void){
   assert(eom_stack_build(mem,64,300,av,env,2,aux,3,rnd,"x",&sp)==-1&&errno==E2BIG);
   assert(eom_stack_build(mem,sizeof(mem),0,NULL,NULL,0,aux,3,rnd,"x",&sp)==0);
   v=(uint64_t *)sp;assert(v[0]==0&&v[1]==0&&v[2]==0);
+  uint64_t guest_sp;
+  const uint64_t guest_base=0x200000;
+  assert(!eom_stack_build_at(mem,sizeof(mem),guest_base,300,av,env,2,aux,3,rnd,
+                             "/bin/test",&guest_sp));
+  assert(!(guest_sp&15)&&guest_sp>=guest_base&&guest_sp<guest_base+sizeof(mem));
+  v=(uint64_t *)(mem+(guest_sp-guest_base));
+  assert(*v++==300);
+  for(int i=0;i<300;i++){assert(*v>=guest_base&&*v<guest_base+sizeof(mem));
+    assert(!strcmp((char *)(mem+(*v++-guest_base)),"arg"));}
+  assert(!*v++);
+  assert(!strcmp((char *)(mem+(*v++-guest_base)),env[0]));
+  assert(!strcmp((char *)(mem+(*v++-guest_base)),env[1]));assert(!*v++);
+  for(int i=0;i<6;i++)assert(*v++==aux[i]);
+  assert(*v++==25&&!memcmp(mem+(*v++-guest_base),rnd,16));
+  assert(*v++==31&&!strcmp((char *)(mem+(*v++-guest_base)),"/bin/test"));
+  assert(!v[0]&&!v[1]);
+  assert(eom_stack_build_at(mem,sizeof(mem),UINT64_MAX-15,0,NULL,NULL,0,
+                            aux,3,rnd,"x",&guest_sp)==-1&&errno==EINVAL);
+  assert(eom_stack_build_at(mem,sizeof(mem),guest_base+8,0,NULL,NULL,0,
+                            aux,3,rnd,"x",&guest_sp)==-1&&errno==EINVAL);
   puts("guest ELF64 stack layout passed");
 }

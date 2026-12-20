@@ -36,6 +36,9 @@ with tempfile.TemporaryDirectory() as tmp:
     guest.write_bytes(elf(code, pie=True))
     p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
     assert p.returncode == 42 and not p.stderr, (p.returncode, p.stdout, p.stderr)
+    # A rooted main executable must be resolved by the shared guest VFS.
+    p = subprocess.run([exe, "--backend=hvf", "--root", tmp, "/guest.elf"], capture_output=True, timeout=15)
+    assert p.returncode == 42 and not p.stderr, (p.returncode, p.stdout, p.stderr)
     guest.write_bytes(b"\x7fELF")
     p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)
     assert p.returncode == 1 and b"malformed" in p.stderr, p

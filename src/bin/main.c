@@ -12,7 +12,7 @@ static int takes_value(const char *a)
     return !strcmp(a, "--root") || !strcmp(a, "--chroot") ||
            !strcmp(a, "--bind") || !strcmp(a, "--net") ||
            !strcmp(a, "--tmp") || !strcmp(a, "--tmp_path") ||
-           !strcmp(a, "--block");
+           !strcmp(a, "--block") || !strcmp(a, "--chroot-hard");
 }
 
 #ifdef EOM_ENABLE_HVF
@@ -83,6 +83,10 @@ int main(int argc, const char **argv)
                 free(filt); return 2;
             }
             if (root && hvf_set_root(root) < 0) { free(filt); return 1; }
+        }
+        if (!g_chroot_dir || !*g_chroot_dir) {
+            const char *root = getenv("EOM_HVF_ROOT");
+            if (root && *root && hvf_set_root(root) < 0) { free(filt); return 1; }
         }
         int rc = guest_start < 0 ? eom_hvf_run(0, NULL) :
                  (eom_set_process_title(n, filt, filt[guest_start]),

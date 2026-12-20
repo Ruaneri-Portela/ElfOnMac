@@ -5,7 +5,7 @@ struct ts { s64 sec, nsec; };
 struct pfd { int fd; short events, revents; };
 #if defined(__aarch64__)
 enum { N_EXIT=93, N_WRITE=64, N_CLOSE=57, N_PIPE=59, N_FCNTL=25,
-       N_SFD=74, N_PSELECT=72, N_PPOLL=73, N_EPOLL=20, N_EPWAIT=22 };
+       N_READ=63, N_DUP3=24, N_SFD=74, N_PSELECT=72, N_PPOLL=73, N_EPOLL=20, N_EPWAIT=22 };
 static inline s64 call(s64 n,s64 a,s64 b,s64 c,s64 d,s64 e,s64 f) {
   register s64 x8 asm("x8")=n, x0 asm("x0")=a, x1 asm("x1")=b;
   register s64 x2 asm("x2")=c, x3 asm("x3")=d, x4 asm("x4")=e, x5 asm("x5")=f;
@@ -15,7 +15,7 @@ static inline s64 call(s64 n,s64 a,s64 b,s64 c,s64 d,s64 e,s64 f) {
 asm(".text\n.globl _start\n_start:\n bl guest_main\n mov x8,#93\n svc #0\n brk #0\n");
 #elif defined(__x86_64__)
 enum { N_EXIT=60, N_WRITE=1, N_CLOSE=3, N_PIPE=293, N_FCNTL=72,
-       N_SFD=289, N_PSELECT=270, N_PPOLL=271, N_EPOLL=291, N_EPWAIT=281 };
+       N_READ=0, N_DUP3=292, N_SFD=289, N_PSELECT=270, N_PPOLL=271, N_EPOLL=291, N_EPWAIT=281 };
 static inline s64 call(s64 n,s64 a,s64 b,s64 c,s64 d,s64 e,s64 f) {
   register s64 r10 asm("r10")=d, r8 asm("r8")=e, r9 asm("r9")=f;
   asm volatile("syscall" : "+a"(n) : "D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9) : "rcx","r11","memory");
@@ -58,6 +58,10 @@ int guest_main(void) {
   CHECK(C(N_EPWAIT,ep,P(events),1,2,0,0)==0,25);
   CHECK(C(N_EPWAIT,ep,P(events),1,0,P(&sig),4)==-22,26);
   CHECK(C(N_CLOSE,ep,0,0,0,0,0)==0,27);
+  /* Replacing a signalfd with a pipe must discard the old metadata. */
+  CHECK(C(N_DUP3,pipes[0],sfd,0,0,0,0)==sfd,32);
+  char ch=0;
+  CHECK(C(N_READ,sfd,P(&ch),1,0,0,0)==1 && ch=='x',33);
   CHECK(C(N_CLOSE,pipes[0],0,0,0,0,0)==0,28);
   CHECK(C(N_CLOSE,pipes[1],0,0,0,0,0)==0,29);
   CHECK(C(N_CLOSE,sfd,0,0,0,0,0)==0,30);

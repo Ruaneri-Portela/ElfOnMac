@@ -5002,6 +5002,26 @@ typedef struct {
   uint64_t dlpi_adds, dlpi_subs, dlpi_tls_modid;
   void *dlpi_tls_data;
 } guest_phdr_info;
+/* Read-only dump of what the unwinder receives (GLPROCDBG). */
+static void phdr_dump(const char *name, uint64_t addr, const void *phdr, unsigned num) {
+  if (!getenv("GLPROCDBG") || !phdr)
+    return;
+  fprintf(stderr, "[PHDR] %s addr=%#llx n=%u\n", name ? name : "?", (unsigned long long)addr, num);
+  for (unsigned i = 0; i < num; i++) {
+    const unsigned char *e = (const unsigned char *)phdr + (size_t)i * 56;
+    uint32_t type = 0;
+    uint64_t vaddr = 0, memsz = 0;
+    memcpy(&type, e, 4);
+    memcpy(&vaddr, e + 16, 8);
+    memcpy(&memsz, e + 40, 8);
+    if (type != 1 || !memsz)
+      continue;
+    fprintf(stderr, "[PHDR]   [%#llx,%#llx)\n",
+            (unsigned long long)(addr + vaddr),
+            (unsigned long long)(addr + vaddr + memsz));
+  }
+}
+
 /* The C++ unwinder walks loaded objects through this to find FDEs. */
 static int guest_dl_iterate_phdr(int (*cb)(guest_phdr_info *, size_t, void *),
                                 void *data) {
@@ -5020,6 +5040,7 @@ static int guest_dl_iterate_phdr(int (*cb)(guest_phdr_info *, size_t, void *),
     info.dlpi_name = "";
     info.dlpi_phdr = ph;
     info.dlpi_phnum = (uint16_t)num;
+    phdr_dump("(main)", addr, ph, num);
     int rc = cb(&info, sizeof info, data);
     if (rc) return rc;
   }
@@ -5037,6 +5058,7 @@ static int guest_dl_iterate_phdr(int (*cb)(guest_phdr_info *, size_t, void *),
     info.dlpi_name = name;
     info.dlpi_phdr = p2;
     info.dlpi_phnum = (uint16_t)n2;
+    phdr_dump(name, a2, p2, n2);
     if (getenv("GLPROCDBG"))
       fprintf(stderr, "[DLITER] %d/%d %s addr=%#lx phnum=%u\n", i, objects,
               name ? name : "?", (unsigned long)a2, n2);
@@ -6140,7 +6162,11 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
       fprintf(stderr,"[DISP-RET] getenv(%s) -> %#lx\n",key?key:"?",(unsigned long)ret);
     return ret;
   }
-  case EOM_LC___errno_location: return (long)&guest_errno;
+  case EOM_LC___errno_location:
+    if (getenv("GLPROCDBG"))
+      fprintf(stderr, "[ERRNO] pid=%d &guest_errno=%p\n", getpid(),
+              (void *)&guest_errno);
+    return (long)&guest_errno;
   case EOM_LC_getpid: return getpid();
   case EOM_LC_getuid: return hook_getuid();
   case EOM_LC_getgid: return hook_getgid();

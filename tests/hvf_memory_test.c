@@ -12,7 +12,8 @@ int main(void)
     assert(m);
     m->ram = calloc(1, HVF_RAM);
     assert(m->ram);
-    m->flags[0x400000 / HVF_PAGE] = HVF_PAGE_R | HVF_PAGE_X;
+    m->flags[0x400000 / HVF_PAGE] = HVF_PAGE_IMAGE | HVF_PAGE_R | HVF_PAGE_X;
+    m->flags[0x3ff000 / HVF_PAGE] = HVF_PAGE_IMAGE | HVF_PAGE_R | HVF_PAGE_W;
     hvf_memory_init(m, 0x401000);
     assert(!hvf_access(m, 0x8000, 1, HVF_PAGE_R));
     assert(!hvf_access(m, UINT64_MAX, 16, HVF_PAGE_R));
@@ -43,7 +44,10 @@ int main(void)
     assert(!hvf_access(m, a, 1, HVF_PAGE_W));
     assert(hvf_mprotect(m, a, 12288, 3) < 0);
     assert(!hvf_access(m, a, 1, HVF_PAGE_W));
+    assert(hvf_mprotect(m, 0x3ff000, 4096, 1) == 0);
+    assert(hvf_mprotect(m, 0x3ff000, 4096, 3) == -13);
     assert(hvf_munmap(m, 0x400000, 4096) == -22);
+    assert(hvf_mmap(m, 0x400000, 4096, 3, 0x32, -1, 0) == -22);
     assert(hvf_munmap(m, a, 8192) == 0);
     assert(!hvf_access(m, a, 1, HVF_PAGE_R));
     assert(hvf_mmap(m, a, 8192, 3, 0x22, -1, 0) == a);
@@ -59,13 +63,19 @@ int main(void)
     m->ram[f] = 'z';
     char c;
     assert(lseek(fd, 0, SEEK_SET) == 0 && read(fd, &c, 1) == 1 && c == 'a');
-    /* Alem do EOF e PROT_EXEC em arquivo sao permitidos (ld.so); W+X nao. */
+    /* Paginas alem do EOF sao zeradas (ld.so mapeia .bss junto); W+X nao. */
     int64_t past = hvf_mmap_file(m, 0, 8192, 1, 2, fd, 0);
     assert(past > 0 && m->ram[past + 4096] == 0);
     assert(hvf_munmap(m, past, 8192) == 0);
-    int64_t rx = hvf_mmap_file(m, 0, 4096, 5, 2, fd, 0);
-    assert(rx > 0 && hvf_munmap(m, rx, 4096) == 0);
-    assert(hvf_mmap_file(m, 0, 4096, 7, 2, fd, 0) == -22);
+    assert(hvf_mmap_file(m, f, 4096, 5, 0x100002, fd, 0) == -17);
+    assert(m->ram[f] == 'z');
+    assert(hvf_mmap_file(m, f, 4096, 5, 0x12, fd, 0) == f);
+    assert(m->ram[f] == 'a' && m->icache_dirty);
+    assert(hvf_access(m, f, 1, HVF_PAGE_X));
+    assert(!hvf_access(m, f, 1, HVF_PAGE_W));
+    assert(hvf_mprotect(m, f, 4096, 7) == -22);
+    assert(hvf_mmap_file(m, f, 8192, 7, 0x12, fd, 0) == -22);
+    assert(hvf_access(m, f, 1, HVF_PAGE_X));
     assert(hvf_munmap(m, f, 4096) == 0);
     close(fd);
     hvf_memory_init(m, HVF_STACK_BASE);

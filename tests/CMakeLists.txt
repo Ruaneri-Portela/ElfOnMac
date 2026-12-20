@@ -98,3 +98,13 @@ eom_regression(hvf_descriptors hvf_descriptors_test.c ${EOM_ROOT}/src/lib/engine
 
 eom_regression(hvf_image hvf_image_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/image.c)
 
+
+eom_regression(guest_iov guest_iov_test.c ${EOM_ROOT}/src/lib/syscall/vectored_io.c)
+
+eom_regression(hvf_trap hvf_trap_test.c)
+
+# The legacy software GL renderer is portable and does not require X11.
+eom_regression(gl_software gl_software_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
+if(NOT APPLE)
+  target_link_libraries(gl_software_test PRIVATE m)
+endif()
