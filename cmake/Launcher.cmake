@@ -7,6 +7,7 @@ set(COMMON_SOURCES
   src/lib/proc/threading.c
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
+  src/lib/bind/audio/openal_bridge.c
   src/lib/core/elf/dynamic_loader.c
   src/lib/core/elf/relocation.c
   src/lib/bind/graphics/software_renderer.c

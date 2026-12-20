@@ -97,3 +97,7 @@ A ausência do interpretador Linux ou da libc pode acionar o fallback de libc in
 ## Licença
 
 [MIT](LICENSE).
+
+### Ponte OpenAL nativa (experimental)
+
+O linker ELF interno suporta `libopenal.so` e `libopenal.so.1` (inclusive `dlopen`/`dlsym` do fallback de libc). Instale OpenAL Soft com `brew install openal-soft`; o framework descontinuado da Apple é o fallback. Selecione `EOM_OPENAL_BACKEND=auto|soft|apple|off` ou defina `EOM_OPENAL_LIBRARY=/caminho/host/biblioteca.dylib`. Para convidados compatíveis com runtime Linux completo, use `ELFONMAC_LIBC_STUB=1`. OpenAL 1.1 AL/ALC, EFX, contexto por thread e loopback são encaminhados conforme o backend. Integração arbitrária com ld.so Linux, HVF, extensões com callbacks e ALSA/PulseAudio/PipeWire não são suportados. Veja [ponte OpenAL](src/lib/bind/audio/README.pt-BR.md).

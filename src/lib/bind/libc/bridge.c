@@ -2,6 +2,7 @@
  * names or pass Linux FILE/pthread/stat/va_list structures to Darwin. */
 #define _DARWIN_C_SOURCE
 #include "libc_stub.h"
+#include "src/lib/bind/audio/openal_bridge.h"
 #include "stub_alloc.h"
 #include "libc_stub_pure.h"
 #include "libc_stat_abi.h"
@@ -52,6 +53,8 @@ static const char guest_dl_error[]=
     "ElfOnMac libc stub: dynamic host libraries are unavailable";
 static const uintptr_t guest_self_handle_value=(uintptr_t)0x454f4d44u;
 #define GUEST_SELF_HANDLE ((void *)&guest_self_handle_value)
+static const unsigned guest_openal_handle_value = 0x414c4252u;
+#define GUEST_OPENAL_HANDLE ((void *)&guest_openal_handle_value)
 typedef struct { uintptr_t guest_tp; } libc_host_tls_guard;
 static void libc_host_tls_restore(libc_host_tls_guard *guard) {
   eom_host_tls_leave(guard->guest_tp);
@@ -2141,13 +2144,20 @@ static char *guest_xpg_basename(const char *path) {
   return basename_buffer;
 }
 static void *guest_dlopen(const char *filename,int flags) {
+  LIBC_HOST_TLS_GUARD;
   (void)flags;
   if(!filename)return GUEST_SELF_HANDLE;
+  if(eom_openal_soname(filename) && eom_openal_available())return GUEST_OPENAL_HANDLE;
   guest_dl_error_pending=1;
   return NULL;
 }
 static void *guest_dlsym(void *handle,const char *symbol) {
+  LIBC_HOST_TLS_GUARD;
   if(!symbol){guest_dl_error_pending=1;return NULL;}
+  if(handle==GUEST_OPENAL_HANDLE) {
+    uintptr_t address=eom_openal_resolve(symbol);
+    if(address)return (void *)address;
+  }
   if(handle==GUEST_SELF_HANDLE||handle==NULL) {
     uint64_t address=eom_libc_resolve(symbol);
     if(address)return (void *)(uintptr_t)address;
@@ -2156,11 +2166,13 @@ static void *guest_dlsym(void *handle,const char *symbol) {
   return NULL;
 }
 static int guest_dlclose(void *handle) {
-  if(handle==GUEST_SELF_HANDLE)return 0;
+  LIBC_HOST_TLS_GUARD;
+  if(handle==GUEST_SELF_HANDLE||handle==GUEST_OPENAL_HANDLE)return 0;
   guest_dl_error_pending=1;
   return -1;
 }
 static char *guest_dlerror(void) {
+  LIBC_HOST_TLS_GUARD;
   if(!guest_dl_error_pending)return NULL;
   guest_dl_error_pending=0;
   return (char *)guest_dl_error;
@@ -3236,6 +3248,8 @@ uint64_t eom_libc_resolve(const char *name) {
   extern int eom_guest_setjmp(void *);
   extern void eom_guest_longjmp(void *, int) __attribute__((noreturn));
   if (!stub_code || !name) return 0;
+  uintptr_t openal = eom_openal_resolve(name);
+  if (openal) return openal;
   if (!strcmp(name,"dlopen")) return (uintptr_t)&guest_dlopen;
   if (!strcmp(name,"dlsym")) return (uintptr_t)&guest_dlsym;
   if (!strcmp(name,"dlclose")) return (uintptr_t)&guest_dlclose;
