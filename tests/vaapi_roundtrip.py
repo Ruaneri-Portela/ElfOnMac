@@ -45,6 +45,8 @@ def main():
                         help="only this codec (h264/vp9/av1/jpeg); repeatable")
     parser.add_argument("--retries", type=int, default=0,
                         help="retry a failed step (guest threading is racy)")
+    parser.add_argument("--native-transcode", action="store_true",
+                        help="require an IOSurface-backed H.264 decode/encode without download")
     args = parser.parse_args()
     launcher, rootfs, shims = (p.resolve() for p in (args.launcher, args.rootfs, args.shims))
     width, height = 320, 240
@@ -78,6 +80,20 @@ def main():
                      "-c:v", vaapi_encoder, *vaapi_args,
                      "-f", container, encoded],
                     args.retries, env=env)
+            if args.native_transcode and name == "h264":
+                target = f"{guest}/native-transcode.h264"
+                command = [*base, "-threads", "1", "-hwaccel", "vaapi",
+                           "-hwaccel_device", "/dev/null", "-hwaccel_output_format", "vaapi",
+                           "-i", encoded, "-c:v", "h264_vaapi", *vaapi_args, "-f", "h264", target]
+                result = subprocess.run(command, env=dict(env, EOM_VAAPI_DEBUG="1"),
+                                        stderr=subprocess.PIPE, text=True)
+                if (result.returncode or "[VIDEO] native surface decode" not in result.stderr
+                        or "[VIDEO] native surface encode" not in result.stderr
+                        or "[VIDEO] native surface download" in result.stderr):
+                    raise SystemExit("Native transcode failed or copied pixels:\n" + result.stderr)
+                if not (Path(temp) / "native-transcode.h264").stat().st_size:
+                    raise SystemExit("Native transcode produced no output")
+                print("VA-API native H.264 transcode: no guest pixel download")
             run([*base, "-threads", "1", "-hwaccel", "vaapi",
                  "-hwaccel_device", "/dev/null", "-hwaccel_output_format", "vaapi",
                  "-i", encoded, "-vf", "hwdownload,format=nv12",
