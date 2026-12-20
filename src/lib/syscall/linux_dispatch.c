@@ -3167,12 +3167,18 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
       uint32_t ins = 0;
       memcpy(&ins, (void *)(uintptr_t)uc->uc_mcontext->__ss.__pc, sizeof(ins));
+      uintptr_t live_tp = 0;
+      EOM_READ_TP(live_tp);
+      uint64_t msr_lr = 0;
+      extern uintptr_t eom_shadow_tp(uint64_t *);
+      uintptr_t shadow_tp = eom_shadow_tp(&msr_lr);
       fprintf(stderr,
-              "[X18-BRIDGE] lsig=%d pc=%s+%#llx ins=%08x far=%#llx x18=%#llx "
-              "handler=%s+%#llx\n",
-              lsig, pm ? pm : "?", (unsigned long long)poff, ins,
+              "[X18-BRIDGE] lsig=%d pid=%d pc=%s+%#llx ins=%08x far=%#llx x18=%#llx "
+              "live_tp=%#llx shadow_tp=%#llx handler=%s+%#llx\n",
+              lsig, (int)getpid(), pm ? pm : "?", (unsigned long long)poff, ins,
               (unsigned long long)(uintptr_t)(info ? info->si_addr : 0),
-              (unsigned long long)uc->uc_mcontext->__ss.__x[18], hm ? hm : "?",
+              (unsigned long long)uc->uc_mcontext->__ss.__x[18],
+              (unsigned long long)live_tp, (unsigned long long)shadow_tp, hm ? hm : "?",
               (unsigned long long)hoff);
       /* Localiza na imagem o slot que contem o valor invalido de x5: se
        * for um ponteiro absoluto nao rebaseado, o slot de origem ainda
@@ -10659,6 +10665,36 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
    * entitlement allow-unsigned-executable-memory). O codigo resultante
    * e depois patcheado pelo JIT. */
   if ((prot & PROT_EXEC) && fd >= 0 && !(mf & MAP_ANON)) {
+    /* Non-ELF shared mappings (JIT arenas such as liborc's) must stay
+     * coherent with the writer alias of the same file: the copy below is a
+     * snapshot taken before the code is written. macOS refuses a direct
+     * PROT_EXEC file mapping for non-Mach-O files, but RW + mprotect works
+     * and keeps the shared page cache. */
+    unsigned char magic[4] = {0};
+    ssize_t mn = pread(fd, magic, sizeof(magic), off);
+    int file_is_elf = mn == (ssize_t)sizeof(magic) && !memcmp(magic, ELFMAG, SELFMAG);
+    if (!file_is_elf && (mf & MAP_SHARED)) {
+      void *r = eom_vm_map(addr, len, PROT_READ | PROT_WRITE, mf, fd, off, noreplace);
+      if (r == MAP_FAILED)
+        return (void *)(long)-to_linux_errno(errno);
+      if (eom_vm_protect(r, len, prot)) {
+        int saved = errno;
+        eom_vm_unmap(r, len);
+        return (void *)(long)-to_linux_errno(saved);
+      }
+      eom_record_guest_map(r, len);
+      {
+        char mpath[1024];
+        if (fcntl(fd, F_GETPATH, mpath) < 0)
+          snprintf(mpath, sizeof(mpath), "jit@%p", r);
+        const char *nm = strrchr(mpath, '/');
+        eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
+      }
+      if (elf_debug() || getenv("EOM_DEBUG_MMAP"))
+        fprintf(stderr, "[MMAP] jit-shared fd=%d addr=%p len=%#zx off=%#llx prot=%x -> %p\n", fd,
+                addr, len, (unsigned long long)off, prot, r);
+      return r;
+    }
     int af = (mf & ~MAP_SHARED) | MAP_PRIVATE | MAP_ANON;
     void *r;
 #if defined(__aarch64__) || defined(__arm64__)
