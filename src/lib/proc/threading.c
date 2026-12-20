@@ -312,10 +312,12 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       w.tid_hint = (uintptr_t)pthread_self();
       current_waiter = &w;
       if (getenv("EOM_FUTEX_DEBUG"))
-        fprintf(stderr, "[FW] wait tid=%d seq=%u addr=%p val=%u mem32=%u mem64=%#llx\n",
+        fprintf(stderr,
+                "[FW] wait tid=%d seq=%u addr=%p val=%u mem32=%u mem64=%#llx stk=%p\n",
                 futex_tid,
                 w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
-                (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL));
+                (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL),
+                (void *)pthread_get_stackaddr_np(pthread_self()));
       int rechecked = 0;
       /* Optional watchdog: report a wait that stays queued, with the guest
        * call site, so a lock cycle can be identified. */
