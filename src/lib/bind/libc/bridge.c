@@ -2681,6 +2681,7 @@ static int guest_selinux_init_load_policy(int *enforce) {
 }
 static char *guest_selinux_path = (char *)"/etc/selinux";
 static int guest_nl_msg_cat_cntr;
+static int guest_h_errno;
 static char *guest_selinux_policy_root = (char *)"/etc/selinux";
 static char guest_selinux_policy_root_buf[4096];
 static int guest_selinux_set_policy_root(const char *path) {
@@ -9160,6 +9161,8 @@ uint64_t eom_libc_resolve(const char *name) {
     return (uintptr_t)&guest_tzname;
   if (!strcmp(name,"_nl_msg_cat_cntr"))
     return (uintptr_t)&guest_nl_msg_cat_cntr;
+  if (!strcmp(name,"__h_errno") || !strcmp(name,"h_errno"))
+    return (uintptr_t)&guest_h_errno;
   if (!strcmp(name,"error_message_count")) return (uintptr_t)&guest_error_message_count;
   if (!strcmp(name,"error_print_progname")) return (uintptr_t)&guest_error_print_progname;
   if (!strcmp(name,"argp_err_exit_status")) return (uintptr_t)&guest_argp_err_exit_status;
@@ -9289,7 +9292,8 @@ uint64_t eom_libc_resolve(const char *name) {
       !strcmp(name,"__res_context_send") ||
       !strcmp(name,"__res_context_querydomain") ||
       !strcmp(name,"__res_context_mkquery") ||
-      !strcmp(name,"__libc_ns_makecanon"))
+      !strcmp(name,"__libc_ns_makecanon") ||
+      !strcmp(name,"__libc_ns_samename"))
     return (uintptr_t)&guest_res_context_fail;
   if (!strcmp(name,"__res_context_hostalias"))
     return (uintptr_t)&guest_res_context_hostalias;
