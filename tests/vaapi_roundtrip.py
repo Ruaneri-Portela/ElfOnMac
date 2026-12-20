@@ -87,12 +87,18 @@ def main():
                            "-i", encoded, "-c:v", "h264_vaapi", *vaapi_args, "-f", "h264", target]
                 result = subprocess.run(command, env=dict(env, EOM_VAAPI_DEBUG="1"),
                                         stderr=subprocess.PIPE, text=True)
-                if (result.returncode or "[VIDEO] native surface decode" not in result.stderr
-                        or "[VIDEO] native surface encode" not in result.stderr
+                if (result.returncode
+                        or result.stderr.count("[VIDEO] native surface decode") < frames
+                        or result.stderr.count("[VIDEO] native surface encode") != frames
                         or "[VIDEO] native surface download" in result.stderr):
                     raise SystemExit("Native transcode failed or copied pixels:\n" + result.stderr)
                 if not (Path(temp) / "native-transcode.h264").stat().st_size:
                     raise SystemExit("Native transcode produced no output")
+                raw = f"{guest}/native-transcode-check.nv12"
+                run([*base, "-threads", "1", "-hwaccel", "none", "-i", target,
+                     "-vf", "format=nv12", "-f", "rawvideo", raw], args.retries, env=env)
+                if (Path(temp) / "native-transcode-check.nv12").stat().st_size != width * height * 3 // 2 * frames:
+                    raise SystemExit("Native transcode decoded to an unexpected frame count")
                 print("VA-API native H.264 transcode: no guest pixel download")
             run([*base, "-threads", "1", "-hwaccel", "vaapi",
                  "-hwaccel_device", "/dev/null", "-hwaccel_output_format", "vaapi",
