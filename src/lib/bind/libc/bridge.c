@@ -264,6 +264,7 @@ static float guest_strtof_l(const char *text,char **end,void *locale) {
 static long guest_lroundf(float x) { return lroundf(x); }
 static long guest_lrintf(float x) { return lrintf(x); }
 static long long guest_llroundf(float x) { return llroundf(x); }
+static float guest_erff(float x) { return erff(x); }
 static double guest_drand48(void) { return drand48(); }
 /* Linux aarch64 `long double` is IEEE binary128 returned in q0; Darwin's is
  * binary64 in d0. Parse as double and widen exactly to binary128. */
@@ -7215,6 +7216,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_res_search:
     guest_errno = 2;
     return -1;
+  case EOM_LC_res_send:
+    guest_errno = 2;
+    return -1;
   case EOM_LC_verrx: {
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
@@ -9085,6 +9089,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"lroundf")) return (uintptr_t)&guest_lroundf;
   if (!strcmp(name,"lrintf")) return (uintptr_t)&guest_lrintf;
   if (!strcmp(name,"llroundf")) return (uintptr_t)&guest_llroundf;
+  if (!strcmp(name,"erff")) return (uintptr_t)&guest_erff;
   if (!strcmp(name,"drand48")) return (uintptr_t)&guest_drand48;
   if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
   if (!strcmp(name,"strtof_l") || !strcmp(name,"__strtof_l"))
@@ -9296,6 +9301,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"lroundf")) return (uintptr_t)&guest_lroundf;
   if (!strcmp(name,"lrintf")) return (uintptr_t)&guest_lrintf;
   if (!strcmp(name,"llroundf")) return (uintptr_t)&guest_llroundf;
+  if (!strcmp(name,"erff")) return (uintptr_t)&guest_erff;
   if (!strcmp(name,"drand48")) return (uintptr_t)&guest_drand48;
   if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
   if (!strcmp(name,"strtof_l") || !strcmp(name,"__strtof_l"))
