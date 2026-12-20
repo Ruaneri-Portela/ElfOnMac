@@ -310,6 +310,16 @@ static uint64_t symbol_value(const so_t *so, const Elf64_Sym *s) {
 }
 
 uint64_t (*elf_dyn_extra_resolve)(const char *name);
+uintptr_t elf_dyn_object_base(int index) {
+  if (index < 0 || index >= nso)
+    return 0;
+  return (uintptr_t)sos[index].base;
+}
+size_t elf_dyn_object_size(int index) {
+  if (index < 0 || index >= nso)
+    return 0;
+  return sos[index].size;
+}
 /* The launcher overrides this to also track the current thread's JIT state. */
 __attribute__((weak)) void eom_jit_protect(int enable) {
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))

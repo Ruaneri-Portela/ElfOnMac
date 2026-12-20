@@ -648,6 +648,17 @@ int eom_libc_dlopen(const char *name) {
     return 0;
   extern int elf_dyn_find_object(const char *name);
   int idx = elf_dyn_find_object(name);
+  if (idx >= 0) {
+    /* Make the dlopen'd object visible to the crash handler and the
+     * module-name lookup (it is loaded after the initial module table). */
+    extern void eom_add_module(uintptr_t, size_t, const char *);
+    extern uintptr_t elf_dyn_object_base(int), elf_dyn_object_size(int);
+    uintptr_t b = elf_dyn_object_base(idx);
+    size_t sz = elf_dyn_object_size(idx);
+    extern const char *elf_dyn_find_path(const char *);
+    if (b && sz)
+      eom_add_module(b, sz, name);
+  }
   return idx >= 0 ? idx + 1 : 1;
 }
 
@@ -666,6 +677,19 @@ static int load_guest_dependency_tree(const char *name, unsigned machine,
   depth++;
   int ok = load_guest_dependency(name, machine, origin, loaded, sizeof(loaded));
   if (ok) {
+    /* Dependencies loaded for a dlopen'd object are not in the initial
+     * module table: register them too (crash diagnostics, module names). */
+    extern int elf_dyn_find_object(const char *);
+    extern void eom_add_module(uintptr_t, size_t, const char *);
+    extern uintptr_t elf_dyn_object_base(int), elf_dyn_object_size(int);
+    int idx = elf_dyn_find_object(loaded);
+    if (idx >= 0) {
+      uintptr_t b = elf_dyn_object_base(idx);
+      size_t sz = elf_dyn_object_size(idx);
+      const char *slash = strrchr(loaded, '/');
+      if (b && sz)
+        eom_add_module(b, sz, slash ? slash + 1 : loaded);
+    }
     int n = elf_dyn_needed_count(loaded);
     for (int i = 0; i < n; i++) {
       const char *dep = elf_dyn_needed_name(loaded, i);
