@@ -1776,6 +1776,11 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
   int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
   if (n < 1)
     n = 1;
+  /* Diagnostic/workaround: cap the CPU count the guest sees, which sizes
+   * thread pools (libvpx decoder workers) and their lock contention. */
+  const char *cap = getenv("EOM_CPUS");
+  if (cap && atoi(cap) > 0 && atoi(cap) < n)
+    n = atoi(cap);
   if (n > (int)(cpusetsize * 8))
     n = (int)(cpusetsize * 8);
   if (mask) {
