@@ -129,3 +129,13 @@ Resultados brutos históricos permanecem em `assets/`. Registre novas observaç�
 4. **P2 — integração:** adicionar testes repetíveis de convidados X11/GL software e ampliar a API suportada; ampliar a cobertura de erros do driver OpenCL; estender a ponte Vulkan mínima e então implementar/validar um caminho OpenGL por hardware separado.
 
 Mantenha a matriz atualizada com evidências. Recurso não está completo só porque existe um hook ou teste portável aprovado. Não reative workflow desativado silenciosamente.
+
+## Regressões conhecidas do convidado
+
+- **gcc (Alpine 15.2.0) dá ICE com qualquer entrada** sob o emulador:
+  `internal compiler error: in c_builtin_function, at c/c-decl.cc:4891`
+  seguido de `unit line offset out of range`, até para `int main(void){return 0;}`
+  e para `gcc -E` com entrada vazia. `gcc -dM -E` não imprime nenhuma macro embutida,
+  ou seja, o cc1 já inicia com estado interno corrompido. Independe da estratégia
+  x18 e não é o mmap do arquivo de entrada (stdin reproduz). O cc1 está stripped
+  na função que falha, então o pc do fault ainda não foi simbolizado.

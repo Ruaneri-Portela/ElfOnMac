@@ -124,4 +124,15 @@ Raw historical sweep outputs remain in `assets/`. Record new observations with c
 3. **P1 — concurrency:** complete Intel TLS and register preservation, native thread joins, shared futex semantics and process/signal lifecycle.
 4. **P2 — integration:** add repeatable X11/software-GL guest tests and expand their supported API; expand OpenCL driver/error-path coverage; extend the minimal Vulkan bridge, then implement and validate a separate hardware OpenGL path.
 
-Keep the matrix current with evidence. A feature is not complete merely because a hook exists or a portable test passes. Do not silently re-enable a disabled workflow.
+Keep the matrix current with evidence. A feature is not complete merely because a hook exists or a portable test passes.
+Do not silently re-enable a disabled workflow.
+
+## Known guest regressions
+
+- **gcc (Alpine 15.2.0) ICEs on any input** under the emulator:
+  `internal compiler error: in c_builtin_function, at c/c-decl.cc:4891`
+  followed by `unit line offset out of range`, even for `int main(void){return 0;}`
+  and for `gcc -E` on empty input. `gcc -dM -E` prints no builtin macros at all,
+  so cc1 starts with corrupted internal state. Independent of the x18 strategy
+  and not the input file mmap (stdin reproduces). cc1 is stripped at the
+  crashing function, so the faulting pc is not symbolized yet.
