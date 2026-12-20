@@ -3172,14 +3172,25 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       uint64_t msr_lr = 0;
       extern uintptr_t eom_shadow_tp(uint64_t *);
       uintptr_t shadow_tp = eom_shadow_tp(&msr_lr);
+      extern uintptr_t eom_shadow_x18(void);
+      uintptr_t shadow_x18 = eom_shadow_x18();
+      uintptr_t real_x18 = (uintptr_t)uc->uc_mcontext->__ss.__x[18];
       fprintf(stderr,
               "[X18-BRIDGE] lsig=%d pid=%d pc=%s+%#llx ins=%08x far=%#llx x18=%#llx "
-              "live_tp=%#llx shadow_tp=%#llx handler=%s+%#llx\n",
+              "shadow_x18=%#llx live_tp=%#llx shadow_tp=%#llx handler=%s+%#llx\n",
               lsig, (int)getpid(), pm ? pm : "?", (unsigned long long)poff, ins,
-              (unsigned long long)(uintptr_t)(info ? info->si_addr : 0),
-              (unsigned long long)uc->uc_mcontext->__ss.__x[18],
-              (unsigned long long)live_tp, (unsigned long long)shadow_tp, hm ? hm : "?",
-              (unsigned long long)hoff);
+              (unsigned long long)(uintptr_t)(info ? info->si_addr : 0), (unsigned long long)real_x18,
+              (unsigned long long)shadow_x18, (unsigned long long)live_tp,
+              (unsigned long long)shadow_tp, hm ? hm : "?", (unsigned long long)hoff);
+      /* Coherence invariant: the real x18 and its shadow must agree when
+       * guest code is interrupted. Report the first violations with the
+       * boundary that observed them. */
+      /* Only guest interruptions are meaningful: while host code runs,
+       * TPIDR_EL0 holds the host TP (small id) and x18 is not the guest's. */
+      if (shadow_x18 != real_x18 && live_tp > 0x10000)
+        fprintf(stderr, "[X18-CHECK] signal-entry pid=%d real=%#llx shadow=%#llx pc=%s+%#llx\n",
+                (int)getpid(), (unsigned long long)real_x18, (unsigned long long)shadow_x18,
+                pm ? pm : "?", (unsigned long long)poff);
       /* Localiza na imagem o slot que contem o valor invalido de x5: se
        * for um ponteiro absoluto nao rebaseado, o slot de origem ainda
        * guarda o mesmo valor sem bias. */
@@ -4206,6 +4217,10 @@ static long seal_cmd(int fd, int cmd, long arg) {
   struct stat st;
   if (fd < 0 || fstat(fd, &st))
     return RET(-1);
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[SEAL] fd=%d cmd=%d arg=%#lx known=%d seals=%#x\n", fd, cmd, arg,
+            fd < EOM_SEAL_FDS ? (int)g_memfd_fd[fd] : -1,
+            fd < EOM_SEAL_FDS ? (unsigned)g_memfd_seals[fd] : 0u);
   /* Our memfd is a regular temp file; a descriptor received over
    * SCM_RIGHTS is indistinguishable from one created here, so any regular
    * file is treated as sealable. */
