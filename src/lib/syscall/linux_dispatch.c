@@ -1807,7 +1807,7 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
   if (getenv("EOM_FUTEX_WATCHDOG") || getenv("EOM_FUTEX_DEBUG")) {
     uint64_t *fr = cur_save_frame();
     if (fr)
-      elf_futex_set_caller(fr[496 / 8], fr[536 / 8]);
+      elf_futex_set_caller(fr[496 / 8], fr[536 / 8], g_guest_tid);
   }
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[FUTEX] self=%d tid=%d uaddr=%p op=%#x val=%d\n", getpid(),

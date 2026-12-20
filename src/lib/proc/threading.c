@@ -62,9 +62,11 @@ static int waiter_ok(const waiter_t *w) {
  * the same thread marks it interrupted, like a Linux futex returns EINTR. */
 static __thread waiter_t *current_waiter;
 static __thread uintptr_t futex_caller, futex_guest_sp;
-void elf_futex_set_caller(uintptr_t pc, uintptr_t sp) {
+static __thread int futex_tid;
+void elf_futex_set_caller(uintptr_t pc, uintptr_t sp, int tid) {
   futex_caller = pc;
   futex_guest_sp = sp;
+  futex_tid = tid;
 }
 /* Resolve the module name at runtime: the standalone threading unit test
  * does not link the loader. */
@@ -310,7 +312,8 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       w.tid_hint = (uintptr_t)pthread_self();
       current_waiter = &w;
       if (getenv("EOM_FUTEX_DEBUG"))
-        fprintf(stderr, "[FW] wait seq=%u addr=%p val=%u mem32=%u mem64=%#llx\n",
+        fprintf(stderr, "[FW] wait tid=%d seq=%u addr=%p val=%u mem32=%u mem64=%#llx\n",
+                futex_tid,
                 w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
                 (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL));
       int rechecked = 0;
@@ -342,7 +345,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
           }
         }
         if (getenv("EOM_FUTEX_DEBUG"))
-          fprintf(stderr, "[WF] sleep th=%#lx addr=%p val=%u mask=%#x\n",
+          fprintf(stderr, "[WF] sleep tid=%d th=%#lx addr=%p val=%u mask=%#x\n", futex_tid,
                   (unsigned long)pthread_self(), (void *)uaddr, val, mask);
         int err;
         if (wd_armed && !wd_reported) {
