@@ -3,15 +3,29 @@
 #include "gl.h"
 typedef unsigned char GLubyte;
 #include <X11/Xlib.h>
-typedef void *GLXContext; typedef void *GLXDrawable;
+typedef void *GLXContext; typedef unsigned long GLXDrawable;
+typedef void *GLXFBConfig;
+typedef void (*GLXProc)(void);
 XVisualInfo *glXChooseVisual(void*,int,int*);
 GLXContext glXCreateContext(void*,void*,GLXContext,int);
 void glXDestroyContext(void*,GLXContext);
 int glXMakeCurrent(void*,Window,GLXContext);
-int glXSwapBuffers(void*,Window);
+void glXSwapBuffers(void*,Window);
 const char *glXQueryExtensionsString(void*,int);
-int glXQueryDrawable(void*,GLXDrawable,int,unsigned int*);
-void *glXGetProcAddressARB(const char*);
+void glXQueryDrawable(void*,GLXDrawable,int,unsigned int*);
+GLXProc glXGetProcAddress(const GLubyte*);
+GLXProc glXGetProcAddressARB(const GLubyte*);
+int glXQueryVersion(void*,int*,int*);
+int glXQueryExtension(void*,int*,int*);
+int glXGetConfig(void*,XVisualInfo*,int,int*);
+GLXFBConfig *glXGetFBConfigs(void*,int,int*);
+GLXFBConfig *glXChooseFBConfig(void*,int,const int*,int*);
+int glXGetFBConfigAttrib(void*,GLXFBConfig,int,int*);
+XVisualInfo *glXGetVisualFromFBConfig(void*,GLXFBConfig);
+GLXContext glXCreateNewContext(void*,GLXFBConfig,int,GLXContext,int);
+const char *glXGetClientString(void*,int);
+const char *glXQueryServerString(void*,int,int);
+int glXIsDirect(void*,GLXContext);
 #define GLX_RGBA 4
 #define GLX_DOUBLEBUFFER 5
 #define GLX_STEREO 6

@@ -68,3 +68,9 @@ eom_regression(gl_software gl_software_test.c ${EOM_ROOT}/src/lib/bind/graphics/
 if(NOT APPLE)
   target_link_libraries(gl_software_test PRIVATE m)
 endif()
+
+# The legacy syscall shim currently targets Linux amd64 only.
+if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
+  eom_regression(glx_abi glx_abi_test.c ${EOM_ROOT}/src/lib/bind/gl_shim.c)
+  target_include_directories(glx_abi_test PRIVATE "${EOM_ROOT}/src/lib/bind/include")
+endif()
