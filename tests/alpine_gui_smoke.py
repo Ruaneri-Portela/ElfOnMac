@@ -69,6 +69,13 @@ def app_command(rootfs, desktop, command):
         args = ["--disable-server", "--hold", "-e", "/bin/echo ElfOnMac-terminal"]
     elif app == "lxshortcut":
         args = ["-o", f"{MEDIA}/shortcut.desktop"]
+    # Respect the desktop entry's executable. Replacing an absolute Exec
+    # with a same-named PATH wrapper adds an unintended fork/exec path.
+    if Path(command[0]).is_absolute():
+        host = rootfs / command[0].lstrip("/")
+        if host.is_file() or host.is_symlink():
+            return [command[0], *args]
+        raise FileNotFoundError(command[0])
     for directory in ("/usr/local/bin", "/usr/bin", "/bin"):
         candidate = f"{directory}/{app}"
         host = rootfs / candidate.lstrip("/")
