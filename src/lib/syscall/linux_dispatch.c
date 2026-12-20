@@ -1457,6 +1457,20 @@ static void kill_descendants(pid_t pid, int depth) {
   free(k);
 }
 
+/* Called from the _hook_exit trampoline before _os_exit: logs the armed
+ * musl lock word when a guest thread terminates, so a thread exiting inside
+ * a critical section (leaked congestion) is visible. */
+void eom_thread_exit_trace(void) {
+  extern int g_hw_watch_global_on;
+  extern uintptr_t g_hw_watch_global_at;
+  extern __thread int g_guest_tid;
+  if (!g_hw_watch_global_on || !getenv("EOM_DEBUG_EXEC"))
+    return;
+  fprintf(stderr, "[THREAD-EXIT] tid=%d lock@%p=%#x\n",
+          g_guest_tid ? g_guest_tid : getpid(), (void *)g_hw_watch_global_at,
+          *(volatile uint32_t *)g_hw_watch_global_at);
+}
+
 long hook_exit_group(int code) {
   eom_tty_restore();
   if (getenv("EOM_RING_ON_EXIT")) {

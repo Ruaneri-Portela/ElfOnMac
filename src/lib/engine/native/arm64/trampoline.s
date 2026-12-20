@@ -92,6 +92,11 @@ _hook_close:
 _hook_exit:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
+    /* Diagnostic: log the armed musl lock word at thread exit (leaked
+     * congestion detection). x0 is the exit code: preserve it. */
+    stp x0, x1, [sp, #-16]!
+    bl _eom_thread_exit_trace
+    ldp x0, x1, [sp], #16
     bl _os_exit
     udf #0
 
