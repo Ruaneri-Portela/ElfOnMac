@@ -40,9 +40,6 @@ timeout -k 1 30 "$BIN" --root "$GUEST_ROOT" --bind "$WORK:/mnt/eom-gl-build" \
   /usr/bin/ld.bfd -shared -z max-page-size=16384 -soname libGL.so.1 \
   -o /mnt/eom-gl-build/libGL.so.1 /mnt/eom-gl-build/gl_shim.o
 timeout -k 1 30 "$BIN" --root "$GUEST_ROOT" --bind "$WORK:/mnt/eom-gl-build" \
-  /usr/bin/ld.bfd -shared -z max-page-size=16384 -soname libEGL.so.1 \
-  -o /mnt/eom-gl-build/libEGL.so.1 /mnt/eom-gl-build/gl_shim.o
-timeout -k 1 30 "$BIN" --root "$GUEST_ROOT" --bind "$WORK:/mnt/eom-gl-build" \
   /usr/bin/ld.bfd -shared -z max-page-size=16384 -soname libvulkan.so.1 \
   -o /mnt/eom-gl-build/libvulkan.so.1 /mnt/eom-gl-build/vulkan_shim.o
 timeout -k 1 30 "$BIN" --root "$GUEST_ROOT" --bind "$WORK:/mnt/eom-gl-build" \

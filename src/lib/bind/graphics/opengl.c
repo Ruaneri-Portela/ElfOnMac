@@ -7,6 +7,7 @@
  * e o resultado e apresentado na janela X via XPutImage.
  */
 #include "opengl.h"
+#include "elfonmac.h"
 #include "x11_window.h"
 #include "opencl_memory.h"
 #include "guest_paths.h"
@@ -343,7 +344,6 @@ static int64_t hw_present(void) {
  * The guest shim hands over a saved register block (x0-x7, d0-d7, lr,
  * name) for any entry point it does not implement itself. Resolve the name
  * in the host's OpenGL.framework and call it with the same registers. */
-#if defined(__aarch64__) || defined(__arm64__)
 typedef struct { char name[64]; void *fn; } gl_proc_cache_t;
 static gl_proc_cache_t g_gl_proc_cache[512];
 static int g_gl_proc_cached;
@@ -384,11 +384,21 @@ static void *resolve_gl_proc(const char *name) {
   return fn;
 }
 
-/* Load x0-x7/d0-d7 from blk, call fn, store x0/d0 back into blk. */
+/* Load x0-x7/d0-d7 and the stack args from blk, call fn, store x0/d0 back. */
+#if defined(__aarch64__) || defined(__arm64__)
 __attribute__((naked)) static void eom_gl_invoke(void *fn, uint64_t *blk) {
   __asm__ volatile(
-      "sub sp, sp, #32\n"
-      "stp x1, x30, [sp]\n"
+      /* 64 bytes of stack arguments + room for the saved block/lr. */
+      "sub sp, sp, #96\n"
+      "ldp x8, x9, [x1, #144]\n"
+      "stp x8, x9, [sp, #0]\n"
+      "ldp x8, x9, [x1, #160]\n"
+      "stp x8, x9, [sp, #16]\n"
+      "ldp x8, x9, [x1, #176]\n"
+      "stp x8, x9, [sp, #32]\n"
+      "ldp x8, x9, [x1, #192]\n"
+      "stp x8, x9, [sp, #48]\n"
+      "stp x1, x30, [sp, #64]\n"
       "mov x9, x0\n"
       "ldp d6, d7, [x1, #112]\n"
       "ldp d4, d5, [x1, #96]\n"
@@ -399,11 +409,11 @@ __attribute__((naked)) static void eom_gl_invoke(void *fn, uint64_t *blk) {
       "ldp x2, x3, [x1, #16]\n"
       "ldp x0, x1, [x1, #0]\n"
       "blr x9\n"
-      "ldr x9, [sp]\n"
+      "ldr x9, [sp, #64]\n"
       "str x0, [x9, #0]\n"
-      "str d0, [x9, #8]\n"
-      "ldr x30, [sp, #8]\n"
-      "add sp, sp, #32\n"
+      "str d0, [x9, #64]\n"
+      "ldr x30, [sp, #72]\n"
+      "add sp, sp, #96\n"
       "ret\n");
 }
 
@@ -690,9 +700,20 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
       }
     }
     char *translated = shader_translate(joined, shader_type_of(id));
-    free(joined);
-    if (!translated)
+    if (!translated) {
+      free(joined);
       return 1;
+    }
+    if (!strcmp(translated, joined)) {
+      /* Nothing to rewrite: hand the original arguments to the driver so the
+       * submitted bytes are exactly the ones the app built. */
+      shader_store_source(id, joined);
+      free(translated);
+      free(joined);
+      eom_gl_invoke(fn, blk);
+      return 1;
+    }
+    free(joined);
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-SHADER] id=%u type=%#x %zu -> %zu bytes\n", id,
               (unsigned)shader_type_of(id), total, strlen(translated));
@@ -719,10 +740,15 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
 }
 
 /* Executable stub for one GL entry point: x16 = name, x17 = shim
- * trampoline, br x17. Lives in a MAP_JIT arena written under the usual
- * per-thread write-protect toggle. */
+ * trampoline, br x17. The same page can already be executing on another
+ * guest thread while this thread creates a new stub. */
 static unsigned char *g_stub_mem;
-static unsigned g_stub_used;
+static pthread_mutex_t g_stub_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+  char *name;
+  void *trampoline;
+} g_stubs[512];
+static unsigned g_stub_count;
 
 static void emit_imm(uint32_t *p, uint32_t rd, uint64_t v) {
   p[0] = 0xd2800000u | (uint32_t)(v & 0xffff) << 5 | rd;
@@ -739,33 +765,46 @@ static void *make_stub(const char *name, void *trampoline) {
    * them believe an unsupported extension exists. */
   if (!resolve_gl_proc(name))
     return NULL;
+  const size_t stub_size = 9 * sizeof(uint32_t);
+  pthread_mutex_lock(&g_stub_lock);
+  void *result = NULL;
+  for (unsigned i = 0; i < g_stub_count; i++) {
+    if (g_stubs[i].trampoline == trampoline && !strcmp(g_stubs[i].name, name)) {
+      result = g_stub_mem + i * stub_size;
+      goto done;
+    }
+  }
+  if (g_stub_count == sizeof(g_stubs) / sizeof(g_stubs[0]))
+    goto done;
   if (!g_stub_mem) {
-    g_stub_mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+    g_stub_mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (g_stub_mem == MAP_FAILED) {
       g_stub_mem = NULL;
-      return NULL;
+      goto done;
     }
   }
-  if (g_stub_used + 36 > 65536)
-    return NULL;
-  uint32_t *p = (uint32_t *)(g_stub_mem + g_stub_used);
+  uint32_t *p = (uint32_t *)(g_stub_mem + g_stub_count * stub_size);
   /* The caller's string may be temporary (std::string::c_str): the stub
    * outlives the lookup, so keep a private copy. */
   char *stable = strdup(name);
   if (!stable)
-    return NULL;
-  if (mprotect(g_stub_mem, 65536, PROT_READ | PROT_WRITE))
-    return NULL;
+    goto done;
+  eom_jit_protect(0);
   emit_imm(p, 16, (uint64_t)(uintptr_t)stable);
   emit_imm(p + 4, 17, (uint64_t)(uintptr_t)trampoline);
   p[8] = 0xd61f0220u; /* br x17 */
-  __builtin___clear_cache((char *)p, (char *)p + 36);
-  if (mprotect(g_stub_mem, 65536, PROT_READ | PROT_EXEC))
-    return NULL;
-  g_stub_used += 36;
-  return p;
+  eom_jit_protect(1);
+  __builtin___clear_cache((char *)p, (char *)p + stub_size);
+  g_stubs[g_stub_count].name = stable;
+  g_stubs[g_stub_count].trampoline = trampoline;
+  g_stub_count++;
+  result = p;
+done:
+  pthread_mutex_unlock(&g_stub_lock);
+  return result;
 }
+#endif
 
 /* ---- core-profile context for EGL apps ------------------------------
  * mpv/libplacebo create a desktop OpenGL context through EGL. The legacy
@@ -878,6 +917,7 @@ static int core_make_current(int width, int height) {
   return 1;
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
 static int64_t gl_generic_call(uint64_t *blk) {
   const char *name = (const char *)(uintptr_t)blk[17];
   if (!name || !*name)
@@ -1723,7 +1763,18 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   return 1;
 }
 
+static _Thread_local uint64_t glx_current[3];
+
 int64_t elf_gl_dispatch(elf_gl_call_t *c) {
+  if (c->op == GL_OP_GLX_CURRENT)
+    return (uint64_t)c->i[0] < 3 ? (int64_t)glx_current[c->i[0]] : 0;
+  if (c->op == GL_OP_GLX_BIND) {
+    if (!c->i[2] && hw_enabled() && CGLSetCurrentContext(NULL) != kCGLNoError)
+      return 0;
+    for (size_t i = 0; i < 3; i++)
+      glx_current[i] = (uint64_t)c->i[i];
+    return 1;
+  }
   elf_gl_init();
   if (hw_enabled()) {
     int64_t result = 0;

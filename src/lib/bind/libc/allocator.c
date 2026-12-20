@@ -95,6 +95,9 @@ static void *allocate(size_t n,int zero,size_t alignment){
     if(getenv("EOM_TRACE_ALLOC"))fprintf(stderr,"[ALLOC] malloc(%zu) -> %p\n",n,ptr);
   }
 done:
+  if(!ptr&&getenv("GLPROCDBG"))
+    fprintf(stderr,"[ALLOC-NULL] n=%zu align=%zu used=%zu budget=%zu errno=%d\n",
+            n,alignment,used,budget,errno);
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
   return ptr;
 }

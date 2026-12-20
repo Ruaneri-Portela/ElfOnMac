@@ -104,6 +104,22 @@ int lfs_guest_is_applet(const char *name) {
   return 0;
 }
 
+/* /proc/self/exe must expose the guest-visible path: children exec it back
+ * through the guest root, and a host path would not resolve there. */
+static int guest_exe_path(char *out, size_t cap) {
+  const char *p = g_elf_path ? g_elf_path : "";
+  if (g_chroot_dir && *g_chroot_dir && *p) {
+    size_t rl = strlen(g_chroot_dir);
+    while (rl > 1 && g_chroot_dir[rl - 1] == '/')
+      rl--;
+    if (!strncmp(p, g_chroot_dir, rl) && (p[rl] == '/' || p[rl] == '\0')) {
+      const char *rest = p + rl;
+      return snprintf(out, cap, "%s", *rest ? rest : "/");
+    }
+  }
+  return snprintf(out, cap, "%s", p);
+}
+
 void lfs_set_context(const char *elf_path, const char **argv, int argc,
                      uint64_t image_base, uint64_t image_size) {
   g_elf_path = elf_path ? elf_path : "";
@@ -1386,7 +1402,9 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     return 0;
   }
   if (!strcmp(p, "/proc/self/exe")) {
-    *out = strdup(g_elf_path);
+    char exe[EOM_PATH_CAP];
+    guest_exe_path(exe, sizeof(exe));
+    *out = strdup(exe);
     *len = strlen(*out);
     return 0;
   }
@@ -2615,10 +2633,12 @@ int lfs_readlink(const char *path, char *buf, size_t bufsiz) {
   if (!path)
     return -1;
   if (!strcmp(path, "/proc/self/exe")) {
-    size_t n = strlen(g_elf_path);
+    char exe[EOM_PATH_CAP];
+    guest_exe_path(exe, sizeof(exe));
+    size_t n = strlen(exe);
     if (n > bufsiz)
       n = bufsiz;
-    memcpy(buf, g_elf_path, n);
+    memcpy(buf, exe, n);
     return (int)n;
   }
   /* /sys/dev/block/<maj>:<min> e um symlink para ../../block/<nome>. */

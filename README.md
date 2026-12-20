@@ -62,6 +62,14 @@ checks BusyBox LZO compression/decompression.
 
 A missing Linux interpreter or libc can trigger the built-in libc fallback. Use `--libc-stub` to force it or `--no-libc-stub` to disable it. The bridge implements only a documented subset of Linux libc.
 
+`--kill` sends `SIGKILL` to every process registered in the session of the
+given `--root` (or of every root session owned by the current user when
+`--root` is omitted). It is meant for cleaning up leftover guest processes.
+
+The native backend can use the [VA-API shim](docs/USAGE.md#va-api-video-acceleration)
+to encode and decode H.264 Main through macOS VideoToolbox. It is opt-in and
+independent of `--gpu`.
+
 ## Project layout
 
 | Path | Responsibility |

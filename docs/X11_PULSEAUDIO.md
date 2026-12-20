@@ -99,7 +99,7 @@ For applications that use MIT-SHM, use `DISPLAY=unix/:0`:
 DISPLAY=unix/:0 ./build/ElfOnMac --root assets/eom-alpine --x11 /usr/bin/xset q
 ```
 
-For OpenGL, see `--gl` in [USAGE](USAGE.md).
+For OpenGL, see `--gpu` in [USAGE](USAGE.md).
 
 ### 5. Common X11 problems
 

@@ -11,6 +11,8 @@ set(COMMON_SOURCES
   src/lib/bind/graphics/opencl_handles.c
   src/lib/bind/graphics/opencl_memory.c
   src/lib/bind/graphics/vulkan.c
+  src/lib/bind/graphics/video_bridge.c
+  src/lib/bind/graphics/video_toolbox.c
   src/lib/bind/graphics/macos_window.m
   src/lib/core/elf/dynamic_loader.c
   src/lib/core/elf/relocation.c
@@ -54,6 +56,7 @@ elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   enable_language(ASM)
   set(ARCH_SOURCES src/lib/engine/native/arm64/syscall_hook.c
                    src/lib/engine/native/arm64/trampoline.s
+                   src/lib/engine/native/arm64/x18_abi.c
                    src/lib/engine/native/arm64/libc_jump.s)
 else()
   message(FATAL_ERROR "Unsupported architecture: ${EOM_ARCH}")
@@ -128,6 +131,8 @@ file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/bind/include/GL DESTINATION ${CMAK
 target_include_directories(ElfOnMacCore PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
 target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenGL")
 target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenCL")
+target_link_libraries(ElfOnMacCore PRIVATE
+  "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
 target_link_libraries(ElfOnMacCore PRIVATE "-framework IOKit" "-framework CoreFoundation")
 target_link_libraries(ElfOnMacCore PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework Metal")
 target_link_libraries(ElfOnMacCore PRIVATE ${X11_LIBRARY})
@@ -153,9 +158,13 @@ if(EOM_ENABLE_HVF AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
   target_compile_definitions(ElfOnMac PRIVATE EOM_ENABLE_HVF=1)
   target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(ElfOnMacCore PRIVATE ${EOM_HYPERVISOR_FRAMEWORK})
-  add_custom_command(TARGET ElfOnMac POST_BUILD
-    COMMAND codesign --force --sign - --entitlements
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/engine/hvf/arm64/entitlements.plist"
-      "$<TARGET_FILE:ElfOnMac>"
-    VERBATIM)
 endif()
+
+# Entitlements for the executable that runs guest code: hypervisor (HVF) and
+# the custom x18 ABI used by the native ARM64 backend. Runs after fixlibs so
+# the final signature carries them.
+add_custom_command(TARGET ElfOnMac POST_BUILD
+  COMMAND codesign --force --sign - --entitlements
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/entitlements.plist"
+    "$<TARGET_FILE:ElfOnMac>"
+  VERBATIM)

@@ -6,6 +6,7 @@
 #define EOM_LIBC_CODE_SIZE 65536
 typedef long (*eom_libc_fn)(long,long,long,long,long,long);
 eom_libc_fn eom_libc_hook(long nr);
+int eom_libc_stub_active(void);
 int eom_libc_prepare(void *storage, size_t size);
 uint64_t eom_libc_resolve(const char *name);
 int eom_libc_relocate(int fd, const void *header, void *base,

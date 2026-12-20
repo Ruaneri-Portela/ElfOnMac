@@ -63,11 +63,13 @@ static int libc_name(const char *s) {
 }
 /* Dependencies whose entry points the stub provides itself. A guest may
  * still fail later on an unimplemented symbol, but the library itself does
- * not have to be loaded: none of its Linux ABI structures reach Darwin. */
+ * not have to be loaded: none of its Linux ABI structures reach Darwin.
+ * libpcre2 is not listed: when the rootfs ships it, its real symbols are
+ * preferable to the stub's small fallback set. */
 static int shimmed_name(const char *s) {
   const char *slash = strrchr(s, '/');
   if (slash) s = slash + 1;
-  return !strncmp(s,"libselinux.so",13) || !strncmp(s,"libpcre2-8.so",13) ||
+  return !strncmp(s,"libselinux.so",13) ||
          !strncmp(s,"libpthread.so",13) || !strncmp(s,"libdl.so",8) ||
          !strncmp(s,"librt.so",8);
 }
@@ -216,7 +218,181 @@ extern void eom_libc_note_copy(const char *,void *);
 static void *stub_relr_slot(void *ctx,uint64_t va){
   return ptr(ctx,va,8,PF_W);
 }
-static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t bytes){
+/* ---- static TLS -------------------------------------------------------
+ * Layout follows musl aarch64 (TLS_ABOVE_TP): the guest TP points at the
+ * thread control block and module TLS blocks live above it, the executable
+ * first at GAP_ABOVE_TP (arch/aarch64/pthread_arch.h). The stub owns TP, so
+ * it fills the TPREL/DTPMOD/DTPOFF relocations itself. */
+#ifndef R_AARCH64_TLSDESC
+#define R_AARCH64_TLSDESC 1031
+#endif
+#ifndef R_AARCH64_TLS_DTPMOD64
+#define R_AARCH64_TLS_DTPMOD64 1028
+#define R_AARCH64_TLS_DTPREL64 1029
+#define R_AARCH64_TLS_TPREL64 1030
+#endif
+#define EOM_TLS_MAX 32
+#define EOM_TLS_GAP 16
+static struct {
+  uint64_t offset, size, filesz;
+  const uint8_t *image, *sym, *str;
+  uint64_t strsz, nsym;
+} eom_tls_mods[EOM_TLS_MAX];
+static unsigned eom_tls_count;
+/* The executable's baked TPREL immediates assume it starts at GAP_ABOVE_TP,
+ * independent of load order (musl installs the main app first). Reserve that
+ * window so dependencies loaded before it cannot shift its offset. */
+#define EOM_TLS_RESERVE (64 * 1024)
+static uint64_t eom_tls_used = EOM_TLS_GAP;
+static int eom_tls_dep_started;
+static int tls_find_by_name(const char *name, unsigned *module, uint64_t *value);
+extern uintptr_t g_guest_tp;
+
+uint64_t eom_tls_module_offset(unsigned module) {
+  if (!module || module > eom_tls_count)
+    return 0;
+  return eom_tls_mods[module - 1].offset;
+}
+
+/* TLSDESC resolver: x0 is the descriptor itself (aarch64 ABI), and its
+ * second word is the TP-relative offset the caller adds to the thread
+ * pointer. Same layout as musl's __tlsdesc_static. */
+uint64_t eom_tlsdesc_static(uint64_t *desc) {
+  return desc ? desc[1] : 0;
+}
+static int tls_register(const uint8_t *, size_t, size_t, size_t, int, unsigned *);
+
+/* Look up an undefined TLS symbol in the registered modules. */
+static int tls_find_by_name(const char *name, unsigned *module, uint64_t *value) {
+  for (unsigned mi = 0; mi < eom_tls_count; mi++) {
+    const uint8_t *msym = eom_tls_mods[mi].sym, *mstr = eom_tls_mods[mi].str;
+    if (!msym || !mstr || !eom_tls_mods[mi].nsym)
+      continue;
+    for (unsigned si = 1; si < eom_tls_mods[mi].nsym; si++) {
+      Elf64_Sym cand;
+      memcpy(&cand, msym + si * sizeof(Elf64_Sym), sizeof(cand));
+      if (cand.st_name >= eom_tls_mods[mi].strsz)
+        break;
+      if (strcmp((const char *)mstr + cand.st_name, name))
+        continue;
+      if (cand.st_shndx == SHN_UNDEF)
+        continue;
+      if (ELF64_ST_TYPE(cand.st_info) != STT_TLS)
+        continue;
+      *module = mi + 1;
+      *value = cand.st_value;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Called by the guest ELF loader for dependences: registers their TLS block
+ * and returns its module id (0 on failure). */
+unsigned eom_tls_module_add(const uint8_t *image, size_t filesz, size_t memsz,
+                            size_t align, const uint8_t *sym,
+                            const uint8_t *str, uint64_t strsz,
+                            uint64_t nsym) {
+  unsigned id = 0;
+  if (tls_register(image, filesz, memsz, align, 0, &id))
+    return 0;
+  eom_tls_mods[id - 1].sym = sym;
+  eom_tls_mods[id - 1].str = str;
+  eom_tls_mods[id - 1].strsz = strsz;
+  eom_tls_mods[id - 1].nsym = nsym;
+  return id;
+}
+
+/* Fills a TLS relocation slot for a module relocated by the ELF loader. */
+int eom_tls_relocate(uint32_t type, uint64_t *site, unsigned self_id,
+                     uint64_t st_value, const char *sym_name, int sym_defined,
+                     uint64_t addend) {
+  unsigned module = self_id;
+  uint64_t val = st_value;
+  if (!sym_defined && !tls_find_by_name(sym_name, &module, &val))
+    return -1;
+  if (!module)
+    return -1;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[TLSREL] type=%u self=%u name=%s def=%d val=%llu addend=%lld module=%u\n",
+            type, self_id, sym_name ? sym_name : "?", sym_defined,
+            (unsigned long long)st_value, (long long)addend, module);
+  if (type == R_AARCH64_TLS_DTPMOD64)
+    *site = module;
+  else if (type == R_AARCH64_TLS_DTPREL64)
+    *site = eom_tls_module_offset(module) + val + addend;
+  else if (type == R_AARCH64_TLS_TPREL64)
+    *site = eom_tls_module_offset(module) + val + addend;
+  else if (type == R_AARCH64_TLSDESC) {
+    site[0] = (uint64_t)(uintptr_t)&eom_tlsdesc_static;
+    site[1] = eom_tls_module_offset(module) + val + addend;
+  } else
+    return -1;
+  return 0;
+}
+
+void eom_tls_module_remove(unsigned module) {
+  if (!module || module > eom_tls_count)
+    return;
+  eom_tls_mods[module - 1].sym = NULL;
+  eom_tls_mods[module - 1].str = NULL;
+  eom_tls_mods[module - 1].nsym = 0;
+}
+
+uint64_t eom_tls_thread_size(void) { return eom_tls_used + 256; }
+int eom_tls_copy_thread(uintptr_t tp) {
+  if (!tp)
+    return -1;
+  for (unsigned i = 0; i < eom_tls_count; i++) {
+    memcpy((void *)(tp + eom_tls_mods[i].offset), eom_tls_mods[i].image,
+           eom_tls_mods[i].filesz);
+    memset((void *)(tp + eom_tls_mods[i].offset + eom_tls_mods[i].filesz), 0,
+           eom_tls_mods[i].size - eom_tls_mods[i].filesz);
+  }
+  return 0;
+}
+
+static int tls_register(const uint8_t *image, size_t filesz, size_t memsz,
+                        size_t align, int is_main, unsigned *id) {
+  if (eom_tls_count == EOM_TLS_MAX || !align || (align & (align - 1)))
+    return -1;
+  uint64_t offset;
+  if (is_main) {
+    /* app.tls.offset = GAP_ABOVE_TP + (-GAP + image) & (align-1) */
+    offset = EOM_TLS_GAP + ((uint64_t)((int64_t)(uintptr_t)image - EOM_TLS_GAP) &
+                            (uint64_t)(align - 1));
+    if (offset + memsz > EOM_TLS_RESERVE)
+      return -1;
+  } else {
+    if (!eom_tls_dep_started) {
+      eom_tls_dep_started = 1;
+      if (eom_tls_used < EOM_TLS_RESERVE)
+        eom_tls_used = EOM_TLS_RESERVE;
+    }
+    offset = eom_tls_used +
+             ((uint64_t)((int64_t)(uintptr_t)image - (int64_t)eom_tls_used) &
+              (uint64_t)(align - 1));
+  }
+  if (!g_guest_tp || offset + memsz > (1u << 19))
+    return -1;
+  memcpy((void *)(g_guest_tp + offset), image, filesz);
+  memset((void *)(g_guest_tp + offset + filesz), 0, memsz - filesz);
+  eom_tls_mods[eom_tls_count].offset = offset;
+  eom_tls_mods[eom_tls_count].size = memsz;
+  eom_tls_mods[eom_tls_count].filesz = filesz;
+  eom_tls_mods[eom_tls_count].image = image;
+  eom_tls_count++;
+  if (!is_main || offset + memsz > eom_tls_used)
+    eom_tls_used = offset + memsz;
+  *id = eom_tls_count;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[TLS] module %u offset=%#llx size=%llu align=%zu image=%p\n",
+            *id, (unsigned long long)offset, (unsigned long long)memsz, align,
+            (const void *)image);
+  return 0;
+}
+
+static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t bytes,unsigned tls_id){
   if(!bytes)return 0;
   const uint8_t *table=ptr(im,va,bytes,PF_R);
   if(!table||bytes%sizeof(Elf64_Rela))return -1;
@@ -251,11 +427,74 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
       eom_libc_note_copy(name,dst);
       continue;
     }
+    if(arm&&type==R_AARCH64_TLSDESC){
+      /* Two-word descriptor {resolver, offset}: the resolver returns the
+       * offset to add to the guest TP. */
+      uint64_t idx=ELF64_R_SYM(r.r_info);
+      if(!str||d->syment!=sizeof(Elf64_Sym)||idx>(UINT64_MAX-d->sym)/sizeof(Elf64_Sym))return -1;
+      const void *sp=ptr(im,d->sym+idx*sizeof(Elf64_Sym),sizeof(Elf64_Sym),PF_R);
+      if(!sp)return -1;
+      Elf64_Sym s;memcpy(&s,sp,sizeof(s));
+      unsigned module=tls_id;
+      if(s.st_shndx==SHN_UNDEF){
+        if(s.st_name>=d->strsz)return -1;
+        const char *tname=(const char *)str+s.st_name;
+        unsigned found=0;uint64_t fval=0;
+        if(!tls_find_by_name(tname,&found,&fval))return -1;
+        module=found;s.st_value=fval;
+      }
+      if(!module)return -1;
+      uint64_t *tslot=(uint64_t *)ptr(im,r.r_offset,16,PF_W);
+      if(!tslot)return -1;
+      if(getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr,"[TLSDESC] module=%u val=%llu addend=%lld\n",module,
+                (unsigned long long)s.st_value,(long long)r.r_addend);
+      tslot[0]=(uint64_t)(uintptr_t)&eom_tlsdesc_static;
+      tslot[1]=eom_tls_module_offset(module)+s.st_value+(uint64_t)r.r_addend;
+      continue;
+    }
     void *slot=ptr(im,r.r_offset,8,PF_W);
     if(!slot)return -1;
     uint64_t value=0;
     if(type==(arm?R_AARCH64_RELATIVE:R_X86_64_RELATIVE)){
       value=bias+(uint64_t)r.r_addend;
+    }else if(arm&&(type==R_AARCH64_TLS_TPREL64||type==R_AARCH64_TLS_DTPMOD64||
+                  type==R_AARCH64_TLS_DTPREL64)){
+      uint64_t idx=ELF64_R_SYM(r.r_info);
+      if(!str||d->syment!=sizeof(Elf64_Sym)||idx>(UINT64_MAX-d->sym)/sizeof(Elf64_Sym))return -1;
+      const void *sp=ptr(im,d->sym+idx*sizeof(Elf64_Sym),sizeof(Elf64_Sym),PF_R);
+      if(!sp)return -1;
+      Elf64_Sym s;memcpy(&s,sp,sizeof(s));
+      if(s.st_shndx==SHN_UNDEF){
+        /* Cross-module TLS: find the module that defines the name. */
+        if(s.st_name>=d->strsz)return -1;
+        const char *tname=(const char *)str+s.st_name;
+        unsigned found=0;
+        Elf64_Sym fs;memset(&fs,0,sizeof(fs));
+        for(unsigned mi=0;mi<eom_tls_count&&!found;mi++){
+          const uint8_t *msym=eom_tls_mods[mi].sym,*mstr=eom_tls_mods[mi].str;
+          if(!msym||!mstr)continue;
+          for(unsigned si=1;;si++){
+            Elf64_Sym cand;
+            memcpy(&cand,msym+si*sizeof(Elf64_Sym),sizeof(cand));
+            if(cand.st_name==0&&cand.st_info==0&&cand.st_shndx==0)break;
+            if(cand.st_name>=eom_tls_mods[mi].strsz)break;
+            if(strcmp((const char *)mstr+cand.st_name,tname))continue;
+            if(cand.st_shndx==SHN_UNDEF)continue;
+            if(ELF64_ST_TYPE(cand.st_info)!=STT_TLS)continue;
+            found=mi+1;fs=cand;break;
+          }
+        }
+        if(!found)return -1;
+        tls_id=found;s=fs;
+      }
+      if(!tls_id)return -1;
+      if(type==R_AARCH64_TLS_DTPMOD64)
+        value=tls_id;
+      else if(type==R_AARCH64_TLS_DTPREL64)
+        value=eom_tls_module_offset(tls_id)+s.st_value+(uint64_t)r.r_addend;
+      else
+        value=eom_tls_module_offset(tls_id)+s.st_value+(uint64_t)r.r_addend;
     }else if(type==(arm?R_AARCH64_ABS64:R_X86_64_64)||
              type==(arm?R_AARCH64_GLOB_DAT:R_X86_64_GLOB_DAT)||
              type==(arm?R_AARCH64_JUMP_SLOT:R_X86_64_JUMP_SLOT)){
@@ -280,25 +519,135 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
       }
       if(arm||type==R_X86_64_64)value+=(uint64_t)r.r_addend;
     }else{
-      fprintf(stderr,"[-] libc stub: unsupported relocation %u\n",type);
+      fprintf(stderr,"[-] libc stub: unsupported relocation %u tls_id=%u base=%p\n",type,tls_id,(void*)im->base);
       return -1;
     }
     memcpy(slot,&value,8);
   }
   return 0;
 }
+static int tls_bridge_active(void) { return 1; }
+static void tls_bridge_install(void) {
+  extern int (*elf_tls_active)(void);
+  extern unsigned (*elf_tls_module_add)(const uint8_t *, size_t, size_t, size_t,
+                                        const uint8_t *, const uint8_t *, uint64_t,
+                                        uint64_t);
+  extern int (*elf_tls_relocate)(uint32_t, uint64_t *, unsigned, uint64_t,
+                                 const char *, int, uint64_t);
+  elf_tls_active = tls_bridge_active;
+  elf_tls_module_add = eom_tls_module_add;
+  elf_tls_relocate = eom_tls_relocate;
+  extern void (*elf_tls_module_remove)(unsigned);
+  elf_tls_module_remove = eom_tls_module_remove;
+}
+static int load_guest_dependency(const char *name, unsigned machine,
+                                 char *loaded, size_t loaded_cap);
+/* dlopen bridge: loads a guest shared object into the same table as the
+ * DT_NEEDED graph. Returns 1 on success. */
+int eom_libc_dlopen(const char *name) {
+  if (!name || !*name)
+    return 0;
+  if (!load_guest_dependency(name, arch_machine(), NULL, 0))
+    return 0;
+  extern int elf_dyn_find_object(const char *name);
+  int idx = elf_dyn_find_object(name);
+  return idx >= 0 ? idx + 1 : 1;
+}
+
+/* Loads a dependency and, recursively, its own DT_NEEDED entries: the guest
+ * dynamic linker would resolve the whole graph, and the stub has no other
+ * place to do it. */
+static int load_guest_dependency(const char *name, unsigned machine,
+                                 char *loaded, size_t loaded_cap);
+static int load_guest_dependency_tree(const char *name, unsigned machine) {
+  static int depth;
+  char loaded[EOM_PATH_CAP] = "";
+  if (depth > 16)
+    return 0;
+  depth++;
+  int ok = load_guest_dependency(name, machine, loaded, sizeof(loaded));
+  if (ok) {
+    int n = elf_dyn_needed_count(loaded);
+    for (int i = 0; i < n; i++) {
+      const char *dep = elf_dyn_needed_name(loaded, i);
+      if (dep && !libc_name(dep) && !shimmed_name(dep))
+        load_guest_dependency_tree(dep, machine);
+    }
+  }
+  depth--;
+  return ok;
+}
+
+/* Loads one DT_NEEDED name from ELFONMAC_LIB_PATH or the guest rootfs.
+ * Returns 1 when the object is mapped and relocated. */
+static int load_guest_dependency(const char *name, unsigned machine,
+                                 char *loaded, size_t loaded_cap) {
+  const char *dir = getenv("ELFONMAC_LIB_PATH");
+  if (!dir) dir = "/tmp/elfonmac_lib";
+  char path[EOM_PATH_CAP];
+  if (snprintf(path, sizeof(path), "%s/%s", dir, name) < (int)sizeof(path) &&
+      !elf_dyn_load(path)) {
+    if (loaded) snprintf(loaded, loaded_cap, "%s", path);
+    return 1;
+  }
+  const char *dirs[] = {"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib",
+    machine == EM_AARCH64 ? "/lib/aarch64-linux-gnu" : "/lib/x86_64-linux-gnu",
+    machine == EM_AARCH64 ? "/usr/lib/aarch64-linux-gnu" : "/usr/lib/x86_64-linux-gnu",
+    NULL};
+  for (unsigned gi = 0; dirs[gi]; gi++) {
+    char gp[EOM_PATH_CAP], host[EOM_PATH_CAP];
+    if (snprintf(gp, sizeof(gp), "%s/%s", dirs[gi], name) >= (int)sizeof(gp) ||
+        !library_elf_exists(gp, machine))
+      continue;
+    const char *hp = map_guest_path(gp, host, sizeof(host));
+    if (!hp)
+      continue;
+    if (!elf_dyn_load(hp)) {
+      if (loaded) snprintf(loaded, loaded_cap, "%s", hp);
+      return 1;
+    }
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] guest dependency load failed path=%s errno=%d\n", hp, errno);
+  }
+  return 0;
+}
+
+/* Program headers of the main executable, for dl_iterate_phdr. The image is
+ * relocated once; the copy outlives phdrs(). */
+static const Elf64_Phdr *g_main_phdr;
+static unsigned g_main_phnum;
+static uintptr_t g_main_addr;
+const void *eom_main_phdr(unsigned *num, uintptr_t *addr) {
+  if (num) *num = g_main_phnum;
+  if (addr) *addr = g_main_addr;
+  return g_main_phdr;
+}
+
 int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t hi){
   image_t im={.eh=header,.base=base,.lo=lo,.hi=hi};
+  tls_bridge_install();
   /* R_AARCH64_COPY may initialize the guest's __environ object below. */
   eom_libc_set_env((char **)g_guest_envp);
   if(phdrs(fd,im.eh,&im.ph))return -1;
+  if(!g_main_phdr&&im.eh->e_phnum){
+    g_main_phdr=malloc((size_t)im.eh->e_phnum*sizeof(Elf64_Phdr));
+    if(g_main_phdr){
+      memcpy((void *)g_main_phdr,im.ph,(size_t)im.eh->e_phnum*sizeof(Elf64_Phdr));
+      g_main_phnum=im.eh->e_phnum;
+      g_main_addr=(uintptr_t)base-lo;
+    }
+  }
   int rc=-1;
   const char *failure="unsupported ELF dynamic metadata";
   dynamic_t d={.syment=sizeof(Elf64_Sym),.relaent=sizeof(Elf64_Rela),.relrent=8};
+  Elf64_Phdr *tls_ph=NULL;
+  unsigned tls_id=0;
+  int main_image=0;
   const uint8_t *dyn=NULL;uint64_t dynsz=0;
   for(unsigned i=0;i<im.eh->e_phnum;i++){
     Elf64_Phdr *p=&im.ph[i];
-    if(p->p_type==PT_TLS && p->p_memsz){fprintf(stderr,"[-] libc stub: ELF TLS is not supported\n");goto done;}
+    if(p->p_type==PT_INTERP)main_image=1;
+    if(p->p_type==PT_TLS && p->p_memsz){tls_ph=p;continue;}
     if(p->p_type==PT_DYNAMIC){
       if(dyn||p->p_memsz%sizeof(Elf64_Dyn)){
         failure="invalid or duplicate PT_DYNAMIC";
@@ -306,6 +655,15 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
       }
       dyn=ptr(&im,p->p_vaddr,p->p_memsz,PF_R);dynsz=p->p_memsz;
       if(!dyn){failure="PT_DYNAMIC is outside readable PT_LOAD";goto done;}
+    }
+  }
+  if(tls_ph){
+    const uint8_t *tls_image=ptr(&im,tls_ph->p_vaddr,
+                                 tls_ph->p_filesz?tls_ph->p_filesz:1,PF_R);
+    if(!tls_image||tls_register(tls_image,tls_ph->p_filesz,tls_ph->p_memsz,
+                               tls_ph->p_align,main_image,&tls_id)){
+      failure="unsupported TLS segment";
+      goto done;
     }
   }
   if(!dyn){failure="missing PT_DYNAMIC";goto done;}
@@ -347,6 +705,13 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     goto done;
   }
   const char *str=ptr(&im,d.str,d.strsz,PF_R);
+  char retry_names[32][256];
+  int retry_count=0;
+  if(tls_id&&tls_id<=eom_tls_count){
+    eom_tls_mods[tls_id-1].sym=ptr(&im,d.sym,1,PF_R);
+    eom_tls_mods[tls_id-1].str=ptr(&im,d.str,1,PF_R);
+    eom_tls_mods[tls_id-1].strsz=d.strsz;
+  }
   for(uint64_t off=0;off<dynsz;off+=sizeof(Elf64_Dyn)){
     Elf64_Dyn e;memcpy(&e,dyn+off,sizeof(e));
     if(e.d_tag==DT_NULL)break;
@@ -364,19 +729,62 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     if(shimmed_name(name))continue;
     if((im.eh->e_machine==EM_X86_64 || im.eh->e_machine==EM_AARCH64) &&
        !strchr(name,'/')){
-      const char *dir=getenv("ELFONMAC_LIB_PATH");if(!dir)dir="/tmp/elfonmac_lib";
-      char path[EOM_PATH_CAP];
-      if(snprintf(path,sizeof(path),"%s/%s",dir,name)<(int)sizeof(path)){
-        int load_rc=elf_dyn_load(path);
-        if(!load_rc)continue;
-        if(getenv("ELFONMAC_DEBUG"))
-          fprintf(stderr,"[DYN] dependency load failed path=%s machine=%u\n",
-                  path,im.eh->e_machine);
+      if(load_guest_dependency_tree(name, im.eh->e_machine))
+        continue;
+      /* A dependency can reference symbols of a later DT_NEEDED entry
+       * (libzip needs libzstd): retry it once everything else is loaded. */
+      if(retry_count < 32){
+        snprintf(retry_names[retry_count], sizeof(retry_names[0]), "%s", name);
+        retry_count++;
+        continue;
       }
     }
     fprintf(stderr,"[-] libc stub: unsupported dependency %s\n",name);
     failure="unsupported dependency";
     goto done;
+  }
+  /* Retry until no progress: dependencies can reference each other in any
+   * DT_NEEDED order (libcurl -> libcrypto -> ...). */
+  for(int pass=0;retry_count&&pass<32;pass++){
+    char next[32][256];
+    int nnext=0;
+    for(int ri=0;ri<retry_count;ri++)
+      if(!load_guest_dependency_tree(retry_names[ri], im.eh->e_machine))
+        snprintf(next[nnext++],sizeof(next[0]),"%s",retry_names[ri]);
+    int before=retry_count;
+    memcpy(retry_names,next,sizeof(next[0])*(size_t)nnext);
+    retry_count=nnext;
+    if(!retry_count)break;
+    if(nnext==before)break;
+  }
+  if(retry_count){
+    fprintf(stderr,"[-] libc stub: unsupported dependency %s\n",retry_names[0]);
+    failure="unsupported dependency";
+    goto done;
+  }
+  {
+    /* Everything is mapped now: fill the deferred relocations. */
+    extern int elf_dyn_resolve_pending(void);
+    extern const char *elf_dyn_pending_name(void);
+    if(elf_dyn_resolve_pending()){
+      fprintf(stderr,"[-] libc stub: unresolved symbol %s\n",
+              elf_dyn_pending_name()?elf_dyn_pending_name():"?");
+      failure="unresolved dependency symbol";
+      goto done;
+    }
+  }
+
+  {
+    /* Stub-loaded objects are host mappings: expose them to the crash
+     * handler's module table so fault pcs get a module+offset. */
+    extern int elf_dyn_object_count(void);
+    extern int elf_dyn_object_span(int, uintptr_t *, size_t *, const char **);
+    int objects=elf_dyn_object_count();
+    for(int oi=0;oi<objects;oi++){
+      uintptr_t obase=0;size_t osize=0;const char *oname=0;
+      if(!elf_dyn_object_span(oi,&obase,&osize,&oname)&&obase&&osize)
+        eom_add_module(obase,osize,oname?oname:"?");
+    }
   }
   if(d.relrsz&&(!d.relr||d.relrent!=8||
      eom_relr_apply(ptr(&im,d.relr,d.relrsz,PF_R),d.relrsz,d.relr,
@@ -384,9 +792,33 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     failure="unsupported or invalid RELR relocations";
     goto done;
   }
-  if(relocs(&im,&d,d.rela,d.relasz)||relocs(&im,&d,d.plt,d.pltsz)){
+  if(relocs(&im,&d,d.rela,d.relasz,tls_id)||relocs(&im,&d,d.plt,d.pltsz,tls_id)){
     failure="unsupported symbol or relocation";
     goto done;
+  }
+  {
+    /* musl runs dependency constructors before the application's init
+     * array; the stub is the only one who can do it here. */
+    extern int elf_dyn_object_count(void);
+    extern int elf_dyn_object_init(int, uint64_t *, uint64_t *, uint64_t *);
+    int objects = elf_dyn_object_count();
+    for (int oi = objects - 1; oi >= 0; oi--) {
+      uint64_t init = 0, ia = 0, ic = 0;
+      if (elf_dyn_object_init(oi, &init, &ia, &ic))
+        continue;
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[CTOR] object %d init=%#llx array=%#llx count=%llu\n",
+                oi, (unsigned long long)init, (unsigned long long)ia,
+                (unsigned long long)ic);
+      if (init)
+        ((void (*)(int, char **, char **))init)(0, NULL, NULL);
+      for (uint64_t k = 0; k < ic; k++) {
+        uint64_t fn = 0;
+        memcpy(&fn, (const void *)(uintptr_t)(ia + k * 8), 8);
+        if (fn)
+          ((void (*)(void))fn)();
+      }
+    }
   }
   uint64_t init=d.init?(uintptr_t)ptr(&im,d.init,1,PF_X):0;
   uint64_t fini=d.fini?(uintptr_t)ptr(&im,d.fini,1,PF_X):0;

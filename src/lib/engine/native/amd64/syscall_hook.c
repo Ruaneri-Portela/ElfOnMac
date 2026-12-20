@@ -29,6 +29,7 @@
 #include "opencl_bridge.h"
 #include "openal_bridge.h"
 #include "vulkan_bridge.h"
+#include "video_bridge.h"
 #include "nethelper.h"
 extern int dumphelper(const char*,int,char**);
 extern int64_t elf_x11_call(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -688,6 +689,8 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
   }
   if (nr == EOM_VULKAN_SYSCALL)
     return eom_vulkan_dispatch((uint64_t)a0);
+  if (nr == EOM_VIDEO_SYSCALL)
+    return eom_video_dispatch((uint64_t)a0);
   switch (nr) {
   case 41: return hook_socket((int)a0, (int)a1, (int)a2);
   case 42: return hook_connect((int)a0, (const void *)a1, a2); /* connect */
@@ -1937,3 +1940,9 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
 
 /* Sem estado JIT por imagem a resetar nesta metade. */
 void arch_reset_jit_region(void) {}
+void eom_syscall_ring_dump(void) {}
+void arch_set_arena_range(uint64_t base, uint64_t size) {
+  (void)base;
+  (void)size;
+}
+void arch_set_arena_floor(uintptr_t floor) { (void)floor; }

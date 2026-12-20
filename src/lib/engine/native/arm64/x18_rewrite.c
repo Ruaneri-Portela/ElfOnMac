@@ -376,8 +376,11 @@ static uint64_t hash_image(const uint8_t *p, size_t n) {
 }
 
 static const char *cache_dir(void) {
-  const char *t = getenv("TMPDIR");
-  return t && *t ? t : "/tmp";
+  /* Fixed by default: parent and exec'd children can have different TMPDIR
+   * values (the guest environment may not carry it), and a per-process path
+   * turned every child into a full re-analysis. */
+  const char *d = getenv("EOM_X18_CACHE_DIR");
+  return d && *d ? d : "/tmp";
 }
 
 typedef struct {
@@ -615,9 +618,25 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
   uint8_t *text_host = base + (text->sh_addr - lo);
   struct timespec t0, t1, t2, t3;
   clock_gettime(CLOCK_MONOTONIC, &t0);
-  /* Patch-list cache keyed by the whole mapped image: the first run pays the
-   * analysis, later runs apply the validated list in microseconds. */
-  uint64_t cache_key = hash_image(base, (size_t)(hi - lo));
+  /* Patch-list cache keyed by the ELF file identity, not by the mapped
+   * image: re-execs inherit trampoline bytes written into the image's
+   * inter-section holes, which changed the image hash and forced a full
+   * re-analysis every time. cache_apply validates every old instruction
+   * word against the current image, so a stale key is still safe. */
+  uint64_t cache_key;
+  struct stat fst;
+  if (fstat(fd, &fst) == 0) {
+    cache_key = 0xcbf29ce484222325ULL;
+    uint64_t id[5] = {(uint64_t)fst.st_dev, (uint64_t)fst.st_ino,
+                     (uint64_t)fst.st_size, (uint64_t)fst.st_mtimespec.tv_sec,
+                     (uint64_t)fst.st_mtimespec.tv_nsec};
+    for (size_t k = 0; k < sizeof(id) / sizeof(id[0]); k++) {
+      cache_key ^= id[k];
+      cache_key *= 0x100000001b3ULL;
+    }
+  } else {
+    cache_key = hash_image(base, (size_t)(hi - lo));
+  }
   if (!getenv("EOM_X18_NO_CACHE")) {
     int cached = cache_apply(cache_key, text_host, text->sh_addr,
                              text->sh_size / 4);
@@ -786,10 +805,11 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
       for (size_t k = 0; k < nr; k++) {
         uint32_t i = rw.region[k];
         insn_t *d = &rw.ins[i];
-        if (i < span_first || i > span_last)
-          continue;
-        if (d->kind == K_CALL)
+        if (i >= span_first && i <= span_last && d->kind == K_CALL)
           call_between = 1;
+        /* Any use anywhere in the analysed region disqualifies the
+         * substitute. Checking only the x18 span once accepted a register
+         * that a loop around the span kept live (Chromium's bitmap scan). */
         if ((d->reads | d->writes) & (1u << c))
           conflict = 1;
       }

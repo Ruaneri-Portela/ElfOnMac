@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "elfonmac.h"
+#include "video_bridge.h"
 #include "elf.h"
 #include "linuxfs.h"
 #include "lfs_cursor.h"
 #include "x18_rewrite.h"
+#include "x18_abi.h"
 #include "host_compat.h"
 #include "guest_paths.h"
 #include "guest_vm.h"
@@ -79,7 +81,46 @@
 /* Registo de modulos (main.c, interp, bibliotecas mapeadas em runtime). */
 eom_module_t g_eom_modules[EOM_MODULE_MAX];
 int g_eom_nmodules;
+/* Diagnostic watchpoint target shared with thread_starter and loader. */
+uintptr_t g_watch_slot;
 
+/* Best-effort DT_SONAME of an already mapped module, so anonymous names
+ * (memfd-backed libraries) still identify the library in logs. */
+static void module_soname(uintptr_t base, size_t size, char *out, size_t cap) {
+  out[0] = 0;
+  const Elf64_Ehdr *eh = (const void *)base;
+  if (cap < 2 || eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' ||
+      eh->e_phoff > (1u << 20) || eh->e_phnum > 256)
+    return;
+  const Elf64_Phdr *ph = (const void *)(base + eh->e_phoff);
+  uintptr_t dyn = 0;
+  size_t dynsz = 0;
+  for (unsigned i = 0; i < eh->e_phnum; i++)
+    if (ph[i].p_type == PT_DYNAMIC) {
+      dyn = base + ph[i].p_vaddr;
+      dynsz = ph[i].p_memsz;
+    }
+  if (!dyn || dynsz < sizeof(Elf64_Dyn))
+    return;
+  uint64_t strtab = 0, soname = 0;
+  for (Elf64_Dyn *d = (Elf64_Dyn *)dyn; (uintptr_t)d < dyn + dynsz && d->d_tag != DT_NULL; d++) {
+    if (d->d_tag == DT_STRTAB)
+      strtab = d->d_un.d_ptr;
+    else if (d->d_tag == DT_SONAME)
+      soname = d->d_un.d_val;
+  }
+  /* DT_STRTAB may be a link-time (relative) address or already relocated. */
+  if (strtab && strtab < base)
+    strtab += base;
+  if (strtab >= base && strtab < base + size && soname < size - (strtab - base)) {
+    const char *str = (const char *)(uintptr_t)(strtab + soname);
+    size_t n = 0;
+    while (n + 1 < cap && n < 127 && str[n] >= 0x20 && str[n] < 0x7f)
+      n++;
+    if (n && !str[n])
+      snprintf(out, cap, "%s", str);
+  }
+}
 void eom_add_module(uintptr_t base, size_t size, const char *name) {
   if (!base || !size || g_eom_nmodules >= EOM_MODULE_MAX)
     return;
@@ -92,9 +133,28 @@ void eom_add_module(uintptr_t base, size_t size, const char *name) {
   m->base = base;
   m->size = size;
   snprintf(m->name, sizeof(m->name), "%s", name ? name : "?");
+  if (name && strstr(name, "memfd")) {
+    char soname[128];
+    module_soname(base, size, soname, sizeof(soname));
+    if (soname[0])
+      snprintf(m->name, sizeof(m->name), "%s(%s)", name, soname);
+  }
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[MOD] tid=%p pid=%d idx=%d base=%#lx size=%#zx %s\n", (void *)pthread_self(),
             (int)getpid(), g_eom_nmodules - 1, (unsigned long)base, size, m->name);
+#if defined(__arm64__) || defined(__aarch64__)
+  /* Diagnostic: catch the writer of SDL's global function-pointer slot. */
+  if (getenv("EOM_WATCH_SDL_SLOT") && name && strstr(name, "libSDL3")) {
+    extern int eom_hw_watch_all(uintptr_t);
+    static int armed;
+    if (!armed) {
+      g_watch_slot = base + 0x24cef0;
+      int rc = eom_hw_watch_all(g_watch_slot);
+      armed = 1;
+      fprintf(stderr, "[HW-WATCH] SDL slot %#lx armed rc=%d\n", (unsigned long)g_watch_slot, rc);
+    }
+  }
+#endif
 }
 
 const char *eom_module_name(uintptr_t addr, uintptr_t *offset) {
@@ -213,6 +273,57 @@ static int materialize_sys_tree(const char *guest, const char *host, unsigned de
 const char *g_chroot_dir;
 const char *g_loader_abs;
 
+/* JIT W^X state per thread, with the call site of the last enable, so a crash
+ * report can show who re-protected the arena. */
+/* Threads start in JIT execute mode; a write-mode default makes the first
+ * protect(0)/protect(state) pair restore write mode and the next JIT fetch
+ * fault with SIGBUS. */
+static _Thread_local int g_jit_wp_state = 1;
+static _Thread_local int g_jit_wp_depth;
+static _Thread_local uintptr_t g_jit_wp_caller;
+static _Thread_local uintptr_t g_jit_wp_hist[4];
+static _Thread_local int g_jit_wp_hist_n;
+void eom_jit_protect(int enable) {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+  /* Nesting-safe: only the 0<->1 transition touches the per-thread W^X
+   * state, so an inner protect(0/1) pair cannot flip the mode an outer
+   * writer still relies on. */
+  if (pthread_jit_write_protect_supported_np()) {
+    if (enable) {
+      if (g_jit_wp_depth > 0)
+        g_jit_wp_depth--;
+      if (g_jit_wp_depth == 0)
+        pthread_jit_write_protect_np(1);
+    } else {
+      if (g_jit_wp_depth == 0)
+        pthread_jit_write_protect_np(0);
+      g_jit_wp_depth++;
+    }
+  }
+#endif
+  g_jit_wp_state = enable;
+  uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+  if (enable)
+    g_jit_wp_caller = caller;
+  /* Ring of the last events; the low bit stores the requested state. */
+  for (int i = 3; i > 0; i--)
+    g_jit_wp_hist[i] = g_jit_wp_hist[i - 1];
+  g_jit_wp_hist[0] = (caller & ~(uintptr_t)1) | (uintptr_t)(enable & 1);
+  if (g_jit_wp_hist_n < 4)
+    g_jit_wp_hist_n++;
+}
+int eom_jit_protect_state(uintptr_t *caller) {
+  if (caller)
+    *caller = g_jit_wp_caller;
+  return g_jit_wp_state;
+}
+int eom_jit_protect_history(uintptr_t *out, int max) {
+  int n = g_jit_wp_hist_n < max ? g_jit_wp_hist_n : max;
+  for (int i = 0; i < n; i++)
+    out[i] = g_jit_wp_hist[i];
+  return n;
+}
+
 /* Retomada ao convidado: no ARM64 o sigreturn do Darwin perde x18; o stub
  * em arch/arm64/syscall.c o restaura antes de voltar ao PC interrompido. */
 static void eom_resume_guest(void *uctx) {
@@ -276,10 +387,10 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
    * codigo em arch/arm64/syscall.c). */
   int jit_write = pthread_jit_write_protect_supported_np();
   if (jit_write)
-    pthread_jit_write_protect_np(0);
+    eom_jit_protect(0);
   memcpy((void *)(uintptr_t)slot, &fixed, sizeof(fixed));
   if (jit_write)
-    pthread_jit_write_protect_np(1);
+    eom_jit_protect(1);
   {
     uint64_t check = 0;
     memcpy(&check, (void *)(uintptr_t)slot, sizeof(check));
@@ -1313,12 +1424,48 @@ static int mac_to_linux_open_flags(int f) {
  * ============================================================ */
 static void sem_undo_apply(void);
 static void sem_undo_record(int semid, int semnum, int adj);
+/* Terminate the descendants of a dying guest process: children must not
+ * keep running attached to a dead parent. EOM_KEEP_CHILDREN=1 opts out
+ * (daemons that deliberately detach). */
+static void kill_descendants(pid_t pid, int depth) {
+  if (depth > 32 || getenv("EOM_KEEP_CHILDREN"))
+    return;
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+  size_t n = 0;
+  if (sysctl(mib, 4, NULL, &n, NULL, 0) < 0 || !n)
+    return;
+  struct kinfo_proc *k = malloc(n);
+  if (!k)
+    return;
+  if (sysctl(mib, 4, k, &n, NULL, 0) < 0) {
+    free(k);
+    return;
+  }
+  int count = (int)(n / sizeof(*k));
+  for (int i = 0; i < count; i++) {
+    pid_t child = k[i].kp_proc.p_pid;
+    if (child <= 0 || k[i].kp_eproc.e_ppid != pid)
+      continue;
+    kill_descendants(child, depth + 1);
+    kill(child, SIGKILL);
+    if (elf_debug())
+      fprintf(stderr, "[TREE] pid %d exiting: killed child %d\n", (int)pid,
+              (int)child);
+  }
+  free(k);
+}
+
 long hook_exit_group(int code) {
   eom_tty_restore();
+  if (getenv("EOM_RING_ON_EXIT")) {
+    eom_syscall_ring_dump();
+    eom_open_fail_dump();
+  }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (elf_debug())
     fprintf(stderr, "[DBG] exit_group(%d) pid=%d\n", code, getpid());
   sem_undo_apply(); /* SEM_UNDO: desfaz ajustes do processo que sai */
+  kill_descendants(getpid(), 0);
   eom_root_session_close();
   _exit(code); /* exit_group terminates all host threads, not just caller */
 }
@@ -1653,7 +1800,7 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
     int reg = eom_vm_query((void *)gt, &rlo, &rhi, &rprot, &rsh, &ran);
     {
       sigset_t cur;
-      sigprocmask(0, NULL, &cur);
+      pthread_sigmask(SIG_SETMASK, NULL, &cur);
       fprintf(stderr, "[DBG]   blocked sigchld=%d sigsegv=%d sigtrap=%d\n",
               sigismember(&cur, SIGCHLD), sigismember(&cur, SIGSEGV), sigismember(&cur, SIGTRAP));
     }
@@ -1826,6 +1973,10 @@ static __thread volatile unsigned g_sig_bridge_seq;
 long hook_fork_safe(void) { return RET(eom_guest_fork()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 long hook_tkill(int tid, int sig) {
+  if (sig == 6 && getenv("EOM_SYSCALL_RING")) {
+    eom_syscall_ring_dump(); /* last syscalls before an abort */
+    eom_open_fail_dump();
+  }
   if (sig == 6 && getenv("EOM_DEBUG_ABORT")) {
     /* Walk the guest frame chain from the trampoline save frame. */
     uint64_t *fr = cur_save_frame();
@@ -2811,12 +2962,37 @@ static void rseq_abort_pc(void *uctx);
 /* Ultimo sinal entregue ao convidado, no layout de siginfo do Linux. */
 static unsigned char g_last_siginfo[128];
 static int g_last_sig_valid;
+/* getenv() is not async-signal-safe: a signal delivered while the
+ * interrupted thread holds libc's environment lock aborts the process
+ * (seen as a recursive os_unfair_lock abort). Cache the debug switches
+ * before the bridge handler can run; refreshed when it is installed. */
+static int g_sig_debug;
+static int g_sig_debug_x18;
+static int g_sig_guard_uctx;
+static int g_sig_skip_handler;
+static const char *g_sig_hw_watch_tpoff;
+
+static void sig_bridge_cache_env(void) {
+  g_sig_debug = getenv("ELFONMAC_DEBUG") != NULL;
+  g_sig_debug_x18 = getenv("EOM_DEBUG_X18") != NULL;
+  g_sig_guard_uctx = getenv("EOM_GUARD_UCTX") != NULL;
+  g_sig_skip_handler = getenv("EOM_SKIP_HANDLER") != NULL;
+  g_sig_hw_watch_tpoff = getenv("EOM_HW_WATCH_TPOFF");
+}
+
 void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
   if (sig < 0 || sig > 64)
     return;
-  if (getenv("ELFONMAC_DEBUG")) {
+#if defined(__aarch64__) || defined(__arm64__)
+  /* The handler's own x18 trampolines update the per-thread shadow, but a
+   * signal restores the interrupted registers: put the slot back on resume. */
+  extern uintptr_t eom_shadow_x18(void);
+  extern void eom_shadow_x18_set(uintptr_t);
+  uintptr_t saved_x18 = eom_shadow_x18();
+#endif
+  if (g_sig_debug) {
     stack_t sa;
     sigaltstack(NULL, &sa);
     if (g_sem_field_addr)
@@ -2885,7 +3061,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     extern __thread int g_hw_watch_on;
     extern __thread uintptr_t g_hw_watch_at;
     extern uintptr_t eom_shadow_tp(uint64_t *);
-    const char *wo = getenv("EOM_HW_WATCH_TPOFF");
+    const char *wo = g_sig_hw_watch_tpoff;
     if (wo && !g_hw_watch_on) {
       uintptr_t addr = eom_shadow_tp(NULL) + (uintptr_t)(intptr_t)strtoll(wo, NULL, 0);
       if (eom_hw_watch(addr) == 0) {
@@ -2913,6 +3089,17 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
+#if defined(__aarch64__) || defined(__arm64__)
+  if (getenv("EOM_DEBUG_ABORT") &&
+      (sig == SIGTRAP || sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGABRT)) {
+    ucontext_t *uc = uctx;
+    uintptr_t pc = uc->uc_mcontext->__ss.__pc, off = 0;
+    const char *module = eom_module_name(pc, &off);
+    fprintf(stderr, "[ABORT] signal pid=%d host=%d guest=%d pc=%p %s+%#lx addr=%p\n",
+            getpid(), sig, lsig, (void *)pc, module ? module : "?",
+            (unsigned long)off, info ? info->si_addr : NULL);
+  }
+#endif
   {
     memset(g_last_siginfo, 0, sizeof(g_last_siginfo));
     memcpy(g_last_siginfo, &lsig, 4);
@@ -2940,7 +3127,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     return;
   eom_sigslot_t s = g_sigslots[lsig];
 #if defined(__aarch64__) || defined(__arm64__)
-  if (getenv("EOM_DEBUG_X18")) {
+  if (g_sig_debug_x18) {
     static int seen;
     ucontext_t *uc = (ucontext_t *)uctx;
     if (seen++ < 12) {
@@ -3024,7 +3211,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     return;
   }
 #if defined(__aarch64__) || defined(__arm64__)
-  if (getenv("ELFONMAC_DEBUG") &&
+  if (g_sig_debug &&
       (sig == 11 || sig == 10 || sig == 4 || sig == 7 || sig == 8 || sig == 6)) {
     ucontext_t *uc = (ucontext_t *)uctx;
     fprintf(stderr, "[BRIDGE] pid=%d\n", getpid());
@@ -3274,15 +3461,15 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     /* Keep async signals pending while the guest handler runs: nested
      * delivery on top of a bridged handler reuses a frame we cannot fully
      * describe, and the kernel replays them after sigreturn anyway. */
-    if (getenv("ELFONMAC_DEBUG"))
+    if (g_sig_debug)
       fprintf(stderr, "[BRIDGE] phase fp-saved mc=%p\n", ((ucontext_t *)uctx)->uc_mcontext);
     sigset_t allsig, oldmask;
     sigfillset(&allsig);
     sigprocmask(SIG_BLOCK, &allsig, &oldmask);
-    if (getenv("ELFONMAC_DEBUG"))
+    if (g_sig_debug)
       fprintf(stderr, "[BRIDGE] phase mask-blocked mc=%p\n", ((ucontext_t *)uctx)->uc_mcontext);
     uint64_t saved_uc[28];
-    int debug_uc = getenv("ELFONMAC_DEBUG") != NULL;
+    int debug_uc = g_sig_debug != NULL;
     if (debug_uc)
       memcpy(saved_uc, uctx, sizeof(saved_uc));
     /* Diagnostic: make the ucontext pages read-only while the guest
@@ -3290,7 +3477,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
      * the kernel itself ignores page protection. */
     void *guard_page = NULL;
     size_t guard_len = 0;
-    if (getenv("EOM_GUARD_UCTX")) {
+    if (g_sig_guard_uctx) {
       size_t pg = (size_t)sysconf(_SC_PAGESIZE);
       guard_page = (void *)((uintptr_t)uctx & ~(pg - 1));
       guard_len = 3 * pg;
@@ -3299,13 +3486,13 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     {
       eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
-      if (getenv("ELFONMAC_DEBUG")) {
+      if (g_sig_debug) {
         uintptr_t hoff = 0;
         const char *hm = eom_module_name((uintptr_t)s.handler, &hoff);
         fprintf(stderr, "[BRIDGE] call handler=%s+%#llx flags=%#x\n", hm ? hm : "?",
                 (unsigned long long)hoff, (unsigned)s.flags);
       }
-      if (getenv("EOM_SKIP_HANDLER")) {
+      if (g_sig_skip_handler) {
         /* Diagnostic: does the frame corruption need the handler at all? */
       } else if (s.flags & 0x4UL) {
         void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
@@ -3336,7 +3523,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
 #else
     eom_apply_linux_ucontext(lu, (ucontext_t *)uctx);
 #endif
-    if (getenv("ELFONMAC_DEBUG")) {
+    if (g_sig_debug) {
       uintptr_t cursp = 0;
       EOM_READ_SP(cursp);
       fprintf(stderr, "[BRIDGE] post-handler mc=%p sp=%#llx\n", ((ucontext_t *)uctx)->uc_mcontext,
@@ -3364,9 +3551,12 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   /* Restaura EXATAMENTE o TP interrompido: se era o TP do host (main
    * thread vale 0x200a, <= 0x10000!), voltar com o TP do convidado faz o
    * sigtramp do host ler TLS errado e crashar (era o caso do udhcpc6). */
-  if (getenv("ELFONMAC_DEBUG"))
+  if (g_sig_debug)
     fprintf(stderr, "[BRIDGE] resume sig=%d uctx=%p mc=%p old_tp=%p host_tp=%p\n", sig, uctx,
             ((ucontext_t *)uctx)->uc_mcontext, (void *)old_tp, (void *)g_host_tp);
+#if defined(__aarch64__) || defined(__arm64__)
+  eom_shadow_x18_set(saved_x18);
+#endif
   eom_resume_guest(uctx);
   EOM_WRITE_TP(old_tp ? old_tp : g_host_tp);
 
@@ -3374,12 +3564,37 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   bridge_depth--;
 }
 
+/* Signal entry: the bridge runs macOS code, so leave the guest x18 ABI
+ * first. The interrupted x18 stays in the signal context and is restored by
+ * the resume path; nothing re-enables the custom ABI here because the
+ * sigreturn trampoline is macOS code too. The next trampoline exit does. */
+static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
+  eom_x18_suspend();
+  eom_sig_bridge(sig, info, uctx);
+}
+
 long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_sigaction *old,
                        size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   int host_sig = lin_to_mac_sig(sig);
-  if (sigsetsize != 8 || host_sig <= 0 || (act && (sig == 9 || sig == 19)))
+  if (sigsetsize != 8 || sig < 1 || sig > 64 || (act && (sig == 9 || sig == 19)))
     return fail(22);
+  if (host_sig <= 0) {
+    /* Linux-only signals (SIGSTKFLT, SIGPWR) have no Darwin equivalent.
+     * Record the guest's action so its bookkeeping succeeds; the signal can
+     * never be delivered. */
+    if (old) {
+      memset(old, 0, sizeof(*old));
+      old->handler = g_sigslots[sig].handler;
+      old->flags = g_sigslots[sig].flags;
+    }
+    if (act) {
+      g_sigslots[sig].handler = act->handler;
+      g_sigslots[sig].flags = act->flags;
+      g_sigslots[sig].used = 1;
+    }
+    return 0;
+  }
   if (sig == 17 && act && getenv("EOM_IGNORE_SIGCHLD")) {
     /* Diagnostic: does fish still reap children without its SIGCHLD handler? */
     struct sigaction ign;
@@ -3427,7 +3642,8 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_
     } else if (getenv("EOM_NO_BRIDGE")) {
       sa.sa_handler = (void (*)(int))act->handler;
     } else {
-      sa.sa_sigaction = eom_sig_bridge;
+      sig_bridge_cache_env();
+      sa.sa_sigaction = eom_sig_bridge_x18;
     }
     sa.sa_mask = linux_sigset_to_mac(&act->mask);
     /* Entrega o frame do kernel na altstack quando houver: o handler do
@@ -3502,6 +3718,12 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
   default:
     return fail(22);
   }
+  /* Linux ignores `how` for a query (set == NULL); Darwin still validates
+   * it, so use a valid no-op form. */
+  if (!set)
+    mh = SIG_SETMASK;
+  if (!set && !old)
+    return 0;
   sigset_t ms, mold;
   if (set) {
     uint32_t bits = linux_sigset_to_mac(set);
@@ -3515,6 +3737,10 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
      * na ABI Linux. */
     if (how == 0 || how == 2)
       sigdelset(&ms, SIGTRAP);
+    /* Linux silently ignores attempts to block SIGKILL/SIGSTOP; Darwin's
+     * sigprocmask aborts the process instead. */
+    sigdelset(&ms, SIGKILL);
+    sigdelset(&ms, SIGSTOP);
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
   if (elf_debug()) {
@@ -3523,7 +3749,7 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
     uintptr_t off = 0;
     const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
     sigset_t now;
-    sigprocmask(0, NULL, &now);
+    pthread_sigmask(SIG_SETMASK, NULL, &now);
     fprintf(stderr, "[MASK] pid=%d th=%p how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n", getpid(),
             (void *)pthread_self(), how, set ? (unsigned long long)*set : 0ULL, r,
             sigismember(&now, SIGCHLD), mod ? mod : "?", (unsigned long long)off);
@@ -4231,10 +4457,11 @@ static int exec_builtin_shell_shebang(eom_exec_plan *plan, const char *path, con
  * hook stack or a host malloc arena inherited by a fork child. */
 /* Write end (alto, CLOEXEC) do pipe do vfork da thread atual. */
 static __thread int g_vfork_wr_fd = -1;
-/* Does the target ELF link a GL/EGL/Vulkan library? Those processes must use a
- * real re-exec under --gl (CGL/ObjC are not fork-safe), while everything else
- * can keep the in-process path and its session state. */
-static int elf_needs_gl(const char *guest_path) {
+/* Does the target ELF link one of these libraries? Processes using GL or
+ * VideoToolbox must use a real re-exec (CGL/ObjC are not fork-safe), while
+ * everything else can keep the in-process path and its session state. */
+static int elf_needs_library(const char *guest_path, const char *const *prefixes,
+                             size_t prefix_count) {
   char mapped[EOM_EXEC_PATH];
   const char *host = guest_path ? map_guest_path(guest_path, mapped, sizeof(mapped)) : NULL;
   if (!host)
@@ -4291,12 +4518,9 @@ static int elf_needs_gl(const char *guest_path) {
         if (n <= 0)
           continue;
         name[n] = 0;
-        if (!strncmp(name, "libGL", 5) || !strncmp(name, "libEGL", 6) ||
-            !strncmp(name, "libGLX", 6) || !strncmp(name, "libOpenGL", 9) ||
-            !strncmp(name, "libGLES", 7) || !strncmp(name, "libvulkan", 9) ||
-            !strncmp(name, "libepoxy", 8) || !strncmp(name, "libplacebo", 10) ||
-            !strncmp(name, "libgbm", 6))
-          need = 1;
+        for (size_t p = 0; p < prefix_count; p++)
+          if (!strncmp(name, prefixes[p], strlen(prefixes[p])))
+            need = 1;
       }
       break;
     }
@@ -4305,9 +4529,28 @@ static int elf_needs_gl(const char *guest_path) {
   return need;
 }
 
+static int elf_needs_gl(const char *guest_path) {
+  static const char *const prefixes[] = {"libGL", "libEGL", "libGLX", "libOpenGL", "libGLES",
+                                         "libvulkan", "libepoxy", "libplacebo", "libgbm"};
+  return elf_needs_library(guest_path, prefixes, sizeof(prefixes) / sizeof(prefixes[0]));
+}
+
 long hook_execve(const char *path, const char **argv, const char **envp) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path ? path : "(null)");
+  /* /proc/self/exe is a magic link: a child re-exec must receive the real
+   * guest path, or the next loader resolves the link back to itself and
+   * loops (ELOOP). Prefer readlink; fall back to the running executable. */
+  char exe_target[EOM_EXEC_PATH];
+  if (path && !strcmp(path, "/proc/self/exe")) {
+    int n = lfs_readlink(path, exe_target, sizeof(exe_target) - 1);
+    if (n > 0)
+      exe_target[n] = 0;
+    if (n > 0 && strcmp(exe_target, "/proc/self/exe"))
+      path = exe_target;
+    else if (g_guest_elf && strcmp(g_guest_elf, "/proc/self/exe"))
+      path = g_guest_elf;
+  }
   /* traceroute precisa de socket raw, que o macOS so permite a root. Sem
    * privilegio, executa o traceroute nativo no lugar do convidado (o
    * processo seria substituido pelo execve de qualquer forma). */
@@ -4453,10 +4696,16 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   /* Re-exec only when this process already created a CGL context, or when
    * the target itself links GL: otherwise in-process exec is safe and keeps
    * the guest session state that external helpers (glycin loaders) need. */
-  int gl_reexec = getenv("EOM_GL_HARDWARE") &&
-                  (eom_host_gl_active() || elf_needs_gl(scratch->plan.target)) &&
-                  !getenv("EOM_INPROC_EXEC") && eom_hard_mode() != EOM_HARD_MACOS;
-  if (!gl_reexec && !getenv("EOM_NO_INPROC_EXEC") &&
+  /* VideoToolbox uses the Swift/ObjC runtime. Any fork child of a multi-
+   * threaded guest that later initializes those classes aborts, and an
+   * in-process exec does not reset that state: --vaapi always re-execs. */
+  int uses_graphics_framework =
+      eom_host_video_active() || getenv("EOM_VAAPI") ||
+      (getenv("EOM_GL_HARDWARE") &&
+       (eom_host_gl_active() || elf_needs_gl(scratch->plan.target)));
+  int framework_reexec = uses_graphics_framework && !getenv("EOM_INPROC_EXEC") &&
+                         eom_hard_mode() != EOM_HARD_MACOS;
+  if (!framework_reexec && !getenv("EOM_NO_INPROC_EXEC") &&
       (eom_hard_mode() == EOM_HARD_MACOS || g_chroot_dir || getenv("EOM_INPROC_EXEC"))) {
     /* Exec em processo: as paginas do loader/macOS ja estao mapeadas
 
@@ -4608,6 +4857,13 @@ static void thread_token_refund(void *unused) {
   eom_thread_refund();
 }
 
+/* Return the guest-TP shadow slot of this thread to the fixed table. */
+static void thread_tp_release(void *unused) {
+  (void)unused;
+  extern void arch_unregister_tp(void);
+  arch_unregister_tp();
+}
+
 static void *thread_starter(void *arg) {
   thread_start_t *start = arg;
   pthread_mutex_lock(&start->gate);
@@ -4622,6 +4878,12 @@ static void *thread_starter(void *arg) {
   pthread_mutex_destroy(&start->gate);
   free(start);
   g_in_guest_thread = 1;
+  /* Guest threads execute JIT code: a thread left in JIT write mode faults
+   * on its first instruction fetch (SIGBUS). */
+  if (pthread_jit_write_protect_supported_np())
+    pthread_jit_write_protect_np(1);
+  if (g_watch_slot)
+    (void)eom_hw_watch(g_watch_slot);
   {
     /* Host altstack for the crash handler (see install_crash_handler). */
     void *alt = malloc(1 << 16);
@@ -4656,7 +4918,7 @@ static void *thread_starter(void *arg) {
   arch_register_tp(t.tls);
   if (getenv("ELFONMAC_DEBUG")) {
     sigset_t cur;
-    sigprocmask(0, NULL, &cur);
+    pthread_sigmask(SIG_SETMASK, NULL, &cur);
     fprintf(stderr, "[THR-MASK] start sigchld=%d sigusr1=%d\n", sigismember(&cur, SIGCHLD),
             sigismember(&cur, SIGUSR1));
   }
@@ -4675,7 +4937,13 @@ static void *thread_starter(void *arg) {
   }
   /* pthread_exit unwinds this frame on guest thread exit (os_exit). */
   pthread_cleanup_push(thread_token_refund, NULL);
+  pthread_cleanup_push(thread_tp_release, NULL);
+  /* The new thread runs guest code from here on; run_guest_thread never
+   * returns while the guest is alive. */
+  eom_x18_guest_enter();
   run_guest_thread(t.stack, t.tls, t.regs);
+  eom_x18_guest_leave();
+  pthread_cleanup_pop(1);
   pthread_cleanup_pop(1);
   return NULL; /* nao deve acontecer */
 }
@@ -4776,6 +5044,10 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, 
         g_vfork_wr_fd = high;
     }
     EOM_WRITE_TP(g_host_tp);
+    /* The child returns through the same executable trampoline as the
+     * parent. JIT write mode disables instruction fetch on those pages. */
+    if (pthread_jit_write_protect_supported_np())
+      eom_jit_protect(1);
     /* Linux clone installs the requested child stack before returning to
      * userspace. fork() does not, so reproduce that part of the ABI in the
      * saved guest frame. The trampoline uses saved x28 as the address of its
@@ -5544,6 +5816,18 @@ long hook_recvmsg(int fd, void *msg, int flags) {
   }
   long r = RET(recvmsg(fd, &mm, eom_host_msg_flags(flags)));
   if (r >= 0) {
+    if (getenv("EOM_DEBUG_CRED")) {
+      struct sockaddr_un su;
+      socklen_t sl = sizeof(su);
+      if (getsockname(fd, (struct sockaddr *)&su, &sl) == 0 && su.sun_family == AF_UNIX) {
+        pid_t pp = -1, ep = -1;
+        socklen_t pl = sizeof(pp), el = sizeof(ep);
+        getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pp, &pl);
+        getsockopt(fd, SOL_LOCAL, LOCAL_PEEREPID, &ep, &el);
+        fprintf(stderr, "[CRED] recv fd=%d self=%d peerpid=%d peerepid=%d ctrl=%zu r=%ld\n", fd,
+                getpid(), (int)pp, (int)ep, mm.msg_controllen, r);
+      }
+    }
     if (m->msg_name)
       m->msg_namelen = (unsigned int)mac_to_lin_sockaddr((struct sockaddr *)&ss, mm.msg_namelen,
                                                          m->msg_name, m->msg_namelen);
@@ -6175,9 +6459,38 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
             r);
   return r;
 }
+/* Per-thread ring of failed opens: ENOENT seen by Xlib or a missing
+ * library path is otherwise invisible after the fact. Dumped next to the
+ * syscall ring on abort/exit. */
+#define EOM_OPEN_FAIL_RING 32
+typedef struct {
+  int err;
+  char path[96];
+} eom_open_fail_t;
+static __thread eom_open_fail_t g_open_fails[EOM_OPEN_FAIL_RING];
+static __thread unsigned g_open_fail_pos, g_open_fail_count;
+void eom_open_fail_dump(void) {
+  if (!g_open_fail_count)
+    return;
+  fprintf(stderr, "[OPENFAIL] last %u failed opens:\n", g_open_fail_count);
+  unsigned start =
+      (g_open_fail_pos + EOM_OPEN_FAIL_RING - g_open_fail_count) % EOM_OPEN_FAIL_RING;
+  for (unsigned i = 0; i < g_open_fail_count; i++) {
+    eom_open_fail_t *e = &g_open_fails[(start + i) % EOM_OPEN_FAIL_RING];
+    fprintf(stderr, "[OPENFAIL] errno=%d %s\n", e->err, e->path);
+  }
+}
 long hook_openat(int dirfd, const char *path, int flags, int mode) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long r = impl_openat(dirfd, path, flags, mode);
+  if (r < 0 && r > -4096) {
+    eom_open_fail_t *e = &g_open_fails[g_open_fail_pos];
+    e->err = (int)-r;
+    snprintf(e->path, sizeof(e->path), "%s", path ? path : "(null)");
+    g_open_fail_pos = (g_open_fail_pos + 1) % EOM_OPEN_FAIL_RING;
+    if (g_open_fail_count < EOM_OPEN_FAIL_RING)
+      g_open_fail_count++;
+  }
   return r;
 }
 long hook_creat(const char *path, int mode) {
@@ -9985,7 +10298,40 @@ long hook_munmap_g(void *addr, size_t len) {
 }
 long hook_mprotect_g(void *addr, size_t len, int prot) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  return RET(eom_vm_protect(addr, len, prot));
+  long r = eom_vm_protect(addr, len, prot);
+  if (getenv("EOM_DEBUG_MMAP") && (r < 0 || len > (1ULL << 20)))
+    fprintf(stderr, "[MPROT] addr=%p len=%#zx prot=%d -> %ld errno=%d\n", addr, len, prot, r,
+            errno);
+  return RET(r);
+}
+
+/* EOM_HEAP_GUARD: keep the page just past the break inaccessible, like the
+ * real kernel, so the first out-of-bounds write faults instead of silently
+ * corrupting the heap. */
+static uintptr_t g_heap_guard_at;
+static int heap_guard_on(void) {
+  static int v = -1;
+  if (v < 0)
+    v = getenv("EOM_HEAP_GUARD") != NULL;
+  return v;
+}
+static void heap_guard_move(uintptr_t brk) {
+  if (!heap_guard_on() || !guest_heap_base || !guest_heap_size)
+    return;
+  size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+  uintptr_t end = (uintptr_t)guest_heap_base + guest_heap_size;
+  uintptr_t guard = (brk + pg - 1) & ~(uintptr_t)(pg - 1);
+  if (guard >= end)
+    guard = end - pg;
+  if (guard == g_heap_guard_at)
+    return;
+  if (g_heap_guard_at) {
+    if (eom_vm_protect((void *)g_heap_guard_at, pg, PROT_READ | PROT_WRITE))
+      return;
+    g_heap_guard_at = 0;
+  }
+  if (eom_vm_protect((void *)guard, pg, PROT_NONE) == 0)
+    g_heap_guard_at = guard;
 }
 
 void *hook_brk_g(void *addr) {
@@ -10002,8 +10348,10 @@ void *hook_brk_g(void *addr) {
   /* O kernel Linux da paginas zeradas quando o brk cresce (mesmo depois de
    * ter encolhido). Sem isto o malloc do convidado ve lixo antigo. */
   if (p > (uintptr_t)guest_brk_cur)
-    memset(guest_brk_cur, 0, p - (uintptr_t)guest_brk_cur);
+    heap_guard_move(p); /* before touching the pages */
+  memset(guest_brk_cur, 0, p > (uintptr_t)guest_brk_cur ? p - (uintptr_t)guest_brk_cur : 0);
   guest_brk_cur = (void *)p;
+  heap_guard_move(p);
   return guest_brk_cur;
 }
 
@@ -10172,7 +10520,9 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
   int noreplace = !!(flags & 0x100000);
   if (fd >= 0 && fd == eom_session_fd())
     return (void *)(long)-9;
-  if (!len || off < 0 || (uint64_t)off > INT64_MAX - len || len > EOM_VM_MAX_IMAGE * 2)
+  /* Address-space reservations can be huge (Chromium reserves a 32 GiB
+   * PROT_NONE pool); the per-allocation limits live in eom_vm_map. */
+  if (!len || off < 0 || (uint64_t)off > INT64_MAX - len || len > (1ULL << 46))
     return (void *)(long)-22;
   if ((flags & 3) != 1 && (flags & 3) != 2)
     return (void *)(long)-22;
@@ -14755,8 +15105,9 @@ long hook_rt_sigqueueinfo(int pid, int sig, void *info) {
   return RET(kill(pid, hs));
 }
 long hook_rt_tgsigqueueinfo(int tgid, int tid, int sig, void *info) {
-  (void)tgid;
-  return hook_rt_sigqueueinfo(tid, sig, info);
+  /* Guest TIDs are virtual and cannot be passed to Darwin kill(). */
+  (void)info; /* Queued siginfo payloads are not transported. */
+  return hook_tgkill(tgid, tid, sig);
 }
 
 /* ---- /proc/sysvipc/<kind>: visao dos IPC SysV para o ipcs ----------- */

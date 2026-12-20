@@ -1,0 +1,1019 @@
+/* libva driver for the native ElfOnMac VideoToolbox bridge. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <va/va_backend.h>
+#include <va/va_backend_vpp.h>
+#include <va/va_enc_h264.h>
+#include <va/va_enc_hevc.h>
+
+#include "common.h"
+#include "vaapi_h264.h"
+#include "vaapi_hevc.h"
+#include "video_bridge.h"
+
+static int shim_debug(void) { return getenv("EOM_VAAPI_SHIM_DEBUG") != NULL; }
+#define SHIM_DBG(...)                                                                              \
+  do {                                                                                             \
+    if (shim_debug())                                                                              \
+      fprintf(stderr, "[VAAPI] " __VA_ARGS__);                                                      \
+  } while (0)
+
+enum { MAX_OBJECTS = 512, MAX_DIMENSION = 4096 };
+enum object_kind { SURFACE = 1, BUFFER, IMAGE, CONTEXT, CONFIG };
+static const VAProfile va_profiles[] = {
+    [0] = VAProfileNone,
+    [EOM_VIDEO_H264_MAIN] = VAProfileH264Main,
+    [EOM_VIDEO_H264_BASELINE] = VAProfileH264ConstrainedBaseline,
+    [EOM_VIDEO_H264_HIGH] = VAProfileH264High,
+    [EOM_VIDEO_HEVC_MAIN] = VAProfileHEVCMain,
+};
+enum { PROFILE_COUNT = sizeof(va_profiles) / sizeof(va_profiles[0]) };
+
+struct object {
+  unsigned id;
+  enum object_kind kind;
+  union {
+    struct {
+      VAEntrypoint entrypoint;
+      enum eom_video_profile profile;
+      unsigned rate_control;
+    } config;
+    struct {
+      unsigned width, height;
+      uint8_t *pixels;
+    };
+    struct {
+      VABufferType type;
+      unsigned size, elements, allocated;
+      VAContextID context;
+      void *bytes;
+      VACodedBufferSegment segment;
+    } buffer;
+    VAImage image;
+    struct {
+      unsigned width, height, bitrate, fps, gop;
+      unsigned visible_width, visible_height;
+      unsigned target, coded, rate_control;
+      int idr;
+      uint64_t session;
+      struct vaapi_h264_decoder *decoder;
+      struct vaapi_hevc_decoder *hevc_decoder;
+      enum eom_video_profile profile;
+      VAEntrypoint entrypoint;
+      VASurfaceID source;
+      VARectangle source_region;
+    } context;
+  };
+};
+
+struct driver {
+  pthread_mutex_t lock;
+  unsigned next_id;
+  unsigned capabilities[PROFILE_COUNT];
+  struct object objects[MAX_OBJECTS];
+};
+
+long vaapi_video_request(eom_video_request *req) {
+  req->abi = EOM_VIDEO_ABI;
+  return mod_sys6(EOM_VIDEO_SYSCALL, (s64)(uintptr_t)req, 0, 0, 0, 0, 0);
+}
+
+static struct object *find(VADriverContextP ctx, unsigned id, enum object_kind kind) {
+  struct driver *driver = ctx->pDriverData;
+  struct object *obj = &driver->objects[id % MAX_OBJECTS];
+  pthread_mutex_lock(&driver->lock);
+  int matches = obj->kind == kind && obj->id == id;
+  pthread_mutex_unlock(&driver->lock);
+  return matches ? obj : NULL;
+}
+
+static struct object *allocate(VADriverContextP ctx, enum object_kind kind) {
+  struct driver *driver = ctx->pDriverData;
+  struct object *result = NULL;
+  pthread_mutex_lock(&driver->lock);
+  for (unsigned i = 0; i < MAX_OBJECTS; i++) {
+    if (driver->next_id >= VA_INVALID_ID - 1)
+      break;
+    unsigned id = ++driver->next_id;
+    struct object *obj = &driver->objects[id % MAX_OBJECTS];
+    if (!obj->kind) {
+      *obj = (struct object){.kind = kind, .id = id};
+      result = obj;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&driver->lock);
+  return result;
+}
+
+static void release(VADriverContextP ctx, struct object *obj) {
+  if (obj->kind == SURFACE)
+    free(obj->pixels);
+  if (obj->kind == BUFFER)
+    free(obj->buffer.bytes);
+  if (obj->kind == CONTEXT && obj->context.session) {
+    eom_video_request close = {.operation = EOM_VIDEO_CLOSE, .handle = obj->context.session};
+    vaapi_video_request(&close);
+  }
+  if (obj->kind == CONTEXT) {
+    vaapi_h264_destroy(obj->context.decoder);
+    vaapi_hevc_destroy(obj->context.hevc_decoder);
+  }
+  struct driver *driver = ctx->pDriverData;
+  pthread_mutex_lock(&driver->lock);
+  obj->kind = 0;
+  pthread_mutex_unlock(&driver->lock);
+}
+
+static VAStatus terminate(VADriverContextP ctx) {
+  struct driver *driver = ctx->pDriverData;
+  for (unsigned i = 0; i < MAX_OBJECTS; i++)
+    release(ctx, &driver->objects[i]);
+  pthread_mutex_destroy(&driver->lock);
+  free(driver);
+  ctx->pDriverData = NULL;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus profiles(VADriverContextP ctx, VAProfile *list, int *count) {
+  const struct driver *driver = ctx->pDriverData;
+  *count = 1;
+  list[0] = VAProfileNone;
+  for (unsigned i = 1; i < PROFILE_COUNT; i++)
+    if (driver->capabilities[i])
+      list[(*count)++] = va_profiles[i];
+  return VA_STATUS_SUCCESS;
+}
+
+static enum eom_video_profile find_profile(VAProfile profile) {
+  for (unsigned i = 1; i < PROFILE_COUNT; i++)
+    if (va_profiles[i] == profile)
+      return (enum eom_video_profile)i;
+  return 0;
+}
+
+static VAStatus entrypoints(VADriverContextP ctx, VAProfile profile, VAEntrypoint *list,
+                            int *count) {
+  if (profile == VAProfileNone) {
+    *list = VAEntrypointVideoProc;
+    *count = 1;
+    return VA_STATUS_SUCCESS;
+  }
+  const struct driver *driver = ctx->pDriverData;
+  unsigned caps = driver->capabilities[find_profile(profile)];
+  if (!caps)
+    return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+  *count = 0;
+  if (caps & EOM_VIDEO_CAN_ENCODE)
+    list[(*count)++] = VAEntrypointEncSlice;
+  if (caps & EOM_VIDEO_CAN_DECODE)
+    list[(*count)++] = VAEntrypointVLD;
+  return VA_STATUS_SUCCESS;
+}
+
+static unsigned attribute(VAEntrypoint entry, VAConfigAttribType type) {
+  if (entry != VAEntrypointEncSlice && type != VAConfigAttribRTFormat &&
+      type != VAConfigAttribMaxPictureWidth && type != VAConfigAttribMaxPictureHeight)
+    return VA_ATTRIB_NOT_SUPPORTED;
+  switch (type) {
+  case VAConfigAttribRTFormat:
+    return VA_RT_FORMAT_YUV420;
+  case VAConfigAttribRateControl:
+    return VA_RC_VBR | VA_RC_CBR;
+  case VAConfigAttribEncPackedHeaders:
+    return VA_ENC_PACKED_HEADER_NONE;
+  case VAConfigAttribEncMaxRefFrames:
+    return 1;
+  case VAConfigAttribEncMaxSlices:
+    return 1;
+  case VAConfigAttribMaxPictureWidth:
+  case VAConfigAttribMaxPictureHeight:
+    return MAX_DIMENSION;
+  default:
+    return VA_ATTRIB_NOT_SUPPORTED;
+  }
+}
+
+static VAStatus attribs(VADriverContextP ctx, VAProfile profile, VAEntrypoint entry,
+                        VAConfigAttrib *list, int count) {
+  VAEntrypoint entries[2];
+  int n;
+  VAStatus status = entrypoints(ctx, profile, entries, &n);
+  if (status)
+    return status;
+  if (entry != entries[0] && (n == 1 || entry != entries[1]))
+    return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+  for (int i = 0; i < count; i++)
+    list[i].value = attribute(entry, list[i].type);
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_config(VADriverContextP ctx, VAProfile profile, VAEntrypoint entry,
+                              VAConfigAttrib *list, int count, VAConfigID *id) {
+  VAStatus status = attribs(ctx, profile, entry, NULL, 0);
+  if (status)
+    return status;
+  for (int i = 0; i < count; i++) {
+    unsigned supported = attribute(entry, list[i].type);
+    if (supported == VA_ATTRIB_NOT_SUPPORTED || (list[i].value & ~supported))
+      return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+  }
+  struct object *config = allocate(ctx, CONFIG);
+  if (!config)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  config->config.entrypoint = entry;
+  config->config.profile = find_profile(profile);
+  config->config.rate_control = VA_RC_VBR;
+  for (int i = 0; i < count; i++)
+    if (list[i].type == VAConfigAttribRateControl && list[i].value)
+      config->config.rate_control = list[i].value;
+  *id = config->id;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus destroy_config(VADriverContextP ctx, VAConfigID id) {
+  struct object *config = find(ctx, id, CONFIG);
+  if (!config)
+    return VA_STATUS_ERROR_INVALID_CONFIG;
+  release(ctx, config);
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus query_config(VADriverContextP ctx, VAConfigID id, VAProfile *profile,
+                             VAEntrypoint *entry, VAConfigAttrib *list, int *count) {
+  const struct object *config = find(ctx, id, CONFIG);
+  if (!config)
+    return VA_STATUS_ERROR_INVALID_CONFIG;
+  *profile = va_profiles[config->config.profile];
+  *entry = config->config.entrypoint;
+  list[0].type = VAConfigAttribRTFormat;
+  *count = 1;
+  if (*entry == VAEntrypointEncSlice)
+    list[(*count)++].type = VAConfigAttribRateControl;
+  return attribs(ctx, *profile, *entry, list, *count);
+}
+
+static size_t frame_size(unsigned width, unsigned height) {
+  if (!width || !height || width > MAX_DIMENSION || height > MAX_DIMENSION ||
+      ((width | height) & 1))
+    return 0;
+  return (size_t)width * height * 3 / 2;
+}
+
+static VAStatus create_surfaces2(VADriverContextP ctx, unsigned format, unsigned width,
+                                 unsigned height, VASurfaceID *ids, unsigned count,
+                                 VASurfaceAttrib *list, unsigned attributes) {
+  if (format != VA_RT_FORMAT_YUV420)
+    return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+  size_t size = frame_size(width, height);
+  if (!size)
+    return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+  for (unsigned i = 0; i < attributes; i++) {
+    if (!(list[i].flags & VA_SURFACE_ATTRIB_SETTABLE))
+      continue;
+    int value = list[i].value.value.i;
+    if (list[i].value.type != VAGenericValueTypeInteger ||
+        !((list[i].type == VASurfaceAttribPixelFormat && value == VA_FOURCC_NV12) ||
+          (list[i].type == VASurfaceAttribMemoryType && value == VA_SURFACE_ATTRIB_MEM_TYPE_VA)))
+      return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+  }
+  for (unsigned i = 0; i < count; i++) {
+    struct object *obj = allocate(ctx, SURFACE);
+    if (!obj || !(obj->pixels = calloc(1, size))) {
+      if (obj)
+        release(ctx, obj);
+      while (i)
+        release(ctx, find(ctx, ids[--i], SURFACE));
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+    obj->width = width;
+    obj->height = height;
+    ids[i] = obj->id;
+  }
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_surfaces(VADriverContextP ctx, int width, int height, int format, int count,
+                                VASurfaceID *ids) {
+  if (count < 0)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  return create_surfaces2(ctx, format, width, height, ids, count, NULL, 0);
+}
+
+static VAStatus destroy_surfaces(VADriverContextP ctx, VASurfaceID *ids, int count) {
+  for (int i = 0; i < count; i++) {
+    struct object *surface = find(ctx, ids[i], SURFACE);
+    if (!surface)
+      return VA_STATUS_ERROR_INVALID_SURFACE;
+    release(ctx, surface);
+  }
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus surface_attributes(VADriverContextP ctx, VAConfigID id, VASurfaceAttrib *list,
+                                   unsigned *count) {
+  if (!find(ctx, id, CONFIG))
+    return VA_STATUS_ERROR_INVALID_CONFIG;
+  static const VASurfaceAttrib attributes[] = {
+      {VASurfaceAttribPixelFormat,
+       VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+       {.type = VAGenericValueTypeInteger, .value.i = VA_FOURCC_NV12}},
+      {VASurfaceAttribMemoryType,
+       VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+       {.type = VAGenericValueTypeInteger, .value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA}},
+  };
+  if (list && *count < 2) {
+    *count = 2;
+    return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+  }
+  if (list)
+    memcpy(list, attributes, sizeof(attributes));
+  *count = 2;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int width, int height,
+                               int flags, VASurfaceID *targets, int count, VAContextID *id) {
+  (void)flags;
+  const struct object *configuration = find(ctx, config, CONFIG);
+  if (!configuration)
+    return VA_STATUS_ERROR_INVALID_CONFIG;
+  if (!frame_size(width, height) &&
+      !(configuration->config.entrypoint == VAEntrypointVideoProc && !width && !height))
+    return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+  for (int i = 0; i < count; i++)
+    if (!find(ctx, targets[i], SURFACE))
+      return VA_STATUS_ERROR_INVALID_SURFACE;
+  struct object *obj = allocate(ctx, CONTEXT);
+  if (!obj)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  obj->context.width = width;
+  obj->context.height = height;
+  obj->context.visible_width = width;
+  obj->context.visible_height = height;
+  obj->context.fps = 30;
+  obj->context.bitrate = 2000000;
+  obj->context.gop = 60;
+  obj->context.target = VA_INVALID_ID;
+  obj->context.profile = configuration->config.profile;
+  obj->context.entrypoint = configuration->config.entrypoint;
+  obj->context.rate_control = configuration->config.rate_control;
+  if (configuration->config.entrypoint == VAEntrypointVLD) {
+    if (obj->context.profile == EOM_VIDEO_HEVC_MAIN)
+      obj->context.hevc_decoder = vaapi_hevc_create();
+    else
+      obj->context.decoder = vaapi_h264_create(obj->context.profile);
+    if (!obj->context.decoder && !obj->context.hevc_decoder) {
+      release(ctx, obj);
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+  }
+  *id = obj->id;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus destroy_context(VADriverContextP ctx, VAContextID id) {
+  struct object *obj = find(ctx, id, CONTEXT);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_CONTEXT;
+  release(ctx, obj);
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_buffer(VADriverContextP ctx, VAContextID id, VABufferType type,
+                              unsigned size, unsigned count, void *data, VABufferID *out) {
+  if (!find(ctx, id, CONTEXT) && !(id == VA_INVALID_ID && type == VAImageBufferType))
+    return VA_STATUS_ERROR_INVALID_CONTEXT;
+  uint64_t bytes = (uint64_t)size * count;
+  if (!bytes || bytes > EOM_VIDEO_MAX_BYTES)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  struct object *obj = allocate(ctx, BUFFER);
+  if (!obj || !(obj->buffer.bytes = calloc(1, (size_t)bytes))) {
+    if (obj)
+      release(ctx, obj);
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  }
+  obj->buffer.type = type;
+  obj->buffer.context = id;
+  obj->buffer.size = size;
+  obj->buffer.elements = count;
+  obj->buffer.allocated = count;
+  obj->buffer.segment.buf = obj->buffer.bytes;
+  if (data && type != VAEncCodedBufferType)
+    memcpy(obj->buffer.bytes, data, (size_t)bytes);
+  *out = obj->id;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus destroy_buffer(VADriverContextP ctx, VABufferID id) {
+  struct object *obj = find(ctx, id, BUFFER);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  release(ctx, obj);
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus buffer_elements(VADriverContextP ctx, VABufferID id, unsigned count) {
+  struct object *obj = find(ctx, id, BUFFER);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  if (!count || count > obj->buffer.allocated)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  obj->buffer.elements = count;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus buffer_info(VADriverContextP ctx, VABufferID id, VABufferType *type, unsigned *size,
+                            unsigned *count) {
+  struct object *obj = find(ctx, id, BUFFER);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  *type = obj->buffer.type;
+  *size = obj->buffer.size;
+  *count = obj->buffer.elements;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus map_buffer(VADriverContextP ctx, VABufferID id, void **out) {
+  struct object *obj = find(ctx, id, BUFFER);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  *out =
+      obj->buffer.type == VAEncCodedBufferType ? (void *)&obj->buffer.segment : obj->buffer.bytes;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus unmap_buffer(VADriverContextP ctx, VABufferID id) {
+  return find(ctx, id, BUFFER) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_BUFFER;
+}
+
+static VAStatus begin_picture(VADriverContextP ctx, VAContextID id, VASurfaceID target) {
+  struct object *obj = find(ctx, id, CONTEXT);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_CONTEXT;
+  struct object *surface = find(ctx, target, SURFACE);
+  if (!surface)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (obj->context.decoder)
+    vaapi_h264_begin(obj->context.decoder);
+  if (obj->context.hevc_decoder)
+    vaapi_hevc_begin(obj->context.hevc_decoder);
+  obj->context.target = target;
+  obj->context.source = VA_INVALID_ID;
+  obj->context.coded = VA_INVALID_ID;
+  obj->context.idr = 0;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus rate_parameter(struct object *obj, const struct object *buffer) {
+  const VAEncMiscParameterBuffer *misc = buffer->buffer.bytes;
+  unsigned size = buffer->buffer.size;
+  if (size < sizeof(*misc))
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  if (misc->type == VAEncMiscParameterTypeFrameRate) {
+    const VAEncMiscParameterFrameRate *rate = (const void *)misc->data;
+    if (size < sizeof(*misc) + sizeof(*rate))
+      return VA_STATUS_ERROR_INVALID_PARAMETER;
+    unsigned fps = rate->framerate & 0xffff;
+    unsigned divisor = rate->framerate >> 16;
+    if (divisor)
+      fps = (fps + divisor / 2) / divisor;
+    if (fps && !obj->context.session)
+      obj->context.fps = fps;
+  } else if (misc->type == VAEncMiscParameterTypeRateControl) {
+    const VAEncMiscParameterRateControl *rate = (const void *)misc->data;
+    if (size < sizeof(*misc) + sizeof(*rate))
+      return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (rate->bits_per_second && !obj->context.session) {
+      unsigned percent = rate->target_percentage;
+      if (!percent || percent > 100)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+      obj->context.bitrate = (unsigned)((uint64_t)rate->bits_per_second * percent / 100);
+    }
+  }
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus render_video_proc(VADriverContextP ctx, struct object *obj,
+                                  const struct object *buffer) {
+  if (buffer->buffer.type != VAProcPipelineParameterBufferType)
+    return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+  if (buffer->buffer.size < sizeof(VAProcPipelineParameterBuffer) ||
+      buffer->buffer.elements != 1 || obj->context.source != VA_INVALID_ID)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  const VAProcPipelineParameterBuffer *params = buffer->buffer.bytes;
+  const struct object *source = find(ctx, params->surface, SURFACE);
+  const struct object *target = find(ctx, obj->context.target, SURFACE);
+  SHIM_DBG("vpp param surface=%u region=%p out_region=%p filters=%u target=%u src=%ux%u dst=%ux%u\n",
+           params->surface, (const void *)params->surface_region, (const void *)params->output_region,
+           params->num_filters, obj->context.target, source ? source->width : 0,
+           source ? source->height : 0, target ? target->width : 0, target ? target->height : 0);
+  if (!source || !target)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (source == target)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  /* Scaling/interpolation and colour-standard fields are quality hints: the
+   * NV12 copy keeps the samples, so they can be accepted and ignored. */
+  if (params->num_filters || params->num_forward_references || params->num_backward_references ||
+      params->num_additional_outputs || params->rotation_state || params->mirror_state ||
+      params->blend_state || params->output_hdr_metadata ||
+      (params->input_surface_flag & 0xf) || (params->output_surface_flag & 0xf))
+    return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+  if (params->output_region &&
+      (params->output_region->x || params->output_region->y ||
+       params->output_region->width != target->width ||
+       params->output_region->height != target->height))
+    return VA_STATUS_ERROR_UNIMPLEMENTED;
+  VARectangle region = {0, 0, source->width, source->height};
+  if (params->surface_region)
+    region = *params->surface_region;
+  if (region.x < 0 || region.y < 0 || ((region.x | region.y) & 1) ||
+      !frame_size(region.width, region.height) ||
+      (unsigned)region.x + region.width > source->width ||
+      (unsigned)region.y + region.height > source->height)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  obj->context.source = source->id;
+  obj->context.source_region = region;
+  SHIM_DBG("vpp param stored src_id=%u region=%d,%d %ux%u\n", obj->context.source, region.x,
+           region.y, region.width, region.height);
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus process_nv12(const struct object *source, const VARectangle *region,
+                              struct object *target) {
+  if (!source)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  SHIM_DBG("vpp process src=%ux%u region=%d,%d %ux%u dst=%ux%u\n", source->width, source->height,
+           region->x, region->y, region->width, region->height, target->width, target->height);
+  for (unsigned plane = 0; plane < 2; plane++) {
+    unsigned sample_size = 1u << plane;
+    unsigned src_height = region->height >> plane, dst_height = target->height >> plane;
+    unsigned src_width = region->width >> plane, dst_width = target->width >> plane;
+    const uint8_t *input = source->pixels + (plane ? source->width * source->height : 0);
+    uint8_t *output = target->pixels + (plane ? target->width * target->height : 0);
+    input += (region->y >> plane) * source->width + region->x;
+    for (unsigned row = 0; row < dst_height; row++) {
+      const uint8_t *in = input + (row * src_height / dst_height) * source->width;
+      uint8_t *out = output + row * target->width;
+      if (src_width == dst_width) {
+        memcpy(out, in, target->width);
+        continue;
+      }
+      for (unsigned col = 0; col < dst_width; col++)
+        memcpy(out + col * sample_size, in + (col * src_width / dst_width) * sample_size,
+               sample_size);
+    }
+  }
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID *ids, int count) {
+  struct object *obj = find(ctx, id, CONTEXT);
+  if (!obj || obj->context.target == VA_INVALID_ID)
+    return VA_STATUS_ERROR_INVALID_CONTEXT;
+  for (int i = 0; i < count; i++) {
+    struct object *buffer = find(ctx, ids[i], BUFFER);
+    if (!buffer || buffer->buffer.context != id)
+      return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (obj->context.entrypoint == VAEntrypointVideoProc) {
+      if (count != 1)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+      return render_video_proc(ctx, obj, buffer);
+    }
+    const void *data = buffer->buffer.bytes;
+    if (obj->context.decoder) {
+      VAStatus status = vaapi_h264_render(obj->context.decoder, buffer->buffer.type, data,
+                                          buffer->buffer.size, buffer->buffer.elements);
+      if (status)
+        return status;
+      continue;
+    }
+    if (obj->context.hevc_decoder) {
+      VAStatus status = vaapi_hevc_render(obj->context.hevc_decoder, buffer->buffer.type, data,
+                                         buffer->buffer.size, buffer->buffer.elements);
+      if (status)
+        return status;
+      continue;
+    }
+    switch (buffer->buffer.type) {
+    case VAEncSequenceParameterBufferType: {
+      if (obj->context.profile == EOM_VIDEO_HEVC_MAIN) {
+        const VAEncSequenceParameterBufferHEVC *seq = data;
+        if (buffer->buffer.size < sizeof(*seq))
+          return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if (seq->ip_period > 1 || seq->seq_fields.bits.bit_depth_luma_minus8 ||
+            seq->seq_fields.bits.bit_depth_chroma_minus8)
+          return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+        if (!obj->context.session && seq->bits_per_second)
+          obj->context.bitrate = seq->bits_per_second;
+        if (!obj->context.session && seq->intra_idr_period)
+          obj->context.gop = seq->intra_idr_period;
+        break;
+      }
+      const VAEncSequenceParameterBufferH264 *seq = data;
+      if (buffer->buffer.size < sizeof(*seq))
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+      if (seq->ip_period > 1)
+        return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+      if (seq->frame_cropping_flag) {
+        unsigned width = 16u * seq->picture_width_in_mbs;
+        unsigned height = 16u * seq->picture_height_in_mbs;
+        if (seq->frame_crop_left_offset || seq->frame_crop_top_offset ||
+            seq->frame_crop_right_offset >= width / 2 ||
+            seq->frame_crop_bottom_offset >= height / 2)
+          return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+        width -= 2 * seq->frame_crop_right_offset;
+        height -= 2 * seq->frame_crop_bottom_offset;
+        if (width > obj->context.width || height > obj->context.height ||
+            (obj->context.session &&
+             (width != obj->context.visible_width || height != obj->context.visible_height)))
+          return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+        obj->context.visible_width = width;
+        obj->context.visible_height = height;
+      }
+      if (!obj->context.session && seq->bits_per_second)
+        obj->context.bitrate = seq->bits_per_second;
+      if (!obj->context.session && seq->intra_idr_period)
+        obj->context.gop = seq->intra_idr_period;
+      break;
+    }
+    case VAEncPictureParameterBufferType: {
+      if (obj->context.profile == EOM_VIDEO_HEVC_MAIN) {
+        const VAEncPictureParameterBufferHEVC *pic = data;
+        if (buffer->buffer.size < sizeof(*pic))
+          return VA_STATUS_ERROR_INVALID_PARAMETER;
+        obj->context.coded = pic->coded_buf;
+        obj->context.idr = pic->pic_fields.bits.idr_pic_flag;
+        break;
+      }
+      const VAEncPictureParameterBufferH264 *pic = data;
+      if (buffer->buffer.size < sizeof(*pic))
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+      obj->context.coded = pic->coded_buf;
+      obj->context.idr = pic->pic_fields.bits.idr_pic_flag;
+      break;
+    }
+    case VAEncSliceParameterBufferType:
+      break;
+    case VAEncMiscParameterBufferType: {
+      VAStatus status = rate_parameter(obj, buffer);
+      if (status)
+        return status;
+      break;
+    }
+    default:
+      return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+    }
+  }
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
+  SHIM_DBG("end_picture id=%u\n", id);
+  struct object *obj = find(ctx, id, CONTEXT);
+  if (!obj || obj->context.target == VA_INVALID_ID)
+    return VA_STATUS_ERROR_INVALID_CONTEXT;
+  struct object *surface = find(ctx, obj->context.target, SURFACE);
+  obj->context.target = VA_INVALID_ID;
+  if (!surface)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (obj->context.entrypoint == VAEntrypointVideoProc) {
+    SHIM_DBG("vpp end src_id=%u dst=%ux%u\n", obj->context.source, surface->width,
+             surface->height);
+    VAStatus status = process_nv12(find(ctx, obj->context.source, SURFACE),
+                                   &obj->context.source_region, surface);
+    SHIM_DBG("vpp end done status=%d\n", status);
+    return status;
+  }
+  if (obj->context.decoder)
+    return vaapi_h264_end(obj->context.decoder, surface->width, surface->height, obj->context.width,
+                          obj->context.height, surface->pixels);
+  if (obj->context.hevc_decoder)
+    return vaapi_hevc_end(obj->context.hevc_decoder, surface->width, surface->height,
+                          obj->context.width, obj->context.height, surface->pixels);
+  struct object *coded = find(ctx, obj->context.coded, BUFFER);
+  if (!coded || coded->buffer.context != id || coded->buffer.type != VAEncCodedBufferType)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  unsigned width = obj->context.visible_width, height = obj->context.visible_height;
+  if (width > surface->width || height > surface->height)
+    return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+  if (!obj->context.session) {
+    eom_video_request open = {.operation = EOM_VIDEO_OPEN_ENCODER,
+                              .profile = obj->context.profile,
+                              .width = width,
+                              .height = height,
+                              .fps = obj->context.fps,
+                              .bitrate = obj->context.bitrate,
+                              .gop = obj->context.gop,
+                              .reserved = obj->context.rate_control == VA_RC_CBR ? 1 : 0};
+    long handle = vaapi_video_request(&open);
+    if (handle <= 0)
+      return VA_STATUS_ERROR_ENCODING_ERROR;
+    obj->context.session = (uint64_t)handle;
+  }
+  size_t bytes = frame_size(width, height);
+  uint8_t *packed = NULL;
+  if (width != surface->width || height != surface->height) {
+    packed = malloc(bytes);
+    if (!packed)
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    for (unsigned plane = 0; plane < 2; plane++) {
+      uint8_t *out = packed + (plane ? (size_t)width * height : 0);
+      const uint8_t *in = surface->pixels + (plane ? (size_t)surface->width * surface->height : 0);
+      for (unsigned row = 0; row < (height >> plane); row++) {
+        memcpy(out, in, width);
+        out += width;
+        in += surface->width;
+      }
+    }
+  }
+  eom_video_request encode = {.operation = EOM_VIDEO_ENCODE,
+                              .handle = obj->context.session,
+                              .input = (uintptr_t)(packed ? packed : surface->pixels),
+                              .input_size = bytes,
+                              .output = (uintptr_t)coded->buffer.bytes,
+                              .output_size = (uint64_t)coded->buffer.size * coded->buffer.elements,
+                              .keyframe = obj->context.idr};
+  long written = vaapi_video_request(&encode);
+  free(packed);
+  coded->buffer.segment.size = written > 0 ? (unsigned)written : 0;
+  return written > 0 ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_ENCODING_ERROR;
+}
+
+static VAStatus sync_surface(VADriverContextP ctx, VASurfaceID id) {
+  return find(ctx, id, SURFACE) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_SURFACE;
+}
+
+static VAStatus sync_buffer(VADriverContextP ctx, VABufferID id, uint64_t timeout) {
+  (void)timeout;
+  return unmap_buffer(ctx, id);
+}
+
+static VAStatus surface_status(VADriverContextP ctx, VASurfaceID id, VASurfaceStatus *status) {
+  if (!find(ctx, id, SURFACE))
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  *status = VASurfaceReady;
+  return VA_STATUS_SUCCESS;
+}
+
+static const VAImageFormat nv12 = {
+    .fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
+
+static VAStatus image_formats(VADriverContextP ctx, VAImageFormat *list, int *count) {
+  (void)ctx;
+  *list = nv12;
+  *count = 1;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_image(VADriverContextP ctx, VAImageFormat *format, int width, int height,
+                             VAImage *out) {
+  size_t bytes = frame_size(width, height);
+  if (!bytes || format->fourcc != VA_FOURCC_NV12)
+    return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+  struct object *obj = allocate(ctx, IMAGE);
+  if (!obj)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  VAImage image = {.image_id = obj->id,
+                   .format = nv12,
+                   .width = width,
+                   .height = height,
+                   .data_size = (unsigned)bytes,
+                   .num_planes = 2,
+                   .pitches = {width, width},
+                   .offsets = {0, (unsigned)width * height}};
+  VAStatus status =
+      create_buffer(ctx, VA_INVALID_ID, VAImageBufferType, (unsigned)bytes, 1, NULL, &image.buf);
+  if (status) {
+    release(ctx, obj);
+    return status;
+  }
+  obj->image = image;
+  *out = image;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus destroy_image(VADriverContextP ctx, VAImageID id) {
+  struct object *obj = find(ctx, id, IMAGE);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_IMAGE;
+  destroy_buffer(ctx, obj->image.buf);
+  release(ctx, obj);
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus transfer_image(VADriverContextP ctx, struct object *surface, VAImageID id,
+                               unsigned width, unsigned height, int upload) {
+  struct object *obj = find(ctx, id, IMAGE);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_IMAGE;
+  struct object *buffer = find(ctx, obj->image.buf, BUFFER);
+  if (!buffer)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  const VAImage *image = &obj->image;
+  if (!frame_size(width, height) || width > surface->width || height > surface->height ||
+      width > image->width || height > image->height)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  for (unsigned plane = 0; plane < 2; plane++) {
+    uint8_t *img = (uint8_t *)buffer->buffer.bytes + image->offsets[plane];
+    uint8_t *pix = surface->pixels + (plane ? (size_t)surface->width * surface->height : 0);
+    for (unsigned row = 0; row < (height >> plane); row++) {
+      if (upload)
+        memcpy(pix, img, width);
+      else
+        memcpy(img, pix, width);
+      img += image->pitches[plane];
+      pix += surface->width;
+    }
+  }
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface, int x, int y, unsigned width,
+                          unsigned height, VAImageID id) {
+  struct object *obj = find(ctx, surface, SURFACE);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (x || y)
+    return VA_STATUS_ERROR_UNIMPLEMENTED;
+  return transfer_image(ctx, obj, id, width, height, 0);
+}
+
+static VAStatus put_image(VADriverContextP ctx, VASurfaceID surface, VAImageID id, int x, int y,
+                          unsigned width, unsigned height, int dx, int dy, unsigned dw,
+                          unsigned dh) {
+  struct object *obj = find(ctx, surface, SURFACE);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (x || y || dx || dy || width != dw || height != dh)
+    return VA_STATUS_ERROR_UNIMPLEMENTED;
+  return transfer_image(ctx, obj, id, width, height, 1);
+}
+
+/* libva 1.x requires entries even for unsupported image and display APIs. */
+#define UNSUPPORTED(name, ...)                                                                     \
+  static VAStatus name(__VA_ARGS__) { return VA_STATUS_ERROR_UNIMPLEMENTED; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-parameter"
+UNSUPPORTED(derive_image, VADriverContextP c, VASurfaceID s, VAImage *i)
+UNSUPPORTED(set_palette, VADriverContextP c, VAImageID i, unsigned char *p)
+UNSUPPORTED(create_subpicture, VADriverContextP c, VAImageID i, VASubpictureID *s)
+UNSUPPORTED(destroy_subpicture, VADriverContextP c, VASubpictureID s)
+UNSUPPORTED(set_subpicture, VADriverContextP c, VASubpictureID s, VAImageID i)
+UNSUPPORTED(subpicture_chromakey, VADriverContextP c, VASubpictureID s, unsigned a, unsigned b,
+            unsigned m)
+UNSUPPORTED(subpicture_alpha, VADriverContextP c, VASubpictureID s, float a)
+UNSUPPORTED(associate_subpicture, VADriverContextP c, VASubpictureID s, VASurfaceID *v, int n,
+            short x, short y, unsigned short w, unsigned short h, short dx, short dy,
+            unsigned short dw, unsigned short dh, unsigned f)
+UNSUPPORTED(deassociate_subpicture, VADriverContextP c, VASubpictureID s, VASurfaceID *v, int n)
+UNSUPPORTED(display_attributes, VADriverContextP c, VADisplayAttribute *a, int n)
+#pragma clang diagnostic pop
+#undef UNSUPPORTED
+
+static VAStatus subpicture_formats(VADriverContextP ctx, VAImageFormat *list, unsigned *flags,
+                                   unsigned *count) {
+  (void)ctx;
+  (void)list;
+  (void)flags;
+  *count = 0;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus query_display_attributes(VADriverContextP ctx, VADisplayAttribute *list,
+                                         int *count) {
+  (void)ctx;
+  (void)list;
+  *count = 0;
+  return VA_STATUS_SUCCESS;
+}
+
+static int is_video_proc_context(VADriverContextP ctx, VAContextID id) {
+  const struct object *obj = find(ctx, id, CONTEXT);
+  return obj && obj->context.entrypoint == VAEntrypointVideoProc;
+}
+
+static VAStatus query_proc_filters(VADriverContextP ctx, VAContextID id, VAProcFilterType *filters,
+                                   unsigned *count) {
+  (void)filters;
+  if (!is_video_proc_context(ctx, id))
+    return VA_STATUS_ERROR_INVALID_CONTEXT;
+  *count = 0;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus query_proc_filter_caps(VADriverContextP ctx, VAContextID id, VAProcFilterType type,
+                                       void *caps, unsigned *count) {
+  (void)type;
+  (void)caps;
+  (void)count;
+  return is_video_proc_context(ctx, id) ? VA_STATUS_ERROR_UNSUPPORTED_FILTER
+                                       : VA_STATUS_ERROR_INVALID_CONTEXT;
+}
+
+static VAStatus query_proc_pipeline_caps(VADriverContextP ctx, VAContextID id, VABufferID *filters,
+                                         unsigned count, VAProcPipelineCaps *caps) {
+  (void)filters;
+  SHIM_DBG("pipeline caps id=%u filters=%u caps=%p\n", id, count, (void *)caps);
+  if (!is_video_proc_context(ctx, id))
+    return VA_STATUS_ERROR_INVALID_CONTEXT;
+  if (count)
+    return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+  static uint32_t format[] = {VA_FOURCC_NV12};
+  *caps = (VAProcPipelineCaps){
+      .pipeline_flags = VA_PROC_PIPELINE_FAST,
+      .filter_flags = VA_FILTER_SCALING_FAST | VA_FILTER_INTERPOLATION_NEAREST_NEIGHBOR,
+      .num_input_pixel_formats = 1, .input_pixel_format = format,
+      .num_output_pixel_formats = 1, .output_pixel_format = format,
+      .min_input_width = 2, .min_input_height = 2,
+      .min_output_width = 2, .min_output_height = 2,
+      .max_input_width = MAX_DIMENSION, .max_input_height = MAX_DIMENSION,
+      .max_output_width = MAX_DIMENSION, .max_output_height = MAX_DIMENSION,
+  };
+  return VA_STATUS_SUCCESS;
+}
+
+VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
+  struct driver *driver = calloc(1, sizeof(*driver));
+  if (!driver)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  unsigned supported = 0;
+  for (unsigned i = 1; i < PROFILE_COUNT; i++) {
+    eom_video_request probe = {.operation = EOM_VIDEO_PROBE, .profile = i};
+    long caps = vaapi_video_request(&probe);
+    if (caps > 0) {
+      driver->capabilities[i] = (unsigned)caps;
+      supported++;
+    }
+  }
+  if (!supported) {
+    free(driver);
+    return VA_STATUS_ERROR_OPERATION_FAILED;
+  }
+  if (pthread_mutex_init(&driver->lock, NULL)) {
+    free(driver);
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  }
+  ctx->pDriverData = driver;
+  ctx->version_major = VA_MAJOR_VERSION;
+  ctx->version_minor = VA_MINOR_VERSION;
+  ctx->max_profiles = (int)supported + 1;
+  ctx->max_entrypoints = 2;
+  ctx->max_attributes = 2;
+  ctx->max_image_formats = 1;
+  ctx->max_subpic_formats = 1;
+  ctx->str_vendor = "ElfOnMac VideoToolbox";
+  *ctx->vtable_vpp = (struct VADriverVTableVPP){
+      .vaQueryVideoProcFilters = query_proc_filters,
+      .vaQueryVideoProcFilterCaps = query_proc_filter_caps,
+      .vaQueryVideoProcPipelineCaps = query_proc_pipeline_caps,
+  };
+  *ctx->vtable = (struct VADriverVTable){
+      .vaTerminate = terminate,
+      .vaQueryConfigProfiles = profiles,
+      .vaQueryConfigEntrypoints = entrypoints,
+      .vaGetConfigAttributes = attribs,
+      .vaCreateConfig = create_config,
+      .vaDestroyConfig = destroy_config,
+      .vaQueryConfigAttributes = query_config,
+      .vaCreateSurfaces = create_surfaces,
+      .vaCreateSurfaces2 = create_surfaces2,
+      .vaDestroySurfaces = destroy_surfaces,
+      .vaQuerySurfaceAttributes = surface_attributes,
+      .vaCreateContext = create_context,
+      .vaDestroyContext = destroy_context,
+      .vaCreateBuffer = create_buffer,
+      .vaDestroyBuffer = destroy_buffer,
+      .vaBufferSetNumElements = buffer_elements,
+      .vaBufferInfo = buffer_info,
+      .vaMapBuffer = map_buffer,
+      .vaUnmapBuffer = unmap_buffer,
+      .vaBeginPicture = begin_picture,
+      .vaRenderPicture = render_picture,
+      .vaEndPicture = end_picture,
+      .vaSyncSurface = sync_surface,
+      .vaSyncBuffer = sync_buffer,
+      .vaQuerySurfaceStatus = surface_status,
+      .vaQueryImageFormats = image_formats,
+      .vaCreateImage = create_image,
+      .vaDestroyImage = destroy_image,
+      .vaDeriveImage = derive_image,
+      .vaSetImagePalette = set_palette,
+      .vaGetImage = get_image,
+      .vaPutImage = put_image,
+      .vaQuerySubpictureFormats = subpicture_formats,
+      .vaCreateSubpicture = create_subpicture,
+      .vaDestroySubpicture = destroy_subpicture,
+      .vaSetSubpictureImage = set_subpicture,
+      .vaSetSubpictureChromakey = subpicture_chromakey,
+      .vaSetSubpictureGlobalAlpha = subpicture_alpha,
+      .vaAssociateSubpicture = associate_subpicture,
+      .vaDeassociateSubpicture = deassociate_subpicture,
+      .vaQueryDisplayAttributes = query_display_attributes,
+      .vaGetDisplayAttributes = display_attributes,
+      .vaSetDisplayAttributes = display_attributes,
+  };
+  return VA_STATUS_SUCCESS;
+}

@@ -36,7 +36,7 @@ enum {
   TEXPARAMETERIV,BLENDFUNC,DEPTHFUNC,DEPTHMASK,CULLFACE,STENCILFUNC,
   STENCILOP,STENCILMASK,COLORMASK,FINISH,READBUFFER,PUSHATTRIB,POPATTRIB,
   MULTMATRIXD,LOADMATRIXD,ORTHO,
-  GENERIC=250,GENERIC_STUB,CREATE_CONTEXT,EGL_MAKECURRENT,EGL_SWAP
+  GENERIC=250,GENERIC_STUB,CREATE_CONTEXT,EGL_MAKECURRENT,EGL_SWAP,GLX_CURRENT,GLX_BIND
 };
 typedef union { double d; u64 u; } du_t;
 #define DB(x) (((du_t){.d=(double)(x)}).u)
@@ -201,7 +201,6 @@ typedef void *GLXDrawable;
 typedef struct __GLXFBConfigRec *GLXFBConfig;
 static int eom_fbconfig;
 /* Display of the current GLX context, reported to apps (GLEW checks it). */
-static void *g_glx_display;
 /* Layout of the guest libX11's XVisualInfo (LP64). */
 typedef struct {
   void *visual; unsigned long visualid; int screen, depth, c_class;
@@ -250,8 +249,6 @@ static void glx_trace(const char *fn, long a, long b) {
 
 XVisualInfo *glXChooseVisual(void *d,int s,int *a){
   (void)a;
-  if (d)
-    g_glx_display = d;
   if (load_x_match_visual()) {
     XVisualInfo matched;
     /* 4 == TrueColor */
@@ -288,17 +285,31 @@ GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int di
 void glXDestroyContext(void *d,GLXContext c){(void)d;(void)c;}
 int glXMakeCurrent(void *d,Window w,GLXContext c){
   glx_trace("glXMakeCurrent", (long)w, (long)c);
-  if (d)
-    g_glx_display = d;
-  if (c == EOM_CORE_CONTEXT)
-    return (int)gl_call(EGL_MAKECURRENT,(u64)w,0,0,0,0,0);
-  return (int)gl_call(MAKECURRENT,(u64)w,0,0,0,0,0);
+  if (!c)
+    return !w && gl_call(GLX_BIND, 0, 0, 0, 0, 0, 0);
+  if (!d || !w)
+    return 0;
+  u32 op = c == EOM_CORE_CONTEXT ? EGL_MAKECURRENT : MAKECURRENT;
+  return gl_call(op, (u64)w, 0, 0, 0, 0, 0) &&
+         gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0);
 }
-void *glXGetCurrentDisplay(void){return g_glx_display;}
+Window glXCreateWindow(void *display, GLXFBConfig config, Window window, const int *attributes) {
+  (void)display;
+  return config && (!attributes || !attributes[0]) ? window : 0;
+}
+void glXDestroyWindow(void *display, Window window) {
+  /* A GLX window aliases an X window owned by the guest's Xlib caller. */
+  (void)display;
+  (void)window;
+}
+int glXMakeContextCurrent(void *display, Window draw, Window read, GLXContext context) {
+  return draw == read && glXMakeCurrent(display, draw, context);
+}
+void *glXGetCurrentDisplay(void){return (void *)gl_call(GLX_CURRENT, 0, 0, 0, 0, 0, 0);}
 int glXSwapBuffers(void *d,Window w){(void)d;(void)w;return (int)gl_call(SWAPBUFFERS,0,0,0,0,0,0);}
 const char *glXQueryExtensionsString(void *d,int s){
   (void)d;(void)s;
-  return "GLX_ARB_create_context GLX_ARB_create_context_profile";
+  return "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile";
 }
 int glXQueryDrawable(void *d,GLXDrawable w,int attr,unsigned int *v){
   (void)d;(void)w;(void)attr;if(v)*v=0;return 1;
@@ -306,8 +317,9 @@ int glXQueryDrawable(void *d,GLXDrawable w,int attr,unsigned int *v){
 int glXQueryExtension(void *d,int *error_base,int *event_base){
   (void)d;if(error_base)*error_base=0;if(event_base)*event_base=0;return 1;
 }
-GLXContext glXGetCurrentContext(void){return 0;}
-GLXDrawable glXGetCurrentDrawable(void){return 0;}
+GLXContext glXGetCurrentContext(void){return (GLXContext)gl_call(GLX_CURRENT, 2, 0, 0, 0, 0, 0);}
+GLXDrawable glXGetCurrentDrawable(void){return (GLXDrawable)gl_call(GLX_CURRENT, 1, 0, 0, 0, 0, 0);}
+GLXDrawable glXGetCurrentReadDrawable(void) { return glXGetCurrentDrawable(); }
 /* Defined below; declared here so the GLX proc table can reference them. */
 int glXQueryVersion(void *, int *, int *);
 const char *glXGetClientString(void *, int);
@@ -316,6 +328,7 @@ int glXGetConfig(void *, XVisualInfo *, int, int *);
 GLXFBConfig *glXChooseFBConfig(void *, int, const int *, int *);
 GLXFBConfig *glXGetFBConfigs(void *, int, int *);
 int glXGetFBConfigAttrib(void *, GLXFBConfig, int, int *);
+int glXQueryContext(void *, GLXContext, int, int *);
 XVisualInfo *glXGetVisualFromFBConfig(void *, GLXFBConfig);
 GLXContext glXCreateNewContext(void *, GLXFBConfig, int, GLXContext, int);
 GLXContext glXCreateContextAttribsARB(void *, GLXFBConfig, GLXContext, int,
@@ -369,9 +382,11 @@ static const struct { const char *name; void *fn; } gl_procs[] = {
 static const struct { const char *name; void *fn; } glx_procs[] = {
   EOM_GL_PROC(glXChooseVisual), EOM_GL_PROC(glXCreateContext),
   EOM_GL_PROC(glXDestroyContext), EOM_GL_PROC(glXMakeCurrent),
+  EOM_GL_PROC(glXCreateWindow), EOM_GL_PROC(glXDestroyWindow), EOM_GL_PROC(glXMakeContextCurrent),
   EOM_GL_PROC(glXSwapBuffers), EOM_GL_PROC(glXQueryExtensionsString),
   EOM_GL_PROC(glXQueryDrawable), EOM_GL_PROC(glXQueryExtension),
   EOM_GL_PROC(glXGetCurrentContext), EOM_GL_PROC(glXGetCurrentDrawable),
+  EOM_GL_PROC(glXGetCurrentReadDrawable), EOM_GL_PROC(glXQueryContext),
   EOM_GL_PROC(glXGetCurrentDisplay),
   EOM_GL_PROC(glXQueryVersion),
   EOM_GL_PROC(glXGetClientString), EOM_GL_PROC(glXQueryServerString),
@@ -398,7 +413,7 @@ __attribute__((used, noinline)) void eom_gl_slow(u64 *blk) {
 
 __attribute__((naked)) void eom_gl_trampoline(void) {
   __asm__ volatile(
-      "sub sp, sp, #192\n"
+      "sub sp, sp, #256\n"
       "stp x0, x1, [sp, #0]\n"
       "stp x2, x3, [sp, #16]\n"
       "stp x4, x5, [sp, #32]\n"
@@ -408,46 +423,30 @@ __attribute__((naked)) void eom_gl_trampoline(void) {
       "stp d4, d5, [sp, #96]\n"
       "stp d6, d7, [sp, #112]\n"
       "stp x30, x16, [sp, #128]\n"
+      /* Integer args beyond x7 travel on the stack: keep four of them so
+       * entry points such as glBlitFramebuffer/glTexImage3D see all args. */
+      "ldp x8, x9, [sp, #256]\n"
+      "stp x8, x9, [sp, #144]\n"
+      "ldp x8, x9, [sp, #272]\n"
+      "stp x8, x9, [sp, #160]\n"
+      "ldp x8, x9, [sp, #288]\n"
+      "stp x8, x9, [sp, #176]\n"
+      "ldp x8, x9, [sp, #304]\n"
+      "stp x8, x9, [sp, #192]\n"
       "mov x0, sp\n"
       "bl eom_gl_slow\n"
       "ldp x0, x1, [sp, #0]\n"
       "ldp d0, d1, [sp, #64]\n"
       "ldp x30, x16, [sp, #128]\n"
-      "add sp, sp, #192\n"
+      "add sp, sp, #256\n"
       "ret\n");
 }
 
-static int name_eq(const char *a, const char *b) {
-  while (*a && *a == *b) { a++; b++; }
-  return *a == *b;
-}
-
-static struct { char name[80]; void *fn; } g_stubs[512];
-static int g_stub_count;
-
-/* The stub itself is JIT code: the host owns the MAP_JIT arena and writes
- * it under the per-thread write-protect toggle. The name is copied because
- * callers often pass a temporary std::string buffer that is reused. */
+/* The host owns the JIT arena and serializes creation and caching. */
 static void *generic_stub(const char *name) {
-  for (int i = 0; i < g_stub_count; i++)
-    if (name_eq(g_stubs[i].name, name))
-      return g_stubs[i].fn;
-  if (g_stub_count >= 512)
-    return 0;
-  void *fn = (void *)(unsigned long)gl_call(
+  return (void *)(unsigned long)gl_call(
       GENERIC_STUB, (u64)(unsigned long)name,
       (u64)(unsigned long)eom_gl_trampoline, 0, 0, 0, 0);
-  if (!fn)
-    return 0;
-  int k = 0;
-  while (name[k] && k < (int)sizeof(g_stubs[0].name) - 1) {
-    g_stubs[g_stub_count].name[k] = name[k];
-    k++;
-  }
-  g_stubs[g_stub_count].name[k] = 0;
-  g_stubs[g_stub_count].fn = fn;
-  g_stub_count++;
-  return fn;
 }
 #else
 static void *generic_stub(const char *name) { (void)name; return 0; }
@@ -469,7 +468,7 @@ void *glXGetProcAddressARB(const char *n){
   }
   /* Unknown GL entry point: forward it generically to the host. GLX names
    * are not forwarded -- the host's GLX talks to the guest X server. */
-  if(n[0]=='g'&&n[1]=='l'&&n[2]>='A'&&n[2]<='Z'){
+  if(n[0]=='g'&&n[1]=='l'&&n[2]>='A'&&n[2]<='Z'&&n[2]!='X'){
     void *stub=generic_stub(n);
     if(stub){
       if(getenv("GLPROCDBG")) dprintf(2,"[GL-PROC] stub %s\n",n);
@@ -557,6 +556,19 @@ int glXGetFBConfigAttrib(void *d, GLXFBConfig c, int attrib, int *value) {
   if (!value) return 1;
   *value = glx_attrib(attrib);
   return 0;
+}
+int glXQueryContext(void *display, GLXContext context, int attribute, int *value) {
+  (void)display;
+  if (context != (GLXContext)1 && context != EOM_CORE_CONTEXT)
+    return 5; /* GLX_BAD_CONTEXT */
+  if (!value)
+    return 2; /* GLX_BAD_ATTRIBUTE */
+  switch (attribute) {
+  case 0x8011: *value = 0x8014; return 0; /* GLX_RENDER_TYPE -> GLX_RGBA_TYPE */
+  case 0x8013: *value = glx_attrib(0x8013); return 0; /* GLX_FBCONFIG_ID */
+  case 0x800c: *value = glx_attrib(0x800c); return 0; /* GLX_SCREEN */
+  default: return 2;
+  }
 }
 XVisualInfo *glXGetVisualFromFBConfig(void *d, GLXFBConfig c) {
   glx_trace("glXGetVisualFromFBConfig", (long)c, 0);
@@ -777,3 +789,73 @@ void *eglGetProcAddress(const char *name) {
   return r;
 }
 
+
+/* GLES2/3 core entry points that are not part of the fixed-function surface:
+ * each one forwards by name through the universal host bridge (the same JIT
+ * stub mechanism used by glXGetProcAddress), so the guest can link against
+ * libGLESv2.so.2 and reach the real macOS OpenGL implementation. */
+#define GLES_RET(ret, name, params, types, args)                                              \
+  ret name params {                                                                          \
+    void *fn = generic_stub(#name);                                                           \
+    return fn ? ((ret (*) types)fn) args : (ret)0;                                              \
+  }
+#define GLES_VOID(name, params, types, args)                                                  \
+  void name params {                                                                         \
+    void *fn = generic_stub(#name);                                                           \
+    if (fn)                                                                                  \
+      ((void (*) types)fn) args;                                                              \
+  }
+
+GLES_RET(GLuint, glCreateShader, (GLenum type), (GLenum), (type))
+GLES_VOID(glShaderSource,
+          (GLuint shader, GLsizei count, const char *const *strings, const GLint *lengths),
+          (GLuint, GLsizei, const char *const *, const GLint *),
+          (shader, count, strings, lengths))
+GLES_VOID(glCompileShader, (GLuint shader), (GLuint), (shader))
+GLES_RET(GLuint, glCreateProgram, (void), (void), ())
+GLES_VOID(glAttachShader, (GLuint program, GLuint shader), (GLuint, GLuint), (program, shader))
+GLES_VOID(glLinkProgram, (GLuint program), (GLuint), (program))
+GLES_VOID(glUseProgram, (GLuint program), (GLuint), (program))
+GLES_RET(GLint, glGetUniformLocation, (GLuint program, const char *name), (GLuint, const char *),
+         (program, name))
+GLES_VOID(glUniform1i, (GLint location, GLint value), (GLint, GLint), (location, value))
+GLES_VOID(glGenBuffers, (GLsizei n, GLuint *buffers), (GLsizei, GLuint *), (n, buffers))
+GLES_VOID(glBindBuffer, (GLenum target, GLuint buffer), (GLenum, GLuint), (target, buffer))
+GLES_VOID(glBufferData, (GLenum target, long size, const void *data, GLenum usage),
+          (GLenum, long, const void *, GLenum), (target, size, data, usage))
+GLES_VOID(glVertexAttribPointer,
+          (GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
+           const void *pointer),
+          (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *),
+          (index, size, type, normalized, stride, pointer))
+GLES_VOID(glEnableVertexAttribArray, (GLuint index), (GLuint), (index))
+GLES_VOID(glGetShaderiv, (GLuint shader, GLenum pname, GLint *params),
+          (GLuint, GLenum, GLint *), (shader, pname, params))
+GLES_VOID(glGetProgramiv, (GLuint program, GLenum pname, GLint *params),
+          (GLuint, GLenum, GLint *), (program, pname, params))
+GLES_VOID(glBindAttribLocation, (GLuint program, GLuint index, const char *name),
+          (GLuint, GLuint, const char *), (program, index, name))
+GLES_RET(GLint, glGetAttribLocation, (GLuint program, const char *name), (GLuint, const char *),
+         (program, name))
+GLES_VOID(glUniformMatrix4fv,
+          (GLint location, GLsizei count, GLboolean transpose, const GLfloat *value),
+          (GLint, GLsizei, GLboolean, const GLfloat *), (location, count, transpose, value))
+GLES_VOID(glUniform4fv, (GLint location, GLsizei count, const GLfloat *value),
+          (GLint, GLsizei, const GLfloat *), (location, count, value))
+GLES_VOID(glGenVertexArrays, (GLsizei n, GLuint *arrays), (GLsizei, GLuint *), (n, arrays))
+GLES_VOID(glBindVertexArray, (GLuint array), (GLuint), (array))
+GLES_VOID(glDeleteShader, (GLuint shader), (GLuint), (shader))
+GLES_VOID(glDeleteProgram, (GLuint program), (GLuint), (program))
+GLES_VOID(glDeleteBuffers, (GLsizei n, const GLuint *buffers), (GLsizei, const GLuint *),
+          (n, buffers))
+GLES_VOID(glDisableVertexAttribArray, (GLuint index), (GLuint), (index))
+GLES_VOID(glActiveTexture, (GLenum texture), (GLenum), (texture))
+GLES_VOID(glUniform1fv, (GLint location, GLsizei count, const GLfloat *value),
+          (GLint, GLsizei, const GLfloat *), (location, count, value))
+GLES_VOID(glUniform2fv, (GLint location, GLsizei count, const GLfloat *value),
+          (GLint, GLsizei, const GLfloat *), (location, count, value))
+GLES_VOID(glUniform3fv, (GLint location, GLsizei count, const GLfloat *value),
+          (GLint, GLsizei, const GLfloat *), (location, count, value))
+GLES_VOID(glUniformMatrix3fv,
+          (GLint location, GLsizei count, GLboolean transpose, const GLfloat *value),
+          (GLint, GLsizei, GLboolean, const GLfloat *), (location, count, transpose, value))

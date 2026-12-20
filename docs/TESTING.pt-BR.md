@@ -123,6 +123,27 @@ O HVF também precisa de um binário assinado com o entitlement de hipervisor;
 veja o [README da engine HVF](../src/lib/engine/hvf/arm64/README.md) para os
 resultados medidos em hardware e os limites.
 
+### Desktop Alpine e VA-API
+
+Execute em uma sessão do XQuartz com FFmpeg instalado no host. A varredura
+lê os arquivos `.desktop` gráficos instalados, salva o log de cada app e
+verifica se apareceu uma nova janela X11 visível. Ela também exige que
+ffplay e mpv concluam a reprodução de um clipe gerado e saiam com sucesso.
+Uma janela do Parole confirma somente a inicialização.
+
+```sh
+sh scripts/build-gl-shim.sh assets/eom-alpine build/gl-shim
+python3 tests/alpine_gui_smoke.py build/ElfOnMac assets/eom-alpine \
+  build/gl-shim build/alpine-gui-results
+sh scripts/build-vaapi-shim.sh assets/eom-alpine build/vaapi-shim
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim
+```
+
+Selecione entradas repetindo `--app ID`, ou adicione `--pulseaudio` para
+usar um servidor PulseAudio configurado. O teste de VA-API requer
+VideoToolbox por hardware e compara os quadros NV12 decodificados pelo
+shim com a decodificação por software do mesmo vídeo.
+
 ### Convidados Intel
 
 ```sh

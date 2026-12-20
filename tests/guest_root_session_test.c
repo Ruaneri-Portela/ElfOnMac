@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,8 +92,29 @@ int main(int argc, char **argv) {
   run_child(self, root_a, getpid(), 1);
   run_child(self, root_b, getpid(), 0);
   free(self);
+
+  /* --kill reaches registered processes of one root, never the caller. */
+  int ready[2];
+  assert(pipe(ready) == 0);
+  pid_t victim = fork();
+  assert(victim >= 0);
+  if (!victim) {
+    close(ready[0]);
+    assert(!eom_root_session_open(root_a));
+    write_byte(ready[1], 'R');
+    pause();
+    _exit(0);
+  }
+  close(ready[1]);
+  assert(read_byte(ready[0]) == 'R');
+  assert(eom_root_session_kill(root_a, 0) >= 1);
+  assert(eom_root_session_kill(root_a, SIGKILL) >= 1);
+  int status;
+  assert(waitpid(victim, &status, 0) == victim);
+  assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+  close(ready[0]);
   eom_root_session_close();
   assert(rmdir(root_a) == 0 && rmdir(root_b) == 0);
-  puts("same-root processes visible across independent sessions; other roots hidden");
+  puts("same-root processes visible across independent sessions; other roots hidden; --kill reaps one root");
   return 0;
 }

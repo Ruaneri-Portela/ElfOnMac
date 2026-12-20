@@ -64,6 +64,14 @@ verifica compressão/descompressão LZO no BusyBox.
 
 A ausência do interpretador Linux ou da libc pode acionar o fallback de libc integrado. Use `--libc-stub` para forçá-lo ou `--no-libc-stub` para desativá-lo. A ponte implementa apenas um subconjunto documentado da libc Linux.
 
+`--kill` envia `SIGKILL` a todos os processos registrados na sessão do
+`--root` indicado (ou de todas as sessões de raiz do usuário atual quando
+`--root` é omitido). Serve para limpar processos convidados que sobraram.
+
+O backend nativo pode usar o [shim VA-API](docs/USAGE.pt-BR.md#aceleração-de-vídeo-va-api)
+para codificar e decodificar H.264 Main pelo VideoToolbox do macOS. A ativação é
+explícita e independe de `--gpu`.
+
 ## Estrutura do projeto
 
 | Caminho | Responsabilidade |

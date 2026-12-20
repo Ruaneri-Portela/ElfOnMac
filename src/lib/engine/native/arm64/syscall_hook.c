@@ -3,12 +3,19 @@
 #include "opencl_bridge.h"
 #include "openal_bridge.h"
 #include "vulkan_bridge.h"
+#include "video_bridge.h"
+#include "x18_abi.h"
 #include "src/lib/bind/libc/libc_stub.h"
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/arm/thread_status.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#if __has_include(<os/arch/arm64.h>)
+#include <os/arch/arm64.h>
+#define EOM_HAS_CUSTOM_X18 1
+#endif
+#include <capstone/capstone.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +23,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 extern void *jit_stack_top;
 extern void *g_guest_stack_top;
@@ -61,6 +69,14 @@ void *eom_jit_stack_top(void) {
   pthread_setspecific(eom_jit_key, top);
   return top;
 }
+/* Host-call entry used by the trampoline: the guest x18 is already saved in
+ * the frame, so switch this thread back to the Darwin ABI before touching
+ * libSystem (pthread-specific storage included). */
+void *eom_jit_stack_top_from_guest(void) {
+  eom_x18_guest_leave();
+  return eom_jit_stack_top();
+}
+
 /* Base of the innermost live save frame on this host thread, or NULL when
  * no trampoline frame is active. */
 void *eom_cur_frame(void) {
@@ -121,13 +137,13 @@ extern size_t jit_region_external_size;
 #define EOM_JIT_MAX_BYTES (64ULL * 1024 * 1024)
 static size_t jit_total_bytes;
 static struct {
-  uintptr_t start;
+  uintptr_t start, end;
   size_t left;
-} arena_pool[2];
+} arena_pool[16];
 static unsigned pool_count;
 void arch_reserve_pool(uintptr_t start, size_t bytes) {
-  if (pool_count < 2)
-    arena_pool[pool_count++] = (typeof(arena_pool[0])){start, bytes};
+  if (pool_count < sizeof(arena_pool) / sizeof(arena_pool[0]))
+    arena_pool[pool_count++] = (typeof(arena_pool[0])){start, start + bytes, bytes};
 }
 
 /* The loader's own arena is a PROT_NONE reservation we own; once the free
@@ -135,28 +151,57 @@ void arch_reserve_pool(uintptr_t start, size_t bytes) {
  * its upper part (keeping the lower part for image and interpreter). */
 static uint64_t g_arena_base, g_arena_size;
 static uintptr_t g_arena_carve;
+static uintptr_t g_arena_floor;
 void arch_set_arena_range(uint64_t base, uint64_t size) {
   g_arena_base = base;
   g_arena_size = size;
+}
+/* Everything below @floor belongs to the guest image: carve only above it. */
+void arch_set_arena_floor(uintptr_t floor) {
+  g_arena_floor = floor;
 }
 static void *carve_from_arena(uintptr_t anchor, size_t size, int *plain) {
   if (!g_arena_base || !g_arena_size)
     return NULL;
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
   uintptr_t top = (uintptr_t)(g_arena_base + g_arena_size);
-  uintptr_t floor = (uintptr_t)(g_arena_base + g_arena_size / 4 * 3);
+  uintptr_t floor = g_arena_floor
+                        ? g_arena_floor
+                        : (uintptr_t)(g_arena_base + g_arena_size / 4 * 3);
+  if (floor < (uintptr_t)g_arena_base + 0x100000)
+    floor = (uintptr_t)g_arena_base + 0x100000;
+  /* Bump upward from the guest image: the sites live just above it, so the
+   * first pools stay in branch range instead of starting at the arena top. */
   if (!g_arena_carve)
-    g_arena_carve = top;
-  uintptr_t cand = (g_arena_carve - size) & ~(uintptr_t)(page - 1);
-  for (int tries = 0; tries < 64 && cand >= floor && cand + size <= top;
-       tries++, cand = (cand - size) & ~(uintptr_t)(page - 1)) {
+    g_arena_carve = floor;
+  if (anchor > g_arena_carve + 0x7000000)
+    g_arena_carve = anchor - 0x7000000;
+  if (g_arena_carve < floor)
+    g_arena_carve = floor;
+  size = (size + page - 1) & ~(page - 1);
+  for (int tries = 0; tries < 4096; tries++) {
+    uintptr_t cand = (g_arena_carve + page - 1) & ~(uintptr_t)(page - 1);
+    if (cand + size > top)
+      break;
     int64_t dist = (int64_t)cand - (int64_t)anchor;
-    if (dist <= -0x7800000 || dist >= 0x7800000)
+    if (dist <= -0x7e00000) {
+      g_arena_carve = cand + size;
       continue;
-    if (mprotect((void *)cand, size, PROT_READ | PROT_WRITE) != 0)
+    }
+    if (dist >= 0x7e00000)
+      break;
+    for (unsigned i = 0; i < pool_count; i++)
+      if (cand < arena_pool[i].end && cand + size > arena_pool[i].start)
+        g_arena_carve = arena_pool[i].end;
+    if (g_arena_carve > cand)
       continue;
-    g_arena_carve = cand;
-    *plain = 0; /* MAP_JIT arena: writes toggle the thread jit state */
+    if (mprotect((void *)cand, size, PROT_READ | PROT_WRITE) != 0 ||
+        mprotect((void *)cand, page, PROT_READ | PROT_EXEC) != 0) {
+      g_arena_carve = cand + size;
+      continue;
+    }
+    g_arena_carve = cand + size;
+    *plain = 1; /* Subrange uses per-page RW/RX transitions. */
     jit_total_bytes += size;
     return (void *)cand;
   }
@@ -177,7 +222,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
       continue;
     uintptr_t p = arena_pool[i].start + arena_pool[i].left - size;
     uintptr_t dist = p > anchor ? p - anchor : anchor - p;
-    if (dist < 0x7800000 && !mprotect((void *)p, size, PROT_READ | PROT_WRITE) &&
+    if (dist < 0x7e00000 && !mprotect((void *)p, size, PROT_READ | PROT_WRITE) &&
         !mprotect((void *)p, page, PROT_READ | PROT_EXEC)) {
       arena_pool[i].left -= size;
       jit_total_bytes += size;
@@ -195,7 +240,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
    * quando o espaco ao redor do site esta fragmentado. */
   for (int pass = 0; pass < 2; pass++) {
     uintptr_t step = pass ? (uintptr_t)0x40000 : (uintptr_t)JIT_REGION_SIZE;
-    for (uintptr_t delta = step; delta < 0x7800000; delta += step) {
+    for (uintptr_t delta = step; delta < 0x7e00000; delta += step) {
       if (pass && !(delta % JIT_REGION_SIZE))
         continue; /* ja tentado */
       for (int dir = 0; dir < 2; dir++) {
@@ -208,7 +253,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
           if (p != MAP_FAILED) {
             uintptr_t addr = (uintptr_t)p;
             uintptr_t dist = addr > anchor ? addr - anchor : anchor - addr;
-            if (dist < 0x7800000) {
+            if (dist < 0x7e00000) {
               *plain = 0;
               jit_total_bytes += size;
               if (getenv("ELFONMAC_DEBUG"))
@@ -225,7 +270,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
           continue;
         }
         int64_t dist = (int64_t)addr - (int64_t)anchor;
-        if (dist <= -0x7800000 || dist >= 0x7800000) {
+        if (dist <= -0x7e00000 || dist >= 0x7e00000) {
           mv_far++;
           mach_vm_deallocate(mach_task_self(), addr, size);
           continue;
@@ -244,7 +289,7 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
   }
   /* Fixed-stride probes miss gaps that are smaller than the stride or
    * start between probes. Walk the VM regions to find those gaps. */
-  const uintptr_t reach = 0x7800000;
+  const uintptr_t reach = 0x7e00000;
   mach_vm_address_t cursor = origin > reach ? origin - reach + page : page;
   mach_vm_address_t limit = origin + reach;
   while (cursor < limit && size <= limit - cursor) {
@@ -348,11 +393,13 @@ struct jit_code {
   uintptr_t patch_jit_top_fn;
   uintptr_t patch_fallback_fn;
   uintptr_t patch_retaddr_arg;
+  uintptr_t patch_x18_enter;
   size_t patch_offset_handler;
   size_t patch_offset_retaddr;
   size_t patch_offset_jit_top_fn;
   size_t patch_offset_fallback_fn;
   size_t patch_offset_retaddr_arg;
+  size_t patch_offset_x18_enter;
 };
 
 // Callback seguro: copia instruções + patch para o slot desta trampoline
@@ -388,7 +435,7 @@ static int jit_write_callback(void *context) {
       return -1;
     }
   } else if (pthread_jit_write_protect_supported_np()) {
-    pthread_jit_write_protect_np(0);
+    eom_jit_protect(0);
   }
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[JIT] slot off=%#zx len=%#zx @%p handler=%p ret=%p\n", code->offset,
@@ -408,6 +455,8 @@ static int jit_write_callback(void *context) {
   // patch x27 = handler
   if (code->patch_offset_handler)
     patch_load_imm64(dst + code->patch_offset_handler, 16, code->patch_handler);
+  if (code->patch_offset_x18_enter)
+    patch_load_imm64(dst + code->patch_offset_x18_enter, 16, code->patch_x18_enter);
   // Return with a direct branch so restoring x16 does not consume a scratch reg.
   if (code->patch_offset_retaddr) {
     uint32_t *ret = (uint32_t *)(dst + code->patch_offset_retaddr);
@@ -420,7 +469,7 @@ static int jit_write_callback(void *context) {
     if (mprotect((void *)begin, end - begin, PROT_READ | PROT_EXEC))
       return -1;
   } else if (pthread_jit_write_protect_supported_np()) {
-    pthread_jit_write_protect_np(1);
+    eom_jit_protect(1);
   }
   return 0;
 }
@@ -520,8 +569,9 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .patch_handler = (uintptr_t)hook_syscall_dispatch,
       .patch_retaddr = (uintptr_t)return_addr,
       .patch_retaddr_arg = (uintptr_t)return_addr,
-      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
+      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top_from_guest,
       .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
+      .patch_x18_enter = (uintptr_t)eom_x18_guest_enter,
       .patch_offset_retaddr_arg =
           trampoline_undefined_syscall_patch_retaddr_arg - trampoline_undefined_syscall,
       .patch_offset_jit_top_fn =
@@ -530,6 +580,8 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
           trampoline_undefined_syscall_patch_fallback_fn - trampoline_undefined_syscall,
       .patch_offset_handler =
           trampoline_undefined_syscall_patch_function - trampoline_undefined_syscall,
+      .patch_offset_x18_enter =
+          trampoline_undefined_syscall_patch_x18_enter - trampoline_undefined_syscall,
       .patch_offset_retaddr =
           trampoline_undefined_syscall_patch_point - trampoline_undefined_syscall,
   };
@@ -629,11 +681,11 @@ static void patch_to_b(void *from, void *to) {
   uint32_t b = 0x14000000 | imm26;
   int jit_write = pthread_jit_write_protect_supported_np();
   if (jit_write)
-    pthread_jit_write_protect_np(0);
+    eom_jit_protect(0);
   memcpy(from, &b, 4);
   __builtin___clear_cache((char *)from, (char *)from + 4);
   if (jit_write)
-    pthread_jit_write_protect_np(1);
+    eom_jit_protect(1);
 }
 
 // ============================================================
@@ -651,8 +703,56 @@ static int64_t arm64_gl_call(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
   return elf_gl_regcall(g_gl_op, a0, a1, a2, a3, a4, a5);
 }
 
+/* Per-thread ring of the last syscall entries: recorded in-process (no
+ * debugger) so a crash handler can show the state right before a fault. */
+#define EOM_SYSCALL_RING_N 64
+typedef struct {
+  uint64_t nr, pc, x1, x18;
+} eom_syscall_ring_entry;
+static __thread eom_syscall_ring_entry g_syscall_ring[EOM_SYSCALL_RING_N];
+static __thread unsigned g_syscall_ring_pos;
+static __thread unsigned g_syscall_ring_count;
+
+static int syscall_ring_on(void) {
+  static int v = -1;
+  if (v < 0)
+    v = getenv("EOM_SYSCALL_RING") != NULL;
+  return v;
+}
+static void syscall_ring_record(int nr) {
+  if (!syscall_ring_on())
+    return;
+  void *fr = eom_cur_frame();
+  if (!fr)
+    return;
+  const uint64_t *f = fr;
+  eom_syscall_ring_entry *e = &g_syscall_ring[g_syscall_ring_pos];
+  e->nr = (uint64_t)(unsigned)nr;
+  e->pc = f[496 / 8] ? f[496 / 8] - 4 : 0; /* svc site from the saved LR */
+  e->x1 = f[256 / 8];
+  e->x18 = f[400 / 8];
+  g_syscall_ring_pos = (g_syscall_ring_pos + 1) % EOM_SYSCALL_RING_N;
+  if (g_syscall_ring_count < EOM_SYSCALL_RING_N)
+    g_syscall_ring_count++;
+}
+void eom_syscall_ring_dump(void) {
+  if (!g_syscall_ring_count)
+    return;
+  fprintf(stderr, "[RING] last %u syscalls, oldest first\n", g_syscall_ring_count);
+  unsigned start = (g_syscall_ring_pos + EOM_SYSCALL_RING_N - g_syscall_ring_count) % EOM_SYSCALL_RING_N;
+  for (unsigned i = 0; i < g_syscall_ring_count; i++) {
+    eom_syscall_ring_entry *e = &g_syscall_ring[(start + i) % EOM_SYSCALL_RING_N];
+    uintptr_t off = 0;
+    const char *mod = e->pc ? eom_module_name(e->pc, &off) : NULL;
+    fprintf(stderr, "[RING] nr=%llu %s+%#llx x1=%#llx x18=%#llx\n",
+            (unsigned long long)e->nr, mod ? mod : "?", (unsigned long long)off,
+            (unsigned long long)e->x1, (unsigned long long)e->x18);
+  }
+}
+
 void *get_syscall_function(int nr) {
   g_eom_syscalls++;
+  syscall_ring_record(nr);
   if (nr >= 0x1001 && nr <= 0x1100) {
     g_gl_op = (uint32_t)(nr - 0x1000);
     return (void *)arm64_gl_call;
@@ -668,6 +768,8 @@ void *get_syscall_function(int nr) {
   }
   if (nr == EOM_VULKAN_SYSCALL)
     return (void *)eom_vulkan_syscall;
+  if (nr == EOM_VIDEO_SYSCALL)
+    return (void *)eom_video_dispatch;
   eom_libc_fn libc = eom_libc_hook(nr);
   if (libc)
     return (void *)libc;
@@ -1406,7 +1508,7 @@ int arch_is_exec_addr(uint64_t vaddr) { return is_exec_addr(vaddr); }
 /* Regioes JIT proximas custam 4MB cada e o total tem teto: reusa a
  * mesma regiao para sites dentro do alcance em vez de alocar outra a
  * cada patch de modulo (o jit_region e restaurado ao fim do patch). */
-#define EOM_NEAR_MAX 32
+#define EOM_NEAR_MAX 256
 /* Cada trampoline tem ~0x264 bytes; 1MB por regiao proxima da ~4000 slots
  * e multiplica por 4 o numero de regioes dentro do teto de 64MB. */
 #define EOM_NEAR_REGION_SIZE (1ULL << 20)
@@ -1430,6 +1532,7 @@ void arch_reset_jit_region(void) {
   near_pool_n = -1;
   near_force_new = 0;
   g_arena_carve = 0;
+  pool_count = 0;
 }
 /* Per-module trampoline region reserved adjacent to the image being patched. */
 static void *module_jit_region;
@@ -1444,7 +1547,7 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain, int force_new)
     if (force_new || near_force_new)
       break;
     int64_t d = (int64_t)site - (int64_t)(uintptr_t)near_pool[i].region;
-    if (d > -0x7800000 && d < 0x7800000 && near_pool[i].size - near_pool[i].used >= need) {
+    if (d > -0x7e00000 && d < 0x7e00000 && near_pool[i].size - near_pool[i].used >= need) {
       *plain = near_pool[i].plain;
       return i;
     }
@@ -1456,7 +1559,8 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain, int force_new)
   size_t got = 0;
   /* A full region is 1 MiB but a trampoline is a few hundred bytes: shrink
    * the reservation until the address space accepts one. */
-  static const size_t tries[] = {EOM_NEAR_REGION_SIZE, 256 * 1024, 64 * 1024, 16 * 1024};
+  static const size_t tries[] = {EOM_NEAR_REGION_SIZE, 256 * 1024, 64 * 1024,
+                                 16 * 1024, 8 * 1024, 4 * 1024};
   for (size_t t = 0; t < sizeof(tries) / sizeof(tries[0]) && !m; t++) {
     if (tries[t] < need)
       continue;
@@ -1473,9 +1577,12 @@ static int near_pool_get(uintptr_t site, size_t need, int *plain, int force_new)
 
 /* TPIDR_EL0 is not stable across Darwin kernel entries. Key the guest
  * shadow by the opaque host thread identity, never by a TLS offset. */
-static struct {
+typedef struct {
   uintptr_t id, tp, x18, reserved;
-} guest_tp_slots[1025];
+} guest_tp_slot;
+static guest_tp_slot guest_tp_slots[1025];
+/* Base address of the TP shadow table (diagnostics). */
+uintptr_t eom_tp_slots_base(void) { return (uintptr_t)guest_tp_slots; }
 uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
   uintptr_t id;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
@@ -1500,6 +1607,41 @@ uintptr_t eom_shadow_x18(void) {
   return 0;
 }
 
+/* Release the slot of an exiting thread: the table is fixed-size and
+ * Chromium creates far more threads than it has slots, so without reuse a
+ * shadow lookup on a new thread would never find an entry. */
+void arch_unregister_tp(void) {
+  uintptr_t id;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
+  for (size_t i = 0; i < 1024; i++)
+    if (guest_tp_slots[i].id == id) {
+      guest_tp_slots[i].tp = 0;
+      guest_tp_slots[i].x18 = 0;
+      guest_tp_slots[i].reserved = 0;
+      __atomic_store_n(&guest_tp_slots[i].id, 0, __ATOMIC_RELEASE);
+      return;
+    }
+}
+
+/* Opt-in: hand x18 to the guest through Apple's per-thread custom ABI.
+ * The probe validated that the OS then preserves x18 across scheduling. */
+void eom_x18_custom_enable(int enable) {
+#ifdef EOM_HAS_CUSTOM_X18
+  if (os_custom_x18_abi_enabled() == (bool)enable)
+    return;
+  os_set_custom_x18_abi_enabled((bool)enable);
+#else
+  (void)enable;
+#endif
+}
+int eom_x18_custom_supported(void) {
+#ifdef EOM_HAS_CUSTOM_X18
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 void arch_register_tp(uintptr_t tp) {
   uintptr_t id;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
@@ -1517,6 +1659,114 @@ void arch_register_tp(uintptr_t tp) {
     }
   }
   abort();
+}
+
+/* TP MRS/MSR sites that are out of branch range of every JIT pool: replace
+ * the instruction with BRK and emulate it from the SIGTRAP handler. The BRK
+ * immediate indexes this table, so dispatch needs no search. */
+#define EOM_BRK_TRAP_BASE 0xE000u
+#define EOM_BRK_TRAP_MAX 4096
+typedef struct {
+  uintptr_t site;
+  uint32_t rt;
+  uint32_t read;
+} tp_trap_entry;
+static tp_trap_entry tp_traps[EOM_BRK_TRAP_MAX];
+static unsigned tp_trap_count;
+
+static void tp_trap_install(uint8_t *site, uint32_t ins) {
+  unsigned idx = __atomic_load_n(&tp_trap_count, __ATOMIC_RELAXED);
+  if (idx >= EOM_BRK_TRAP_MAX) {
+    fprintf(stderr, "[-] TP trap table full at %p\n", (void *)site);
+    abort();
+  }
+  tp_traps[idx].site = (uintptr_t)site;
+  tp_traps[idx].rt = ins & 31;
+  tp_traps[idx].read = (ins >> 21) & 1;
+  __atomic_store_n(&tp_trap_count, idx + 1, __ATOMIC_RELEASE);
+  uint32_t brk = 0xd4200000u | ((EOM_BRK_TRAP_BASE + idx) & 0xffff) << 5;
+  int jit_write = pthread_jit_write_protect_supported_np();
+  if (jit_write)
+    eom_jit_protect(0);
+  memcpy(site, &brk, 4);
+  __builtin___clear_cache((char *)site, (char *)site + 4);
+  if (jit_write)
+    eom_jit_protect(1);
+}
+
+static guest_tp_slot *tp_slot_for_thread(int create, uintptr_t init) {
+  uintptr_t id;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
+  for (size_t i = 0; i < 1025; i++)
+    if (guest_tp_slots[i].id == id)
+      return &guest_tp_slots[i];
+  if (!create)
+    return NULL;
+  for (size_t i = 0; i < 1024; i++) {
+    uintptr_t empty = 0;
+    if (__atomic_compare_exchange_n(&guest_tp_slots[i].id, &empty, id, 0, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED) ||
+        empty == id) {
+      guest_tp_slots[i].tp = init;
+      guest_tp_slots[i].x18 = 0;
+      guest_tp_slots[i].reserved = 0;
+      return &guest_tp_slots[i];
+    }
+  }
+  return NULL;
+}
+
+/* Restore the x18 shadow after a signal handler: trampolines in the handler
+ * update the slot, but Linux semantics restore the interrupted registers. */
+void eom_shadow_x18_set(uintptr_t v) {
+  guest_tp_slot *s = tp_slot_for_thread(0, 0);
+  if (s)
+    s->x18 = v;
+}
+
+/* Called from the crash handler for SIGTRAP. Returns 1 when the trap was one
+ * of ours (and the ucontext has been advanced past it). */
+int eom_arm64_tp_trap(uint64_t pc, void *ctx) {
+  ucontext_t *uc = ctx;
+  uint32_t ins = 0;
+  memcpy(&ins, (const void *)(uintptr_t)pc, sizeof(ins));
+  if ((ins & 0xffe0001f) != 0xd4200000)
+    return 0;
+  unsigned imm = (ins >> 5) & 0xffff;
+  if (imm < EOM_BRK_TRAP_BASE)
+    return 0;
+  unsigned idx = imm - EOM_BRK_TRAP_BASE;
+  if (idx >= __atomic_load_n(&tp_trap_count, __ATOMIC_ACQUIRE))
+    return 0;
+  tp_trap_entry *e = &tp_traps[idx];
+  if (e->site != pc)
+    return 0;
+  unsigned rt = e->rt;
+  uint64_t *reg = NULL;
+  if (rt < 29)
+    reg = (uint64_t *)&uc->uc_mcontext->__ss.__x[rt];
+  else if (rt == 29)
+    reg = (uint64_t *)&uc->uc_mcontext->__ss.__fp;
+  else if (rt == 30)
+    reg = (uint64_t *)&uc->uc_mcontext->__ss.__lr;
+  guest_tp_slot *slot = tp_slot_for_thread(!e->read, 0);
+  if (!slot)
+    return 0;
+  if (e->read) {
+    uint64_t v = slot->tp;
+    if (rt == 18) {
+      /* x18 is shadowed: the slot is authoritative for patched code. */
+      uc->uc_mcontext->__ss.__x[18] = v;
+      slot->x18 = v;
+    } else if (reg)
+      *reg = v;
+  } else {
+    uint64_t v = rt == 31 ? 0 : (rt == 18 ? slot->x18 : (reg ? *reg : 0));
+    slot->tp = v;
+    slot->reserved = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+  }
+  uc->uc_mcontext->__ss.__pc = pc + 4;
+  return 1;
 }
 
 /* Return the bit positions of integer operands, excluding immediates,
@@ -1551,13 +1801,59 @@ static uint32_t branch_word(uintptr_t src, uintptr_t dst) {
   return 0x14000000 | ((delta >> 2) & 0x03ffffff);
 }
 
+/* Every GPR the instruction touches, not just the x18 operand slots: the
+ * trampoline rewrites x18 into a scratch register, which must not be an
+ * unrelated operand (e.g. the base register of ldr x18,[x11]). */
+static unsigned insn_gpr_mask(uint32_t ins) {
+  static csh h;
+  static int tried;
+  if (!tried) {
+    tried = 1;
+    if (cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &h) != CS_ERR_OK)
+      h = 0;
+    else
+      cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
+  }
+  if (!h)
+    return 0;
+  const uint8_t *p = (const uint8_t *)&ins;
+  size_t len = 4;
+  uint64_t addr = 0;
+  cs_insn *ci = NULL;
+  size_t n = cs_disasm(h, p, len, addr, 1, &ci);
+  if (!n)
+    return 0;
+  cs_regs rr, ww;
+  uint8_t nr = 0, nw = 0;
+  unsigned mask = 0;
+  if (!cs_regs_access(h, ci, rr, &nr, ww, &nw)) {
+    for (unsigned i = 0; i < nr + nw; i++) {
+      unsigned r = i < nr ? rr[i] : ww[i - nr];
+      if (r >= ARM64_REG_W0 && r <= ARM64_REG_W30)
+        mask |= 1u << (r - ARM64_REG_W0);
+      else if (r >= ARM64_REG_X0 && r <= ARM64_REG_X28)
+        mask |= 1u << (r - ARM64_REG_X0);
+      else if (r == ARM64_REG_X29)
+        mask |= 1u << 29;
+      else if (r == ARM64_REG_X30)
+        mask |= 1u << 30;
+    }
+  }
+  cs_free(ci, n);
+  return mask;
+}
+
 static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) {
   unsigned rt = ins & 31, used = 1u << rt;
   for (unsigned bits = fields; bits; bits &= bits - 1)
     used |= 1u << ((ins >> __builtin_ctz(bits)) & 31);
-  unsigned a = __builtin_ctz(~used & 0x1fe00);
-  unsigned b = __builtin_ctz(~(used | (1u << a)) & 0x1fe00);
-  unsigned c = __builtin_ctz(~(used | (1u << a) | (1u << b)) & 0x1fe00);
+  used |= insn_gpr_mask(ins);
+  unsigned pool = 0x1fe00; /* x9..x16 */
+  if (__builtin_popcount(~used & pool) < 3)
+    pool = 0x3fffe; /* x0..x17: still saved/restored, just wider */
+  unsigned a = __builtin_ctz(~used & pool);
+  unsigned b = __builtin_ctz(~(used | (1u << a)) & pool);
+  unsigned c = __builtin_ctz(~(used | (1u << a) | (1u << b)) & pool);
   int read_tp = !!(ins & 0x200000);
   uint32_t words[22] = {
       0xa9be03e0 | b << 10 | a,          /* stp a,b,[sp,#-32]! */
@@ -1574,11 +1870,150 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       0xf9400be0 | c,
       0xa8c203e0 | b << 10 | a,
   };
-  if (!read_tp)
-    words[9] = 0xf81f8000u | b << 5 | 30u; /* stur x30,[slot+24]: LR do MSR */
   uintptr_t dst = (uintptr_t)jit_region + jit_region_used;
-  if (fields) {
+  if (!fields) {
+    /* Bounded walk over guest_tp_slots: an unregistered thread must not run
+     * past the table (32-byte entries, 1025 slots). e is the counter, so it
+     * is saved at [sp+24] and restored with c by one ldp. */
+    unsigned emask = ~(used | (1u << a) | (1u << b) | (1u << c));
+    unsigned epool = 0x1fe00;
+    if (!(emask & epool))
+      epool = 0x3fffe;
+    unsigned e = __builtin_ctz(emask & epool);
+    uint32_t bounded[22] = {
+        0xa9be03e0 | b << 10 | a,          /* stp a,b,[sp,#-32]! */
+        0xf9000be0 | c,                    /* str c,[sp,#16] */
+        0xf9000fe0 | e,                    /* 2: str e,[sp,#24] */
+        0xd53bd060 | a,                    /* mrs a,tpidrro_el0 */
+        0x580001c0 | b,                    /* ldr b, literal @18 */
+        0xd2808020 | e,                    /* movz e,#0x401 */
+        0xf8420400 | b << 5 | c,           /* 6: ldr c,[b],#32 */
+        0xca000000 | a << 16 | c << 5 | c, /* eor c,c,a */
+        0xb40000a0 | c,                    /* 8: cbz c, 13f */
+        0xd1000400 | e << 5 | e,            /* 9: sub e,e,#1; preserve NZCV */
+        0xb5ffff80 | e,                    /* 10: cbnz e, 6b */
+        0xd2800000 | rt,                   /* 11: movz rt,#0 (not found) */
+        0x14000003,                        /* 12: b 15f */
+        (read_tp ? 0xf85e8000 : 0xf81e8000) | b << 5 | rt, /* 13: match */
+        0xd503201f,                        /* 14 */
+        0xa94103e0 | e << 10 | c,          /* 15: ldp c,e,[sp,#16] */
+        0xa8c203e0 | b << 10 | a,          /* 16: ldp a,b,[sp],#32 */
+        0, 0, 0, 0, 0};
+    if (!read_tp)
+      bounded[14] = 0xf81f8000u | b << 5 | 30u; /* stur x30,[slot+24] */
+    if (read_tp && rt == 18) {
+      /* mrs x18,tpidr_el0: keep the x18 shadow coherent with TP. */
+      bounded[13] = 0xf85e8000 | b << 5 | c; /* ldr c,[slot+8] tp */
+      bounded[14] = 0xf81f0000 | b << 5 | c; /* stur c,[slot+16] x18 */
+    }
+    bounded[17] = branch_word(dst + 68, resume);
+    uintptr_t slots_bounded = (uintptr_t)guest_tp_slots;
+    memcpy(bounded + 18, &slots_bounded, sizeof(slots_bounded));
+    const size_t blen = 20 * sizeof(uint32_t);
+    struct jit_code code_bounded = {
+        .instructions = bounded, .length = blen, .offset = jit_region_used};
+    if (jit_write_callback(&code_bounded))
+      abort();
+    sys_icache_invalidate((void *)dst, blen);
+    jit_region_used += blen;
+    return (void *)dst;
+  }
+  /* ADR/ADRP are PC-relative: they must run in the template that recomputes
+   * the target from the original site, not in the bounded walk. */
+  if (fields && (ins & 0x7c000000) != 0x34000000 &&
+      (ins & 0x1f000000) != 0x10000000) {
+    /* Same bounded walk as above, but the original instruction uses x18:
+     * reorder the loop so the raw id is checked for zero before hashing.
+     * Branch-form instructions keep the original layout below. */
     uint32_t op = ins;
+    for (unsigned bits = fields; bits; bits &= bits - 1) {
+      unsigned sh = __builtin_ctz(bits);
+      if (((ins >> sh) & 31) == 18)
+        op ^= (c ^ 18) << sh;
+    }
+    /* Spare register saved alongside c (not otherwise touched). */
+    unsigned emask = ~(used | (1u << a) | (1u << b) | (1u << c));
+    unsigned epool = 0x1fe00;
+    if (!(emask & epool))
+      epool = 0x3fffe;
+    unsigned e = __builtin_ctz(emask & epool);
+    /* Slots base via adrp+add. The JIT pool can be more than 4 GiB from the
+     * slots, so callers fall back to the literal template when adrp cannot
+     * encode the page delta. */
+    uintptr_t sl = (uintptr_t)guest_tp_slots;
+    uintptr_t apc = dst + 16;
+    int64_t apages = ((int64_t)(sl & ~(uintptr_t)0xfff) - (int64_t)(apc & ~(uintptr_t)0xfff)) >> 12;
+    int spfix = ((ins >> 5) & 31) == 31 && (fields & 32) &&
+                ((ins & 0x0a000000) == 0x08000000 || (ins & 0x1f800000) == 0x11000000 ||
+                 (ins & 0x1fe00000) == 0x0b200000);
+    if (apages < -(INT64_C(1) << 20) || apages >= (INT64_C(1) << 20)) {
+      /* adrp cannot encode this page delta (JIT pool and slots more than
+       * 4 GiB apart): same trampoline with the slots address in a literal. */
+      uint32_t lit[22] = {
+          0xa9be03e0 | b << 10 | a, 0xf9000be0 | c, 0xf9000fe0 | e, 0xd53bd060 | a,
+          0x58000200 | b, 0xd2808020 | e, 0xf8420400 | b << 5 | c,
+          0xca000000 | a << 16 | c << 5 | c, 0xb4000060 | c,
+          0xd1000400 | e << 5 | e, 0xb5ffff80 | e, 0xf85f0000 | b << 5 | c, 0xd503201f,
+          op, 0xf81f0000 | b << 5 | c, 0xaa0003f2 | c << 16,
+          0xa94103e0 | e << 10 | c, 0xa8c203e0 | b << 10 | a, 0, 0, 0, 0};
+      if (spfix) {
+        lit[12] = 0x910083e0 | a;
+        lit[13] = op ^ ((31 ^ a) << 5);
+      }
+      lit[18] = branch_word(dst + 72, resume);
+      uintptr_t s2 = sl;
+      memcpy(lit + 20, &s2, sizeof(s2));
+      struct jit_code lc = {
+          .instructions = lit, .length = 22 * sizeof(uint32_t), .offset = jit_region_used};
+      if (jit_write_callback(&lc))
+        abort();
+      sys_icache_invalidate((void *)dst, 22 * sizeof(uint32_t));
+      jit_region_used += 22 * sizeof(uint32_t);
+      return (void *)dst;
+    }
+    uint32_t adrp = 0x90000000 | ((uint32_t)(apages & 3) << 29) |
+                    (((uint32_t)(apages >> 2) & 0x7ffff) << 5) | b;
+    uint32_t adrl = 0x91000000 | ((uint32_t)(sl & 0xfff) << 10) | (b << 5) | b;
+    uint32_t bounded[22] = {
+        0xa9be03e0 | b << 10 | a,          /* stp a,b,[sp,#-32]! */
+        0xf9000be0 | c,                    /* str c,[sp,#16] */
+        0xf9000fe0 | e,                    /* 2: str e,[sp,#24] */
+        0xd53bd060 | a,                    /* mrs a,tpidrro_el0 */
+        adrp,                              /* 4: adrp b, slots page */
+        adrl,                              /* 5: add b, b, #slot offset */
+        0xd2808020 | e,                    /* 6: movz e,#0x401 */
+        0xf8420400 | b << 5 | c,           /* 7: ldr c,[b],#32 */
+        0xca000000 | a << 16 | c << 5 | c, /* eor c,c,a */
+        0xb4000060 | c,                    /* 9: cbz c, 12f (match) */
+        0xd1000400 | e << 5 | e,            /* 10: sub e,e,#1; preserve NZCV */
+        0xb5ffff80 | e,                    /* 11: cbnz e, 7b */
+        0xf85f0000 | b << 5 | c,           /* 12: ldur c,[b,#-16] x18 shadow */
+        0xd503201f,                        /* 13: SP fixup slot */
+        op,                                /* 14: original instruction */
+        0xf81f0000 | b << 5 | c,           /* 15: stur c,[b,#...] */
+        0xaa0003f2 | c << 16,              /* 16: mov x18, c */
+        0xa94103e0 | e << 10 | c,          /* 17: ldp c,e,[sp,#16] */
+        0xa8c203e0 | b << 10 | a,          /* 18: ldp a,b,[sp],#32 */
+        0, 0, 0};
+    if (((ins >> 5) & 31) == 31 && (fields & 32) &&
+        ((ins & 0x0a000000) == 0x08000000 || (ins & 0x1f800000) == 0x11000000 ||
+         (ins & 0x1fe00000) == 0x0b200000)) {
+      bounded[13] = 0x910083e0 | a; /* original SP */
+      bounded[14] = op ^ ((31 ^ a) << 5);
+    }
+    bounded[19] = branch_word(dst + 76, resume);
+    const size_t blen = 20 * sizeof(uint32_t);
+    struct jit_code code_bf = {
+        .instructions = bounded, .length = blen, .offset = jit_region_used};
+    if (jit_write_callback(&code_bf))
+      abort();
+    sys_icache_invalidate((void *)dst, blen);
+    jit_region_used += blen;
+    return (void *)dst;
+  }
+  uint32_t op = ins;
+  int adr_literal = 0, tail_done = 0;
+  if (fields) {
     for (unsigned bits = fields; bits; bits &= bits - 1) {
       unsigned s = __builtin_ctz(bits);
       if (((ins >> s) & 31) == 18)
@@ -1589,10 +2024,16 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       unsigned width = (ins & (1 << 25)) ? 14 : 19;
       unsigned mask = ((1u << width) - 1) << 5;
       int32_t offset = (int32_t)((ins & mask) << (27 - width)) >> (30 - width);
-      words[9] = (op & ~mask) | (5 << 5);
-      words[14] = words[11];
-      words[15] = words[12];
-      words[16] = branch_word(dst + 64, resume - 4 + offset);
+      /* Taken: op (word 9) -> 15; fallthrough restores and returns.
+       * Both paths must restore a, b and c: the trampoline runs on the
+       * guest stack and a leaked push corrupts it. */
+      words[9] = (op & ~mask) | (6 << 5);
+      words[13] = words[12];
+      words[14] = branch_word(dst + 56, resume);
+      words[15] = words[11];
+      words[16] = words[12];
+      words[17] = branch_word(dst + 68, resume - 4 + offset);
+      tail_done = 1;
     } else {
       if (((ins >> 5) & 31) == 31 && (fields & 32) &&
           ((ins & 0x0a000000) == 0x08000000 || (ins & 0x1f800000) == 0x11000000 ||
@@ -1606,6 +2047,13 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
         uintptr_t pc = resume - 4;
         uintptr_t target = ins >> 31 ? (pc & ~(uintptr_t)4095) + delta * 4096 : pc + delta;
         memcpy(words + 20, &target, sizeof(target));
+        if (getenv("EOM_ADRDBG"))
+          fprintf(stderr, "[ADR] site=%p target=%p\n", (void *)(resume - 4), (void *)target);
+        /* Diagnostic: leave the stored target in slot.reserved so a later
+         * fault can show whether this store ran. */
+        if (getenv("EOM_X18_TRACE"))
+          words[8] = 0xf81f8000u | b << 5 | c;
+        adr_literal = 1;
         op = 0x58000160 | c;
       }
       words[9] = op;
@@ -1615,16 +2063,20 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       words[13] = 0xa8c203e0 | b << 10 | a;
     }
   }
-  unsigned back = fields && (ins & 0x7c000000) != 0x34000000 ? 14 : 13;
-  words[back] = branch_word(dst + 4 * back, resume);
+  if (!tail_done) {
+    unsigned back = fields && (ins & 0x7c000000) != 0x34000000 ? 14 : 13;
+    words[back] = branch_word(dst + 4 * back, resume);
+  }
   uintptr_t slots = (uintptr_t)guest_tp_slots;
   memcpy(words + 18, &slots, sizeof(slots));
+  /* A literal is only emitted at 20-21 for the ADR/ADRP translation. */
+  const size_t wlen = (adr_literal ? 22 : 20) * sizeof(uint32_t);
   struct jit_code code = {
-      .instructions = words, .length = sizeof(words), .offset = jit_region_used};
+      .instructions = words, .length = wlen, .offset = jit_region_used};
   if (jit_write_callback(&code))
     abort();
-  sys_icache_invalidate((void *)dst, sizeof(words));
-  jit_region_used += sizeof(words);
+  sys_icache_invalidate((void *)dst, wlen);
+  jit_region_used += wlen;
   return (void *)dst;
 }
 
@@ -1687,7 +2139,9 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     for (unsigned bits = fields; bits; bits &= bits - 1)
       if (((instr >> __builtin_ctz(bits)) & 31) == 18)
         shadow = fields;
-    if (shadow && getenv("EOM_X18_SHADOW") && !strcmp(getenv("EOM_X18_SHADOW"), "0"))
+    /* Opt-in: the shadow trampolines are experimental and still produce
+     * wild jumps; the signal-return path restores x18 from the ucontext. */
+    if (shadow && (!getenv("EOM_X18_SHADOW") || strcmp(getenv("EOM_X18_SHADOW"), "1")))
       shadow = 0;
     if (!tp_op && !shadow && (instr & 0xFFE0001F) != 0xD4000001)
       continue; // não SVC
@@ -1714,17 +2168,41 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     void *return_addr = p + 4;
 
     /* Use the actual next slot, and allocate a fresh region before the
-     * branch displacement or region capacity can overflow. */
-    uintptr_t site = (uintptr_t)p, next = (uintptr_t)jit_region + jit_region_used;
-    uintptr_t distance = site > next ? site - next : next - site;
+     * branch displacement or region capacity can overflow. Prefer the main
+     * region again once the site is back in range: a near pool picked for
+     * one site must not capture every later site. */
+    static size_t main_jit_used;
+    uintptr_t site = (uintptr_t)p;
     size_t needed = (size_t)(trampoline_undefined_syscall_end - trampoline_undefined_syscall) + 16;
-    if (distance >= 0x7800000 || needed > jit_region_size - jit_region_used) {
+    if (jit_region_external && jit_region != jit_region_external) {
+      uintptr_t mslot = (uintptr_t)jit_region_external + main_jit_used;
+      uintptr_t mdist = site > mslot ? site - mslot : mslot - site;
+      if (mdist < 0x7e00000 &&
+          needed <= jit_region_external_size - main_jit_used) {
+        jit_region = jit_region_external;
+        jit_region_size = jit_region_external_size;
+        jit_region_used = main_jit_used;
+        jit_region_plain = jit_region_external_plain;
+      }
+    }
+    uintptr_t next = (uintptr_t)jit_region + jit_region_used;
+    uintptr_t distance = site > next ? site - next : next - site;
+    if (distance >= 0x7e00000 || needed > jit_region_size - jit_region_used) {
       int plain = 0;
       int idx = near_pool_get(site, needed, &plain, 0);
+      if (idx < 0 && tp_op) {
+        /* No executable memory within branch range: trap and emulate the
+         * TP shadow update instead. */
+        tp_trap_install(p, instr);
+        continue;
+      }
       if (idx < 0) {
         fprintf(stderr,
                 "[-] cannot allocate ARM64 JIT near syscall site %p "
-                "(total=%zu errno=%d)\n",
+                "(total=%zu errno=%d)\n"
+                "    image span exceeds the AArch64 branch window; "
+                "EOM_X18_REWRITE=1 EOM_X18_SHADOW=0 runs it without near "
+                "x18 trampolines\n",
                 p, jit_total_bytes, errno);
         if (getenv("ELFONMAC_DEBUG")) {
           fprintf(stderr,
@@ -1761,7 +2239,9 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       jit_region_size = near_pool[idx].size;
       jit_region_used = near_pool[idx].used;
       jit_region_plain = plain;
-      trampoline = build_undefined_trampoline(return_addr, stack);
+      trampoline = (tp_op || shadow)
+                       ? shadow_trampoline(instr, (uintptr_t)return_addr, shadow)
+                       : build_undefined_trampoline(return_addr, stack);
     }
     if (!trampoline) {
       fprintf(stderr, "[-] cannot build ARM64 JIT trampoline for syscall site %p\n", p);
@@ -1769,6 +2249,8 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     }
 
     patch_to_b(p, trampoline);
+    if (jit_region == jit_region_external)
+      main_jit_used = jit_region_used;
     for (int i = 0; i <= near_pool_n; i++)
       if (near_pool[i].region == jit_region) {
         near_pool[i].used = jit_region_used;
@@ -1991,13 +2473,13 @@ uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
    * "write" mode for the store to be allowed. */
   int toggle = pthread_jit_write_protect_supported_np();
   if (toggle)
-    pthread_jit_write_protect_np(0);
+    eom_jit_protect(0);
   s[0] = 0x58000052u; /* ldr x18, [pc, #8] */
   s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
   memcpy(&s[2], &x18, sizeof(x18));
   __builtin___clear_cache((char *)s, (char *)s + EOM_X18_STUB_SIZE);
   if (toggle)
-    pthread_jit_write_protect_np(1);
+    eom_jit_protect(1);
   x18_stub_used += EOM_X18_STUB_SIZE;
   return (uintptr_t)s;
 }
@@ -2010,23 +2492,28 @@ uintptr_t eom_x18_lookup_stub(void) {
   static uintptr_t cached;
   if (cached)
     return cached;
-  if (!jit_region || jit_region_size - jit_region_used < 64)
+  if (!jit_region || jit_region_size - jit_region_used < 128)
     return 0;
   uintptr_t dst = (uintptr_t)jit_region + jit_region_used;
-  uint32_t words[12] = {
+  /* Bounded walk over guest_tp_slots: an unregistered thread must fall
+   * through to `ret` instead of running past the table. */
+  uint32_t words[14] = {
       0xd53bd069, /* mrs x9, tpidrro_el0 */
-      0x5800012a, /* ldr x10, =slots (word 10) */
-      0xf842054b, /* ldr x11, [x10], #32 */
+      0x5800016a, /* ldr x10, =slots (word 12) */
+      0xd280802d, /* movz x13, #0x401 (1025 slots) */
+      0xf842054b, /* 3: ldr x11, [x10], #32 */
       0xca09016c, /* eor x12, x11, x9 */
-      0xb5ffffcc, /* cbnz x12, -8 */
-      0xf85f014b, /* ldur x11, [x10, #-16] */
-      0xb500004b, /* cbnz x11, +8 */
-      0xd65f03c0, /* ret */
+      0xb400008c, /* cbz x12, 9f */
+      0xf10005ad, /* subs x13, x13, #1 */
+      0x54ffff81, /* b.ne 3b */
+      0xd65f03c0, /* 8: ret */
+      0xf85f014b, /* 9: ldur x11, [x10, #-16] */
+      0xb4ffff6b, /* cbz x11, 8b */
       0xd61f0160, /* br x11 */
       0xd503201f, /* nop */
   };
   uintptr_t slots = (uintptr_t)guest_tp_slots;
-  memcpy(words + 10, &slots, sizeof(slots));
+  memcpy(words + 12, &slots, sizeof(slots));
   int toggle = pthread_jit_write_protect_supported_np();
   if (toggle)
     pthread_jit_write_protect_np(0);
@@ -2081,7 +2568,7 @@ uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10) {
     return 0;
   int toggle = pthread_jit_write_protect_supported_np();
   if (toggle)
-    pthread_jit_write_protect_np(0);
+    eom_jit_protect(0);
   s[0] = 0x5800004au; /* ldr x10, [pc, #8] */
   s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
   memcpy(&s[2], &x10, sizeof(x10));
@@ -2093,20 +2580,44 @@ uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10) {
 /* Hardware write watchpoint on one 8-byte address via the ARM64 debug
  * registers (mprotect is page-granular and lldb cannot install breakpoints
  * in loader-mapped guest memory). Returns 0 on success. */
-int eom_hw_watch(uintptr_t addr) {
+static int hw_watch_thread(thread_t th, uintptr_t addr) {
   arm_debug_state64_t ds;
   mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
-  thread_t th = mach_thread_self();
   if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, &cnt) != KERN_SUCCESS)
     return -1;
   ds.__wvr[0] = addr & ~7ULL;
-  /* E | PAC=EL0+EL1 | store-only | BAS covering all 8 bytes */
-  ds.__wcr[0] = 1ULL | (3ULL << 1) | (2ULL << 3) | (0xffULL << 5);
+  /* E | PAC=EL0+EL1 | LSC (2=store only, 3=load+store) | BAS covering all 8 bytes */
+  ds.__wcr[0] = 1ULL | (3ULL << 1) | ((unsigned)(getenv("EOM_HW_WATCH_RW") ? 3 : 2) << 3) |
+                (0xffULL << 5);
   ds.__mdscr_el1 |= (1ULL << 15); /* KDE: also match EL1 (kernel) accesses */
   cnt = ARM_DEBUG_STATE64_COUNT;
-  int rc = thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt);
+  return thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&ds, cnt) == KERN_SUCCESS
+             ? 0
+             : -1;
+}
+
+int eom_hw_watch(uintptr_t addr) {
+  thread_t th = mach_thread_self();
+  int rc = hw_watch_thread(th, addr);
   mach_port_deallocate(mach_task_self(), th);
-  return rc == KERN_SUCCESS ? 0 : -1;
+  return rc;
+}
+
+/* Arm the watchpoint on every thread of the task, including threads that
+ * existed before the watched module was registered. */
+int eom_hw_watch_all(uintptr_t addr) {
+  thread_act_array_t list = NULL;
+  mach_msg_type_number_t n = 0;
+  if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS)
+    return -1;
+  int ok = 0;
+  for (mach_msg_type_number_t i = 0; i < n; i++) {
+    if (hw_watch_thread(list[i], addr) == 0)
+      ok++;
+    mach_port_deallocate(mach_task_self(), list[i]);
+  }
+  vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof(*list));
+  return ok ? 0 : -1;
 }
 
 int eom_hw_singlestep(int enable) {

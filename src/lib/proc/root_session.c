@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "guest_root_session.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -317,6 +318,100 @@ size_t eom_root_pid_list(pid_t *out, size_t max) {
     if (pid > 0 && eom_root_pid_visible(pid)) out[n++] = pid;
   }
   return n;
+}
+
+/* Signal every live process recorded in one registry file. The start token
+ * is revalidated before each signal so a recycled PID is never hit. */
+static int kill_registry(const char *path, uint64_t device, uint64_t inode,
+                         int sig) {
+  int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return errno == ENOENT ? 0 : -1;
+  while (flock(fd, LOCK_EX) < 0) {
+    if (errno == EINTR) continue;
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+      (st.st_mode & 077) != 0 || st.st_size < (off_t)sizeof(root_session_t)) {
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+    return 0;
+  }
+  root_session_t *map = mmap(NULL, sizeof(*map), PROT_READ | PROT_WRITE,
+                             MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) {
+    int saved = errno;
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+  int killed = 0;
+  if (map->magic == ROOT_SESSION_MAGIC && map->owner == getuid() &&
+      (!device || (map->device == device && map->inode == inode))) {
+    for (size_t i = 0; i < ROOT_SESSION_PIDS; i++) {
+      root_pid_t *entry = &map->pids[i];
+      pid_t pid = __atomic_load_n(&entry->pid, __ATOMIC_ACQUIRE);
+      if (pid <= 0) continue;
+      uint64_t recorded =
+          __atomic_load_n(&entry->start_token, __ATOMIC_ACQUIRE);
+      if (!recorded || process_start_token(pid) != recorded) {
+        clear_entry(entry);
+        continue;
+      }
+      if (pid == getpid()) continue;
+      if (kill(pid, sig) == 0) {
+        killed++;
+        if (sig) clear_entry(entry);
+      } else if (errno == ESRCH) {
+        clear_entry(entry);
+      }
+    }
+  }
+  munmap(map, sizeof(*map));
+  (void)flock(fd, LOCK_UN);
+  close(fd);
+  return killed;
+}
+
+int eom_root_session_kill(const char *root, int sig) {
+  if (sig < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (root && *root) {
+    struct stat st;
+    if (stat(root, &st) < 0) return -1;
+    if (!S_ISDIR(st.st_mode)) {
+      errno = ENOTDIR;
+      return -1;
+    }
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/elfonmac-root-%u-%llx-%llx",
+             (unsigned)getuid(), (unsigned long long)st.st_dev,
+             (unsigned long long)st.st_ino);
+    return kill_registry(path, (uint64_t)st.st_dev, (uint64_t)st.st_ino, sig);
+  }
+  DIR *dir = opendir("/tmp");
+  if (!dir) return -1;
+  char prefix[64];
+  int prefix_len = snprintf(prefix, sizeof(prefix), "elfonmac-root-%u-",
+                            (unsigned)getuid());
+  int total = 0;
+  struct dirent *de;
+  while ((de = readdir(dir))) {
+    if (strncmp(de->d_name, prefix, (size_t)prefix_len)) continue;
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/%s", de->d_name);
+    int n = kill_registry(path, 0, 0, sig);
+    if (n > 0) total += n;
+  }
+  closedir(dir);
+  return total;
 }
 
 void eom_root_session_close(void) {

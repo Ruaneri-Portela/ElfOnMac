@@ -16,6 +16,7 @@
 .global _trampoline_undefined_syscall
 .global _trampoline_undefined_syscall_patch_stack
 .global _trampoline_undefined_syscall_patch_function
+.global _trampoline_undefined_syscall_patch_x18_enter
 .global _trampoline_undefined_syscall_patch_jit_top_fn
 .global _trampoline_undefined_syscall_patch_fallback_fn
 .global _trampoline_undefined_syscall_patch_retaddr_arg
@@ -343,6 +344,16 @@ _trampoline_undefined_syscall_patch_function:
     movk    x16, #0, lsl #32
     movk    x16, #0, lsl #48
     blr     x16                         // chama handler
+_trampoline_undefined_syscall_patch_x18_enter:
+    /* Back to guest code: re-enable the custom x18 ABI. x0 holds the
+     * syscall result, so keep it in a free frame slot across the call. */
+    str     x0, [sp, #560]
+    movz    x16, #0
+    movk    x16, #0, lsl #16
+    movk    x16, #0, lsl #32
+    movk    x16, #0, lsl #48
+    blr     x16                         // eom_x18_guest_enter()
+    ldr     x0, [sp, #560]
 _trampoline_undefined_syscall_patch_exit_tp:
     ldr     x16, [sp, #1248]             // slice top
     ldr     x9, [sp, #1240]              // frame top
@@ -686,6 +697,7 @@ _run_linux_entry:
     // estaticos; o ld.so preenche o proprio valor no seu _start). Nunca
     // passe o endereco de entrada aqui: o convidado o registaria no atexit
     // e reentraria em _start no exit.
+    bl _eom_x18_guest_enter
     mov x0, #0
     br x25
 

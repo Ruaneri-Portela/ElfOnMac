@@ -245,6 +245,10 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
     memcpy(&pc, &rep->new_state[64], sizeof(pc));
     extern uintptr_t eom_x18_stub(uintptr_t, uint64_t);
     uintptr_t stub = eom_x18_stub((uintptr_t)pc, x18);
+    if (getenv("EOM_DEMAND_DEBUG"))
+      fprintf(stderr, "[DEMAND-X18] pc=%#llx x18=%#llx stub=%#llx%s\n",
+              (unsigned long long)pc, (unsigned long long)x18,
+              (unsigned long long)stub, (!stub && x18) ? " LOST" : "");
     if (stub)
       memcpy(&rep->new_state[64], &stub, sizeof(stub));
   }
@@ -286,9 +290,22 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
   if (getenv("EOM_DEMAND_DEBUG")) {
     uint64_t pc = 0, lr = 0, x18 = 0;
     if (req->flavor == ARM_THREAD_STATE64 && req->old_stateCnt >= ARM_THREAD_STATE64_COUNT) {
-      memcpy(&pc, &req->old_state[64], sizeof(pc));
-      memcpy(&lr, &req->old_state[60], sizeof(lr));
-      memcpy(&x18, &req->old_state[18], sizeof(x18));
+      /* old_state holds 32-bit words: each register is a pair. */
+      memcpy(&pc, &req->old_state[32 * 2], sizeof(pc));
+      memcpy(&lr, &req->old_state[30 * 2], sizeof(lr));
+      memcpy(&x18, &req->old_state[18 * 2], sizeof(x18));
+      {
+        uint64_t regs[29], sp = 0;
+        memcpy(regs, &req->old_state[0], sizeof(regs));
+        memcpy(&sp, &req->old_state[31 * 2], sizeof(sp));
+        fprintf(stderr, "[DEMAND-REGS] x0=%#llx x1=%#llx x2=%#llx x3=%#llx "
+                "x8=%#llx x16=%#llx x18=%#llx x28=%#llx x29=%#llx sp=%#llx\n",
+                (unsigned long long)regs[0], (unsigned long long)regs[1],
+                (unsigned long long)regs[2], (unsigned long long)regs[3],
+                (unsigned long long)regs[8], (unsigned long long)regs[16],
+                (unsigned long long)regs[18], (unsigned long long)regs[28],
+                (unsigned long long)regs[29], (unsigned long long)sp);
+      }
     }
     uintptr_t offset = 0, lr_offset = 0;
     const char *module = pc ? eom_module_name((uintptr_t)pc, &offset) : NULL;
@@ -302,6 +319,49 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
             (unsigned long long)lr, caller ? caller : "?", (unsigned long long)lr_offset,
             (unsigned long long)x18,
             (int)req->flavor, req->old_stateCnt, (int)rc);
+    /* The caller's saved (x2, x1) in __dlsym's frame tell whether the NULL
+     * name was already there at entry. sp stays valid at the fault. */
+    if (lr && code1 == 0) {
+      uint64_t sp = 0;
+      memcpy(&sp, &req->old_state[31 * 2], sizeof(sp));
+      for (int i = 0; i < 1024 && sp; i++) {
+        uint64_t v = 0;
+        mach_vm_size_t got = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), sp + (uint64_t)i * 8, 8,
+                                   (mach_vm_address_t)&v, &got) != KERN_SUCCESS)
+          break;
+        if (v == lr) {
+          uint64_t fp = sp + (uint64_t)i * 8 - 8, sx2 = 0, sx1 = 0;
+          mach_vm_read_overwrite(mach_task_self(), fp - 0x10, 8,
+                                 (mach_vm_address_t)&sx2, &got);
+          mach_vm_read_overwrite(mach_task_self(), fp - 8, 8,
+                                 (mach_vm_address_t)&sx1, &got);
+          fprintf(stderr,
+                  "[DEMAND-FP] lr@%#llx fp=%#llx saved_x2=%#llx saved_x1=%#llx%s\n",
+                  (unsigned long long)(sp + (uint64_t)i * 8),
+                  (unsigned long long)fp, (unsigned long long)sx2,
+                  (unsigned long long)sx1, sx1 ? "" : "  <-- NULL at entry");
+          {
+            uint64_t walk = fp;
+            for (int d = 0; d < 6 && walk; d++) {
+              uint64_t pair[2] = {0, 0};
+              if (mach_vm_read_overwrite(mach_task_self(), walk, sizeof(pair),
+                                         (mach_vm_address_t)pair, &got) != KERN_SUCCESS)
+                break;
+              uintptr_t o = 0;
+              const char *mn = pair[1] ? eom_module_name((uintptr_t)pair[1] - 4, &o) : NULL;
+              fprintf(stderr, "[DEMAND-FP]   %d fp=%#llx ret=%#llx %s+%#llx\n", d,
+                      (unsigned long long)walk, (unsigned long long)pair[1],
+                      mn ? mn : "?", (unsigned long long)o);
+              if (pair[0] <= walk)
+                break;
+              walk = pair[0];
+            }
+          }
+          break;
+        }
+      }
+    }
   }
 }
 

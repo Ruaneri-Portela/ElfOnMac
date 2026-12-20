@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 #define EOM_VM_MAX_IMAGE (256ULL * 1024 * 1024)
+/* The main executable spans more than the branch-trampoline window. */
+#define EOM_VM_MAX_MAIN_IMAGE (512ULL * 1024 * 1024)
 /* All dynamic guest mappings must enter this registry. Loader/JIT/host
  * allocations must not. This prevents accidental destructive syscalls,
  * not arbitrary native guest instructions (ElfOnMac is not a sandbox). */

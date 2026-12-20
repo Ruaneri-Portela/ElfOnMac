@@ -40,7 +40,7 @@ O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxilia
 ## Interface de execução
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gl]
+ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -53,7 +53,8 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gl]
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
 | `--x11` | Verifica o display X11 indicado por `DISPLAY` (XQuartz) e expõe no `--root` o socket e o `XAUTHORITY`; aborta antes do convidado se o display não abrir |
 | `--pulseaudio` | Verifica o servidor PulseAudio (socket Unix de `PULSE_SERVER`, `PULSE_RUNTIME_PATH` ou `XDG_RUNTIME_DIR`) com `PULSE_COOKIE`, mascara o socket em `/dev/pulseaudio/native` com cookie e configuração do cliente e os encaminha; aborta antes do convidado se o servidor não responder |
-| `--gl` | Expõe o shim GL do convidado: monta o diretório em `/run/eom/gl`, força OpenGL na GPU do host (`EOM_GL_HARDWARE`) e expõe o shim Vulkan/MoltenVK quando presente; aborta antes do convidado se o shim não existir. Execs do convidado mantêm o caminho em processo a menos que o processo já tenha criado um contexto CGL ou que o ELF alvo linke GL/EGL/Vulkan; `EOM_NO_INPROC_EXEC=1` força um re-exec real |
+| `--gpu` (alias `--gl`) | Monta os shims gráficos em `/run/eom/gl`, ativa o OpenGL na GPU do host e expõe Vulkan/MoltenVK quando presente. Usa `ELFONMAC_LIB_PATH`, `gl-shim` ao lado do launcher ou `/tmp/elfonmac_lib` |
+| `--vaapi` | Monta os shims em `/run/eom/vaapi` e configura o libva para carregar o driver VideoToolbox. Usa `vaapi-shim` ao lado do launcher ou `ELFONMAC_VAAPI_LIB_PATH` |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
 | `--backend native\|hvf` | Seleciona a engine de execução (padrão `native`). `hvf` é o runner experimental ARM64 sobre Hypervisor.framework, disponível em builds Apple Silicon com `EOM_ENABLE_HVF` (ligado por padrão); aceita apenas `--root`/`--chroot` e rejeita outras opções do loader |
@@ -159,7 +160,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_GUEST_NO_NEW_PRIVS` | Estado virtual de no_new_privs |
 | `EOM_TMP_DIR` | Diretório temporário do convidado compartilhado entre execs |
 | `EOM_NATIVE_HELPERS=1` | Usa helpers legados do host (dump/traceroute) fora de root/binds |
-| `EOM_INPROC_EXEC=1` | Força exec em processo (também sobrepõe a exceção de re-exec do `--gl`; inseguro para filhos GL após fork) |
+| `EOM_INPROC_EXEC=1` | Força exec em processo, sobrepondo a política de re-exec para frameworks gráficos nativos |
 | `EOM_NO_INPROC_EXEC=1` | Desativa exec em processo (é o padrão dentro de chroots) |
 | `EOM_BLOCK_SIGCHLD=1` | Semântica POSIX estrita da máscara de SIGCHLD |
 | `EOM_NO_SIGALTSTACK=1` | Não expõe a pilha alternativa de sinais do convidado |
@@ -223,7 +224,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_IGNORE_SIGCHLD=1` | Instala SIG_IGN para SIGCHLD |
 | **JIT / x18** | |
 | `EOM_X18_REWRITE=1` | Habilita o rewriter legado de x18 |
-| `EOM_X18_SHADOW=0` | Desativa os trampolins de shadow de x18 |
+| `EOM_X18_SHADOW=1` | Liga os trampolins experimentais de shadow de x18 (desligados por padrão) |
 | `EOM_X18_REWRITE_LIBS=1` | Aplica o rewriter às bibliotecas |
 | `EOM_X18_REWRITE_DEBUG=1` | Rastros do rewriter |
 | `EOM_X18_NO_CACHE=1` | Desativa o cache da lista de patches do rewriter |
@@ -246,7 +247,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_SKIP_HANDLER=1` | Pula a execução de handlers do convidado |
 | `EOM_SKIP_FUTEX_WAKE=1` | Ignora chamadas de futex wake |
 | `EOM_ALLOC_CHECK=1` | Canários de alocação |
-| `EOM_GL_HARDWARE=1` | Força o caminho OpenGL de hardware (CGL); definido por `--gl` |
+| `EOM_GL_HARDWARE=1` | Força o caminho OpenGL de hardware (CGL); definido por `--gpu` |
 | `ELFONMAC_VULKAN_LIBRARY` | Dylib do MoltenVK usada pelo shim Vulkan (detectada quando ausente) |
 
 Variáveis padrão herdam o valor do host: `HOME`, `TMPDIR`, `DISPLAY`,
@@ -262,7 +263,8 @@ variáveis de descoberta do PulseAudio (`PULSE_SERVER`, `PULSE_COOKIE`,
 | Limite | Padrão / faixa |
 | --- | --- |
 | VM dinâmica por processo convidado | 1 GiB total / 512 MiB por mapeamento |
-| Imagem principal/interpretador/shim | Máximo 256 MiB; arena principal ARM64 pode ser menor |
+| Imagem ELF principal | Máximo 512 MiB |
+| Imagem do interpretador/shim | Máximo 256 MiB |
 | Heap libc fallback | 256 MiB total / 128 MiB por alocação |
 | Alocação JIT ARM64 | 64 MiB cumulativos |
 | `EOM_MAX_FORKS` | 32 tokens vitalícios; 0–256 |
@@ -326,16 +328,16 @@ renderizador llvmpipe do Mesa. Desativar o cache de shaders do Mesa impede
 que o teste carregue código gerado sem o shim. Validado com Mesa 26.3.1 e
 LLVM 23.1 do Alpine.
 
-### OpenGL da GPU do host com `--gl`
+### OpenGL da GPU do host com `--gpu`
 
-`--gl` encaminha chamadas OpenGL/GLX de função fixa do convidado para um
+`--gpu` encaminha chamadas OpenGL/GLX de função fixa do convidado para um
 contexto CGL do macOS na GPU do host. Compile os shims ARM64 do convidado com
-`binutils` e `musl-dev` instalados no rootfs Alpine e execute com `--gl`:
+`binutils` e `musl-dev` instalados no rootfs Alpine e execute com `--gpu`:
 
 ```sh
 sh scripts/build-gl-shim.sh            # saída: build/gl-shim/{libGL.so.1,libvulkan.so.1}
 DISPLAY=unix/:0 ELFONMAC_LIB_PATH="$PWD/build/gl-shim" \
-timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gl \
+timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
   /usr/bin/glxgears
 ```
 
@@ -363,6 +365,42 @@ vez de reentrar na imagem herdada do fork (CGL/Objective-C não é seguro após
 fork), e as máscaras encaminhadas de X11/PulseAudio são reconstruídas a partir
 dos caminhos `EOM_*` salvos. O `glxinfo` é suportado pelos pontos de entrada
 GLX 1.3/1.4 do shim.
+
+### Aceleração de vídeo VA-API
+
+Compile o driver ELF opcional com `libva-dev`, `musl-dev` e `binutils` do Alpine.
+O backend nativo usa sessões de hardware do VideoToolbox. O fd de `/dev/null`
+é usado pelo shim de display e dispensa um dispositivo DRM real.
+
+```sh
+sh scripts/build-vaapi-shim.sh assets/eom-alpine build/vaapi-shim
+timeout -k 1 10 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+  /usr/bin/vainfo --display drm --device /dev/null
+
+timeout -k 1 30 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+  /usr/bin/ffmpeg \
+  -init_hw_device vaapi=eom:/dev/null -filter_hw_device eom \
+  -i /tmp/input.mp4 -an -vf format=nv12,hwupload \
+  -c:v h264_vaapi -profile:v main -rc_mode VBR -b:v 2M -bf 0 \
+  -f h264 /tmp/output.h264
+```
+
+Para decodificar no FFmpeg, use `-hwaccel vaapi -hwaccel_device /dev/null
+-hwaccel_output_format vaapi` antes da entrada e `-vf hwdownload,format=nv12`
+para recuperar os quadros. Com `--x11 --gpu --vaapi`, o mpv pode usar
+`--hwdec=vaapi-copy --vaapi-device=/dev/null --vo=gpu --gpu-context=x11egl`
+para decodificar por hardware e copiar os quadros de volta.
+
+`VAProfileNone` com `VAEntrypointVideoProc` expõe o processador de vídeo:
+cópia NV12, recorte e escala vizinho-mais-próximo pelo filtro `scale_vaapi`
+do FFmpeg. Só escala e recorte estão implementados; filtros, rotação,
+espelhamento, blending e saídas extras são reportados como não suportados.
+
+O driver atual suporta H.264 Main progressivo de 8 bits com buffers NV12,
+encode VBR sem B-frames e decode com uma referência ativa por lista.
+Exportação DMA-BUF, renderização sem cópia, Wayland e outros codecs e perfis
+estão fora desta implementação. O teste de ida e volta e a varredura dos
+aplicativos estão em [Testes](TESTING.pt-BR.md).
 
 ### Aplicativos gráficos com `--x11` e `--pulseaudio`
 

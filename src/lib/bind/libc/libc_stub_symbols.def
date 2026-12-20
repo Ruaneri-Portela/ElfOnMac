@@ -2,6 +2,74 @@ X(puts) X(putchar) X(printf) X(__printf_chk) X(__sprintf_chk) X(__snprintf_chk)
 X(__fprintf_chk) X(__vfprintf_chk) X(__vasprintf_chk) X(__isoc99_sscanf)
 X(read) X(write) X(open) X(open64) X(close) X(lseek) X(lseek64)
 X(access) X(chdir) X(getcwd) X(unlink) X(mkdir)
+X(mkstemps) X(euidaccess) X(sbrk) X(brk) X(mkfifo)
+X(endgrent) X(setgrent) X(getgrouplist) X(endpwent) X(setpwent)
+X(getxattr) X(lgetxattr) X(fgetxattr) X(setxattr) X(lsetxattr) X(fsetxattr)
+X(listxattr) X(llistxattr) X(flistxattr)
+X(removexattr) X(lremovexattr) X(fremovexattr)
+X(seekdir) X(telldir) X(__fwriting) X(re_set_syntax)
+X(iswctype) X(getloadavg) X(sched_get_priority_max) X(sched_get_priority_min)
+X(__register_atfork) X(__sched_cpualloc) X(pathconf) X(__xpg_strerror_r)
+X(utmpxname) X(putwchar) X(fputwc) X(putwc) X(twalk) X(__fdelt_chk)
+X(__explicit_bzero_chk) X(canonicalize_file_name) X(fchmodat) X(fchownat)
+X(futimesat) X(warn) X(warnx) X(__isoc99_fscanf) X(execl) X(mkostemp)
+X(ctime_r) X(eaccess) X(fpathconf) X(getdomainname) X(tsearch) X(getwc)
+X(__asprintf_chk) X(err) X(errx) X(setdomainname)
+X(flockfile) X(funlockfile) X(ftrylockfile) X(sigaltstack)
+X(mknodat) X(__isoc99_vfscanf) X(getdtablesize) X(renameat2) X(strerror_r)
+X(iconv_open) X(iconv) X(iconv_close) X(random) X(mkfifoat) X(getwchar)
+X(pthread_mutex_init) X(pthread_mutex_lock) X(pthread_mutex_trylock)
+X(pthread_mutex_unlock) X(pthread_mutex_destroy)
+X(pthread_cond_init) X(pthread_cond_wait) X(pthread_cond_timedwait)
+X(pthread_cond_signal) X(pthread_cond_broadcast) X(pthread_cond_destroy)
+X(pthread_mutexattr_init) X(pthread_mutexattr_destroy)
+X(pthread_mutexattr_settype) X(pthread_mutexattr_gettype)
+X(arc4random) X(arc4random_uniform) X(arc4random_buf) X(__getauxval)
+X(dl_iterate_phdr) X(_dl_find_object) X(vsprintf) X(asctime) X(asctime_r)
+X(__fsetlocking) X(freopen64) X(basename) X(fgetpos) X(fsetpos) X(error) X(error_at_line)
+X(getpwnam_r) X(getpwuid_r) X(uselocale) X(newlocale) X(freelocale) X(duplocale)
+X(log10) X(sethostent) X(endhostent) X(getauxval)
+X(getgrnam_r) X(getgrgid_r) X(open_memstream) X(setlinebuf) X(endservent) X(fputws)
+X(waitid) X(signalfd) X(signalfd4) X(pselect) X(parse_printf_format)
+X(__vsprintf_chk) X(selabel_open) X(selabel_close) X(selabel_lookup_raw)
+X(context_role_set) X(setexecfilecon) X(glob) X(globfree) X(getlogin)
+X(bind_textdomain_codeset) X(__syslog_chk) X(jrand48) X(msgrcv) X(argp_help)
+X(srandom) X(setprotoent) X(endprotoent) X(__wcscoll_l)
+X(sigdescr_np) X(mkostemp64) X(argp_parse) X(openpty)
+X(__uselocale) X(setnetent) X(endnetent) X(__dprintf_chk) X(pututxline)
+X(__vsyslog_chk) X(putpwent) X(putspent) X(wcsnrtombs) X(ulckpwdf) X(getgrent)
+X(mkstemp64) X(nice) X(lckpwdf) X(getprevcon_raw)
+X(sgetspent) X(fgetspent) X(endspent) X(__strxfrm_l) X(fgetpwent) X(putgrent)
+X(wcsrtombs) X(getspnam) X(__wcsftime_l) X(__mbrlen) X(getpass)
+X(__iswctype_l) X(fgetgrent) X(mbsnrtowcs) X(gethostbyaddr_r) X(gethostbyname_r)
+X(__freelocale) X(getservent) X(setservent) X(msgsnd) X(scandirat)
+X(pthread_rwlockattr_setkind_np) X(pthread_rwlockattr_getkind_np)
+X(dn_comp) X(dn_expand) X(tcflow) X(strerror_l) X(vhangup) X(mq_getattr) X(mq_setattr)
+X(ctermid) X(getpwent_r) X(getttynam)
+X(mallinfo2) X(getnetbyaddr_r) X(__obstack_printf_chk) X(quick_exit)
+X(at_quick_exit) X(context_range_set)
+X(gethostent_r) X(pthread_timedjoin_np) X(context_user_set) X(sched_getparam)
+X(getgrent_r) X(wcspbrk) X(res_nquery)
+X(sync_file_range) X(alphasort64) X(sigqueue) X(getspent)
+X(lutimes) X(wcstok) X(getrpcent) X(getnetent_r)
+X(avc_netlink_acquire_fd) X(pcre2_jit_stack_assign_8)
+X(string_to_security_class) X(getservent_r) X(setnetgrent) X(splice)
+X(getprotoent_r) X(getpeercon) X(__open_catalog) X(innetgr)
+X(pcre2_compile_context_free_8) X(getnetbyname_r) X(string_to_av_perm)
+X(getnetent) X(__gconv_open) X(pcre2_set_compile_extra_options_8)
+X(unlockpt) X(grantpt) X(posix_openpt) X(ptsname)
+X(__res_ninit) X(__res_nclose) X(ptsname_r) X(dngettext)
+X(close_range) X(get_current_dir_name) X(name_to_handle_at) X(open_by_handle_at)
+X(sigisemptyset) X(sigandset) X(sigorset) X(dn_skipname)
+X(pthread_rwlockattr_init) X(pthread_rwlockattr_destroy)
+X(__strcoll_l) X(__wctype_l) X(__towupper_l) X(__towlower_l) X(__duplocale) X(__newlocale) X(__strftime_l) X(__wcsxfrm_l) X(__cxa_thread_atexit_impl) X(confstr) X(getprotobyname_r) X(updwtmpx)
+X(timer_create) X(timer_settime) X(timer_delete) X(timer_gettime) X(timer_getoverrun)
+X(_obstack_begin) X(_obstack_begin_1) X(_obstack_newchunk)
+X(_obstack_allocated_p) X(_obstack_memory_used) X(obstack_free)
+X(remove) X(__sched_cpufree) X(wctype) X(gai_strerror) X(__uflow)
+X(closelog) X(pause) X(alarm) X(personality)
+X(__libc_current_sigrtmax) X(__libc_current_sigrtmin)
+X(ctime) X(tmpfile) X(freopen)
 X(malloc) X(calloc) X(realloc) X(free) X(malloc_usable_size)
 X(memcpy) X(memmove) X(memset) X(memcmp)
 X(strlen) X(strnlen) X(strcmp) X(strncmp) X(strcpy) X(strncpy)
@@ -197,3 +265,262 @@ X(__wmemmove_chk)
 X(__wmemset_chk)
 X(__wcscpy_chk)
 X(__wcsncpy_chk)
+
+/* stdio va_list/variadic entry points (guest AAPCS64 cursor). */
+X(fprintf) X(vfprintf) X(vprintf) X(vsnprintf) X(vasprintf) X(sprintf)
+X(sscanf) X(dprintf) X(perror) X(setbuf)
+
+/* Second batch: pure/host helpers used by Alpine binaries. */
+X(qsort) X(bsearch) X(rand) X(srand) X(gmtime) X(localtime)
+X(mktime) X(timegm) X(tzset) X(strftime) X(strptime) X(hstrerror)
+X(inet_aton) X(inet_ntoa) X(inet_pton) X(if_nametoindex)
+X(__h_errno_location)
+X(__register_frame_info) X(__deregister_frame_info) X(__cxa_finalize)
+ X(getpriority) X(setpriority) X(sched_getaffinity)
+ X(capget) X(capset) X(klogctl) X(inotify_init)
+X(inotify_add_watch) X(inotify_rm_watch) X(syncfs) X(dirname)
+X(strverscmp) X(clearenv) X(ether_aton_r) X(ether_hostton)
+
+/* Third batch: IPC, exec, termios, regex and time helpers. */
+X(chroot) X(execv) X(execvp) X(prctl) X(mknod) X(utimensat) X(futimens) X(utimes)
+X(alphasort) X(versionsort) X(ftw) X(nftw) X(re_compile_pattern) X(re_search) X(re_match) X(gethostid) X(seteuid) X(setegid) X(setpgrp) X(setitimer) X(ppoll) X(recvmsg)
+X(msgget) X(msgctl) X(semget) X(semop) X(semctl) X(shmget) X(shmat) X(shmdt)
+X(shmctl) X(openlog) X(syslog) X(mbsrtowcs) X(adjtimex) X(mkstemp) X(mkdtemp) X(mktemp)
+X(cfgetispeed) X(cfgetospeed) X(cfsetispeed) X(cfsetospeed) X(cfsetspeed) X(cfmakeraw) X(tcdrain) X(tcflush)
+X(tcgetsid) X(tcsendbreak) X(regcomp) X(regexec) X(regerror) X(regfree)
+
+/* Double-returning entry points handled by the FP-aware dispatcher. */
+X(sin) X(cos) X(exp) X(log) X(pow) X(atan2) X(atof)
+
+/* Process spawning and shell helpers. */
+X(popen) X(pclose) X(system) X(daemon) X(execlp) X(execle)
+
+/* Fourth batch: process, resolver, directory and login helpers. */
+X(crypt) X(fscanf) X(scanf) X(gethostbyaddr) X(gethostbyname) X(getlogin_r) X(getmntent_r) X(getnameinfo)
+X(getopt_long_only) X(getpwent) X(getspnam_r) X(getusershell) X(initgroups) X(mount) X(ns_get16) X(ns_get32)
+X(ns_initparse) X(ns_name_uncompress) X(ns_parserr) X(pivot_root) X(reboot) X(res_mkquery) X(sethostname) X(setns)
+X(sigtimedwait) X(swapoff) X(swapon) X(ttyname_r) X(umount2) X(unshare) X(scandir)
+
+/* FP rounding and modf (FP-aware dispatcher). */
+X(fesetround) X(modf)
+
+/* Byte order and FP decomposition. */
+X(ntohs) X(htons) X(ntohl) X(htonl) X(frexp) X(frexpl)
+
+/* Socket vectors and locale variant. */
+X(sendmmsg) X(nl_langinfo_l)
+
+/* select and wide-char transform. */
+X(select) X(wcsxfrm)
+
+/* Address info and FP rounding query. */
+X(dladdr) X(fegetround)
+
+/* Datagram vectors and wide strftime. */
+X(recvmmsg) X(wcsftime)
+
+/* Page locking and wide collation. */
+X(mlock) X(wcscoll)
+
+/* float parsing (FP-aware dispatcher). */
+X(strtof)
+
+/* Wide char pushback. */
+X(ungetwc)
+
+/* Binary scaling. */
+X(ldexp) X(ldexpl)
+
+/* char32 conversion. */
+X(mbrtoc32)
+
+/* stdio error flag. */
+X(__fseterr)
+
+/* Service database by port. */
+X(getservbyport_r)
+
+/* epoll. */
+X(epoll_create) X(epoll_create1) X(epoll_ctl) X(epoll_wait)
+
+/* musl/Alpine core runtime. */
+X(pcre2_set_character_tables_8) X(div) X(pthread_attr_getstack)
+X(bsd_signal) X(vsscanf) X(getprotobynumber) X(getservbyport)
+X(__freadahead) X(fminf) X(tee) X(crypt_r) X(__res_state)
+
+/* Next musl/glibc frontier. */
+X(pthread_attr_getguardsize) X(sched_setaffinity) X(c32rtomb) X(execvpe)
+X(futimes) X(wcscat) X(getprotobyname) X(getservbyname) X(fmaxf)
+X(res_query) X(epoll_pwait) X(__stpcpy) X(__getpagesize) X(sigwait)
+X(sigset) X(setlogmask) X(ether_ntoa) X(__gconv_destroy_spec)
+X(ntp_gettimex) X(avc_context_to_sid) X(getpidcon) X(setexeccon)
+
+/* Service database by name. */
+X(getservbyname_r)
+
+/* inotify init with flags. */
+X(inotify_init1)
+
+/* accept with flags. */
+X(accept4)
+
+/* Binary tree and linear search. */
+ X(tfind) X(tdelete) X(tdestroy) X(lfind) X(lsearch)
+
+/* Wide sprintf. */
+X(swprintf)
+
+/* Extended math surface through the FP-aware dispatcher. */
+X(acos) X(asin) X(atan) X(tan) X(sinh) X(cosh) X(tanh) X(floor)
+X(ceil) X(round) X(trunc) X(nearbyint) X(rint) X(log2) X(cbrt)
+X(erf) X(erfc) X(tgamma) X(lgamma) X(fmod) X(hypot) X(copysign) X(remainder)
+X(nan)
+
+/* Process CPU time. */
+X(clock)
+
+/* Time difference (double return). */
+X(difftime)
+
+/* Remap. */
+X(mremap)
+
+/* Inverse hyperbolics and exp/log variants. */
+X(acosh) X(asinh) X(atanh) X(exp2) X(expm1) X(log1p)
+
+/* float math variants. */
+X(acosf) X(asinf) X(atanf) X(tanf) X(sinhf) X(coshf) X(tanhf) X(floorf)
+X(ceilf) X(roundf) X(truncf) X(log10f) X(log2f) X(cbrtf) X(exp2f) X(expm1f)
+X(log1pf) X(acoshf) X(asinhf) X(atanhf) X(fmodf) X(hypotf) X(copysignf) X(powf)
+
+/* Combined sine/cosine. */
+X(sincos) X(sincosf)
+
+/* Reentrant sort. */
+X(qsort_r)
+
+/* CPU set population count. */
+X(__sched_cpucount)
+
+/* Per-thread signal mask. */
+X(pthread_sigmask)
+
+/* condattr clock selection. */
+X(pthread_condattr_setclock) X(pthread_condattr_getclock)
+
+/* setuid/setgid process check. */
+X(issetugid)
+
+/* Copy up to a byte. */
+X(memccpy)
+
+/* fork handlers. */
+X(pthread_atfork)
+
+/* float transcendental variants. */
+X(logf) X(expf) X(sinf) X(cosf) X(sqrtf)
+
+/* POSIX madvise. */
+X(posix_madvise)
+
+/* FP exception flags. */
+X(fetestexcept) X(feclearexcept)
+
+/* POSIX shared memory objects. */
+X(shm_open) X(shm_unlink)
+
+/* Thread scheduling parameters. */
+X(pthread_setschedparam) X(pthread_getschedparam)
+
+/* Binary log/exponent helpers. */
+X(logb) X(scalbn) X(ilogb) X(nextafter) X(fmax) X(fmin)
+
+/* Absolute value (FP). */
+X(fabs)
+
+/* Allocating printf. */
+X(asprintf)
+
+/* float atan2. */
+X(atan2f)
+
+/* Thread naming. */
+X(pthread_setname_np)
+
+/* Clock-based sleep. */
+X(clock_nanosleep)
+
+/* Scheduler policy. */
+X(sched_setscheduler) X(sched_getscheduler)
+
+/* float binary scaling. */
+X(ldexpf)
+
+/* eventfd read/write wrappers. */
+X(eventfd_read) X(eventfd_write)
+
+/* utime. */
+X(utime)
+
+/* timerfd. */
+X(timerfd_create) X(timerfd_settime) X(timerfd_gettime)
+
+/* Barriers. */
+X(pthread_barrier_init) X(pthread_barrier_destroy) X(pthread_barrier_wait)
+
+/* Thread affinity. */
+X(pthread_getaffinity_np) X(pthread_setaffinity_np)
+
+/* Current CPU. */
+X(sched_getcpu)
+
+/* FP classification helpers. */
+X(__fpclassify) X(__fpclassifyf) X(__signbit) X(__signbitf) X(__isnan) X(__isnanf)
+
+/* Per-thread CPU clock. */
+X(pthread_getcpuclockid)
+
+/* float mantissa/exponent split. */
+X(frexpf)
+
+/* BSD random family (opaque state kept by the host). */
+X(initstate) X(setstate)
+
+/* wide getc. */
+X(fgetwc)
+
+/* cookie streams (unsupported, links only). */
+X(fopencookie)
+
+/* discard stream buffers. */
+X(__fpurge)
+
+/* rounded integer conversions. */
+X(lrint) X(lround) X(llrint) X(llround)
+
+/* va_list scanf from a stream. */
+X(vfscanf)
+
+/* C11 thread-specific storage. */
+X(tss_create) X(tss_set) X(tss_get) X(tss_delete)
+
+/* complex magnitude (float). */
+X(cabsf)
+
+/* float modf. */
+X(modff)
+
+/* wide integer parsing. */
+X(wcstol) X(wcstoul) X(wcstoll) X(wcstoull)
+
+/* POSIX semaphores over ulock. */
+X(sem_init) X(sem_destroy) X(sem_post) X(sem_wait) X(sem_trywait) X(sem_getvalue)
+
+/* timed semaphore wait. */
+X(sem_timedwait)
+
+/* next float after. */
+X(nextafterf)
+
+/* thread cancellation surface. */
+X(pthread_cancel) X(pthread_testcancel) X(pthread_setcancelstate) X(pthread_setcanceltype)

@@ -25,7 +25,118 @@
 #define EOM_R_ABS64 R_X86_64_64
 #endif
 
-#define MAX_SO 8
+#define MAX_SO 128
+
+#if defined(__arm64__) || defined(__aarch64__)
+#ifndef R_AARCH64_TLS_DTPMOD64
+#define R_AARCH64_TLS_DTPMOD64 1028
+#define R_AARCH64_TLS_DTPREL64 1029
+#define R_AARCH64_TLS_TPREL64 1030
+#define R_AARCH64_TLSDESC 1031
+#endif
+#define EOM_R_TLS_DTPMOD64 R_AARCH64_TLS_DTPMOD64
+#define EOM_R_TLS_DTPREL64 R_AARCH64_TLS_DTPREL64
+#define EOM_R_TLS_TPREL64 R_AARCH64_TLS_TPREL64
+#define EOM_R_TLSDESC R_AARCH64_TLSDESC
+#endif
+/* TLS relocations are delegated to the libc stub's module registry when it
+ * is active. Installed through pointers: this object must not create a link
+ * dependency on the stub objects (archive scan order). */
+int (*elf_tls_active)(void);
+unsigned (*elf_tls_module_add)(const uint8_t *, size_t, size_t, size_t,
+                               const uint8_t *, const uint8_t *, uint64_t, uint64_t);
+int (*elf_tls_relocate)(uint32_t, uint64_t *, unsigned, uint64_t,
+                        const char *, int, uint64_t);
+void (*elf_tls_module_remove)(unsigned);
+
+/* Relocations that referenced a symbol of an object not loaded yet. They are
+ * filled once every dependence is mapped, instead of rejecting the object. */
+typedef struct pending_reloc {
+  uint64_t *site;
+  const char *name;
+  uint32_t tls_type;
+  unsigned tls_self;
+  uint64_t st_value, addend;
+  struct pending_reloc *next;
+} pending_reloc_t;
+static pending_reloc_t *pending_relocs;
+static int pending_add(uint64_t *site, const char *name, uint32_t tls_type,
+                       unsigned tls_self, uint64_t st_value, uint64_t addend) {
+  pending_reloc_t *p = calloc(1, sizeof(*p));
+  if (!p)
+    return -1;
+  p->site = site;
+  p->name = name;
+  p->tls_type = tls_type;
+  p->tls_self = tls_self;
+  p->st_value = st_value;
+  p->addend = addend;
+  p->next = pending_relocs;
+  pending_relocs = p;
+  return 0;
+}
+static void pending_purge(uintptr_t lo, uintptr_t hi) {
+  pending_reloc_t **pp = &pending_relocs;
+  while (*pp) {
+    pending_reloc_t *p = *pp;
+    uintptr_t site = (uintptr_t)p->site;
+    if (site >= lo && site < hi) {
+      *pp = p->next;
+      free(p);
+    } else {
+      pp = &p->next;
+    }
+  }
+}
+const char *elf_dyn_pending_name(void) {
+  return pending_relocs ? pending_relocs->name : 0;
+}
+int elf_dyn_resolve_pending(void) {
+  int unresolved = 0;
+  int dbg = getenv("GLPROCDBG") != NULL, seen = 0;
+  if (dbg) {
+    int total = 0;
+    for (pending_reloc_t *q = pending_relocs; q; q = q->next) total++;
+    fprintf(stderr, "[PEND] start entries=%d\n", total);
+  }
+  /* The sites live in MAP_JIT pages of the loaded objects. Restore the
+   * caller's state: guest code resumes right after this and must be able to
+   * write its own data. */
+  int toggle = pthread_jit_write_protect_supported_np();
+  int prev_wp = eom_jit_protect_state(NULL);
+  if (toggle)
+    eom_jit_protect(0);
+  pending_reloc_t **pp = &pending_relocs;
+  while (*pp) {
+    pending_reloc_t *p = *pp;
+    int done = 0;
+    if (p->tls_type) {
+      if (elf_tls_relocate &&
+          !elf_tls_relocate(p->tls_type, p->site, p->tls_self, p->st_value,
+                            p->name, 0, p->addend))
+        done = 1;
+    } else {
+      uint64_t v = elf_dyn_resolve(p->name);
+      if (v) {
+        memcpy(p->site, &v, sizeof(v));
+        done = 1;
+      }
+    }
+    if (dbg && seen++ < 40)
+      fprintf(stderr, "[PEND] %s %s\n", p->name ? p->name : "?", done ? "ok" : "unresolved");
+    if (done) {
+      *pp = p->next;
+      free(p);
+    } else {
+      unresolved++;
+      pp = &p->next;
+    }
+  }
+  if (dbg) fprintf(stderr, "[PEND] end unresolved=%d\n", unresolved);
+  if (toggle)
+    eom_jit_protect(prev_wp);
+  return unresolved ? -1 : 0;
+}
 
 typedef struct {
   uint8_t *base;
@@ -36,6 +147,13 @@ typedef struct {
   char *str;
   size_t strsz;
   char *name;
+  unsigned tls_id; /* libc-stub TLS module, 0 when not registered */
+  char **needed;   /* DT_NEEDED sonames */
+  int nneeded;
+  const uint32_t *ghash; /* DT_GNU_HASH, for fast symbol lookup */
+  Elf64_Phdr *phdr; /* program header copy (dl_iterate_phdr) */
+  unsigned phnum;
+  uint64_t init, init_array, init_count; /* constructors run by the stub */
 } so_t;
 
 typedef struct {
@@ -46,6 +164,10 @@ typedef struct {
 
 static so_t sos[MAX_SO];
 static int nso;
+/* Placement hint: the caller groups modules near the JIT arena so every
+ * patched syscall site stays within branch range. */
+static uintptr_t map_hint;
+void elf_dyn_set_map_hint(uintptr_t hint) { map_hint = hint; }
 
 static int within(uint64_t offset, uint64_t length, uint64_t size) {
   return offset <= size && length <= size - offset;
@@ -187,10 +309,103 @@ static uint64_t symbol_value(const so_t *so, const Elf64_Sym *s) {
   return (uintptr_t)image_ptr(so, s->st_value, s->st_size ? s->st_size : 1);
 }
 
+uint64_t (*elf_dyn_extra_resolve)(const char *name);
+/* The launcher overrides this to also track the current thread's JIT state. */
+__attribute__((weak)) void eom_jit_protect(int enable) {
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+  if (pthread_jit_write_protect_supported_np())
+    pthread_jit_write_protect_np(enable);
+#else
+  (void)enable;
+#endif
+}
+__attribute__((weak)) int eom_jit_protect_state(uintptr_t *caller) {
+  if (caller) *caller = 0;
+  return 0;
+}
+__attribute__((weak)) int eom_jit_protect_history(uintptr_t *out, int max) {
+  (void)out; (void)max;
+  return 0;
+}
+
+static uint32_t dyn_gnu_hash(const char *s) {
+  uint32_t h = 5381;
+  for (; *s; s++)
+    h += h * 32 + (unsigned char)*s;
+  return h;
+}
+static Elf64_Sym *gnu_lookup(const char *name, uint32_t h, so_t *so) {
+  const uint32_t *ht = so->ghash;
+  if (!ht)
+    return 0;
+  uint32_t nbuckets = ht[0], symoffset = ht[1], bloom_size = ht[2],
+           bloom_shift = ht[3];
+  const uint64_t *bloom = (const uint64_t *)(ht + 4);
+  const uint32_t *buckets = (const uint32_t *)(bloom + bloom_size);
+  const uint32_t *chains = buckets + nbuckets;
+  uint64_t word = bloom[(h / 64) % bloom_size];
+  uint64_t mask = (1ull << (h % 64)) | (1ull << ((h >> bloom_shift) % 64));
+  if ((word & mask) != mask)
+    return 0;
+  uint32_t i = buckets[h % nbuckets];
+  if (i < symoffset)
+    return 0;
+  /* Bound by nsym: a truncated/partial hash table must not loop forever. */
+  for (; i < so->nsym; i++) {
+    uint32_t h2 = chains[i - symoffset];
+    if ((h | 1) == (h2 | 1)) {
+      Elf64_Sym *s = &so->sym[i];
+      if (!strcmp(name, so->str + s->st_name))
+        return s;
+    }
+    if (h2 & 1)
+      break;
+  }
+  return 0;
+}
+/* Positive-result cache: the same names are resolved over and over while
+ * relocating large dependency graphs, and the module list only grows (an
+ * appended object never shadows an earlier match). */
+#define DYN_RESOLVE_CACHE 2048
+static struct { char *name; uint64_t value; } dyn_cache[DYN_RESOLVE_CACHE];
+static unsigned dyn_cache_used;
+static uint64_t elf_dyn_resolve_uncached(const char *name);
 uint64_t elf_dyn_resolve(const char *name) {
   if (!name || !*name) return 0;
+  uint32_t h = dyn_gnu_hash(name);
+  for (unsigned probe = 0, slot = h % DYN_RESOLVE_CACHE; probe < 8;
+       probe++, slot = (slot + 1) % DYN_RESOLVE_CACHE) {
+    if (!dyn_cache[slot].name) break;
+    if (!strcmp(dyn_cache[slot].name, name))
+      return dyn_cache[slot].value;
+  }
+  uint64_t value = elf_dyn_resolve_uncached(name);
+  if (value && dyn_cache_used < DYN_RESOLVE_CACHE) {
+    for (unsigned probe = 0, slot = h % DYN_RESOLVE_CACHE; probe < 8;
+         probe++, slot = (slot + 1) % DYN_RESOLVE_CACHE) {
+      if (dyn_cache[slot].name) continue;
+      char *copy = strdup(name);
+      if (!copy) break;
+      dyn_cache[slot].name = copy;
+      dyn_cache[slot].value = value;
+      dyn_cache_used++;
+      break;
+    }
+  }
+  return value;
+}
+static uint64_t elf_dyn_resolve_uncached(const char *name) {
+  uint32_t gh = dyn_gnu_hash(name);
   for (int i = 0; i < nso; i++) {
     so_t *so = &sos[i];
+    if (so->ghash) {
+      Elf64_Sym *hs = gnu_lookup(name, gh, so);
+      if (hs) {
+        uint64_t hv = symbol_value(so, hs);
+        if (hv) return hv;
+      }
+      /* Fall through: a partial hash table must not hide a symbol. */
+    }
     for (size_t k = 0; k < so->nsym; k++) {
       Elf64_Sym *s = &so->sym[k];
       unsigned bind = ELF64_ST_BIND(s->st_info);
@@ -200,7 +415,12 @@ uint64_t elf_dyn_resolve(const char *name) {
         continue;
       if (!strcmp(so->str + s->st_name, name)) {
         uint64_t value = symbol_value(so, s);
-        if (value) return value;
+        if (value) {
+          if (getenv("EOM_DYN_RESOLVE_DEBUG"))
+            fprintf(stderr, "[DYN-RESOLVE] %s -> %s+%#llx type=%u\n", name, so->name,
+                    (unsigned long long)value, (unsigned)ELF64_ST_TYPE(s->st_info));
+          return value;
+        }
       }
     }
   }
@@ -211,10 +431,35 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
                           uint64_t va, uint64_t bytes) {
   if (!bytes) return 0;
   if (!va || bytes % sizeof(Elf64_Rela) ||
-      !loaded_range(ph, n, va, bytes, PF_R))
+      !loaded_range(ph, n, va, bytes, PF_R)) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] bad reloc table va=%#llx bytes=%#llx\n",
+              (unsigned long long)va, (unsigned long long)bytes);
     return -1;
+  }
   const uint8_t *table = image_ptr(so, va, bytes);
-  if (!table) return -1;
+  if (!table) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] reloc table outside image va=%#llx bytes=%#llx lo=%#llx size=%#zx\n",
+              (unsigned long long)va, (unsigned long long)bytes,
+              (unsigned long long)so->lo, so->size);
+    return -1;
+  }
+  /* Register this object's TLS block with the libc stub once. */
+  if (elf_tls_active && elf_tls_active() && elf_tls_module_add && !so->tls_id) {
+    for (unsigned i = 0; i < n; i++) {
+      if (ph[i].p_type != PT_TLS || !ph[i].p_memsz) continue;
+      const uint8_t *img = image_ptr(so, ph[i].p_vaddr,
+                                     ph[i].p_filesz ? ph[i].p_filesz : 1);
+      if (!img) return -1;
+      so->tls_id = elf_tls_module_add(img, ph[i].p_filesz, ph[i].p_memsz,
+                                      ph[i].p_align, (const uint8_t *)so->sym,
+                                      (const uint8_t *)so->str, so->strsz,
+                                      (uint64_t)so->nsym);
+      if (!so->tls_id) return -1;
+      break;
+    }
+  }
   for (uint64_t off = 0; off < bytes; off += sizeof(Elf64_Rela)) {
     Elf64_Rela r;
     memcpy(&r, table + off, sizeof(r));
@@ -222,25 +467,61 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
     uint64_t index = ELF64_R_SYM(r.r_info);
     if (type == EOM_R_NONE) continue;
     void *site = image_ptr(so, r.r_offset, sizeof(uint64_t));
-    if (!site || !loaded_range(ph, n, r.r_offset, sizeof(uint64_t), PF_W))
+    if (!site || !loaded_range(ph, n, r.r_offset, sizeof(uint64_t), PF_W)) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[DYN] bad reloc site=%#llx so=%s\n",
+                (unsigned long long)r.r_offset, so->name);
       return -1;
+    }
     uint64_t value;
     if (type == EOM_R_RELATIVE) {
       value = (uintptr_t)so->base - so->lo + (uint64_t)r.r_addend;
     } else if (type == EOM_R_GLOB_DAT || type == EOM_R_JUMP_SLOT ||
                type == EOM_R_ABS64) {
-      if (index >= so->nsym) return -1;
-      const Elf64_Sym *s = &so->sym[index];
-      if(ELF64_ST_TYPE(s->st_info)==STT_TLS||ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)
-        return -1;
-      value = symbol_value(so, s);
-      if (!value) value = elf_dyn_resolve(so->str + s->st_name);
-      if (!value && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
+      if (index >= so->nsym) {
         if (getenv("ELFONMAC_DEBUG"))
-          fprintf(stderr, "[DYN] unresolved symbol: %s\n", so->str + s->st_name);
+          fprintf(stderr, "[DYN] symbol index %llu >= nsym %zu in %s\n",
+                  (unsigned long long)index, so->nsym, so->name);
         return -1;
       }
+      const Elf64_Sym *s = &so->sym[index];
+      if(ELF64_ST_TYPE(s->st_info)==STT_TLS||ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC){
+        if(getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr,"[DYN] unsupported symbol type: %s type=%u\n",
+                  so->str+s->st_name, ELF64_ST_TYPE(s->st_info));
+        return -1;
+      }
+      value = symbol_value(so, s);
+      if (!value) value = elf_dyn_resolve(so->str + s->st_name);
+      if (!value && elf_dyn_extra_resolve)
+        value = elf_dyn_extra_resolve(so->str + s->st_name);
+      if (!value && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[DYN] deferred symbol: %s\n", so->str + s->st_name);
+        if (pending_add((uint64_t *)site, so->str + s->st_name, 0, 0, 0, 0))
+          return -1;
+        continue;
+      }
       if (type == EOM_R_ABS64) value += (uint64_t)r.r_addend;
+#if defined(__arm64__) || defined(__aarch64__)
+    } else if (type == EOM_R_TLS_TPREL64 || type == EOM_R_TLS_DTPMOD64 ||
+               type == EOM_R_TLS_DTPREL64 || type == EOM_R_TLSDESC) {
+      if (index >= so->nsym) return -1;
+      const Elf64_Sym *s = &so->sym[index];
+      /* Symbol index 0 means "no symbol": the TLS offset is in the
+       * addend relative to this object's TLS block (TLSDESC local form). */
+      int defined = index == 0 ? 1 : (s->st_shndx != SHN_UNDEF);
+      const char *sym_name = index == 0 ? "" : so->str + s->st_name;
+      uint64_t sym_val = index == 0 ? 0 : s->st_value;
+      if (!elf_tls_relocate ||
+          elf_tls_relocate(type, site, so->tls_id, sym_val, sym_name, defined,
+                           (uint64_t)r.r_addend)) {
+        if (pending_add((uint64_t *)site, sym_name, type, so->tls_id, sym_val,
+                        (uint64_t)r.r_addend))
+          return -1;
+      }
+      continue;
+#endif
     } else {
       if (getenv("ELFONMAC_DEBUG"))
         fprintf(stderr, "[DYN] unsupported relocation: %u\n", type);
@@ -283,6 +564,7 @@ int elf_dyn_load(const char *path) {
     return -1;
   }
   int rc = -1;
+  int prev_wp = eom_jit_protect_state(NULL);
   const char *failure_stage = "ELF inspection";
   struct stat st;
   Elf64_Ehdr eh;
@@ -342,19 +624,19 @@ int elf_dyn_load(const char *path) {
   failure_stage = "image mapping";
   int map_prot = PROT_READ | PROT_WRITE;
   int map_flags = MAP_PRIVATE | MAP_ANON;
-#if defined(__arm64__) || defined(__aarch64__)
-  map_prot |= PROT_EXEC;
-  map_flags |= MAP_JIT;
-#endif
-  so.base = mmap(NULL, so.size, map_prot, map_flags, -1, 0);
+  /* No MAP_JIT for guest objects: the per-thread W^X state would then govern
+   * writes to their data too, and guest code runs in execute mode, so data
+   * writes from library code would fault. Plain RW + per-segment mprotect is
+   * musl's model and is allowed in this process; executable pages are
+   * finalized RX after syscall patching. */
+  so.base = map_hint ? mmap((void *)map_hint, so.size, map_prot, map_flags, -1, 0)
+                     : mmap(NULL, so.size, map_prot, map_flags, -1, 0);
   if (so.base == MAP_FAILED) { so.base = NULL; goto done; }
+  if (map_hint)
+    map_hint = (uintptr_t)so.base + so.size + 0x40000;
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[DYN] mapped %s at %p size=%#zx flags=%#x prot=%#x\n",
             path, so.base, so.size, map_flags, map_prot);
-#if defined(__arm64__) || defined(__aarch64__)
-  jit_write_enabled = pthread_jit_write_protect_supported_np();
-  if (jit_write_enabled) pthread_jit_write_protect_np(0);
-#endif
   size_t pages = so.size / (size_t)page;
   page_prot = calloc(pages, 1);
   if (!page_prot) goto done;
@@ -362,7 +644,29 @@ int elf_dyn_load(const char *path) {
   for (unsigned i = 0; i < eh.e_phnum; i++) {
     if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz) continue;
     uint8_t *seg = image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz);
-    if (!seg || !read_at(f, ph[i].p_offset, seg, ph[i].p_filesz)) goto done;
+    if (!seg) goto done;
+    if (!read_at(f, ph[i].p_offset, seg, ph[i].p_filesz)) {
+      /* A failed copy into freshly mapped JIT memory (EFAULT) is retried
+       * through a temporary buffer. */
+      int saved = errno, ferr = ferror(f);
+      clearerr(f);
+      void *tmp = ph[i].p_filesz ? malloc((size_t)ph[i].p_filesz) : NULL;
+      if (!tmp || !read_at(f, ph[i].p_offset, tmp, ph[i].p_filesz)) {
+        free(tmp);
+        errno = saved;
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[DYN] segment copy failed i=%u seg=%p off=%#llx filesz=%#llx memsz=%#llx lo=%#llx size=%#llx errno=%d ferr=%d tmp=%p\n",
+                  i, (void *)seg, (unsigned long long)ph[i].p_offset,
+                  (unsigned long long)ph[i].p_filesz, (unsigned long long)ph[i].p_memsz,
+                  (unsigned long long)so.lo, (unsigned long long)so.size, saved, ferr, tmp);
+        goto done;
+      }
+      memcpy(seg, tmp, (size_t)ph[i].p_filesz);
+      free(tmp);
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[DYN] segment copy recovered via tmp i=%u seg=%p filesz=%#llx\n",
+                i, (void *)seg, (unsigned long long)ph[i].p_filesz);
+    }
     memset(seg + ph[i].p_filesz, 0, ph[i].p_memsz - ph[i].p_filesz);
     unsigned prot = ((ph[i].p_flags & PF_R) ? PROT_READ : 0) |
                     ((ph[i].p_flags & PF_W) ? PROT_WRITE : 0) |
@@ -377,9 +681,42 @@ int elf_dyn_load(const char *path) {
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid dynamic table\n");
     goto done;
   }
+  so.ghash = d.gnu_hash ? image_ptr(&so, d.gnu_hash, sizeof(uint32_t)) : NULL;
   if (load_symbols(&so, &d, f, &eh, fsz, ph)) {
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid symbol tables\n");
     goto done;
+  }
+  {
+    /* Keep DT_NEEDED so the libc stub can recurse into dependencies. */
+    const Elf64_Dyn *dynv = NULL;
+    for (unsigned i = 0; i < eh.e_phnum && !dynv; i++)
+      if (ph[i].p_type == PT_DYNAMIC && ph[i].p_memsz)
+        dynv = image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz);
+    if (dynv) {
+      uint64_t init = 0, ia = 0, iasz = 0;
+      for (uint64_t i = 0; dynv[i].d_tag; i++) {
+        if (dynv[i].d_tag == DT_NEEDED)
+          so.nneeded++;
+        else if (dynv[i].d_tag == DT_INIT)
+          init = dynv[i].d_un.d_val;
+        else if (dynv[i].d_tag == DT_INIT_ARRAY)
+          ia = dynv[i].d_un.d_val;
+        else if (dynv[i].d_tag == DT_INIT_ARRAYSZ)
+          iasz = dynv[i].d_un.d_val;
+      }
+      /* Store runtime addresses: vaddrs are relative to the load bias. */
+      so.init = init ? (uintptr_t)so.base - so.lo + init : 0;
+      so.init_array = ia ? (uintptr_t)so.base - so.lo + ia : 0;
+      so.init_count = iasz / sizeof(uint64_t);
+      if (so.nneeded) {
+        so.needed = calloc((size_t)so.nneeded, sizeof(*so.needed));
+        int k = 0;
+        for (uint64_t i = 0; so.needed && dynv[i].d_tag; i++)
+          if (dynv[i].d_tag == DT_NEEDED)
+            so.needed[k++] = so.str + dynv[i].d_un.d_val;
+        if (!so.needed) { so.nneeded = 0; goto done; }
+      }
+    }
   }
   if (d.relaent != sizeof(Elf64_Rela) ||
       (d.pltrelsz && d.pltrel != DT_RELA)) {
@@ -401,18 +738,22 @@ int elf_dyn_load(const char *path) {
   }
   so.name = strdup(path);
   if (!so.name) goto done;
+  so.phdr = malloc((size_t)eh.e_phnum * sizeof(Elf64_Phdr));
+  if (!so.phdr) goto done;
+  memcpy(so.phdr, ph, (size_t)eh.e_phnum * sizeof(Elf64_Phdr));
+  so.phnum = eh.e_phnum;
   failure_stage = "executable page protection";
   /* Validate executable protection before registering trampolines. */
-  /* Darwin does not allow per-page mprotect changes on MAP_JIT mappings.
-   * Keep the trusted shim in its JIT mapping; writes still obey thread W^X. */
-#if defined(__arm64__) || defined(__aarch64__)
-  (void)pages;
-#else
   for (size_t p = 0; p < pages;) {
     size_t end = p + 1;
     while (end < pages && page_prot[end] == page_prot[p]) end++;
     int prot = page_prot[p];
+#if defined(__x86_64__)
     if (prot & PROT_EXEC) prot |= PROT_WRITE;
+#else
+    /* Temporary window for syscall patching: RW, never W+X. */
+    if (prot & PROT_EXEC) prot = PROT_READ | PROT_WRITE;
+#endif
     if (mprotect(so.base + p * page, (end - p) * page, prot)) {
       if (getenv("ELFONMAC_DEBUG"))
         fprintf(stderr, "[DYN] mprotect failed page=%zu prot=%#x errno=%d\n",
@@ -421,7 +762,6 @@ int elf_dyn_load(const char *path) {
     }
     p = end;
   }
-#endif
 #if defined(__x86_64__)
   /* Per-image ISA lists: the shim has its own %fs: sites. */
   arch_reset_isa_lists();
@@ -433,10 +773,9 @@ int elf_dyn_load(const char *path) {
                         ph[i].p_vaddr, ph[i].p_memsz);
     }
 #if defined(__arm64__) || defined(__aarch64__)
-  if (jit_write_enabled) pthread_jit_write_protect_np(1);
+  if (jit_write_enabled) eom_jit_protect(prev_wp);
 #endif
-  /* Drop temporary write permission from executable pages when possible. */
-#if !defined(__arm64__) && !defined(__aarch64__)
+  /* Drop temporary write permission from executable pages. */
   for (size_t p = 0; p < pages;) {
     size_t end = p + 1;
     while (end < pages && page_prot[end] == page_prot[p]) end++;
@@ -447,22 +786,116 @@ int elf_dyn_load(const char *path) {
     }
     p = end;
   }
-#endif
   sos[nso++] = so;
   rc = 0;
 done:
+  if (rc) pending_purge((uintptr_t)so.base, (uintptr_t)so.base + so.size);
+  if (rc && so.tls_id && elf_tls_module_remove) elf_tls_module_remove(so.tls_id);
 #if defined(__arm64__) || defined(__aarch64__)
-  if (jit_write_enabled) pthread_jit_write_protect_np(1);
+  if (jit_write_enabled) eom_jit_protect(prev_wp);
 #endif
   if (rc) {
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[DYN] load failed during %s\n", failure_stage);
     if (so.base) munmap(so.base, so.size);
     free(so.name);
+    free(so.phdr);
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] rejected shim: %s\n", path);
   }
   free(page_prot);
   free(ph);
   fclose(f);
   return rc;
+}
+
+/* DT_NEEDED list of an already loaded object (pathname as given to
+ * elf_dyn_load). Used by the libc stub to load dependencies transitively. */
+int elf_dyn_needed_count(const char *path) {
+  for (int i = 0; i < nso && path; i++)
+    if (!strcmp(sos[i].name, path))
+      return sos[i].nneeded;
+  return 0;
+}
+const char *elf_dyn_needed_name(const char *path, int index) {
+  for (int i = 0; i < nso && path; i++)
+    if (!strcmp(sos[i].name, path))
+      return index >= 0 && index < sos[i].nneeded ? sos[i].needed[index] : 0;
+  return 0;
+}
+
+/* Object list for dl_iterate_phdr (main image is not in this table). */
+int elf_dyn_object_count(void) { return nso; }
+int elf_dyn_object(int idx, uintptr_t *addr, const char **name, const void **phdr,
+                   unsigned *phnum) {
+  if (idx < 0 || idx >= nso)
+    return -1;
+  so_t *so = &sos[idx];
+  if (addr) *addr = (uintptr_t)so->base - so->lo;
+  if (name) *name = so->name;
+  if (phdr) *phdr = so->phdr;
+  if (phnum) *phnum = so->phnum;
+  return 0;
+}
+
+/* Mapping span of a loaded object, for the crash handler's module table. */
+int elf_dyn_object_span(int idx, uintptr_t *base, size_t *size, const char **name) {
+  if (idx < 0 || idx >= nso)
+    return -1;
+  so_t *so = &sos[idx];
+  if (base) *base = (uintptr_t)so->base;
+  if (size) *size = so->size;
+  if (name) *name = so->name;
+  return 0;
+}
+
+/* Constructor metadata of a loaded object (dependencies are initialized by
+ * the libc stub, which owns the process entry). */
+int elf_dyn_object_init(int idx, uint64_t *init, uint64_t *array, uint64_t *count) {
+  if (idx < 0 || idx >= nso)
+    return -1;
+  if (init) *init = sos[idx].init;
+  if (array) *array = sos[idx].init_array;
+  if (count) *count = sos[idx].init_count;
+  return 0;
+}
+
+/* Object lookup for dlsym handles. */
+int elf_dyn_find_object(const char *name) {
+  if (!name)
+    return -1;
+  const char *base = strrchr(name, '/');
+  base = base ? base + 1 : name;
+  for (int i = 0; i < nso; i++) {
+    if (!strcmp(sos[i].name, name))
+      return i;
+    const char *nb = strrchr(sos[i].name, '/');
+    nb = nb ? nb + 1 : sos[i].name;
+    if (!strcmp(nb, base))
+      return i;
+    /* libSDL3.so.0 matches the stored libSDL3.so.0.4.20 */
+    size_t bl = strlen(base);
+    if (!strncmp(nb, base, bl) && (nb[bl] == 0 || nb[bl] == '.'))
+      return i;
+  }
+  return -1;
+}
+uint64_t elf_dyn_resolve_in(int idx, const char *name) {
+  if (idx < 0 || idx >= nso || !name)
+    return 0;
+  so_t *so = &sos[idx];
+  if (so->ghash) {
+    Elf64_Sym *s = gnu_lookup(name, dyn_gnu_hash(name), so);
+    return s ? symbol_value(so, s) : 0;
+  }
+  for (size_t k = 0; k < so->nsym; k++) {
+    Elf64_Sym *s = &so->sym[k];
+    unsigned bind = ELF64_ST_BIND(s->st_info);
+    unsigned vis = ELF64_ST_VISIBILITY(s->st_other);
+    if ((bind != STB_GLOBAL && bind != STB_WEAK) ||
+        (vis != STV_DEFAULT && vis != STV_PROTECTED))
+      continue;
+    if (!strcmp(so->str + s->st_name, name))
+      return symbol_value(so, s);
+  }
+  return 0;
 }

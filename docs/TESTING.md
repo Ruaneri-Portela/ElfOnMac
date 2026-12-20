@@ -123,6 +123,27 @@ HVF also needs a signed binary with the hypervisor entitlement; see the
 [HVF engine README](../src/lib/engine/hvf/arm64/README.md) for the measured
 hardware results and limits.
 
+### Alpine desktop and VA-API
+
+Run from an XQuartz session with host FFmpeg installed. The desktop sweep
+reads the installed graphical `.desktop` entries, records each app's log
+and checks for a new viewable X11 window. It also requires ffplay and mpv to
+exit successfully after playing a generated clip. A Parole window counts
+only as a startup check.
+
+```sh
+sh scripts/build-gl-shim.sh assets/eom-alpine build/gl-shim
+python3 tests/alpine_gui_smoke.py build/ElfOnMac assets/eom-alpine \
+  build/gl-shim build/alpine-gui-results
+sh scripts/build-vaapi-shim.sh assets/eom-alpine build/vaapi-shim
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim
+```
+
+Select desktop entries by repeating `--app ID`, or add `--pulseaudio` to
+use a configured PulseAudio server. The VA-API test requires hardware
+VideoToolbox and compares the NV12 frames decoded by the shim against the
+same bitstream decoded in software.
+
 ### Intel guests
 
 ```sh

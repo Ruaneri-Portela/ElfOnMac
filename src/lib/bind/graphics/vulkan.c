@@ -165,7 +165,22 @@ enum {
   EOM_VK_HANDLE_SWAPCHAIN = 5,
   EOM_VK_HANDLE_LOGICAL_DEVICE = 6,
   EOM_VK_HANDLE_SEMAPHORE = 7,
-  EOM_VK_HANDLE_IMAGE = 8
+  EOM_VK_HANDLE_IMAGE = 8,
+  EOM_VK_HANDLE_COMMAND_POOL = 9,
+  EOM_VK_HANDLE_COMMAND_BUFFER = 10,
+  EOM_VK_HANDLE_DESCRIPTOR_SET_LAYOUT = 11,
+  EOM_VK_HANDLE_DESCRIPTOR_POOL = 12,
+  EOM_VK_HANDLE_DESCRIPTOR_SET = 13,
+  EOM_VK_HANDLE_DEVICE_MEMORY = 14,
+  EOM_VK_HANDLE_BUFFER = 15,
+  EOM_VK_HANDLE_RENDER_PASS = 16,
+  EOM_VK_HANDLE_FRAMEBUFFER = 17,
+  EOM_VK_HANDLE_PIPELINE_LAYOUT = 18,
+  EOM_VK_HANDLE_PIPELINE = 19,
+  EOM_VK_HANDLE_FENCE = 20,
+  EOM_VK_HANDLE_IMAGE_VIEW = 21,
+  EOM_VK_HANDLE_SHADER_MODULE = 22,
+  EOM_VK_HANDLE_SAMPLER = 23
 };
 
 typedef struct {
@@ -1441,6 +1456,9 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     VkBool32 supported = 0;
     result =
         get_support((VkPhysicalDevice)physical, (uint32_t)a[1], (VkSurfaceKHR)surface, &supported);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[VULKAN] surface support family=%u supported=%u result=%d\n",
+              (unsigned)a[1], (unsigned)supported, (int)result);
     memcpy((void *)(uintptr_t)a[3], &supported, sizeof(supported));
     break;
   }
@@ -1704,6 +1722,67 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       break;
     }
     guest_info.surface = (VkSurfaceKHR)native_surface;
+    if (getenv("ELFONMAC_DEBUG")) {
+      fprintf(stderr,
+              "[VK-SWAP] want minImages=%u format=%u colorspace=%u extent=%ux%u layers=%u "
+              "usage=%#x sharing=%u preTransform=%#x compositeAlpha=%#x presentMode=%u "
+              "clipped=%u\n",
+              guest_info.minImageCount, guest_info.imageFormat, guest_info.imageColorSpace,
+              guest_info.imageExtent.width, guest_info.imageExtent.height,
+              guest_info.imageArrayLayers, guest_info.imageUsage, guest_info.imageSharingMode,
+              guest_info.preTransform, guest_info.compositeAlpha, guest_info.presentMode,
+              guest_info.clipped);
+      uintptr_t phys = 0;
+      for (size_t h = 0; h < EOM_VK_HANDLE_CAPACITY; h++)
+        if (handles[h].token && handles[h].type == EOM_VK_HANDLE_PHYSICAL_DEVICE &&
+            handles[h].parent == instance_token) {
+          phys = handle_lookup(handles[h].token, EOM_VK_HANDLE_PHYSICAL_DEVICE);
+          break;
+        }
+      if (phys) {
+        uint32_t caps[64] = {0};
+        typedef int32_t (*caps_fn)(void *, void *, void *);
+        caps_fn get_caps = (caps_fn)host_get_instance_proc_addr(
+            instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        typedef int32_t (*fmt_fn)(void *, void *, uint32_t *, void *);
+        fmt_fn get_fmts = (fmt_fn)host_get_instance_proc_addr(
+            instance, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        fmt_fn get_modes = (fmt_fn)host_get_instance_proc_addr(
+            instance, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if (get_caps)
+          get_caps((void *)phys, (void *)native_surface, caps);
+        uint32_t nfmt = 0;
+        if (get_fmts)
+          get_fmts((void *)phys, (void *)native_surface, &nfmt, NULL);
+        uint32_t fmts[8][2] = {{0}};
+        if (nfmt > 8)
+          nfmt = 8;
+        if (get_fmts && nfmt)
+          get_fmts((void *)phys, (void *)native_surface, &nfmt, fmts);
+        uint32_t nmodes = 0;
+        if (get_modes)
+          get_modes((void *)phys, (void *)native_surface, &nmodes, NULL);
+        uint32_t modes[8] = {0};
+        if (nmodes > 8)
+          nmodes = 8;
+        if (get_modes && nmodes)
+          get_modes((void *)phys, (void *)native_surface, &nmodes, modes);
+        /* VkSurfaceCapabilitiesKHR order: minImageCount, maxImageCount,
+         * currentExtent, minImageExtent, maxImageExtent, maxImageArrayLayers,
+         * supportedTransforms, currentTransform, supportedCompositeAlpha,
+         * supportedUsageFlags. */
+        fprintf(stderr,
+                "[VK-SWAP] caps min=%u max=%u current=%ux%u minExt=%ux%u maxExt=%ux%u "
+                "layers=%u transform=%u alpha=%#x usage=%#x formats=%u first=(%u,%u) modes=%u "
+                "first=%u\n",
+                caps[0], caps[1], caps[2], caps[3], caps[4], caps[5], caps[6], caps[7], caps[8],
+                caps[10], caps[11], caps[12], nfmt, fmts[0][0], fmts[0][1], nmodes, modes[0]);
+        fprintf(stderr, "[VK-SWAP] modes:");
+        for (uint32_t q = 0; q < nmodes; q++)
+          fprintf(stderr, " %u", modes[q]);
+        fprintf(stderr, " transforms=%#x\n", caps[9]);
+      }
+    }
     VkSwapchainKHR native_swapchain = 0;
     result = create_swapchain((VkDevice)native_device, &guest_info, NULL, &native_swapchain);
     if (result == VK_SUCCESS) {
@@ -2001,6 +2080,1552 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
                      (uint64_t)native_semaphore, 0, &image_index);
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
       memcpy((void *)(uintptr_t)a[5], &image_index, sizeof(image_index));
+    break;
+  }
+  case EOM_VK_CMD_COPY_BUFFER_TO_IMAGE: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_buffer = handle_lookup(a[1], EOM_VK_HANDLE_BUFFER);
+    uintptr_t native_image = handle_lookup(a[2], EOM_VK_HANDLE_IMAGE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*copy_fn)(void *, void *, void *, uint32_t, uint32_t, const void *);
+    copy_fn copy =
+        get_device_proc ? (copy_fn)get_device_proc((VkDevice)native_device,
+                                                   "vkCmdCopyBufferToImage") : NULL;
+    if (!copy) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    copy((void *)native_cb, (void *)native_buffer, (void *)native_image, (uint32_t)a[3],
+         (uint32_t)a[4], (const void *)(uintptr_t)a[5]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_UPDATE_DESCRIPTOR_SETS: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE),
+                                       EOM_VK_HANDLE_INSTANCE);
+    uint32_t write_count = (uint32_t)a[1];
+    const uint64_t *writes = (const uint64_t *)(uintptr_t)a[2];
+    uint32_t copy_count = (uint32_t)a[3];
+    const uint64_t *copies = (const uint64_t *)(uintptr_t)a[4];
+    if (!native_device || !instance || write_count > 8 || copy_count > 8 ||
+        (write_count && (!writes ||
+                          !eom_opencl_guest_range((uintptr_t)writes, (uint64_t)write_count * 64, 0))) ||
+        (copy_count && (!copies ||
+                         !eom_opencl_guest_range((uintptr_t)copies, (uint64_t)copy_count * 56, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint64_t local_writes[8][8];
+    uint64_t local_copies[8][7];
+    uint64_t img_pool[64][3];
+    uint64_t buf_pool[64][3];
+    unsigned img_used = 0, buf_used = 0;
+    int bad = 0;
+    for (uint32_t k = 0; k < write_count && !bad; k++) {
+      memcpy(local_writes[k], writes + (size_t)k * 8, 64);
+      local_writes[k][2] = (uint64_t)handle_lookup(local_writes[k][2], EOM_VK_HANDLE_DESCRIPTOR_SET);
+      uint32_t count = (uint32_t)(local_writes[k][4] & 0xffffffffu);
+      uint32_t type = (uint32_t)(local_writes[k][4] >> 32);
+      if (count > 32) {
+        bad = 1;
+        break;
+      }
+      const uint64_t *imgs = (const uint64_t *)(uintptr_t)local_writes[k][5];
+      const uint64_t *bufs = (const uint64_t *)(uintptr_t)local_writes[k][6];
+      if (count && imgs && (type <= 3 || type == 10)) {
+        if (img_used + count > 64 ||
+            !eom_opencl_guest_range((uintptr_t)imgs, (uint64_t)count * 24, 0)) {
+          bad = 1;
+          break;
+        }
+        for (uint32_t j = 0; j < count; j++) {
+          const uint64_t *src = imgs + (size_t)j * 3;
+          uint64_t *dst = img_pool[img_used++];
+          memcpy(dst, src, 24);
+          if (type == 0 || type == 1)
+            dst[0] = (uint64_t)handle_lookup(src[0], EOM_VK_HANDLE_SAMPLER);
+          dst[1] = (uint64_t)handle_lookup(src[1], EOM_VK_HANDLE_IMAGE_VIEW);
+        }
+        local_writes[k][5] = (uint64_t)(uintptr_t)img_pool[img_used - count];
+      } else if (count && bufs && type >= 6 && type <= 9) {
+        if (buf_used + count > 64 ||
+            !eom_opencl_guest_range((uintptr_t)bufs, (uint64_t)count * 24, 0)) {
+          bad = 1;
+          break;
+        }
+        for (uint32_t j = 0; j < count; j++) {
+          const uint64_t *src = bufs + (size_t)j * 3;
+          uint64_t *dst = buf_pool[buf_used++];
+          memcpy(dst, src, 24);
+          dst[0] = (uint64_t)handle_lookup(src[0], EOM_VK_HANDLE_BUFFER);
+        }
+        local_writes[k][6] = (uint64_t)(uintptr_t)buf_pool[buf_used - count];
+      }
+    }
+    for (uint32_t k = 0; k < copy_count && !bad; k++) {
+      memcpy(local_copies[k], copies + (size_t)k * 7, 56);
+      local_copies[k][2] = (uint64_t)handle_lookup(local_copies[k][2], EOM_VK_HANDLE_DESCRIPTOR_SET);
+      local_copies[k][4] = (uint64_t)handle_lookup(local_copies[k][4], EOM_VK_HANDLE_DESCRIPTOR_SET);
+    }
+    if (bad) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*update_fn)(void *, uint32_t, const void *, uint32_t, const void *);
+    update_fn update = get_device_proc ? (update_fn)get_device_proc((VkDevice)native_device,
+                                                                    "vkUpdateDescriptorSets")
+                                       : NULL;
+    if (!update) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    update((void *)native_device, write_count, local_writes, copy_count, local_copies);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_GET_MEMORY_PROPERTIES: {
+    uintptr_t native_physical = handle_lookup(a[0], EOM_VK_HANDLE_PHYSICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_PHYSICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[1];
+    if (!native_physical || !instance || !out ||
+        !eom_opencl_guest_range((uintptr_t)out, 776, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    /* The guest picks a memory type index from this list and passes it back
+     * to vkAllocateMemory, so it must be the real device's list. */
+    typedef void (*get_mp_fn)(VkPhysicalDevice, void *);
+    get_mp_fn get_mp = (get_mp_fn)host_get_instance_proc_addr(
+        instance, "vkGetPhysicalDeviceMemoryProperties");
+    if (!get_mp) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    unsigned char props[776];
+    get_mp((VkPhysicalDevice)native_physical, props);
+    memcpy(out, props, 776);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_WAIT_FOR_FENCES: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE),
+                                       EOM_VK_HANDLE_INSTANCE);
+    uint32_t count = (uint32_t)a[1];
+    const uint64_t *fences = (const uint64_t *)(uintptr_t)a[2];
+    if (!native_device || !instance || !count || count > 16 ||
+        !fences || !eom_opencl_guest_range((uintptr_t)fences, (uint64_t)count * 8, 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t native[16];
+    for (uint32_t k = 0; k < count; k++)
+      native[k] = handle_lookup(fences[k], EOM_VK_HANDLE_FENCE);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*wait_fn)(void *, uint32_t, const void *, uint32_t, uint64_t);
+    wait_fn wait = get_device_proc ? (wait_fn)get_device_proc((VkDevice)native_device,
+                                                              "vkWaitForFences")
+                                   : NULL;
+    result = wait ? (int32_t)wait((void *)native_device, count, native, (uint32_t)a[3], a[4])
+                  : VK_ERROR_EXTENSION_NOT_PRESENT;
+    break;
+  }
+  case EOM_VK_RESET_FENCES: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE),
+                                       EOM_VK_HANDLE_INSTANCE);
+    uint32_t count = (uint32_t)a[1];
+    const uint64_t *fences = (const uint64_t *)(uintptr_t)a[2];
+    if (!native_device || !instance || !count || count > 16 ||
+        !fences || !eom_opencl_guest_range((uintptr_t)fences, (uint64_t)count * 8, 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t native[16];
+    for (uint32_t k = 0; k < count; k++)
+      native[k] = handle_lookup(fences[k], EOM_VK_HANDLE_FENCE);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*reset_fn)(void *, uint32_t, const void *);
+    reset_fn reset = get_device_proc ? (reset_fn)get_device_proc((VkDevice)native_device,
+                                                                 "vkResetFences")
+                                     : NULL;
+    result = reset ? (int32_t)reset((void *)native_device, count, native)
+                   : VK_ERROR_EXTENSION_NOT_PRESENT;
+    break;
+  }
+  case EOM_VK_RESET_DESCRIPTOR_POOL: {
+    uintptr_t native_pool = handle_lookup(a[1], EOM_VK_HANDLE_DESCRIPTOR_POOL);
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE),
+                                       EOM_VK_HANDLE_INSTANCE);
+    if (!native_pool || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*reset_dp_fn)(void *, void *, uint32_t);
+    reset_dp_fn reset = get_device_proc ? (reset_dp_fn)get_device_proc((VkDevice)native_device,
+                                                                       "vkResetDescriptorPool")
+                                       : NULL;
+    result = reset ? (int32_t)reset((void *)native_device, (void *)native_pool, (uint32_t)a[2])
+                   : VK_ERROR_EXTENSION_NOT_PRESENT;
+    break;
+  }
+  case EOM_VK_RESET_COMMAND_POOL: {
+    uintptr_t native_pool = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(handle_parent(a[0], EOM_VK_HANDLE_COMMAND_POOL),
+                                            EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t device_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t instance = handle_lookup(handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE),
+                                       EOM_VK_HANDLE_INSTANCE);
+    if (!native_pool || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*reset_pool_fn)(void *, void *, uint32_t);
+    reset_pool_fn reset = get_device_proc
+                              ? (reset_pool_fn)get_device_proc((VkDevice)native_device,
+                                                              "vkResetCommandPool")
+                              : NULL;
+    result = reset ? (int32_t)reset((void *)native_device, (void *)native_pool, (uint32_t)a[1])
+                   : VK_ERROR_EXTENSION_NOT_PRESENT;
+    break;
+  }
+  case EOM_VK_RESET_COMMAND_BUFFER: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*reset_fn)(void *, uint32_t);
+    reset_fn reset = get_device_proc ? (reset_fn)get_device_proc((VkDevice)native_device,
+                                                                 "vkResetCommandBuffer")
+                                     : NULL;
+    result = reset ? (int32_t)reset((void *)native_cb, (uint32_t)a[1])
+                   : VK_ERROR_EXTENSION_NOT_PRESENT;
+    break;
+  }
+  case EOM_VK_QUEUE_SUBMIT: {
+    uintptr_t native_queue = handle_lookup(a[0], EOM_VK_HANDLE_QUEUE);
+    uintptr_t device_token = handle_parent(a[0], EOM_VK_HANDLE_QUEUE);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint32_t count = (uint32_t)a[1];
+    const uint64_t *submits = (const uint64_t *)(uintptr_t)a[2];
+    uintptr_t native_fence = handle_lookup(a[3], EOM_VK_HANDLE_FENCE);
+    if (!native_queue || !native_device || !instance || count > 4 ||
+        (count && (!submits || !eom_opencl_guest_range((uintptr_t)submits, (uint64_t)count * 72, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint64_t local[4][9];
+    uintptr_t sem_pool[4][16];
+    uintptr_t cb_pool[4][8];
+    int bad = 0;
+    for (uint32_t k = 0; k < count && !bad; k++) {
+      const uint64_t *si = submits + (size_t)k * 9;
+      memcpy(local[k], si, 72);
+      uint32_t waits = (uint32_t)(local[k][2] & 0xffffffffu);
+      const uint64_t *wsems = (const uint64_t *)(uintptr_t)local[k][3];
+      uint32_t cbs = (uint32_t)(local[k][5] & 0xffffffffu);
+      const uint64_t *cbufs = (const uint64_t *)(uintptr_t)local[k][6];
+      uint32_t sigs = (uint32_t)(local[k][7] & 0xffffffffu);
+      const uint64_t *ssems = (const uint64_t *)(uintptr_t)local[k][8];
+      if (waits > 16 || cbs > 8 || sigs > 16 ||
+          (waits && (!wsems || !eom_opencl_guest_range((uintptr_t)wsems, (uint64_t)waits * 8, 0))) ||
+          (cbs && (!cbufs || !eom_opencl_guest_range((uintptr_t)cbufs, (uint64_t)cbs * 8, 0))) ||
+          (sigs && (!ssems || !eom_opencl_guest_range((uintptr_t)ssems, (uint64_t)sigs * 8, 0)))) {
+        bad = 1;
+        break;
+      }
+      for (uint32_t j = 0; j < waits; j++)
+        sem_pool[k][j] = (uintptr_t)handle_lookup(wsems[j], EOM_VK_HANDLE_SEMAPHORE);
+      for (uint32_t j = 0; j < cbs; j++)
+        cb_pool[k][j] = (uintptr_t)handle_lookup(cbufs[j], EOM_VK_HANDLE_COMMAND_BUFFER);
+      for (uint32_t j = 0; j < sigs; j++)
+        sem_pool[k][16 - 1 - j] = (uintptr_t)handle_lookup(ssems[j], EOM_VK_HANDLE_SEMAPHORE);
+      local[k][3] = (uint64_t)(uintptr_t)sem_pool[k];
+      local[k][6] = (uint64_t)(uintptr_t)cb_pool[k];
+      local[k][8] = (uint64_t)(uintptr_t)(sem_pool[k] + 15);
+    }
+    if (bad) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*submit_fn)(void *, uint32_t, const void *, void *);
+    submit_fn submit = get_device_proc ? (submit_fn)get_device_proc((VkDevice)native_device,
+                                                                    "vkQueueSubmit") : NULL;
+    if (!submit) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    result = (int32_t)submit((void *)native_queue, count, local, (void *)native_fence);
+    break;
+  }
+  case EOM_VK_MAP_MEMORY:
+  case EOM_VK_UNMAP_MEMORY: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_memory = handle_lookup(a[1], EOM_VK_HANDLE_DEVICE_MEMORY);
+    if (!native_device || !instance || !native_memory) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    int map = request.operation == EOM_VK_MAP_MEMORY;
+    if (map) {
+      uint64_t *out = (uint64_t *)(uintptr_t)a[5];
+      if (!out || !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      typedef int32_t (*map_fn)(void *, void *, uint64_t, uint64_t, uint32_t, void **);
+      map_fn fn = get_device_proc ? (map_fn)get_device_proc((VkDevice)native_device,
+                                                            "vkMapMemory") : NULL;
+      if (!fn) {
+        result = VK_ERROR_EXTENSION_NOT_PRESENT;
+        break;
+      }
+      void *ptr = NULL;
+      result = (int32_t)fn((void *)native_device, (void *)native_memory, a[2], a[3], (uint32_t)a[4],
+                           &ptr);
+      if (result == VK_SUCCESS)
+        *out = (uint64_t)(uintptr_t)ptr;
+    } else {
+      typedef void (*unmap_fn)(void *, void *);
+      unmap_fn fn = get_device_proc ? (unmap_fn)get_device_proc((VkDevice)native_device,
+                                                               "vkUnmapMemory") : NULL;
+      if (!fn) {
+        result = VK_ERROR_EXTENSION_NOT_PRESENT;
+        break;
+      }
+      fn((void *)native_device, (void *)native_memory);
+      result = VK_SUCCESS;
+    }
+    break;
+  }
+  case EOM_VK_GET_FENCE_STATUS: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_fence = handle_lookup(a[1], EOM_VK_HANDLE_FENCE);
+    if (!native_device || !instance || !native_fence) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*status_fn)(void *, void *);
+    status_fn status = get_device_proc
+                           ? (status_fn)get_device_proc((VkDevice)native_device,
+                                                        "vkGetFenceStatus")
+                           : NULL;
+    result = status ? (int32_t)status((void *)native_device, (void *)native_fence)
+                    : VK_ERROR_EXTENSION_NOT_PRESENT;
+    break;
+  }
+  case EOM_VK_GET_IMAGE_MEMORY_REQUIREMENTS:
+  case EOM_VK_GET_BUFFER_MEMORY_REQUIREMENTS: {
+    int is_image = request.operation == EOM_VK_GET_IMAGE_MEMORY_REQUIREMENTS;
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_object = is_image ? handle_lookup(a[1], EOM_VK_HANDLE_IMAGE)
+                                       : handle_lookup(a[1], EOM_VK_HANDLE_BUFFER);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[2];
+    if (!native_device || !instance || !native_object || !out ||
+        !eom_opencl_guest_range((uintptr_t)out, 24, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*req_fn)(void *, void *, void *);
+    req_fn req = get_device_proc
+                     ? (req_fn)get_device_proc((VkDevice)native_device,
+                                               is_image ? "vkGetImageMemoryRequirements"
+                                                        : "vkGetBufferMemoryRequirements")
+                     : NULL;
+    if (!req) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    struct { uint64_t size, alignment; uint32_t memory_type_bits, pad; } mr = {0, 0, 0, 0};
+    req((void *)native_device, (void *)native_object, &mr);
+    memcpy(out, &mr, 24);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_FREE_COMMAND_BUFFERS: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_pool = handle_lookup(a[1], EOM_VK_HANDLE_COMMAND_POOL);
+    uint32_t count = (uint32_t)a[2];
+    const uint64_t *cbs = (const uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !native_pool || count > 64 ||
+        (count && (!cbs || !eom_opencl_guest_range((uintptr_t)cbs, (uint64_t)count * 8, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t native_cbs[64];
+    for (uint32_t k = 0; k < count; k++)
+      native_cbs[k] = handle_lookup(cbs[k], EOM_VK_HANDLE_COMMAND_BUFFER);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*free_cbs_fn)(void *, void *, uint32_t, const void *);
+    free_cbs_fn free_cbs =
+        get_device_proc ? (free_cbs_fn)get_device_proc((VkDevice)native_device,
+                                                       "vkFreeCommandBuffers") : NULL;
+    if (!free_cbs) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    free_cbs((void *)native_device, (void *)native_pool, count, native_cbs);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_DESTROY_OBJECT: {
+    static const struct { unsigned type; const char *name; } kinds[] = {
+        {EOM_VK_HANDLE_DESCRIPTOR_POOL, "vkDestroyDescriptorPool"},
+        {EOM_VK_HANDLE_SAMPLER, "vkDestroySampler"},
+        {EOM_VK_HANDLE_IMAGE_VIEW, "vkDestroyImageView"},
+        {EOM_VK_HANDLE_SHADER_MODULE, "vkDestroyShaderModule"},
+        {EOM_VK_HANDLE_RENDER_PASS, "vkDestroyRenderPass"},
+        {EOM_VK_HANDLE_PIPELINE, "vkDestroyPipeline"},
+        {EOM_VK_HANDLE_DESCRIPTOR_SET_LAYOUT, "vkDestroyDescriptorSetLayout"},
+        {EOM_VK_HANDLE_FENCE, "vkDestroyFence"},
+        {EOM_VK_HANDLE_FRAMEBUFFER, "vkDestroyFramebuffer"},
+        {EOM_VK_HANDLE_IMAGE, "vkDestroyImage"},
+        {EOM_VK_HANDLE_PIPELINE_LAYOUT, "vkDestroyPipelineLayout"},
+        {EOM_VK_HANDLE_DEVICE_MEMORY, "vkFreeMemory"},
+    };
+    unsigned kind = (unsigned)a[3];
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_obj = kind < 12 ? handle_lookup(a[1], kinds[kind].type) : 0;
+    if (!native_device || !instance || !native_obj) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*destroy_obj_fn)(void *, void *, const void *);
+    destroy_obj_fn destroy =
+        get_device_proc ? (destroy_obj_fn)get_device_proc((VkDevice)native_device,
+                                                          kinds[kind].name) : NULL;
+    if (!destroy) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    destroy((void *)native_device, (void *)native_obj, (const void *)(uintptr_t)a[2]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_DESTROY_COMMAND_POOL: {
+    uintptr_t native_pool = handle_lookup(a[1], EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t device_token = handle_parent(a[1], EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_pool || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*destroy_pool_fn)(void *, void *, const void *);
+    destroy_pool_fn destroy =
+        get_device_proc ? (destroy_pool_fn)get_device_proc((VkDevice)native_device,
+                                                           "vkDestroyCommandPool") : NULL;
+    if (!destroy) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    destroy((void *)native_device, (void *)native_pool, (const void *)(uintptr_t)a[2]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_DESTROY_BUFFER: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_buffer = handle_lookup(a[1], EOM_VK_HANDLE_BUFFER);
+    if (!native_device || !instance || !native_buffer) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*destroy_buffer_fn)(void *, void *, const void *);
+    destroy_buffer_fn destroy =
+        get_device_proc ? (destroy_buffer_fn)get_device_proc((VkDevice)native_device,
+                                                             "vkDestroyBuffer") : NULL;
+    if (!destroy) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    destroy((void *)native_device, (void *)native_buffer, (const void *)(uintptr_t)a[2]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CREATE_SAMPLER: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !a[1] || !out ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 48, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_sampler_fn)(void *, const void *, const void *, void *);
+    create_sampler_fn create =
+        get_device_proc ? (create_sampler_fn)get_device_proc((VkDevice)native_device,
+                                                             "vkCreateSampler") : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, (const void *)(uintptr_t)a[1],
+                             (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_SAMPLER, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_IMAGE_VIEW: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *info = (uint64_t *)(uintptr_t)a[1];
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !info || !out ||
+        !eom_opencl_guest_range((uintptr_t)info, 80, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    /* VkImageViewCreateInfo: image at offset 24. */
+    uint64_t native_image = (uint64_t)handle_lookup(info[3], EOM_VK_HANDLE_IMAGE);
+    uint64_t saved = info[3];
+    info[3] = native_image;
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_view_fn)(void *, const void *, const void *, void *);
+    create_view_fn create =
+        get_device_proc ? (create_view_fn)get_device_proc((VkDevice)native_device,
+                                                          "vkCreateImageView") : NULL;
+    if (!create) {
+      info[3] = saved;
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, info, (const void *)(uintptr_t)a[2], &native);
+    info[3] = saved;
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_IMAGE_VIEW, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_IMAGE: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !a[1] || !out ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 80, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_img_fn)(void *, const void *, const void *, void *);
+    create_img_fn create =
+        get_device_proc ? (create_img_fn)get_device_proc((VkDevice)native_device,
+                                                         "vkCreateImage") : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, (const void *)(uintptr_t)a[1],
+                             (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_IMAGE, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_PIPELINE_LAYOUT: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    const uint64_t *info = (const uint64_t *)(uintptr_t)a[1];
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !info || !out ||
+        !eom_opencl_guest_range((uintptr_t)info, 48, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint32_t count = (uint32_t)(info[2] >> 32);
+    const uint64_t *sets = (const uint64_t *)(uintptr_t)info[3];
+    if (count > 16 ||
+        (count && (!sets || !eom_opencl_guest_range((uintptr_t)sets, (uint64_t)count * 8, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint64_t native_sets[16];
+    for (uint32_t k = 0; k < count; k++)
+      native_sets[k] = (uint64_t)handle_lookup(sets[k], EOM_VK_HANDLE_DESCRIPTOR_SET_LAYOUT);
+    struct {
+      uint32_t sType, pad;
+      uint64_t pNext;
+      uint32_t flags, count;
+      const uint64_t *sets;
+      uint32_t pc_count, pad2;
+      const void *pc_ranges;
+    } local = {0, 0, 0, 0, 0, 0, 0, 0};
+    local.sType = (uint32_t)info[0];
+    local.flags = (uint32_t)info[2];
+    local.count = count;
+    local.sets = native_sets;
+    local.pc_count = (uint32_t)info[4];
+    local.pc_ranges = (const void *)(uintptr_t)info[5];
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_pl_fn)(void *, const void *, const void *, void *);
+    create_pl_fn create =
+        get_device_proc ? (create_pl_fn)get_device_proc((VkDevice)native_device,
+                                                        "vkCreatePipelineLayout") : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, &local, (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_PIPELINE_LAYOUT, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_GRAPHICS_PIPELINES: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint32_t count = (uint32_t)a[2];
+    const uint64_t *infos = (const uint64_t *)(uintptr_t)a[3];
+    uint64_t *out = (uint64_t *)(uintptr_t)a[5];
+    if (!native_device || !instance || !count || count > 4 || !infos || !out ||
+        !eom_opencl_guest_range((uintptr_t)infos, (uint64_t)count * 144, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, (uint64_t)count * 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint64_t local[4][18];
+    uint64_t stages[4][6 * 6];
+    int bad = 0;
+    for (uint32_t k = 0; k < count && !bad; k++) {
+      memcpy(local[k], infos + (size_t)k * 18, 144);
+      local[k][13] = (uint64_t)handle_lookup(local[k][13], EOM_VK_HANDLE_PIPELINE_LAYOUT);
+      local[k][14] = (uint64_t)handle_lookup(local[k][14], EOM_VK_HANDLE_RENDER_PASS);
+      local[k][16] = (uint64_t)handle_lookup(local[k][16], EOM_VK_HANDLE_PIPELINE);
+      uint32_t stage_count = (uint32_t)(local[k][2] >> 32);
+      const uint64_t *st = (const uint64_t *)(uintptr_t)local[k][3];
+      if (stage_count > 6 ||
+          (stage_count && (!st || !eom_opencl_guest_range((uintptr_t)st,
+                                                          (uint64_t)stage_count * 48, 0)))) {
+        bad = 1;
+        break;
+      }
+      for (uint32_t j = 0; j < stage_count; j++) {
+        memcpy(stages[k] + (size_t)j * 6, st + (size_t)j * 6, 48);
+        stages[k][(size_t)j * 6 + 3] =
+            (uint64_t)handle_lookup(stages[k][(size_t)j * 6 + 3], EOM_VK_HANDLE_SHADER_MODULE);
+      }
+      local[k][3] = (uint64_t)(uintptr_t)stages[k];
+    }
+    if (bad) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_gp_fn)(void *, void *, uint32_t, const void *, const void *, void *);
+    create_gp_fn create =
+        get_device_proc ? (create_gp_fn)get_device_proc((VkDevice)native_device,
+                                                        "vkCreateGraphicsPipelines") : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    uintptr_t native[4] = {0, 0, 0, 0};
+    result = (int32_t)create((void *)native_device, NULL, count, local,
+                             (const void *)(uintptr_t)a[4], native);
+    if (result == VK_SUCCESS)
+      for (uint32_t k = 0; k < count; k++)
+        out[k] = handle_insert(native[k], EOM_VK_HANDLE_PIPELINE, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_SHADER_MODULE:
+  case EOM_VK_CREATE_RENDER_PASS: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !a[1] || !out ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 24, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    int shader = request.operation == EOM_VK_CREATE_SHADER_MODULE;
+    const char *fname = shader ? "vkCreateShaderModule" : "vkCreateRenderPass";
+    typedef int32_t (*create_fn)(void *, const void *, const void *, void *);
+    create_fn create =
+        get_device_proc ? (create_fn)get_device_proc((VkDevice)native_device, fname) : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, (const void *)(uintptr_t)a[1],
+                            (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native,
+                           shader ? EOM_VK_HANDLE_SHADER_MODULE : EOM_VK_HANDLE_RENDER_PASS,
+                           (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_FRAMEBUFFER: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    const uint64_t *info = (const uint64_t *)(uintptr_t)a[1];
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !info || !out ||
+        !eom_opencl_guest_range((uintptr_t)info, 64, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint32_t attachments = (uint32_t)(info[4] & 0xffffffffu);
+    const uint64_t *views = (const uint64_t *)(uintptr_t)info[5];
+    if (attachments > 16 ||
+        (attachments && (!views ||
+                          !eom_opencl_guest_range((uintptr_t)views, (uint64_t)attachments * 8, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    struct {
+      uint32_t sType, pad;
+      uint64_t pNext;
+      uint32_t flags, pad2;
+      uint64_t render_pass;
+      uint32_t attachment_count, pad3;
+      const uint64_t *attachments;
+      uint32_t width, height, layers, pad4;
+    } local = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t native_views[16];
+    local.sType = (uint32_t)info[0];
+    local.flags = (uint32_t)info[2];
+    local.render_pass = (uint64_t)handle_lookup(info[3], EOM_VK_HANDLE_RENDER_PASS);
+    local.attachment_count = attachments;
+    for (uint32_t k = 0; k < attachments; k++)
+      native_views[k] = (uint64_t)handle_lookup(views[k], EOM_VK_HANDLE_IMAGE_VIEW);
+    local.attachments = native_views;
+    local.width = (uint32_t)(info[6] & 0xffffffffu);
+    local.height = (uint32_t)(info[6] >> 32);
+    local.layers = (uint32_t)(info[7] & 0xffffffffu);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_fb_fn)(void *, const void *, const void *, void *);
+    create_fb_fn create =
+        get_device_proc ? (create_fb_fn)get_device_proc((VkDevice)native_device,
+                                                        "vkCreateFramebuffer") : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, &local, (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_FRAMEBUFFER, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_FENCE: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !a[1] || !out ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 24, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_fence_fn)(void *, const void *, const void *, void *);
+    create_fence_fn create =
+        get_device_proc ? (create_fence_fn)get_device_proc((VkDevice)native_device,
+                                                          "vkCreateFence") : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, (const void *)(uintptr_t)a[1],
+                            (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_FENCE, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CREATE_COMMAND_POOL: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !a[1] || !out ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 24, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_pool_fn)(void *, const void *, const void *, void *);
+    create_pool_fn create_pool =
+        get_device_proc ? (create_pool_fn)get_device_proc((VkDevice)native_device,
+                                                          "vkCreateCommandPool") : NULL;
+    if (!create_pool) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create_pool((void *)native_device, (const void *)(uintptr_t)a[1],
+                                  (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_COMMAND_POOL, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_CMD_SET_VIEWPORT: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*viewport_fn)(void *, uint32_t, uint32_t, const void *);
+    viewport_fn viewport =
+        get_device_proc ? (viewport_fn)get_device_proc((VkDevice)native_device,
+                                                       "vkCmdSetViewport") : NULL;
+    if (!viewport) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    viewport((void *)native_cb, (uint32_t)a[1], (uint32_t)a[2], (const void *)(uintptr_t)a[3]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_SET_SCISSOR: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*scissor_fn)(void *, uint32_t, uint32_t, const void *);
+    scissor_fn scissor =
+        get_device_proc ? (scissor_fn)get_device_proc((VkDevice)native_device,
+                                                      "vkCmdSetScissor") : NULL;
+    if (!scissor) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    scissor((void *)native_cb, (uint32_t)a[1], (uint32_t)a[2], (const void *)(uintptr_t)a[3]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_PUSH_CONSTANTS: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_layout = handle_lookup(a[1], EOM_VK_HANDLE_PIPELINE_LAYOUT);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*push_fn)(void *, void *, uint32_t, uint32_t, uint32_t, const void *);
+    push_fn push = get_device_proc ? (push_fn)get_device_proc((VkDevice)native_device,
+                                                              "vkCmdPushConstants") : NULL;
+    if (!push) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    push((void *)native_cb, (void *)native_layout, (uint32_t)a[2], (uint32_t)a[3], (uint32_t)a[4],
+         (const void *)(uintptr_t)a[5]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_PIPELINE_BARRIER: {
+    /* Ten parameters: the shim stages them in guest memory. */
+    const uint64_t *args = (const uint64_t *)(uintptr_t)a[0];
+    if (!args || !eom_opencl_guest_range((uintptr_t)args, 80, 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t native_cb = handle_lookup(args[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(args[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*barrier_fn)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const void *,
+                               uint32_t, const void *, uint32_t, const void *);
+    barrier_fn barrier =
+        get_device_proc ? (barrier_fn)get_device_proc((VkDevice)native_device,
+                                                      "vkCmdPipelineBarrier") : NULL;
+    if (!barrier) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    /* Copy the handle-bearing barriers with translated object handles. */
+    uint32_t buf_count = (uint32_t)args[6], img_count = (uint32_t)args[8];
+    if (buf_count > 16 || img_count > 16) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    unsigned char buf_barriers[16 * 56];
+    unsigned char img_barriers[16 * 80];
+    const uint64_t *buf_src = (const uint64_t *)(uintptr_t)args[7];
+    const uint64_t *img_src = (const uint64_t *)(uintptr_t)args[9];
+    if (buf_count) {
+      if (!buf_src || !eom_opencl_guest_range((uintptr_t)buf_src, (uint64_t)buf_count * 56, 0)) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      memcpy(buf_barriers, buf_src, (size_t)buf_count * 56);
+      for (uint32_t k = 0; k < buf_count; k++) {
+        uint64_t token = 0;
+        memcpy(&token, buf_barriers + (size_t)k * 56 + 32, 8);
+        uint64_t native = (uint64_t)handle_lookup(token, EOM_VK_HANDLE_BUFFER);
+        memcpy(buf_barriers + (size_t)k * 56 + 32, &native, 8);
+      }
+    }
+    if (img_count) {
+      if (!img_src || !eom_opencl_guest_range((uintptr_t)img_src, (uint64_t)img_count * 80, 0)) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      memcpy(img_barriers, img_src, (size_t)img_count * 80);
+      for (uint32_t k = 0; k < img_count; k++) {
+        uint64_t token = 0;
+        memcpy(&token, img_barriers + (size_t)k * 80 + 40, 8);
+        uint64_t native = (uint64_t)handle_lookup(token, EOM_VK_HANDLE_IMAGE);
+        memcpy(img_barriers + (size_t)k * 80 + 40, &native, 8);
+      }
+    }
+    barrier((void *)native_cb, (uint32_t)args[1], (uint32_t)args[2], (uint32_t)args[3],
+            (uint32_t)args[4], (const void *)(uintptr_t)args[5], buf_count,
+            buf_count ? buf_barriers : NULL, img_count, img_count ? img_barriers : NULL);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_DRAW: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*draw_fn)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
+    draw_fn draw = get_device_proc ? (draw_fn)get_device_proc((VkDevice)native_device,
+                                                              "vkCmdDraw") : NULL;
+    if (!draw) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    draw((void *)native_cb, (uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], (uint32_t)a[4]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_COPY_IMAGE_TO_BUFFER: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_image = handle_lookup(a[1], EOM_VK_HANDLE_IMAGE);
+    uintptr_t native_buffer = handle_lookup(a[3], EOM_VK_HANDLE_BUFFER);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*copy_fn)(void *, void *, uint32_t, void *, uint32_t, const void *);
+    copy_fn copy =
+        get_device_proc ? (copy_fn)get_device_proc((VkDevice)native_device,
+                                                   "vkCmdCopyImageToBuffer") : NULL;
+    if (!copy) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    copy((void *)native_cb, (void *)native_image, (uint32_t)a[2], (void *)native_buffer,
+         (uint32_t)a[4], (const void *)(uintptr_t)a[5]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_CLEAR_COLOR_IMAGE: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_image = handle_lookup(a[1], EOM_VK_HANDLE_IMAGE);
+    if (!native_cb || !native_device || !instance || !native_image || !a[3]) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*clear_img_fn)(void *, void *, uint32_t, const void *, uint32_t, const void *);
+    clear_img_fn clear_img =
+        get_device_proc ? (clear_img_fn)get_device_proc((VkDevice)native_device,
+                                                        "vkCmdClearColorImage") : NULL;
+    if (!clear_img) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    clear_img((void *)native_cb, (void *)native_image, (uint32_t)a[2], (const void *)(uintptr_t)a[3],
+              (uint32_t)a[4], (const void *)(uintptr_t)a[5]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_BIND_VERTEX_BUFFERS: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint32_t count = (uint32_t)a[2];
+    const uint64_t *buffers = (const uint64_t *)(uintptr_t)a[3];
+    if (!native_cb || !native_device || !instance || count > 16 ||
+        (count && (!buffers || !eom_opencl_guest_range((uintptr_t)buffers, (uint64_t)count * 8, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t native_buffers[16];
+    for (uint32_t k = 0; k < count; k++)
+      native_buffers[k] = handle_lookup(buffers[k], EOM_VK_HANDLE_BUFFER);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*bind_vb_fn)(void *, uint32_t, uint32_t, const void *, const void *);
+    bind_vb_fn bind_vb =
+        get_device_proc ? (bind_vb_fn)get_device_proc((VkDevice)native_device,
+                                                      "vkCmdBindVertexBuffers") : NULL;
+    if (!bind_vb) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    bind_vb((void *)native_cb, (uint32_t)a[1], count, native_buffers,
+            (const void *)(uintptr_t)a[4]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_BIND_PIPELINE: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_pipeline = handle_lookup(a[2], EOM_VK_HANDLE_PIPELINE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*bind_pipe_fn)(void *, uint32_t, void *);
+    bind_pipe_fn bind_pipe =
+        get_device_proc ? (bind_pipe_fn)get_device_proc((VkDevice)native_device,
+                                                        "vkCmdBindPipeline") : NULL;
+    if (!bind_pipe) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    bind_pipe((void *)native_cb, (uint32_t)a[1], (void *)native_pipeline);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_BIND_DESCRIPTOR_SETS: {
+    /* Eight parameters: the shim stages them in guest memory. */
+    const uint64_t *args = (const uint64_t *)(uintptr_t)a[0];
+    if (!args || !eom_opencl_guest_range((uintptr_t)args, 64, 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t native_cb = handle_lookup(args[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(args[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_layout = handle_lookup(args[2], EOM_VK_HANDLE_PIPELINE_LAYOUT);
+    uint32_t count = (uint32_t)args[4];
+    const uint64_t *sets = (const uint64_t *)(uintptr_t)args[5];
+    if (!native_cb || !native_device || !instance || count > 16 ||
+        (count && (!sets || !eom_opencl_guest_range((uintptr_t)sets, (uint64_t)count * 8, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t native_sets[16];
+    for (uint32_t k = 0; k < count; k++)
+      native_sets[k] = handle_lookup(sets[k], EOM_VK_HANDLE_DESCRIPTOR_SET);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*bind_sets_fn)(void *, uint32_t, void *, uint32_t, uint32_t, const void *,
+                                uint32_t, const void *);
+    bind_sets_fn bind_sets =
+        get_device_proc ? (bind_sets_fn)get_device_proc((VkDevice)native_device,
+                                                       "vkCmdBindDescriptorSets") : NULL;
+    if (!bind_sets) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    bind_sets((void *)native_cb, (uint32_t)args[1], (void *)native_layout, (uint32_t)args[3],
+              count, native_sets, (uint32_t)args[6], (const void *)(uintptr_t)args[7]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_BEGIN_RENDER_PASS: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    const uint64_t *info = (const uint64_t *)(uintptr_t)a[1];
+    if (!native_cb || !native_device || !instance || !info ||
+        !eom_opencl_guest_range((uintptr_t)info, 64, 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uintptr_t render_pass = handle_lookup(info[2], EOM_VK_HANDLE_RENDER_PASS);
+    uintptr_t framebuffer = handle_lookup(info[3], EOM_VK_HANDLE_FRAMEBUFFER);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*begin_rp_fn)(void *, const void *, unsigned);
+    begin_rp_fn begin = get_device_proc
+                            ? (begin_rp_fn)get_device_proc((VkDevice)native_device,
+                                                          "vkCmdBeginRenderPass")
+                            : NULL;
+    if (!begin) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    struct {
+      uint32_t sType, pad;
+      uint64_t pNext, render_pass, framebuffer;
+      int32_t area[4];
+      uint32_t clear_count, pad2;
+      uint64_t clear_values;
+    } local = {0, 0, 0, 0, 0, {0, 0, 0, 0}, 0, 0, 0};
+    local.sType = (uint32_t)info[0];
+    local.pNext = info[1];
+    local.render_pass = (uint64_t)render_pass;
+    local.framebuffer = (uint64_t)framebuffer;
+    memcpy(local.area, &info[4], sizeof(local.area));
+    local.clear_count = (uint32_t)info[6];
+    local.clear_values = info[7];
+    begin((void *)native_cb, &local, (unsigned)a[2]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_END_RENDER_PASS: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_cb || !native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*end_rp_fn)(void *);
+    end_rp_fn end = get_device_proc
+                        ? (end_rp_fn)get_device_proc((VkDevice)native_device,
+                                                    "vkCmdEndRenderPass")
+                        : NULL;
+    if (!end) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    end((void *)native_cb);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_BIND_IMAGE_MEMORY: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uintptr_t native_image = handle_lookup(a[1], EOM_VK_HANDLE_IMAGE);
+    uintptr_t native_memory = handle_lookup(a[2], EOM_VK_HANDLE_DEVICE_MEMORY);
+    if (!native_device || !instance || !native_image || !native_memory) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*bind_img_fn)(void *, void *, void *, uint64_t);
+    bind_img_fn bind = get_device_proc ? (bind_img_fn)get_device_proc((VkDevice)native_device,
+                                                                      "vkBindImageMemory")
+                                       : NULL;
+    result = bind ? (int32_t)bind((void *)native_device, (void *)native_image,
+                                   (void *)native_memory, a[3])
+                  : VK_ERROR_EXTENSION_NOT_PRESENT;
+    break;
+  }
+  case EOM_VK_CREATE_BUFFER:
+  case EOM_VK_BIND_BUFFER_MEMORY: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_device || !instance) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    if (request.operation == EOM_VK_CREATE_BUFFER) {
+      uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+      if (!a[1] || !out || !eom_opencl_guest_range((uintptr_t)a[1], 56, 0) ||
+          !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      typedef int32_t (*create_buf_fn)(void *, const void *, const void *, void *);
+      create_buf_fn create =
+          get_device_proc ? (create_buf_fn)get_device_proc((VkDevice)native_device,
+                                                          "vkCreateBuffer") : NULL;
+      if (!create) {
+        result = VK_ERROR_EXTENSION_NOT_PRESENT;
+        break;
+      }
+      void *native = NULL;
+      result = (int32_t)create((void *)native_device, (const void *)(uintptr_t)a[1],
+                               (const void *)(uintptr_t)a[2], &native);
+      if (result == VK_SUCCESS && native)
+        *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_BUFFER, (uintptr_t)a[0]);
+    } else {
+      uintptr_t native_buffer = handle_lookup(a[1], EOM_VK_HANDLE_BUFFER);
+      uintptr_t native_memory = handle_lookup(a[2], EOM_VK_HANDLE_DEVICE_MEMORY);
+      if (!native_buffer || !native_memory) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      typedef int32_t (*bind_buf_fn)(void *, void *, void *, uint64_t);
+      bind_buf_fn bind =
+          get_device_proc ? (bind_buf_fn)get_device_proc((VkDevice)native_device,
+                                                         "vkBindBufferMemory") : NULL;
+      result = bind ? (int32_t)bind((void *)native_device, (void *)native_buffer,
+                                    (void *)native_memory, a[3])
+                    : VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    break;
+  }
+  case EOM_VK_BEGIN_COMMAND_BUFFER:
+  case EOM_VK_END_COMMAND_BUFFER: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_cb || !native_device || !instance ||
+        (request.operation == EOM_VK_BEGIN_COMMAND_BUFFER &&
+         (!a[1] || !eom_opencl_guest_range((uintptr_t)a[1], 32, 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*begin_fn)(void *, const void *);
+    typedef int32_t (*end_fn)(void *);
+    if (request.operation == EOM_VK_BEGIN_COMMAND_BUFFER) {
+      begin_fn begin = get_device_proc
+                           ? (begin_fn)get_device_proc((VkDevice)native_device,
+                                                       "vkBeginCommandBuffer")
+                           : NULL;
+      result = begin ? (int32_t)begin((void *)native_cb, (const void *)(uintptr_t)a[1])
+                     : VK_ERROR_EXTENSION_NOT_PRESENT;
+    } else {
+      end_fn end = get_device_proc
+                       ? (end_fn)get_device_proc((VkDevice)native_device, "vkEndCommandBuffer")
+                       : NULL;
+      result = end ? (int32_t)end((void *)native_cb) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    break;
+  }
+  case EOM_VK_ALLOCATE_MEMORY: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !a[1] || !out ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 32, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*alloc_mem_fn)(void *, const void *, const void *, void *);
+    alloc_mem_fn alloc_mem =
+        get_device_proc ? (alloc_mem_fn)get_device_proc((VkDevice)native_device,
+                                                       "vkAllocateMemory") : NULL;
+    if (!alloc_mem) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)alloc_mem((void *)native_device, (const void *)(uintptr_t)a[1],
+                               (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_DEVICE_MEMORY, (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_ALLOCATE_DESCRIPTOR_SETS: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    const uint64_t *info = (const uint64_t *)(uintptr_t)a[1];
+    uint64_t *out = (uint64_t *)(uintptr_t)a[2];
+    if (!native_device || !instance || !info || !out ||
+        !eom_opencl_guest_range((uintptr_t)info, 40, 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint32_t count = (uint32_t)(info[3] & 0xffffffffu);
+    uintptr_t native_pool = handle_lookup(info[2], EOM_VK_HANDLE_DESCRIPTOR_POOL);
+    const uint64_t *layouts = (const uint64_t *)(uintptr_t)info[4];
+    if (!native_pool || !count || count > 16 || !layouts ||
+        !eom_opencl_guest_range((uintptr_t)layouts, (uint64_t)count * 8, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, (uint64_t)count * 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    struct {
+      uint32_t sType, pad;
+      uint64_t pNext, pool;
+      uint32_t count, pad2;
+      uint64_t layouts[16];
+    } ai = {0, 0, 0, 0, 0, 0, {0}};
+    ai.sType = (uint32_t)info[0];
+    ai.pool = (uint64_t)native_pool;
+    ai.count = count;
+    for (uint32_t k = 0; k < count; k++)
+      ai.layouts[k] = (uint64_t)handle_lookup_child(layouts[k], EOM_VK_HANDLE_DESCRIPTOR_SET_LAYOUT,
+                                                  (uintptr_t)a[0]);
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*alloc_sets_fn)(void *, const void *, void *);
+    alloc_sets_fn alloc_sets =
+        get_device_proc ? (alloc_sets_fn)get_device_proc((VkDevice)native_device,
+                                                         "vkAllocateDescriptorSets") : NULL;
+    if (!alloc_sets) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    uintptr_t native_sets[16];
+    result = (int32_t)alloc_sets((void *)native_device, &ai, native_sets);
+    if (result == VK_SUCCESS)
+      for (uint32_t k = 0; k < count; k++)
+        out[k] = handle_insert(native_sets[k], EOM_VK_HANDLE_DESCRIPTOR_SET, info[2]);
+    break;
+  }
+  case EOM_VK_CREATE_DESCRIPTOR_SET_LAYOUT:
+  case EOM_VK_CREATE_DESCRIPTOR_POOL: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    uint64_t *out = (uint64_t *)(uintptr_t)a[3];
+    if (!native_device || !instance || !a[1] || !out ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 32, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    const char *fname = request.operation == EOM_VK_CREATE_DESCRIPTOR_SET_LAYOUT
+                            ? "vkCreateDescriptorSetLayout"
+                            : "vkCreateDescriptorPool";
+    typedef int32_t (*create_fn)(void *, const void *, const void *, void *);
+    create_fn create = get_device_proc
+                           ? (create_fn)get_device_proc((VkDevice)native_device, fname)
+                           : NULL;
+    if (!create) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    void *native = NULL;
+    result = (int32_t)create((void *)native_device, (const void *)(uintptr_t)a[1],
+                            (const void *)(uintptr_t)a[2], &native);
+    if (result == VK_SUCCESS && native)
+      *out = handle_insert((uintptr_t)native,
+                           request.operation == EOM_VK_CREATE_DESCRIPTOR_SET_LAYOUT
+                               ? EOM_VK_HANDLE_DESCRIPTOR_SET_LAYOUT
+                               : EOM_VK_HANDLE_DESCRIPTOR_POOL,
+                           (uintptr_t)a[0]);
+    break;
+  }
+  case EOM_VK_ALLOCATE_COMMAND_BUFFERS: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    const uint64_t *info = (const uint64_t *)(uintptr_t)a[1];
+    uint64_t *out = (uint64_t *)(uintptr_t)a[2];
+    if (!native_device || !instance || !info || !out ||
+        !eom_opencl_guest_range((uintptr_t)info, 32, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint32_t level = (uint32_t)info[3];
+    uint32_t count = (uint32_t)(info[3] >> 32);
+    if (!count || count > 64 ||
+        !eom_opencl_guest_range((uintptr_t)out, (uint64_t)count * 8, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef int32_t (*create_pool_fn)(void *, const void *, const void *, void *);
+    typedef int32_t (*alloc_cb_fn)(void *, const void *, void *);
+    create_pool_fn create_pool =
+        get_device_proc ? (create_pool_fn)get_device_proc((VkDevice)native_device,
+                                                          "vkCreateCommandPool") : NULL;
+    alloc_cb_fn alloc_cb =
+        get_device_proc ? (alloc_cb_fn)get_device_proc((VkDevice)native_device,
+                                                       "vkAllocateCommandBuffers") : NULL;
+    if (!create_pool || !alloc_cb) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    /* One pool per device, family 0 (graphics + present on the X11 surface). */
+    static uintptr_t pools[8], pool_dev[8];
+    static int npools;
+    uintptr_t pool_token = 0, native_pool = 0;
+    for (int k = 0; k < npools; k++)
+      if (pool_dev[k] == native_device) {
+        pool_token = pools[k] >> 32;
+        native_pool = pools[k] & 0xffffffffu;
+      }
+    if (!native_pool) {
+      struct { uint32_t sType, pad; uint64_t pNext; uint32_t flags, family; } ci = {
+          39, 0, 0, 0, 0}; /* VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO */
+      void *native = NULL;
+      if (create_pool((void *)native_device, &ci, NULL, &native) != VK_SUCCESS || !native) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      pool_token = handle_insert((uintptr_t)native, EOM_VK_HANDLE_COMMAND_POOL, (uintptr_t)a[0]);
+      if (!pool_token || npools >= 8) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      native_pool = (uintptr_t)native;
+      pool_dev[npools] = native_device;
+      pools[npools] = ((uint64_t)pool_token << 32) | ((uint64_t)native_pool & 0xffffffffu);
+      npools++;
+    }
+    struct { uint32_t sType, pad; uint64_t pNext; uint64_t pool; uint32_t level, count; } ai = {
+        40, 0, 0, 0, 0, 0}; /* VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO */
+    ai.pool = (uint64_t)native_pool;
+    ai.level = level;
+    ai.count = count;
+    uintptr_t native_cb[64];
+    if (alloc_cb((void *)native_device, &ai, native_cb) != VK_SUCCESS) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      break;
+    }
+    for (uint32_t k = 0; k < count; k++)
+      out[k] = handle_insert(native_cb[k], EOM_VK_HANDLE_COMMAND_BUFFER, pool_token);
+    result = VK_SUCCESS;
     break;
   }
   case EOM_VK_DEVICE_WAIT_IDLE: {

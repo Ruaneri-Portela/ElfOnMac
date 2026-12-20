@@ -146,7 +146,23 @@ int eom_host_memfd(const char *name, unsigned flags) {
   if (!name) { errno = EFAULT; return -1; }
   if (flags & ~3u) { errno = EINVAL; return -1; }
   if (strnlen(name, 250) == 250) { errno = EINVAL; return -1; }
-  char path[] = "/tmp/eom.memfd.XXXXXX";
+  /* Keep the guest's memfd name in the path: F_GETPATH then identifies the
+   * library in [MOD] logs instead of an opaque eom.memfd.XXXXXX. */
+  char safe[64];
+  size_t n = 0;
+  for (const char *p = name; *p && n < sizeof(safe) - 1; p++)
+    safe[n++] = (*p == '/' || *p == ' ') ? '_' : *p;
+  safe[n] = 0;
+  char path[128];
+  {
+    static const char head[] = "/tmp/eom.memfd.";
+    size_t h = 0;
+    while (h < sizeof(head) - 1) { path[h] = head[h]; h++; }
+    const char *src = n ? safe : "anon";
+    while (*src) path[h++] = *src++;
+    static const char tail[] = ".XXXXXX";
+    for (size_t k = 0; k < sizeof(tail); k++) path[h++] = tail[k];
+  }
   int fd = mkstemp(path);
   if (fd < 0) return -1;
   if (unlink(path) < 0 ||

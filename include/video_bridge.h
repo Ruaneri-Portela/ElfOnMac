@@ -1,0 +1,49 @@
+#ifndef EOM_VIDEO_BRIDGE_H
+#define EOM_VIDEO_BRIDGE_H
+
+#include <stdint.h>
+
+#define EOM_VIDEO_SYSCALL 0x6002
+#define EOM_VIDEO_ABI 3
+#define EOM_VIDEO_MAX_BYTES (128u * 1024 * 1024)
+
+enum eom_video_operation {
+  EOM_VIDEO_OPEN_ENCODER = 1,
+  EOM_VIDEO_OPEN_DECODER,
+  EOM_VIDEO_ENCODE,
+  EOM_VIDEO_DECODE,
+  EOM_VIDEO_CLOSE,
+  EOM_VIDEO_PROBE,
+};
+
+enum eom_video_profile {
+  EOM_VIDEO_H264_MAIN = 1,
+  EOM_VIDEO_H264_BASELINE,
+  EOM_VIDEO_H264_HIGH,
+  EOM_VIDEO_HEVC_MAIN,
+  EOM_VIDEO_VP9_PROFILE_0,
+};
+
+enum { EOM_VIDEO_CAN_ENCODE = 1, EOM_VIDEO_CAN_DECODE = 2 };
+
+typedef struct {
+  uint32_t abi, operation;
+  uint64_t handle;
+  uint32_t width, height, fps, bitrate, gop, keyframe;
+  uint32_t profile, reserved; /* reserved: 1 requests a constant-bitrate encoder */
+  uint64_t input, input_size;
+  uint64_t output, output_size;
+  uint64_t pps, pps_size;
+  uint64_t vps, vps_size;
+} eom_video_request;
+
+/* Open returns a positive session handle, encode returns the length in bytes.
+ * Close and decode return zero. All failures return a negative value. */
+#ifdef __APPLE__
+long eom_video_dispatch(uint64_t request);
+int eom_host_video_active(void);
+#else
+long vaapi_video_request(eom_video_request *req);
+#endif
+
+#endif

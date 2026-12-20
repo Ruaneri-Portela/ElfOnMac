@@ -10,6 +10,7 @@
 
 #include "elf.h"
 #include "elfonmac.h"
+#include "guest_exec.h"
 #include "linuxfs.h"
 #include "src/lib/core/elf/dynamic_loader.h"
 #include "src/lib/bind/libc/libc_stub.h"
@@ -53,6 +54,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 
 extern int eom_main(int, const char **);
 extern uintptr_t g_host_tp;
+extern uintptr_t eom_tp_slots_base(void);
 extern int g_virtual_tp;
 extern uintptr_t g_guest_tp_good;
 extern __thread uintptr_t g_thread_guest_tp_good;
@@ -107,6 +109,36 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   }
   ucontext_t *uc = (ucontext_t *)ctx;
 #if defined(__aarch64__) || defined(__arm64__)
+  {
+    extern int eom_arm64_tp_trap(uint64_t, void *);
+    if (sig == SIGTRAP && eom_arm64_tp_trap((uint64_t)uc->uc_mcontext->__ss.__pc, uc))
+      return;
+  }
+  /* Hardware watchpoint diagnostic: log the slot value, step over the
+   * watched access and re-arm, instead of dying on the first hit. */
+  {
+    extern uintptr_t g_watch_slot;
+    static __thread int stepping;
+    if (g_watch_slot && (sig == SIGTRAP || sig == SIGILL || sig == SIGSEGV || sig == SIGBUS)) {
+      uint64_t value = 0;
+      memcpy(&value, (void *)g_watch_slot, sizeof(value));
+      fprintf(stderr, "[HW-WATCH] hit pc=%#llx at=%#llx val=%#llx phase=%s sig=%d\n",
+              (unsigned long long)uc->uc_mcontext->__ss.__pc,
+              (unsigned long long)g_watch_slot, (unsigned long long)value,
+              stepping ? "step" : "watch", sig);
+      if (!stepping) {
+        eom_hw_watch_clear();
+        eom_hw_singlestep(1);
+        stepping = 1;
+      } else {
+        eom_hw_singlestep(0);
+        (void)eom_hw_watch(g_watch_slot);
+        stepping = 0;
+      }
+      return;
+    }
+  }
+  eom_syscall_ring_dump();
   if (getenv("ELFONMAC_DEBUG"))
     {
       uint32_t ci = 0;
@@ -424,12 +456,30 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
      * ponteiros absolutos que ninguem relocalizou. Se o acesso falhou
      * exatamente num endereco virtual do convidado, corrigimos o registo
      * culpado no contexto guardado e retomamos a instrucao. */
-    if ((sig == SIGSEGV || sig == SIGBUS) && g_prefer_low_mmap &&
-        far >= 0x10000 && !deliberate_trap &&
-        getenv("EOM_PTR_RECOVER")) {
+    if ((sig == SIGSEGV || sig == SIGBUS) && far >= 0x10000 && !deliberate_trap) {
       uint64_t vlo = 0, vhi = 0;
       arch_image_range(&vlo, &vhi);
-      if (b && vlo && far >= vlo && far < vhi) {
+      /* A fault inside the guest image is the classic unrelocated absolute
+       * pointer: recover it even without EOM_PTR_RECOVER. A raw (unbiased)
+       * guest VA lands below the host image; accept it when adding the load
+       * bias reaches mapped guest memory (image or heap). */
+      int in_image = vlo && far >= vlo && far < vhi;
+      int raw_va = b && vlo && far >= 0x10000 && far < vlo &&
+                   crash_address_mapped(far + b);
+      if (getenv("ELFONMAC_DEBUG")) {
+        uint64_t *dr = uc->uc_mcontext->__ss.__x;
+        fprintf(stderr,
+                "[RECOVER-DBG] prefer=%d b=%#llx vlo=%#llx vhi=%#llx far=%#llx raw=%d biased_map=%d\n",
+                g_prefer_low_mmap, (unsigned long long)b, (unsigned long long)vlo,
+                (unsigned long long)vhi, (unsigned long long)far, raw_va,
+                b ? crash_address_mapped(far + b) : 0);
+        for (int i = 0; i < 29; i++)
+          if (dr[i] >= far - 0x1000 && dr[i] <= far + 0x1000)
+            fprintf(stderr, "[RECOVER-DBG]   x%d=%#llx\n", i,
+                    (unsigned long long)dr[i]);
+      }
+      if ((getenv("EOM_PTR_RECOVER") || in_image) && b && vlo &&
+          (in_image || raw_va)) {
         static int recoveries;
         uint64_t *regs = uc->uc_mcontext->__ss.__x;
         if (recoveries < 100000) {
@@ -452,7 +502,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             }
           }
           for (int i = 0; i < 29; i++) {
-            if (regs[i] >= far - 0x1000 && regs[i] <= far + 0x1000) {
+            if (raw_va ? regs[i] == far
+                       : (regs[i] >= far - 0x1000 && regs[i] <= far + 0x1000)) {
               uint64_t old = regs[i];
               uint64_t biased = (uint64_t)((int64_t)regs[i] + b);
               /* A raw VA can fall inside the image's reserved span but in a
@@ -556,6 +607,19 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)cur_tp, (unsigned long long)cur_tpro,
             (unsigned long long)g_guest_tp_good,
             (unsigned long long)g_host_tp, getpid());
+    {
+      uintptr_t site = 0, off = 0;
+      int wp = eom_jit_protect_state(&site);
+      const char *mod = site ? eom_module_name(site, &off) : NULL;
+      fprintf(stderr, "[CRASH] jit_wp=%d last_enable=%#llx %s+%#llx\n", wp,
+              (unsigned long long)site, mod ? mod : "?", (unsigned long long)off);
+      uintptr_t hist[4];
+      int hn = eom_jit_protect_history(hist, 4);
+      for (int hi = 0; hi < hn; hi++)
+        fprintf(stderr, "[CRASH] jit_wp_event[%d]=%s %#llx\n", hi,
+                (hist[hi] & 1) ? "enable" : "disable",
+                (unsigned long long)(hist[hi] & ~(uintptr_t)1));
+    }
     uintptr_t htp = g_host_tp;
     if (htp)
       __asm__ volatile("msr tpidr_el0, %0" ::"r"(htp) : "memory");
@@ -631,14 +695,21 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)far);
     fprintf(stderr,
             "[CRASH] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx "
-            "x8=0x%llx x16=0x%llx x17=0x%llx\n",
+            "x8=0x%llx x9=0x%llx x10=0x%llx x11=0x%llx x12=0x%llx x13=0x%llx "
+            "x16=0x%llx x17=0x%llx tp_slots=0x%llx\n",
             (unsigned long long)uc->uc_mcontext->__ss.__x[0],
             (unsigned long long)uc->uc_mcontext->__ss.__x[1],
             (unsigned long long)uc->uc_mcontext->__ss.__x[2],
             (unsigned long long)uc->uc_mcontext->__ss.__x[3],
             (unsigned long long)uc->uc_mcontext->__ss.__x[8],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[9],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[10],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[11],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[12],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[13],
             (unsigned long long)uc->uc_mcontext->__ss.__x[16],
-            (unsigned long long)uc->uc_mcontext->__ss.__x[17]);
+            (unsigned long long)uc->uc_mcontext->__ss.__x[17],
+            (unsigned long long)eom_tp_slots_base());
     fprintf(stderr,
             "[CRASH] x19=0x%llx x20=0x%llx x21=0x%llx x29=0x%llx x30=0x%llx\n",
             (unsigned long long)uc->uc_mcontext->__ss.__x[19],
@@ -736,6 +807,19 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               (unsigned long long)uc->uc_mcontext->__ss.__sp,
               (unsigned long long)uc->uc_mcontext->__ss.__pc,
               uc->uc_mcontext->__ss.__cpsr);
+      if (getenv("EOM_CRASH_STACK")) {
+        uint64_t s = (uint64_t)uc->uc_mcontext->__ss.__sp;
+        for (int wi = 0; wi < 64; wi++) {
+          uint64_t w = 0;
+          uint64_t a = s + (uint64_t)wi * 8;
+          if (crash_address_mapped(a))
+            memcpy(&w, (const void *)(uintptr_t)a, sizeof(w));
+          else
+            break;
+          fprintf(stderr, "[CRASH-STACK] sp+%#x = %#llx\n", wi * 8,
+                  (unsigned long long)w);
+        }
+      }
     }
     {
       Dl_info di;
@@ -1145,45 +1229,70 @@ static int enable_guest_pulseaudio(int rooted) {
   return setenv("PULSE_SERVER", eom_pulseaudio_socket(), 1);
 }
 
-/* Expose the host GPU's OpenGL to the guest through the ElfOnMac GL shim.
- * Vulkan (MoltenVK) and OpenGL ES shims in the same directory are picked up
- * by the guest loader through LD_LIBRARY_PATH. */
-static int enable_guest_gl(int rooted) {
-  /* No eager CGL probe here: touching CGL/ObjC in the launcher makes every
-   * later fork+exec child unsafe and would force the slow re-exec path for
-   * all guest execs under --gl. The GL module creates and validates its
-   * context lazily in the guest process (eom_host_gl_active() then flips the
-   * exec policy). The shim directory check below still fails early. */
-
-  const char *shim = getenv("ELFONMAC_LIB_PATH");
-  if (!shim || !*shim)
-    shim = "/tmp/elfonmac_lib";
-  char probe_path[EOM_PATH_CAP];
-  struct stat st;
-  if (snprintf(probe_path, sizeof(probe_path), "%s/libGL.so.1", shim) >=
-          (int)sizeof(probe_path) ||
-      stat(probe_path, &st)) {
-    errno = ENOENT;
-    return -1;
-  }
-  const char *shim_guest = shim;
+static int prepend_guest_shims(const char *path, const char *mount, int rooted) {
+  const char *guest = path;
   if (rooted) {
     char spec[2 * EOM_PATH_CAP + 2];
-    if (snprintf(spec, sizeof(spec), "%s:/run/eom/gl", shim) >= (int)sizeof(spec)) {
+    if (snprintf(spec, sizeof(spec), "%s:%s", path, mount) >= (int)sizeof(spec)) {
       errno = ENAMETOOLONG;
       return -1;
     }
     if (eom_bind_add(spec))
       return -1;
-    shim_guest = "/run/eom/gl";
+    guest = mount;
   }
   const char *old = getenv("LD_LIBRARY_PATH");
   char joined[2 * EOM_PATH_CAP];
-  if (snprintf(joined, sizeof(joined), "%s%s%s", shim_guest,
+  if (snprintf(joined, sizeof(joined), "%s%s%s", guest,
                old && *old ? ":" : "", old ? old : "") >= (int)sizeof(joined)) {
     errno = ENAMETOOLONG;
     return -1;
   }
+  return setenv("LD_LIBRARY_PATH", joined, 1);
+}
+
+static int shim_present(const char *directory, const char *name) {
+  char file[EOM_PATH_CAP];
+  struct stat st;
+  if (snprintf(file, sizeof(file), "%s/%s", directory, name) >= (int)sizeof(file)) {
+    errno = ENAMETOOLONG;
+    return 0;
+  }
+  if (stat(file, &st))
+    return 0;
+  if (!S_ISREG(st.st_mode)) {
+    errno = EINVAL;
+    return 0;
+  }
+  return 1;
+}
+
+static int sibling_shim_dir(char *out, size_t capacity, const char *name) {
+  const char *exe = g_loader_abs;
+  const char *last_slash = exe ? strrchr(exe, '/') : NULL;
+  if (!last_slash) {
+    errno = ENOENT;
+    return -1;
+  }
+  if (snprintf(out, capacity, "%.*s/%s", (int)(last_slash - exe), exe, name) >= (int)capacity) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  return 0;
+}
+
+/* Create CGL contexts lazily, after guest exec, because CGL is not fork-safe. */
+static int enable_guest_gpu(int rooted) {
+  char sibling[EOM_PATH_CAP];
+  const char *shim = getenv("ELFONMAC_LIB_PATH");
+  if (!shim || !*shim) {
+    shim = "/tmp/elfonmac_lib";
+    if (!sibling_shim_dir(sibling, sizeof(sibling), "gl-shim") &&
+        shim_present(sibling, "libGL.so.1"))
+      shim = sibling;
+  }
+  if (!shim_present(shim, "libGL.so.1") || prepend_guest_shims(shim, "/run/eom/gl", rooted))
+    return -1;
   const char *mvk = getenv("ELFONMAC_VULKAN_LIBRARY");
   static const char moltenvk[] = "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib";
   if ((!mvk || !*mvk) && access(moltenvk, R_OK) == 0)
@@ -1191,13 +1300,31 @@ static int enable_guest_gl(int rooted) {
   /* Force the host GPU path in the OpenGL module. Vulkan (MoltenVK) and
    * GLES shims in the same directory are exposed to the guest by the
    * LD_LIBRARY_PATH entry above. */
-  if (setenv("LD_LIBRARY_PATH", joined, 1) || setenv("EOM_GL_HARDWARE", "1", 1) ||
-      setenv("EOM_GL", "1", 1))
+  if (setenv("EOM_GL_HARDWARE", "1", 1) || setenv("EOM_GL", "1", 1))
     return -1;
   /* SDL defaults to EGL; the shim provides GLX, so let SDL use it unless the
    * caller asked for EGL explicitly. */
   if (!getenv("SDL_VIDEO_FORCE_EGL"))
     setenv("SDL_VIDEO_FORCE_EGL", "0", 1);
+  return 0;
+}
+
+static int enable_guest_vaapi(int rooted) {
+  static const char mount[] = "/run/eom/vaapi";
+  char sibling[EOM_PATH_CAP];
+  const char *shim = getenv("ELFONMAC_VAAPI_LIB_PATH");
+  if (!shim || !*shim) {
+    if (sibling_shim_dir(sibling, sizeof(sibling), "vaapi-shim"))
+      return -1;
+    shim = sibling;
+  }
+  char absolute[EOM_PATH_CAP];
+  if (!realpath(shim, absolute) || !shim_present(absolute, "elfonmac_drv_video.so") ||
+      !shim_present(absolute, "libva-drm.so.2") || prepend_guest_shims(absolute, mount, rooted))
+    return -1;
+  if (setenv("LIBVA_DRIVERS_PATH", rooted ? mount : absolute, 1) ||
+      setenv("LIBVA_DRIVER_NAME", "elfonmac", 1) || setenv("EOM_VAAPI", "1", 1))
+    return -1;
   return 0;
 }
 
@@ -1587,38 +1714,60 @@ static void *eom_spin_dump_thread(void *arg) {
   long secs = (long)(intptr_t)arg;
   struct timespec remaining = {.tv_sec = secs, .tv_nsec = 0};
   while (nanosleep(&remaining, &remaining) < 0 && errno == EINTR) {}
-  thread_act_array_t ths = NULL;
-  mach_msg_type_number_t nth = 0;
-  if (task_threads(mach_task_self(), &ths, &nth) != KERN_SUCCESS)
-    return NULL;
-  for (mach_msg_type_number_t i = 0; i < nth; i++) {
-    arm_thread_state64_t st;
-    mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
-    if (thread_get_state(ths[i], ARM_THREAD_STATE64, (thread_state_t)&st,
-                         &cnt) == KERN_SUCCESS) {
-      uintptr_t off = 0;
-      const char *mn = eom_module_name((uintptr_t)st.__pc, &off);
-      fprintf(stderr,
-              "[SPIN] thread %u pc=%#llx %s+%#llx sp=%#llx x0=%#llx x1=%#llx "
-              "x7=%#llx x8=%#llx x27=%#llx x28=%#llx\n",
-              i, (unsigned long long)st.__pc, mn ? mn : "?", (unsigned long long)off,
-              (unsigned long long)st.__sp, (unsigned long long)st.__x[0],
-              (unsigned long long)st.__x[1], (unsigned long long)st.__x[7],
-              (unsigned long long)st.__x[8],
-              (unsigned long long)st.__x[27], (unsigned long long)st.__x[28]);
-      uint64_t probe = st.__x[7];
-      if (probe && (probe >> 40) == 0) {
-        uint64_t words[4] = {0};
-        if (crash_read(probe, words, sizeof(words)))
-          fprintf(stderr, "[SPIN]   [x7]=%#llx [x7+8]=%#llx [x7+0x18]=%#llx\n",
-                  (unsigned long long)words[0], (unsigned long long)words[1],
-                  (unsigned long long)words[3]);
+  /* Three samples: unchanged pcs across them mean no progress. */
+  for (int round = 0; round < 3; round++) {
+    thread_act_array_t ths = NULL;
+    mach_msg_type_number_t nth = 0;
+    if (task_threads(mach_task_self(), &ths, &nth) != KERN_SUCCESS)
+      return NULL;
+    fprintf(stderr, "[SPIN] === sample %d: %u threads ===\n", round, nth);
+    for (mach_msg_type_number_t i = 0; i < nth; i++) {
+      arm_thread_state64_t st;
+      mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+      kern_return_t kr =
+          thread_get_state(ths[i], ARM_THREAD_STATE64, (thread_state_t)&st, &cnt);
+      if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[SPIN] thread %u state error=%d cnt=%u\n", i, (int)kr,
+                (unsigned)cnt);
+      } else {
+        uintptr_t off = 0;
+        const char *mn = eom_module_name((uintptr_t)st.__pc, &off);
+        fprintf(stderr,
+                "[SPIN] thread %u pc=%#llx %s+%#llx sp=%#llx x0=%#llx x1=%#llx "
+                "x28=%#llx\n",
+                i, (unsigned long long)st.__pc, mn ? mn : "?",
+                (unsigned long long)off, (unsigned long long)st.__sp,
+                (unsigned long long)st.__x[0], (unsigned long long)st.__x[1],
+                (unsigned long long)st.__x[28]);
+        off = 0;
+        mn = eom_module_name((uintptr_t)st.__lr, &off);
+        fprintf(stderr, "[SPIN]   lr=%#llx %s+%#llx\n",
+                (unsigned long long)st.__lr, mn ? mn : "?",
+                (unsigned long long)off);
+        uint64_t fp = st.__fp;
+        for (int depth = 0; depth < 10 && fp; depth++) {
+          uint64_t pair[2] = {0, 0};
+          if (!crash_read(fp, pair, sizeof(pair)))
+            break;
+          off = 0;
+          mn = pair[1] ? eom_module_name((uintptr_t)(pair[1] - 4), &off) : NULL;
+          fprintf(stderr, "[SPIN]   #%d ret=%#llx %s+%#llx\n", depth + 1,
+                  (unsigned long long)pair[1], mn ? mn : "?",
+                  (unsigned long long)off);
+          if (pair[0] <= fp)
+            break;
+          fp = pair[0];
+        }
       }
+      mach_port_deallocate(mach_task_self(), ths[i]);
     }
-    mach_port_deallocate(mach_task_self(), ths[i]);
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)ths,
+                       (mach_vm_size_t)nth * sizeof(*ths));
+    if (round < 2) {
+      struct timespec gap = {.tv_sec = 2, .tv_nsec = 0};
+      while (nanosleep(&gap, &gap) < 0 && errno == EINTR) {}
+    }
   }
-  mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)ths,
-                     (mach_vm_size_t)nth * sizeof(*ths));
   return NULL;
 #else
   (void)arg;
@@ -1768,13 +1917,16 @@ static void print_help(const char *prog) {
 "\n"
 "Options:\n"
 "  --root DIR, --chroot DIR   emulate a chroot: DIR becomes the guest /\n"
+"  --kill                     SIGKILL every process of the --root session\n"
+"                             (all root sessions of this user without --root)\n"
 "  --bind HOST:GUEST          mount HOST at GUEST inside the root (repeatable)\n"
 "  --x11                      verify and forward the host X11 display\n"
 "                             (socket and Xauthority under /dev/x11)\n"
 "  --pulseaudio               verify and forward PulseAudio\n"
 "                             (socket, cookie under /dev/pulseaudio)\n"
-"  --gl                       expose the host GPU OpenGL (plus Vulkan/GLES\n"
-"                             shims found in ELFONMAC_LIB_PATH)\n"
+ "  --gpu                      expose host OpenGL plus Vulkan/GLES shims\n"
+ "                             (--gl is an alias; ELFONMAC_LIB_PATH overrides the directory)\n"
+ "  --vaapi                    enable the VideoToolbox VA-API shim\n"
 "  --backend native|hvf      select the execution engine (hvf: experimental\n"
 "                            ARM64 Hypervisor.framework runner)\n"
 "  --net IFACE[,IFACE...]     expose only these host interfaces to the guest\n"
@@ -1796,7 +1948,8 @@ static void print_help(const char *prog) {
 "Environment (all optional):\n"
 "\n"
 " Guest behaviour:\n"
-"  ELFONMAC_LIB_PATH=DIR      guest .so shim lookup dir\n"
+ "  ELFONMAC_LIB_PATH=DIR      guest .so shim lookup dir\n"
+ "  ELFONMAC_VAAPI_LIB_PATH=DIR  guest VA-API shim directory (default: vaapi-shim beside ElfOnMac)\n"
 "  ELFONMAC_VULKAN_LIBRARY=FILE  MoltenVK dylib for the Vulkan shim\n"
 "  ELFONMAC_LIBC_STUB=1|0     force/disable the libc bridge\n"
 "  ELFONMAC_GUEST_PAGE_SIZE=N page size reported to the guest (4096..65536)\n"
@@ -1875,7 +2028,7 @@ static void print_help(const char *prog) {
 "\n"
 " JIT / x18:\n"
 "  EOM_X18_REWRITE=1         enable the legacy x18 register rewriter\n"
-"  EOM_X18_SHADOW=0          disable x18 shadow trampolines\n"
+"  EOM_X18_SHADOW=1          enable experimental x18 shadow trampolines\n"
 "  EOM_X18_REWRITE_LIBS=1    apply the rewriter to libraries\n"
 "  EOM_X18_REWRITE_DEBUG=1   rewriter traces\n"
 "  EOM_X18_NO_CACHE=1        disable the rewriter patch-list cache\n"
@@ -1922,8 +2075,18 @@ static const char *opt_inline_value(const char *opt, char *name,
 }
 
 int eom_main(int argc, const char **argv) {
+  if (getenv("ELFONMAC_DEBUG")) {
+    Dl_info info;
+    if (dladdr((void *)eom_main, &info) && info.dli_fbase)
+      fprintf(stderr, "[BASE] ElfOnMac %p\n", info.dli_fbase);
+  }
   title_prepare(argc, argv);
   eom_tty_save();
+  if (getenv("EOM_X18_CUSTOM")) {
+    extern void eom_x18_custom_enable(int enable);
+    eom_x18_custom_enable(1);
+    fprintf(stderr, "[X18] custom ABI requested\n");
+  }
   setvbuf(stdout, NULL, _IONBF, 0);
   /* EOM_NO_CRASH_HANDLER leaves SEGV/BUS/ILL to an outer debugger. */
   if (!getenv("EOM_NO_CRASH_HANDLER"))
@@ -1981,9 +2144,11 @@ int eom_main(int argc, const char **argv) {
   /* Opcoes do loader antes do binario do convidado. */
   int exec_mode = 0;
   int exec_argv0 = 0;
+  int kill_mode = 0;
   int enable_x11 = 0;
   int enable_pulseaudio = 0;
-  int enable_gl = 0;
+  int enable_gpu = 0;
+  int enable_vaapi = 0;
   const char *tmp_dir = NULL;
   while (argc > 1) {
     const char *opt = argv[1];
@@ -2002,7 +2167,7 @@ int eom_main(int argc, const char **argv) {
       return 0;
     }
     if (!strcmp(opt, "--x11") || !strcmp(opt, "--pulseaudio") ||
-        !strcmp(opt, "--gl")) {
+        !strcmp(opt, "--gpu") || !strcmp(opt, "--gl") || !strcmp(opt, "--vaapi")) {
       if (inline_val) {
         fprintf(stderr, "[-] %s takes no argument\n", opt);
         return 1;
@@ -2011,8 +2176,10 @@ int eom_main(int argc, const char **argv) {
         enable_x11 = 1;
       else if (!strcmp(opt, "--pulseaudio"))
         enable_pulseaudio = 1;
+      else if (!strcmp(opt, "--vaapi"))
+        enable_vaapi = 1;
       else
-        enable_gl = 1;
+        enable_gpu = 1;
       argv++; argc--;
       continue;
     }
@@ -2069,6 +2236,15 @@ int eom_main(int argc, const char **argv) {
       }
       continue;
     }
+    if (!strcmp(opt, "--kill")) {
+      if (inline_val) {
+        fprintf(stderr, "[-] --kill takes no argument\n");
+        return 1;
+      }
+      kill_mode = 1;
+      argv++; argc--;
+      continue;
+    }
     if (!strcmp(opt, "--libc-stub") || !strcmp(opt, "--no-libc-stub")) {
       if (inline_val) {
         fprintf(stderr, "[-] %s takes no argument\n", opt);
@@ -2090,12 +2266,22 @@ int eom_main(int argc, const char **argv) {
     fprintf(stderr, "[-] unknown option: %s (try --help)\n", opt);
     return 1;
   }
+  if (kill_mode) {
+    int killed = eom_root_session_kill(g_chroot_dir, SIGKILL);
+    if (killed < 0) {
+      fprintf(stderr, "[-] --kill: %s\n", strerror(errno));
+      return 1;
+    }
+    printf("killed %d process(es)%s\n", killed,
+           (g_chroot_dir && *g_chroot_dir) ? " in root" : "");
+    return 0;
+  }
   int rooted = g_chroot_dir && *g_chroot_dir;
   /* Forwarded services stage their mounts under the session tmp root. */
   if ((rooted || tmp_dir || getenv("EOM_TMP_DIR") || enable_x11 || enable_pulseaudio) &&
       eom_tmp_init(tmp_dir))
     die("init /tmp");
-  if ((enable_x11 || enable_pulseaudio || enable_gl) &&
+  if ((enable_x11 || enable_pulseaudio || enable_gpu || enable_vaapi) &&
       eom_hard_mode() == EOM_HARD_MACOS) {
     fprintf(stderr, "[-] graphics forwarding requires an emulated root, not --chroot-hard macos\n");
     return 1;
@@ -2106,13 +2292,15 @@ int eom_main(int argc, const char **argv) {
     fprintf(stderr, "[-] exec: cannot rebuild forwarded services: %s\n", strerror(errno));
     return 1;
   }
-  /* Probe GL first: enable_guest_gl forks a short-lived CGL probe child,
-   * and forking after X11/PulseAudio setup is unsafe (the ObjC runtime may
-   * be mid-initialization in another thread, which aborts the child). */
-  if (enable_gl && enable_guest_gl(rooted)) {
-    fprintf(stderr, "[-] --gl: cannot expose the host GPU OpenGL: %s "
+  if (enable_gpu && enable_guest_gpu(rooted)) {
+    fprintf(stderr, "[-] --gpu: cannot expose the host GPU OpenGL: %s "
                     "(build the guest shims and point ELFONMAC_LIB_PATH at them)\n",
             strerror(errno));
+    return 1;
+  }
+  if (enable_vaapi && enable_guest_vaapi(rooted)) {
+    fprintf(stderr, "[-] --vaapi: %s (run scripts/build-vaapi-shim.sh or set "
+                    "ELFONMAC_VAAPI_LIB_PATH)\n", strerror(errno));
     return 1;
   }
   if (enable_x11 && enable_guest_x11(rooted)) {
@@ -2227,6 +2415,17 @@ int eom_main(int argc, const char **argv) {
     if (realpath(g_guest_elf, guest_real))
       g_guest_elf = strdup(guest_real);
   }
+  /* A child re-exec'd through /proc/self/exe: resolve it now, while the
+   * inherited VFS context still knows the real executable path. Storing
+   * /proc/self/exe as the new context would make the next resolution loop. */
+  if (g_guest_elf && !strcmp(g_guest_elf, "/proc/self/exe")) {
+    char exe[EOM_PATH_CAP];
+    int n = lfs_readlink(g_guest_elf, exe, sizeof(exe) - 1);
+    if (n > 0 && strcmp(exe, "/proc/self/exe")) {
+      exe[n] = '\0';
+      g_guest_elf = strdup(exe);
+    }
+  }
   init_proc_fs();
   /* Applets de dump de bytes: implementacao nativa no host (o caminho
    * readv/TLS do musl nao e suportado pelo Darwin). */
@@ -2288,7 +2487,10 @@ int eom_main(int argc, const char **argv) {
         map_guest_path(elf_path, elf_host_path, sizeof(elf_host_path));
     struct stat st;
     if (exec_mode) {
-      if (!mapped) die("resolve guest exec path");
+      if (!mapped) {
+        fprintf(stderr, "[-] resolve guest exec path '%s': %s\n", elf_path, strerror(errno));
+        exit(1);
+      }
       elf_path = mapped;
     } else if (mapped && (stat(mapped, &st) == 0 || stat(elf_path, &st) != 0))
       elf_path = mapped;
@@ -2307,7 +2509,21 @@ int eom_main(int argc, const char **argv) {
 
   /* Dispatcher: ELF Linux -> ElfOnMac; qualquer outro -> loader do macOS */
   unsigned char magic[4];
-  if (pread(fd, magic, 4, 0) != 4 || memcmp(magic, ELFMAG, SELFMAG) != 0) {
+  ssize_t magic_len = pread(fd, magic, sizeof(magic), 0);
+  eom_exec_plan script;
+  int is_script = !exec_mode && (g_chroot_dir || eom_bind_count()) && magic_len >= 2 &&
+                  magic[0] == '#' && magic[1] == '!';
+  if (is_script) {
+    close(fd);
+    if (eom_exec_prepare(&script, g_guest_elf, argv + 1, arch_machine(), map_guest_path)) {
+      fprintf(stderr, "[-] cannot launch guest script '%s': %s\n", g_guest_elf, strerror(errno));
+      return 126;
+    }
+    elf_path = map_guest_path(script.target, elf_host_path, sizeof(elf_host_path));
+    if (!elf_path || (fd = open(elf_path, O_RDONLY)) < 0)
+      die("open guest script interpreter");
+    g_guest_elf = script.target;
+  } else if (magic_len != sizeof(magic) || memcmp(magic, ELFMAG, SELFMAG) != 0) {
     close(fd);
     if (exec_mode || g_chroot_dir || eom_bind_count()) {
       fprintf(stderr,"[-] guest exec target is not ELF64\n");return 126;
@@ -2338,6 +2554,8 @@ int eom_main(int argc, const char **argv) {
 
   /* Intervalo virtual ocupado pelo binario (ET_EXEC: enderecos absolutos) */
   uint64_t vmin = UINT64_MAX, vmax = 0;
+  uint64_t seg_lo[64], seg_hi[64];
+  int nseg = 0;
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
     if (pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph)) != sizeof(ph))
@@ -2353,6 +2571,11 @@ int eom_main(int argc, const char **argv) {
       continue;
     if (ph.p_vaddr < vmin) vmin = ph.p_vaddr;
     if (ph.p_vaddr + ph.p_memsz > vmax) vmax = ph.p_vaddr + ph.p_memsz;
+    if (nseg < 64) {
+      seg_lo[nseg] = ph.p_vaddr;
+      seg_hi[nseg] = ph.p_vaddr + ph.p_memsz;
+      nseg++;
+    }
   }
   if (vmin == UINT64_MAX)
     die("no PT_LOAD segments");
@@ -2360,10 +2583,74 @@ int eom_main(int argc, const char **argv) {
   uint64_t lo = align_down(vmin), hi = align_up(vmax);
   g_main_image_vmin = lo;
   g_main_image_vmax = hi;
-  if (hi <= lo || hi - lo > EOM_VM_MAX_IMAGE) {
+  if (hi <= lo || hi - lo > EOM_VM_MAX_MAIN_IMAGE) {
     fprintf(stderr, "[-] invalid ELF image span\n");
     close(fd);
     return 1;
+  }
+  /* Page-aligned holes between PT_LOAD segments: unused address space inside
+   * the image that the ARM64 JIT can use for near trampolines. */
+  for (int i = 1; i < nseg; i++) {
+    uint64_t l = seg_lo[i], h = seg_hi[i];
+    int j = i - 1;
+    while (j >= 0 && seg_lo[j] > l) {
+      seg_lo[j + 1] = seg_lo[j];
+      seg_hi[j + 1] = seg_hi[j];
+      j--;
+    }
+    seg_lo[j + 1] = l;
+    seg_hi[j + 1] = h;
+  }
+  uint64_t gap_lo[64], gap_hi[64];
+  int ngap = 0;
+  for (int i = 1; i < nseg; i++) {
+    uint64_t a = align_up(seg_hi[i - 1]), b = align_down(seg_lo[i]);
+    if (b >= a + page_size) {
+      gap_lo[ngap] = a;
+      gap_hi[ngap] = b;
+      ngap++;
+    }
+  }
+  /* Page-aligned holes between allocated sections: linker padding inside a
+   * PT_LOAD that no section uses. The ARM64 shadow trampoline must stay
+   * within +/-128 MiB of its site, so an oversized image needs these. */
+  uint64_t hole_lo[32], hole_hi[32];
+  int nhole = 0;
+  if (eh.e_machine == EM_AARCH64 && eh.e_shoff &&
+      eh.e_shentsize == sizeof(Elf64_Shdr) && eh.e_shnum) {
+    struct sec_span { uint64_t lo, hi; } *ss = calloc(eh.e_shnum, sizeof(*ss));
+    size_t ns = 0;
+    if (ss) {
+      for (int i = 0; i < eh.e_shnum; i++) {
+        Elf64_Shdr sh;
+        if (pread(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != sizeof(sh))
+          continue;
+        if (!(sh.sh_flags & SHF_ALLOC) || !sh.sh_size || sh.sh_addr < lo ||
+            sh.sh_addr >= hi || sh.sh_size > hi - sh.sh_addr)
+          continue;
+        size_t j = ns++;
+        while (j > 0 && ss[j - 1].lo > sh.sh_addr) {
+          ss[j] = ss[j - 1];
+          j--;
+        }
+        ss[j].lo = sh.sh_addr;
+        ss[j].hi = sh.sh_addr + sh.sh_size;
+      }
+      uint64_t run = ns ? ss[0].hi : 0;
+      for (size_t i = 1; i < ns && nhole < 32; i++) {
+        if (ss[i].lo > run) {
+          uint64_t a = align_up(run), b = align_down(ss[i].lo);
+          if (b >= a + 4096) {
+            hole_lo[nhole] = a;
+            hole_hi[nhole] = b;
+            nhole++;
+          }
+        }
+        if (ss[i].hi > run)
+          run = ss[i].hi;
+      }
+      free(ss);
+    }
   }
   /*
    * MAP_FIXED e rejeitado em alguns macOS recentes. Pedimos o endereco
@@ -2378,7 +2665,8 @@ int eom_main(int argc, const char **argv) {
   void *desired = eh.e_type == ET_EXEC ? (void *)lo : NULL;
   void *base = MAP_FAILED;
   void *arm_arena = MAP_FAILED;
-  const size_t arm_arena_size = 128ULL * 1024 * 1024;
+  size_t arm_arena_size = 512ULL * 1024 * 1024;
+  size_t arm_prefix = 0;
   if (eh.e_machine == EM_AARCH64 && eh.e_type == ET_EXEC) {
     /* ET_EXEC nao tem relocacoes: os ponteiros absolutos do binario
      * apontam para os enderecos de link, por isso a imagem tem de ser
@@ -2413,16 +2701,23 @@ int eom_main(int argc, const char **argv) {
     if (eh.e_machine == EM_AARCH64) {
       /* arena reservada mantem imagem + trampolines a alcance de branch */
       if (hi - lo > 127ULL * 1024 * 1024) {
-        /* Too large for the arena (e.g. the bundled zig): map it plainly.
-         * Its svc sites fall back to near JIT pools, which the allocator
-         * already handles. */
-        base = mmap(NULL, hi - lo, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (base == MAP_FAILED)
-          die("mmap load image");
+        /* The image is wider than the branch window: keep free arena space
+         * before it so early sites still get near trampolines. */
+        arm_prefix = 16ULL * 1024 * 1024;
+        arm_arena_size = arm_prefix + (size_t)(hi - lo) + 64ULL * 1024 * 1024;
+        arm_arena = mmap(NULL, arm_arena_size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (arm_arena == MAP_FAILED)
+          die("mmap arena");
+        desired = (uint8_t *)arm_arena + arm_prefix;
+        if (mprotect(desired, hi - lo, PROT_READ | PROT_WRITE) != 0)
+          die("mprotect load image");
+        base = desired;
+        arch_set_arena_range((uint64_t)(uintptr_t)arm_arena, arm_arena_size);
+        elf_dyn_set_map_hint((uintptr_t)arm_arena + arm_arena_size + 0x1000000);
         if (elfonmac_verbose)
-          fprintf(stderr, "[!] large image (%llu MB) mapped outside arena\n",
-                  (unsigned long long)((hi - lo) >> 20));
+          fprintf(stderr, "[+] large image (%llu MB) in arena @ %p\n",
+                  (unsigned long long)((hi - lo) >> 20), arm_arena);
       } else {
         const char *fixed_arena = getenv("EOM_FIXED_LAYOUT");
         if (fixed_arena && fixed_arena[0] == '1') {
@@ -2454,6 +2749,11 @@ int eom_main(int argc, const char **argv) {
         if (mprotect(desired, hi - lo, PROT_READ | PROT_WRITE) != 0)
           die("mprotect load image");
         base = desired;
+        /* Let the ARM64 JIT carve near pools from the arena above the image. */
+        arch_set_arena_range((uint64_t)(uintptr_t)arm_arena, arm_arena_size);
+        /* Cluster guest modules near the arena: the ARM64 JIT patches a
+         * syscall site in each of them and needs to branch there. */
+        elf_dyn_set_map_hint((uintptr_t)arm_arena + arm_arena_size + 0x1000000);
       }
     } else {
       base = mmap(desired, hi - lo, PROT_READ | PROT_WRITE,
@@ -2512,6 +2812,17 @@ int eom_main(int argc, const char **argv) {
     /* Cada imagem tem a sua reserva JIT: em reentrada de exec a anterior
      * nao esta mais ao alcance dos novos sites de syscall. */
     arch_reset_jit_region();
+#ifdef __aarch64__
+    if (arm_prefix) {
+      extern void arch_reserve_pool(uintptr_t, size_t);
+      arch_reserve_pool((uintptr_t)arm_arena, arm_prefix);
+      for (int g = 0; g < (nhole ? nhole : ngap); g++) {
+        uint64_t a = nhole ? hole_lo[g] : gap_lo[g];
+        uint64_t b = nhole ? hole_hi[g] : gap_hi[g];
+        arch_reserve_pool((uintptr_t)((int64_t)a + bias), (size_t)(b - a));
+      }
+    }
+#endif
     jit_region_external = NULL;
     jit_region_external_size = 0;
     jit_region_external_plain = 0;
@@ -2519,6 +2830,9 @@ int eom_main(int argc, const char **argv) {
     jit_region_external_size = 16ULL * 1024 * 1024;
     uintptr_t image_end = (uintptr_t)base + span;
     if (arm_arena != MAP_FAILED) {
+      /* The main trampoline pool occupies the first 16 MiB beyond the
+       * image. Never carve a near pool out of those pages. */
+      arch_set_arena_floor(image_end + jit_region_external_size);
       uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
       if (image_end <= arena_end &&
           jit_region_external_size <= arena_end - image_end) {
@@ -2534,6 +2848,9 @@ int eom_main(int argc, const char **argv) {
           jit_region_external_plain = 1;
         }
       }
+    } else {
+      arch_set_arena_range(0, 0);
+      arch_set_arena_floor(0);
     }
     for (int t = 0; t < 32 && !jit_region_external; t++) {
       uintptr_t hint = image_end + page_size + (uintptr_t)t * 0x400000;
@@ -2816,6 +3133,8 @@ int eom_main(int argc, const char **argv) {
         if (elfonmac_verbose)
           fprintf(stderr, "[+] interp trampoline area @ %p\n", (void *)cand);
       }
+      if ((uintptr_t)ib >= (uintptr_t)arm_arena && (uintptr_t)ib < arena_end)
+        arch_set_arena_floor(cand + (itramp ? itramp_size : 0));
     }
     /* patch dos svc do interprete e protecoes por segmento */
     for (int i = 0; i < ieh.e_phnum; i++) {
@@ -3916,6 +4235,10 @@ int eom_main(int argc, const char **argv) {
   }
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
+  if (is_script) {
+    guest_argc = (int)script.argc;
+    guest_argv = script.argv;
+  }
   const char **exec_guest_argv = NULL;
   if (exec_mode) {
     const char *target_base = strrchr(g_guest_elf, '/');
@@ -4117,7 +4440,7 @@ int eom_main(int argc, const char **argv) {
   arch_set_auxv((uint64_t)base + eh.e_phoff, eh.e_phentsize, eh.e_phnum,
                 (uint64_t)base + (eh.e_entry - lo));
   if (getenv("EOM_JIT_WRITE_OPEN") && pthread_jit_write_protect_supported_np())
-    pthread_jit_write_protect_np(0);
+    eom_jit_protect(0);
   void *entry = has_interp ? (void *)interp_entry
                            : (void *)((uint8_t *)base + (eh.e_entry - lo));
   /* Diagnostic: hardware watchpoint on an absolute guest address from the

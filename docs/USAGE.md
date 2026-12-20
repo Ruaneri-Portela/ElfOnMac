@@ -39,7 +39,7 @@ The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy
 ## Launch interface
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gl]
+ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -52,7 +52,8 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gl]
 | `--bind /absolute/path` | Map the same path in host and guest |
 | `--x11` | Verify the X11 display named by `DISPLAY` (XQuartz) and expose its socket and `XAUTHORITY` inside `--root`; aborts before the guest starts if the display is unusable |
 | `--pulseaudio` | Verify the PulseAudio server (Unix socket from `PULSE_SERVER`, `PULSE_RUNTIME_PATH` or `XDG_RUNTIME_DIR`) with `PULSE_COOKIE`, mask it at `/dev/pulseaudio/native` with the cookie and client config and forward them; aborts before the guest starts if the server is unreachable |
-| `--gl` | Expose the guest GL shim: bind the shim directory at `/run/eom/gl`, force host GPU OpenGL (`EOM_GL_HARDWARE`), and expose the Vulkan shim/MoltenVK when present; aborts before the guest starts if the shim is missing. Guest execs keep the in-process path unless the process already created a CGL context or the target ELF links GL/EGL/Vulkan; `EOM_NO_INPROC_EXEC=1` forces a real re-exec |
+| `--gpu` (`--gl` alias) | Bind the guest GPU shims at `/run/eom/gl`, enable host GPU OpenGL and expose Vulkan/MoltenVK when present. Uses `ELFONMAC_LIB_PATH`, `gl-shim` beside the launcher, or `/tmp/elfonmac_lib` |
+| `--vaapi` | Bind the VA-API shims at `/run/eom/vaapi` and configure libva to load the VideoToolbox driver. Uses `vaapi-shim` beside the launcher or `ELFONMAC_VAAPI_LIB_PATH` |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
 | `--block DEV[,DEV...]` | Expose only these block devices in the guest `/dev` (`all`, `none`; repeatable). Default inside `--root`: none |
 | `--backend native\|hvf` | Select the execution engine (default `native`). `hvf` is the experimental ARM64 Hypervisor.framework runner, available on Apple Silicon builds with `EOM_ENABLE_HVF` (on by default); it accepts only `--root`/`--chroot` and rejects other loader options |
@@ -158,7 +159,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_GUEST_NO_NEW_PRIVS` | Virtual no_new_privs state |
 | `EOM_TMP_DIR` | Guest temp directory shared across execs |
 | `EOM_NATIVE_HELPERS=1` | Opt into legacy host dump/traceroute helpers outside root/binds |
-| `EOM_INPROC_EXEC=1` | Force in-process exec (also overrides the `--gl` re-exec exception; unsafe for forked GL children) |
+| `EOM_INPROC_EXEC=1` | Force in-process exec, overriding the re-exec policy for native graphics frameworks |
 | `EOM_NO_INPROC_EXEC=1` | Disable in-process exec (it is the default inside chroots) |
 | `EOM_BLOCK_SIGCHLD=1` | Strict POSIX SIGCHLD mask semantics |
 | `EOM_NO_SIGALTSTACK=1` | Do not expose the guest alternate signal stack |
@@ -222,7 +223,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_IGNORE_SIGCHLD=1` | Install SIG_IGN for SIGCHLD |
 | **JIT / x18** | |
 | `EOM_X18_REWRITE=1` | Enable the legacy x18 register rewriter |
-| `EOM_X18_SHADOW=0` | Disable x18 shadow trampolines |
+| `EOM_X18_SHADOW=1` | Enable the experimental x18 shadow trampolines (off by default) |
 | `EOM_X18_REWRITE_LIBS=1` | Apply the rewriter to libraries |
 | `EOM_X18_REWRITE_DEBUG=1` | Rewriter traces |
 | `EOM_X18_NO_CACHE=1` | Disable the rewriter patch-list cache |
@@ -245,7 +246,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_SKIP_HANDLER=1` | Skip running guest signal handlers |
 | `EOM_SKIP_FUTEX_WAKE=1` | Ignore futex wake calls |
 | `EOM_ALLOC_CHECK=1` | Allocation canaries |
-| `EOM_GL_HARDWARE=1` | Force the hardware CGL OpenGL path (set by `--gl`) |
+| `EOM_GL_HARDWARE=1` | Force the hardware CGL OpenGL path (set by `--gpu`) |
 | `ELFONMAC_VULKAN_LIBRARY` | MoltenVK dylib used by the Vulkan shim (auto-detected when unset) |
 
 Standard variables inherit the host value: `HOME`, `TMPDIR`, `DISPLAY`,
@@ -261,7 +262,8 @@ PulseAudio discovery variables (`PULSE_SERVER`, `PULSE_COOKIE`,
 | Limit | Default / range |
 | --- | --- |
 | Dynamic guest VM per process | 1 GiB total / 512 MiB per mapping |
-| Main/interpreter/shim image | 256 MiB max; ARM64 main arena may be smaller |
+| Main ELF image | 512 MiB max |
+| Interpreter/shim image | 256 MiB max |
 | Fallback libc heap | 256 MiB total / 128 MiB per allocation |
 | ARM64 JIT allocation | 64 MiB cumulative |
 | `EOM_MAX_FORKS` | 32 lifetime tokens; 0–256 |
@@ -324,16 +326,16 @@ The shim reserves Darwin's `x18` in the LLVM functions generated by Mesa's
 llvmpipe renderer. Disabling Mesa's shader cache keeps the test from loading
 code generated without the shim. Verified with Alpine Mesa 26.3.1 and LLVM 23.1.
 
-### Host GPU OpenGL with `--gl`
+### Host GPU OpenGL with `--gpu`
 
-`--gl` routes fixed-function OpenGL/GLX calls from the guest to a macOS CGL
+`--gpu` routes fixed-function OpenGL/GLX calls from the guest to a macOS CGL
 context on the host GPU. Build the ARM64 guest shims with `binutils` and
-`musl-dev` installed in the Alpine rootfs, then run with `--gl`:
+`musl-dev` installed in the Alpine rootfs, then run with `--gpu`:
 
 ```sh
 sh scripts/build-gl-shim.sh            # output: build/gl-shim/{libGL.so.1,libvulkan.so.1}
 DISPLAY=unix/:0 ELFONMAC_LIB_PATH="$PWD/build/gl-shim" \
-timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gl \
+timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
   /usr/bin/glxgears
 ```
 
@@ -359,6 +361,42 @@ GL programs started from a guest shell work as well: with
 re-entering the forked image (CGL/Objective-C is not fork-safe), and the
 forwarded X11/PulseAudio masks are rebuilt from the saved `EOM_*` paths.
 `glxinfo` is supported through the shim's GLX 1.3/1.4 entry points.
+
+### VA-API video acceleration
+
+Build the opt-in ELF driver against Alpine's `libva-dev`, `musl-dev` and
+`binutils`. The native backend uses hardware VideoToolbox sessions; `/dev/null`
+is the display shim's placeholder fd and does not require a DRM device.
+
+```sh
+sh scripts/build-vaapi-shim.sh assets/eom-alpine build/vaapi-shim
+timeout -k 1 10 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+  /usr/bin/vainfo --display drm --device /dev/null
+
+timeout -k 1 30 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+  /usr/bin/ffmpeg \
+  -init_hw_device vaapi=eom:/dev/null -filter_hw_device eom \
+  -i /tmp/input.mp4 -an -vf format=nv12,hwupload \
+  -c:v h264_vaapi -profile:v main -rc_mode VBR -b:v 2M -bf 0 \
+  -f h264 /tmp/output.h264
+```
+
+For FFmpeg decoding, use `-hwaccel vaapi -hwaccel_device /dev/null
+-hwaccel_output_format vaapi` before the input and `-vf hwdownload,format=nv12`
+to retrieve the frames. With `--x11 --gpu --vaapi`, mpv can use
+`--hwdec=vaapi-copy --vaapi-device=/dev/null --vo=gpu --gpu-context=x11egl`
+for hardware decode with copy-back.
+
+`VAProfileNone` with `VAEntrypointVideoProc` exposes the video processor:
+NV12 copy, crop and nearest-neighbour scaling through FFmpeg's
+`scale_vaapi` filter. Only scaling and cropping are implemented; filters,
+rotation, mirroring, blending and extra outputs are reported as unsupported.
+
+The current driver supports progressive 8-bit H.264 Main with NV12 buffers,
+VBR encoding without B-frames, and decoding with a single active reference
+per list. DMA-BUF export, zero-copy rendering, Wayland and other codecs and
+profiles are outside this implementation. The round-trip test and desktop
+sweep are described in [Testing](TESTING.md).
 
 ### Graphical apps with `--x11` and `--pulseaudio`
 

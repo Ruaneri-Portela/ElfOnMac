@@ -49,6 +49,7 @@ void arch_add_exec_range(uint64_t addr, size_t size);
 void arch_reset_exec_ranges(void);
 int arch_is_exec_addr(uint64_t vaddr);
 int eom_hw_watch(uintptr_t addr);
+int eom_hw_watch_all(uintptr_t addr);
 int eom_hw_watch_clear(void);
 int eom_hw_singlestep(int enable);
 void arch_add_imm_addr(uint64_t vaddr);
@@ -241,6 +242,10 @@ long hook_unshare(int flags);
 long hook_reboot(int magic1, int magic2, int cmd, void *arg);
 /* ARM64 trampoline diagnostic: frame bookkeeping mismatch on release. */
 void eom_frame_violation(uint64_t frame_top, uint64_t frame);
+/* ARM64: dump the per-thread ring of recent syscall entries (crash handler). */
+void eom_syscall_ring_dump(void);
+/* Dump the per-thread ring of failed opens (path + errno). */
+void eom_open_fail_dump(void);
 long hook_sethostname(const char *name, size_t len);
 long hook_getcpu(unsigned *cpu, unsigned *node, void *cache);
 long hook_fallocate(int fd, int mode, long off, long len);
@@ -366,6 +371,11 @@ extern size_t jit_region_external_size;
 #define LINUX_O_NOFOLLOW 0x20000
 /* x86-64 has no JIT save-frame cursor; returns NULL. */
 void *eom_cur_frame(void);
+/* Per-thread JIT W^X state (0 = writable). Records the caller of the last
+ * enable for crash diagnostics. */
+void eom_jit_protect(int enable);
+int eom_jit_protect_state(uintptr_t *caller);
+int eom_jit_protect_history(uintptr_t *out, int max);
 void *hook_brk_g(void *addr);
 int eom_hw_watch_extra(uintptr_t addr);
 void arch_reset_jit_region(void);
@@ -581,14 +591,16 @@ extern void *guest_brk_cur;
 extern void *guest_mmap_arena;
 extern size_t guest_mmap_used;
 
+/* Register the loader's PROT_NONE arena so near JIT pools can be carved
+ * from it when no free address space exists around a syscall site. */
+void arch_set_arena_range(uint64_t base, uint64_t size);
+/* Lower bound for JIT pools carved from the arena. */
+void arch_set_arena_floor(uintptr_t floor);
 #ifdef __aarch64__
 void run_linux_entry(void (*entry)(void), int argc, const char **argv,
                      void *stack_top)
     __attribute__((noreturn));
 void scan_for_syscalls(void *seg, size_t size, void *stack);
-/* Register the loader's PROT_NONE arena so near JIT pools can be carved
- * from it when no free address space exists around a syscall site. */
-void arch_set_arena_range(uint64_t base, uint64_t size);
 void arch_reset_jit_region(void);
 /* Reserve trampoline space adjacent to the module being patched. */
 void arch_set_module_jit(void *region, size_t size);
@@ -606,6 +618,7 @@ extern uint8_t trampoline_defined_syscall_end[];
 extern uint8_t trampoline_undefined_syscall[];
 extern uint8_t trampoline_undefined_syscall_patch_stack[];
 extern uint8_t trampoline_undefined_syscall_patch_function[];
+extern uint8_t trampoline_undefined_syscall_patch_x18_enter[];
 extern uint8_t trampoline_undefined_syscall_patch_jit_top_fn[];
 extern uint8_t trampoline_undefined_syscall_patch_fallback_fn[];
 extern uint8_t trampoline_undefined_syscall_patch_retaddr_arg[];
@@ -620,6 +633,11 @@ extern uint8_t run_linux_entry_end[];
  * top-16 is a cursor: the base of the innermost live save frame. */
 void *eom_jit_stack_top(void);
 void *eom_cur_frame(void);
+/* Per-thread JIT W^X state (0 = writable). Records the caller of the last
+ * enable for crash diagnostics. */
+void eom_jit_protect(int enable);
+int eom_jit_protect_state(uintptr_t *caller);
+int eom_jit_protect_history(uintptr_t *out, int max);
 uint64_t eom_guest_tp_fallback(void);
 extern __thread uintptr_t g_thread_guest_tp_good;
 

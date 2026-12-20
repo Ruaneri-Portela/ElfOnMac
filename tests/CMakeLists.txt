@@ -46,7 +46,7 @@ eom_regression(network_policy network_policy_test.c
   ${EOM_ROOT}/src/lib/net/interface_policy.c)
 eom_regression(host_compat host_compat_test.c ${EOM_ROOT}/src/lib/sys/host_compat.c)
 eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
-eom_regression(dynload dynload_test.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
+eom_regression(dynload dynload_test.c dynload_tls_stub.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
 eom_regression(software_gl software_gl_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
 target_link_libraries(software_gl_test PRIVATE m)
 eom_regression(opencl_handles opencl_handles_test.c
@@ -72,6 +72,10 @@ if(APPLE)
     ${EOM_ROOT}/src/lib/bind/graphics/opencl_handles.c
     ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
   target_link_libraries(opencl_dispatch_test PRIVATE "-framework OpenCL")
+  eom_regression(video_toolbox video_toolbox_test.c ${EOM_ROOT}/src/lib/bind/graphics/video_toolbox.c)
+  target_link_libraries(video_toolbox_test PRIVATE
+    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
+  set_tests_properties(video_toolbox_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")

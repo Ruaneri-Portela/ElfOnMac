@@ -14,7 +14,10 @@
 #define MAX_REGIONS 4096
 typedef struct { uintptr_t lo,hi; int image,prot,anonymous,shared; } region;
 static region regions[MAX_REGIONS];
-static size_t count,used,page,budget=1024ULL*1024*1024,single=512ULL*1024*1024;
+/* Desktop guests reserve large address-space pools up front (Chromium's
+ * allocator reserves 32 GiB PROT_NONE), so the defaults must not treat the
+ * virtual reservation as committed memory. */
+static size_t count,used,page,budget=8ULL*1024*1024*1024*1024,single=4ULL*1024*1024*1024*1024;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static void prepare_fork(void){pthread_mutex_lock(&lock);}
@@ -48,8 +51,24 @@ static int covered(uintptr_t lo,uintptr_t hi,int dynamic,int require,int anonymo
   return cur>=hi;
 }
 static int vmdbg(void){return getenv("EOM_VMDEBUG")!=NULL;}
+static int vmcheck(void){
+  static int v=-1;
+  if(v<0)v=getenv("EOM_VMCHECK")!=NULL;
+  return v;
+}
 static void insert(region r){
   if(vmdbg())fprintf(stderr,"[VM] insert %#lx-%#lx prot=%d\n",(unsigned long)r.lo,(unsigned long)r.hi,r.prot);
+  if(vmcheck()){
+    /* The table feeds every guest address translation: an overlap means two
+     * live mappings claim the same pages and the guest heap can corrupt. */
+    for(size_t k=0;k<count;k++)
+      if(!(r.hi<=regions[k].lo||r.lo>=regions[k].hi))
+        fprintf(stderr,"[VM] OVERLAP new=%#lx-%#lx old=%#lx-%#lx count=%zu\n",
+                (unsigned long)r.lo,(unsigned long)r.hi,
+                (unsigned long)regions[k].lo,(unsigned long)regions[k].hi,count);
+    if(count>=MAX_REGIONS)
+      fprintf(stderr,"[VM] OVERFLOW count=%zu MAX=%d\n",count,MAX_REGIONS);
+  }
   size_t i=0;while(i<count&&regions[i].lo<r.lo)i++;
   memmove(regions+i+1,regions+i,(count-i)*sizeof(region));
   regions[i]=r;count++;
@@ -134,13 +153,23 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
   if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC)){errno=EINVAL;return MAP_FAILED;}
   pthread_mutex_lock(&lock);
   void *p=MAP_FAILED;
-  if(n>single||count>MAX_REGIONS-3){errno=ENOMEM;goto done;}
+  if(n>single||count>MAX_REGIONS-3){
+    if(vmdbg())fprintf(stderr,"[VM] reject len=%#zx single=%#zx count=%zu\n",n,single,count);
+    errno=ENOMEM;goto done;
+  }
+  int honor_hint=0,fixed_hint=0;
   if(noreplace){
     if(!addr||overlap(lo,hi)){errno=EEXIST;goto done;}
     /* Never use destructive MAP_FIXED for a new address. */
-    flags&=~MAP_FIXED;fixed=0;
+    flags&=~MAP_FIXED;fixed=0;honor_hint=1;
   }else if(fixed){
-    if(!covered(lo,hi,1,0,0)){errno=EPERM;goto done;}
+    if(!covered(lo,hi,1,0,0)){
+      /* MAP_FIXED over a range this guest does not own: never replace an
+       * existing mapping, but honour the address when it is free (the
+       * Chromium allocator reserves fixed address-space pools). */
+      if(overlap(lo,hi)){errno=EPERM;goto done;}
+      flags&=~MAP_FIXED;fixed=0;honor_hint=1;fixed_hint=1;
+    }
     if(getenv("ELFONMAC_DEBUG")){
       for(size_t i=0;i<count;i++){
         region *r=&regions[i];
@@ -153,7 +182,7 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     }
   }
   if(!fixed&&n>budget-used){errno=ENOMEM;goto done;}
-  if(!fixed&&!noreplace&&fixed_layout())
+  if(!fixed&&!honor_hint&&fixed_layout())
     p=fixed_alloc(n,prot,flags,fd,off);
   else if (padding) {
     /* Leave gaps on both sides for ARM64 branch trampolines. One end
@@ -168,12 +197,19 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
   } else
     p=mmap(addr,n,prot,flags,fd,off);
   if(p==MAP_FAILED)goto done;
-  if(noreplace&&p!=addr){munmap(p,n);p=MAP_FAILED;errno=EEXIST;goto done;}
+  if(honor_hint&&p!=addr){
+    if(vmdbg())fprintf(stderr,"[VM] hint %#lx not honoured (got %#lx len=%#zx)\n",
+                      (unsigned long)addr,(unsigned long)p,n);
+    munmap(p,n);p=MAP_FAILED;errno=fixed_hint?EPERM:EEXIST;goto done;
+  }
   lo=(uintptr_t)p;hi=lo+n;
   if(fixed)erase(lo,hi);
   insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),!!(flags&MAP_SHARED)});
   used+=n;coalesce();
 done:
+  if(vmdbg()&&len>(1ULL<<30))
+    fprintf(stderr,"[VM] big map addr=%p len=%#zx prot=%d flags=%#x -> %p errno=%d\n",
+            addr,len,prot,flags,p,errno);
   {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
   return p;
 }

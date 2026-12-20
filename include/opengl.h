@@ -52,7 +52,9 @@ enum {
   /* Core-profile CGL context used by the EGL shim. */
   GL_OP_CREATE_CONTEXT = 252,
   GL_OP_EGL_MAKECURRENT = 253,
-  GL_OP_EGL_SWAP = 254
+  GL_OP_EGL_SWAP = 254,
+  GL_OP_GLX_CURRENT = 255,
+  GL_OP_GLX_BIND = 256
 };
 
 /* Inicializa o modulo (contexto OpenGL + conexao X11). */

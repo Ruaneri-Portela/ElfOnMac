@@ -84,7 +84,13 @@ _eom_stub_start_begin:
     mov x2, x22
     blr x9
     b 2b
-3:  mov x0, x20
+3:  ldr x10, [x23, #56]
+    cbz x10, 7f
+    mov x0, x20
+    mov x1, x21
+    mov x2, x19
+    blr x10
+7:  mov x0, x20
     mov x1, x21
     mov x2, x22
     blr x19
