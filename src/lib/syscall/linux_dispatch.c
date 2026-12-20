@@ -5836,6 +5836,24 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
       mm.msg_controllen = (socklen_t)n;
     }
   }
+  if (elf_debug()) {
+    const struct iovec *iv = (const struct iovec *)m->msg_iov;
+    const unsigned char *head = iv && iv->iov_base && iv->iov_len ? iv->iov_base : NULL;
+    fprintf(stderr, "[MSG] send fd=%d iov=%zu ctl=%zu head=%02x%02x%02x%02x", fd,
+            (size_t)m->msg_iovlen, (size_t)m->msg_controllen, head ? head[0] : 0,
+            head ? head[1] : 0, head ? head[2] : 0, head ? head[3] : 0);
+    if (m->msg_control && m->msg_controllen >= sizeof(struct linux_cmsghdr)) {
+      const struct linux_cmsghdr *lc = (const struct linux_cmsghdr *)m->msg_control;
+      if (lc->cmsg_level == 1 && lc->cmsg_type == 1) {
+        int nf = (int)((lc->cmsg_len - sizeof(*lc)) / sizeof(int));
+        const int *fds = (const int *)((const char *)lc + sizeof(*lc));
+        fprintf(stderr, " fds=");
+        for (int k = 0; k < nf && k < 4; k++)
+          fprintf(stderr, "%d,", fds[k]);
+      }
+    }
+    fprintf(stderr, "\n");
+  }
   return RET(sendmsg(fd, &mm, eom_host_msg_flags(flags)));
 }
 long hook_recvmsg(int fd, void *msg, int flags) {
@@ -5908,6 +5926,24 @@ long hook_recvmsg(int fd, void *msg, int flags) {
                                                          m->msg_name, m->msg_namelen);
     if (m->msg_control)
       m->msg_controllen = cmsg_mac_to_lin(cbuf, mm.msg_controllen, m->msg_control, guest_ctrl);
+    if (elf_debug()) {
+      const struct iovec *iv = (const struct iovec *)m->msg_iov;
+      const unsigned char *head = iv && iv->iov_base && iv->iov_len ? iv->iov_base : NULL;
+      fprintf(stderr, "[MSG] recv fd=%d r=%ld ctl=%zu head=%02x%02x%02x%02x", fd, r,
+              (size_t)m->msg_controllen, head ? head[0] : 0, head ? head[1] : 0,
+              head ? head[2] : 0, head ? head[3] : 0);
+      if (m->msg_control && m->msg_controllen >= sizeof(struct linux_cmsghdr)) {
+        const struct linux_cmsghdr *lc = (const struct linux_cmsghdr *)m->msg_control;
+        if (lc->cmsg_level == 1 && lc->cmsg_type == 1) {
+          int nf = (int)((lc->cmsg_len - sizeof(*lc)) / sizeof(int));
+          const int *fds = (const int *)((const char *)lc + sizeof(*lc));
+          fprintf(stderr, " fds=");
+          for (int k = 0; k < nf && k < 4; k++)
+            fprintf(stderr, "%d,", fds[k]);
+        }
+      }
+      fprintf(stderr, "\n");
+    }
     /* SO_PASSCRED: synthesize the Linux SCM_CREDENTIALS cmsg from the peer,
      * since Darwin never reports sender credentials. */
     if (r > 0 && passcred_fd(fd) && m->msg_control) {
