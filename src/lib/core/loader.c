@@ -3002,16 +3002,31 @@ int eom_main(int argc, const char **argv) {
       uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
       if (image_end <= arena_end &&
           jit_region_external_size <= arena_end - image_end) {
-        void *j = mmap((void *)image_end, jit_region_external_size,
-                       PROT_READ | PROT_WRITE | PROT_EXEC,
-                       MAP_PRIVATE | MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
-        if (j != MAP_FAILED)
+        /* MAP_JIT cannot be combined with MAP_FIXED (EINVAL). The arena is
+         * this loader's own PROT_NONE reservation, so release the range and
+         * re-map it as MAP_JIT with the address as a hint. MAP_JIT matters:
+         * it lets W^X toggling be per-thread, while the mprotect fallback is
+         * process-wide and races with threads executing trampolines. */
+        int released = munmap((void *)image_end, jit_region_external_size) == 0;
+        void *j = MAP_FAILED;
+        if (released)
+          j = mmap((void *)image_end, jit_region_external_size,
+                   PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (j == (void *)image_end)
           jit_region_external = j;
-        else if (mprotect((void *)image_end, jit_region_external_size,
-                          PROT_READ | PROT_WRITE) == 0 &&
-                 mprotect((void *)image_end, page_size, PROT_READ | PROT_EXEC) == 0) {
-          jit_region_external = (void *)image_end;
-          jit_region_external_plain = 1;
+        else {
+          if (j != MAP_FAILED)
+            munmap(j, jit_region_external_size);
+          if (released)
+            (void)mmap((void *)image_end, jit_region_external_size, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+          if (mprotect((void *)image_end, jit_region_external_size,
+                       PROT_READ | PROT_WRITE) == 0 &&
+              mprotect((void *)image_end, page_size, PROT_READ | PROT_EXEC) == 0) {
+            jit_region_external = (void *)image_end;
+            jit_region_external_plain = 1;
+          }
         }
       }
     } else {
