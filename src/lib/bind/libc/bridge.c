@@ -3422,7 +3422,16 @@ static void *guest_dlsym(void *handle,const char *symbol) {
     if(address)ret=(void *)(uintptr_t)address;
   } else {
     extern uint64_t elf_dyn_resolve(const char *name);
-    uint64_t address=elf_dyn_resolve(symbol);
+    uint64_t address=0;
+    /* RTLD_NEXT must not hand a library its own allocator interposer. */
+    if(!strcmp(symbol,"malloc")||!strcmp(symbol,"free")||
+       !strcmp(symbol,"calloc")||!strcmp(symbol,"realloc")||
+       !strcmp(symbol,"reallocarray")||!strcmp(symbol,"memalign")||
+       !strcmp(symbol,"posix_memalign")||!strcmp(symbol,"aligned_alloc")||
+       !strcmp(symbol,"valloc")||!strcmp(symbol,"malloc_usable_size")||
+       !strcmp(symbol,"mallinfo2"))
+      address=eom_libc_resolve(symbol);
+    if(!address)address=elf_dyn_resolve(symbol);
     /* RTLD_NEXT (and other opaque handles): the guest's libc may not be a
      * dlsym-visible object in the link map, but the stub still provides the
      * Linux entry point. Chromium resolves close() this way. */

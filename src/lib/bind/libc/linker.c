@@ -577,8 +577,19 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
         value=(uintptr_t)ptr(im,s.st_value,s.st_size?s.st_size:1,0);
         if(!value)return -1;
       }else{
-        value=elf_dyn_resolve(str+s.st_name);
-        if(!value)value=eom_libc_resolve(str+s.st_name);
+        /* The process allocator must stay the stub's: a guest library that
+         * interposes malloc (gprofng) would otherwise recurse into itself
+         * and mix allocators with the stub's own allocations. */
+        const char *sname=str+s.st_name;
+        int allocator=!strcmp(sname,"malloc")||!strcmp(sname,"free")||
+                      !strcmp(sname,"calloc")||!strcmp(sname,"realloc")||
+                      !strcmp(sname,"reallocarray")||!strcmp(sname,"memalign")||
+                      !strcmp(sname,"posix_memalign")||!strcmp(sname,"aligned_alloc")||
+                      !strcmp(sname,"valloc")||!strcmp(sname,"malloc_usable_size")||
+                      !strcmp(sname,"mallinfo2");
+        value=allocator?eom_libc_resolve(sname):0;
+        if(!value)value=elf_dyn_resolve(sname);
+        if(!value)value=eom_libc_resolve(sname);
         if(!value && ELF64_ST_BIND(s.st_info)!=STB_WEAK){
           fprintf(stderr,"[-] libc stub: unsupported symbol %s\n",str+s.st_name);
           return -1;
