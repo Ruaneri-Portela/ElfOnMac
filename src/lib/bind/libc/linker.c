@@ -322,10 +322,26 @@ uint64_t eom_tls_module_offset(unsigned module) {
 
 /* TLSDESC resolver: x0 is the descriptor itself (aarch64 ABI), and its
  * second word is the TP-relative offset the caller adds to the thread
- * pointer. Same layout as musl's __tlsdesc_static. */
+ * pointer. Same layout as musl's __tlsdesc_static.
+ *
+ * The AArch64 SysV ABI requires a resolver to preserve every general-purpose
+ * and SIMD&FP register it modifies except x0, x1, x30 and the flags: callers
+ * keep live values in caller-saved registers (libpython keeps x8 across the
+ * call). A C function cannot promise that, so the ARM64 version is written
+ * in assembly and only touches x0. */
+#if defined(__aarch64__) || defined(__arm64__)
+__attribute__((naked)) uint64_t eom_tlsdesc_static(uint64_t *desc) {
+  __asm__ volatile("cbz x0, 1f\n"
+                   "ldr x0, [x0, #8]\n"
+                   "ret\n"
+                   "1: mov x0, #0\n"
+                   "ret\n");
+}
+#else
 uint64_t eom_tlsdesc_static(uint64_t *desc) {
   return desc ? desc[1] : 0;
 }
+#endif
 static int tls_register(const uint8_t *, size_t, size_t, size_t, int, unsigned *);
 
 /* Look up an undefined TLS symbol in the registered modules. */
