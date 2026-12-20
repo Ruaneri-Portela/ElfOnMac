@@ -1,8 +1,56 @@
 #include "elfonmac.h"
 #include "linuxfs.h"
+#include "x18_abi.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__arm64__) || defined(__aarch64__)
+#include <errno.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* Probe the sibling before replacing the process. Never rerun an ELF after
+ * it has started: guest side effects may already have occurred. */
+static int legacy_launcher(char path[PATH_MAX])
+{
+    char exe[PATH_MAX], real[PATH_MAX];
+    uint32_t size = sizeof(exe);
+    if (dyld_get_program_sdk_version() < 0x000d0000 ||
+        _NSGetExecutablePath(exe, &size) || !realpath(exe, real))
+        return 0;
+    char *slash = strrchr(real, '/');
+    if (!slash) return 0;
+    *slash = '\0';
+    if (snprintf(path, PATH_MAX, "%s/ElfOnMac-legacy", real) >= PATH_MAX ||
+        access(path, X_OK))
+        return 0;
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        execl(path, path, "--eom-probe-legacy", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); }
+    while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static const char *x18_request(const char *cli)
+{
+    const char *v;
+    if (cli) return cli;
+    if ((v = getenv("EOM_X18_MODE"))) return v;
+    if ((v = getenv("EOM_X18_ABI")) && !strcmp(v, "1")) return "custom";
+    if (getenv("EOM_X18_CUSTOM")) return "custom";
+    if ((v = getenv("EOM_X18_REWRITE")) && !strcmp(v, "1")) return "rewrite";
+    return "auto";
+}
+#endif
+
 #ifdef EOM_ENABLE_HVF
 #include "src/lib/engine/hvf/arm64/runtime.h"
 #endif
@@ -30,6 +78,12 @@ static int hvf_set_root(const char *path)
 int main(int argc, const char **argv)
 {
     const char *eng = "native";
+    const char *x18 = NULL;
+#if defined(__arm64__) || defined(__aarch64__)
+    if (argc == 2 && !strcmp(argv[1], "--eom-probe-legacy"))
+        return dyld_get_program_sdk_version() < 0x000d0000 &&
+               eom_x18_configure("legacy") == 0 ? 0 : 1;
+#endif
     const char **filt = calloc((size_t)argc + 1, sizeof(*filt));
     if (!filt) return 1;
     int n = 0, guest_start = -1;
@@ -49,21 +103,55 @@ int main(int argc, const char **argv)
             continue;
         }
         if (!strncmp(a, "--backend=", 10)) { eng = a + 10; continue; }
+        if (!strcmp(a, "--x18")) {
+            if (i == argc) { fprintf(stderr, "missing --x18 value\n"); free(filt); return 2; }
+            x18 = argv[i++];
+            continue;
+        }
+        if (!strncmp(a, "--x18=", 6)) { x18 = a + 6; continue; }
         filt[n++] = a;
         if (takes_value(a)) {
             if (i == argc) { fprintf(stderr, "missing value for %s\n", a); free(filt); return 2; }
             filt[n++] = argv[i++];
         }
     }
-    if (guest_start >= 0)
-        eom_title_reexec(filt[guest_start], argc, argv);
     if (!strcmp(eng, "native")) {
-        int rc = eom_main(n, filt);
+#if defined(__arm64__) || defined(__aarch64__)
+        const char *request = x18_request(x18);
+        int rc = eom_x18_configure(request);
+        int automatic = !*request || !strcmp(request, "auto");
+        if ((automatic && rc == 0 &&
+             eom_x18_strategy() == EOM_X18_STRATEGY_REWRITE) ||
+            (!strcmp(request, "legacy") && rc != 0)) {
+            char sibling[PATH_MAX];
+            if (legacy_launcher(sibling)) {
+                execv(sibling, (char *const *)argv);
+                if (getenv("ELFONMAC_VERBOSE")) perror(sibling);
+            }
+        }
+        if (rc != 0) {
+            fprintf(stderr, "[-] x18 strategy '%s' is unavailable or failed its startup probe\n", request);
+            free(filt);
+            return 2;
+        }
+        /* Preserve a forced CLI choice across guest execve. */
+        if (x18 && setenv("EOM_X18_MODE", request, 1) != 0) {
+            perror("EOM_X18_MODE");
+            free(filt);
+            return 1;
+        }
+#endif
+        if (guest_start >= 0)
+            eom_title_reexec(filt[guest_start], argc, argv);
+        int result = eom_main(n, filt);
         free(filt);
-        return rc;
+        return result;
     }
 #ifdef EOM_ENABLE_HVF
     if (!strcmp(eng, "hvf")) {
+        if (x18) { fprintf(stderr, "hvf: --x18 is a native backend option\n"); free(filt); return 2; }
+        if (guest_start >= 0)
+            eom_title_reexec(filt[guest_start], argc, argv);
         int end = guest_start < 0 ? n : guest_start;
         if (end > 1 && !strcmp(filt[end-1], "--")) end--;
         for (int i = 1; i < end; i++) {
