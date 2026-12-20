@@ -458,9 +458,10 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         fprintf(stderr, "[FW] done seq=%u r=%d woken=%d intr=%d\n", w.seq, r,
                 w.woken, w.interrupted);
       waiter_t **p = &waiters;
-      while (*p != &w)
+      while (*p && *p != &w)
         p = &(*p)->next;
-      *p = w.next;
+      if (*p == &w)
+        *p = w.next;
     }
     queue_depth = 0;
     pthread_mutex_unlock(&queue_lock);
