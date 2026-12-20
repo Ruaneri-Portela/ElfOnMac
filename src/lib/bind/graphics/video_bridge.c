@@ -1,10 +1,13 @@
 #include "video_bridge.h"
 #include "opencl_memory.h"
 #include "video_toolbox.h"
+#include <CoreVideo/CVPixelBufferIOSurface.h>
 
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -20,6 +23,103 @@ int eom_host_video_active(void) { return atomic_load(&owner) != 0; }
 static int valid_buffer(uint64_t address, uint64_t size, int writable) {
   return address && size && size <= EOM_VIDEO_MAX_BYTES &&
          eom_opencl_guest_range((uintptr_t)address, (size_t)size, writable);
+}
+
+/* The guest allocation is only a key until a CPU consumer requests its pixels.
+ * Entries belong to the process and are protected by session_lock. */
+struct native_surface {
+  uint64_t address, size;
+  unsigned width, height;
+  CVPixelBufferRef frame;
+};
+static struct native_surface native_surfaces[512];
+
+static struct native_surface *find_surface(uint64_t address) {
+  for (size_t i = 0; i < sizeof(native_surfaces) / sizeof(native_surfaces[0]); i++)
+    if (native_surfaces[i].address == address)
+      return &native_surfaces[i];
+  return NULL;
+}
+
+static void drop_frame(struct native_surface *surface) {
+  if (surface->frame)
+    CVPixelBufferRelease(surface->frame);
+  surface->frame = NULL;
+}
+
+static int download_surface(struct native_surface *surface) {
+  CVPixelBufferRef frame = surface->frame;
+  if (!frame)
+    return 0;
+  if (!valid_buffer(surface->address, surface->size, 1) ||
+      CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly))
+    return -1;
+  uint8_t *output = (uint8_t *)(uintptr_t)surface->address;
+  int result = 0;
+  for (unsigned plane = 0; plane < 2; plane++) {
+    const uint8_t *input = CVPixelBufferGetBaseAddressOfPlane(frame, plane);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(frame, plane);
+    if (!input || stride < surface->width) {
+      result = -1;
+      break;
+    }
+    for (unsigned row = 0; row < (surface->height >> plane); row++) {
+      memcpy(output, input, surface->width);
+      output += surface->width;
+      input += stride;
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+  if (!result) {
+    if (getenv("EOM_VAAPI_DEBUG"))
+      fprintf(stderr, "[VIDEO] native surface download\n");
+    drop_frame(surface); /* CPU storage is now authoritative, including future writes. */
+  }
+  return result;
+}
+
+static long surface_request(const eom_video_request *req) {
+  if (!req->output)
+    return -1;
+  struct native_surface *surface = find_surface(req->output);
+  if (req->operation == EOM_VIDEO_REGISTER_SURFACE) {
+    if (!req->width || !req->height || req->width > 4096 || req->height > 4096 ||
+        ((req->width | req->height) & 1) ||
+        req->output_size != (uint64_t)req->width * req->height * 3 / 2 ||
+        !valid_buffer(req->output, req->output_size, 1))
+      return -1;
+    if (surface)
+      return surface->size == req->output_size && surface->width == req->width &&
+                     surface->height == req->height ? 0 : -1;
+    for (size_t i = 0; i < sizeof(native_surfaces) / sizeof(native_surfaces[0]); i++) {
+      if (!native_surfaces[i].address) {
+        native_surfaces[i] = (struct native_surface){
+            .address = req->output, .size = req->output_size,
+            .width = req->width, .height = req->height};
+        return 0;
+      }
+    }
+    return -1;
+  }
+  if (!surface || surface->size != req->output_size)
+    return -1;
+  if (req->operation == EOM_VIDEO_DOWNLOAD_SURFACE)
+    return download_surface(surface);
+  if (req->operation == EOM_VIDEO_ALIAS_SURFACE) {
+    struct native_surface *source = req->input ? find_surface(req->input) : NULL;
+    if (!source || !source->frame || source->size != req->input_size ||
+        source->width != surface->width || source->height != surface->height)
+      return -1;
+    CVPixelBufferRef frame = CVPixelBufferRetain(source->frame);
+    drop_frame(surface);
+    surface->frame = frame;
+    if (getenv("EOM_VAAPI_DEBUG"))
+      fprintf(stderr, "[VIDEO] native surface VPP passthrough\n");
+    return 0;
+  }
+  drop_frame(surface);
+  *surface = (struct native_surface){0};
+  return 0;
 }
 
 static long open_session(const eom_video_request *req) {
@@ -66,6 +166,8 @@ static long open_session(const eom_video_request *req) {
 }
 
 static long run_request(const eom_video_request *req) {
+  if (req->operation >= EOM_VIDEO_REGISTER_SURFACE)
+    return surface_request(req);
   if (req->operation == EOM_VIDEO_PROBE)
     return eom_video_capabilities(req->profile);
   if (req->operation == EOM_VIDEO_OPEN_ENCODER || req->operation == EOM_VIDEO_OPEN_DECODER)
@@ -86,13 +188,48 @@ static long run_request(const eom_video_request *req) {
     uint8_t *output = (uint8_t *)(uintptr_t)req->output;
     if (req->operation == EOM_VIDEO_ENCODE) {
       size_t written;
-      if (eom_video_encode(session, input, req->input_size, req->keyframe, output,
-                                req->output_size, &written))
-        return -1;
+      struct native_surface *surface = find_surface(req->input);
+      if (surface && surface->frame && surface->size == req->input_size &&
+          eom_video_frame_matches(session, surface->frame)) {
+        if (getenv("EOM_VAAPI_DEBUG"))
+          fprintf(stderr, "[VIDEO] native surface encode\n");
+        if (eom_video_encode_frame(session, surface->frame, req->keyframe, output,
+                                   req->output_size, &written))
+          return -1;
+      } else {
+        if (surface && download_surface(surface))
+          return -1;
+        if (eom_video_encode(session, input, req->input_size, req->keyframe, output,
+                             req->output_size, &written))
+          return -1;
+      }
       return (long)written;
     }
-    if (req->operation == EOM_VIDEO_DECODE)
-      return eom_video_decode(session, input, req->input_size, output, req->output_size);
+    if (req->operation == EOM_VIDEO_DECODE) {
+      struct native_surface *surface = find_surface(req->output);
+      if (!surface)
+        return eom_video_decode(session, input, req->input_size, output, req->output_size);
+      CVPixelBufferRef frame = eom_video_decode_frame(session, input, req->input_size,
+                                                      req->output_size);
+      if (!frame)
+        return -1;
+      if (surface->size == req->output_size &&
+          CVPixelBufferGetWidth(frame) == surface->width &&
+          CVPixelBufferGetHeight(frame) == surface->height &&
+          eom_video_frame_matches(session, frame) && CVPixelBufferGetIOSurface(frame)) {
+        drop_frame(surface);
+        surface->frame = frame; /* transfer the decoder's retained reference */
+        if (getenv("EOM_VAAPI_DEBUG"))
+          fprintf(stderr, "[VIDEO] native surface decode\n");
+        return 0;
+      }
+      /* Preserve legacy packed output for unsupported layouts or dimensions. */
+      int rc = download_surface(surface);
+      if (!rc)
+        rc = eom_video_download_frame(session, frame, output, req->output_size);
+      CVPixelBufferRelease(frame);
+      return rc;
+    }
     return -1;
   }
   return -1;
@@ -104,7 +241,7 @@ long eom_video_dispatch(uint64_t address) {
   eom_video_request req;
   memcpy(&req, (const void *)(uintptr_t)address, sizeof(req));
   if (req.abi != EOM_VIDEO_ABI || req.operation < EOM_VIDEO_OPEN_ENCODER ||
-      req.operation > EOM_VIDEO_PROBE)
+      req.operation > EOM_VIDEO_ALIAS_SURFACE)
     return -1;
   pid_t pid = getpid();
   pid_t expected = 0;

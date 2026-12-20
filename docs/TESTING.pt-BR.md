@@ -177,3 +177,15 @@ precisam de um rootfs x86-64 compatível e do XQuartz.
   grupo de processos; é um auxiliar, não um sandbox.
 - Se você não conseguiu rodar os testes nativos, diga isso na mensagem de
   commit ou no PR.
+
+### Superfícies VA-API nativas (experimental)
+
+O bridge VideoToolbox retém os quadros NV12 do decodificador respaldados por IOSurface e os encaminha diretamente ao encoder quando as dimensões coincidem. VPP identidade de quadro inteiro também compartilha a superfície retida. A alocação NV12 do convidado é preenchida quando há acesso pela CPU (`vaDeriveImage`, `vaGetImage`, `vaPutImage` e VPP por software). Imagens derivadas preservam o layout compacto e impedem substituição por uma superfície nativa enquanto existirem. Exportação DMA-BUF e apresentação zero-copy ainda não são implementadas; não há garantia de ausência de cópias internas do VideoToolbox.
+
+Recompile o launcher e o shim juntos e execute no macOS:
+
+```sh
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim --codec h264 --native-transcode
+```
+
+O teste verifica a contagem de quadros no caminho nativo, ausência de download de pixels durante a transcodificação e contagem de quadros na saída decodificada. `EOM_VAAPI_DEBUG=1` ativa os diagnósticos. Defina `EOM_VAAPI_DISABLE_ZERO_COPY=1` no ambiente convidado para testar o caminho compacto anterior. Execute a suíte existente em ARM64 e x86-64 (Rosetta) antes do merge.
