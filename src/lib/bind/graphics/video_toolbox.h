@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <CoreVideo/CoreVideo.h>
 #include "video_bridge.h"
 
 typedef struct eom_video_session eom_video_session;
@@ -26,6 +27,14 @@ int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv1
                      int keyframe, uint8_t *output, size_t capacity, size_t *written);
 int eom_video_decode(eom_video_session *session, const uint8_t *access_unit, size_t size,
                      uint8_t *nv12, size_t nv12_size);
+/* A successful native decode returns a retained pixel buffer. */
+CVPixelBufferRef eom_video_decode_frame(eom_video_session *session, const uint8_t *access_unit,
+                                        size_t size, size_t nv12_size);
+int eom_video_download_frame(eom_video_session *session, CVPixelBufferRef frame,
+                             uint8_t *nv12, size_t nv12_size);
+int eom_video_encode_frame(eom_video_session *session, CVPixelBufferRef frame, int keyframe,
+                           uint8_t *output, size_t capacity, size_t *written);
+int eom_video_frame_matches(eom_video_session *session, CVPixelBufferRef frame);
 unsigned eom_video_capabilities(enum eom_video_profile profile);
 void eom_video_session_destroy(eom_video_session *session);
 
