@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <limits.h>
 #include <unistd.h>
@@ -93,7 +94,9 @@ static int load_elf(struct guest *g, const char *path)
 static int build_stack(struct guest *g, int argc, const char **argv)
 {
     uint64_t aux[] = {6, PAGE, 9, g->entry, 3, g->phdr, 4, sizeof(Elf64_Phdr),
-                      5, g->phnum, 7, g->interp_base, 17, 100};
+                      5, g->phnum, 7, g->interp_base, 17, 100,
+                      11, (uint64_t)hook_getuid(), 12, (uint64_t)hook_geteuid(),
+                      13, (uint64_t)hook_getgid(), 14, (uint64_t)hook_getegid(), 23, 0};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     if (eom_stack_build_at(g->memory.ram + STACK_BASE, STACK_SIZE,
@@ -235,6 +238,86 @@ static int64_t guest_ppoll(struct guest *g, uint64_t a, uint64_t count,
     return r;
 }
 
+/* Linux AArch64 time structures contain two 64-bit fields. Darwin's
+ * timeval has a narrower microseconds field; never expose its padding.
+ * Aligned locals also avoid unaligned typed accesses in shared hooks. */
+static int64_t guest_clock(struct hvf_memory *m, uint64_t nr, uint64_t id,
+                            uint64_t address)
+{
+    if (id > 4) return -22;
+    void *out = address ? hvf_span(m, address, 16, HVF_PAGE_W) : NULL;
+    if (!out && (address || nr == 113)) return -14;
+    struct timespec ts = {0};
+    long rc = nr == 113 ? hook_clock_gettime((int)id, &ts)
+                        : hook_clock_getres((int)id, &ts);
+    if (!rc && out) {
+        int64_t wire[2] = {ts.tv_sec, ts.tv_nsec};
+        memcpy(out, wire, sizeof(wire));
+    }
+    return rc;
+}
+
+static int64_t guest_sleep(struct hvf_memory *m, uint64_t req, uint64_t rem)
+{
+    const void *in = hvf_span(m, req, 16, HVF_PAGE_R);
+    void *out = rem ? hvf_span(m, rem, 16, HVF_PAGE_W) : NULL;
+    if (!in || (rem && !out)) return -14;
+    int64_t wire[2];
+    memcpy(wire, in, sizeof(wire));
+    if (wire[0] < 0 || wire[1] < 0 || wire[1] >= 1000000000) return -22;
+    struct timespec ts = {wire[0], wire[1]}, left = {0};
+    long rc = hook_nanosleep(&ts, out ? &left : NULL);
+    if (rc == -4 && out) {
+        wire[0] = left.tv_sec; wire[1] = left.tv_nsec;
+        memcpy(out, wire, sizeof(wire));
+    }
+    return rc;
+}
+
+static int64_t guest_timeofday(struct hvf_memory *m, uint64_t tv, uint64_t tz)
+{
+    void *out = tv ? hvf_span(m, tv, 16, HVF_PAGE_W) : NULL;
+    void *zone = tz ? hvf_span(m, tz, 8, HVF_PAGE_W) : NULL;
+    if ((tv && !out) || (tz && !zone)) return -14;
+    struct timeval now = {0};
+    if (gettimeofday(&now, NULL) < 0) return host_result(-1);
+    if (out) {
+        int64_t wire[2] = {now.tv_sec, now.tv_usec};
+        memcpy(out, wire, sizeof(wire));
+    }
+    if (zone) memset(zone, 0, 8); /* obsolete Linux timezone fields */
+    return 0;
+}
+
+static int64_t guest_affinity(struct hvf_memory *m, uint64_t pid,
+                               uint64_t length, uint64_t address)
+{
+    if (pid > 1) return -3;
+    if (length < 8 || (length & 7)) return -22;
+    /* One vCPU, one unsigned long in the Linux kernel mask. */
+    void *out = hvf_span(m, address, 8, HVF_PAGE_W);
+    if (!out) return -14;
+    uint64_t mask = 1;
+    memcpy(out, &mask, sizeof(mask));
+    return sizeof(mask);
+}
+
+static int64_t guest_limits(struct hvf_memory *m, uint64_t resource,
+                             uint64_t address)
+{
+    uint64_t wire[2];
+    switch (resource) {
+    case 3: wire[0] = wire[1] = STACK_SIZE; break; /* RLIMIT_STACK */
+    case 7: wire[0] = wire[1] = HVF_FD_MAX; break; /* RLIMIT_NOFILE */
+    case 9: wire[0] = wire[1] = RAM - USER_BASE; break; /* RLIMIT_AS */
+    default: return -22;
+    }
+    void *out = hvf_span(m, address, sizeof(wire), HVF_PAGE_W);
+    if (!out) return -14;
+    memcpy(out, wire, sizeof(wire));
+    return 0;
+}
+
 static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
                               uint64_t a1, uint64_t a2, uint64_t a3,
                               uint64_t a4, uint64_t a5)
@@ -250,6 +333,7 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
     case 24: return host_result(hvf_fd_dup3(&g->descriptors, a0, a1, a2));
     case 25: return host_result(hvf_fd_fcntl(&g->descriptors, a0, a1, a2));
     case 17: /* getcwd */
+        if (!a1) return -22;
         p = hvf_span(m, a0, a1, HVF_PAGE_W);
         return p ? hook_getcwd(p, (size_t)a1) : -14;
     case 48: case 439: case 56: case 78: case 79: /* path operations */
@@ -339,17 +423,19 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         }
         return r;
     }
-    case 113: case 114:
-        if (a0 > 7) return -22;
-        if (!a1 && nr == 114) return hook_clock_getres((int)a0, NULL);
-        p = hvf_span(m, a1, 16, HVF_PAGE_W);
-        if (!p) return -14;
-        return nr == 113 ? hook_clock_gettime((int)a0, p) :
-                           hook_clock_getres((int)a0, p);
+    case 101: return guest_sleep(m, a0, a1);
+    case 113: case 114: return guest_clock(m, nr, a0, a1);
+    case 123: return guest_affinity(m, a0, a1, a2);
     case 124: return hook_sched_yield();
     case 160:
         p = hvf_span(m, a0, 390, HVF_PAGE_W);
         return p ? hook_uname(p) : -14;
+    case 163: return guest_limits(m, a0, a1);
+    case 169: return guest_timeofday(m, a0, a1);
+    case 261: /* prlimit64: query-only, no host resource-limit mutation */
+        if (a0 > 1) return -3;
+        if (a2) return -95;
+        return a3 ? guest_limits(m, a1, a3) : 0;
     case 172: case 178: return 1;
     case 173: return 0;
     case 174: return hook_getuid();
