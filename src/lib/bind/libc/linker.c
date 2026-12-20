@@ -128,13 +128,15 @@ static int expand_search_dir(const char *input,const char *elf_path,
 static int object_runpath(const char *path, char *out, size_t cap) {
   out[0] = 0;
   if (!path || !*path) return 0;
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    char host[EOM_PATH_CAP];
-    const char *hp = map_guest_path(path, host, sizeof(host));
-    if (!hp) return 0;
+  /* A guest absolute path can also exist on the host (e.g. /usr/bin/man),
+   * so the chroot mapping must win when one is configured. */
+  int fd = -1;
+  char host[EOM_PATH_CAP];
+  const char *hp = map_guest_path(path, host, sizeof(host));
+  if (hp)
     fd = open(hp, O_RDONLY | O_CLOEXEC);
-  }
+  if (fd < 0)
+    fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return 0;
   int ok = 0;
   Elf64_Ehdr eh;
