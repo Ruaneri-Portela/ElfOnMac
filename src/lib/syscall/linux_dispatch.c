@@ -1789,9 +1789,16 @@ static uintptr_t g_guard_page;
 static volatile int g_guard_active;
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  /* The futex watchdog reports the guest call site: hand it the saved x30
+   * and guest SP of this svc frame. */
+  if (getenv("EOM_FUTEX_WATCHDOG") || getenv("EOM_FUTEX_DEBUG")) {
+    uint64_t *fr = cur_save_frame();
+    if (fr)
+      elf_futex_set_caller(fr[496 / 8], fr[536 / 8]);
+  }
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[FUTEX] self=%d uaddr=%p op=%#x val=%d\n", getpid(), uaddr,
-            (unsigned)op, val);
+    fprintf(stderr, "[FUTEX] self=%d tid=%d uaddr=%p op=%#x val=%d\n", getpid(),
+            g_guest_tid ? g_guest_tid : getpid(), uaddr, (unsigned)op, val);
   /* musl probes priority inheritance with FUTEX_LOCK_PI and reports the
    * result directly from pthread_mutexattr_setprotocol(). */
   if ((op & 127) == FUTEX_LOCK_PI)
