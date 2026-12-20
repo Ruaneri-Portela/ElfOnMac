@@ -1073,11 +1073,6 @@ static int prepare_client_arrays(int indexed, GLint first, GLsizei count, GLenum
     /* The array base is index 0, so the whole prefix is valid guest memory. */
     size_t span = indexed ? (size_t)max_index * stride + elem
                           : (size_t)(first + count - 1) * stride + elem;
-    extern int eom_vm_can_read(void *, size_t);
-    if (!attr->ptr || !eom_vm_can_read((void *)attr->ptr, span)) {
-      attr->active = 0;
-      continue;
-    }
     if (!attr->vbo) {
       gen_fn(1, &attr->vbo);
       if (!attr->vbo)
