@@ -7387,6 +7387,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return inet_pton((int)a, (const char *)(uintptr_t)b, (void *)(uintptr_t)c);
   case EOM_LC_if_nametoindex: return (long)if_nametoindex((const char *)(uintptr_t)a);
   case EOM_LC___h_errno_location: {
+    extern uint64_t eom_tls_symbol_offset(const char *);
+    uint64_t off = eom_tls_symbol_offset("__h_errno");
+    if (off)
+      return (long)(uintptr_t)(guest_tls_base() + off);
     static _Thread_local int h_errno_guest;
     return (long)(uintptr_t)&h_errno_guest;
   }

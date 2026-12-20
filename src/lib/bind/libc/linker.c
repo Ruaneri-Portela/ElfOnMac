@@ -299,7 +299,7 @@ static void *stub_relr_slot(void *ctx,uint64_t va){
 #define R_AARCH64_TLS_DTPREL64 1029
 #define R_AARCH64_TLS_TPREL64 1030
 #endif
-#define EOM_TLS_MAX 32
+#define EOM_TLS_MAX 128
 #define EOM_TLS_GAP 16
 static struct {
   uint64_t offset, size, filesz;
@@ -385,6 +385,53 @@ unsigned eom_tls_module_add(const uint8_t *image, size_t filesz, size_t memsz,
   eom_tls_mods[id - 1].strsz = strsz;
   eom_tls_mods[id - 1].nsym = nsym;
   return id;
+}
+
+/* Synthetic TLS module for data symbols of the shimmed libc. The guest's
+ * libc.so is not mapped, so its PT_TLS never reaches the module registry and
+ * relocations against names like __h_errno would otherwise stay unresolved. */
+static Elf64_Sym synth_tls_syms[4];
+static char synth_tls_strtab[] = "\0__h_errno\0__resp";
+static unsigned char synth_tls_image[16]; /* h_errno @0, __resp @8 */
+static uint64_t synth_tls_off;
+static int synth_tls_done;
+static uint64_t synth_tls_value(const char *name) {
+  if (!strcmp(name, "__h_errno") || !strcmp(name, "h_errno"))
+    return 0;
+  if (!strcmp(name, "__resp"))
+    return 8;
+  return UINT64_MAX;
+}
+static void tls_register_synthetic(void) {
+  if (synth_tls_done)
+    return;
+  synth_tls_done = 1;
+  memset(synth_tls_syms, 0, sizeof(synth_tls_syms));
+  synth_tls_syms[1].st_name = 1; /* __h_errno */
+  synth_tls_syms[1].st_info = (STB_GLOBAL << 4) | STT_TLS;
+  synth_tls_syms[1].st_shndx = 1;
+  synth_tls_syms[1].st_size = 4;
+  synth_tls_syms[2].st_name = 11; /* __resp */
+  synth_tls_syms[2].st_info = (STB_GLOBAL << 4) | STT_TLS;
+  synth_tls_syms[2].st_shndx = 1;
+  synth_tls_syms[2].st_value = 8;
+  synth_tls_syms[2].st_size = 8;
+  unsigned id = 0;
+  if (tls_register(synth_tls_image, sizeof(synth_tls_image),
+                   sizeof(synth_tls_image), 8, 0, &id))
+    return;
+  eom_tls_mods[id - 1].sym = (const uint8_t *)synth_tls_syms;
+  eom_tls_mods[id - 1].str = (const uint8_t *)synth_tls_strtab;
+  eom_tls_mods[id - 1].strsz = sizeof(synth_tls_strtab);
+  eom_tls_mods[id - 1].nsym = 3;
+  synth_tls_off = eom_tls_module_offset(id);
+}
+uint64_t eom_tls_symbol_offset(const char *name) {
+  if (!name)
+    return 0;
+  tls_register_synthetic();
+  uint64_t value = synth_tls_value(name);
+  return value == UINT64_MAX ? 0 : synth_tls_off + value;
 }
 
 /* Fills a TLS relocation slot for a module relocated by the ELF loader. */
@@ -798,6 +845,7 @@ const void *eom_main_phdr(unsigned *num, uintptr_t *addr) {
 int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t hi){
   image_t im={.eh=header,.base=base,.lo=lo,.hi=hi};
   tls_bridge_install();
+  tls_register_synthetic();
   /* R_AARCH64_COPY may initialize the guest's __environ object below. */
   eom_libc_set_env((char **)g_guest_envp);
   if(phdrs(fd,im.eh,&im.ph))return -1;
