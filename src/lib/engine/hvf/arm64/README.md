@@ -27,3 +27,5 @@ The runtime uses the common VFS for openat, fstat, newfstatat, getcwd, readlinka
 With --root (or EOM_HVF_ROOT), the main ELF and interpreter are opened through the common VFS, and the initial guest CWD is the configured root. Without a root, the main ELF is opened as a host path. The caller's working directory is restored on normal runner cleanup.
 
 Executable mappings use host cache maintenance and an alternate EL1 TLB/I-cache invalidation return path. Fixed mappings cannot replace the initial images, heap, stack or shim; file snapshots are loaded before replacement. Full Linux mmap semantics, coherent shared mappings, and hardware verification remain pending.
+
+The common poll event translator is reused by both engines. HVF also marshals nanosleep/clock_nanosleep, ftruncate, fallocate, flock, fsync/fdatasync and the restricted memfd_create fallback. Unsupported clock IDs and mapping flag combinations are rejected. Coarse clocks and boottime are approximated, and absolute realtime sleep does not track wall-clock adjustments. Native hardware tests remain necessary.

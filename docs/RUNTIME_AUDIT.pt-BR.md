@@ -41,3 +41,7 @@ Os dois PRs foram mesclados preservando o bootstrap PT_INTERP do HVF. O fallback
 ## 2026-12-18: revisão da fronteira do dispatcher comum
 
 HVF converte explicitamente as chamadas suportadas, valida permissões e strings, copia iovecs sem alterar o convidado e resolve descritores antes de hooks compartilhados. Chamadas desconhecidas retornam ENOSYS. Native valida flags de eventfd, duplica metadados de semáforo, valida getrandom e corrige limites do parser e argumentos do convidado. Opções HVF não suportadas falham em vez de serem ignoradas. Fixtures cobrem ponteiros inválidos e iovecs preservados. Validação em hardware pendente.
+
+## Continuação: ABI poll, relógios e arquivos
+
+Tradução compartilhada de bits poll preserva fd/events e converte prontidão nos dois motores, sem sondar sockets no diagnóstico. lseek traduz SEEK_DATA/HOLE. Relógios rejeitam IDs/flags e timespec inválidos; coarse/boottime e espera absoluta realtime seguem aproximações. HVF ganha espera e operações básicas de arquivo com validação, rejeita mmap de fd write-only e flags fixas conflitantes. Testes portáveis e fixtures Native/HVF ampliados.
