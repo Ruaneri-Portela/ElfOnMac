@@ -56,6 +56,7 @@ struct object {
     struct {
       VABufferType type;
       unsigned size, elements, allocated;
+      int owns_bytes;
       VAContextID context;
       void *bytes;
       VACodedBufferSegment segment;
@@ -123,7 +124,7 @@ static struct object *allocate(VADriverContextP ctx, enum object_kind kind) {
 static void release(VADriverContextP ctx, struct object *obj) {
   if (obj->kind == SURFACE)
     free(obj->pixels);
-  if (obj->kind == BUFFER)
+  if (obj->kind == BUFFER && obj->buffer.owns_bytes)
     free(obj->buffer.bytes);
   if (obj->kind == CONTEXT && obj->context.session) {
     eom_video_request close = {.operation = EOM_VIDEO_CLOSE, .handle = obj->context.session};
@@ -422,6 +423,7 @@ static VAStatus create_buffer(VADriverContextP ctx, VAContextID id, VABufferType
   obj->buffer.size = size;
   obj->buffer.elements = count;
   obj->buffer.allocated = count;
+  obj->buffer.owns_bytes = 1;
   obj->buffer.segment.buf = obj->buffer.bytes;
   if (data && type != VAEncCodedBufferType)
     memcpy(obj->buffer.bytes, data, (size_t)bytes);
@@ -969,12 +971,58 @@ static VAStatus put_image(VADriverContextP ctx, VASurfaceID surface, VAImageID i
   return transfer_image(ctx, obj, id, width, height, 1);
 }
 
+/* Zero-copy NV12 view of a surface: the image buffer aliases the surface
+ * pixels, so vaMapBuffer returns the surface memory itself. Per the VA-API
+ * contract the surface must outlive the derived image; the aliased buffer is
+ * not freed by vaDestroyImage/vaDestroyBuffer. */
+static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage *out) {
+  struct object *obj = find(ctx, surface, SURFACE);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (!out)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  unsigned width = obj->width, height = obj->height;
+  size_t bytes = frame_size(width, height);
+  if (!bytes)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  struct object *img = allocate(ctx, IMAGE);
+  if (!img)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  struct object *buf = allocate(ctx, BUFFER);
+  if (!buf) {
+    release(ctx, img);
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  }
+  buf->buffer.type = VAImageBufferType;
+  buf->buffer.context = VA_INVALID_ID;
+  buf->buffer.size = (unsigned)bytes;
+  buf->buffer.elements = 1;
+  buf->buffer.allocated = 1;
+  buf->buffer.owns_bytes = 0;
+  buf->buffer.bytes = obj->pixels;
+  buf->buffer.segment.buf = obj->pixels;
+  VAImage image = {.image_id = img->id,
+                   .format = nv12,
+                   .buf = buf->id,
+                   .width = width,
+                   .height = height,
+                   .data_size = (unsigned)bytes,
+                   .num_planes = 2,
+                   .pitches = {width, width},
+                   .offsets = {0, width * height}};
+  img->image = image;
+  *out = image;
+  if (shim_debug())
+    fprintf(stderr, "[VAAPI] derive_image surface=%u image=%u buf=%u %ux%u\n", surface,
+            image.image_id, image.buf, width, height);
+  return VA_STATUS_SUCCESS;
+}
+
 /* libva 1.x requires entries even for unsupported image and display APIs. */
 #define UNSUPPORTED(name, ...)                                                                     \
   static VAStatus name(__VA_ARGS__) { return VA_STATUS_ERROR_UNIMPLEMENTED; }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-parameter"
-UNSUPPORTED(derive_image, VADriverContextP c, VASurfaceID s, VAImage *i)
 UNSUPPORTED(set_palette, VADriverContextP c, VAImageID i, unsigned char *p)
 UNSUPPORTED(create_subpicture, VADriverContextP c, VAImageID i, VASubpictureID *s)
 UNSUPPORTED(destroy_subpicture, VADriverContextP c, VASubpictureID s)
