@@ -1242,6 +1242,69 @@ static void *make_stub(const char *name, void *trampoline) {
 
 /* Routes the supported fixed-function subset to the CGL context. Returns 1
  * when the operation was handled by the hardware path. */
+/* Core profiles dropped the luminance/alpha texture formats, but SDL
+ * uploads YUV planes with them. Map to single/dual-channel formats and
+ * reproduce the old sampling with a texture swizzle. */
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+#ifndef GL_RG8
+#define GL_RG8 0x822B
+#endif
+#ifndef GL_RED
+#define GL_RED 0x1903
+#endif
+#ifndef GL_RG
+#define GL_RG 0x8227
+#endif
+#ifndef GL_TEXTURE_SWIZZLE_R
+#define GL_TEXTURE_SWIZZLE_R 0x8E42
+#define GL_TEXTURE_SWIZZLE_G 0x8E43
+#define GL_TEXTURE_SWIZZLE_B 0x8E44
+#define GL_TEXTURE_SWIZZLE_A 0x8E45
+#endif
+
+static void core_tex_formats(GLint *internal, GLenum *format, int has_internal) {
+  int swz = 0; /* 1 luminance, 2 luminance-alpha, 3 alpha, 4 intensity */
+  if (has_internal && internal) {
+    switch (*internal) {
+    case GL_LUMINANCE:
+    case 1: *internal = GL_R8; swz = 1; break;
+    case GL_LUMINANCE_ALPHA:
+    case 2: *internal = GL_RG8; swz = 2; break;
+    case GL_ALPHA: *internal = GL_R8; swz = 3; break;
+    case GL_INTENSITY: *internal = GL_R8; swz = 4; break;
+    case 3: *internal = GL_RGB8; break;
+    case 4: *internal = GL_RGBA8; break;
+    default: break;
+    }
+  }
+  switch (*format) {
+  case GL_LUMINANCE:
+  case GL_INTENSITY:
+  case GL_ALPHA: *format = GL_RED; break;
+  case GL_LUMINANCE_ALPHA: *format = GL_RG; break;
+  default: break;
+  }
+  if (!swz)
+    return;
+  GLint tex = 0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+  if (!tex)
+    return;
+  GLint r = GL_RED, g = GL_RED, b = GL_RED, a = GL_ONE;
+  if (swz == 2) {
+    a = GL_GREEN;
+  } else if (swz == 3) {
+    r = g = b = GL_ZERO;
+    a = GL_RED;
+  }
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, r);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, g);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, b);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, a);
+}
+
 static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   double *d = c->d;
   int64_t *i = c->i;
@@ -1843,16 +1906,25 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     if (hw_state != 1 || !i[0])
       return 0;
     const int64_t *a = (const int64_t *)(uintptr_t)i[0];
-    glTexImage2D((GLenum)a[0], (GLint)a[1], (GLint)a[2], (GLsizei)a[3], (GLsizei)a[4],
-                 (GLint)a[5], (GLenum)a[6], (GLenum)a[7], (const void *)(uintptr_t)a[8]);
+    GLint ifmt = (GLint)a[2];
+    GLenum fmt = (GLenum)a[6];
+    core_tex_formats(&ifmt, &fmt, 1);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[GL-TEX] image %dx%d ifmt=%#x->%#x fmt=%#x->%#x\n", (int)a[3], (int)a[4],
+              (unsigned)a[2], (unsigned)ifmt, (unsigned)a[6], (unsigned)fmt);
+    glTexImage2D((GLenum)a[0], (GLint)a[1], ifmt, (GLsizei)a[3], (GLsizei)a[4],
+                 (GLint)a[5], fmt, (GLenum)a[7], (const void *)(uintptr_t)a[8]);
     break;
   }
   case GL_OP_TEXSUBIMAGE2D: {
     if (hw_state != 1 || !i[0])
       return 0;
     const int64_t *a = (const int64_t *)(uintptr_t)i[0];
+    GLint ifmt = 0;
+    GLenum fmt = (GLenum)a[6];
+    core_tex_formats(&ifmt, &fmt, 0);
     glTexSubImage2D((GLenum)a[0], (GLint)a[1], (GLint)a[2], (GLint)a[3], (GLsizei)a[4],
-                    (GLsizei)a[5], (GLenum)a[6], (GLenum)a[7], (const void *)(uintptr_t)a[8]);
+                    (GLsizei)a[5], fmt, (GLenum)a[7], (const void *)(uintptr_t)a[8]);
     break;
   }
   case GL_OP_TEXPARAMETERFV:
