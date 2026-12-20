@@ -27,7 +27,33 @@ def desktop_entries(rootfs):
     yield "ffplay", ["ffplay"]
 
 
-def visible_windows(xwininfo, before, classes):
+def process_tree(pid):
+    """The pid and all its descendants, to attribute X windows to the app."""
+    output = subprocess.run(["ps", "-axo", "pid=,ppid="], text=True,
+                            capture_output=True).stdout
+    children = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) == 2:
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    seen, todo = set(), [pid]
+    while todo:
+        current = todo.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        todo.extend(children.get(current, ()))
+    return seen
+
+
+def window_pid(xprop, xid):
+    output = subprocess.run([xprop, "-id", xid, "_NET_WM_PID"], text=True,
+                            timeout=4, capture_output=True).stdout
+    match = re.search(r"=\s*(\d+)", output)
+    return int(match.group(1)) if match else None
+
+
+def visible_windows(xwininfo, xprop, before, classes, tree):
     # XQuartz can destroy a window while xwininfo walks the tree. Its partial
     # listing still contains valid candidates, checked with -id below.
     output = subprocess.run([xwininfo, "-root", "-tree"], text=True, timeout=4,
@@ -37,13 +63,19 @@ def visible_windows(xwininfo, before, classes):
         if not match:
             continue
         xid, title, name, klass, width, height = match.groups()
-        if min(int(width), int(height)) < 32:
+        if min(int(width), int(height)) < 32 or (xid, title) in before:
             continue
-        if classes and not ({name.lower(), klass.lower()} & classes):
+        pid = window_pid(xprop, xid)
+        if pid is not None:
+            # A foreign app can map its window during the test; only windows
+            # from this app's process tree count.
+            if tree is not None and pid not in tree:
+                continue
+        elif classes and not ({name.lower(), klass.lower()} & classes):
             continue
         info = subprocess.run([xwininfo, "-id", xid, "-stats"], text=True, timeout=4,
                               capture_output=True)
-        if "Map State: IsViewable" in info.stdout and (xid, title) not in before:
+        if "Map State: IsViewable" in info.stdout:
             yield xid, title
 
 
@@ -113,7 +145,7 @@ def run_app(options, base, desktop, command, env):
     if app in {"lxshortcut", "libfm-pref-apps", "thunar-settings"}:
         # Dialog-only applications can use the WM_CLASS of the parent toolkit.
         classes = set()
-    before = set(visible_windows(options.xwininfo, set(), classes))
+    before = set(visible_windows(options.xwininfo, options.xprop, set(), classes, None))
     args = app_command(options.rootfs, desktop, command)
     if app == "mpv":
         args.insert(1, "--ao=pulse" if options.pulseaudio else "--ao=null")
@@ -134,7 +166,8 @@ def run_app(options, base, desktop, command, env):
         started = time.monotonic()
         try:
             while time.monotonic() - started < options.seconds:
-                seen.update(visible_windows(options.xwininfo, before, classes))
+                seen.update(visible_windows(options.xwininfo, options.xprop, before,
+                                            classes, process_tree(process.pid)))
                 exit_code = process.poll()
                 if exit_code is not None:
                     break
@@ -157,6 +190,7 @@ def main():
     parser.add_argument("shims", type=lambda p: Path(p).resolve())
     parser.add_argument("output", type=lambda p: Path(p).resolve())
     parser.add_argument("--xwininfo", default="/opt/X11/bin/xwininfo")
+    parser.add_argument("--xprop", default="/opt/X11/bin/xprop")
     parser.add_argument("--app", action="append", help="Desktop entry ID; repeat to select multiple")
     parser.add_argument("--seconds", type=int, default=20)
     parser.add_argument("--retries", type=int, default=0,
