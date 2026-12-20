@@ -148,12 +148,15 @@ eom_video_session *eom_video_encoder(enum eom_video_profile profile, unsigned wi
 }
 
 static int start_decoder(eom_video_session *session) {
-  const void *keys[] = {kCVPixelBufferPixelFormatTypeKey};
+  const void *keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey};
   int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
   CFNumberRef pixel = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
-  const void *values[] = {pixel};
+  CFDictionaryRef surface_properties = CFDictionaryCreate(
+      kCFAllocatorDefault, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  const void *values[] = {pixel, surface_properties};
   CFDictionaryRef attributes =
-      pixel ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+      pixel && surface_properties ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2,
                                  &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
             : NULL;
   CFDictionaryRef spec =
@@ -167,6 +170,8 @@ static int start_decoder(eom_video_session *session) {
     CFRelease(attributes);
   if (pixel)
     CFRelease(pixel);
+  if (surface_properties)
+    CFRelease(surface_properties);
   return failed ? -1 : 0;
 }
 
@@ -405,6 +410,24 @@ int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv1
     CVPixelBufferRelease(frame);
     return -1;
   }
+  int rc = eom_video_encode_frame(session, frame, keyframe, output, capacity, written);
+  CVPixelBufferRelease(frame);
+  return rc;
+}
+
+int eom_video_frame_matches(eom_video_session *session, CVPixelBufferRef frame) {
+  return session && frame && CVPixelBufferGetPlaneCount(frame) == 2 &&
+         CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+         CVPixelBufferGetWidth(frame) == session->width &&
+         CVPixelBufferGetHeight(frame) == session->height;
+}
+
+int eom_video_encode_frame(eom_video_session *session, CVPixelBufferRef frame, int keyframe,
+                           uint8_t *output, size_t capacity, size_t *written) {
+  if (!session || !session->encoder || !eom_video_frame_matches(session, frame) ||
+      !output || !capacity || !written)
+    return -1;
+  *written = 0;
   CFDictionaryRef options =
       keyframe && session->codec != kCMVideoCodecType_JPEG
           ? hardware_spec(kVTEncodeFrameOptionKey_ForceKeyFrame)
@@ -419,7 +442,6 @@ int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv1
       });
   if (options)
     CFRelease(options);
-  CVPixelBufferRelease(frame);
   if (!status)
     status = VTCompressionSessionCompleteFrames(session->encoder, time);
   int rc = status || !encoded ? -1
@@ -431,11 +453,11 @@ int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv1
   return rc;
 }
 
-int eom_video_decode(eom_video_session *session, const uint8_t *access_unit, size_t size,
-                          uint8_t *nv12, size_t nv12_size) {
-  if (!session || !session->decoder || !access_unit || !size || !nv12 ||
+CVPixelBufferRef eom_video_decode_frame(eom_video_session *session,
+                                        const uint8_t *access_unit, size_t size, size_t nv12_size) {
+  if (!session || !session->decoder || !access_unit || !size ||
       nv12_size != (size_t)session->width * session->height * 3 / 2)
-    return -1;
+    return NULL;
   CMBlockBufferRef data = NULL;
   CMSampleBufferRef sample = NULL;
   OSStatus status =
@@ -462,16 +484,37 @@ int eom_video_decode(eom_video_session *session, const uint8_t *access_unit, siz
           }
         });
   }
-  int rc = status || !decoded ? -1 : copy_nv12(decoded, session->width, session->height, nv12, 0);
   if (getenv("EOM_VAAPI_DEBUG"))
     fprintf(stderr, "[VIDEO] decode %zu bytes: status=%d callback=%d decoded=%d\n", size,
             (int)status, (int)decode_status, decoded != NULL);
-  if (decoded)
-    CFRelease(decoded);
   if (sample)
     CFRelease(sample);
   if (data)
     CFRelease(data);
+  if (status || decode_status) {
+    if (decoded)
+      CFRelease(decoded);
+    return NULL;
+  }
+  return decoded;
+}
+
+int eom_video_download_frame(eom_video_session *session, CVPixelBufferRef frame,
+                             uint8_t *nv12, size_t nv12_size) {
+  if (!session || !nv12 || nv12_size != (size_t)session->width * session->height * 3 / 2)
+    return -1;
+  return copy_nv12(frame, session->width, session->height, nv12, 0);
+}
+
+int eom_video_decode(eom_video_session *session, const uint8_t *access_unit, size_t size,
+                     uint8_t *nv12, size_t nv12_size) {
+  if (!nv12)
+    return -1;
+  CVPixelBufferRef frame = eom_video_decode_frame(session, access_unit, size, nv12_size);
+  if (!frame)
+    return -1;
+  int rc = eom_video_download_frame(session, frame, nv12, nv12_size);
+  CVPixelBufferRelease(frame);
   return rc;
 }
 
