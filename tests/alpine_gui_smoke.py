@@ -58,6 +58,9 @@ def app_command(rootfs, desktop, command):
         args = ["--no-plugins", f"{MEDIA}/clip.webm"]
     elif app == "hardinfo2":
         args += ["--skip-benchmarks"]
+    elif app == "chromium":
+        # The sweep runs as root: chromium refuses to start without this.
+        args += ["--no-sandbox"]
     elif desktop in ("pcmanfm", "pcmanfm-qt", "thunar"):
         args += ["/usr/share"]
     elif desktop == "xfce4-terminal":
