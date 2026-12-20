@@ -4032,7 +4032,8 @@ long hook_getrusage(int who, struct linux_rusage *buf) {
 }
 long hook_wait4(int pid, int *status, int options, void *rusage) {
   if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[WAIT4] self=%d pid=%d opts=%#x\n", getpid(), pid, (unsigned)options);
+    fprintf(stderr, "[WAIT4] self=%d tid=%d pid=%d opts=%#x\n", getpid(),
+            g_guest_tid ? g_guest_tid : getpid(), pid, (unsigned)options);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   int st = 0, host_opts;
   if (eom_wait_options(options, &host_opts))
