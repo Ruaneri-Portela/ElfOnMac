@@ -284,7 +284,14 @@ XVisualInfo *glXChooseVisual(void *d,int s,int *a){
 GLXContext glXCreateContext(void *d,void *v,GLXContext sh,int dir){
   glx_trace("glXCreateContext", dir, (long)v);
   (void)d;(void)v;(void)sh;(void)dir;
-  return (GLXContext)1;
+  /* Apple only exposes a legacy 2.1 context or a 3.2/4.1 core one; modern
+   * Irrlicht/GL3 apps created through this entry point need the core
+   * context to see a >= 3.2 version string. */
+  int ok = (int)gl_call(CREATE_CONTEXT,0,0,0,0,0,0);
+  dprintf(2, "[GLX-DBG] glXCreateContext core_create=%d\n", ok);
+  if (!ok)
+    return (GLXContext)1;
+  return EOM_CORE_CONTEXT;
 }
 GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int dir,
                                      const int *attribs){
@@ -295,10 +302,10 @@ GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int di
     else if (a[0] == 0x9126) profile = a[1]; /* GLX_CONTEXT_PROFILE_MASK_ARB */
   }
   /* Apple exposes only a legacy 2.1 compatibility context or a 3.2/4.1 core
-   * one. GLX_ARB_create_context_profile defaults to compatibility when no
-   * profile is requested, and Irrlicht-based apps (luanti) reject a core
-   * context in that case. */
-  if ((profile & 0x1) == 0 || (major > 0 && major < 3))
+   * one. Honor an explicit compatibility request (or a pre-3.0 version);
+   * a 3.0+ request without a profile keeps the core context, which is the
+   * only way to get GL 3 features on macOS. */
+  if ((profile & 0x2) || (profile == 0 && (major == 0 || major < 3)))
     return (GLXContext)1;
   if (!gl_call(CREATE_CONTEXT,0,0,0,0,0,0))
     return 0;
@@ -312,8 +319,10 @@ int glXMakeCurrent(void *d,Window w,GLXContext c){
   if (!d || !w)
     return 0;
   u32 op = c == EOM_CORE_CONTEXT ? EGL_MAKECURRENT : MAKECURRENT;
-  return gl_call(op, (u64)w, 0, 0, 0, 0, 0) &&
-         gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0);
+  int r1 = (int)gl_call(op, (u64)w, 0, 0, 0, 0, 0);
+  int r2 = r1 ? (int)gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0) : 0;
+  dprintf(2, "[GLX-DBG] MakeCurrent c=%p op=%u r1=%d r2=%d\n", (void*)c, op, r1, r2);
+  return r1 && r2;
 }
 Window glXCreateWindow(void *display, GLXFBConfig config, Window window, const int *attributes) {
   (void)display;
