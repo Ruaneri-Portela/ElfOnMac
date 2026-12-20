@@ -128,6 +128,24 @@ if(NOT X11_PROTO_INCLUDE_DIR)
   message(FATAL_ERROR "X11 protocol headers missing (install xorgproto)")
 endif()
 target_include_directories(ElfOnMacCore PRIVATE ${X11_PROTO_INCLUDE_DIR})
+
+# x18 compatibility strategies for the ARM64 native backend. Each strategy
+# is compiled in only when the SDK/host provides it; EOM_X18_SUPPORT=OFF
+# removes all of them (for example with an old SDK).
+option(EOM_X18_SUPPORT "Enable ARM64 x18 compatibility strategies" ON)
+if(EOM_X18_SUPPORT AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+  include(CheckCSourceCompiles)
+  check_c_source_compiles(
+    "#include <os/arch/arm64.h>\nint main(void){ return 0; }"
+    EOM_X18_HAVE_CUSTOM_HEADER)
+  target_compile_definitions(ElfOnMacCore PRIVATE EOM_X18_ENABLE_REWRITE=1)
+  if(EOM_X18_HAVE_CUSTOM_HEADER)
+    target_compile_definitions(ElfOnMacCore PRIVATE EOM_X18_ENABLE_CUSTOM=1)
+    message(STATUS "ElfOnMac: custom x18 ABI available")
+  else()
+    message(STATUS "ElfOnMac: SDK has no custom x18 ABI header")
+  endif()
+endif()
 # Expose guest GL headers to host graphics code, but never shadow real X11 headers.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)

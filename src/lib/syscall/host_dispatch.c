@@ -487,6 +487,10 @@ void os_exit(int code) {
       g_clear_child_tid=NULL;
     }
     eom_unregister_guest_tid(g_guest_tid);
+    {
+      extern void eom_unregister_tp(void);
+      eom_unregister_tp();
+    }
     pthread_exit((void *)(long)code);
   }
   _exit(code);

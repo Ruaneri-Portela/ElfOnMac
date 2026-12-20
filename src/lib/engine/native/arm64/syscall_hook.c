@@ -456,8 +456,17 @@ static int jit_write_callback(void *context) {
   // patch x27 = handler
   if (code->patch_offset_handler)
     patch_load_imm64(dst + code->patch_offset_handler, 16, code->patch_handler);
-  if (code->patch_offset_x18_enter)
-    patch_load_imm64(dst + code->patch_offset_x18_enter, 16, code->patch_x18_enter);
+  if (code->patch_offset_x18_enter) {
+    if (code->patch_x18_enter) {
+      patch_load_imm64(dst + code->patch_offset_x18_enter, 16, code->patch_x18_enter);
+    } else {
+      /* Integration disabled: neutralise the load-and-branch, keeping the
+       * surrounding str/ldr x0 pair (free frame slot) harmless. */
+      uint32_t *p = (uint32_t *)(dst + code->patch_offset_x18_enter);
+      for (int i = 1; i <= 5; i++)
+        p[i] = 0xd503201f; /* NOP */
+    }
+  }
   // Return with a direct branch so restoring x16 does not consume a scratch reg.
   if (code->patch_offset_retaddr) {
     uint32_t *ret = (uint32_t *)(dst + code->patch_offset_retaddr);
@@ -573,9 +582,11 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .patch_handler = (uintptr_t)hook_syscall_dispatch,
       .patch_retaddr = (uintptr_t)return_addr,
       .patch_retaddr_arg = (uintptr_t)return_addr,
-      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top_from_guest,
+      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
       .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
-      .patch_x18_enter = (uintptr_t)eom_x18_guest_enter,
+      /* The trampoline-exit call is disabled: it deterministically
+       * crashes dynamic guests at ld-linux+0x294a4 (root cause open). */
+      .patch_x18_enter = 0,
       .patch_offset_retaddr_arg =
           trampoline_undefined_syscall_patch_retaddr_arg - trampoline_undefined_syscall,
       .patch_offset_jit_top_fn =
@@ -1653,7 +1664,7 @@ void arch_register_tp(uintptr_t tp) {
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[TP] register tpidrro=%#llx tp=%#llx\n", (unsigned long long)id,
             (unsigned long long)tp);
-  for (size_t i = 0; i < 1024; i++) {
+  for (size_t i = 0; i < 1025; i++) {
     uintptr_t empty = 0;
     if (__atomic_compare_exchange_n(&guest_tp_slots[i].id, &empty, id, 0, __ATOMIC_RELAXED,
                                     __ATOMIC_RELAXED) ||
@@ -1663,7 +1674,28 @@ void arch_register_tp(uintptr_t tp) {
       return;
     }
   }
-  abort();
+  /* Table full (leaked entries from threads that exited): recycle one.
+   * The shadow walk then always finds an entry for the current thread. */
+  static unsigned evict;
+  unsigned i = __atomic_fetch_add(&evict, 1, __ATOMIC_RELAXED) % 1025;
+  __atomic_store_n(&guest_tp_slots[i].id, id, __ATOMIC_RELEASE);
+  guest_tp_slots[i].tp = tp;
+  guest_tp_slots[i].x18 = 0;
+  guest_tp_slots[i].reserved = 0;
+}
+
+/* Release the calling thread's shadow slot (thread exit). */
+void eom_unregister_tp(void) {
+  uintptr_t id;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
+  for (size_t i = 0; i < 1025; i++)
+    if (__atomic_load_n(&guest_tp_slots[i].id, __ATOMIC_ACQUIRE) == id) {
+      guest_tp_slots[i].tp = 0;
+      guest_tp_slots[i].x18 = 0;
+      guest_tp_slots[i].reserved = 0;
+      __atomic_store_n(&guest_tp_slots[i].id, 0, __ATOMIC_RELEASE);
+      return;
+    }
 }
 
 /* TP MRS/MSR sites that are out of branch range of every JIT pool: replace
@@ -2032,6 +2064,12 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       /* Taken: op (word 9) -> 15; fallthrough restores and returns.
        * Both paths must restore a, b and c: the trampoline runs on the
        * guest stack and a leaked push corrupts it. */
+      /* Stop the slot walk at the first unused entry: bics sets Z for
+       * id==a (match) and for id==0 (end of the used entries). The subset
+       * false-positive is confined to these rare branch-form instructions
+       * and yields a zeroed x18 shadow instead of running off the table. */
+      words[5] = 0xea200000 | a << 16 | c << 5 | 31;
+      words[6] = 0x54ffffc1; /* b.ne 4b */
       words[9] = (op & ~mask) | (6 << 5);
       words[13] = words[12];
       words[14] = branch_word(dst + 56, resume);
@@ -2060,6 +2098,9 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
           words[8] = 0xf81f8000u | b << 5 | c;
         adr_literal = 1;
         op = 0x58000160 | c;
+        /* Same bounded walk as the branch form (see above). */
+        words[5] = 0xea200000 | a << 16 | c << 5 | 31;
+        words[6] = 0x54ffffc1; /* b.ne 4b */
       }
       words[9] = op;
       words[10] = 0xf81f0000 | b << 5 | c;
@@ -2068,6 +2109,9 @@ static void *shadow_trampoline(uint32_t ins, uintptr_t resume, unsigned fields) 
       words[13] = 0xa8c203e0 | b << 10 | a;
     }
   }
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[SHADOW] base template site=%#lx ins=%08x fields=%#x rt=%u\n",
+            (unsigned long)resume - 4, ins, fields, rt);
   if (!tail_done) {
     unsigned back = fields && (ins & 0x7c000000) != 0x34000000 ? 14 : 13;
     words[back] = branch_word(dst + 4 * back, resume);
@@ -2144,9 +2188,7 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     for (unsigned bits = fields; bits; bits &= bits - 1)
       if (((instr >> __builtin_ctz(bits)) & 31) == 18)
         shadow = fields;
-    /* Opt-in: the shadow trampolines are experimental and still produce
-     * wild jumps; the signal-return path restores x18 from the ucontext. */
-    if (shadow && (!getenv("EOM_X18_SHADOW") || strcmp(getenv("EOM_X18_SHADOW"), "1")))
+    if (shadow && getenv("EOM_X18_SHADOW") && !strcmp(getenv("EOM_X18_SHADOW"), "0"))
       shadow = 0;
     if (!tp_op && !shadow && (instr & 0xFFE0001F) != 0xD4000001)
       continue; // não SVC

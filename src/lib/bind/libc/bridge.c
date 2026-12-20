@@ -2128,6 +2128,28 @@ static char *guest_fgets(char *buf,int n,void *stream){
   if(guest_ferror(stream)||(!i&&n>1))return NULL;
   buf[i]=0;return buf;
 }
+/* Legacy Linux utmp API: entries are fixed 384-byte records. */
+static void *guest_utmp_stream;
+static char guest_utmp_path[4096] = "/var/run/utmp";
+static unsigned char guest_utmp_entry[384];
+static void *guest_utmp_open(void) {
+  if (!guest_utmp_stream) guest_utmp_stream = guest_fopen(guest_utmp_path, "r");
+  return guest_utmp_stream;
+}
+static void guest_utmp_rewind(void) {
+  if (guest_utmp_open()) guest_fseek(guest_utmp_stream, 0, SEEK_SET);
+}
+static void guest_utmp_close(void) {
+  if (guest_utmp_stream) guest_fclose(guest_utmp_stream);
+  guest_utmp_stream = NULL;
+}
+static unsigned char *guest_utmp_next(void) {
+  void *f = guest_utmp_open();
+  if (!f || guest_fread(guest_utmp_entry, 1, sizeof(guest_utmp_entry), f) !=
+                sizeof(guest_utmp_entry))
+    return NULL;
+  return guest_utmp_entry;
+}
 static int guest_ungetc(int c,void *stream){
   guest_FILE *f=guest_file_get(stream);
   if(!f||c==-1||f->pushed)return -1;
@@ -4807,6 +4829,7 @@ static long math_dispatch(long a, long b, long c, long d, long e, long f,
     case EOM_LC_log2f: fr = log2f(fx); break;
     case EOM_LC_cbrtf: fr = cbrtf(fx); break;
     case EOM_LC_exp2f: fr = exp2f(fx); break;
+    case EOM_LC_exp10f: fr = powf(10.0f, fx); break;
     case EOM_LC_expm1f: fr = expm1f(fx); break;
     case EOM_LC_log1pf: fr = log1pf(fx); break;
     case EOM_LC_acoshf: fr = acoshf(fx); break;
@@ -4970,6 +4993,7 @@ static long math_dispatch(long a, long b, long c, long d, long e, long f,
   case EOM_LC_asinh: r = asinh(x); break;
   case EOM_LC_atanh: r = atanh(x); break;
   case EOM_LC_exp2: r = exp2(x); break;
+  case EOM_LC_exp10: r = pow(10.0, x); break;
   case EOM_LC_expm1: r = expm1(x); break;
   case EOM_LC_log1p: r = log1p(x); break;
   case EOM_LC_difftime: r = difftime((time_t)a, (time_t)b); break;
@@ -5731,6 +5755,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_getpeercon:
     if (b) *(char **)b = NULL;
     return -1;
+  case EOM_LC_getpeercon_raw:
+    if (a) *(char **)(uintptr_t)a = NULL;
+    return -1;
   case EOM_LC___open_catalog: return 0; /* no message catalogs */
   case EOM_LC_innetgr:
     return innetgr((const char *)a, (const char *)b, (const char *)c, (const char *)d);
@@ -6015,6 +6042,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_glob: return guest_glob((const char *)a, (int)b, (void *)c, (void *)d);
   case EOM_LC_globfree: return guest_globfree((void *)a);
+  case EOM_LC_getdents64:
+    return hook_getdents64((int)a, (void *)(uintptr_t)b, (size_t)c);
+  case EOM_LC_glob64: return guest_glob((const char *)a, (int)b, (void *)c, (void *)d);
+  case EOM_LC_globfree64: return guest_globfree((void *)a);
   case EOM_LC_selabel_lookup_raw: return -1;
   case EOM_LC_context_role_set: return -1;
   case EOM_LC_getprevcon_raw: return -1; /* no SELinux context */
@@ -6911,6 +6942,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     if (b) *(char **)(uintptr_t)b = NULL;
     return -1;
   case EOM_LC_setexeccon: return 0;
+  case EOM_LC_selinux_trans_to_raw_context:
+  case EOM_LC_selinux_raw_to_trans_context:
+    if (b) *(char **)(uintptr_t)b = NULL;
+    return -1;
   case EOM_LC_gethostbyname2:
     return (long)gethostbyname2((const char *)(uintptr_t)a, (int)b);
   case EOM_LC_res_init: return -1;
@@ -7176,6 +7211,58 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_fgetwc: {
     int ch = guest_fgetc((void *)(uintptr_t)a);
     return ch < 0 ? (long)0xffffffffu : (long)ch; /* WEOF */
+  }
+  case EOM_LC_getutline: {
+    short type = 0;
+    char line[32];
+    memcpy(&type, (const void *)(uintptr_t)a, sizeof(type));
+    memcpy(line, (const void *)((uintptr_t)a + 8), sizeof(line));
+    unsigned char *e;
+    while ((e = guest_utmp_next())) {
+      short et = 0;
+      memcpy(&et, e, sizeof(et));
+      if (et == type && !memcmp(e + 8, line, sizeof(line)))
+        return (long)(uintptr_t)e;
+    }
+    return 0;
+  }
+  case EOM_LC_getutent: return (long)(uintptr_t)guest_utmp_next();
+  case EOM_LC_getutid: {
+    short type = 0;
+    char id[4];
+    memcpy(&type, (const void *)(uintptr_t)a, sizeof(type));
+    memcpy(id, (const void *)((uintptr_t)a + 40), sizeof(id));
+    unsigned char *e;
+    while ((e = guest_utmp_next())) {
+      short et = 0;
+      memcpy(&et, e, sizeof(et));
+      if (et == type && !memcmp(e + 40, id, sizeof(id)))
+        return (long)(uintptr_t)e;
+    }
+    return 0;
+  }
+  case EOM_LC_pututline: return 0;
+  case EOM_LC_setutent: guest_utmp_rewind(); return 0;
+  case EOM_LC_endutent: guest_utmp_close(); return 0;
+  case EOM_LC_utmpname:
+    guest_utmp_close();
+    snprintf(guest_utmp_path, sizeof(guest_utmp_path), "%s",
+             a ? (const char *)(uintptr_t)a : "/var/run/utmp");
+    return 0;
+  case EOM_LC_fgetws: {
+    wchar_t *ws = (wchar_t *)(uintptr_t)a;
+    int n = (int)b;
+    if (!ws || n <= 0) { guest_errno = 22; return 0; }
+    int i = 0;
+    while (i < n - 1) {
+      int ch = guest_fgetc((void *)(uintptr_t)c);
+      if (ch < 0) break;
+      ws[i++] = (wchar_t)ch;
+      if (ch == '\n') break;
+    }
+    if (!i) return 0;
+    ws[i] = 0;
+    return (long)(uintptr_t)ws;
   }
   case EOM_LC_fopencookie: {
     /* Callback-backed streams are not bridged: report failure instead of
@@ -7713,6 +7800,50 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_getusershell: return 0;
   case EOM_LC_initgroups: return 0;
   case EOM_LC_mount: guest_errno = 1; return -1;
+  case EOM_LC_umount: guest_errno = 1; return -1;
+  case EOM_LC_getcontext: case EOM_LC_setcontext: case EOM_LC_swapcontext:
+    guest_errno = 38; return -1;
+  case EOM_LC_makecontext: return 0;
+  case EOM_LC_init_module: case EOM_LC_finit_module:
+  case EOM_LC_delete_module: case EOM_LC_kexec_load:
+    guest_errno = 1; return -1;
+  case EOM_LC_fmemopen: guest_errno = 38; return 0;
+  case EOM_LC_context_range_get: case EOM_LC_context_type_get:
+  case EOM_LC_context_user_get: case EOM_LC_context_role_get:
+    if (a) *(char **)(uintptr_t)a = NULL;
+    return -1;
+  case EOM_LC_security_compute_create_raw:
+    if (d) *(char **)(uintptr_t)d = NULL;
+    return -1;
+  case EOM_LC_security_sid_to_context_raw:
+    if (b) *(char **)(uintptr_t)b = NULL;
+    if (c) *(uint32_t *)(uintptr_t)c = 0;
+    return -1;
+  case EOM_LC_security_context_to_sid_raw:
+    if (c) *(uint32_t *)(uintptr_t)c = 0;
+    return -1;
+  case EOM_LC_security_getenforce: return 0;
+  case EOM_LC_setsockcreatecon_raw: case EOM_LC_setfscreatecon_raw:
+  case EOM_LC_setkeycreatecon_raw: case EOM_LC_setsockcreatecon:
+  case EOM_LC_setfscreatecon: case EOM_LC_setkeycreatecon:
+    return 0;
+  case EOM_LC_getsockcreatecon_raw: case EOM_LC_getfscreatecon_raw:
+  case EOM_LC_getkeycreatecon_raw: case EOM_LC_getsockcreatecon:
+  case EOM_LC_getfscreatecon: case EOM_LC_getkeycreatecon:
+    if (a) *(char **)(uintptr_t)a = NULL;
+    return 0;
+  case EOM_LC_quotactl: guest_errno = 1; return -1;
+  case EOM_LC_mq_open: case EOM_LC_mq_close: case EOM_LC_mq_unlink:
+  case EOM_LC_mq_send: case EOM_LC_mq_receive: case EOM_LC_mq_timedsend:
+  case EOM_LC_mq_timedreceive: case EOM_LC_mq_notify:
+    guest_errno = 38; return -1;
+  case EOM_LC_move_mount: case EOM_LC_open_tree: case EOM_LC_fsopen:
+  case EOM_LC_fsconfig: case EOM_LC_fsmount: case EOM_LC_mount_setattr:
+    guest_errno = 1; return -1;
+  case EOM_LC_fgetsgent: case EOM_LC_sgetsgent: case EOM_LC_getsgent:
+    return 0;
+  case EOM_LC_setsgent: case EOM_LC_endsgent: return 0;
+  case EOM_LC_putsgent: return -1;
   case EOM_LC_ns_get16: return (long)(((const unsigned char *)(uintptr_t)a)[0] << 8 | ((const unsigned char *)(uintptr_t)a)[1]);
   case EOM_LC_ns_get32: {
     const unsigned char *p = (const unsigned char *)(uintptr_t)a;

@@ -80,9 +80,7 @@ static int file_exists(const char *guest) {
   struct stat st;
   return p && !stat(p,&st) && S_ISREG(st.st_mode);
 }
-static int library_elf_exists(const char *guest, uint16_t machine) {
-  char host[EOM_PATH_CAP];
-  const char *p=map_guest_path(guest,host,sizeof(host));
+static int host_elf_exists(const char *p, uint16_t machine) {
   if (!p) return 0;
   int fd=open(p,O_RDONLY | O_NONBLOCK);
   if (fd<0) return 0;
@@ -95,6 +93,11 @@ static int library_elf_exists(const char *guest, uint16_t machine) {
          eh.e_machine==machine && eh.e_type==ET_DYN;
   close(fd);
   return ok;
+}
+static int library_elf_exists(const char *guest, uint16_t machine) {
+  char host[EOM_PATH_CAP];
+  const char *p=map_guest_path(guest,host,sizeof(host));
+  return host_elf_exists(p,machine);
 }
 
 /* Resolve standard loader tokens without executing the guest or a shell. */
@@ -120,6 +123,67 @@ static int expand_search_dir(const char *input,const char *elf_path,
   if(!n){if(cap<2)return -1;out[n++]='.';}
   out[n]=0;return 0;
 }
+
+/* DT_RUNPATH (or DT_RPATH) of an object. path may be a host or guest path. */
+static int object_runpath(const char *path, char *out, size_t cap) {
+  out[0] = 0;
+  if (!path || !*path) return 0;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    char host[EOM_PATH_CAP];
+    const char *hp = map_guest_path(path, host, sizeof(host));
+    if (!hp) return 0;
+    fd = open(hp, O_RDONLY | O_CLOEXEC);
+  }
+  if (fd < 0) return 0;
+  int ok = 0;
+  Elf64_Ehdr eh;
+  if (pread(fd, &eh, sizeof(eh), 0) == sizeof(eh) &&
+      !memcmp(eh.e_ident, ELFMAG, SELFMAG) &&
+      eh.e_ident[EI_CLASS] == ELFCLASS64 && eh.e_phnum < 1024 &&
+      eh.e_phentsize == sizeof(Elf64_Phdr)) {
+    size_t bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *ph = malloc(bytes);
+    if (ph && pread(fd, ph, bytes, (off_t)eh.e_phoff) == (ssize_t)bytes) {
+      for (unsigned i = 0; i < eh.e_phnum && !ok; i++) {
+        if (ph[i].p_type != PT_DYNAMIC || !ph[i].p_filesz ||
+            ph[i].p_filesz > 16 * 1024 * 1024 ||
+            ph[i].p_filesz % sizeof(Elf64_Dyn))
+          continue;
+        Elf64_Dyn *d = malloc(ph[i].p_filesz);
+        if (!d) continue;
+        if (pread(fd, d, ph[i].p_filesz, (off_t)ph[i].p_offset) ==
+            (ssize_t)ph[i].p_filesz) {
+          uint64_t str = 0, sz = 0, which = UINT64_MAX;
+          size_t n = ph[i].p_filesz / sizeof(*d);
+          for (size_t j = 0; j < n && d[j].d_tag != DT_NULL; j++) {
+            if (d[j].d_tag == DT_STRTAB) str = d[j].d_un.d_ptr;
+            else if (d[j].d_tag == DT_STRSZ) sz = d[j].d_un.d_val;
+            else if (d[j].d_tag == DT_RUNPATH) which = d[j].d_un.d_val;
+            else if (d[j].d_tag == DT_RPATH && which == UINT64_MAX)
+              which = d[j].d_un.d_val;
+          }
+          uint64_t off = 0;
+          char *strings = NULL;
+          if (str && sz && sz <= 16 * 1024 * 1024 &&
+              !file_offset(&eh, ph, str, sz, &off))
+            strings = malloc(sz);
+          if (strings && pread(fd, strings, sz, (off_t)off) == (ssize_t)sz &&
+              which < sz && memchr(strings + which, 0, sz - which)) {
+            snprintf(out, cap, "%s", strings + which);
+            ok = 1;
+          }
+          free(strings);
+        }
+        free(d);
+      }
+      free(ph);
+    }
+  }
+  close(fd);
+  return ok;
+}
+
 static int search_list(const char *list,const char *name,const char *elf_path,
                        uint16_t machine,int *unknown) {
   if(!list)return 0;
@@ -212,6 +276,7 @@ int eom_libc_missing(int fd,const void *header,const char *interp,const char *el
   free(ph);return use;
 }
 extern const char **g_guest_envp;
+extern const char *g_guest_elf;
 extern void eom_libc_set_startup(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,char **);
 extern void eom_libc_set_env(char **);
 extern void eom_libc_note_copy(const char *,void *);
@@ -542,13 +607,14 @@ static void tls_bridge_install(void) {
   elf_tls_module_remove = eom_tls_module_remove;
 }
 static int load_guest_dependency(const char *name, unsigned machine,
-                                 char *loaded, size_t loaded_cap);
+                                 const char *origin, char *loaded,
+                                 size_t loaded_cap);
 /* dlopen bridge: loads a guest shared object into the same table as the
  * DT_NEEDED graph. Returns 1 on success. */
 int eom_libc_dlopen(const char *name) {
   if (!name || !*name)
     return 0;
-  if (!load_guest_dependency(name, arch_machine(), NULL, 0))
+  if (!load_guest_dependency(name, arch_machine(), NULL, NULL, 0))
     return 0;
   extern int elf_dyn_find_object(const char *name);
   int idx = elf_dyn_find_object(name);
@@ -559,30 +625,34 @@ int eom_libc_dlopen(const char *name) {
  * dynamic linker would resolve the whole graph, and the stub has no other
  * place to do it. */
 static int load_guest_dependency(const char *name, unsigned machine,
-                                 char *loaded, size_t loaded_cap);
-static int load_guest_dependency_tree(const char *name, unsigned machine) {
+                                 const char *origin, char *loaded,
+                                 size_t loaded_cap);
+static int load_guest_dependency_tree(const char *name, unsigned machine,
+                                      const char *origin) {
   static int depth;
   char loaded[EOM_PATH_CAP] = "";
   if (depth > 16)
     return 0;
   depth++;
-  int ok = load_guest_dependency(name, machine, loaded, sizeof(loaded));
+  int ok = load_guest_dependency(name, machine, origin, loaded, sizeof(loaded));
   if (ok) {
     int n = elf_dyn_needed_count(loaded);
     for (int i = 0; i < n; i++) {
       const char *dep = elf_dyn_needed_name(loaded, i);
       if (dep && !libc_name(dep) && !shimmed_name(dep))
-        load_guest_dependency_tree(dep, machine);
+        load_guest_dependency_tree(dep, machine, loaded);
     }
   }
   depth--;
   return ok;
 }
 
-/* Loads one DT_NEEDED name from ELFONMAC_LIB_PATH or the guest rootfs.
- * Returns 1 when the object is mapped and relocated. */
+/* Loads one DT_NEEDED name from ELFONMAC_LIB_PATH, the requesting object's
+ * RUNPATH, or the guest rootfs. Returns 1 when the object is mapped and
+ * relocated. */
 static int load_guest_dependency(const char *name, unsigned machine,
-                                 char *loaded, size_t loaded_cap) {
+                                 const char *origin, char *loaded,
+                                 size_t loaded_cap) {
   const char *dir = getenv("ELFONMAC_LIB_PATH");
   if (!dir) dir = "/tmp/elfonmac_lib";
   char path[EOM_PATH_CAP];
@@ -590,6 +660,38 @@ static int load_guest_dependency(const char *name, unsigned machine,
       !elf_dyn_load(path)) {
     if (loaded) snprintf(loaded, loaded_cap, "%s", path);
     return 1;
+  }
+  char runpath[EOM_PATH_CAP];
+  if (origin && object_runpath(origin, runpath, sizeof(runpath))) {
+    char *copy = strdup(runpath);
+    for (char *p = copy; p && *p;) {
+      char *colon = strchr(p, ':');
+      if (colon) *colon = 0;
+      char expanded[EOM_PATH_CAP];
+      if (!expand_search_dir(p, origin, expanded, sizeof(expanded))) {
+        char gp[EOM_PATH_CAP], host[EOM_PATH_CAP];
+        int host_path = strstr(p, "$ORIGIN") || strstr(p, "${ORIGIN}");
+        if (snprintf(gp, sizeof(gp), "%s/%s", expanded, name) < (int)sizeof(gp)) {
+          if (host_path) {
+            if (host_elf_exists(gp, machine) && !elf_dyn_load(gp)) {
+              if (loaded) snprintf(loaded, loaded_cap, "%s", gp);
+              free(copy);
+              return 1;
+            }
+          } else if (library_elf_exists(gp, machine)) {
+            const char *hp = map_guest_path(gp, host, sizeof(host));
+            if (hp && !elf_dyn_load(hp)) {
+              if (loaded) snprintf(loaded, loaded_cap, "%s", hp);
+              free(copy);
+              return 1;
+            }
+          }
+        }
+      }
+      if (!colon) break;
+      p = colon + 1;
+    }
+    free(copy);
   }
   const char *dirs[] = {"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib",
     machine == EM_AARCH64 ? "/lib/aarch64-linux-gnu" : "/lib/x86_64-linux-gnu",
@@ -736,7 +838,7 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     }
     if((im.eh->e_machine==EM_X86_64 || im.eh->e_machine==EM_AARCH64) &&
        !strchr(name,'/')){
-      if(load_guest_dependency_tree(name, im.eh->e_machine))
+      if(load_guest_dependency_tree(name, im.eh->e_machine, g_guest_elf))
         continue;
       /* A dependency can reference symbols of a later DT_NEEDED entry
        * (libzip needs libzstd): retry it once everything else is loaded. */
@@ -756,7 +858,7 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     char next[32][256];
     int nnext=0;
     for(int ri=0;ri<retry_count;ri++)
-      if(!load_guest_dependency_tree(retry_names[ri], im.eh->e_machine))
+      if(!load_guest_dependency_tree(retry_names[ri], im.eh->e_machine, g_guest_elf))
         snprintf(next[nnext++],sizeof(next[0]),"%s",retry_names[ri]);
     int before=retry_count;
     memcpy(retry_names,next,sizeof(next[0])*(size_t)nnext);

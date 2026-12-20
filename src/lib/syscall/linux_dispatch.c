@@ -1780,6 +1780,7 @@ long hook_sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
 /* Field address recorded from a futex call site (diagnostic): lets the
  * bridge phases report when the TopicMonitor sem_t pointer changes. */
 static uintptr_t g_sem_field_addr;
+static uint64_t g_sem_field_val;
 extern void *g_guest_stack_top;
 /* Guard page for the sem_t pointer field (diagnostic): while the bridged
  * handler runs, the page is read-only; a writer faults and the bridge
@@ -1910,6 +1911,10 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
         g_sem_field_addr = (uintptr_t)x22 + 8;
         if (eom_vm_can_read((void *)(uintptr_t)(x22 + 8), sizeof(field)))
           memcpy(&field, (void *)(uintptr_t)(x22 + 8), sizeof(field));
+        /* Cache the value: the signal bridge must never dereference this
+         * address again (x22 is often not a valid pointer, and a fault in
+         * the handler recurses until the process hangs). */
+        g_sem_field_val = field;
         fprintf(stderr, "[DBG]   caller x22=%#llx field[+8]=%#llx x23=%#llx\n",
                 (unsigned long long)x22, (unsigned long long)field,
                 (unsigned long long)x23);
@@ -2997,15 +3002,17 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     stack_t sa;
     sigaltstack(NULL, &sa);
     if (g_sem_field_addr)
-      fprintf(stderr, "[BRIDGE] sem field %#llx = %#llx\n", (unsigned long long)g_sem_field_addr,
-              (unsigned long long)*(uint64_t *)g_sem_field_addr);
+      fprintf(stderr, "[BRIDGE] sem field %#llx = %#llx (cached)\n",
+              (unsigned long long)g_sem_field_addr, (unsigned long long)g_sem_field_val);
     {
       /* Track the word at TP-0x4b8: log every change with the signal
        * context that observed it. */
       extern uintptr_t eom_shadow_tp(uint64_t *);
       static __thread uint32_t last_word;
       uintptr_t tpv = eom_shadow_tp(NULL);
-      if (tpv > 0x10000) {
+      /* Only probe on the outermost bridge: a fault here must not recurse
+       * into another probe of the same address. */
+      if (bridge_depth == 0 && tpv > 0x10000) {
         uint32_t word = *(volatile uint32_t *)(tpv - 0x4b8);
         if (word != last_word) {
           fprintf(stderr, "[TPWORD] %#x -> %#x sig=%d intpc=%#llx depth=%d\n", last_word, word, sig,

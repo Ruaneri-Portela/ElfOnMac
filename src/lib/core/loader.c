@@ -35,6 +35,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <libkern/OSCacheControl.h>
 #include "mach_demand.h"
 #include "x18_rewrite.h"
+#include "x18_abi.h"
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <termios.h>
@@ -919,6 +920,27 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               ins[2], ins[3]);
     if (crash_read(pc, &fault_ins, sizeof(fault_ins)))
       fprintf(stderr, "[CRASH] fault ins: %08x\n", fault_ins);
+    if (fault_ins == 0xf842054bu) { /* ldr c,[b],#32: TP shadow walk */
+      uintptr_t slots = eom_tp_slots_base();
+      int used = 0;
+      for (int i = 0; i < 1025; i++) {
+        uintptr_t id = 0;
+        if (crash_read(slots + (uintptr_t)i * 32, &id, sizeof(id)) && id)
+          used++;
+      }
+      fprintf(stderr, "[CRASH] tp_slots=%#llx used=%d walker_x10=%#llx delta=%#llx\n",
+              (unsigned long long)slots, used,
+              (unsigned long long)uc->uc_mcontext->__ss.__x[10],
+              (unsigned long long)(uc->uc_mcontext->__ss.__x[10] - slots));
+      fprintf(stderr, "[CRASH] tramp words:");
+      for (int i = -4; i < 20; i++) {
+        uint32_t w = 0;
+        if (!crash_read(pc + (uintptr_t)i * 4, &w, sizeof(w)))
+          break;
+        fprintf(stderr, " %08x", w);
+      }
+      fprintf(stderr, "\n");
+    }
   }
 #else
   fprintf(stderr, "[CRASH] sig=%d addr=%p\n", sig, si->si_addr);
@@ -1787,7 +1809,7 @@ static void *eom_watchdog_thread(void *arg) {
 /* Legacy register substitution is opt-in; the JIT uses per-thread shadows. */
 static int x18_rewrite_enabled(void) {
   const char *v = getenv("EOM_X18_REWRITE");
-  return v && !strcmp(v, "1");
+  return (v && !strcmp(v, "1")) || eom_x18_strategy() == EOM_X18_STRATEGY_REWRITE;
 }
 
 /* The kernel reports a process's command line from the original argument
@@ -1937,6 +1959,8 @@ static void print_help(const char *prog) {
 "                            userland (emulated chroot) or macos (native\n"
 "                            macOS chroot(2), requires root)\n"
 "  --tmp DIR, --tmp_path DIR  force DIR as the guest /tmp (created if needed)\n"
+"  --x18=MODE                x18 compatibility: auto (custom, legacy, rewrite),\n"
+"                            custom, legacy, rewrite or off\n"
 "  --libc-stub                force the libc bridge\n"
 "  --no-libc-stub             disable the libc bridge\n"
 "  -h, --help                 show this help\n"
@@ -2027,8 +2051,9 @@ static void print_help(const char *prog) {
 "  EOM_IGNORE_SIGCHLD=1      install SIG_IGN for SIGCHLD\n"
 "\n"
 " JIT / x18:\n"
+"  EOM_X18_MODE=MODE         same as --x18 (default auto)\n"
 "  EOM_X18_REWRITE=1         enable the legacy x18 register rewriter\n"
-"  EOM_X18_SHADOW=1          enable experimental x18 shadow trampolines\n"
+"  EOM_X18_SHADOW=0          disable x18 shadow trampolines\n"
 "  EOM_X18_REWRITE_LIBS=1    apply the rewriter to libraries\n"
 "  EOM_X18_REWRITE_DEBUG=1   rewriter traces\n"
 "  EOM_X18_NO_CACHE=1        disable the rewriter patch-list cache\n"
@@ -2082,10 +2107,10 @@ int eom_main(int argc, const char **argv) {
   }
   title_prepare(argc, argv);
   eom_tty_save();
-  if (getenv("EOM_X18_CUSTOM")) {
-    extern void eom_x18_custom_enable(int enable);
-    eom_x18_custom_enable(1);
-    fprintf(stderr, "[X18] custom ABI requested\n");
+  /* Resolve the x18 strategy once (the CLI may already have done it). */
+  if (eom_x18_configure(NULL) != 0) {
+    fprintf(stderr, "[-] x18 strategy requested by EOM_X18_MODE is not available\n");
+    return 1;
   }
   setvbuf(stdout, NULL, _IONBF, 0);
   /* EOM_NO_CRASH_HANDLER leaves SEGV/BUS/ILL to an outer debugger. */
@@ -2165,6 +2190,24 @@ int eom_main(int argc, const char **argv) {
     if (!strcmp(opt, "-V") || !strcmp(opt, "--version")) {
       print_version();
       return 0;
+    }
+    if (!strcmp(opt, "--x18")) {
+      const char *val = inline_val;
+      if (!val) {
+        if (argc < 3) {
+          fprintf(stderr, "[-] %s requires an argument (try --help)\n", opt);
+          return 1;
+        }
+        val = argv[2];
+        argv += 2; argc -= 2;
+      } else {
+        argv++; argc--;
+      }
+      if (eom_x18_configure(val) != 0) {
+        fprintf(stderr, "[-] x18 strategy '%s' is not available (try --x18=auto|off)\n", val);
+        return 1;
+      }
+      continue;
     }
     if (!strcmp(opt, "--x11") || !strcmp(opt, "--pulseaudio") ||
         !strcmp(opt, "--gpu") || !strcmp(opt, "--gl") || !strcmp(opt, "--vaapi")) {
