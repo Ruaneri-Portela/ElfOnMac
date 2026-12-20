@@ -3389,6 +3389,19 @@ static void *guest_dlopen(const char *filename,int flags) {
   guest_dl_error_pending=1;
   return NULL;
 }
+static void *guest_dlsym(void *handle,const char *symbol);
+static void *guest_dlvsym(void *handle, const char *symbol, const char *version) {
+  (void)version;
+  return guest_dlsym(handle, symbol);
+}
+static char *guest_selinux_boolean_sub(const char *name) {
+  if (!name) return NULL;
+  size_t len = strlen(name) + 1;
+  char *out = eom_stub_malloc(len);
+  if (out) memcpy(out, name, len);
+  return out;
+}
+static int guest_res_dnok(const char *dn) { return dn && *dn ? 1 : 0; }
 static void *guest_dlsym(void *handle,const char *symbol) {
   LIBC_HOST_TLS_GUARD;
   if(!symbol){guest_dl_error_pending=1;return NULL;}
@@ -7330,6 +7343,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return (long)n;
   }
   case EOM_LC_mlock: return result(hook_mlock((const void *)(uintptr_t)a, (size_t)b));
+  case EOM_LC_mlockall: return result(hook_mlockall((int)a));
   case EOM_LC_munlock: return result(hook_munlock((const void *)(uintptr_t)a, (size_t)b));
   case EOM_LC_lockf: case EOM_LC_lockf64: return result(lockf((int)a, (int)b, (off_t)c));
   case EOM_LC___libc_res_queriesmatch: return 0;
@@ -8700,6 +8714,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (openal) return openal;
   if (!strcmp(name,"dlopen")) return (uintptr_t)&guest_dlopen;
   if (!strcmp(name,"dlsym")) return (uintptr_t)&guest_dlsym;
+  if (!strcmp(name,"dlvsym")) return (uintptr_t)&guest_dlvsym;
   if (!strcmp(name,"dlclose")) return (uintptr_t)&guest_dlclose;
   if (!strcmp(name,"dlerror")) return (uintptr_t)&guest_dlerror;
   if (!strcmp(name,"getaddrinfo")) return (uintptr_t)&guest_getaddrinfo;
@@ -8954,6 +8969,10 @@ uint64_t eom_libc_resolve(const char *name) {
     return (uintptr_t)&guest_selinux_boolean_active;
   if (!strcmp(name,"security_get_boolean_names"))
     return (uintptr_t)&guest_selinux_boolean_names;
+  if (!strcmp(name,"selinux_boolean_sub"))
+    return (uintptr_t)&guest_selinux_boolean_sub;
+  if (!strcmp(name,"res_dnok"))
+    return (uintptr_t)&guest_res_dnok;
   if (!strcmp(name,"security_set_boolean_list"))
     return (uintptr_t)&guest_selinux_set_boolean_list;
   if (!strcmp(name,"fsetfilecon") || !strcmp(name,"fsetfilecon_raw"))
