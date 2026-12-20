@@ -60,3 +60,5 @@ eom_regression(hvf_image hvf_image_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/i
 
 
 eom_regression(guest_iov guest_iov_test.c ${EOM_ROOT}/src/lib/syscall/vectored_io.c)
+
+eom_regression(hvf_trap hvf_trap_test.c)

@@ -1,6 +1,7 @@
 /* Experimental hardware-trap runner for bounded, static ARM64 ELF files.
  * No guest instruction rewriting. Not yet a general Linux ABI backend. */
 #include "runtime.h"
+#include "trap.h"
 #include "memory.h"
 #include "image.h"
 #include "descriptors.h"
@@ -343,7 +344,6 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
 
 int eom_hvf_run(int argc, const char **argv)
 {
-    g_engine_is_hvf = 1;
     if (argc < 1) { fprintf(stderr, "usage: ElfOnMac --backend=hvf ELF [args...]\n"); return 2; }
     struct guest *g = calloc(1, sizeof(*g));
     if (!g) return 1;
@@ -358,6 +358,7 @@ int eom_hvf_run(int argc, const char **argv)
     }
     g->memory.ram = mmap(NULL, RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g->memory.ram == MAP_FAILED) { perror("mmap"); if (g->root >= 0) close(g->root); hvf_fd_destroy(&g->descriptors); free(g); return 1; }
+    g_engine_is_hvf = 1;
     int rc = 1, vm = 0, mapped = 0, cpu = 0, booted = 0, cwd = -1;
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *info = NULL;
@@ -404,18 +405,21 @@ int eom_hvf_run(int argc, const char **argv)
             break;
         }
         unsigned hvc = (unsigned)(syndrome & 0xffff);
-        if (!booted && hvc == 4 && (pc == BOOT || pc == BOOT+4)) {
+        if (!booted && hvc == 4 && hvf_trap_at(pc, BOOT)) {
             SYS(SCTLR_EL1, SCTLR_RES1 | 1 | (1ULL << 2) | (1ULL << 12));
             REG(PC, BOOT + 4);
             booted = 1;
             continue;
         }
-        uint64_t esr, nr, a0, a1, a2, a3, a4, a5;
+        uint64_t esr, spsr, elr, nr, a0, a1, a2, a3, a4, a5;
         CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ESR_EL1, &esr));
-        if (!booted || hvc != 5 || (pc != SYNC && pc != SYNC+4) ||
-            (esr >> 26 & 63) != 0x15 || (esr & 0xffff)) {
-            fprintf(stderr, "hvf: unsupported guest exception ESR=0x%llx HVC=%u\n",
-                    (unsigned long long)esr, hvc);
+        CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &spsr));
+        CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr));
+        if (!booted || !hvf_trap_is_syscall(syndrome, pc, SYNC, esr, spsr, elr) ||
+            !hvf_access(&g->memory, elr - 4, 4, HVF_PAGE_X)) {
+            fprintf(stderr, "hvf: unsupported guest exception ESR=0x%llx HVC=%u SPSR=0x%llx ELR=0x%llx\n",
+                    (unsigned long long)esr, hvc, (unsigned long long)spsr,
+                    (unsigned long long)elr);
             break;
         }
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X8, &nr));
