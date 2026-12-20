@@ -101,7 +101,11 @@ int eom_session_init(void){
   if(env){
     unsigned fd;
     if(setting("EOM_SESSION_FD",0,INT_MAX,&fd))return -1;
-    return inherit((int)fd);
+    if(!inherit((int)fd))return 0;
+    /* The inherited fd is unusable (closed or reused by the program we
+     * exec'd, or the shared counters are exhausted): run with a fresh
+     * local session instead of refusing to start. The process still
+     * runs; only --kill grouping for this subtree is lost. */
   }
   char path[]="/tmp/elfonmac-session-XXXXXX";
   int fd=mkstemp(path);
