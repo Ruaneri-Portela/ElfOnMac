@@ -29,6 +29,7 @@
 #include <signal.h>
 #include <execinfo.h>
 #include <spawn.h>
+#include <sys/ipc.h>
 #include <malloc/malloc.h>
 #include <util.h>
 #include <syslog.h>
@@ -262,6 +263,7 @@ static float guest_strtof_l(const char *text,char **end,void *locale) {
 }
 static long guest_lroundf(float x) { return lroundf(x); }
 static long guest_lrintf(float x) { return lrintf(x); }
+static long long guest_llroundf(float x) { return llroundf(x); }
 static double guest_drand48(void) { return drand48(); }
 /* Linux aarch64 `long double` is IEEE binary128 returned in q0; Darwin's is
  * binary64 in d0. Parse as double and widen exactly to binary128. */
@@ -1334,6 +1336,32 @@ static int guest_pthread_condattr_getpshared(const void *a, int *v) {
   (void)a;
   if (v) *v = 0;
   return 0;
+}
+/* glibc exports the cleanup stack primitives; the guest supplies the
+ * buffer, so mirror the public struct layout. */
+typedef struct guest_cleanup_buffer {
+  void (*routine)(void *);
+  void *arg;
+  int canceltype;
+  int pad;
+  struct guest_cleanup_buffer *prev;
+} guest_cleanup_buffer;
+static _Thread_local guest_cleanup_buffer *guest_cleanup_top;
+static void guest__pthread_cleanup_push(void *buf, void (*routine)(void *),
+                                       void *arg) {
+  guest_cleanup_buffer *b = (guest_cleanup_buffer *)buf;
+  if (!b) return;
+  b->routine = routine;
+  b->arg = arg;
+  b->canceltype = 0;
+  b->prev = guest_cleanup_top;
+  guest_cleanup_top = b;
+}
+static void guest__pthread_cleanup_pop(void *buf, int execute) {
+  guest_cleanup_buffer *b = (guest_cleanup_buffer *)buf;
+  if (!b) return;
+  if (guest_cleanup_top == b) guest_cleanup_top = b->prev;
+  if (execute && b->routine) b->routine(b->arg);
 }
 
 /* pthread keys: destructors run at thread exit (guest_thread_main/exit). */
@@ -5214,6 +5242,17 @@ static long math_dispatch(long a, long b, long c, long d, long e, long f,
   }
   switch (g_math_op) {
   case EOM_LC_sin: r = sin(x); break;
+  case EOM_LC_j1: r = j1(x); break;
+  case EOM_LC_cexp: {
+    double complex w = cexp(x + I * y);
+    if (frame) {
+      double re = creal(w), im = cimag(w);
+      memcpy(&frame[0], &re, sizeof re);
+      memcpy(&frame[1], &im, sizeof im);
+    }
+    return 0;
+  }
+  case EOM_LC_cabs: r = cabs(x + I * y); break;
   case EOM_LC_cos: r = cos(x); break;
   case EOM_LC_exp: r = exp(x); break;
   case EOM_LC_log: r = log(x); break;
@@ -6149,6 +6188,17 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_initstate_r: srandom((unsigned)a); return 0;
   case EOM_LC_setstate_r: return 0;
   case EOM_LC_pthread_setconcurrency: return 0;
+  case EOM_LC_clone: {
+    void *(*fn)(void *) = (void *(*)(void *))(uintptr_t)a;
+    if (!fn) { /* raw syscall form: the trampoline resume state is absent */
+      guest_errno = 38;
+      return -1;
+    }
+    uint64_t thread = 0;
+    int rc = guest_pthread_create(&thread, (const void *)(uintptr_t)b, fn,
+                                  (void *)(uintptr_t)d);
+    return rc ? -1 : (long)thread;
+  }
   case EOM_LC_ether_ntoa_r: {
     char *s = ether_ntoa((const struct ether_addr *)(uintptr_t)a);
     if (!b) return 0;
@@ -7199,7 +7249,21 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return -1;
   case EOM_LC_pthread_mutexattr_setprotocol:
     return a && (int)b >= 0 && (int)b <= 2 ? 0 : 22;
+  case EOM_LC_pthread_mutexattr_setrobust: {
+    if (!a) return 22;
+    int v = (int)b;
+    if (v != 0 && v != 1) return 22;
+    *(int *)((char *)(uintptr_t)a + 4) = v;
+    return 0;
+  }
   case EOM_LC_pthread_attr_setschedpolicy: return 0;
+  case EOM_LC_pthread_attr_setschedparam: return 0;
+  case EOM_LC_pthread_attr_getschedparam:
+    if (b) memset((void *)(uintptr_t)b, 0, 8); /* { SCHED_OTHER, 0 } */
+    return 0;
+  case EOM_LC_pthread_attr_getschedpolicy:
+    if (b) *(int *)(uintptr_t)b = 0; /* SCHED_OTHER */
+    return 0;
   case EOM_LC_rewinddir: {guest_DIR *dir=(guest_DIR *)a;if(!dir||dir->magic!=GUEST_DIR_MAGIC){guest_errno=9;return 0;}if(result(hook_lseek(dir->fd,0,0))>=0)dir->used=dir->pos=0;return 0;}
   case EOM_LC_sigfillset: if(!a){guest_errno=22;return -1;}memset((void *)a,0,128);*(uint64_t *)a=UINT64_MAX&~(UINT64_C(3)<<31);return 0;
   case EOM_LC_sigpending: {if(!a){guest_errno=14;return -1;}uint64_t bits=0;long rc=hook_rt_sigpending(&bits,8);if(rc<0)return result(rc);memset((void *)a,0,128);memcpy((void *)a,&bits,8);return 0;}
@@ -7414,6 +7478,25 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_semop: return result(hook_semop((int)a, (const void *)(uintptr_t)b, (size_t)c));
   case EOM_LC_semtimedop: return result(hook_semop((int)a, (const void *)(uintptr_t)b, (size_t)c));
   case EOM_LC_sem_close: return 0;
+  case EOM_LC_sem_unlink: return 0;
+  case EOM_LC__pthread_cleanup_push:
+    guest__pthread_cleanup_push((void *)(uintptr_t)a, (void (*)(void *))(uintptr_t)b,
+                               (void *)(uintptr_t)c);
+    return 0;
+  case EOM_LC__pthread_cleanup_pop:
+    guest__pthread_cleanup_pop((void *)(uintptr_t)a, (int)b);
+    return 0;
+  case EOM_LC_sem_open: {
+    /* Named semaphores are backed by an anonymous semaphore; the name is
+     * not shared between processes on this host. */
+    void *s = eom_stub_calloc(1, 32);
+    if (!s) return 0;
+    if (dispatch(EOM_LC_sem_init, (long)(uintptr_t)s, 0, d, 0, 0, 0) != 0) {
+      eom_stub_free(s);
+      return 0;
+    }
+    return (long)(uintptr_t)s;
+  }
   case EOM_LC_pthread_spin_destroy: return 0;
   case EOM_LC_pthread_spin_init: return 0;
   case EOM_LC_pthread_spin_lock: return 0;
@@ -7515,6 +7598,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_mlock: return result(hook_mlock((const void *)(uintptr_t)a, (size_t)b));
   case EOM_LC_mlockall: return result(hook_mlockall((int)a));
+  case EOM_LC_munlockall: return result(hook_munlockall());
   case EOM_LC_munlock: return result(hook_munlock((const void *)(uintptr_t)a, (size_t)b));
   case EOM_LC_lockf: case EOM_LC_lockf64: return result(lockf((int)a, (int)b, (off_t)c));
   case EOM_LC___libc_res_queriesmatch: return 0;
@@ -7911,6 +7995,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return result(hook_kill((int)hook_getpid(), (int)b));
   case EOM_LC_pthread_mutex_timedlock:
     return a ? guest_mutex_lock((int *)(uintptr_t)a) : 22;
+  case EOM_LC_pthread_mutex_consistent: return 0;
+  case EOM_LC_ftok: return ftok((const char *)(uintptr_t)a, (int)b);
   case EOM_LC_pthread_rwlockattr_setpshared:
     return 0;
   case EOM_LC_pthread_getconcurrency: return 0;
@@ -8792,6 +8878,8 @@ static int math_symbol(unsigned id) {
   case EOM_LC_sin: case EOM_LC_cos: case EOM_LC_exp: case EOM_LC_log:
   case EOM_LC_log10: case EOM_LC_modf:
   case EOM_LC_pow: case EOM_LC_atan2: case EOM_LC_atof: case EOM_LC_frexpf: case EOM_LC_cabsf: case EOM_LC_modff: case EOM_LC_nextafterf:
+  case EOM_LC_cexp:
+  case EOM_LC_cabs:
     return 1;
   default:
     return 0;
@@ -8884,12 +8972,19 @@ static void *guest_tls_get_addr(guest_tls_index *ti) {
                              eom_tls_module_offset((unsigned)ti->ti_module) +
                              ti->ti_offset);
 }
+/* dlsym(RTLD_NEXT, "secure_getenv") must find the stub entry point: glibc
+ * exports it and Firefox aborts when the lookup fails. */
+static char *guest_secure_getenv(const char *name) {
+  return (char *)(uintptr_t)dispatch(EOM_LC_secure_getenv,
+                                    (long)(uintptr_t)name, 0, 0, 0, 0, 0);
+}
 uint64_t eom_libc_resolve(const char *name) {
   extern int eom_guest_setjmp(void *);
   extern void eom_guest_longjmp(void *, int) __attribute__((noreturn));
   if (!stub_code || !name) return 0;
   uintptr_t openal = eom_openal_resolve(name);
   if (openal) return openal;
+  if (!strcmp(name,"secure_getenv")) return (uintptr_t)&guest_secure_getenv;
   if (!strcmp(name,"dlopen")) return (uintptr_t)&guest_dlopen;
   if (!strcmp(name,"dlsym")) return (uintptr_t)&guest_dlsym;
   if (!strcmp(name,"dlvsym")) return (uintptr_t)&guest_dlvsym;
@@ -8989,6 +9084,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"imaxdiv")) return (uintptr_t)&guest_imaxdiv;
   if (!strcmp(name,"lroundf")) return (uintptr_t)&guest_lroundf;
   if (!strcmp(name,"lrintf")) return (uintptr_t)&guest_lrintf;
+  if (!strcmp(name,"llroundf")) return (uintptr_t)&guest_llroundf;
   if (!strcmp(name,"drand48")) return (uintptr_t)&guest_drand48;
   if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
   if (!strcmp(name,"strtof_l") || !strcmp(name,"__strtof_l"))
@@ -9199,6 +9295,7 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"imaxdiv")) return (uintptr_t)&guest_imaxdiv;
   if (!strcmp(name,"lroundf")) return (uintptr_t)&guest_lroundf;
   if (!strcmp(name,"lrintf")) return (uintptr_t)&guest_lrintf;
+  if (!strcmp(name,"llroundf")) return (uintptr_t)&guest_llroundf;
   if (!strcmp(name,"drand48")) return (uintptr_t)&guest_drand48;
   if (!strcmp(name,"strtod")) return (uintptr_t)&guest_strtod;
   if (!strcmp(name,"strtof_l") || !strcmp(name,"__strtof_l"))
