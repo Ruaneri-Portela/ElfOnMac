@@ -1,6 +1,7 @@
 /* Minimal eager ELF linker for executables using the built-in libc bridge. */
 #define _DARWIN_C_SOURCE
 #include "libc_stub.h"
+#include "src/lib/bind/audio/openal_bridge.h"
 #include "src/lib/core/elf/dynamic_loader.h"
 #include "elf_reloc.h"
 #include "elf.h"
@@ -727,6 +728,12 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     const char *name=str+k;
     if(libc_name(name))continue;
     if(shimmed_name(name))continue;
+    if(eom_openal_soname(name)) {
+      if(eom_openal_available())continue;
+      fprintf(stderr,"[-] OpenAL: no usable host backend for %s\n",name);
+      failure="OpenAL backend unavailable";
+      goto done;
+    }
     if((im.eh->e_machine==EM_X86_64 || im.eh->e_machine==EM_AARCH64) &&
        !strchr(name,'/')){
       if(load_guest_dependency_tree(name, im.eh->e_machine))

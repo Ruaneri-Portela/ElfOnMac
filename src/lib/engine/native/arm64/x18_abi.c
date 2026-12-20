@@ -50,8 +50,15 @@ static int x18_env_off(const char *name) {
   return v && *v == '1';
 }
 
+/* The custom ABI integration is opt-in until the trampoline-exit call is
+ * understood: EOM_X18_ABI=1 enables it. */
+static int x18_abi_enabled(void) {
+  const char *v = getenv("EOM_X18_ABI");
+  return v && *v == '1';
+}
+
 void eom_x18_guest_enter(void) {
-  if (x18_env_off("EOM_NO_X18_ENTER"))
+  if (!x18_abi_enabled() || x18_env_off("EOM_NO_X18_ENTER"))
     return;
   x18_depth++;
   if (x18_depth == 1 && !x18_enabled())
@@ -59,7 +66,7 @@ void eom_x18_guest_enter(void) {
 }
 
 void eom_x18_guest_leave(void) {
-  if (x18_env_off("EOM_NO_X18_LEAVE"))
+  if (!x18_abi_enabled() || x18_env_off("EOM_NO_X18_LEAVE"))
     return;
   if (!x18_depth)
     return;

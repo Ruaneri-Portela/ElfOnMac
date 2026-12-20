@@ -224,6 +224,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | **JIT / x18** | |
 | `EOM_X18_REWRITE=1` | Enable the legacy x18 register rewriter |
 | `EOM_X18_SHADOW=1` | Enable the experimental x18 shadow trampolines (off by default) |
+| `EOM_X18_ABI=1` | Enable the experimental Apple custom x18 ABI integration (see [ARM64 x18](arm64-x18.md)) |
 | `EOM_X18_REWRITE_LIBS=1` | Apply the rewriter to libraries |
 | `EOM_X18_REWRITE_DEBUG=1` | Rewriter traces |
 | `EOM_X18_NO_CACHE=1` | Disable the rewriter patch-list cache |

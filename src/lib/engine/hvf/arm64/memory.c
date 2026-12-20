@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "memory.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string.h>
@@ -159,7 +160,8 @@ int64_t hvf_mmap(struct hvf_memory *m, uint64_t hint, uint64_t len,
                  uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset)
 {
     (void)fd;
-    if ((flags & ~(MAP_FIXED_L | MAP_NOREPLACE_L)) != 0x22 || offset) return -22;
+    if ((flags & ~(MAP_FIXED_L | MAP_NOREPLACE_L)) != 0x22 ||
+        ((flags & MAP_FIXED_L) && (flags & MAP_NOREPLACE_L)) || offset) return -22;
     return allocate(m, hint, len, prot, flags, -1, 0, 0);
 }
 
@@ -167,10 +169,14 @@ int64_t hvf_mmap_file(struct hvf_memory *m, uint64_t hint, uint64_t len,
                      uint64_t prot, uint64_t flags, int fd, uint64_t offset)
 {
     if ((flags & ~(MAP_FIXED_L | MAP_NOREPLACE_L)) != 2 ||
+        ((flags & MAP_FIXED_L) && (flags & MAP_NOREPLACE_L)) ||
         (offset & (PAGE - 1)) || offset > INT64_MAX ||
         !len || len > LIMIT || guest_prot(prot) < 0) return -22;
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) return -9;
+    int status = fcntl(fd, F_GETFL);
+    if (status < 0) return -9;
+    if ((status & O_ACCMODE) == O_WRONLY) return -13;
     if (!S_ISREG(st.st_mode) || st.st_size < 0) return -19;
     uint64_t size = (uint64_t)st.st_size;
     /* Mapeia ate o fim do arquivo: paginas alem do EOF ficam zeradas (o

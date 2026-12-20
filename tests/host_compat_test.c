@@ -48,6 +48,26 @@ int main(void) {
   assert(send(sv[1], "Y", 1, eom_host_msg_flags(0)) == 1);
   assert(recv(sv[0], &c, 1, eom_host_msg_flags(0x2)) == 1 && c == 'Y');
   assert(recv(sv[0], &c, 1, 0) == 1 && c == 'Y');
+  struct pollfd pf[3] = {{sv[0], 0x100, 0}, {-1, 1, 99}, {sv[1], 1, 0}};
+  assert(eom_host_poll_linux(pf, 3, 0) == 1);
+  assert(pf[0].events == 0x100 && pf[0].revents == 0x100);
+  assert(pf[1].revents == 0 && pf[2].revents == 0);
+  assert(eom_host_poll_linux(NULL, 1, 0) == -1 && errno == EFAULT);
+  assert(eom_host_poll_linux(NULL, 0, 0) == 0);
+  struct pollfd many[65] = {{0}};
+  for (int i = 0; i < 65; i++) many[i].fd = -1;
+  many[64] = (struct pollfd){sv[0], 4, 0};
+  assert(eom_host_poll_linux(many, 65, 0) == 1 && many[64].revents == 4);
+  assert(eom_host_seek_whence(0) == SEEK_SET);
+  assert(eom_host_seek_whence(1) == SEEK_CUR);
+  assert(eom_host_seek_whence(2) == SEEK_END);
+#ifdef SEEK_DATA
+  assert(eom_host_seek_whence(3) == SEEK_DATA);
+#endif
+#ifdef SEEK_HOLE
+  assert(eom_host_seek_whence(4) == SEEK_HOLE);
+#endif
+  assert(eom_host_seek_whence(5) == -1 && errno == EINVAL);
   close(sv[0]); close(sv[1]);
   uint64_t deadline, rem;
   struct timespec t = {1, 1};

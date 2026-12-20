@@ -10,6 +10,7 @@ typedef double GLdouble;
 typedef int GLint;
 typedef unsigned int GLuint;
 typedef unsigned char GLboolean;
+typedef unsigned char GLubyte;
 typedef unsigned int GLenum;
 typedef unsigned int GLbitfield;
 typedef int GLsizei;
@@ -81,8 +82,18 @@ void glDeleteLists(GLuint l,GLsizei r){ gl_call(DELETELISTS,(u64)l,(u64)r,0,0,0,
 void glEnable(GLenum c){ gl_call(ENABLE,(u64)c,0,0,0,0,0); }
 void glDisable(GLenum c){ gl_call(DISABLE,(u64)c,0,0,0,0,0); }
 void glLightfv(GLenum l,GLenum p,const GLfloat *v){ gl_call(LIGHTFV,(u64)l,(u64)p,(u64)v,0,0,0); }
+static u32 gl_channel(GLfloat v) {
+  if (!(v > 0)) return 0;
+  if (v >= 1) return 255;
+  return (u32)(v*255);
+}
 void glMaterialfv(GLenum f,GLenum p,const GLfloat *v){
-  u32 r=(u32)(v[0]*255), g=(u32)(v[1]*255), b=(u32)(v[2]*255);
+  (void)f;
+  /* Only color-valued material properties are supported by this renderer.
+   * GL_SHININESS is a single float: never read it as a color vector. */
+  if(!v || (p!=0x1200 && p!=0x1201 && p!=0x1202 && p!=0x1600 && p!=0x1602))
+    return;
+  u32 r=gl_channel(v[0]), g=gl_channel(v[1]), b=gl_channel(v[2]);
   gl_call(MATERIALFV,(u64)((r<<16)|(g<<8)|b),0,0,0,0,0);
 }
 const unsigned char *glGetString(GLenum n){ return (const unsigned char *)gl_call(GETSTRING,(u64)n,0,0,0,0,0); }

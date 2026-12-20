@@ -354,6 +354,9 @@ X(futimes) X(wcscat) X(getprotobyname) X(getservbyname) X(fmaxf)
 X(res_query) X(epoll_pwait) X(__stpcpy) X(__getpagesize) X(sigwait)
 X(sigset) X(setlogmask) X(ether_ntoa) X(__gconv_destroy_spec)
 X(ntp_gettimex) X(avc_context_to_sid) X(getpidcon) X(setexeccon)
+X(gethostbyname2) X(res_init) X(endusershell) X(ether_ntohost)
+X(ptrace) X(vsyslog) X(pthread_getattr_np) X(forkpty)
+X(__fread_unlocked_chk) X(__vprintf_chk) X(__libc_scratch_buffer_grow)
 
 /* Service database by name. */
 X(getservbyname_r)

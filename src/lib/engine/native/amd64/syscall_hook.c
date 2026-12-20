@@ -23,6 +23,7 @@
 #include "guest_limits.h"
 #include "guest_stack.h"
 #include "guest_x86_emit.h"
+#include "guest_trap.h"
 #include "src/lib/bind/libc/libc_stub.h"
 #include "linuxfs.h"
 #include "threading.h"
@@ -31,6 +32,7 @@
 #include "openal_bridge.h"
 #include "vulkan_bridge.h"
 #include "video_bridge.h"
+#include "src/lib/bind/graphics/vulkan_native_bridge.h"
 #include "nethelper.h"
 extern int dumphelper(const char*,int,char**);
 extern int64_t elf_x11_call(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -83,43 +85,53 @@ static uint8_t *build_trampoline(uint64_t hook_stack, uint64_t ret,
 
 /* tabela site -> trampoline JIT (usada pelo handler de int3) */
 #define MAX_TRAP_SITES 16384
-static uint64_t trap_sites[MAX_TRAP_SITES];
-static uint8_t *trap_tramps[MAX_TRAP_SITES];
+static struct eom_trap_site trap_sites[MAX_TRAP_SITES];
 static int n_trap_sites;
+static struct sigaction prior_ill_action;
+static int ud2_enabled;
+
+int eom_x86_uses_ud2(void) {
+  const char *mode = getenv("ELFONMAC_SYSCALL_TRAP");
+  return mode && !strcmp(mode, "ud2");
+}
 static uintptr_t g_hw_watch_addr; /* watchpoint de debug (EOM_HW_WATCH) */
 static uintptr_t g_hw_watch_addr2; /* segundo slot (DR1) */
 
-static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
-  (void)si;
+static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
-  x86_thread_state64_t *sc = &uc->uc_mcontext->__ss;
-  uint64_t site=(uint64_t)sc->__rip-1;
-  int n=__atomic_load_n(&n_trap_sites,__ATOMIC_ACQUIRE);
-  static unsigned long thits;
-  for(int i=0;i<n;i++){
-    if(trap_sites[i]==site){
-      if(getenv("ELFONMAC_DEBUG") && (thits++ % 1000)==0)
-        fprintf(stderr,"[TRAP] site=%#llx rax=%#llx hit=%lu\n",
-                (unsigned long long)site,(unsigned long long)sc->__rax,thits);
-      sc->__rip=(uint64_t)trap_tramps[i];return;
+  x86_thread_state64_t *sc = uc && uc->uc_mcontext ? &uc->uc_mcontext->__ss : NULL;
+  enum eom_trap_kind kind = sig == SIGILL ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3;
+  int synchronous = si && ((sig == SIGTRAP && si->si_code == TRAP_BRKPT) ||
+                            (sig == SIGILL && (si->si_code == ILL_ILLOPC ||
+                                               si->si_code == ILL_ILLOPN)));
+  if (sc && synchronous) {
+    int n = __atomic_load_n(&n_trap_sites, __ATOMIC_ACQUIRE);
+    uintptr_t target = eom_trap_lookup(trap_sites, (size_t)n, kind, sc->__rip);
+    if (target) {
+      sc->__rip = target;
+      return;
     }
   }
-  /* Trap entregue depois do int3 (SIGTRAP estava bloqueado no momento):
-   * o kernel ja retomou no byte seguinte, entao so completamos o skip em
-   * vez de matar o processo. si_addr aponta para o int3 original. */
-  if (si && si->si_code == TRAP_BRKPT && si->si_addr) {
-    uint64_t late = (uint64_t)(uintptr_t)si->si_addr;
-    for (int i = 0; i < n; i++)
-      if (trap_sites[i] == late) {
-        if (getenv("ELFONMAC_DEBUG"))
-          fprintf(stderr, "[TRAP] late trap at %#llx: skipping int3\n",
-                  (unsigned long long)late);
-        sc->__rip = late + 2;
-        return;
-      }
+  /* A delayed SIGTRAP cannot reconstruct the original syscall registers.
+   * Do not skip the call or rewind a thread which has already advanced. */
+  if (sig == SIGILL) {
+    if (prior_ill_action.sa_handler != SIG_DFL &&
+        prior_ill_action.sa_handler != SIG_IGN) {
+      if (prior_ill_action.sa_flags & SA_SIGINFO)
+        prior_ill_action.sa_sigaction(sig, si, ctx);
+      else
+        prior_ill_action.sa_handler(sig);
+      return;
+    }
+    struct sigaction sa = {0};
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, NULL);
+    raise(sig);
+    return;
   }
   /* Unknown traps must not become guest syscalls or skip instructions. */
-  if (g_hw_watch_addr) {
+  if (sc && g_hw_watch_addr) {
     static int whits;
     uintptr_t hoff = 0;
     const char *hm = eom_module_name((uintptr_t)sc->__rip, &hoff);
@@ -152,7 +164,7 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {  (void)sig;
   sa.sa_handler=SIG_DFL;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGTRAP,&sa,NULL);
-  kill(getpid(),SIGTRAP);
+  raise(SIGTRAP);
 }
 
 static void install_trap_handler(void *stack_top) {
@@ -164,12 +176,27 @@ static void install_trap_handler(void *stack_top) {
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, SIGTRAP);
-  sigprocmask(SIG_UNBLOCK, &set, NULL);
+  ud2_enabled = eom_x86_uses_ud2();
+  if (ud2_enabled)
+    sigaddset(&set, SIGILL);
+  if (sigprocmask(SIG_UNBLOCK, &set, NULL))
+    die("unblock JIT trap signals");
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = trap_handler;
-  sa.sa_flags = SA_SIGINFO;
-  sigaction(SIGTRAP, &sa, NULL);
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  if (sigaction(SIGTRAP, &sa, NULL))
+    die("install SIGTRAP handler");
+  if (ud2_enabled) {
+    struct sigaction old;
+    if (sigaction(SIGILL, NULL, &old))
+      die("query SIGILL handler");
+    if (!(old.sa_flags & SA_SIGINFO) || old.sa_sigaction != trap_handler) {
+      prior_ill_action = old;
+      if (sigaction(SIGILL, &sa, NULL))
+        die("install SIGILL handler");
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -661,6 +688,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
     fprintf(stderr, "[SYSCALL] nr=%ld a0=%#lx a1=%#lx a2=%#lx rip=%#llx\n",
             nr, (unsigned long)a0, (unsigned long)a1, (unsigned long)a2,
             (unsigned long long)r->rip);
+  if (nr == EOM_VK_SYSCALL) return eom_vk_dispatch(a0,a1,a2,a3,a4,a5);
   eom_libc_fn libc = eom_libc_hook(nr);
   if (libc) return libc(a0,a1,a2,a3,a4,a5);
   if (getenv("ELFONMAC_ALLDBG"))
@@ -1271,7 +1299,8 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
     uint8_t *base = (uint8_t *)(uintptr_t)(img_vmin + (uint64_t)img_bias);
     uint64_t seg_vaddr = img_vmin + (uint64_t)(seg - base);
     uint8_t *start = seg + (vaddr - seg_vaddr);
-    if (rsize > size || start < seg || start >= seg + size)
+    if (rsize > size || start < seg || start >= seg + size ||
+        rsize > size - (size_t)(start - seg))
       continue;
 
     /* 1) alvos de desvios reais: decodifica o fluxo em vez de varrer bytes
@@ -1767,13 +1796,16 @@ void arch_patch_segment(void *seg, size_t size) {
       if (getenv("ELFONMAC_DEBUG") && (p[0] == 0xE9 || p[0] == 0xCC))
         fprintf(stderr, "[JIT-ODD] site=%p first=%02x second=%02x\n", p, p[0],
                 p[1]);
+    /* Overlapping executable ranges may report an already patched site. */
+    if (p[0] != 0x0F || p[1] != 0x05)
+      continue;
     size_t tlen = 0;
     uint64_t tret = 0;
     int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
     /* Int3 is the safe default: the E9 patch overwrites 3 bytes past the
      * 2-byte syscall and can clobber a following function entry that is
      * reached indirectly. Opt into it with ELFONMAC_DIRECT_PATCH. */
-    int safe_tail = getenv("ELFONMAC_DIRECT_PATCH") &&
+    int safe_tail = !ud2_enabled && getenv("ELFONMAC_DIRECT_PATCH") &&
                     jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
                     p + 5 <= (uint8_t *)seg + size &&
                     !has_incoming_branch(sites[i]) &&
@@ -1784,12 +1816,14 @@ void arch_patch_segment(void *seg, size_t size) {
       if (n_trap_sites >= MAX_TRAP_SITES ||
           (jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
         die("JIT trap capacity exhausted");
-      trap_tramps[n_trap_sites] = build_trampoline(
+      uint8_t *tramp = build_trampoline(
           hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-      trap_sites[n_trap_sites]=(uint64_t)p;
-      __atomic_add_fetch(&n_trap_sites,1,__ATOMIC_RELEASE);
-      p[0] = 0xCC;
-      p[1] = 0x90; /* RIP apos int3 deve ser p+2 */
+      trap_sites[n_trap_sites] = (struct eom_trap_site){
+          (uintptr_t)p, (uintptr_t)tramp,
+          ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
+      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
+      p[0] = ud2_enabled ? 0x0F : 0xCC;
+      p[1] = ud2_enabled ? 0x0B : 0x90;
       traps_here++;
       continue;
     }
@@ -1843,8 +1877,8 @@ void arch_patch_segment(void *seg, size_t size) {
       site[k] = 0x90;
   }
   if (elfonmac_verbose)
-    fprintf(stderr, "[JIT] %zu trampolines, %zu int3, %zu imediatos, %zu TLS(FS)\n",
-            hooks_here, traps_here, nimms, nfs);
+    fprintf(stderr, "[JIT] %zu trampolines, %zu %s, %zu imediatos, %zu TLS(FS)\n",
+            hooks_here, traps_here, ud2_enabled ? "ud2" : "int3", nimms, nfs);
 }
 
 /* ------------------------------------------------------------------ */

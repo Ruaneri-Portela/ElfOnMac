@@ -2,7 +2,7 @@
 #define FAKE_GLXEXT_H
 typedef int (*PFNGLXGETSWAPINTERVALMESAPROC)(void);
 int glXGetSwapIntervalMESA(void);
-int glXSwapIntervalMESA(int);
+int glXSwapIntervalMESA(unsigned int);
 int glXSwapIntervalSGI(int);
 void glXSwapIntervalEXT(void*,unsigned long,int);
 #define GLX_SWAP_INTERVAL_EXT 0x20F1

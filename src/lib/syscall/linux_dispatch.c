@@ -3612,11 +3612,10 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_
 #if defined(__x86_64__)
   /* SIGTRAP belongs to the JIT's int3 dispatcher. Never replace it with
    * a guest handler. Full guest trap delivery needs explicit chaining. */
-  if (sig == 5) {
-    if (act)
-      return fail(38);
-    if (old)
-      memset(old, 0, sizeof(*old));
+  extern int eom_x86_uses_ud2(void);
+  if(sig==5 || (sig==4 && eom_x86_uses_ud2())){
+    if(act)return fail(38);
+    if(old)memset(old,0,sizeof(*old));
     return 0;
   }
 #endif
@@ -3736,12 +3735,18 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
      * ficaria pendente e a execucao seguiria no meio da instrucao
      * patcheada; mantemos sempre desbloqueado. how: 0=BLOCK 2=SETMASK
      * na ABI Linux. */
-    if (how == 0 || how == 2)
+    if (how == 0 || how == 2) {
       sigdelset(&ms, SIGTRAP);
-    /* Linux silently ignores attempts to block SIGKILL/SIGSTOP; Darwin's
-     * sigprocmask aborts the process instead. */
-    sigdelset(&ms, SIGKILL);
-    sigdelset(&ms, SIGSTOP);
+      /* Linux silently ignores attempts to block SIGKILL/SIGSTOP; Darwin's
+       * sigprocmask aborts the process instead. */
+      sigdelset(&ms, SIGKILL);
+      sigdelset(&ms, SIGSTOP);
+#if defined(__x86_64__)
+      extern int eom_x86_uses_ud2(void);
+      if (eom_x86_uses_ud2())
+        sigdelset(&ms, SIGILL);
+#endif
+    }
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
   if (elf_debug()) {
@@ -3849,47 +3854,54 @@ long hook_sigaltstack(const void *ss, void *old) {
  * ============================================================ */
 static int linux_clk(int id) {
   switch (id) {
-  case 0:
-    return CLOCK_REALTIME;
-  case 1:
-    return CLOCK_MONOTONIC;
-  case 2:
-    return CLOCK_PROCESS_CPUTIME_ID;
-  case 3:
-    return CLOCK_THREAD_CPUTIME_ID;
-  case 4:
-    return CLOCK_MONOTONIC_RAW;
-  default:
-    return CLOCK_REALTIME;
+  case 0: case 5: return CLOCK_REALTIME; /* coarse is approximated */
+  case 1: case 6: case 7: return CLOCK_MONOTONIC; /* coarse/boottime approximation */
+  case 2: return CLOCK_PROCESS_CPUTIME_ID;
+  case 3: return CLOCK_THREAD_CPUTIME_ID;
+  case 4: return CLOCK_MONOTONIC_RAW;
+  default: return -1;
   }
 }
 long hook_clock_gettime(int id, struct timespec *tp) {
-  return RET(clock_gettime(linux_clk(id), tp));
+  int clock = linux_clk(id);
+  if (clock < 0) return fail(22);
+  if (!tp) return fail(14);
+  return RET(clock_gettime(clock, tp));
 }
-long hook_clock_getres(int id, struct timespec *tp) { return RET(clock_getres(linux_clk(id), tp)); }
-long hook_clock_nanosleep(int id, int flags, const struct timespec *req, struct timespec *rem) {
-  if (!req)
-    return fail(14);
-  if (flags & 1) { /* TIMER_ABSTIME: o convidado passa um alvo absoluto */
-    clockid_t c = id == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+long hook_clock_getres(int id, struct timespec *tp) {
+  int clock = linux_clk(id);
+  if (clock < 0) return fail(22);
+  struct timespec ignored;
+  return RET(clock_getres(clock, tp ? tp : &ignored));
+}
+static int valid_sleep_time(const struct timespec *req) {
+  return req->tv_sec >= 0 && req->tv_nsec >= 0 && req->tv_nsec < 1000000000L;
+}
+long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
+                          struct timespec *rem) {
+  if (!req) return fail(14);
+  if ((flags & ~1) || !valid_sleep_time(req)) return fail(22);
+  if (id != 0 && id != 1 && id != 7)
+    return fail(linux_clk(id) < 0 ? 22 : 95);
+  if (flags & 1) {
     struct timespec now, rel;
-    if (clock_gettime(c, &now) < 0)
-      return RET(-1);
+    if (clock_gettime(linux_clk(id), &now) < 0) return RET(-1);
+    if (req->tv_sec < now.tv_sec ||
+        (req->tv_sec == now.tv_sec && req->tv_nsec <= now.tv_nsec)) return 0;
+    if (now.tv_sec < 0 && req->tv_sec > INT64_MAX + now.tv_sec) return fail(75);
     rel.tv_sec = req->tv_sec - now.tv_sec;
     rel.tv_nsec = req->tv_nsec - now.tv_nsec;
-    if (rel.tv_nsec < 0) {
-      rel.tv_sec--;
-      rel.tv_nsec += 1000000000L;
-    }
-    if (rel.tv_sec < 0) {
-      rel.tv_sec = 0;
-      rel.tv_nsec = 0;
-    }
-    return RET(nanosleep(&rel, rem));
+    if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000L; }
+    /* Linux ignores the remaining-time pointer for TIMER_ABSTIME.
+     * Darwin fallback converts to a relative wait; wall-clock changes
+     * during this wait are not tracked. */
+    return RET(nanosleep(&rel, NULL));
   }
   return RET(nanosleep(req, rem));
 }
 long hook_nanosleep(const struct timespec *req, struct timespec *rem) {
+  if (!req) return fail(14);
+  if (!valid_sleep_time(req)) return fail(22);
   return RET(nanosleep(req, rem));
 }
 long hook_setitimer(int which, const struct itimerval *nw, struct itimerval *old) {
@@ -4300,9 +4312,8 @@ long hook_ppoll(void *fds, unsigned nfds, const struct timespec *timeout, const 
     if (timeout && eom_deadline_remaining(deadline, &rem) < 0)
       return RET(-1);
     int ms = timeout ? eom_poll_milliseconds(rem) : -1;
-    if (prime && (ms < 0 || ms > 10))
-      ms = 10;
-    long r = RET(poll((struct pollfd *)fds, (nfds_t)nfds, ms));
+    if (prime && (ms < 0 || ms > 10)) ms = 10;
+    long r = RET(eom_host_poll_linux((struct pollfd *)fds, (nfds_t)nfds, ms));
     if (elf_debug() && nfds > 0) {
       struct pollfd *pf = fds;
       fprintf(stderr, "[POLL] n=%u ms=%d -> %ld", nfds, ms, r);
@@ -8620,9 +8631,10 @@ long hook_fchdir(int fd) {
   return RET(fchdir(fd));
 }
 long hook_lseek(int fd, long offset, int whence) {
-  if (fd >= LFS_FD_BASE)
-    return RET(lfs_lseek(fd, offset, whence));
-  long r = RET(lseek(fd, offset, whence));
+  if (fd >= LFS_FD_BASE) return RET(lfs_lseek(fd, offset, whence));
+  int native = eom_host_seek_whence(whence);
+  if (native < 0) return RET(-1);
+  long r = RET(lseek(fd, offset, native));
   if (elf_debug())
     fprintf(stderr, "[DBG] lseek(%d,%ld,%d) -> %ld\n", fd, offset, whence, r);
   return r;

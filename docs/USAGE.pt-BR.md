@@ -225,6 +225,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | **JIT / x18** | |
 | `EOM_X18_REWRITE=1` | Habilita o rewriter legado de x18 |
 | `EOM_X18_SHADOW=1` | Liga os trampolins experimentais de shadow de x18 (desligados por padrão) |
+| `EOM_X18_ABI=1` | Liga a integração experimental com o ABI custom de x18 da Apple (veja [ARM64 x18](arm64-x18.pt-BR.md)) |
 | `EOM_X18_REWRITE_LIBS=1` | Aplica o rewriter às bibliotecas |
 | `EOM_X18_REWRITE_DEBUG=1` | Rastros do rewriter |
 | `EOM_X18_NO_CACHE=1` | Desativa o cache da lista de patches do rewriter |

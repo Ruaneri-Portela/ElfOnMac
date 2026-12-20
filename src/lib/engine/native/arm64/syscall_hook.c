@@ -5,6 +5,7 @@
 #include "vulkan_bridge.h"
 #include "video_bridge.h"
 #include "x18_abi.h"
+#include "src/lib/bind/graphics/vulkan_native_bridge.h"
 #include "src/lib/bind/libc/libc_stub.h"
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
@@ -773,6 +774,7 @@ void *get_syscall_function(int nr) {
     return (void *)eom_vulkan_syscall;
   if (nr == EOM_VIDEO_SYSCALL)
     return (void *)eom_video_dispatch;
+  if (nr == EOM_VK_SYSCALL) return (void *)eom_vk_dispatch;
   eom_libc_fn libc = eom_libc_hook(nr);
   if (libc)
     return (void *)libc;

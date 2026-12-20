@@ -166,6 +166,125 @@ _start:
     svc #0
     cbnz x0, fail
 
+    // Invalid clock ID and invalid sleep timespec.
+    mov x0, #999
+    add x1, x19, #80
+    mov x8, #113
+    svc #0
+    cmn x0, #22
+    b.ne fail
+    mov x9, #-1
+    stp x9, xzr, [x19, #80]
+    add x0, x19, #80
+    mov x1, #0
+    mov x8, #101
+    svc #0
+    cmn x0, #22
+    b.ne fail
+
+    // Linux timespec/timeval at unaligned guest addresses.
+    mov x0, #1
+    add x1, x19, #129
+    mov x8, #113
+    svc #0
+    cbnz x0, fail
+    ldur x9, [x19, #137]
+    movz x10, #0xca00
+    movk x10, #0x3b9a, lsl #16
+    cmp x9, x10
+    b.hs fail
+    add x0, x19, #129
+    mov x1, #0
+    mov x8, #169
+    svc #0
+    cbnz x0, fail
+    ldur x9, [x19, #137]
+    movz x10, #0x4240
+    movk x10, #0xf, lsl #16
+    cmp x9, x10
+    b.hs fail
+    // Virtual CPU affinity: single CPU, kernel mask size is 8 bytes.
+    mov x0, #0
+    mov x1, #8
+    add x2, x19, #160
+    mov x8, #123
+    svc #0
+    cmp x0, #8
+    b.ne fail
+    ldr x9, [x19, #160]
+    cmp x9, #1
+    b.ne fail
+    // Query virtual RLIMIT_NOFILE.
+    mov x0, #0
+    mov x1, #7
+    mov x2, #0
+    add x3, x19, #176
+    mov x8, #261
+    svc #0
+    cbnz x0, fail
+    ldp x9, x10, [x19, #176]
+    cmp x9, #256
+    b.ne fail
+    cmp x10, #256
+    b.ne fail
+    // Invalid timespec must fail without waiting.
+    mov x9, #-1
+    stp xzr, x9, [x19, #192]
+    add x0, x19, #192
+    mov x1, #0
+    mov x8, #101
+    svc #0
+    cmn x0, #22
+    b.ne fail
+
+    // memfd_create + ftruncate + mmap through a virtual descriptor.
+    strb wzr, [x19, #97]
+    mov w9, #109
+    strb w9, [x19, #96]
+    add x0, x19, #96
+    mov x1, #1
+    mov x8, #279
+    svc #0
+    tbnz x0, #63, fail
+    mov x21, x0
+    mov x1, #1
+    mov x8, #25
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    mov x0, x21
+    mov x1, #4096
+    mov x8, #46
+    svc #0
+    cbnz x0, fail
+    mov x0, x21
+    mov x1, x19
+    mov x2, #1
+    mov x8, #64
+    svc #0
+    cmp x0, #1
+    b.ne fail
+    mov x0, #0
+    mov x1, #4096
+    mov x2, #1
+    mov x3, #2
+    mov x4, x21
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    tbnz x0, #63, fail
+    ldrb w9, [x0]
+    cmp w9, #65
+    b.ne fail
+    mov x1, #4096
+    mov x8, #215
+    svc #0
+    cbnz x0, fail
+    mov x0, x21
+    mov x8, #57
+    svc #0
+    cbnz x0, fail
+
     // Read-only mapping must be readable by write().
     mov x0, x19
     mov x1, #4096

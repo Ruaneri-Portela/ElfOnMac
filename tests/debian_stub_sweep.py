@@ -46,8 +46,11 @@ def main():
     ap.add_argument("--arg", default="--help")
     ap.add_argument("--rootfs", default=ROOTFS,
                     help="root filesystem to sweep (default: %s)" % ROOTFS)
+    ap.add_argument("--loader", default=LOADER,
+                    help="ElfOnMac executable (default: %s)" % LOADER)
     a = ap.parse_args()
     rootfs = a.rootfs
+    loader = a.loader
 
     cands = []
     for dp, dn, fn in os.walk(rootfs):
@@ -70,7 +73,7 @@ def main():
     t0 = time.time()
     with open(a.out, "w") as rep:
         for i, g in enumerate(cands):
-            cmd = [LOADER, "--root", rootfs, "--libc-stub", g]
+            cmd = [loader, "--root", rootfs, "--libc-stub", g]
             if a.arg:
                 cmd.append(a.arg)
             try:

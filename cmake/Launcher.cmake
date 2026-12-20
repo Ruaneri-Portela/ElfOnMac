@@ -15,6 +15,8 @@ set(COMMON_SOURCES
   src/lib/bind/graphics/video_bridge.c
   src/lib/bind/graphics/video_toolbox.c
   src/lib/bind/graphics/macos_window.m
+  src/lib/bind/graphics/vulkan_bridge.c
+  src/lib/bind/audio/openal_bridge.c
   src/lib/core/elf/dynamic_loader.c
   src/lib/core/elf/relocation.c
   src/lib/bind/graphics/software_renderer.c
@@ -137,6 +139,17 @@ target_link_libraries(ElfOnMacCore PRIVATE
 target_link_libraries(ElfOnMacCore PRIVATE "-framework IOKit" "-framework CoreFoundation")
 target_link_libraries(ElfOnMacCore PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework Metal")
 target_link_libraries(ElfOnMacCore PRIVATE ${X11_LIBRARY})
+
+# Vulkan is optional and resolved dynamically at runtime.
+find_path(EOM_VULKAN_HEADERS vulkan/vulkan.h
+  HINTS "$ENV{VULKAN_SDK}/include" /opt/homebrew/include /opt/local/include /usr/local/include)
+if(EOM_VULKAN_HEADERS)
+  target_include_directories(ElfOnMacCore PRIVATE ${EOM_VULKAN_HEADERS})
+  target_compile_definitions(ElfOnMacCore PRIVATE EOM_HAVE_VULKAN_HEADERS=1)
+  message(STATUS "ElfOnMac: experimental native Vulkan bridge enabled")
+else()
+  message(STATUS "ElfOnMac: Vulkan-Headers not found; Vulkan bridge disabled")
+endif()
 
 # Preserve the @loader_path/lib install-name scheme after linking.
 add_custom_command(TARGET ElfOnMac POST_BUILD

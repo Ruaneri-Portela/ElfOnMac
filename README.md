@@ -105,3 +105,7 @@ independent of `--gpu`.
 ## License
 
 [MIT](LICENSE).
+
+### Native OpenAL bridge (experimental)
+
+The built-in eager ELF linker supports `libopenal.so` and `libopenal.so.1` (including its libc fallback `dlopen`/ `dlsym`). Install OpenAL Soft with `brew install openal-soft`; Apple's deprecated OpenAL framework is the fallback. Select `EOM_OPENAL_BACKEND=auto|soft|apple|off` or explicitly set `EOM_OPENAL_LIBRARY=/absolute/host/library.dylib`. For compatible guests with a complete Linux runtime use `ELFONMAC_LIBC_STUB=1`. OpenAL 1.1 AL/ALC, EFX, thread-local context and loopback are forwarded where supported by the backend. Arbitrary Linux ld.so integration, HVF, callback extensions and ALSA/PulseAudio/PipeWire are not supported. See [OpenAL bridge](src/lib/bind/audio/README.md).

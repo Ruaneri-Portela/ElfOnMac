@@ -28,6 +28,7 @@ eom_regression(libc_stat_abi libc_stat_abi_test.c)
 eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/bind/libc/allocator.c)
 eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/proc/shared_futex.c)
 eom_regression(guest_fcntl guest_fcntl_test.c ${EOM_ROOT}/src/lib/fs/fcntl_flags.c)
+eom_regression(guest_trap guest_trap_test.c)
 eom_regression(guest_stack guest_stack_test.c ${EOM_ROOT}/src/lib/core/stack.c)
 eom_regression(guest_cred_exec guest_cred_wire_test.c ${EOM_ROOT}/src/lib/proc/credentials_wire.c)
 eom_regression(guest_cred guest_cred_test.c ${EOM_ROOT}/src/lib/proc/credentials.c)
@@ -107,4 +108,31 @@ eom_regression(hvf_trap hvf_trap_test.c)
 eom_regression(gl_software gl_software_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
 if(NOT APPLE)
   target_link_libraries(gl_software_test PRIVATE m)
+endif()
+
+# The legacy syscall shim currently targets Linux amd64 only.
+if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
+  eom_regression(glx_abi glx_abi_test.c ${EOM_ROOT}/src/lib/bind/gl_shim.c)
+  target_include_directories(glx_abi_test PRIVATE "${EOM_ROOT}/src/lib/bind/include")
+endif()
+
+# Device-free OpenAL ABI and extension allowlist regression.
+add_library(openal_mock SHARED openal_mock.c)
+target_include_directories(openal_mock PRIVATE "${PROJECT_SOURCE_DIR}")
+add_executable(openal_bridge_test openal_bridge_test.c ${EOM_ROOT}/src/lib/bind/audio/openal_bridge.c)
+target_include_directories(openal_bridge_test PRIVATE "${PROJECT_SOURCE_DIR}")
+target_compile_features(openal_bridge_test PRIVATE c_std_11)
+target_compile_options(openal_bridge_test PRIVATE -UNDEBUG)
+target_link_libraries(openal_bridge_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME openal_bridge_regression COMMAND openal_bridge_test $<TARGET_FILE:openal_mock>)
+set_tests_properties(openal_bridge_regression PROPERTIES TIMEOUT 30)
+
+# Guest wrapper regression; no GPU/driver is required.
+find_path(EOM_VULKAN_HEADERS vulkan/vulkan.h
+  HINTS "$ENV{VULKAN_SDK}/include" /opt/homebrew/include /opt/local/include /usr/local/include)
+if(EOM_VULKAN_HEADERS)
+  eom_regression(vulkan_shim vulkan_shim_test.c
+    ${EOM_ROOT}/src/lib/bind/vulkan_native_shim.c)
+  target_include_directories(vulkan_shim_test PRIVATE ${EOM_VULKAN_HEADERS})
+  target_compile_definitions(vulkan_shim_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
 endif()

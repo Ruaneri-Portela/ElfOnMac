@@ -55,8 +55,13 @@ int main(void)
     char path[] = "/tmp/eom-hvf-map-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
+    int wo = open(path, O_WRONLY);
+    assert(wo >= 0);
     assert(unlink(path) == 0);
     assert(write(fd, "abc", 3) == 3);
+    assert(hvf_mmap_file(m, 0, 4096, 1, 2, wo, 0) == -13);
+    close(wo);
+    assert(hvf_mmap(m, a, 4096, 3, 0x100032, -1, 0) == -22);
     int64_t f = hvf_mmap_file(m, 0, 4096, 3, 2, fd, 0);
     assert(f > 0 && m->ram[f] == 'a' && m->ram[f+2] == 'c');
     assert(m->ram[f+3] == 0);

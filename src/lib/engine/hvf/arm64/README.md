@@ -28,6 +28,10 @@ With --root (or EOM_HVF_ROOT), the main ELF and interpreter are opened through t
 
 Executable mappings use host cache maintenance and an alternate EL1 TLB/I-cache invalidation return path. Fixed mappings cannot replace the initial images, heap, stack or shim; file snapshots are loaded before replacement. Full Linux mmap semantics, coherent shared mappings, and hardware verification remain pending.
 
+The common poll event translator is reused by both engines. HVF also marshals nanosleep/clock_nanosleep, ftruncate, fallocate, flock, fsync/fdatasync and the restricted memfd_create fallback. Unsupported clock IDs and mapping flag combinations are rejected. Coarse clocks and boottime are approximated, and absolute realtime sleep does not track wall-clock adjustments. Native hardware tests remain necessary.
+
+The HVF runner now marshals Linux time structures via aligned host locals, supports nanosleep, gettimeofday, one-vCPU sched_getaffinity, and query-only getrlimit/prlimit64 for stack, descriptor count and address space. Unsupported resource types and mutations are rejected. UID/GID auxiliary entries use the same shared credential reads as syscalls. The guest integration fixture exercises these calls; native HVF validation is still required.
+
 ## Measured hardware run (2026-12-19, Apple M4 Pro, macOS 27.3)
 
 Built separately with `-DEOM_ENABLE_HVF=ON`; the ad-hoc signature carrying the hypervisor entitlement was accepted by Hypervisor.framework. The canonical `build/` cache on this machine has HVF disabled, so `build-hvf/` was used.
