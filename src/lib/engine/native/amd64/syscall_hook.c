@@ -75,9 +75,8 @@ typedef struct {
 } amd64_regs_t;
 
 /* ------------------------------------------------------------------ */
-/*  Fallback int3: usado quando os 3 bytes apos o syscall nao sao NOPs.  */
-/*  O handler roda na alt stack (SA_ONSTACK) e so altera RAX no         */
-/*  ucontext; todos os outros registradores/flags/RIP sao preservados.  */
+/*  INT3 fallback for sites without a validated direct jump.          */
+/*  The signal handler redirects the guest PC to the JIT trampoline.   */
 /* ------------------------------------------------------------------ */
 static uint64_t rsp_get(void) { uint64_t v; __asm__ volatile("mov %%rsp,%0":"=r"(v)); return v; }
 static long hook_syscall_dispatch(amd64_regs_t *r);
@@ -1265,59 +1264,56 @@ static uint8_t *build_trampoline(uint64_t hook_stack,uint64_t ret,
  * salto para este helper, que carrega os 64 bits no registrador certo e
  * retoma sem usar a stack do convidado.
  */
-/*
- * Decide se o syscall pode ser trocado por uma trampoline de 5 bytes:
- * apenas se as instruções seguintes (que serao sobrescritas) forem
- * decodificaveis e nao usarem RIP-relativo nem desvios.
- */
+/* Only move a single position-independent register comparison or NOP.
+ * A longer complete instruction can supply the five-byte jump window.
+ * Never copy TLS accesses, memory operands, branches or another syscall. */
 static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
                            size_t *tail_len, uint64_t *ret_addr) {
+  size_t pos = (size_t)(site - (uint64_t)seg) + 2;
+  if (pos >= size)
+    return 0;
   csh h;
   if (cs_open(CS_ARCH_X86, CS_MODE_64, &h) != CS_ERR_OK)
     return 0;
   cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
-  size_t pos = (size_t)(site - (uint64_t)seg) + 2;
-  size_t consumed = 0;
-  int safe = 1;
-  if (pos >= size) {
-    cs_close(&h);
-    return 0;
-  }
-  while (consumed < 3 && pos < size) {
-    cs_insn *ins = NULL;
-    size_t c = cs_disasm(h, seg + pos, size - pos, (uint64_t)(seg + pos), 1,
-                         &ins);
-    if (!c) {
-      safe = 0;
-      break;
-    }
-    if (cs_insn_group(h, &ins[0], CS_GRP_JUMP) ||
-        cs_insn_group(h, &ins[0], CS_GRP_CALL) ||
-        cs_insn_group(h, &ins[0], CS_GRP_RET))
-      safe = 0;
-    cs_x86 *x = &ins[0].detail->x86;
-    for (int i = 0; i < x->op_count; i++)
-      if (x->operands[i].type == X86_OP_MEM &&
-          x->operands[i].mem.base == X86_REG_RIP)
+  cs_insn *ins = NULL;
+  size_t n = cs_disasm(h, seg + pos, size - pos, (uint64_t)(seg + pos), 1, &ins);
+  int safe = n && ins[0].detail && ins[0].size >= 3 &&
+             (ins[0].id == X86_INS_CMP || ins[0].id == X86_INS_TEST ||
+              ins[0].id == X86_INS_NOP);
+  if (safe && ins[0].id != X86_INS_NOP) {
+    const cs_x86 *x = &ins[0].detail->x86;
+    for (unsigned i = 0; i < x->op_count; ++i)
+      if (x->operands[i].type != X86_OP_REG &&
+          x->operands[i].type != X86_OP_IMM)
         safe = 0;
-    pos += ins[0].size;
-    consumed += ins[0].size;
-    cs_free(ins, c);
   }
+  if (safe) {
+    *tail_len = ins[0].size;
+    *ret_addr = site + 2 + *tail_len;
+  }
+  if (n)
+    cs_free(ins, n);
   cs_close(&h);
-  /* exigimos exatamente 3 bytes: o E9 tem 5 bytes e o ret e site+5 */
-  if (!safe || consumed != 3)
-    return 0;
-  *tail_len = consumed;
-  *ret_addr = (uint64_t)(site + 5);
-  return 1;
+  return safe;
 }
 
-/* Enderecos de instrucoes syscall reais (evita falsos 0F 05 em dados). */
 #define MAX_BRANCH_TARGETS 200000
 static uint64_t branch_targets[MAX_BRANCH_TARGETS];
 static int n_branch_targets;
-static int has_incoming_branch(uint64_t site);
+static int branch_targets_full;
+static uint64_t syscall_prefixes[16384];
+static size_t n_syscall_prefixes;
+
+static void record_branch_target(uint64_t target) {
+  if (n_branch_targets == MAX_BRANCH_TARGETS) {
+    branch_targets_full = 1;
+    return;
+  }
+  branch_targets[n_branch_targets++] = target;
+}
+
+static int has_incoming_branch(uint64_t begin, uint64_t end);
 
 typedef struct {
   size_t off, len;
@@ -1543,8 +1539,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           cs_x86 *bx = &ins->detail->x86;
           for (int oi = 0; oi < bx->op_count; oi++)
             if (bx->operands[oi].type == X86_OP_IMM) {
-              if (n_branch_targets < MAX_BRANCH_TARGETS)
-                branch_targets[n_branch_targets++] = (uint64_t)bx->operands[oi].imm;
+              record_branch_target((uint64_t)bx->operands[oi].imm + (uint64_t)img_bias);
               break;
             }
         }
@@ -1554,10 +1549,10 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
     /* 1b) varredura crua: sobre-aproxima de proposito. Um alvo falso so
      * custa uma trampoline int3; um alvo perdido corromperia o codigo
      * seguinte ao E9. */
-    for (size_t k = 0; k + 5 <= rsize; k++) {
+    for (size_t k = 0; k + 2 <= rsize; k++) {
       int32_t brel = 0;
       size_t blen = 0;
-      if (start[k] == 0xE8 || start[k] == 0xE9) {
+      if ((start[k] == 0xE8 || start[k] == 0xE9) && k + 5 <= rsize) {
         memcpy(&brel, start + k + 1, 4);
         blen = 5;
       } else if (start[k] == 0x0F && (start[k + 1] & 0xF0) == 0x80 &&
@@ -1565,9 +1560,17 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         memcpy(&brel, start + k + 2, 4);
         blen = 6;
       }
-      if (blen && n_branch_targets < MAX_BRANCH_TARGETS)
-        branch_targets[n_branch_targets++] =
-            (uint64_t)(start + k + blen + brel);
+      else if (start[k] == 0xEB || (start[k] >= 0x70 && start[k] <= 0x7F) ||
+               (start[k] >= 0xE0 && start[k] <= 0xE3)) {
+        brel = (int8_t)start[k + 1];
+        blen = 2;
+      }
+      if (blen) {
+        uint64_t target = (uint64_t)(uintptr_t)(start + k + blen) + (int64_t)brel;
+        if (target >= (uint64_t)(uintptr_t)seg &&
+            target - (uint64_t)(uintptr_t)seg < size)
+          record_branch_target(target);
+      }
     }
 
     /* 2) syscalls reais (0F 05 validado com Capstone) */
@@ -1618,6 +1621,13 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
                       sins->size);
             out[sj] = 0;
           }
+          /* A complete mov eax,imm32 immediately before syscall can be
+           * replaced without displacing any post-syscall instructions.
+           * Alternate entries at the syscall itself retain the trap. */
+          if (sins->id == X86_INS_MOV && sins->size == 5 && ip[0] == 0xB8 &&
+              rem >= 2 && p[0] == 0x0F && p[1] == 0x05 &&
+              n_syscall_prefixes < sizeof(syscall_prefixes) / sizeof(syscall_prefixes[0]))
+            syscall_prefixes[n_syscall_prefixes++] = (uint64_t)(uintptr_t)p;
           fs_access_t *access = describe_fs(h, sins);
           if (access && nfs && fsout && *nfs < fsmax) {
             fsout[*nfs] = (imm_patch_t){.off = (size_t)(ip-seg), .len = sins->size,
@@ -2045,12 +2055,40 @@ static size_t collect_imm_patches(uint8_t *seg, size_t size,
   return n;
 }
 
-/* Alvos de desvios diretos: sites com desvio entrante na cauda nao podem
- * usar patch E9 (desvio curto nao alcanca a trampoline). */
-static int has_incoming_branch(uint64_t site) {
+/* Never overwrite a known entry point, including short branches. A full
+ * target table is a reason to fall back, not to silently lose targets. */
+static int has_incoming_branch(uint64_t begin, uint64_t end) {
+  if (branch_targets_full)
+    return 1;
   for (int i = 0; i < n_branch_targets; i++)
-    if (branch_targets[i] >= site + 2 && branch_targets[i] < site + 5)
+    if (branch_targets[i] >= begin && branch_targets[i] < end)
       return 1;
+  return 0;
+}
+
+static int patch_overlaps(size_t begin, size_t end,
+                          const imm_patch_t *patches, size_t count) {
+  for (size_t i = 0; i < count; ++i)
+    if (patches[i].off < end && begin < patches[i].off + patches[i].len)
+      return 1;
+  return 0;
+}
+
+static int has_syscall_prefix(uint64_t site) {
+  for (size_t i = 0; i < n_syscall_prefixes; ++i)
+    if (syscall_prefixes[i] == site)
+      return 1;
+  return 0;
+}
+
+static int in_exec_range(uint64_t start, uint64_t end) {
+  if (!n_exec_ranges)
+    return 1;
+  for (int i = 0; i < n_exec_ranges; ++i) {
+    uint64_t lo = exec_ranges[i].addr + (uint64_t)img_bias;
+    if (start >= lo && end >= start && end - lo <= exec_ranges[i].size)
+      return 1;
+  }
   return 0;
 }
 
@@ -2078,11 +2116,18 @@ void arch_patch_segment(void *seg, size_t size) {
     nimms = 0;
 
   static uint64_t sites[16384];
+  n_branch_targets = 0;
+  branch_targets_full = 0;
+  n_syscall_prefixes = 0;
+  const char *direct_mode = getenv("ELFONMAC_DIRECT_PATCH");
+  const char *trap_mode = getenv("ELFONMAC_SYSCALL_TRAP");
+  int direct_enabled = !ud2_enabled && (!direct_mode || strcmp(direct_mode, "0")) &&
+                       (!trap_mode || strcmp(trap_mode, "int3"));
   size_t nsites =
       collect_code_info(seg, size, sites, 16384, fsimms, 65536, &nfs);
   if (nfs == 65536)
     fprintf(stderr, "[JIT] FS patch list full; some %%fs sites left unpatched\n");
-  size_t hooks_here = 0, traps_here = 0;
+  size_t hooks_here = 0, traps_here = 0, prefix_hooks = 0;
   for (size_t i = 0; i < nsites; i++) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);
       if (getenv("ELFONMAC_DEBUG") && (p[0] == 0xE9 || p[0] == 0xCC))
@@ -2094,14 +2139,41 @@ void arch_patch_segment(void *seg, size_t size) {
     size_t tlen = 0;
     uint64_t tret = 0;
     int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
-    /* Int3 is the safe default: the E9 patch overwrites 3 bytes past the
-     * 2-byte syscall and can clobber a following function entry that is
-     * reached indirectly. Opt into it with ELFONMAC_DIRECT_PATCH. */
-    int safe_tail = !ud2_enabled && getenv("ELFONMAC_DIRECT_PATCH") &&
+    size_t off = (size_t)(p - (uint8_t *)seg);
+    int prefix_ok = direct_enabled && off >= 5 && p[-5] == 0xB8 &&
+                    has_syscall_prefix(sites[i]) &&
+                    in_exec_range(sites[i] - 5, sites[i] + 2) &&
+                    !has_incoming_branch(sites[i] - 4, sites[i]) &&
+                    !patch_overlaps(off - 5, off, imms, nimms) &&
+                    !patch_overlaps(off - 5, off, fsimms, nfs);
+    int64_t prefix_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)p;
+    if (prefix_ok && prefix_delta >= INT32_MIN && prefix_delta <= INT32_MAX) {
+      if (n_trap_sites >= MAX_TRAP_SITES ||
+          (jit_cur - jit_base) + TRAMP_SIZE + 5 > JIT_SIZE)
+        die("JIT prefix capacity exhausted");
+      uint8_t *prefix = jit_cur;
+      memcpy(jit_cur, p - 5, 5); /* mov eax, syscall number */
+      jit_cur += 5;
+      uint8_t *tramp = build_trampoline(hook_stack_top, (uint64_t)p + 2, p + 2, 0);
+      trap_sites[n_trap_sites] = (struct eom_trap_site){
+          (uintptr_t)p, (uintptr_t)tramp, EOM_TRAP_X86_INT3};
+      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
+      p[0] = 0xCC;
+      p[1] = 0x90;
+      int32_t rel = (int32_t)((int64_t)(uintptr_t)prefix - (int64_t)(uintptr_t)p);
+      p[-5] = 0xE9;
+      memcpy(p - 4, &rel, 4);
+      ++prefix_hooks;
+      continue;
+    }
+    int safe_tail = direct_enabled &&
                     jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
-                    p + 5 <= (uint8_t *)seg + size &&
-                    !has_incoming_branch(sites[i]) &&
-                    trampoline_tail(seg, size, sites[i], &tlen, &tret);
+                    size - off >= 5 &&
+                    trampoline_tail(seg, size, sites[i], &tlen, &tret) &&
+                    in_exec_range(sites[i], tret) &&
+                    !has_incoming_branch(sites[i] + 2, tret) &&
+                    !patch_overlaps(off + 2, off + 2 + tlen, imms, nimms) &&
+                    !patch_overlaps(off + 2, off + 2 + tlen, fsimms, nfs);
     if (!safe_tail) {
       /* binario real: int3 nao sobrescreve instrucoes; o handler entra
        * numa trampoline JIT gerada para este site. */
@@ -2127,6 +2199,8 @@ void arch_patch_segment(void *seg, size_t size) {
     int32_t rel = (int32_t)((int64_t)tramp - ((int64_t)p + 5));
     p[0] = 0xE9;
     memcpy(p + 1, &rel, 4);
+    for (size_t k = 5; k < 2 + tlen; ++k)
+      p[k] = 0x90;
     if (n_direct_patches < 16384) {
       direct_patches[n_direct_patches].site = sites[i];
       direct_patches[n_direct_patches].tail_addr = g_last_tail_addr;
@@ -2246,8 +2320,8 @@ void arch_patch_segment(void *seg, size_t size) {
       site[k] = 0x90;
   }
   if (elfonmac_verbose)
-    fprintf(stderr, "[JIT] %zu trampolines, %zu %s, %zu imediatos, %zu TLS(FS)\n",
-            hooks_here, traps_here, ud2_enabled ? "ud2" : "int3", nimms, nfs);
+    fprintf(stderr, "[JIT] %zu direct tail, %zu direct prefix, %zu %s-only, %zu immediates, %zu TLS(FS)\n",
+            hooks_here, prefix_hooks, traps_here, ud2_enabled ? "ud2" : "int3", nimms, nfs);
 }
 
 /* ------------------------------------------------------------------ */

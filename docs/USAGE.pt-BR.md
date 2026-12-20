@@ -158,7 +158,8 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_JIT_WRITE_OPEN=1` | Mantém a região JIT gravável |
 | `ELFONMAC_NOBRK=1` | Desativa crescimento do heap via brk |
 | `ELFONMAC_FIXADDR` | Força a base da imagem do convidado |
-| `ELFONMAC_DIRECT_PATCH=1` | Patcheia os sites de svc no lugar |
+| `ELFONMAC_DIRECT_PATCH=0` | AMD64: desativa saltos diretos de syscall e usa apenas traps (saltos diretos por padrão) |
+| `ELFONMAC_SYSCALL_TRAP=int3/ud2` | AMD64: força traps INT3 ou UD2 experimental |
 | `ELFONMAC_NO_IMM=1` | Pula os fixups de endereço absoluto |
 | `ELFONMAC_IMM_ADDRS` | Sites extras de endereço absoluto |
 | `EOM_SCAN_DATA_ALL=1` | Varre todos os segmentos de dados por fixups de ponteiro |
