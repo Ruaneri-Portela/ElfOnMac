@@ -56,6 +56,8 @@ _Static_assert(offsetof(struct tm,tm_zone)==48,"struct tm tm_zone ABI");
 #include <mach/mach_vm.h>
 #include <complex.h>
 #include <termios.h>
+#include <fenv.h>
+#include <sys/ioctl.h>
 #include <regex.h>
 #include <sys/xattr.h>
 #include <sys/times.h>
@@ -2646,6 +2648,33 @@ static int guest_selinux_init_load_policy(int *enforce) {
   return 0;
 }
 static char *guest_selinux_path = (char *)"/etc/selinux";
+static char *guest_selinux_policy_root = (char *)"/etc/selinux";
+static char *guest_selinux_binary_policy_path =
+    (char *)"/etc/selinux/targeted/policy/policy.33";
+static char *guest_selinux_file_context_path =
+    (char *)"/etc/selinux/targeted/contexts/files/file_contexts";
+static int guest_selinux_matchpathcon(const char *path, unsigned mode,
+                                      char **con) {
+  (void)path; (void)mode;
+  if (con) *con = NULL;
+  guest_errno = 61; /* ENODATA */
+  return -1;
+}
+static char *guest_selinux_netfilter_context_path =
+    (char *)"/etc/selinux/targeted/contexts/files/file_contexts";
+static void *guest_resolv_context_get(void) { return NULL; }
+static int guest_selinux_boolean_names(char ***names, int *len) {
+  if (names) *names = NULL;
+  if (len) *len = 0;
+  return 0;
+}
+static void guest_resolv_context_put(void *ctx) { (void)ctx; }
+static int guest_selinux_boolean_active(const char *name) { (void)name; return 0; }
+static int guest_selinux_set_boolean_list(unsigned len, char **names,
+                                          char *values, int permanent) {
+  (void)len; (void)names; (void)values; (void)permanent;
+  return 0;
+}
 static int guest_selinux_set_callback(int type,void *callback) {
   (void)type;(void)callback;
   return 0;
@@ -4961,6 +4990,52 @@ static int guest_hdestroy_r(void *htab) {
   return 1;
 }
 
+/* floor() for the guest's IEEE binary128 long double, bit-exact. */
+static unsigned __int128 guest_floor_binary128(unsigned __int128 bits) {
+  int sign = (int)(bits >> 127);
+  int exp = (int)((bits >> 112) & 0x7fff);
+  unsigned __int128 frac_mask = (((unsigned __int128)1) << 112) - 1;
+  unsigned __int128 minus_one = ((unsigned __int128)0xbfff) << 112;
+  if (exp == 0x7fff) return bits; /* infinity or NaN */
+  if (exp == 0) /* zero or subnormal: |x| < 1 */
+    return (bits & frac_mask) ? (sign ? minus_one : 0) : bits;
+  if (exp < 16383) return sign ? minus_one : 0;
+  int shift = exp - 16383; /* mantissa bits above the binary point */
+  if (shift >= 112) return bits;
+  int drop = 112 - shift; /* fractional mantissa bits */
+  unsigned __int128 keep = ~((((unsigned __int128)1) << drop) - 1);
+  unsigned __int128 frac = bits & ~keep;
+  unsigned __int128 out = bits & keep;
+  if (sign && frac) out += ((unsigned __int128)1) << drop;
+  return out;
+}
+
+/* round-to-nearest-even (default mode) for IEEE binary128. */
+static unsigned __int128 guest_rint_binary128(unsigned __int128 bits) {
+  int sign = (int)(bits >> 127);
+  int exp = (int)((bits >> 112) & 0x7fff);
+  unsigned __int128 frac_mask = (((unsigned __int128)1) << 112) - 1;
+  unsigned __int128 one = ((unsigned __int128)0x3fff) << 112;
+  if (exp == 0x7fff || exp == 0) return bits;
+  if (exp < 16382) return sign << 127;
+  if (exp == 16382) { /* [0.5, 1) */
+    unsigned __int128 m = bits & frac_mask;
+    unsigned __int128 half = ((unsigned __int128)1) << 111;
+    if (m > half) return (sign << 127) | one;
+    return sign << 127; /* exactly 0.5 ties to even 0 */
+  }
+  int shift = exp - 16383;
+  if (shift >= 112) return bits;
+  int drop = 112 - shift;
+  unsigned __int128 keep = ~((((unsigned __int128)1) << drop) - 1);
+  unsigned __int128 frac = bits & ~keep;
+  unsigned __int128 out = bits & keep;
+  unsigned __int128 half = ((unsigned __int128)1) << (drop - 1);
+  if (frac > half || (frac == half && (out & (((unsigned __int128)1) << drop))))
+    out += ((unsigned __int128)1) << drop;
+  return out;
+}
+
 static long math_dispatch(long a, long b, long c, long d, long e, long f,
                           long resume, uint64_t *frame) {
   (void)c;(void)d;(void)e;(void)f;(void)resume;
@@ -5351,6 +5426,81 @@ static void *guest_uselocale(void *p) {
     }
   }
   return old ? (void *)old : (void *)-1;
+}
+
+/* ---- POSIX entry points exercised by real-world guests ---------------- */
+
+/* glibc posix_spawnattr_t layout (see guest_spawnattr_init): sched_param at
+ * 264, policy at 268. The stub's spawn ignores scheduling, but the setters
+ * must validate and store like glibc so callers can round-trip them. */
+static int guest_spawnattr_setschedpolicy(void *attr, int policy) {
+  if (!attr) return 22;
+  if (policy != 0 && policy != 1 && policy != 2) return 22;
+  *(int *)((char *)attr + 268) = policy;
+  return 0;
+}
+static int guest_spawnattr_setschedparam(void *attr, const void *param) {
+  if (!attr || !param) return 22;
+  *(int *)((char *)attr + 264) = *(const int *)param;
+  return 0;
+}
+static int guest_fexecve(int fd, char *const argv[], char *const envp[]) {
+  LIBC_HOST_TLS_GUARD;
+  char path[PATH_MAX];
+  if (fd < 0 || fcntl(fd, F_GETPATH, path) < 0) { guest_errno = 9; return -1; }
+  return (int)result(hook_execve(path, (const char **)argv,
+                                 (const char **)envp));
+}
+static int guest_sigwaitinfo(const void *set, void *info) {
+  if (!set) { guest_errno = 22; return -1; }
+  const uint64_t *mask = (const uint64_t *)set;
+  sigset_t host;
+  sigemptyset(&host);
+  for (int s = 1; s < 32; s++)
+    if (mask[(s - 1) / 64] & (UINT64_C(1) << ((s - 1) % 64)))
+      sigaddset(&host, s);
+  int sig = 0, rc = sigwait(&host, &sig);
+  if (rc) { guest_errno = rc; return -1; }
+  if (info) {
+    memset(info, 0, 128); /* Linux siginfo_t */
+    ((int *)info)[0] = sig;
+    ((int *)info)[2] = 0; /* SI_USER */
+  }
+  return sig;
+}
+static int guest_login_tty(int fd) {
+  LIBC_HOST_TLS_GUARD;
+  if (fd < 0) { guest_errno = 9; return -1; }
+  if (setsid() < 0) return -1;
+  ioctl(fd, TIOCSCTTY, 0);
+  hook_dup2(fd, 0); hook_dup2(fd, 1); hook_dup2(fd, 2);
+  if (fd > 2) hook_close_fd(fd);
+  return 0;
+}
+static int guest_sched_setparam(int pid, const void *param) {
+  if (!param) { guest_errno = 22; return -1; }
+  if (pid != 0 && pid != getpid()) { guest_errno = 3; return -1; }
+  return 0; /* Darwin has no Linux priority model; accept the request. */
+}
+static int guest_sched_rr_get_interval(int pid, struct timespec *ts) {
+  if (!ts) { guest_errno = 14; return -1; }
+  if (pid != 0 && pid != getpid()) { guest_errno = 3; return -1; }
+  ts->tv_sec = 0;
+  ts->tv_nsec = 100000000; /* Linux sched_rr_timeslice_ms default */
+  return 0;
+}
+static int guest_pthread_attr_setscope(void *attr, int scope) {
+  (void)attr;
+  return scope == 0 /* PTHREAD_SCOPE_SYSTEM (musl) */ ? 0 : 22;
+}
+static int guest_flt_rounds(void) {
+  switch (fegetround()) {
+  case FE_TONEAREST: return 1;
+  case FE_UPWARD: return 2;
+  case FE_DOWNWARD: return 3;
+  case FE_TOWARDZERO: return 0;
+  default: return -1;
+  }
 }
 
 static long dispatch(unsigned id, long a, long b, long c, long d, long e,
@@ -6197,9 +6347,27 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return guest_getnetbyaddr_r((uint32_t)a, (int)b, (void *)c, (char *)d, (size_t)e,
                                 (void **)f, fr ? (int *)(uintptr_t)fr[304 / 8] : NULL);
   }
-  case EOM_LC_dn_expand:
+  case EOM_LC_dn_expand: case EOM_LC___libc_dn_expand:
     return guest_dn_expand((const unsigned char *)a, (const unsigned char *)b,
                            (const unsigned char *)c, (char *)d, (int)e);
+  case EOM_LC_tempnam: {
+    const char *dir = (const char *)(uintptr_t)a;
+    const char *pfx = (const char *)(uintptr_t)b;
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    char tpl[4096];
+    if (snprintf(tpl, sizeof(tpl), "%s/%sXXXXXX", dir, pfx && *pfx ? pfx : "tmp")
+        >= (int)sizeof(tpl))
+      return 0;
+    int fd = mkstemp(tpl);
+    if (fd < 0) return 0;
+    close(fd);
+    unlink(tpl);
+    size_t len = strlen(tpl) + 1;
+    char *out = eom_stub_malloc(len);
+    if (out) memcpy(out, tpl, len);
+    return (long)(uintptr_t)out;
+  }
   case EOM_LC_ctermid: return (long)ctermid((char *)a);
   case EOM_LC_getpwent_r: {
     struct passwd *h = getpwent();
@@ -6702,6 +6870,14 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_munmap: return result(hook_munmap_g((void *)a,(size_t)b));
   case EOM_LC_mprotect: return result(hook_mprotect_g((void *)a,(size_t)b,(int)c));
   case EOM_LC_madvise: return result(hook_madvise((void *)a,(size_t)b,(int)c));
+  case EOM_LC_process_vm_readv:
+    return result(hook_process_vm_readv((int)a,(const struct iovec *)b,
+                                        (unsigned long)c,(const struct iovec *)d,
+                                        (unsigned long)e,(unsigned long)f));
+  case EOM_LC_process_vm_writev:
+    return result(hook_process_vm_writev((int)a,(const struct iovec *)b,
+                                         (unsigned long)c,(const struct iovec *)d,
+                                         (unsigned long)e,(unsigned long)f));
   case EOM_LC_msync: return result(hook_msync((void *)a,(size_t)b,(int)c));
   case EOM_LC_uname: return result(hook_uname((void *)a));
   case EOM_LC_getrlimit: return result(hook_getrlimit((int)a,(struct linux_rlimit *)b));
@@ -7042,7 +7218,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_ftw: case EOM_LC_ftw64:
     return ftw_walk((const char *)(uintptr_t)a, (ftw_fn)(uintptr_t)b);
-  case EOM_LC_nftw:
+  case EOM_LC_nftw: case EOM_LC_nftw64:
     return nftw_walk((const char *)(uintptr_t)a, (nftw_fn)(uintptr_t)b, 0, (int)c);
   case EOM_LC_re_compile_pattern:
     return guest_re_compile_pattern((const char *)(uintptr_t)a, (size_t)b, (void *)c);
@@ -7157,6 +7333,35 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_munlock: return result(hook_munlock((const void *)(uintptr_t)a, (size_t)b));
   case EOM_LC_lockf: case EOM_LC_lockf64: return result(lockf((int)a, (int)b, (off_t)c));
   case EOM_LC___libc_res_queriesmatch: return 0;
+  case EOM_LC___libc_res_nameinquery: return 0;
+  case EOM_LC_rand_r: {
+    unsigned *seed = (unsigned *)(uintptr_t)a;
+    if (!seed) return 0;
+    *seed = *seed * 1103515245u + 12345u;
+    return (int)((*seed >> 16) & 0x7fff);
+  }
+  case EOM_LC_wcscspn:
+    return (long)wcscspn((const wchar_t *)(uintptr_t)a, (const wchar_t *)(uintptr_t)b);
+  case EOM_LC_wcsstr:
+    return (long)(uintptr_t)wcsstr((const wchar_t *)(uintptr_t)a,
+                                  (const wchar_t *)(uintptr_t)b);
+  case EOM_LC_getnetbyaddr:
+    return (long)(uintptr_t)getnetbyaddr((uint32_t)a, (int)b);
+  case EOM_LC_getnetbyname:
+    return (long)(uintptr_t)getnetbyname((const char *)(uintptr_t)a);
+  case EOM_LC___sysconf: return sysconf((int)a);
+  case EOM_LC_glob_pattern_p: {
+    const char *pattern = (const char *)(uintptr_t)a;
+    int quote = (int)b, open = 0;
+    if (!pattern) return 0;
+    for (const char *p = pattern; *p; p++) {
+      if (quote && *p == '\\') { if (!*++p) break; continue; }
+      if (*p == '?' || *p == '*') return 1;
+      if (*p == '[') open = 1;
+      else if (*p == ']' && open) return 1;
+    }
+    return 0;
+  }
   case EOM_LC_wcscoll: {
     const int *x = (const int *)(uintptr_t)a, *y = (const int *)(uintptr_t)b;
     while (x && y && *x && *x == *y) { x++; y++; }
@@ -7243,7 +7448,19 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     out[n] = NULL;
     return (long)out;
   }
+  case EOM_LC_backtrace_symbols_fd: {
+    void *const *frames = (void *const *)(uintptr_t)a;
+    int n = (int)b, fd = (int)c;
+    for (int i = 0; i < n; i++) {
+      char buf[64];
+      int len = snprintf(buf, sizeof(buf), "[%p]\n", frames ? frames[i] : NULL);
+      (void)hook_write_g(fd, buf, (size_t)len);
+    }
+    return 0;
+  }
   case EOM_LC_bsd_signal:
+    return (long)guest_signal((int)a, (void *)(uintptr_t)b);
+  case EOM_LC___sysv_signal:
     return (long)guest_signal((int)a, (void *)(uintptr_t)b);
   case EOM_LC_vsscanf:
     return guest_vsscanf((const char *)a, (const char *)b,
@@ -7298,6 +7515,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_setlogmask: return setlogmask((int)a);
   case EOM_LC_ether_ntoa:
     return (long)(uintptr_t)ether_ntoa((const struct ether_addr *)(uintptr_t)a);
+  case EOM_LC_ether_aton:
+    return (long)(uintptr_t)ether_aton((const char *)(uintptr_t)a);
   case EOM_LC___gconv_destroy_spec: return 0;
   case EOM_LC_ntp_gettimex: {
     struct timeval tv;
@@ -7814,13 +8033,32 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     memcpy(&frame[0], &m, sizeof(m));
     return 0;
   }
+  case EOM_LC_floorl: {
+    extern void *eom_cur_frame(void);
+    uint64_t *frame = eom_cur_frame();
+    if (!frame) return 0;
+    unsigned __int128 bits;
+    memcpy(&bits, frame, sizeof(bits));
+    bits = guest_floor_binary128(bits);
+    memcpy(frame, &bits, sizeof(bits));
+    return 0;
+  }
+  case EOM_LC_nearbyintl: {
+    extern void *eom_cur_frame(void);
+    uint64_t *frame = eom_cur_frame();
+    if (!frame) return 0;
+    unsigned __int128 bits;
+    memcpy(&bits, frame, sizeof(bits));
+    bits = guest_rint_binary128(bits);
+    memcpy(frame, &bits, sizeof(bits));
+    return 0;
+  }
   case EOM_LC_frexpl: {
     extern void *eom_cur_frame(void);
     uint64_t *frame = eom_cur_frame();
     if (!frame) return 0;
     uint64_t lo = frame[0], hi = frame[1];
-    int e = 0;
-    unsigned exp = (unsigned)((hi >> 48) & 0x7fff);
+    int e = 0;    unsigned exp = (unsigned)((hi >> 48) & 0x7fff);
     if (exp != 0x7fff) {
       if (exp == 0) {
         if ((hi & 0x7fffffffffffULL) || lo) {
@@ -8319,6 +8557,33 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
         stream, (void ***)(uintptr_t)c, (int (*)(const void *))(uintptr_t)d,
         (int (*)(const void *, const void *))(uintptr_t)e);
   }
+  case EOM_LC_posix_spawnattr_setschedpolicy:
+    return guest_spawnattr_setschedpolicy((void *)(uintptr_t)a, (int)b);
+  case EOM_LC_posix_spawnattr_setschedparam:
+    return guest_spawnattr_setschedparam((void *)(uintptr_t)a,
+                                         (const void *)(uintptr_t)b);
+  case EOM_LC_fexecve:
+    return guest_fexecve((int)a, (char *const *)b, (char *const *)c);
+  case EOM_LC_preadv2:
+    return result(hook_preadv2((int)a, (const struct iovec *)b, (int)c, d, e,
+                               (int)f));
+  case EOM_LC_pwritev2:
+    return result(hook_pwritev2((int)a, (const struct iovec *)b, (int)c, d, e,
+                                (int)f));
+  case EOM_LC_sigwaitinfo:
+    return guest_sigwaitinfo((const void *)(uintptr_t)a, (void *)(uintptr_t)b);
+  case EOM_LC_getitimer:
+    return getitimer((int)a, (struct itimerval *)(uintptr_t)b);
+  case EOM_LC_login_tty:
+    return guest_login_tty((int)a);
+  case EOM_LC_sched_setparam:
+    return guest_sched_setparam((int)a, (const void *)(uintptr_t)b);
+  case EOM_LC_sched_rr_get_interval:
+    return guest_sched_rr_get_interval((int)a, (struct timespec *)(uintptr_t)b);
+  case EOM_LC_pthread_attr_setscope:
+    return guest_pthread_attr_setscope((void *)(uintptr_t)a, (int)b);
+  case EOM_LC___flt_rounds:
+    return guest_flt_rounds();
   default: guest_errno = 38; return -1;
   }
 }
@@ -8665,6 +8930,32 @@ uint64_t eom_libc_resolve(const char *name) {
     return (uintptr_t)&guest_selinux_init_load_policy;
   if (!strcmp(name,"selinux_path"))
     return (uintptr_t)&guest_selinux_path;
+  if (!strcmp(name,"selinux_policy_root"))
+    return (uintptr_t)&guest_selinux_policy_root;
+  if (!strcmp(name,"selinux_binary_policy_path"))
+    return (uintptr_t)&guest_selinux_binary_policy_path;
+  if (!strcmp(name,"selinux_file_context_path"))
+    return (uintptr_t)&guest_selinux_file_context_path;
+  if (!strcmp(name,"selinux_file_context_homedir_path") ||
+      !strcmp(name,"selinux_file_context_local_path") ||
+      !strcmp(name,"selinux_file_context_subs_path") ||
+      !strcmp(name,"selinux_contexts_path") ||
+      !strcmp(name,"selinux_booleans_path"))
+    return (uintptr_t)&guest_selinux_file_context_path;
+  if (!strcmp(name,"matchpathcon"))
+    return (uintptr_t)&guest_selinux_matchpathcon;
+  if (!strcmp(name,"selinux_netfilter_context_path"))
+    return (uintptr_t)&guest_selinux_netfilter_context_path;
+  if (!strcmp(name,"__resolv_context_get"))
+    return (uintptr_t)&guest_resolv_context_get;
+  if (!strcmp(name,"__resolv_context_put"))
+    return (uintptr_t)&guest_resolv_context_put;
+  if (!strcmp(name,"security_get_boolean_active"))
+    return (uintptr_t)&guest_selinux_boolean_active;
+  if (!strcmp(name,"security_get_boolean_names"))
+    return (uintptr_t)&guest_selinux_boolean_names;
+  if (!strcmp(name,"security_set_boolean_list"))
+    return (uintptr_t)&guest_selinux_set_boolean_list;
   if (!strcmp(name,"fsetfilecon") || !strcmp(name,"fsetfilecon_raw"))
     return (uintptr_t)&guest_selinux_setcon_one;
   if (!strcmp(name,"gmtime_r")) return (uintptr_t)&guest_host_gmtime_r;
@@ -8697,7 +8988,8 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"dgettext")) return (uintptr_t)&guest_dgettext;
   if (!strcmp(name,"ngettext")) return (uintptr_t)&guest_ngettext;
   if (!strcmp(name,"__assert_fail")) return (uintptr_t)&guest_assert_fail;
-  if (!strcmp(name,"posix_fadvise")) return (uintptr_t)&guest_posix_fadvise;
+  if (!strcmp(name,"posix_fadvise") || !strcmp(name,"posix_fadvise64"))
+    return (uintptr_t)&guest_posix_fadvise;
   if (!strcmp(name,"copy_file_range")) return (uintptr_t)&guest_copy_file_range;
   if (!strcmp(name,"__progname")) return (uintptr_t)&program_invocation_short_name;
   if (!strcmp(name,"__progname_full")) return (uintptr_t)&program_invocation_name;
