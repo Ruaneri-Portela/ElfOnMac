@@ -2973,7 +2973,8 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act,
 #if defined(__x86_64__)
   /* SIGTRAP belongs to the JIT's int3 dispatcher. Never replace it with
    * a guest handler. Full guest trap delivery needs explicit chaining. */
-  if(sig==5){
+  extern int eom_x86_uses_ud2(void);
+  if(sig==5 || (sig==4 && eom_x86_uses_ud2())){
     if(act)return fail(38);
     if(old)memset(old,0,sizeof(*old));
     return 0;
@@ -3079,8 +3080,14 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
      * ficaria pendente e a execucao seguiria no meio da instrucao
      * patcheada; mantemos sempre desbloqueado. how: 0=BLOCK 2=SETMASK
      * na ABI Linux. */
-    if (how == 0 || how == 2)
+    if (how == 0 || how == 2) {
       sigdelset(&ms, SIGTRAP);
+#if defined(__x86_64__)
+      extern int eom_x86_uses_ud2(void);
+      if (eom_x86_uses_ud2())
+        sigdelset(&ms, SIGILL);
+#endif
+    }
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
   if (elf_debug()) {
