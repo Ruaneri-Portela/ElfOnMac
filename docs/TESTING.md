@@ -176,3 +176,15 @@ need a matching x86-64 rootfs and XQuartz.
 - `scripts/supervise.py` adds wall-clock, RSS and CPU bounds and cleans up the
   process group; it is a helper, not a sandbox.
 - If you could not run native tests, say so in the commit message or PR.
+
+### Native VA-API surfaces (experimental)
+
+The VideoToolbox bridge retains IOSurface-backed NV12 decoder frames and passes them directly to the encoder when dimensions match. A full-size identity VPP operation also shares the retained frame. The guest NV12 allocation is materialized when a CPU consumer requests pixels (including `vaDeriveImage`, `vaGetImage`, `vaPutImage` and software VPP). Guest-derived images retain the existing packed layout and prevent native replacement while alive. DMA-BUF export and zero-copy display are not implemented; this does not guarantee that VideoToolbox never performs internal copies.
+
+Build the launcher and shim together, then run the strict native transcode regression on macOS:
+
+```sh
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim --codec h264 --native-transcode
+```
+
+The test checks native decode/encode log counts, no guest download during transcode, and the decoded output frame count. `EOM_VAAPI_DEBUG=1` enables bridge diagnostics. Set `EOM_VAAPI_DISABLE_ZERO_COPY=1` in the guest environment to exercise the legacy packed path. Run the existing roundtrip suite on both ARM64 and x86-64 (Rosetta) before merging.
