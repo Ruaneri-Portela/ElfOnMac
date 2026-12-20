@@ -613,6 +613,23 @@ static VAStatus process_nv12(struct object *source, const VARectangle *region,
                               struct object *target) {
   if (!source)
     return VA_STATUS_ERROR_INVALID_SURFACE;
+  /* A full-size identity operation can share the retained native frame.
+   * Writes to either VA surface subsequently materialize it independently. */
+  if (source->native_registered && !target->derived_buffers && !region->x && !region->y &&
+      region->width == source->width && region->height == source->height &&
+      source->width == target->width && source->height == target->height) {
+    surface_register(target);
+    if (target->native_registered) {
+      eom_video_request alias = {
+          .operation = EOM_VIDEO_ALIAS_SURFACE,
+          .input = (uintptr_t)source->pixels,
+          .output = (uintptr_t)target->pixels,
+          .input_size = (uint64_t)source->width * source->height * 3 / 2,
+          .output_size = (uint64_t)target->width * target->height * 3 / 2};
+      if (!vaapi_video_request(&alias))
+        return VA_STATUS_SUCCESS;
+    }
+  }
   if (surface_cpu(source) || surface_cpu(target))
     return VA_STATUS_ERROR_OPERATION_FAILED;
   SHIM_DBG("vpp process src=%ux%u region=%d,%d %ux%u dst=%ux%u\n", source->width, source->height,
