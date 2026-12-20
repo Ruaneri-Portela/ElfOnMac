@@ -32,6 +32,7 @@ typedef int ALCint;
 #define AL_PLAYING 0x1012
 #define AL_SEC_OFFSET 0x1024
 #define AL_FORMAT_MONO16 0x1101
+#define AL_POSITION 0x1004
 #define AL_NONE 0
 
 extern ALCdevice *alcOpenDevice(const char *);
@@ -40,6 +41,7 @@ extern ALCcontext *alcCreateContext(ALCdevice *, const ALCint *);
 extern ALCboolean alcMakeContextCurrent(ALCcontext *);
 extern void alcDestroyContext(ALCcontext *);
 extern const char *alcGetString(ALCdevice *, ALCenum);
+extern void alcGetIntegerv(ALCdevice *, ALCenum, int, ALCint *);
 extern const char *alGetString(ALenum);
 extern ALenum alGetError(void);
 extern void alGenBuffers(ALsizei, ALuint *);
@@ -55,6 +57,7 @@ extern void alGetSourcei(ALuint, ALenum, ALint *);
 extern void alGetSourcef(ALuint, ALenum, ALfloat *);
 extern void alListenerf(ALenum, ALfloat);
 extern void alGetListenerf(ALenum, ALfloat *);
+extern void alGetListenerfv(ALenum, ALfloat *);
 extern void alDistanceModel(ALenum);
 extern void *alGetProcAddress(const char *);
 
@@ -81,12 +84,25 @@ int main(void) {
   CHECK(alcMakeContextCurrent(ctx), "alcMakeContextCurrent");
 
   const char *version = alGetString(AL_VERSION);
-  printf("AL_VERSION=%s\n", version ? version : "(null)");
+  printf("AL_VERSION=%s\n", safe(version));
   CHECK(version != NULL && strstr(version, "1.1") != NULL, "alGetString(AL_VERSION)");
   printf("AL_VENDOR=%s\n", safe(alGetString(AL_VENDOR)));
   printf("AL_RENDERER=%s\n", safe(alGetString(AL_RENDERER)));
   printf("ALC_DEFAULT_DEVICE=%s\n", safe(alcGetString(NULL, 0x1005)));
   CHECK(alGetError() == AL_NO_ERROR, "alGetError after context");
+
+  ALCint alc_major = -1, alc_minor = -1;
+  alcGetIntegerv(dev, 0x1000, 1, &alc_major); /* ALC_MAJOR_VERSION */
+  alcGetIntegerv(dev, 0x1001, 1, &alc_minor); /* ALC_MINOR_VERSION */
+  printf("alc version=%d.%d\n", alc_major, alc_minor);
+  CHECK(alc_major == 1 && alc_minor == 1, "alcGetIntegerv(ALC_MAJOR/MINOR_VERSION)");
+
+  ALfloat position[3] = {-1.0f, -1.0f, -1.0f};
+  alGetListenerfv(AL_POSITION, position);
+  printf("listener position=%.1f,%.1f,%.1f\n", (double)position[0],
+         (double)position[1], (double)position[2]);
+  CHECK(position[0] != -1.0f, "alGetListenerfv(AL_POSITION)");
+  CHECK(alGetError() == AL_NO_ERROR, "alGetError after gets");
 
   /* 200 ms of a mono square wave, 16-bit 8 kHz. */
   short pcm[1600];

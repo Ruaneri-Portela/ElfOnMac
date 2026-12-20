@@ -203,6 +203,8 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_DEMAND_DEBUG=1` | Rastros de paginação sob demanda |
 | `EOM_JITDBG=1` | Rastros de slots JIT |
 | `EOM_FUTEX_DEBUG=1` | Rastros de waiter/wake do futex |
+| `EOM_FUTEX_LEGACY=1` | Usa a fila de futex legada (condvar) em vez do caminho ulock do kernel (diagnóstico) |
+| `EOM_FUTEX_WATCHDOG=N` | Reporta esperas de futex presas por N segundos com o chamador do convidado |
 | `EOM_TRACE_SYSCALL=1` | Rastreia todas as syscalls do convidado |
 | `EOM_TRACE_ALLOC=1` | Rastreia alocações do convidado |
 | `EOM_SPIN_DUMP=N` | Despeja registradores em spin após N segundos |
@@ -347,9 +349,13 @@ aplicativos OpenGL ES/EGL usam o shim EGL/GLES que estiver colocado ali. A
 ponte implementa o subconjunto GL de função fixa (suficiente para o
 `glxgears`); os renderizadores modernos EGL/GLES e Vulkan do `mpv` ainda
 precisam dos pontos de entrada completos de shader/Vulkan e continuam no
-caminho Mesa (software) do rootfs por enquanto. Validado com `glxgears` no
-Alpine ARM64: a janela renderiza as engrenagens (captura `xwd`: 9975/10000
-pixels amostrados não pretos) pelo contexto CGL do host.
+caminho Mesa (software) do rootfs por enquanto. Fontes de shader GLSL ES são
+reescritas para GLSL 330 desktop quando são enviadas: ES 1.00 e 3.00
+(`#version 100`, `#version 300 es`) além de código legado com `attribute`/
+`varying`/`gl_FragColor`. Isso permite que jogos GLES como SuperTuxKart e
+SuperTux compilem seus shaders no contexto core do macOS. Validado com
+`glxgears` no Alpine ARM64: a janela renderiza as engrenagens (captura
+`xwd`: 9975/10000 pixels amostrados não pretos) pelo contexto CGL do host.
 
 Programas GL iniciados a partir de um shell do convidado também funcionam:
 com `EOM_GL_HARDWARE` definido, o ElfOnMac reexecuta o loader para o filho em

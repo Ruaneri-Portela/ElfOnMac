@@ -82,7 +82,7 @@ int eom_session_init(void){
   if(session)return 0;
   unsigned forks,threads,cpu,nice_value;
   if(setting("EOM_MAX_FORKS",32,MAX_CHILDREN,&forks)||
-     setting("EOM_MAX_THREADS",64,1024,&threads)||
+     setting("EOM_MAX_THREADS",256,1024,&threads)||
      setting("EOM_CPU_SECONDS",0,86400,&cpu) /* 0 = sem limite (opt-in) */||
      setting("EOM_NICE",5,19,&nice_value))return -1;
   /* Apply a per-process CPU ceiling, inherited across forks/exec. Never

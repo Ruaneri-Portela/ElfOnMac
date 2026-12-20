@@ -86,6 +86,15 @@ These checks establish basic execution on both ISAs and loading of the universal
   with `gpgv ... received signal 9`, and `dpkg` exited unexpectedly during
   package unpacking (2026-12-19). Package installation there is not
   validated; use the Alpine root for `apk`-based tests.
+- Hardware GL output runs (`mpv --vo=gpu --gpu-context=x11egl` with
+  `VO: [gpu]` and `GL 4.1 Metal`; `ffplay` with the SDL OpenGL renderer
+  resolving GL/GLX through the shim). An intermittent guest deadlock in the
+  condvar futex queue was traced with `EOM_FUTEX_WATCHDOG`/`sample` (main
+  thread in a futex condvar, workers on musl locks at TP-relative TLS
+  addresses). Full-mask untimed futex waits now use Darwin's kernel ulock by
+  default (`EOM_FUTEX_LEGACY=1` restores the queue); afterwards 5/5 mpv and
+  3/3 ffplay runs completed with the hardware renderer (2026-12-19). Timed
+  waits and bitset masks still use the queue.
 - `thunar` starts and stays up with `--x11`/`--pulseaudio`, including under
   `--gl`, after the `SOCK_SEQPACKET`, memfd-seal and exec-policy fixes
   (2026-12-19). Under `--gl`, execs now keep the in-process path unless the

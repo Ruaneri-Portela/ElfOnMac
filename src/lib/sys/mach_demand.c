@@ -170,6 +170,67 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
       }
     }
   }
+  /* Load com registrador base NULL dentro do ld-musl do convidado: o nome
+   * do simbolo se perdeu e o loader morreria em gnu_lookup/strcmp. Aponta o
+   * base para um bloco de zeros na stack do convidado e retoma: a busca
+   * simplesmente nao encontra o simbolo (dlsym devolve NULL). */
+  if (req->Head.msgh_id == EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY &&
+      req->exception == EXC_BAD_ACCESS && req->codeCnt >= 2 &&
+      req->flavor == ARM_THREAD_STATE64 &&
+      req->old_stateCnt >= ARM_THREAD_STATE64_COUNT && code1 == 0) {
+    extern const char *eom_module_name(uintptr_t addr, uintptr_t *offset);
+    uint64_t pc = 0;
+    memcpy(&pc, &req->old_state[64], sizeof(pc));
+    uintptr_t moff = 0;
+    const char *mod = pc ? eom_module_name((uintptr_t)pc, &moff) : NULL;
+    uint32_t ins = 0;
+    mach_vm_size_t got = 0;
+    mach_port_t fault_task = req->task.name ? req->task.name : mach_task_self();
+    if (mod && !strncmp(mod, "ld-", 3) && pc && (pc & 3) == 0 &&
+        mach_vm_read_overwrite(fault_task, (mach_vm_address_t)pc, sizeof(ins),
+                               (mach_vm_address_t)(uintptr_t)&ins,
+                               &got) == KERN_SUCCESS && got == sizeof(ins)) {
+      unsigned rn = (ins >> 5) & 31, rm = (ins >> 16) & 31;
+      uint64_t imm = 0;
+      int is_load = 0;
+      if ((ins & 0x3b000000u) == 0x38000000u && ((ins >> 22) & 1)) {
+        /* LDR (register): indice precisa ser zero para o endereco ser o base */
+        uint64_t index = 0;
+        memcpy(&index, &req->old_state[rm * 2], sizeof(index));
+        is_load = index == 0;
+      } else if ((ins & 0x3b000000u) == 0x39000000u && ((ins >> 22) & 1)) {
+        /* LDR (unsigned immediate) */
+        imm = (ins >> 10) & 0xfff;
+        is_load = imm < 64;
+      }
+      uint64_t base = 0, sp = 0;
+      memcpy(&base, &req->old_state[rn * 2], sizeof(base));
+      memcpy(&sp, &req->old_state[31 * 2], sizeof(sp));
+      static unsigned null_load_recoveries;
+      if (is_load && base == 0 && rn != 18 && sp > 4096 &&
+          null_load_recoveries < 100000) {
+        uint64_t zeros = (sp - 128) & ~(uint64_t)15;
+        char z[64];
+        memset(z, 0, sizeof(z));
+        if (mach_vm_write(fault_task, (mach_vm_address_t)zeros,
+                          (vm_offset_t)z, sizeof(z)) == KERN_SUCCESS) {
+          uint64_t target = zeros - imm;
+          null_load_recoveries++;
+          rep->flavor = ARM_THREAD_STATE64;
+          rep->new_stateCnt = ARM_THREAD_STATE64_COUNT;
+          memcpy(rep->new_state, req->old_state,
+                 ARM_THREAD_STATE64_COUNT * sizeof(natural_t));
+          memcpy(&rep->new_state[rn * 2], &target, sizeof(target));
+          rc = KERN_SUCCESS;
+          mrs_done = 1;
+          if (getenv("EOM_DEMAND_DEBUG"))
+            fprintf(stderr, "[DEMAND-NULL] pc=%#llx ins=%#x x%u -> %#llx\n",
+                    (unsigned long long)pc, ins, rn,
+                    (unsigned long long)target);
+        }
+      }
+    }
+  }
   rep->RetCode = rc;
   if (rc == KERN_SUCCESS && !mrs_done) {
     rep->flavor = ARM_THREAD_STATE64;
@@ -186,6 +247,41 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
     uintptr_t stub = eom_x18_stub((uintptr_t)pc, x18);
     if (stub)
       memcpy(&rep->new_state[64], &stub, sizeof(stub));
+  }
+  /* Diagnostic: a NULL symbol name reaches musl's gnu_lookup. Walk the
+   * frame chain of the faulting thread to find the real caller. */
+  if (getenv("EOM_DEMAND_DEBUG") &&
+      req->Head.msgh_id == EOM_MACH_EXCEPTION_RAISE_STATE_IDENTITY &&
+      req->exception == EXC_BAD_ACCESS && req->codeCnt >= 2 &&
+      req->flavor == ARM_THREAD_STATE64 &&
+      req->old_stateCnt >= ARM_THREAD_STATE64_COUNT && code1 == 0) {
+    extern const char *eom_module_name(uintptr_t addr, uintptr_t *offset);
+    uint64_t fp = 0, lr = 0;
+    memcpy(&fp, &req->old_state[29 * 2], sizeof(fp));
+    memcpy(&lr, &req->old_state[30 * 2], sizeof(lr));
+    {
+      uintptr_t off = 0;
+      const char *mn = eom_module_name((uintptr_t)lr, &off);
+      fprintf(stderr, "[DEMAND-CHAIN] 0 lr=%#llx %s+%#llx\n",
+              (unsigned long long)lr, mn ? mn : "?", (unsigned long long)off);
+    }
+    mach_port_t task = req->task.name ? req->task.name : mach_task_self();
+    for (int depth = 0; depth < 24 && fp; depth++) {
+      uint64_t pair[2] = {0, 0};
+      mach_vm_size_t got = 0;
+      if (mach_vm_read_overwrite(task, fp, sizeof(pair),
+                                 (mach_vm_address_t)(uintptr_t)pair,
+                                 &got) != KERN_SUCCESS ||
+          got != sizeof(pair))
+        break;
+      uintptr_t off = 0;
+      const char *mn = pair[1] ? eom_module_name((uintptr_t)pair[1], &off) : NULL;
+      fprintf(stderr, "[DEMAND-CHAIN] %d fp=%#llx ret=%#llx %s+%#llx\n",
+              depth + 1, (unsigned long long)pair[0],
+              (unsigned long long)pair[1], mn ? mn : "?",
+              (unsigned long long)off);
+      fp = pair[0];
+    }
   }
   if (getenv("EOM_DEMAND_DEBUG")) {
     uint64_t pc = 0, lr = 0, x18 = 0;

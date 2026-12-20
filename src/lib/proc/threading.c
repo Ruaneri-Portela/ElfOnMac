@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <dlfcn.h>
 
 #if defined(__APPLE__) && defined(__aarch64__)
 /* Darwin's real kernel futex for process-local addresses: an atomic
@@ -60,6 +61,18 @@ static int waiter_ok(const waiter_t *w) {
 /* Innermost futex wait of this thread: a signal handler running nested on
  * the same thread marks it interrupted, like a Linux futex returns EINTR. */
 static __thread waiter_t *current_waiter;
+static __thread uintptr_t futex_caller, futex_guest_sp;
+void elf_futex_set_caller(uintptr_t pc, uintptr_t sp) {
+  futex_caller = pc;
+  futex_guest_sp = sp;
+}
+/* Resolve the module name at runtime: the standalone threading unit test
+ * does not link the loader. */
+static const char *caller_module(uintptr_t pc, uintptr_t *off) {
+  typedef const char *(*modname_fn)(uintptr_t, uintptr_t *);
+  modname_fn fn = (modname_fn)dlsym(RTLD_DEFAULT, "eom_module_name");
+  return fn && pc ? fn(pc, off) : NULL;
+}
 
 /* A single queue lock also makes cross-address requeue atomic. The condition
  * belongs to the waiter, not to a hash bucket shared by unrelated addresses. */
@@ -222,10 +235,10 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     return -22;
   if (base == FUTEX_WAIT || base == FUTEX_WAIT_BITSET) {
 #if defined(__APPLE__) && defined(__aarch64__)
-    /* Full-mask untimed waits have plain wait semantics and map onto the
-     * kernel's ulock, which cannot lose a wakeup. Timed waits (the ulock
-     * timeout ABI is not stable here), bitset masks and the legacy escape
-     * hatch stay on the queue. Wakers signal both, so mixing is safe. */
+    /* Full-mask waits have plain wait semantics and map onto the kernel's
+     * ulock, which cannot lose a wakeup. This is the default;
+     * EOM_FUTEX_LEGACY restores the queue. Bitset masks stay on the queue.
+     * Wakers signal both, so mixing is safe. */
     if (mask == UINT32_MAX && !timeout && getenv("EOM_FUTEX_ULOCK") &&
         !getenv("EOM_FUTEX_LEGACY")) {
       if (atomic_load((_Atomic uint32_t *)uaddr) != val)
@@ -298,6 +311,18 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
                 w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
                 (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL));
       int rechecked = 0;
+      /* Optional watchdog: report a wait that stays queued, with the guest
+       * call site, so a lock cycle can be identified. */
+      struct timespec wd_deadline;
+      int wd_armed = 0, wd_reported = 0;
+      {
+        const char *wds = getenv("EOM_FUTEX_WATCHDOG");
+        if (wds && *wds > '0' && *wds <= '9') {
+          clock_gettime(CLOCK_MONOTONIC, &wd_deadline);
+          wd_deadline.tv_sec += atol(wds);
+          wd_armed = 1;
+        }
+      }
       while (!w.woken) {
         if (w.interrupted) {
           r = -4; /* EINTR */
@@ -316,8 +341,65 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         if (getenv("EOM_FUTEX_DEBUG"))
           fprintf(stderr, "[WF] sleep th=%#lx addr=%p val=%u mask=%#x\n",
                   (unsigned long)pthread_self(), (void *)uaddr, val, mask);
-        int err = wait_on_deadline(
-            &w, clock, timeout ? &deadline : poll_ms > 0 ? &poll_deadline : NULL);
+        int err;
+        if (wd_armed && !wd_reported) {
+          err = wait_on_deadline(&w, CLOCK_MONOTONIC, &wd_deadline);
+          if (!w.woken && err == ETIMEDOUT) {
+            uintptr_t off = 0;
+            const char *mod = caller_module(futex_caller, &off);
+            fprintf(stderr,
+                    "[FUTEX-WD] th=%#lx addr=%p val=%u mask=%#x caller=%s+%#llx\n",
+                    (unsigned long)pthread_self(), (void *)uaddr, val, mask,
+                    mod ? mod : "?", (unsigned long long)off);
+            /* Memory around the lock word, clamped to its own page. */
+            uintptr_t pg = (uintptr_t)uaddr & ~(uintptr_t)0xfff;
+            uintptr_t start = (uintptr_t)uaddr > pg + 32 ? (uintptr_t)uaddr - 32 : pg;
+            uintptr_t end = (uintptr_t)uaddr + 64;
+            if (end > pg + 0x1000)
+              end = pg + 0x1000;
+            fprintf(stderr, "[FUTEX-WD]   mem %#lx:", (unsigned long)start);
+            for (uintptr_t a = start; a + 8 <= end; a += 8)
+              fprintf(stderr, " %016llx", (unsigned long long)*(volatile uint64_t *)a);
+            fprintf(stderr, "\n");
+            /* TP points at musl's __pthread: addr - TP names the field. */
+            typedef uintptr_t (*shadow_tp_fn)(uint64_t *);
+            shadow_tp_fn stp = (shadow_tp_fn)dlsym(RTLD_DEFAULT, "eom_shadow_tp");
+            uintptr_t tp = stp ? stp(NULL) : 0;
+            fprintf(stderr, "[FUTEX-WD]   tp=%#lx delta=%#lx", (unsigned long)tp,
+                    (unsigned long)(tp ? (uintptr_t)uaddr - tp : 0));
+            for (uintptr_t a = start; a + 8 <= end; a += 8) {
+              uint64_t q = *(volatile uint64_t *)a;
+              for (int half = 0; half < 2; half++) {
+                uintptr_t v = (uintptr_t)(half ? q >> 32 : q & 0xffffffffu);
+                uintptr_t moff = 0;
+                const char *m = v > 0x10000 ? caller_module(v, &moff) : NULL;
+                if (m)
+                  fprintf(stderr, " [%+#lx]=%s+%#llx", (long)(a - (uintptr_t)uaddr) + half * 4,
+                          m, (unsigned long long)moff);
+              }
+            }
+            fprintf(stderr, "\n");
+            /* Guest return addresses on the waiting thread's stack. */
+            if (futex_guest_sp > 0x10000) {
+              fprintf(stderr, "[FUTEX-WD]   guest stack:");
+              int hits = 0;
+              for (int k = 0; k < 1024 && hits < 14; k++) {
+                uintptr_t v = *(volatile uintptr_t *)(futex_guest_sp + (uintptr_t)k * 8);
+                uintptr_t moff = 0;
+                const char *m = v > 0x10000 ? caller_module(v, &moff) : NULL;
+                if (m) {
+                  fprintf(stderr, " %s+%#llx", m, (unsigned long long)moff);
+                  hits++;
+                }
+              }
+              fprintf(stderr, "\n");
+            }
+            wd_reported = 1;
+          }
+        } else {
+          err = wait_on_deadline(
+              &w, clock, timeout ? &deadline : poll_ms > 0 ? &poll_deadline : NULL);
+        }
         if (!w.woken && err == ETIMEDOUT && poll_ms > 0) {
           /* Condvar waits are idempotent loops: report a spurious wakeup so
            * a lost notification cannot block the guest forever. */
@@ -363,7 +445,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
 #if defined(__APPLE__) && defined(__aarch64__)
     /* Any nonzero bitset mask matches a full-mask ulock waiter, so always
      * signal the kernel waiters too. */
-    if (getenv("EOM_FUTEX_ULOCK") && !getenv("EOM_FUTEX_LEGACY")) {
+    if (!getenv("EOM_FUTEX_LEGACY")) {
       if (wake_count >= INT32_MAX) {
         if (__ulock_wake(EOM_UL_COMPARE_AND_WAIT, uaddr, EOM_ULF_WAKE_ALL) == 0)
           ulock_woken = 1;
@@ -420,7 +502,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
 #if defined(__APPLE__) && defined(__aarch64__)
     /* ulock waiters cannot be requeued: wake them spuriously; condvar
      * waits re-check their predicate and wait again. */
-    if (getenv("EOM_FUTEX_ULOCK") && !getenv("EOM_FUTEX_LEGACY") &&
+    if (!getenv("EOM_FUTEX_LEGACY") &&
         __ulock_wake(EOM_UL_COMPARE_AND_WAIT, uaddr, EOM_ULF_WAKE_ALL) == 0)
       n++;
 #endif

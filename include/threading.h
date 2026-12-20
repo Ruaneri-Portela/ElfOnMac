@@ -20,6 +20,8 @@
 void elf_threading_init(void);
 /* Marca a espera de futex da thread como interrompida por sinal (EINTR). */
 void eom_futex_interrupt(void);
+/* Guest PC and SP of the futex call site, for the watchdog diagnostics. */
+void elf_futex_set_caller(uintptr_t pc, uintptr_t sp);
 
 /* Linux futex ABI: WAIT timeout is relative, WAIT_BITSET absolute.
  * For REQUEUE, timeout carries the integer requeue count and val2 the

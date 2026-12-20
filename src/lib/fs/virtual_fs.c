@@ -24,9 +24,12 @@ extern int eom_guest_pid_visible(int pid);
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/param.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 /* One interface snapshot per process: getifaddrs() must not run later from a
  * syscall hook (its large malloc has been observed to crash there), so it is
@@ -51,7 +54,9 @@ void lfs_ifaddrs_warm(void) { (void)lfs_ifaddrs(); }
 #include <net/if_dl.h>
 #include <net/route.h>
 #include <sys/proc_info.h>
+#include <mach/mach.h>
 #include <mach/mach_host.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_map.h>
 #include <mach/mach_init.h>
 #include <mach/host_info.h>
@@ -453,6 +458,124 @@ static int pid_stat_string(int pid, const char *comm, char *buf, size_t n) {
   return used;
 }
 
+static int str_append(char **buf, size_t *cap, size_t *used, const char *s) {
+  size_t n = strlen(s);
+  if (*used + n + 1 > *cap) {
+    size_t nc = *cap ? *cap : 4096;
+    while (nc < *used + n + 1)
+      nc *= 2;
+    char *nb = realloc(*buf, nc);
+    if (!nb)
+      return -1;
+    *buf = nb;
+    *cap = nc;
+  }
+  memcpy(*buf + *used, s, n + 1);
+  *used += n;
+  return 0;
+}
+
+/* /proc/<pid>/maps (e smaps) do processo atual, a partir das regioes reais
+ * da VM do Darwin. Outros processos nao expoem a VM sem task port. */
+static int proc_maps_string(int pid, int smaps, char **out, size_t *len) {
+  if (pid != getpid())
+    return -1;
+  char *buf = NULL;
+  size_t cap = 0, used = 0;
+  mach_vm_address_t addr = 0;
+  for (;;) {
+    mach_vm_address_t start = addr;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t)&info, &count,
+                       &object) != KERN_SUCCESS)
+      break;
+    if (object != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), object);
+    char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+    proc_regionfilename(getpid(), start, path, sizeof(path));
+    unsigned long long file_off = (unsigned long long)info.offset;
+    if (!path[0]) {
+      /* Guest ELF modules are mapped anonymously by the ElfOnMac loader:
+       * the kernel has no vnode name, so use the module registry. */
+      extern const char *eom_module_name(uintptr_t addr, uintptr_t *offset);
+      uintptr_t moff = 0;
+      const char *mn = eom_module_name(start, &moff);
+      if (mn) {
+        snprintf(path, sizeof(path), "%s", mn);
+        file_off = (unsigned long long)moff;
+      }
+    }
+    char perms[5] = {'-', '-', '-', info.shared ? 's' : 'p', 0};
+    if (info.protection & VM_PROT_READ) perms[0] = 'r';
+    if (info.protection & VM_PROT_WRITE) perms[1] = 'w';
+    if (info.protection & VM_PROT_EXECUTE) perms[2] = 'x';
+    unsigned long ino = 0;
+    unsigned dev_major = 0, dev_minor = 0;
+    if (path[0]) {
+      struct stat st;
+      if (stat(path, &st) == 0) {
+        ino = (unsigned long)st.st_ino;
+        dev_major = (unsigned)((st.st_dev >> 24) & 0xff);
+        dev_minor = (unsigned)(st.st_dev & 0xffffff);
+      }
+    }
+    char line[1600];
+    snprintf(line, sizeof(line), "%llx-%llx %s %08llx %02x:%02x %lu %s\n",
+             (unsigned long long)start, (unsigned long long)(start + size), perms,
+             file_off, dev_major, dev_minor, ino, path[0] ? path : "");
+    if (str_append(&buf, &cap, &used, line))
+      break;
+    if (smaps) {
+      vm_region_extended_info_data_t xi;
+      mach_msg_type_number_t xc = VM_REGION_EXTENDED_INFO_COUNT;
+      mach_vm_address_t xa = start;
+      mach_vm_size_t xs = 0;
+      mach_port_t xo = MACH_PORT_NULL;
+      unsigned long rss = 0;
+      if (mach_vm_region(mach_task_self(), &xa, &xs, VM_REGION_EXTENDED_INFO,
+                         (vm_region_info_t)&xi, &xc, &xo) == KERN_SUCCESS) {
+        rss = (unsigned long)xi.pages_resident * (unsigned long)sysconf(_SC_PAGESIZE) / 1024;
+        if (xo != MACH_PORT_NULL)
+          mach_port_deallocate(mach_task_self(), xo);
+      }
+      snprintf(line, sizeof(line),
+               "Size:           %8llu kB\n"
+               "KernelPageSize: %8llu kB\n"
+               "MMUPageSize:    %8llu kB\n"
+               "Rss:            %8lu kB\n"
+               "Pss:            %8lu kB\n"
+               "Shared_Clean:   %8llu kB\n"
+               "Shared_Dirty:   %8llu kB\n"
+               "Private_Clean:  %8llu kB\n"
+               "Private_Dirty:  %8llu kB\n"
+               "Anonymous:      %8llu kB\n"
+               "Swap:           %8llu kB\n",
+               (unsigned long long)(size / 1024),
+               (unsigned long long)(sysconf(_SC_PAGESIZE) / 1024),
+               (unsigned long long)(sysconf(_SC_PAGESIZE) / 1024), rss, rss,
+               info.shared ? (unsigned long long)rss : 0ULL, 0ULL,
+               info.shared ? 0ULL : (unsigned long long)rss, 0ULL,
+               path[0] ? 0ULL : (unsigned long long)rss, 0ULL);
+      if (str_append(&buf, &cap, &used, line))
+        break;
+    }
+    addr = start + size;
+    if (!size)
+      break;
+  }
+  if (!buf) {
+    buf = calloc(1, 1);
+    if (!buf)
+      return -1;
+  }
+  *out = buf;
+  *len = used;
+  return 0;
+}
 
 /* Escapa um campo de /proc/mounts como o Linux (espaco, tab, newline, \\). */
 static size_t mount_field_escape(char *dst, size_t cap, const char *src) {
@@ -1256,10 +1379,10 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     return 0;
   }
   if (!strcmp(p, "/proc/self/maps")) {
-    *out = xasprintf("%llx-%llx rw-p 00000000 00:00 0  [elfonmac-image]\n",
-                     (unsigned long long)g_img_base,
-                     (unsigned long long)(g_img_base + g_img_size));
-    *len = strlen(*out);
+    if (!proc_maps_string(getpid(), 0, out, len))
+      return 0;
+    *out = strdup("");
+    *len = 0;
     return 0;
   }
   if (!strcmp(p, "/proc/self/exe")) {
@@ -1748,34 +1871,9 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
               *out = strdup(pid1_maps);
             }
             *len = strlen(*out);
-          } else if (pid == getpid()) {
-            char *m;
-            if (want_smaps) {
-              m = xasprintf(
-                  "%llx-%llx rw-p 00000000 00:00 0  [elfonmac-image]\n"
-                  "Size:                %llu kB\n"
-                  "KernelPageSize:        4 kB\n"
-                  "MMUPageSize:           4 kB\n"
-                  "Rss:                    0 kB\n"
-                  "Pss:                    0 kB\n"
-                  "Shared_Clean:            0 kB\n"
-                  "Shared_Dirty:            0 kB\n"
-                  "Private_Clean:           0 kB\n"
-                  "Private_Dirty:           0 kB\n"
-                  "Referenced:              0 kB\n"
-                  "Anonymous:               0 kB\n"
-                  "Swap:                    0 kB\n"
-                  "VmFlags: rd wr mr mw me\n",
-                  (unsigned long long)g_img_base,
-                  (unsigned long long)(g_img_base + g_img_size),
-                  (unsigned long long)(g_img_size / 1024));
-            } else {
-              m = xasprintf("%llx-%llx rw-p 00000000 00:00 0  [elfonmac-image]\n",
-                            (unsigned long long)g_img_base,
-                            (unsigned long long)(g_img_base + g_img_size));
-            }
-            *out = m;
-            *len = strlen(m);
+          } else if (pid == getpid() &&
+                     !proc_maps_string(pid, want_smaps, out, len)) {
+            return 0;
           } else {
             *out = strdup("");
             *len = 0;

@@ -202,6 +202,8 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_DEMAND_DEBUG=1` | Demand-paging traces |
 | `EOM_JITDBG=1` | JIT slot traces |
 | `EOM_FUTEX_DEBUG=1` | Futex waiter/wake traces |
+| `EOM_FUTEX_LEGACY=1` | Use the legacy condvar futex queue instead of the kernel ulock path (diagnostic) |
+| `EOM_FUTEX_WATCHDOG=N` | Report futex waits stuck for N seconds with the guest caller |
 | `EOM_TRACE_SYSCALL=1` | Trace every guest syscall |
 | `EOM_TRACE_ALLOC=1` | Trace guest allocations |
 | `EOM_SPIN_DUMP=N` | Dump spinning registers after N seconds |
@@ -344,9 +346,13 @@ exposed together with MoltenVK (`ELFONMAC_VULKAN_LIBRARY`), and OpenGL ES/EGL
 apps pick up whatever EGL/GLES shim is placed there. The bridge implements the
 fixed-function GL subset (enough for `glxgears`); `mpv`'s modern EGL/GLES and
 Vulkan renderers still need the full shader/Vulkan entry points and keep
-using the rootfs Mesa (software) path for now. Validated with `glxgears` on
-Alpine ARM64: the window renders gears (`xwd` capture: 9975/10000 sampled
-pixels non-black) through the host CGL context.
+using the rootfs Mesa (software) path for now. GLSL ES shader sources are
+rewritten to desktop GLSL 330 when they are submitted: ES 1.00 and 3.00
+(`#version 100`, `#version 300 es`) plus legacy `attribute`/`varying`/
+`gl_FragColor` code. That lets GLES games such as SuperTuxKart and SuperTux
+compile their shaders against the macOS core context. Validated with
+`glxgears` on Alpine ARM64: the window renders gears (`xwd` capture:
+9975/10000 sampled pixels non-black) through the host CGL context.
 
 GL programs started from a guest shell work as well: with
 `EOM_GL_HARDWARE` set, ElfOnMac re-execs the loader for the child instead of

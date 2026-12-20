@@ -241,10 +241,6 @@ static int hw_init(int width, int height) {
             (int)depth_bits, (int)glGetError());
   }
   glViewport(0, 0, width, height);
-  glMatrixMode(GL_PROJECTION);
-  glLoadIdentity();
-  glMatrixMode(GL_MODELVIEW);
-  glLoadIdentity();
   hw_w = width;
   hw_h = height;
   hw_state = 1;
@@ -712,8 +708,11 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
     return 1;
   }
   if (!strcmp(name, "glCompileShader")) {
+    /* eom_gl_invoke overwrites blk[0] with the return register; keep the
+     * shader name before the call (glCompileShader returns void). */
+    GLuint id = (GLuint)blk[0];
     eom_gl_invoke(fn, blk);
-    shader_report((GLuint)blk[0]);
+    shader_report(id);
     return 1;
   }
   return 0;
@@ -885,8 +884,17 @@ static int64_t gl_generic_call(uint64_t *blk) {
     return 0;
   /* The app's default framebuffer is the bridge FBO. */
   if (hw_fbo && blk[1] == 0 &&
-      (!strcmp(name, "glBindFramebuffer") || !strcmp(name, "glBindFramebufferEXT")))
+      (!strcmp(name, "glBindFramebuffer") || !strcmp(name, "glBindFramebufferEXT"))) {
+    /* The app's default framebuffer is the bridge FBO. The X11 window can be
+     * resized after eglMakeCurrent (mpv sizes it to the video), so follow the
+     * window bounds instead of keeping the FBO from make-current time. */
+    uint32_t bw = 0, bh = 0;
+    if (g_core_mode && xwindow &&
+        eom_x11_window_bounds((uint64_t)xwindow, &bw, &bh) &&
+        ((int)bw != core_w || (int)bh != core_h))
+      core_make_current((int)bw, (int)bh);
     blk[1] = hw_fbo;
+  }
   /* The app's framebuffer 0 is really hw_fbo, but it still queries it with
    * default-framebuffer attachment enums (GL_BACK_LEFT...), which are
    * invalid for a user FBO. Answer for the FBO it actually got. */
@@ -1008,6 +1016,11 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     if (hw_state != 1)
       return 0;
     glMatrixMode((GLenum)i[0]);
+    if (getenv("EOM_GL_CALLS")) {
+      GLint mm = 0;
+      glGetIntegerv(GL_MATRIX_MODE, &mm);
+      fprintf(stderr, "[GL-MM] th=%p arg=%#llx mode=%#x\n", (void *)pthread_self(), (unsigned long long)i[0], (unsigned)mm);
+    }
     break;
   case GL_OP_LOADIDENTITY:
     if (hw_state != 1)
@@ -1312,7 +1325,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
               (unsigned long long)i[0], (long long)i[1], (long long)i[2], px[0], px[1], px[2],
               (unsigned)glGetError());
       static int geo_dumped;
-      if (!geo_dumped && g_tc_ptr) {
+      if (!geo_dumped) {
         geo_dumped = 1;
         extern int eom_vm_can_read(void *, size_t);
         fprintf(stderr, "[GL-GEO] viewport=%d,%d %dx%d ortho=%g,%g,%g,%g,%g,%g\n",
@@ -1644,6 +1657,12 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     if (hw_state != 1)
       return 0;
     for (int k = 0; k < 6; k++) g_ortho[k] = d[k];
+    if (getenv("EOM_GL_CALLS")) {
+      GLint mm = 0;
+      glGetIntegerv(GL_MATRIX_MODE, &mm);
+      fprintf(stderr, "[GL-ORTHO] th=%p mode=%#x args=%g,%g,%g,%g\n", (void *)pthread_self(), (unsigned)mm, d[0],
+              d[1], d[2], d[3]);
+    }
     glOrtho(d[0], d[1], d[2], d[3], d[4], d[5]);
     break;
   case GL_OP_GENERIC:
@@ -1675,6 +1694,15 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     win_w = (int)ww;
     win_h = (int)hh;
     *result = core_make_current(win_w, win_h);
+    if (getenv("EOM_GL_CALLS")) {
+      GLint mm = 0;
+      GLdouble pr[16] = {0}, mvd[16] = {0};
+      glGetIntegerv(GL_MATRIX_MODE, &mm);
+      glGetDoublev(GL_PROJECTION_MATRIX, pr);
+      glGetDoublev(GL_MODELVIEW_MATRIX, mvd);
+      fprintf(stderr, "[GL-MC] win=%#lx mode=%#x proj0=%g mv0=%g mv5=%g mv12=%g\n",
+              (unsigned long)xwindow, (unsigned)mm, pr[0], mvd[0], mvd[5], mvd[12]);
+    }
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-EGL] makecurrent win=%#lx bounds=%d %dx%d ok=%lld\n",
               (unsigned long)xwindow, bounds, win_w, win_h, (long long)*result);
@@ -1699,7 +1727,13 @@ int64_t elf_gl_dispatch(elf_gl_call_t *c) {
   elf_gl_init();
   if (hw_enabled()) {
     int64_t result = 0;
-    if (hw_dispatch(c, &result)) {
+    /* CGL is not thread-safe and several guest threads can reach the
+     * bridge: serialize the host GL calls. */
+    static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&gl_lock);
+    int handled = hw_dispatch(c, &result);
+    pthread_mutex_unlock(&gl_lock);
+    if (handled) {
       if (getenv("EOM_GL_CALLS"))
         fprintf(stderr, "[GL-OP] op=%u a0=%#llx a1=%#llx -> %lld\n", c->op,
                 (unsigned long long)c->i[0], (unsigned long long)c->i[1],

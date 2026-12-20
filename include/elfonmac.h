@@ -239,6 +239,8 @@ long hook_setpriority(int which, int who, int niceval);
 #define EOM_CLONE_NEWTIME 0x80UL
 long hook_unshare(int flags);
 long hook_reboot(int magic1, int magic2, int cmd, void *arg);
+/* ARM64 trampoline diagnostic: frame bookkeeping mismatch on release. */
+void eom_frame_violation(uint64_t frame_top, uint64_t frame);
 long hook_sethostname(const char *name, size_t len);
 long hook_getcpu(unsigned *cpu, unsigned *node, void *cache);
 long hook_fallocate(int fd, int mode, long off, long len);

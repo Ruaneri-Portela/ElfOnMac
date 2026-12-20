@@ -1693,8 +1693,11 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       continue; // não SVC
     if (!is_exec_addr((uint64_t)((int64_t)(uintptr_t)p - img_bias)))
       continue;
-    if (shadow && index && !in_function(seg, size, index, p - (uint8_t *)seg))
+    if (shadow && index && !in_function(seg, size, index, p - (uint8_t *)seg)) {
+      if (getenv("EOM_DEBUG_X18"))
+        fprintf(stderr, "[X18-SCAN] skip-fde %p ins=%08x\n", (void *)p, instr);
       continue;
+    }
 
     int nr = -1;
     if (p != (uint8_t *)seg) {
@@ -1943,8 +1946,13 @@ static uint8_t *x18_page_near(uintptr_t pc) {
 /* Write a stub near @pc that reloads @x18 and branches back to @pc.
  * Returns the stub address, or 0 when no nearby page is available. */
 uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
-  if (!pc || !x18)
+  int dbg = getenv("EOM_DEBUG_X18") != NULL;
+  if (!pc || !x18) {
+    if (dbg)
+      fprintf(stderr, "[X18-STUB] bail pc=%#llx x18=%#llx\n",
+              (unsigned long long)pc, (unsigned long long)x18);
     return 0;
+  }
   int reusable = x18_stub_page && x18_stub_used + EOM_X18_STUB_SIZE <= x18_stub_len &&
                  (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
                  (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
@@ -1952,18 +1960,30 @@ uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
     /* Do not spend a JIT slot when the PC is outside the branch range:
      * host code in the dyld shared cache can be far beyond +/-128 MiB. */
     uintptr_t jit = (uintptr_t)jit_region;
-    if (!jit || pc <= jit - (120ULL << 20) || pc >= jit + (120ULL << 20))
+    if (!jit || pc <= jit - (120ULL << 20) || pc >= jit + (120ULL << 20)) {
+      if (dbg)
+        fprintf(stderr, "[X18-STUB] out of range pc=%#llx jit=%#llx dist=%lld\n",
+                (unsigned long long)pc, (unsigned long long)jit,
+                (long long)((int64_t)pc - (int64_t)jit));
       return 0;
+    }
     uint8_t *page = x18_page_near(pc);
-    if (!page)
+    if (!page) {
+      if (dbg)
+        fprintf(stderr, "[X18-STUB] no page near pc=%#llx\n", (unsigned long long)pc);
       return 0;
+    }
     x18_stub_page = page;
     x18_stub_used = 0;
   }
   uint32_t *s = (uint32_t *)(x18_stub_page + x18_stub_used);
   int64_t delta = (int64_t)pc - (int64_t)((uintptr_t)s + 4);
-  if (delta < -(120LL << 20) || delta >= (120LL << 20))
+  if (delta < -(120LL << 20) || delta >= (120LL << 20)) {
+    if (dbg)
+      fprintf(stderr, "[X18-STUB] delta out of range pc=%#llx stub=%p delta=%lld\n",
+              (unsigned long long)pc, (void *)s, (long long)delta);
     return 0;
+  }
   if (getenv("EOM_DEBUG_X18"))
     fprintf(stderr, "[X18-STUB] pc=%#llx x18=%#llx stub=%p delta=%lld\n", (unsigned long long)pc,
             (unsigned long long)x18, (void *)s, (long long)delta);
@@ -1976,6 +1996,8 @@ uintptr_t eom_x18_stub(uintptr_t pc, uint64_t x18) {
   s[1] = 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
   memcpy(&s[2], &x18, sizeof(x18));
   __builtin___clear_cache((char *)s, (char *)s + EOM_X18_STUB_SIZE);
+  if (toggle)
+    pthread_jit_write_protect_np(1);
   x18_stub_used += EOM_X18_STUB_SIZE;
   return (uintptr_t)s;
 }
@@ -2015,6 +2037,22 @@ uintptr_t eom_x18_lookup_stub(void) {
   jit_region_used += sizeof(words);
   cached = dst;
   return cached;
+}
+
+/* Diagnostico da trampoline: o frame JIT que ia ser liberado nao bate com o
+ * cursor/canary/valor de x18 registrados na entrada. So relata (o caminho de
+ * restauracao continua); o dump mostra o que foi corrompido. */
+void eom_frame_violation(uint64_t frame_top, uint64_t frame) {
+  if (!getenv("ELFONMAC_DEBUG"))
+    return;
+  const uint64_t *f = (const uint64_t *)(uintptr_t)frame;
+  fprintf(stderr,
+          "[FRAME] violation: top=%#llx frame=%#llx expect_top=%#llx "
+          "canary=%#llx entry_x18=%#llx restored_x18=%#llx slice=%#llx\n",
+          (unsigned long long)frame_top, (unsigned long long)frame,
+          (unsigned long long)(frame + 0x500),
+          (unsigned long long)f[1232 / 8], (unsigned long long)f[1224 / 8],
+          (unsigned long long)f[400 / 8], (unsigned long long)f[1248 / 8]);
 }
 
 /* Stub de retomada: devolve x10 do convidado e salta para pc.

@@ -87,6 +87,16 @@ Esses testes comprovam execução básica nas duas ISAs e carregamento do bundle
   `gpgv ... received signal 9` e o `dpkg` saiu inesperadamente durante o
   desempacotamento (19/12/2026). Instalação de pacotes ali não é validada;
   use a raiz Alpine para testes baseados em `apk`.
+- A saída GL de hardware funciona (`mpv --vo=gpu --gpu-context=x11egl` com
+  `VO: [gpu]` e `GL 4.1 Metal`; `ffplay` com o renderizador OpenGL do SDL
+  resolvendo GL/GLX pelo shim). Um deadlock intermitente na fila de futex de
+  condvar foi rastreado com `EOM_FUTEX_WATCHDOG`/`sample` (thread principal
+  num futex de condvar, trabalhadoras em locks do musl em endereços TLS
+  relativos ao TP). Esperas de máscara completa e sem timeout agora usam o
+  ulock do kernel do Darwin por padrão (`EOM_FUTEX_LEGACY=1` restaura a fila);
+  depois disso, 5/5 execuções do mpv e 3/3 do ffplay terminaram com o
+  renderizador de hardware (19/12/2026). Esperas com timeout e máscaras bitset
+  ainda usam a fila.
 - O `thunar` inicia e permanece aberto com `--x11`/`--pulseaudio`, inclusive
   sob `--gl`, após as correções de `SOCK_SEQPACKET`, selos de memfd e política
   de exec (19/12/2026). Sob `--gl`, o exec mantém o caminho em processo a menos

@@ -1929,8 +1929,10 @@ int eom_main(int argc, const char **argv) {
   if (!getenv("EOM_NO_CRASH_HANDLER"))
     install_crash_handler();
   /* Servidor de excecoes Mach ativo por padrao no arm64: demanda de
-   * paginas e emulacao de instrucoes ilegais (MRS de ID regs). */
-  eom_demand_start();
+   * paginas e emulacao de instrucoes ilegais (MRS de ID regs).
+   * EOM_NO_DEMAND desliga (diagnostico). */
+  if (!getenv("EOM_NO_DEMAND"))
+    eom_demand_start();
   {
     const char *pr = getenv("EOM_PROGRESS_REPORT");
     if (pr && *pr) {
@@ -2247,6 +2249,11 @@ int eom_main(int argc, const char **argv) {
   }
 
   if (eom_session_init()) die("guest session limits");
+  /* llvmpipe's multi-worker pool deadlocks under the guest threading
+   * emulation (futex/pthread lock cycle), so default to a single worker
+   * unless the user asked for another value. */
+  if (!getenv("LP_NUM_THREADS"))
+    setenv("LP_NUM_THREADS", "1", 1);
   if (g_chroot_dir && *g_chroot_dir &&
       eom_root_session_open(g_chroot_dir))
     die("root process registry");

@@ -71,7 +71,8 @@ static s64 gl_call(u32 op, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 extern char *getenv(const char *);
 extern long write(int, const void *, unsigned long);
 static void trace(const char *fn, long a, long b) {
-  if (!getenv("EOM_EGL_TRACE"))
+  /* GLPROCDBG as well: EOM_* is filtered from guest exec environments. */
+  if (!getenv("EOM_EGL_TRACE") && !getenv("GLPROCDBG"))
     return;
   char buf[96];
   unsigned n = 0;
@@ -92,6 +93,44 @@ static void trace(const char *fn, long a, long b) {
   write(2, buf, n);
 }
 
+static void trace_str(const char *fn, const char *s) {
+  if (!getenv("EOM_EGL_TRACE") && !getenv("GLPROCDBG"))
+    return;
+  char buf[160];
+  unsigned n = 0;
+  const char *p = "[EGL] ";
+  while (*p) buf[n++] = *p++;
+  while (*fn) buf[n++] = *fn++;
+  buf[n++] = ' ';
+  while (s && *s && n < sizeof(buf) - 2) buf[n++] = *s++;
+  buf[n++] = '\n';
+  write(2, buf, n);
+}
+
+/* X11 display handed to eglGetDisplay/eglGetPlatformDisplay. */
+static void *x11_display;
+typedef struct eom_xvisual XVisual;
+/* Resolved at runtime: libEGL must load in apps that never pull in libX11
+ * (pcmanfm-qt and other Qt clients), so no static X11 relocations. */
+extern void *dlopen(const char *file, int mode);
+extern void *dlsym(void *handle, const char *name);
+typedef XVisual *(*x_default_visual_t)(void *dpy, int screen);
+typedef unsigned long (*x_visual_id_t)(XVisual *visual);
+static void *x11_lib;
+static void *x11_symbol(const char *name) {
+  if (!x11_lib)
+    x11_lib = dlopen("libX11.so.6", 1);
+  return x11_lib ? dlsym(x11_lib, name) : 0;
+}
+static EGLint native_visual_id(void) {
+  if (!x11_display)
+    return 0;
+  x_default_visual_t def = (x_default_visual_t)x11_symbol("XDefaultVisual");
+  x_visual_id_t vid = (x_visual_id_t)x11_symbol("XVisualIDFromVisual");
+  XVisual *v = def ? def(x11_display, 0) : 0;
+  return v && vid ? (EGLint)vid(v) : 0;
+}
+
 static EGLDisplay current_display;
 static EGLSurface current_draw, current_read;
 static EGLContext current_context;
@@ -100,17 +139,39 @@ static unsigned surface_width = 320, surface_height = 240;
 
 /* libGL may not be loaded yet: weak so libEGL can load alone. */
 extern void *glXGetProcAddressARB(const char *name) __attribute__((weak));
+extern void *dlopen(const char *file, int mode);
+extern void *dlsym(void *handle, const char *name);
+/* mpv (and other EGL-only clients) never load libGL themselves, so pull it
+ * in on demand to resolve gl* entry points. */
+static void *gl_symbol(const char *name) {
+  if (glXGetProcAddressARB)
+    return glXGetProcAddressARB(name);
+  /* Go through libGL's glXGetProcAddressARB, not dlsym: it also serves
+   * entry points generated on demand (e.g. glGetStringi). */
+  static void *(*glx_proc)(const char *);
+  if (!glx_proc) {
+    void *gl_handle = dlopen("libGL.so.1", 2 /* RTLD_NOW */);
+    if (gl_handle)
+      glx_proc = dlsym(gl_handle, "glXGetProcAddressARB");
+  }
+  return glx_proc ? glx_proc(name) : 0;
+}
 
 static int name_eq(const char *a, const char *b) {
   while (*a && *a == *b) { a++; b++; }
   return *a == *b;
 }
 EGLDisplay eglGetDisplay(EGLNativeDisplayType display) {
-  (void)display;
+  trace("getDisplay", (long)display, 0);
+  if (display)
+    x11_display = (void *)(long)display;
   return (EGLDisplay)1;
 }
 EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native, const EGLint *attrib) {
-  (void)platform; (void)native; (void)attrib;
+  trace("getPlatformDisplay", (long)platform, (long)native);
+  (void)platform; (void)attrib;
+  if (native)
+    x11_display = native;
   return (EGLDisplay)1;
 }
 EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void *native, const EGLint *attrib) {
@@ -126,12 +187,24 @@ EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor) {
 }
 EGLBoolean eglTerminate(EGLDisplay dpy) { return dpy == (EGLDisplay)1; }
 const char *eglQueryString(EGLDisplay dpy, EGLint name) {
+  trace("queryString", (long)dpy, (long)name);
+  if (dpy == (EGLDisplay)0) {
+    /* Client extensions: only EGL_EXTENSIONS/EGL_VERSION are valid
+     * without a display. libplacebo checks these before initializing. */
+    if (name == EGL_EXTENSIONS)
+      return "EGL_EXT_platform_base EGL_EXT_platform_x11 EGL_KHR_platform_x11";
+    if (name == EGL_VERSION)
+      return "1.5";
+    return "";
+  }
   if (dpy != (EGLDisplay)1)
     return 0;
   switch (name) {
   case EGL_VENDOR: return "ElfOnMac";
   case EGL_VERSION: return "1.5 ElfOnMac";
-  case EGL_EXTENSIONS: return "EGL_KHR_create_context";
+  case EGL_EXTENSIONS:
+    return "EGL_KHR_create_context EGL_KHR_surfaceless_context "
+           "EGL_EXT_platform_base EGL_EXT_platform_x11";
   case EGL_CLIENT_APIS: return "OpenGL_ES OpenGL";
   default: return "";
   }
@@ -171,7 +244,7 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig cfg, EGLint attr, EGLint
   case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT:
     *value = EGL_OPENGL_ES2_BIT | EGL_OPENGL_BIT; break;
   case EGL_CONFIG_ID: *value = 1; break;
-  case EGL_NATIVE_VISUAL_ID: *value = 0; break;
+  case EGL_NATIVE_VISUAL_ID: *value = native_visual_id(); break;
   case EGL_CONFIG_CAVEAT: case EGL_TRANSPARENT_TYPE: *value = EGL_NONE; break;
   case EGL_LEVEL: *value = 0; break;
   case EGL_MAX_PBUFFER_WIDTH: case EGL_MAX_PBUFFER_HEIGHT: case EGL_MAX_PBUFFER_PIXMAP:
@@ -259,13 +332,46 @@ EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attr, EGLint *
   if (value) *value = 0;
   return 1;
 }
+/* Defined after eglGetProcAddress below. */
+EGLint eglGetError(void);
+EGLBoolean eglReleaseThread(void);
+EGLBoolean eglWaitClient(void);
+EGLBoolean eglWaitGL(void);
+EGLBoolean eglWaitNative(EGLint engine);
+EGLBoolean eglBindTexImage(EGLDisplay dpy, EGLSurface surf, EGLint buffer);
+EGLBoolean eglReleaseTexImage(EGLDisplay dpy, EGLSurface surf, EGLint buffer);
+EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
+                             void *buffer, const EGLint *attrib);
+EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image);
+
+/* Every entry point this shim exports, answered locally by
+ * eglGetProcAddress (libplacebo/SDL fetch most EGL functions this way). */
+#define EGL_PROC_FUNCS(X) \
+  X(eglGetError) X(eglGetDisplay) X(eglGetPlatformDisplay) \
+  X(eglGetPlatformDisplayEXT) X(eglInitialize) X(eglTerminate) \
+  X(eglQueryString) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
+  X(eglGetConfigs) X(eglGetConfigAttrib) X(eglCreateWindowSurface) \
+  X(eglCreatePbufferSurface) X(eglCreateContext) X(eglMakeCurrent) \
+  X(eglQueryContext) X(eglQuerySurface) X(eglSwapBuffers) X(eglSwapInterval) \
+  X(eglDestroySurface) X(eglDestroyContext) X(eglReleaseThread) \
+  X(eglWaitGL) X(eglWaitClient) X(eglWaitNative) X(eglGetCurrentContext) \
+  X(eglGetCurrentDisplay) X(eglGetCurrentSurface) X(eglCreateImageKHR) \
+  X(eglDestroyImageKHR) X(eglBindTexImage) X(eglReleaseTexImage) \
+  X(eglSurfaceAttrib) X(eglGetProcAddress)
 void *eglGetProcAddress(const char *name) {
+  trace_str("getProcAddress", name);
   if (!name)
     return 0;
   /* EGL's own entry points are answered locally. */
-  if (name[0] == 'e' && name[1] == 'g' && name[2] == 'l')
-    return name_eq(name, "eglGetProcAddress") ? (void *)eglGetProcAddress : 0;
-  return glXGetProcAddressARB ? glXGetProcAddressARB(name) : 0;
+  if (name[0] == 'e' && name[1] == 'g' && name[2] == 'l') {
+#define EGL_PROC_MATCH(fn) \
+    if (name_eq(name, #fn)) \
+      return (void *)fn;
+    EGL_PROC_FUNCS(EGL_PROC_MATCH)
+#undef EGL_PROC_MATCH
+    return 0;
+  }
+  return gl_symbol(name);
 }
 EGLint eglGetError(void) { return EGL_SUCCESS; }
 EGLBoolean eglReleaseThread(void) { return 1; }
