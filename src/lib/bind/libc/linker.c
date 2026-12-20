@@ -658,7 +658,11 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
                       !strcmp(sname,"posix_memalign")||!strcmp(sname,"aligned_alloc")||
                       !strcmp(sname,"valloc")||!strcmp(sname,"malloc_usable_size")||
                       !strcmp(sname,"mallinfo2");
-        value=allocator?eom_libc_resolve(sname):0;
+        /* getopt state must be the stub's: the guest libc's copy is not the
+         * one the stub's getopt updates. */
+        int getopt_state=!strcmp(sname,"optind")||!strcmp(sname,"optarg")||
+                         !strcmp(sname,"opterr")||!strcmp(sname,"optopt");
+        value=(allocator||getopt_state)?eom_libc_resolve(sname):0;
         if(!value)value=elf_dyn_resolve(sname);
         if(!value)value=eom_libc_resolve(sname);
         if(!value && ELF64_ST_BIND(s.st_info)!=STB_WEAK){

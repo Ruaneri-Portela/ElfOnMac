@@ -1084,6 +1084,42 @@ static int *guest_errno_slot(void) {
   static _Thread_local int fallback;
   return &fallback;
 }
+
+/* Call a guest function from host C code with the guest x18 in place. In
+ * native mode the active trampoline frame holds the guest x18; in rewrite
+ * mode the per-thread shadow is authoritative. */
+static long eom_call_guest_fn(long (*fn)(long, long, long), long a, long b,
+                              long c) {
+  if (!fn)
+    return 0;
+#if defined(__arm64__) || defined(__aarch64__)
+  extern int eom_x18_native_abi(void);
+  extern void eom_x18_guest_enter(void);
+  extern void eom_x18_guest_leave(void);
+  extern uintptr_t eom_shadow_x18(void);
+  extern void eom_shadow_x18_set(uintptr_t);
+  extern void *eom_cur_frame(void);
+  long ret;
+  if (eom_x18_native_abi()) {
+    uint64_t *frame = eom_cur_frame();
+    uintptr_t guest_x18 = frame ? frame[400 / 8] : eom_shadow_x18();
+    eom_x18_guest_enter();
+    __asm__ volatile("mov x18, %0" ::"r"(guest_x18));
+    ret = fn(a, b, c);
+    __asm__ volatile("mov %0, x18" : "=r"(guest_x18));
+    eom_x18_guest_leave();
+    if (frame)
+      frame[400 / 8] = guest_x18;
+    else
+      eom_shadow_x18_set(guest_x18);
+  } else {
+    ret = fn(a, b, c);
+  }
+  return ret;
+#else
+  return fn(a, b, c);
+#endif
+}
 extern uint64_t eom_tls_thread_size(void);
 extern int eom_tls_copy_thread(uintptr_t tp);
 
@@ -1982,6 +2018,8 @@ static guest_FILE *guest_file_new(int fd) {
 }
 static guest_FILE *guest_fopen(const char *path,const char *mode) {
   LIBC_HOST_TLS_GUARD;
+  if(getenv("EOM_FOPEN_DEBUG"))
+    fprintf(stderr,"[FOPEN] path=%s mode=%s\n",path?path:"(null)",mode?mode:"(null)");
   if(!path||!mode||!*mode){guest_errno=22;return NULL;}
   int flags=0,access_mode;
   if(mode[0]=='r')access_mode=0;
@@ -1999,6 +2037,8 @@ static guest_FILE *guest_fopen(const char *path,const char *mode) {
   if(fd<0){guest_errno=(int)-fd;return NULL;}
   guest_FILE *file=guest_file_new((int)fd);
   if(!file)(void)hook_close_fd((int)fd);
+  if(getenv("EOM_FOPEN_DEBUG"))
+    fprintf(stderr,"[FOPEN] -> fd=%d file=%p\n",(int)fd,(void *)file);
   return file;
 }
 static size_t guest_fread(void *buffer,size_t size,size_t count,void *stream) {
@@ -2040,6 +2080,10 @@ static size_t guest_fwrite(const void *buffer,size_t size,size_t count,
   if(getenv("GLPROCDBG"))
     fprintf(stderr,"[FWRITE] pid=%d fd=%d bytes=%zu done=%zu err=%d\n",getpid(),
             file->fd,bytes,done,file->error);
+  if(getenv("EOM_FOPEN_DEBUG")&&bytes)
+    fprintf(stderr,"[FREAD] fd=%d want=%zu got=%zu first=%02x %02x %02x %02x\n",
+            file->fd,bytes,done,((unsigned char *)buffer)[0],((unsigned char *)buffer)[1],
+            ((unsigned char *)buffer)[2],((unsigned char *)buffer)[3]);
   return done/size;
 }
 static int guest_ferror(void *stream) {
@@ -2410,6 +2454,9 @@ static void stub_reset_getopt(void) {
 }
 void eom_libc_note_copy(const char *name,void *dst) {
   if(!name||!dst)return;
+  if(getenv("EOM_GETOPT_DEBUG"))
+    fprintf(stderr,"[GETOPT] copy %s dst=%p default_optind=%p\n",name,dst,
+            (void *)&guest_optind_value);
   if(!strcmp(name,"optind"))guest_optind_ref=dst;
   else if(!strcmp(name,"opterr"))guest_opterr_ref=dst;
   else if(!strcmp(name,"optopt"))guest_optopt_ref=dst;
@@ -2417,6 +2464,12 @@ void eom_libc_note_copy(const char *name,void *dst) {
 }
 typedef struct { const char *name; int has_arg; int *flag; int val; } guest_option;
 static char *guest_getopt_next;
+static void getopt_trace(const char *where,int argc){
+  if(!getenv("EOM_GETOPT_DEBUG"))return;
+  fprintf(stderr,"[GETOPT] %s argc=%d optind=%d optarg=%s next=%s\n",where,argc,
+          *guest_optind_ref,*guest_optarg_ref?*guest_optarg_ref:"(null)",
+          guest_getopt_next?guest_getopt_next:"-");
+}
 static int guest_getopt(int argc,char *const argv[],const char *optstring,
                         const guest_option *longopts,int *longindex){
   LIBC_HOST_TLS_GUARD;
@@ -2427,16 +2480,24 @@ static int guest_getopt(int argc,char *const argv[],const char *optstring,
   *guest_optarg_ref=NULL;
   if(argc==0)return -1; /* glibc: scanning an empty vector yields -1 */
   if(!guest_getopt_next||!*guest_getopt_next){
-    if(*guest_optind_ref>=argc)return -1;
+    if(*guest_optind_ref>=argc){getopt_trace("end",argc);return -1;}
     char *arg=args[*guest_optind_ref];
     if(!arg||arg[0]!='-'||!arg[1]){
+      /* Leading '-' in optstring: return non-options in order as code 1
+       * (binutils relies on this to receive its input file names). */
+      if(optstring[0]=='-'){
+        *guest_optarg_ref=arg;
+        (*guest_optind_ref)++;
+        getopt_trace("return-in-order",argc);
+        return 1;
+      }
       /* Permute non-options to the end unless POSIXLY_CORRECT or '+'
        * is requested, matching glibc's default behavior. */
       if(getenv("POSIXLY_CORRECT")||optstring[0]=='+')return -1;
       int next=*guest_optind_ref+1;
       while(next<argc&&(!args[next]||args[next][0]!='-'||!args[next][1]))
         next++;
-      if(next>=argc)return -1;
+      if(next>=argc){getopt_trace("permute-end",argc);return -1;}
       char *option=args[next];
       for(int k=next;k>*guest_optind_ref;k--)args[k]=args[k-1];
       args[*guest_optind_ref]=option;
@@ -2444,6 +2505,7 @@ static int guest_getopt(int argc,char *const argv[],const char *optstring,
     }
     if(!strcmp(arg,"--")){
       (*guest_optind_ref)++;
+      getopt_trace("dashdash",argc);
       return -1;
     }
     if(arg[1]=='-'){
@@ -2531,6 +2593,7 @@ static int guest_getopt(int argc,char *const argv[],const char *optstring,
     *guest_optarg_ref=NULL;
     if(!*guest_getopt_next)(*guest_optind_ref)++;
   }
+  getopt_trace("option",argc);
   return c;
 }
 static int guest_getopt_long(int argc,char *const argv[],const char *optstring,
@@ -4257,14 +4320,22 @@ static uint64_t guest_rand_seed;
 static void guest_swap_bytes(char *a, char *b, size_t n) {
   while (n--) { char t = *a; *a++ = *b; *b++ = t; }
 }
+static int guest_cmp_call(void *fn, const void *x, const void *y, void *arg,
+                          int three) {
+  return (int)eom_call_guest_fn((long (*)(long, long, long))fn,
+                                (long)(uintptr_t)x, (long)(uintptr_t)y,
+                                three ? (long)(uintptr_t)arg : 0);
+}
 static void guest_sift(char *base, size_t root, size_t n, size_t width,
-                       int (*cmp)(const void *, const void *, void *), void *arg) {
+                       void *cmp, void *arg, int three) {
   while (2 * root + 1 < n) {
     size_t child = 2 * root + 1;
     if (child + 1 < n &&
-        cmp(base + child * width, base + (child + 1) * width, arg) < 0)
+        guest_cmp_call(cmp, base + child * width, base + (child + 1) * width,
+                       arg, three) < 0)
       child++;
-    if (cmp(base + root * width, base + child * width, arg) < 0) {
+    if (guest_cmp_call(cmp, base + root * width, base + child * width, arg,
+                       three) < 0) {
       guest_swap_bytes(base + root * width, base + child * width, width);
       root = child;
     } else {
@@ -4273,16 +4344,37 @@ static void guest_sift(char *base, size_t root, size_t n, size_t width,
   }
 }
 /* glibc-style qsort_r: comparator receives the user argument last. */
-static void guest_qsort_r(void *base, size_t n, size_t width,
-                          int (*cmp)(const void *, const void *, void *), void *arg) {
+static void guest_qsort_common(void *base, size_t n, size_t width, void *cmp,
+                               void *arg, int three) {
   char *p = base;
   if (!p || n < 2 || !width || !cmp) return;
   for (size_t start = n / 2; start-- > 0;)
-    guest_sift(p, start, n, width, cmp, arg);
+    guest_sift(p, start, n, width, cmp, arg, three);
   for (size_t end = n - 1; end > 0; end--) {
     guest_swap_bytes(p, p + end * width, width);
-    guest_sift(p, 0, end, width, cmp, arg);
+    guest_sift(p, 0, end, width, cmp, arg, three);
   }
+}
+static void guest_qsort_r(void *base, size_t n, size_t width,
+                          int (*cmp)(const void *, const void *, void *), void *arg) {
+  guest_qsort_common(base, n, width, (void *)cmp, arg, 1);
+}
+static void guest_qsort(void *base, size_t n, size_t width,
+                        int (*cmp)(const void *, const void *)) {
+  guest_qsort_common(base, n, width, (void *)cmp, NULL, 0);
+}
+static void *guest_bsearch(const void *key, const void *base, size_t n,
+                           size_t width, void *cmp) {
+  const char *b = base;
+  while (n) {
+    size_t mid = n / 2;
+    const char *p = b + mid * width;
+    int r = guest_cmp_call(cmp, key, p, NULL, 0);
+    if (!r) return (void *)p;
+    if (r > 0) { b = p + width; n -= mid + 1; }
+    else n = mid;
+  }
+  return NULL;
 }
 static char *eom_dirname(char *s) {
   if (!s || !*s) return (char *)".";
@@ -7398,6 +7490,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_inet_pton:
     return inet_pton((int)a, (const char *)(uintptr_t)b, (void *)(uintptr_t)c);
+  case EOM_LC_inet_network: {
+    uint32_t address = (uint32_t)inet_addr((const char *)(uintptr_t)a);
+    return address == 0xffffffff ? -1 : (long)__builtin_bswap32(address);
+  }
   case EOM_LC_if_nametoindex: return (long)if_nametoindex((const char *)(uintptr_t)a);
   case EOM_LC___h_errno_location: {
     extern uint64_t eom_tls_symbol_offset(const char *);
@@ -8053,6 +8149,19 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return 0;
   }
   case EOM_LC_inet_addr: return (long)inet_addr((const char *)(uintptr_t)a);
+  case EOM_LC_inet_makeaddr: {
+    /* Classful network number to address; same layout as glibc and musl. */
+    uint32_t net = (uint32_t)a, host = (uint32_t)b, address;
+    if (net <= 0x7f)
+      address = (net << 24) | (host & 0xffffff);
+    else if (net <= 0xffff)
+      address = (net << 16) | (host & 0xffff);
+    else if (net <= 0xffffff)
+      address = (net << 8) | (host & 0xff);
+    else
+      address = net | host;
+    return (long)__builtin_bswap32(address);
+  }
   case EOM_LC_backtrace: return backtrace((void **)(uintptr_t)a, (int)b);
   case EOM_LC_clock_nanosleep:
     return result(hook_clock_nanosleep((int)a, (int)b,
