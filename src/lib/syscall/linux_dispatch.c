@@ -8812,16 +8812,29 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   if (v >= 0)
     return v;
   /* /proc entries are materialized on open; refresh them here too so
-   * readlink("/proc/self/fd/N") finds the symlink. */
+   * readlink("/proc/self/fd/N") finds the symlink. The materialization is
+   * not thread-safe (concurrent loads recreate the same fd links), so hold a
+   * lock across refresh + read: gdk-pixbuf resolves "the filename" this way
+   * from glycin loader threads and got ENOENT without it. */
+  static pthread_mutex_t proc_link_lock = PTHREAD_MUTEX_INITIALIZER;
+  int locked = path[0] == '/';
+  if (locked)
+    pthread_mutex_lock(&proc_link_lock);
   if (path[0] == '/')
     proc_refresh(path);
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
-  if (!path)
+  if (!path) {
+    if (locked)
+      pthread_mutex_unlock(&proc_link_lock);
     return RET(-1);
+  }
   char target[EOM_PATH_CAP];
   ssize_t n = readlinkat(mac_dirfd(dirfd), path, target, sizeof(target) - 1);
-  if (n < 0)
+  if (n < 0) {
+    if (locked)
+      pthread_mutex_unlock(&proc_link_lock);
     return RET(n);
+  }
   target[n] = 0;
   /* The proc tree links to host paths; report the guest view instead so
    * callers can reopen the result through the VFS. */
@@ -8832,6 +8845,8 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   size_t c = (size_t)n < bufsiz ? (size_t)n : bufsiz;
   if (c)
     memcpy(buf, guest, c);
+  if (locked)
+    pthread_mutex_unlock(&proc_link_lock);
   return (long)c;
 }
 long hook_getcwd(char *buf, size_t size) {
