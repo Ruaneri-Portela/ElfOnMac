@@ -28,6 +28,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <execinfo.h>
+#include <spawn.h>
 #include <malloc/malloc.h>
 #include <util.h>
 #include <syslog.h>
@@ -6894,6 +6895,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_index: return (long)strchr((const char *)a,(int)b);
   case EOM_LC_rindex: return (long)strrchr((const char *)a,(int)b);
   case EOM_LC_isalnum: return eom_ascii_alpha((int)a)||eom_ascii_digit((int)a);
+  case EOM_LC_isalnum_l: return eom_ascii_alpha((int)a)||eom_ascii_digit((int)a);
   case EOM_LC_isalpha: return eom_ascii_alpha((int)a);
   case EOM_LC_isdigit: return eom_ascii_digit((int)a);
   case EOM_LC_isxdigit: return eom_ascii_xdigit((int)a);
@@ -7087,6 +7089,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_sync: return result(hook_sync());
   case EOM_LC_strcoll: return strcmp((const char *)a,(const char *)b);
   case EOM_LC_strxfrm: {size_t n=strlen((const char *)b);if((size_t)c>n)memcpy((void *)a,(const void *)b,n+1);else if(c)memcpy((void *)a,(const void *)b,(size_t)c);return n;}
+  case EOM_LC_strxfrm_l: {size_t n=strlen((const char *)b);if((size_t)c>n)memcpy((void *)a,(const void *)b,n+1);else if(c)memcpy((void *)a,(const void *)b,(size_t)c);return n;}
   case EOM_LC_stat: return guest_stat64((const char *)a,(void *)b);
   case EOM_LC_lstat: return guest_lstat64((const char *)a,(void *)b);
   case EOM_LC_lstat64: return guest_lstat64((const char *)a,(void *)b);
@@ -7171,6 +7174,32 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
             program_invocation_short_name ? program_invocation_short_name : "?", msg);
     exit((int)a);
   }
+  case EOM_LC_vwarn: {
+    char msg[1024];
+    guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
+                        (const char *)(uintptr_t)a,
+                        (guest_aarch64_va_list *)(uintptr_t)b);
+    fprintf(stderr, "%s: %s: %s\n",
+            program_invocation_short_name ? program_invocation_short_name : "?",
+            msg, strerror(guest_errno));
+    return 0;
+  }
+  case EOM_LC_verr: {
+    char msg[1024];
+    guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
+                        (const char *)(uintptr_t)b,
+                        (guest_aarch64_va_list *)(uintptr_t)c);
+    fprintf(stderr, "%s: %s: %s\n",
+            program_invocation_short_name ? program_invocation_short_name : "?",
+            msg, strerror(guest_errno));
+    exit((int)a);
+  }
+  case EOM_LC_fanotify_init:
+    guest_errno = 38; /* ENOSYS */
+    return -1;
+  case EOM_LC_pthread_mutexattr_setprotocol:
+    return a && (int)b >= 0 && (int)b <= 2 ? 0 : 22;
+  case EOM_LC_pthread_attr_setschedpolicy: return 0;
   case EOM_LC_rewinddir: {guest_DIR *dir=(guest_DIR *)a;if(!dir||dir->magic!=GUEST_DIR_MAGIC){guest_errno=9;return 0;}if(result(hook_lseek(dir->fd,0,0))>=0)dir->used=dir->pos=0;return 0;}
   case EOM_LC_sigfillset: if(!a){guest_errno=22;return -1;}memset((void *)a,0,128);*(uint64_t *)a=UINT64_MAX&~(UINT64_C(3)<<31);return 0;
   case EOM_LC_sigpending: {if(!a){guest_errno=14;return -1;}uint64_t bits=0;long rc=hook_rt_sigpending(&bits,8);if(rc<0)return result(rc);memset((void *)a,0,128);memcpy((void *)a,&bits,8);return 0;}
@@ -7383,6 +7412,16 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_msgctl: return result(hook_msgctl((int)a, (int)b, (void *)(uintptr_t)c));
   case EOM_LC_semget: return result(hook_semget((uint32_t)a, (int)b, (int)c));
   case EOM_LC_semop: return result(hook_semop((int)a, (const void *)(uintptr_t)b, (size_t)c));
+  case EOM_LC_semtimedop: return result(hook_semop((int)a, (const void *)(uintptr_t)b, (size_t)c));
+  case EOM_LC_sem_close: return 0;
+  case EOM_LC_pthread_spin_destroy: return 0;
+  case EOM_LC_pthread_spin_init: return 0;
+  case EOM_LC_pthread_spin_lock: return 0;
+  case EOM_LC_pthread_spin_unlock: return 0;
+  case EOM_LC_pthread_spin_trylock: return 0;
+  case EOM_LC_posix_spawn_file_actions_addfchdir_np:
+    return posix_spawn_file_actions_addfchdir_np((posix_spawn_file_actions_t *)(uintptr_t)a,
+                                                (int)b);
   case EOM_LC_semctl: return result(hook_semctl((int)a, (int)b, (int)c, (long)d));
   case EOM_LC_shmget: return result(hook_shmget((uint32_t)a, (size_t)b, (int)c));
   case EOM_LC_shmat: return result(hook_shmat((int)a, (void *)(uintptr_t)b, (int)c));
@@ -8179,8 +8218,15 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     memcpy(&frame[0], &m, sizeof(m));
     return 0;
   }
-  case EOM_LC_floorl: {
+  case EOM_LC_gcvt: {
     extern void *eom_cur_frame(void);
+    uint64_t *frame = eom_cur_frame();
+    if (!frame) return 0;
+    double x;
+    memcpy(&x, frame, sizeof(x));
+    return (long)(uintptr_t)gcvt(x, (int)a, (char *)(uintptr_t)b);
+  }
+  case EOM_LC_floorl: {    extern void *eom_cur_frame(void);
     uint64_t *frame = eom_cur_frame();
     if (!frame) return 0;
     unsigned __int128 bits;
