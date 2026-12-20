@@ -202,7 +202,9 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     if(!addr||overlap(lo,hi)){errno=EEXIST;goto done;}
     /* Never use destructive MAP_FIXED for a new address. */
     flags&=~MAP_FIXED;fixed=0;honor_hint=1;
-  }else if(!fixed&&addr&&!((uintptr_t)addr%page)&&!overlap(lo,hi)&&host_range_free(lo,n)){
+  }else if(!fixed&&addr&&!((uintptr_t)addr%page)&&
+           !overlap((uintptr_t)addr,(uintptr_t)addr+n)&&
+           host_range_free((uintptr_t)addr,n)){
     /* Honour a plain hint (V8 places its CodeRange relative to the cage and
      * rejects a far address with OOM). Only when the range is free for this
      * guest and unmapped on the host, so MAP_FIXED replaces nothing. */
