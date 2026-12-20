@@ -390,14 +390,16 @@ unsigned eom_tls_module_add(const uint8_t *image, size_t filesz, size_t memsz,
 /* Synthetic TLS module for data symbols of the shimmed libc. The guest's
  * libc.so is not mapped, so its PT_TLS never reaches the module registry and
  * relocations against names like __h_errno would otherwise stay unresolved. */
-static Elf64_Sym synth_tls_syms[4];
-static char synth_tls_strtab[] = "\0__h_errno\0__resp";
-static unsigned char synth_tls_image[16]; /* h_errno @0, __resp @8 */
+static Elf64_Sym synth_tls_syms[5];
+static char synth_tls_strtab[] = "\0__h_errno\0__resp\0errno";
+static unsigned char synth_tls_image[16]; /* h_errno @0, errno @4, __resp @8 */
 static uint64_t synth_tls_off;
 static int synth_tls_done;
 static uint64_t synth_tls_value(const char *name) {
   if (!strcmp(name, "__h_errno") || !strcmp(name, "h_errno"))
     return 0;
+  if (!strcmp(name, "errno"))
+    return 4;
   if (!strcmp(name, "__resp"))
     return 8;
   return UINT64_MAX;
@@ -416,6 +418,11 @@ static void tls_register_synthetic(void) {
   synth_tls_syms[2].st_shndx = 1;
   synth_tls_syms[2].st_value = 8;
   synth_tls_syms[2].st_size = 8;
+  synth_tls_syms[3].st_name = 18; /* errno */
+  synth_tls_syms[3].st_info = (STB_GLOBAL << 4) | STT_TLS;
+  synth_tls_syms[3].st_shndx = 1;
+  synth_tls_syms[3].st_value = 4;
+  synth_tls_syms[3].st_size = 4;
   unsigned id = 0;
   if (tls_register(synth_tls_image, sizeof(synth_tls_image),
                    sizeof(synth_tls_image), 8, 0, &id))
@@ -423,13 +430,12 @@ static void tls_register_synthetic(void) {
   eom_tls_mods[id - 1].sym = (const uint8_t *)synth_tls_syms;
   eom_tls_mods[id - 1].str = (const uint8_t *)synth_tls_strtab;
   eom_tls_mods[id - 1].strsz = sizeof(synth_tls_strtab);
-  eom_tls_mods[id - 1].nsym = 3;
+  eom_tls_mods[id - 1].nsym = 4;
   synth_tls_off = eom_tls_module_offset(id);
 }
 uint64_t eom_tls_symbol_offset(const char *name) {
-  if (!name)
+  if (!name || !synth_tls_off)
     return 0;
-  tls_register_synthetic();
   uint64_t value = synth_tls_value(name);
   return value == UINT64_MAX ? 0 : synth_tls_off + value;
 }

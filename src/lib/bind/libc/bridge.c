@@ -77,7 +77,8 @@ static const char *names[] = {
 #include "libc_stub_symbols.def"
 #undef X
 };
-static _Thread_local int guest_errno;
+static int *guest_errno_slot(void);
+#define guest_errno (*guest_errno_slot())
 static _Thread_local int guest_dl_error_pending;
 static const char guest_dl_error[]=
     "ElfOnMac libc stub: dynamic host libraries are unavailable";
@@ -1071,6 +1072,17 @@ static _Thread_local uintptr_t g_thread_tls_base;
 
 static uintptr_t guest_tls_base(void) {
   return g_thread_tls_base ? g_thread_tls_base : g_guest_tp;
+}
+/* errno lives in the guest TLS synthetic module so binaries that import it as
+ * a TLS symbol share the same slot as the stub's own errno. */
+static int *guest_errno_slot(void) {
+  extern uint64_t eom_tls_symbol_offset(const char *);
+  uint64_t off = eom_tls_symbol_offset("errno");
+  uintptr_t tp = guest_tls_base();
+  if (off && tp)
+    return (int *)(tp + off);
+  static _Thread_local int fallback;
+  return &fallback;
 }
 extern uint64_t eom_tls_thread_size(void);
 extern int eom_tls_copy_thread(uintptr_t tp);
@@ -7497,6 +7509,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_setpgrp: return setpgrp();
   case EOM_LC_setitimer: return setitimer((int)a, (const struct itimerval *)(uintptr_t)b, (struct itimerval *)(uintptr_t)c);
   case EOM_LC_ppoll: return result(hook_ppoll((void *)(uintptr_t)a, (unsigned)b, (const struct timespec *)(uintptr_t)c, (const void *)(uintptr_t)d, (size_t)e));
+  case EOM_LC_poll: case EOM_LC___poll_chk:
+    return poll((struct pollfd *)(uintptr_t)a, (nfds_t)b, (int)c);
   case EOM_LC_recvmsg: return result(hook_recvmsg((int)a, (void *)(uintptr_t)b, (int)c));
   case EOM_LC_msgget: return result(hook_msgget((uint32_t)a, (int)b));
   case EOM_LC_msgctl: return result(hook_msgctl((int)a, (int)b, (void *)(uintptr_t)c));
@@ -9297,7 +9311,10 @@ uint64_t eom_libc_resolve(const char *name) {
       !strcmp(name,"__res_context_querydomain") ||
       !strcmp(name,"__res_context_mkquery") ||
       !strcmp(name,"__libc_ns_makecanon") ||
-      !strcmp(name,"__libc_ns_samename"))
+      !strcmp(name,"__libc_ns_samename") ||
+      !strcmp(name,"res_nsearch") || !strcmp(name,"res_nquery") ||
+      !strcmp(name,"res_nsend") || !strcmp(name,"res_nmkquery") ||
+      !strcmp(name,"res_nquerydomain"))
     return (uintptr_t)&guest_res_context_fail;
   if (!strcmp(name,"__res_context_hostalias"))
     return (uintptr_t)&guest_res_context_hostalias;
