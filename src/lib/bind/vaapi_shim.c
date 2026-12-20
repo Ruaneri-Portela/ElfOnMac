@@ -52,11 +52,13 @@ struct object {
     struct {
       unsigned width, height;
       uint8_t *pixels;
+      unsigned native_registered, derived_buffers;
     };
     struct {
       VABufferType type;
       unsigned size, elements, allocated;
       int owns_bytes;
+      VASurfaceID derived_surface; /* zero for ordinary buffers */
       VAContextID context;
       void *bytes;
       VACodedBufferSegment segment;
@@ -121,9 +123,45 @@ static struct object *allocate(VADriverContextP ctx, enum object_kind kind) {
   return result;
 }
 
+static long surface_request(struct object *surface, unsigned operation) {
+  eom_video_request req = {
+      .operation = operation, .width = surface->width, .height = surface->height,
+      .output = (uintptr_t)surface->pixels,
+      .output_size = (uint64_t)surface->width * surface->height * 3 / 2};
+  return vaapi_video_request(&req);
+}
+
+static int surface_cpu(struct object *surface) {
+  return surface->native_registered &&
+         surface_request(surface, EOM_VIDEO_DOWNLOAD_SURFACE) != 0 ? -1 : 0;
+}
+
+static void surface_register(struct object *surface) {
+  if (!surface->native_registered && !surface->derived_buffers &&
+      !getenv("EOM_VAAPI_DISABLE_ZERO_COPY"))
+    surface->native_registered =
+        surface_request(surface, EOM_VIDEO_REGISTER_SURFACE) == 0;
+}
+
+static int surface_unregister(struct object *surface) {
+  if (surface->native_registered) {
+    if (surface_request(surface, EOM_VIDEO_UNREGISTER_SURFACE))
+      return -1;
+    surface->native_registered = 0;
+  }
+  return 0;
+}
+
 static void release(VADriverContextP ctx, struct object *obj) {
-  if (obj->kind == SURFACE)
+  if (obj->kind == SURFACE) {
+    surface_unregister(obj);
     free(obj->pixels);
+  }
+  if (obj->kind == BUFFER && obj->buffer.derived_surface) {
+    struct object *surface = find(ctx, obj->buffer.derived_surface, SURFACE);
+    if (surface && surface->derived_buffers)
+      surface->derived_buffers--;
+  }
   if (obj->kind == BUFFER && obj->buffer.owns_bytes)
     free(obj->buffer.bytes);
   if (obj->kind == CONTEXT && obj->context.session) {
@@ -571,10 +609,12 @@ static VAStatus render_video_proc(VADriverContextP ctx, struct object *obj,
   return VA_STATUS_SUCCESS;
 }
 
-static VAStatus process_nv12(const struct object *source, const VARectangle *region,
+static VAStatus process_nv12(struct object *source, const VARectangle *region,
                               struct object *target) {
   if (!source)
     return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (surface_cpu(source) || surface_cpu(target))
+    return VA_STATUS_ERROR_OPERATION_FAILED;
   SHIM_DBG("vpp process src=%ux%u region=%d,%d %ux%u dst=%ux%u\n", source->width, source->height,
            region->x, region->y, region->width, region->height, target->width, target->height);
   for (unsigned plane = 0; plane < 2; plane++) {
@@ -797,6 +837,8 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
     SHIM_DBG("vpp end done status=%d\n", status);
     return status;
   }
+  if (obj->context.entrypoint == VAEntrypointVLD)
+    surface_register(surface);
   if (obj->context.decoder)
     return vaapi_h264_end(obj->context.decoder, surface->width, surface->height, obj->context.width,
                           obj->context.height, surface->pixels);
@@ -835,6 +877,8 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
   size_t bytes = frame_size(width, height);
   uint8_t *packed = NULL;
   if (width != surface->width || height != surface->height) {
+    if (surface_cpu(surface))
+      return VA_STATUS_ERROR_OPERATION_FAILED;
     packed = malloc(bytes);
     if (!packed)
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -935,6 +979,8 @@ static VAStatus transfer_image(VADriverContextP ctx, struct object *surface, VAI
   if (!frame_size(width, height) || width > surface->width || height > surface->height ||
       width > image->width || height > image->height)
     return VA_STATUS_ERROR_INVALID_PARAMETER;
+  if (surface_cpu(surface))
+    return VA_STATUS_ERROR_OPERATION_FAILED;
   for (unsigned plane = 0; plane < 2; plane++) {
     uint8_t *img = (uint8_t *)buffer->buffer.bytes + image->offsets[plane];
     uint8_t *pix = surface->pixels + (plane ? (size_t)surface->width * surface->height : 0);
@@ -971,10 +1017,8 @@ static VAStatus put_image(VADriverContextP ctx, VASurfaceID surface, VAImageID i
   return transfer_image(ctx, obj, id, width, height, 1);
 }
 
-/* Zero-copy NV12 view of a surface: the image buffer aliases the surface
- * pixels, so vaMapBuffer returns the surface memory itself. Per the VA-API
- * contract the surface must outlive the derived image; the aliased buffer is
- * not freed by vaDestroyImage/vaDestroyBuffer. */
+/* CPU NV12 view: materialize a native frame on demand, then alias the guest
+ * pixels without a second copy. The surface must outlive its derived image. */
 static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage *out) {
   struct object *obj = find(ctx, surface, SURFACE);
   if (!obj)
@@ -993,6 +1037,15 @@ static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage 
     release(ctx, img);
     return VA_STATUS_ERROR_ALLOCATION_FAILED;
   }
+  /* A derived image may be written at any time until it is destroyed.
+   * Materialize once, then prevent native backing from replacing its bytes. */
+  if (surface_cpu(obj) || surface_unregister(obj)) {
+    release(ctx, buf);
+    release(ctx, img);
+    return VA_STATUS_ERROR_OPERATION_FAILED;
+  }
+  obj->derived_buffers++;
+  buf->buffer.derived_surface = obj->id;
   buf->buffer.type = VAImageBufferType;
   buf->buffer.context = VA_INVALID_ID;
   buf->buffer.size = (unsigned)bytes;
