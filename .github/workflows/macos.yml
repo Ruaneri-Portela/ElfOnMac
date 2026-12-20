@@ -64,6 +64,10 @@ jobs:
           arch=x86_64
           if [ "$(uname -m)" = arm64 ]; then arch=aarch64; fi
           python3 tests/event_wait_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/$arch/event_wait.elf
+      - name: Validate ARM64 x18 ABI selection and preservation
+        if: matrix.arch == 'arm64'
+        run: |
+          python3 tests/arm64_x18_modes.py build/ElfOnMac
       - name: Run ARM64 BusyBox smoke tests
         if: matrix.arch == 'arm64'
         run: python3 tests/loader_regression.py build/ElfOnMac --busybox assets/busybox.elf

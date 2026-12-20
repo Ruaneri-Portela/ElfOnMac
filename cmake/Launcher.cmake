@@ -141,12 +141,13 @@ target_include_directories(ElfOnMacCore PRIVATE ${X11_PROTO_INCLUDE_DIR})
 # is compiled in only when the SDK/host provides it; EOM_X18_SUPPORT=OFF
 # removes all of them (for example with an old SDK).
 option(EOM_X18_SUPPORT "Enable ARM64 x18 compatibility strategies" ON)
+option(EOM_X18_LEGACY_LAUNCHER "Build the SDK 12.3 compatibility launcher" ON)
 if(EOM_X18_SUPPORT AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
   include(CheckCSourceCompiles)
   check_c_source_compiles(
     "#include <os/arch/arm64.h>\nint main(void){ return 0; }"
     EOM_X18_HAVE_CUSTOM_HEADER)
-  target_compile_definitions(ElfOnMacCore PRIVATE EOM_X18_ENABLE_REWRITE=1)
+  target_compile_definitions(ElfOnMacCore PRIVATE EOM_X18_ENABLE_REWRITE=1 EOM_X18_ENABLE_LEGACY=1)
   if(EOM_X18_HAVE_CUSTOM_HEADER)
     target_compile_definitions(ElfOnMacCore PRIVATE EOM_X18_ENABLE_CUSTOM=1)
     message(STATUS "ElfOnMac: custom x18 ABI available")
@@ -208,3 +209,33 @@ add_custom_command(TARGET ElfOnMac POST_BUILD
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/entitlements.plist"
     "$<TARGET_FILE:ElfOnMac>"
   VERBATIM)
+
+# The legacy XNU rule reads the main executable's SDK metadata, not its
+# deployment target. Keep the modern launcher and a separately linked sibling.
+# Both use the same core; runtime probes must still pass on this kernel.
+if(EOM_X18_SUPPORT AND EOM_X18_LEGACY_LAUNCHER AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+  set(_eom_saved_required_link_options "${CMAKE_REQUIRED_LINK_OPTIONS}")
+  list(APPEND CMAKE_REQUIRED_LINK_OPTIONS "-Wl,-platform_version,macos,11.0,12.3")
+  check_c_source_compiles("int main(void){ return 0; }" EOM_X18_LEGACY_LINK_SUPPORTED)
+  set(CMAKE_REQUIRED_LINK_OPTIONS "${_eom_saved_required_link_options}")
+  if(EOM_X18_LEGACY_LINK_SUPPORTED)
+    add_executable(ElfOnMac-legacy src/bin/main.c)
+    target_link_libraries(ElfOnMac-legacy PRIVATE ElfOnMacCore)
+    target_link_options(ElfOnMac-legacy PRIVATE "-Wl,-platform_version,macos,11.0,12.3")
+    if(EOM_ENABLE_HVF)
+      target_compile_definitions(ElfOnMac-legacy PRIVATE EOM_ENABLE_HVF=1)
+      target_include_directories(ElfOnMac-legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+    # fixlibs modifies shared bundled dylibs; serialize the two link steps.
+    add_dependencies(ElfOnMac-legacy ElfOnMac)
+    add_custom_command(TARGET ElfOnMac-legacy POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ElfOnMac-legacy>/lib
+      COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:ElfOnMac-legacy> ElfOnMac-legacy
+      COMMAND codesign --force --sign - --entitlements
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/entitlements.plist"
+        "$<TARGET_FILE:ElfOnMac-legacy>"
+      VERBATIM)
+  else()
+    message(STATUS "ElfOnMac: legacy SDK linker option unavailable; runtime will fall back to rewrite")
+  endif()
+endif()

@@ -525,7 +525,10 @@ static int jit_write_callback(void *context) {
     patch_load_imm64(dst + code->patch_offset_handler, 16, code->patch_handler);
   if (code->patch_offset_x18_enter) {
     if (code->patch_x18_enter) {
-      patch_load_imm64(dst + code->patch_offset_x18_enter, 16, code->patch_x18_enter);
+      /* The label points at STR x0, not the first MOVZ. Preserve the
+       * saved syscall result and patch the four immediate instructions. */
+      patch_load_imm64(dst + code->patch_offset_x18_enter + 4, 16,
+                       code->patch_x18_enter);
     } else {
       /* Integration disabled: neutralise the load-and-branch, keeping the
        * surrounding str/ldr x0 pair (free frame slot) harmless. */
@@ -610,9 +613,11 @@ static void *build_defined_trampoline(void *handler, void *return_addr, void *st
       .patch_handler = (uintptr_t)handler,
       .patch_retaddr = (uintptr_t)return_addr,
       .patch_retaddr_arg = (uintptr_t)return_addr,
-      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top_from_guest,
+      .patch_jit_top_fn = (uintptr_t)(eom_x18_strategy() == EOM_X18_STRATEGY_CUSTOM
+                                           ? eom_jit_stack_top_from_guest : eom_jit_stack_top),
       .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
-      .patch_x18_enter = (uintptr_t)eom_x18_guest_enter,
+      .patch_x18_enter = eom_x18_strategy() == EOM_X18_STRATEGY_CUSTOM
+                              ? (uintptr_t)eom_x18_guest_enter : 0,
       .patch_offset_retaddr_arg =
           trampoline_defined_syscall_patch_retaddr_arg - trampoline_defined_syscall,
       .patch_offset_jit_top_fn =
@@ -649,11 +654,11 @@ static void *build_undefined_trampoline(void *return_addr, void *stack) {
       .patch_handler = (uintptr_t)hook_syscall_dispatch,
       .patch_retaddr = (uintptr_t)return_addr,
       .patch_retaddr_arg = (uintptr_t)return_addr,
-      .patch_jit_top_fn = (uintptr_t)eom_jit_stack_top,
+      .patch_jit_top_fn = (uintptr_t)(eom_x18_strategy() == EOM_X18_STRATEGY_CUSTOM
+                                           ? eom_jit_stack_top_from_guest : eom_jit_stack_top),
       .patch_fallback_fn = (uintptr_t)eom_guest_tp_fallback,
-      /* The trampoline-exit call is disabled: it deterministically
-       * crashes dynamic guests at ld-linux+0x294a4 (root cause open). */
-      .patch_x18_enter = 0,
+      .patch_x18_enter = eom_x18_strategy() == EOM_X18_STRATEGY_CUSTOM
+                              ? (uintptr_t)eom_x18_guest_enter : 0,
       .patch_offset_retaddr_arg =
           trampoline_undefined_syscall_patch_retaddr_arg - trampoline_undefined_syscall,
       .patch_offset_jit_top_fn =
