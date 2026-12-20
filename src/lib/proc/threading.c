@@ -77,6 +77,9 @@ static const char *caller_module(uintptr_t pc, uintptr_t *off) {
 /* A single queue lock also makes cross-address requeue atomic. The condition
  * belongs to the waiter, not to a hash bucket shared by unrelated addresses. */
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Watchpoint armed on demand by the futex watchdog: shared by all threads. */
+int g_hw_watch_global_on;
+uintptr_t g_hw_watch_global_at;
 static waiter_t *waiters;
 static unsigned next_waiter_seq;
 /* A guest signal handler runs on the interrupted host thread and may call
@@ -394,6 +397,24 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
               }
               fprintf(stderr, "\n");
             }
+#if defined(__aarch64__) || defined(__arm64__)
+            /* On-demand hardware watchpoint: the next writer of this lock
+             * word (any thread) is caught with pc/module by the SIGTRAP
+             * handler. This is how the origin of a corrupted lock is found. */
+            if (getenv("EOM_HW_WATCH_WD")) {
+              typedef int (*hw_watch_all_fn)(uintptr_t);
+              hw_watch_all_fn hwa =
+                  (hw_watch_all_fn)dlsym(RTLD_DEFAULT, "eom_hw_watch_all");
+              extern int g_hw_watch_global_on;
+              extern uintptr_t g_hw_watch_global_at;
+              if (hwa && !g_hw_watch_global_on && val == 0x80000000u &&
+                  hwa((uintptr_t)uaddr) == 0) {
+                g_hw_watch_global_at = (uintptr_t)uaddr;
+                g_hw_watch_global_on = 1;
+                fprintf(stderr, "[FUTEX-WD]   hw watchpoint armed at %p\n", (void *)uaddr);
+              }
+            }
+#endif
             wd_reported = 1;
           }
         } else {

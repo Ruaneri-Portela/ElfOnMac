@@ -1490,6 +1490,19 @@ long hook_set_tid_address(void *tidptr) {
         fprintf(stderr, "[HW-WATCH] arm failed %#llx rc=%d\n", (unsigned long long)addr, wrc);
       }
     }
+    /* Absolute address: armed on every thread at its start, so a writer in a
+     * worker thread (decoder, sink) is caught too. Use with EOM_FIXED_LAYOUT
+     * so the address is stable across runs. */
+    const char *wa = getenv("EOM_HW_WATCH_ADDR");
+    if (wa && !g_hw_watch_on) {
+      uintptr_t addr = (uintptr_t)strtoull(wa, NULL, 0);
+      if (addr && eom_hw_watch(addr) == 0) {
+        g_hw_watch_on = 1;
+        g_hw_watch_at = addr;
+        fprintf(stderr, "[HW-WATCH] armed %#llx thread=%d\n", (unsigned long long)addr,
+                getpid());
+      }
+    }
   }
   g_clear_child_tid = tidptr;
   return hook_gettid();

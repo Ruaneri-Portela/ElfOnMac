@@ -824,16 +824,19 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     {
       extern __thread int g_hw_watch_on;
       extern __thread uintptr_t g_hw_watch_at;
+      extern int g_hw_watch_global_on;
+      extern uintptr_t g_hw_watch_global_at;
       static int ss_pending, hits;
       static uintptr_t last_pc;
       static int suppressed;
-      if (sig == SIGTRAP && g_hw_watch_on) {
+      uintptr_t hw_at = g_hw_watch_on ? g_hw_watch_at : g_hw_watch_global_at;
+      if (sig == SIGTRAP && (g_hw_watch_on || g_hw_watch_global_on)) {
         if (ss_pending) {
           /* The watched store executed with the watchpoint disarmed:
            * re-arm it and drop single step. */
           ss_pending = 0;
           eom_hw_singlestep(0);
-          eom_hw_watch(g_hw_watch_at);
+          eom_hw_watch(hw_at);
           return;
         }
 #if defined(__aarch64__) || defined(__arm64__)
@@ -851,6 +854,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                     wmod ? wmod : "?", (unsigned long long)woff);
           eom_hw_watch_clear();
           g_hw_watch_on = 0;
+          g_hw_watch_global_on = 0;
           return;
         }
         last_pc = wpc;
@@ -858,7 +862,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx val=%#llx\n",
                 hits++, (unsigned long long)wpc, wmod ? wmod : "?",
                 (unsigned long long)woff,
-                (unsigned long long)*(volatile uint64_t *)g_hw_watch_at);
+                (unsigned long long)*(volatile uint64_t *)hw_at);
         ss_pending = 1;
         eom_hw_watch_clear();   /* arm the single step without the watchpoint */
         eom_hw_singlestep(1);
