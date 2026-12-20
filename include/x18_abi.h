@@ -26,6 +26,16 @@ int eom_x18_configure(const char *choice);
 int eom_x18_strategy(void);
 const char *eom_x18_strategy_name(int strategy);
 
+/* Layer predicates: the strategies are mutually exclusive implementations.
+ *
+ * native_abi(): macOS owns x18 for this process (custom or legacy Apple ABI).
+ *               ElfOnMac must not also rewrite/shadow x18 instructions.
+ * rewrite_active(): the ElfOnMac instruction-rewrite implementation is the
+ *               effective strategy (static image rewrite plus JIT shadows).
+ */
+int eom_x18_native_abi(void);
+int eom_x18_rewrite_active(void);
+
 /* Guest/host transitions for the custom x18 ABI.
  *
  * enter(): about to execute guest code; enables the custom ABI on this

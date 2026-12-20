@@ -91,6 +91,15 @@ const char *eom_x18_strategy_name(int strategy) {
   }
 }
 
+int eom_x18_native_abi(void) {
+  int s = eom_x18_strategy();
+  return s == EOM_X18_STRATEGY_CUSTOM || s == EOM_X18_STRATEGY_LEGACY;
+}
+
+int eom_x18_rewrite_active(void) {
+  return eom_x18_strategy() == EOM_X18_STRATEGY_REWRITE;
+}
+
 int eom_x18_configure(const char *choice) {
   /* The default may be resolved early (environment); an explicit choice from
    * the CLI still overrides it before the guest starts. */
@@ -102,6 +111,8 @@ int eom_x18_configure(const char *choice) {
     choice = "custom";
   if (!choice && getenv("EOM_X18_CUSTOM"))
     choice = "custom";
+  if (!choice && getenv("EOM_X18_REWRITE") && !strcmp(getenv("EOM_X18_REWRITE"), "1"))
+    choice = "rewrite";
   if (!choice)
     choice = "auto";
   int requested = parse_mode(choice);
@@ -172,6 +183,8 @@ const char *eom_x18_strategy_name(int strategy) {
   (void)strategy;
   return "off";
 }
+int eom_x18_native_abi(void) { return 0; }
+int eom_x18_rewrite_active(void) { return 0; }
 void eom_x18_guest_enter(void) {}
 void eom_x18_guest_leave(void) {}
 unsigned eom_x18_suspend(void) { return 0; }

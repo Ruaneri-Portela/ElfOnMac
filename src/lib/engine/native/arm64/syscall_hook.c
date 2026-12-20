@@ -2236,7 +2236,14 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
     for (unsigned bits = fields; bits; bits &= bits - 1)
       if (((instr >> __builtin_ctz(bits)) & 31) == 18)
         shadow = fields;
-    if (shadow && getenv("EOM_X18_SHADOW") && !strcmp(getenv("EOM_X18_SHADOW"), "0"))
+    /* Shadow trampolines belong to the rewrite implementation: with a
+     * native macOS x18 ABI the OS owns x18 and these instructions must run
+     * unmodified. EOM_X18_SHADOW=0 is the sub-switch inside rewrite.
+     * TPIDR_EL0 emulation (tp_op) is not x18-specific: the host owns the
+     * real TP in every strategy, so those trampolines always stay. */
+    int rewrite = eom_x18_rewrite_active();
+    if (!rewrite || (shadow && getenv("EOM_X18_SHADOW") &&
+                     !strcmp(getenv("EOM_X18_SHADOW"), "0")))
       shadow = 0;
     if (!tp_op && !shadow && (instr & 0xFFE0001F) != 0xD4000001)
       continue; // não SVC

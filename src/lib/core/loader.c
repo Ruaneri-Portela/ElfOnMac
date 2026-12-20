@@ -1929,10 +1929,10 @@ static void *eom_watchdog_thread(void *arg) {
   return NULL;
 }
 
-/* Legacy register substitution is opt-in; the JIT uses per-thread shadows. */
+/* The rewrite implementation is selected by the strategy (--x18=rewrite or
+ * EOM_X18_MODE/EOM_X18_REWRITE); it never runs under a native macOS ABI. */
 static int x18_rewrite_enabled(void) {
-  const char *v = getenv("EOM_X18_REWRITE");
-  return (v && !strcmp(v, "1")) || eom_x18_strategy() == EOM_X18_STRATEGY_REWRITE;
+  return eom_x18_rewrite_active();
 }
 
 /* The kernel reports a process's command line from the original argument

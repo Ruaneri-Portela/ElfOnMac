@@ -223,8 +223,8 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_NO_THREADS=1` | Faz a criação de thread falhar com EAGAIN |
 | `EOM_IGNORE_SIGCHLD=1` | Instala SIG_IGN para SIGCHLD |
 | **JIT / x18** | |
-| `EOM_X18_REWRITE=1` | Habilita o rewriter legado de x18 |
-| `EOM_X18_SHADOW=0` | Desativa os trampolins de shadow de x18 |
+| `EOM_X18_REWRITE=1` | Seleciona a estratégia de reescrita (igual a `--x18=rewrite`) |
+| `EOM_X18_SHADOW=0` | Desativa os trampolins de shadow de x18 dentro da estratégia de reescrita |
 | `EOM_X18_MODE=MODE` | Estratégia x18: `auto` (custom, legado, reescrita), `custom`, `legado`, `reescrita`, `off`; igual a `--x18` (veja [ARM64 x18](arm64-x18.pt-BR.md)) |
 | `EOM_X18_REWRITE_LIBS=1` | Aplica o rewriter às bibliotecas |
 | `EOM_X18_REWRITE_DEBUG=1` | Rastros do rewriter |

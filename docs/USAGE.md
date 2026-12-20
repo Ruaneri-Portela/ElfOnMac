@@ -222,8 +222,8 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_NO_THREADS=1` | Make guest thread creation fail with EAGAIN |
 | `EOM_IGNORE_SIGCHLD=1` | Install SIG_IGN for SIGCHLD |
 | **JIT / x18** | |
-| `EOM_X18_REWRITE=1` | Enable the legacy x18 register rewriter |
-| `EOM_X18_SHADOW=0` | Disable x18 shadow trampolines |
+| `EOM_X18_REWRITE=1` | Select the rewrite strategy (same as `--x18=rewrite`) |
+| `EOM_X18_SHADOW=0` | Disable x18 shadow trampolines inside the rewrite strategy |
 | `EOM_X18_MODE=MODE` | x18 strategy: `auto` (custom, legacy, rewrite), `custom`, `legacy`, `rewrite`, `off`; same as `--x18` (see [ARM64 x18](arm64-x18.md)) |
 | `EOM_X18_REWRITE_LIBS=1` | Apply the rewriter to libraries |
 | `EOM_X18_REWRITE_DEBUG=1` | Rewriter traces |
