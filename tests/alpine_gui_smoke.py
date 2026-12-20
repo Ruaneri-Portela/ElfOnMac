@@ -152,6 +152,8 @@ def main():
     parser.add_argument("--xwininfo", default="/opt/X11/bin/xwininfo")
     parser.add_argument("--app", action="append", help="Desktop entry ID; repeat to select multiple")
     parser.add_argument("--seconds", type=int, default=20)
+    parser.add_argument("--retries", type=int, default=0,
+                        help="retry a failing case this many times (flaky apps)")
     parser.add_argument("--pulseaudio", action="store_true")
     options = parser.parse_args()
     if options.seconds < 4:
@@ -180,11 +182,19 @@ def main():
         parser.error(f"unknown desktop entries: {', '.join(sorted(unknown))}")
     results = []
     for desktop in selected:
-        try:
-            results.append(run_app(options, base, desktop, entries[desktop], env))
-        except FileNotFoundError as err:
-            print(f"FAIL {desktop}: missing {err}", flush=True)
-            results.append(False)
+        ok = False
+        for attempt in range(options.retries + 1):
+            try:
+                ok = run_app(options, base, desktop, entries[desktop], env)
+            except FileNotFoundError as err:
+                print(f"FAIL {desktop}: missing {err}", flush=True)
+                ok = False
+                break
+            if ok:
+                break
+            if attempt < options.retries:
+                print(f"RETRY {desktop} ({attempt + 1}/{options.retries})", flush=True)
+        results.append(ok)
     print(f"{sum(results)}/{len(results)} desktop cases passed")
     return 0 if results and all(results) else 1
 
