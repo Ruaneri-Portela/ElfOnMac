@@ -1349,7 +1349,9 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
       jit_region_size = near_pool[idx].size;
       jit_region_used = near_pool[idx].used;
       jit_region_plain = plain;
-      trampoline = build_undefined_trampoline(return_addr, stack);
+      trampoline = (tp_op || shadow)
+                       ? shadow_trampoline(instr, (uintptr_t)return_addr, shadow)
+                       : build_undefined_trampoline(return_addr, stack);
     }
     if (!trampoline) {
       fprintf(stderr,
