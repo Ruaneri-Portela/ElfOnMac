@@ -1835,6 +1835,34 @@ static uintptr_t g_guard_page;
 static volatile int g_guard_active;
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (getenv("EOM_FRAME_CHECK")) {
+    /* Diagnostic: the trampoline epilogue restores SP from [frame+0x1e0]
+     * and reads the saved x28/x16 below it. A marker outside mapped RW
+     * memory means the frame was corrupted before this svc. */
+    uint64_t *chk = cur_save_frame();
+    if (chk) {
+      uintptr_t marker = chk[0x1e0 / 8], aligned = chk[0x218 / 8];
+      mach_vm_address_t q = marker;
+      mach_vm_size_t span = 0;
+      vm_region_basic_info_data_64_t hinfo;
+      mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t obj = MACH_PORT_NULL;
+      kern_return_t kr = mach_vm_region(mach_task_self(), &q, &span, VM_REGION_BASIC_INFO_64,
+                                       (vm_region_info_t)&hinfo, &cnt, &obj);
+      if (obj != MACH_PORT_NULL)
+        mach_port_deallocate(mach_task_self(), obj);
+      int mapped = kr == KERN_SUCCESS && q <= marker && marker < q + span;
+      unsigned prot = mapped ? (unsigned)hinfo.protection : 0u;
+      if (!mapped || !(prot & VM_PROT_WRITE) || (marker & ~(uintptr_t)0xf) != aligned) {
+        fprintf(stderr,
+                "[FRAME] pid=%d th=%p futex=%p op=%#x marker=%#lx aligned=%#lx mapped=%d "
+                "[%#llx,%#llx) prot=%#x\n",
+                (int)getpid(), (void *)pthread_self(), uaddr, (unsigned)op, (unsigned long)marker,
+                (unsigned long)aligned, mapped, (unsigned long long)q,
+                (unsigned long long)(q + span), prot);
+      }
+    }
+  }
   /* The futex watchdog reports the guest call site: hand it the saved x30
    * and guest SP of this svc frame. */
   if (getenv("EOM_FUTEX_WATCHDOG") || getenv("EOM_FUTEX_DEBUG")) {
@@ -4887,6 +4915,19 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
      * pipe (ex.: stdin do git-upload-pack) sobrevivem no filho e o
      * protocolo do git faz deadlock esperando EOF. O fd de sessao e
      * preservado de proposito. */
+    int mojo_fd = -1;
+    if (getenv("EOM_DEBUG_EXEC")) {
+      for (size_t a = 0; a < scratch->plan.argc; a++) {
+        const char *arg = scratch->plan.argv[a];
+        if (arg && strstr(arg, "mojo-platform-channel-handle")) {
+          const char *eq = strchr(arg, '=');
+          mojo_fd = eq ? atoi(eq + 1) : -1;
+          int ffl = mojo_fd >= 0 ? fcntl(mojo_fd, F_GETFD) : -1;
+          fprintf(stderr, "[EXECDBG] mojo arg=%s fd=%d getfd=%d cloexec=%d\n", arg, mojo_fd,
+                  ffl, ffl >= 0 && (ffl & FD_CLOEXEC) ? 1 : 0);
+        }
+      }
+    }
     {
       int maxfd = getdtablesize();
       int sess = eom_session_fd();
@@ -4898,10 +4939,15 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
         int ffl = fcntl(fdi, F_GETFD);
         if (ffl >= 0 && (ffl & FD_CLOEXEC)) {
           if (getenv("EOM_DEBUG_EXEC"))
-            fprintf(stderr, "[EXECDBG] close cloexec fd=%d\n", fdi);
+            fprintf(stderr, "[EXECDBG] close cloexec fd=%d%s\n", fdi,
+                    fdi == mojo_fd ? " (MOJO!)" : "");
           (void)hook_close_fd(fdi);
         }
       }
+    }
+    if (getenv("EOM_DEBUG_EXEC") && mojo_fd >= 0) {
+      int ffl = fcntl(mojo_fd, F_GETFD);
+      fprintf(stderr, "[EXECDBG] mojo fd=%d after cloexec sweep getfd=%d\n", mojo_fd, ffl);
     }
     char **saved_env = environ;
     environ = (char **)scratch->env;
@@ -11270,6 +11316,9 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
   if (getenv("EOM_DEBUG_MMAP") && r == MAP_FAILED)
     fprintf(stderr, "[MMAP] FAIL addr=%p len=%#zx prot=%x flags=%x fd=%d off=%#llx errno=%d\n",
             addr, len, prot, flags, fd, (unsigned long long)off, errno);
+  if (getenv("EOM_DEBUG_MMAP") && fd < 0 && len >= 0x1000000)
+    fprintf(stderr, "[MMAP] anon addr=%p len=%#zx prot=%x flags=%x -> %p\n", addr, len, prot,
+            flags, r);
   if (getenv("EOM_DEBUG_MMAP") && fd >= 0) {
     char mp[1024] = "?";
     fcntl(fd, F_GETPATH, mp, sizeof(mp));
