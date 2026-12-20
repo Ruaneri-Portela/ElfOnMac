@@ -18,6 +18,7 @@ enum eom_video_operation {
   EOM_VIDEO_REGISTER_SURFACE,
   EOM_VIDEO_DOWNLOAD_SURFACE,
   EOM_VIDEO_UNREGISTER_SURFACE,
+  EOM_VIDEO_ALIAS_SURFACE,
 };
 
 enum eom_video_profile {
