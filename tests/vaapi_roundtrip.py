@@ -24,11 +24,27 @@ CODECS = [
 ]
 
 
+def run(cmd, retries, env=None):
+    for attempt in range(retries + 1):
+        try:
+            subprocess.run(cmd, env=env, check=True)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == retries:
+                raise
+            print(f"RETRY {attempt + 1}/{retries}: {' '.join(map(str, cmd[-6:]))}",
+                  flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("launcher", type=Path)
     parser.add_argument("rootfs", type=Path)
     parser.add_argument("shims", type=Path)
+    parser.add_argument("--codec", action="append",
+                        help="only this codec (h264/vp9/av1/jpeg); repeatable")
+    parser.add_argument("--retries", type=int, default=0,
+                        help="retry a failed step (guest threading is racy)")
     args = parser.parse_args()
     launcher, rootfs, shims = (p.resolve() for p in (args.launcher, args.rootfs, args.shims))
     width, height = 320, 240
@@ -41,6 +57,8 @@ def main():
         host_ffmpeg = shutil.which("ffmpeg")
         source = f"testsrc2=size={width}x{height}:rate=25"
         for name, host_encoder, vaapi_encoder, container, frames, compare, vaapi_args in CODECS:
+            if args.codec and name not in args.codec:
+                continue
             encoded = f"{guest}/{name}.{container}"
             hardware = f"{guest}/{name}-hardware.nv12"
             software = f"{guest}/{name}-software.nv12"
@@ -48,22 +66,22 @@ def main():
                 if not host_ffmpeg:
                     print(f"VA-API {name}: skipped (host ffmpeg is needed to create the input)")
                     continue
-                subprocess.run([host_ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                                "-f", "lavfi", "-i", source,
-                                "-frames:v", str(frames), "-pix_fmt", "yuv420p",
-                                "-c:v", host_encoder, str(Path(temp) / f"{name}.{container}")],
-                               check=True)
+                run([host_ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                     "-f", "lavfi", "-i", source,
+                     "-frames:v", str(frames), "-pix_fmt", "yuv420p",
+                     "-c:v", host_encoder, str(Path(temp) / f"{name}.{container}")],
+                    args.retries)
             else:
-                subprocess.run([*base, "-init_hw_device", "vaapi=eom:/dev/null",
-                                "-filter_hw_device", "eom", "-f", "lavfi", "-i", source,
-                                "-frames:v", str(frames), "-vf", "format=nv12,hwupload",
-                                "-c:v", vaapi_encoder, *vaapi_args,
-                                "-f", container, encoded],
-                               env=env, check=True)
-            subprocess.run([*base, "-threads", "1", "-hwaccel", "vaapi",
-                            "-hwaccel_device", "/dev/null", "-hwaccel_output_format", "vaapi",
-                            "-i", encoded, "-vf", "hwdownload,format=nv12",
-                            "-f", "rawvideo", hardware], env=env, check=True)
+                run([*base, "-init_hw_device", "vaapi=eom:/dev/null",
+                     "-filter_hw_device", "eom", "-f", "lavfi", "-i", source,
+                     "-frames:v", str(frames), "-vf", "format=nv12,hwupload",
+                     "-c:v", vaapi_encoder, *vaapi_args,
+                     "-f", container, encoded],
+                    args.retries, env=env)
+            run([*base, "-threads", "1", "-hwaccel", "vaapi",
+                 "-hwaccel_device", "/dev/null", "-hwaccel_output_format", "vaapi",
+                 "-i", encoded, "-vf", "hwdownload,format=nv12",
+                 "-f", "rawvideo", hardware], args.retries, env=env)
             hw = (Path(temp) / f"{name}-hardware.nv12").read_bytes()
             expected = width * height * 3 // 2 * frames
             if len(hw) != expected:
@@ -71,9 +89,9 @@ def main():
             if not compare:
                 print(f"VA-API {name}: {frames} frames encoded and decoded")
                 continue
-            subprocess.run([*base, "-threads", "1", "-hwaccel", "none", "-i", encoded,
-                            "-vf", "format=nv12", "-f", "rawvideo", software],
-                           env=env, check=True)
+            run([*base, "-threads", "1", "-hwaccel", "none", "-i", encoded,
+                 "-vf", "format=nv12", "-f", "rawvideo", software],
+                args.retries, env=env)
             sw = (Path(temp) / f"{name}-software.nv12").read_bytes()
             if len(sw) != expected:
                 raise SystemExit(f"{name}: expected {expected} software bytes; got {len(sw)}")
