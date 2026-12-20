@@ -859,10 +859,17 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         }
         last_pc = wpc;
         suppressed = 0;
-        fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx val=%#llx\n",
-                hits++, (unsigned long long)wpc, wmod ? wmod : "?",
-                (unsigned long long)woff,
-                (unsigned long long)*(volatile uint64_t *)hw_at);
+        {
+          uintptr_t loff = 0;
+          uintptr_t glr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+          uintptr_t gsp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+          const char *lmod = glr ? eom_module_name(glr, &loff) : NULL;
+          fprintf(stderr, "[HW-WATCH] %d pc=%#llx at=%s+%#llx val=%#llx lr=%s+%#llx sp=%#llx\n",
+                  hits++, (unsigned long long)wpc, wmod ? wmod : "?",
+                  (unsigned long long)woff,
+                  (unsigned long long)*(volatile uint64_t *)hw_at, lmod ? lmod : "?",
+                  (unsigned long long)loff, (unsigned long long)gsp);
+        }
         ss_pending = 1;
         eom_hw_watch_clear();   /* arm the single step without the watchpoint */
         eom_hw_singlestep(1);

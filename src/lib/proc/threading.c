@@ -311,13 +311,16 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       w.seq = ++next_waiter_seq;
       w.tid_hint = (uintptr_t)pthread_self();
       current_waiter = &w;
-      if (getenv("EOM_FUTEX_DEBUG"))
+      if (getenv("EOM_FUTEX_DEBUG")) {
+        char tname[32] = {0};
+        pthread_getname_np(pthread_self(), tname, sizeof(tname));
         fprintf(stderr,
-                "[FW] wait tid=%d seq=%u addr=%p val=%u mem32=%u mem64=%#llx stk=%p\n",
-                futex_tid,
+                "[FW] wait tid=%d mtid=%u name=%s seq=%u addr=%p val=%u mem32=%u mem64=%#llx stk=%p\n",
+                futex_tid, (unsigned)pthread_mach_thread_np(pthread_self()), tname,
                 w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
                 (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL),
                 (void *)pthread_get_stackaddr_np(pthread_self()));
+      }
       int rechecked = 0;
       /* Optional watchdog: report a wait that stays queued, with the guest
        * call site, so a lock cycle can be identified. */
@@ -412,11 +415,16 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
                   (hw_watch_all_fn)dlsym(RTLD_DEFAULT, "eom_hw_watch_all");
               extern int g_hw_watch_global_on;
               extern uintptr_t g_hw_watch_global_at;
-              if (hwa && !g_hw_watch_global_on && val == 0x80000000u &&
+              /* Optional floor on the lock word: target a heavily contended
+               * lock instead of the first stuck waiter. */
+              const char *mn = getenv("EOM_HW_WATCH_WD_MIN");
+              unsigned minv = mn ? (unsigned)strtoul(mn, NULL, 0) : 0;
+              if (hwa && !g_hw_watch_global_on && val >= minv &&
                   hwa((uintptr_t)uaddr) == 0) {
                 g_hw_watch_global_at = (uintptr_t)uaddr;
                 g_hw_watch_global_on = 1;
-                fprintf(stderr, "[FUTEX-WD]   hw watchpoint armed at %p\n", (void *)uaddr);
+                fprintf(stderr, "[FUTEX-WD]   hw watchpoint armed at %p (val=%u)\n",
+                        (void *)uaddr, val);
               }
             }
 #endif
