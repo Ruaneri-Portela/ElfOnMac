@@ -244,7 +244,7 @@ static int64_t guest_ppoll(struct guest *g, uint64_t a, uint64_t count,
 static int64_t guest_clock(struct hvf_memory *m, uint64_t nr, uint64_t id,
                             uint64_t address)
 {
-    if (id > 4) return -22;
+    if (id > 7) return -22;
     void *out = address ? hvf_span(m, address, 16, HVF_PAGE_W) : NULL;
     if (!out && (address || nr == 113)) return -14;
     struct timespec ts = {0};
@@ -400,11 +400,12 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         if (fd < 0) return -9;
         p = hvf_span(m, a1, 128, HVF_PAGE_W);
         return p ? hook_fstat(fd, p) : -14;
-    case 101: case 115: {
-        /* nanosleep / clock_nanosleep: copy the Linux timespec wire data. */
-        uint64_t req = nr == 101 ? a0 : a2;
-        uint64_t rem = nr == 101 ? a1 : a3;
-        int absolute = nr == 115 && (a1 & 1);
+    case 115: {
+        /* clock_nanosleep: copy the Linux timespec wire data. */
+        uint64_t req = a2;
+        uint64_t rem = a3;
+        if (a0 > 7 || a1 > 1) return -22;
+        int absolute = a1 & 1;
         p = hvf_span(m, req, 16, HVF_PAGE_R);
         if (!p) return -14;
         int64_t wire[2];
@@ -415,8 +416,7 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
             out = hvf_span(m, rem, 16, HVF_PAGE_W);
             if (!out) return -14;
         }
-        r = nr == 101 ? hook_nanosleep(&ts, out ? &rest : NULL) :
-            hook_clock_nanosleep((int)a0, (int)a1, &ts, out ? &rest : NULL);
+        r = hook_clock_nanosleep((int)a0, (int)a1, &ts, out ? &rest : NULL);
         if (r == -4 && out) {
             int64_t left[2] = {rest.tv_sec, rest.tv_nsec};
             memcpy(out, left, 16);
