@@ -156,6 +156,11 @@ static uintptr_t g_arena_floor;
 void arch_set_arena_range(uint64_t base, uint64_t size) {
   g_arena_base = base;
   g_arena_size = size;
+  {
+    int eom_jit_owns_range(uintptr_t, uintptr_t);
+    extern int (*eom_jit_range_check)(uintptr_t, uintptr_t);
+    eom_jit_range_check = eom_jit_owns_range;
+  }
 }
 /* Everything below @floor belongs to the guest image: carve only above it. */
 void arch_set_arena_floor(uintptr_t floor) {
@@ -1599,6 +1604,45 @@ typedef struct {
 static guest_tp_slot guest_tp_slots[1025];
 /* Base address of the TP shadow table (diagnostics). */
 uintptr_t eom_tp_slots_base(void) { return (uintptr_t)guest_tp_slots; }
+/* True when [lo,hi) overlaps any JIT pool. Diagnostics only. */
+int eom_jit_owns_range(uintptr_t lo, uintptr_t hi) {
+  if (jit_region && lo < (uintptr_t)jit_region + jit_region_size &&
+      hi > (uintptr_t)jit_region)
+    return 1;
+  if (jit_region_external && lo < (uintptr_t)jit_region_external + jit_region_external_size &&
+      hi > (uintptr_t)jit_region_external)
+    return 1;
+  for (int i = 0; i <= near_pool_n; i++) {
+    uintptr_t a = (uintptr_t)near_pool[i].region;
+    if (lo < a + near_pool[i].size && hi > a)
+      return 1;
+  }
+  return 0;
+}
+/* Installed into virtual_memory.c so guest mappings that would replace JIT
+ * pages are reported. */
+int (*eom_jit_range_check)(uintptr_t, uintptr_t);
+/* Dump the JIT pool layout and where @addr falls. Diagnostics only. */
+void eom_jit_pool_dump(uintptr_t addr) {
+  extern const char *eom_module_name(uintptr_t, uintptr_t *);
+  uintptr_t off = 0;
+  const char *mod = eom_module_name(addr, &off);
+  fprintf(stderr, "[SCAN] jit cur=%p+%zu ext=%p+%zu near_n=%d\n", jit_region,
+          jit_region_size, jit_region_external, jit_region_external_size,
+          near_pool_n);
+  fprintf(stderr, "[SCAN] addr=%#lx in module %s+%#lx\n", (unsigned long)addr,
+          mod ? mod : "?", (unsigned long)off);
+  for (int i = 0; i <= near_pool_n; i++) {
+    uintptr_t lo = (uintptr_t)near_pool[i].region;
+    uintptr_t hi = lo + near_pool[i].size;
+    uintptr_t moff = 0;
+    const char *mn = eom_module_name(lo, &moff);
+    fprintf(stderr,
+            "[SCAN] near[%d]=%#lx-%#lx used=%zu contains=%d start_mod=%s+%#lx\n",
+            i, (unsigned long)lo, (unsigned long)hi, near_pool[i].used,
+            addr >= lo && addr < hi, mn ? mn : "?", (unsigned long)moff);
+  }
+}
 uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
   uintptr_t id;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));

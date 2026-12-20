@@ -251,6 +251,18 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     uint64_t sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
     uint64_t far = (uint64_t)uc->uc_mcontext->__es.__far;
     int64_t b = guest_bias();
+    /* EOM_CRASH_SCAN: several threads may fault together; park all but the
+     * first so its dump and scan are not interleaved or cut short by
+     * another handler's _exit. */
+    if (getenv("EOM_CRASH_SCAN")) {
+      static int scan_owner;
+      if (__atomic_exchange_n(&scan_owner, 1, __ATOMIC_RELAXED)) {
+        for (;;) {
+          struct timespec ts = {1, 0};
+          nanosleep(&ts, NULL);
+        }
+      }
+    }
     /* O kernel Linux emula a leitura de alguns registos de sistema a EL0
      * (MIDR_EL1 com HWCAP_CPUID, CTR_EL0, ...); o macOS levanta SIGILL.
      * Emulamos o MRS e avancamos o pc. */
@@ -766,6 +778,19 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                 (unsigned long long)off, (unsigned long long)x2,
                 eom_module_name(x2, &off) ? eom_module_name(x2, &off) : "?",
                 (unsigned long long)off);
+        {
+          uint64_t old = 0;
+          if (crash_read(x10 - 0x10, &old, sizeof(old)) && old) {
+            fprintf(stderr, "[DUMP] old_buckets=%#llx:", (unsigned long long)old);
+            for (int i = 0; i < 16; i++) {
+              uint64_t v = 0;
+              if (!crash_read(old + (uint64_t)i * 8, &v, sizeof(v)))
+                break;
+              fprintf(stderr, " %#llx", (unsigned long long)v);
+            }
+            fprintf(stderr, "\n");
+          }
+        }
         for (int row = 0; row < 2; row++) {
           uint64_t base = row ? x2 : (x10 - 0x40);
           fprintf(stderr, "[DUMP] %#llx:", (unsigned long long)base);
@@ -966,6 +991,58 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               ins[2], ins[3]);
     if (crash_read(pc, &fault_ins, sizeof(fault_ins)))
       fprintf(stderr, "[CRASH] fault ins: %08x\n", fault_ins);
+    /* EOM_CRASH_SCAN: identify who transferred control to the faulting PC.
+     * Scans every registered module for a direct branch whose target is PC
+     * and for an 8-byte pointer equal to PC (GOT/literal slots). */
+    if (getenv("EOM_CRASH_SCAN")) {
+      static int scan_done;
+      if (!__atomic_exchange_n(&scan_done, 1, __ATOMIC_RELAXED)) {
+        fprintf(stderr, "[SCAN] pc=%#llx words:", (unsigned long long)pc);
+        for (int i = 0; i < 32; i++) {
+          uint32_t w = 0;
+          if (!crash_read(pc + (uint64_t)i * 4, &w, sizeof(w))) break;
+          fprintf(stderr, " %08x", w);
+        }
+        fprintf(stderr, "\n");
+        {
+          extern void eom_jit_pool_dump(uintptr_t);
+          eom_jit_pool_dump((uintptr_t)pc);
+        }
+        for (int mi = 0; mi < g_eom_nmodules; mi++)
+          fprintf(stderr, "[SCAN] mod[%d] %#lx-%#lx %s\n", mi,
+                  (unsigned long)g_eom_modules[mi].base,
+                  (unsigned long)(g_eom_modules[mi].base + g_eom_modules[mi].size),
+                  g_eom_modules[mi].name);
+        for (int mi = 0; mi < g_eom_nmodules; mi++) {
+          uintptr_t mb = g_eom_modules[mi].base;
+          size_t ms = g_eom_modules[mi].size;
+          const char *nm = g_eom_modules[mi].name;
+          for (size_t off = 0; off < ms; off += 0x1000) {
+            uint8_t page[0x1000];
+            size_t n = ms - off < sizeof(page) ? ms - off : sizeof(page);
+            if (!crash_read(mb + off, page, n)) continue;
+            for (size_t j = 0; j + 8 <= n; j += 8) {
+              uint64_t v;
+              memcpy(&v, page + j, 8);
+              if (v == pc)
+                fprintf(stderr, "[SCAN] ptr->pc at %s+%#lx\n", nm,
+                        (unsigned long)(off + j));
+            }
+            for (size_t j = 0; j + 4 <= n; j += 4) {
+              uint32_t w;
+              memcpy(&w, page + j, 4);
+              if ((w & 0xfc000000u) != 0x14000000u) continue;
+              int64_t imm = (int64_t)((w & 0x03ffffffu) << 2);
+              if (w & 0x02000000u) imm -= 0x08000000;
+              if ((uint64_t)(mb + off + j) + (uint64_t)imm == pc)
+                fprintf(stderr, "[SCAN] branch->pc at %s+%#lx\n", nm,
+                        (unsigned long)(off + j));
+            }
+          }
+        }
+        fprintf(stderr, "[SCAN] done\n");
+      }
+    }
     if (fault_ins == 0xf842054bu || fault_ins == 0xfd435977u) {
       uintptr_t slots = eom_tp_slots_base();
       int used = 0;

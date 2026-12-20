@@ -20,6 +20,9 @@ static region regions[MAX_REGIONS];
 static size_t count,used,page,budget=8ULL*1024*1024*1024*1024,single=4ULL*1024*1024*1024*1024;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once=PTHREAD_ONCE_INIT;
+/* Optional JIT-overlap probe, installed by the ARM64 JIT. NULL in test
+ * binaries that link virtual_memory.c alone. */
+int (*eom_jit_range_check)(uintptr_t, uintptr_t);
 static void prepare_fork(void){pthread_mutex_lock(&lock);}
 static void after_fork(void){pthread_mutex_unlock(&lock);}
 static void init_once(void){
@@ -203,6 +206,11 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     munmap(p,n);p=MAP_FAILED;errno=fixed_hint?EPERM:EEXIST;goto done;
   }
   lo=(uintptr_t)p;hi=lo+n;
+  {
+    if (eom_jit_range_check && eom_jit_range_check(lo, hi))
+      fprintf(stderr, "[VM] CLASH guest map %#lx-%#lx prot=%d flags=%#x\n",
+              (unsigned long)lo, (unsigned long)hi, prot, flags);
+  }
   if(fixed)erase(lo,hi);
   insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),!!(flags&MAP_SHARED)});
   used+=n;coalesce();

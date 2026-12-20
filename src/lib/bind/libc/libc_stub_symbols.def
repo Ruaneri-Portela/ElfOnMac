@@ -546,3 +546,18 @@ X(nextafterf)
 
 /* thread cancellation surface. */
 X(pthread_cancel) X(pthread_testcancel) X(pthread_setcancelstate) X(pthread_setcanceltype)
+
+/* catalog, stdio, hash and misc glibc entry points. */
+X(catopen) X(catgets) X(catclose)
+X(scandir64) X(strtoll_l) X(__res_init) X(pthread_getname_np)
+X(pthread_attr_setguardsize) X(__wctomb_chk) X(__vdprintf_chk)
+X(obstack_vprintf) X(obstack_printf)
+X(hcreate_r) X(hsearch_r) X(hdestroy_r)
+X(backtrace_symbols) X(ldiv) X(lldiv)
+X(random_r) X(srandom_r) X(initstate_r) X(setstate_r)
+X(pthread_setconcurrency) X(ether_ntoa_r)
+X(strtoull_l) X(strtoul_l) X(pthread_kill) X(pthread_mutex_timedlock)
+X(pthread_rwlockattr_setpshared)
+X(inet_addr) X(pthread_tryjoin_np) X(pthread_getconcurrency) X(backtrace)
+X(ftw64) X(pwritev64) X(setbuffer) X(getprotobynumber_r)
+X(gnu_dev_major) X(gnu_dev_minor) X(gnu_dev_makedev) X(__res_context_search)

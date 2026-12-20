@@ -1053,12 +1053,16 @@ static int prepare_client_arrays(int indexed, GLint first, GLsizei count, GLenum
   if (!ptr_fn || !bind_fn || !data_fn || !gen_fn)
     return 0;
   unsigned max_index = 0;
-  if (indexed)
+  if (indexed) {
+    /* An index-buffer offset is not a pointer: leave the draw untouched. */
+    if (!indices || (uintptr_t)indices < 0x10000)
+      return 0;
     for (GLsizei k = 0; k < count; k++) {
       unsigned idx = eom_read_index(index_type, indices, k);
       if (idx > max_index)
         max_index = idx;
     }
+  }
   int converted = 0;
   for (int a = 0; a < 16; a++) {
     eom_client_attr_t *attr = &g_client_attr[a];
@@ -1069,6 +1073,11 @@ static int prepare_client_arrays(int indexed, GLint first, GLsizei count, GLenum
     /* The array base is index 0, so the whole prefix is valid guest memory. */
     size_t span = indexed ? (size_t)max_index * stride + elem
                           : (size_t)(first + count - 1) * stride + elem;
+    extern int eom_vm_can_read(void *, size_t);
+    if (!attr->ptr || !eom_vm_can_read((void *)attr->ptr, span)) {
+      attr->active = 0;
+      continue;
+    }
     if (!attr->vbo) {
       gen_fn(1, &attr->vbo);
       if (!attr->vbo)
@@ -1142,14 +1151,18 @@ static int64_t gl_generic_call(uint64_t *blk) {
   if (!strcmp(name, "glVertexAttribPointer")) {
     unsigned idx = (unsigned)blk[0];
     if (idx < 16) {
-      if (!g_array_buffer_binding) {
+      const void *ptr = (const void *)(uintptr_t)blk[5];
+      /* Small values are offsets into a bound VBO, not client memory. The
+       * binding tracking can miss calls made through other shim entries, so
+       * also require a plausible user-space pointer. */
+      if (!g_array_buffer_binding && ptr && (uintptr_t)ptr >= 0x10000) {
         eom_client_attr_t *attr = &g_client_attr[idx];
         attr->active = 1;
         attr->size = (GLint)blk[1];
         attr->type = (GLenum)blk[2];
         attr->normalized = (GLboolean)blk[3];
         attr->stride = (GLsizei)blk[4];
-        attr->ptr = (const void *)(uintptr_t)blk[5];
+        attr->ptr = ptr;
         return 0; /* deferred: a client pointer is invalid without a buffer */
       }
       g_client_attr[idx].active = 0;
