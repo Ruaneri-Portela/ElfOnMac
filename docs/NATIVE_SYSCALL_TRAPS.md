@@ -2,11 +2,19 @@
 
 ## Implemented behavior
 
-- AMD64: the default remains `SYSCALL (0f 05) -> INT3 + NOP (cc 90)`.
-  A registered breakpoint is redirected to its existing JIT trampoline.
+- AMD64: direct JIT jumps are preferred. A decoded `mov eax, imm32; syscall`
+  sequence uses an `E9 rel32` at the MOV, with the original MOV replayed in the
+  trampoline prefix. An alternate entry directly at the syscall still uses
+  `INT3 + NOP`. Otherwise a complete register CMP/TEST or NOP after the syscall
+  may be moved into the trampoline to make room for the five-byte jump.
+  Known incoming branches, overlapping fixups, range boundaries and an
+  out-of-range trampoline force a trap-only fallback. Indirect entries into
+  a displaced tail cannot be ruled out for arbitrary ELF code.
+- Set `ELFONMAC_DIRECT_PATCH=0` or `ELFONMAC_SYSCALL_TRAP=int3` to force
+  the original syscall trap path for comparison and compatibility.
 - Experimental AMD64: `ELFONMAC_SYSCALL_TRAP=ud2` selects
   `SYSCALL -> UD2 (0f 0b)` and routes synchronous SIGILL events at registered
-  sites. It takes precedence over the optional five-byte direct patch.
+  sites. It takes precedence over the direct fast path.
   The runtime reserves SIGILL as well as SIGTRAP in this mode; unrelated
   SIGILL events are handed to the previously installed host handler.
 - Native ARM64: retain the direct-branch trampoline and x18/TLS rewriting.
