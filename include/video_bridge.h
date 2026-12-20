@@ -14,6 +14,10 @@ enum eom_video_operation {
   EOM_VIDEO_DECODE,
   EOM_VIDEO_CLOSE,
   EOM_VIDEO_PROBE,
+  /* Optional ABI-3 extensions: output is the guest NV12 allocation/key. */
+  EOM_VIDEO_REGISTER_SURFACE,
+  EOM_VIDEO_DOWNLOAD_SURFACE,
+  EOM_VIDEO_UNREGISTER_SURFACE,
 };
 
 enum eom_video_profile {
