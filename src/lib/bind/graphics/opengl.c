@@ -65,6 +65,10 @@ static int hw_state; /* 0 untried, 1 ready, -1 unavailable */
 /* EGL apps (mpv/libplacebo) need a core-profile context. */
 static int g_core_mode;
 static GLuint hw_fbo, hw_color, hw_depth;
+/* Core profile requires a bound VAO for vertex-attribute calls. Apps like
+ * SDL never create one, so the bridge binds a default VAO and maps the
+ * app's "bind VAO 0" onto it. */
+static GLuint core_vao;
 /* Last client-array/projection state, for the one-shot geometry dump. */
 static GLint g_vp_size, g_tc_size; static GLenum g_vp_type, g_tc_type;
 static GLsizei g_vp_stride, g_tc_stride, g_c_stride; static const void *g_vp_ptr, *g_tc_ptr, *g_c_ptr; static GLint g_c_size; static GLenum g_c_type;
@@ -340,7 +344,20 @@ static int64_t hw_present(void) {
               hw_state, (void *)xdisplay, (unsigned long)xwindow);
     return 0;
   }
-  size_t pixels = (size_t)hw_w * hw_h;
+  /* The X11 window can shrink after the FBO was sized (ffplay/SDL makes the
+   * context at 640x480, then resizes the video window). Read back only the
+   * region that still fits, or the present is rejected and the window keeps
+   * its background. The app renders from the lower-left origin, so the
+   * overlapping region is (0,0)-(w,h) in GL coordinates. */
+  int pw = hw_w, ph = hw_h;
+  uint32_t win_w = 0, win_h = 0;
+  if (xwindow && eom_x11_window_bounds((uint64_t)xwindow, &win_w, &win_h)) {
+    if ((int)win_w > 0 && (int)win_w < pw)
+      pw = (int)win_w;
+    if ((int)win_h > 0 && (int)win_h < ph)
+      ph = (int)win_h;
+  }
+  size_t pixels = (size_t)pw * ph;
   unsigned char *rgba = malloc(pixels * 4);
   unsigned char *top_down = malloc(pixels * 4);
   if (!rgba || !top_down) {
@@ -359,8 +376,8 @@ static int64_t hw_present(void) {
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, hw_fbo);
   }
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glReadPixels(0, 0, hw_w, hw_h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-  const unsigned char *center = rgba + ((size_t)(hw_h / 2) * hw_w + hw_w / 2) * 4;
+  glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+  const unsigned char *center = rgba + ((size_t)(ph / 2) * pw + pw / 2) * 4;
   int lit = hw_lighting;
   int color_ok = 1;
   if (lit)
@@ -371,12 +388,12 @@ static int64_t hw_present(void) {
       if (delta < -3 || delta > 3)
         color_ok = 0;
     }
-  for (int y = 0; y < hw_h; y++)
-    memcpy(top_down + (size_t)y * hw_w * 4, rgba + (size_t)(hw_h - 1 - y) * hw_w * 4,
-           (size_t)hw_w * 4);
-  hw_dump_frame(top_down, hw_w, hw_h);
+  for (int y = 0; y < ph; y++)
+    memcpy(top_down + (size_t)y * pw * 4, rgba + (size_t)(ph - 1 - y) * pw * 4,
+           (size_t)pw * 4);
+  hw_dump_frame(top_down, pw, ph);
   int present_ok =
-      eom_x11_present_rgba((uint64_t)xwindow, top_down, (uint32_t)hw_w, (uint32_t)hw_h);
+      eom_x11_present_rgba((uint64_t)xwindow, top_down, (uint32_t)pw, (uint32_t)ph);
   if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GL_CALLS")) {
     size_t nonblack = 0;
     for (size_t q = 0; q < pixels; q++)
@@ -916,6 +933,15 @@ static int core_make_current(int width, int height) {
     return 0;
   CGLSetCurrentContext(core_ctx);
   g_core_mode = 1;
+  if (!core_vao) {
+    void (*gen_va)(GLsizei, GLuint *) =
+        (void (*)(GLsizei, GLuint *))resolve_gl_proc("glGenVertexArrays");
+    void (*bind_va)(GLuint) = (void (*)(GLuint))resolve_gl_proc("glBindVertexArray");
+    if (gen_va && bind_va) {
+      gen_va(1, &core_vao);
+      bind_va(core_vao);
+    }
+  }
   typedef void (*gen_t)(GLsizei, GLuint *);
   typedef void (*bind_t)(GLenum, GLuint);
   typedef void (*tex2d_t)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum,
@@ -972,6 +998,119 @@ static int core_make_current(int width, int height) {
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
+/* ---- client vertex arrays -> VBO ------------------------------------
+ * SDL's GL renderer streams vertices from client memory. A core profile
+ * rejects glVertexAttribPointer without a bound buffer, so record the
+ * client pointer and upload it to a scratch VBO just before the draw. */
+typedef struct {
+  int active;
+  GLint size;
+  GLenum type;
+  GLboolean normalized;
+  GLsizei stride;
+  const void *ptr;
+  GLuint vbo;
+} eom_client_attr_t;
+static eom_client_attr_t g_client_attr[16];
+static GLuint g_array_buffer_binding, g_element_buffer_binding;
+static GLuint g_index_vbo;
+
+static size_t gl_attr_type_size(GLenum type) {
+  switch (type) {
+  case GL_UNSIGNED_BYTE:
+  case GL_BYTE:
+    return 1;
+  case GL_UNSIGNED_SHORT:
+  case GL_SHORT:
+  case GL_HALF_FLOAT:
+    return 2;
+  default:
+    return 4;
+  }
+}
+
+static unsigned eom_read_index(GLenum type, const void *p, GLsizei k) {
+  if (type == GL_UNSIGNED_SHORT)
+    return ((const unsigned short *)p)[k];
+  if (type == GL_UNSIGNED_INT)
+    return ((const unsigned int *)p)[k];
+  return ((const unsigned char *)p)[k];
+}
+
+/* Uploads every recorded client array used by the draw. Returns 1 when at
+ * least one array was converted. */
+static int prepare_client_arrays(int indexed, GLint first, GLsizei count, GLenum index_type,
+                                 const void *indices) {
+  if (count <= 0)
+    return 0;
+  void (*ptr_fn)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) =
+      (void (*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))
+          resolve_gl_proc("glVertexAttribPointer");
+  void (*bind_fn)(GLenum, GLuint) = (void (*)(GLenum, GLuint))resolve_gl_proc("glBindBuffer");
+  void (*data_fn)(GLenum, GLsizeiptr, const void *, GLenum) =
+      (void (*)(GLenum, GLsizeiptr, const void *, GLenum))resolve_gl_proc("glBufferData");
+  void (*gen_fn)(GLsizei, GLuint *) = (void (*)(GLsizei, GLuint *))resolve_gl_proc("glGenBuffers");
+  if (!ptr_fn || !bind_fn || !data_fn || !gen_fn)
+    return 0;
+  unsigned max_index = 0;
+  if (indexed)
+    for (GLsizei k = 0; k < count; k++) {
+      unsigned idx = eom_read_index(index_type, indices, k);
+      if (idx > max_index)
+        max_index = idx;
+    }
+  int converted = 0;
+  for (int a = 0; a < 16; a++) {
+    eom_client_attr_t *attr = &g_client_attr[a];
+    if (!attr->active)
+      continue;
+    size_t elem = gl_attr_type_size(attr->type) * (size_t)attr->size;
+    size_t stride = attr->stride > 0 ? (size_t)attr->stride : elem;
+    /* The array base is index 0, so the whole prefix is valid guest memory. */
+    size_t span = indexed ? (size_t)max_index * stride + elem
+                          : (size_t)(first + count - 1) * stride + elem;
+    if (!attr->vbo) {
+      gen_fn(1, &attr->vbo);
+      if (!attr->vbo)
+        continue;
+    }
+    bind_fn(GL_ARRAY_BUFFER, attr->vbo);
+    data_fn(GL_ARRAY_BUFFER, (GLsizeiptr)span, attr->ptr, GL_STREAM_DRAW);
+    ptr_fn((GLuint)a, attr->size, attr->type, attr->normalized, attr->stride, 0);
+    converted = 1;
+  }
+  return converted;
+}
+
+static void restore_client_buffers(void) {
+  void (*bind_fn)(GLenum, GLuint) = (void (*)(GLenum, GLuint))resolve_gl_proc("glBindBuffer");
+  if (!bind_fn)
+    return;
+  bind_fn(GL_ARRAY_BUFFER, g_array_buffer_binding);
+  bind_fn(GL_ELEMENT_ARRAY_BUFFER, g_element_buffer_binding);
+}
+
+/* Uploads a client index array into the scratch element buffer. Returns 1
+ * when the indices were uploaded (caller passes 0 as the offset). */
+static int upload_client_indices(GLenum type, GLsizei count, const void *indices) {
+  if (g_element_buffer_binding || count <= 0 || !indices)
+    return 0;
+  void (*bind_fn)(GLenum, GLuint) = (void (*)(GLenum, GLuint))resolve_gl_proc("glBindBuffer");
+  void (*data_fn)(GLenum, GLsizeiptr, const void *, GLenum) =
+      (void (*)(GLenum, GLsizeiptr, const void *, GLenum))resolve_gl_proc("glBufferData");
+  void (*gen_fn)(GLsizei, GLuint *) = (void (*)(GLsizei, GLuint *))resolve_gl_proc("glGenBuffers");
+  if (!bind_fn || !data_fn || !gen_fn)
+    return 0;
+  size_t isz = type == GL_UNSIGNED_SHORT ? 2 : type == GL_UNSIGNED_INT ? 4 : 1;
+  if (!g_index_vbo)
+    gen_fn(1, &g_index_vbo);
+  if (!g_index_vbo)
+    return 0;
+  bind_fn(GL_ELEMENT_ARRAY_BUFFER, g_index_vbo);
+  data_fn(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)count * isz), indices, GL_STREAM_DRAW);
+  return 1;
+}
+
 static int64_t gl_generic_call(uint64_t *blk) {
   const char *name = (const char *)(uintptr_t)blk[17];
   if (!name || !*name)
@@ -988,6 +1127,46 @@ static int64_t gl_generic_call(uint64_t *blk) {
         ((int)bw != core_w || (int)bh != core_h))
       core_make_current((int)bw, (int)bh);
     blk[1] = hw_fbo;
+  }
+  /* Same idea for VAOs: the app's 0 means "no VAO", which is invalid in a
+   * core profile, so keep the bridge's default VAO bound instead. */
+  if (core_vao && blk[1] == 0 && !strcmp(name, "glBindVertexArray"))
+    blk[1] = core_vao;
+  /* Track buffer bindings and emulate client-side vertex arrays. */
+  if (!strcmp(name, "glBindBuffer")) {
+    if (blk[1] == 0x8892)
+      g_array_buffer_binding = (GLuint)blk[2];
+    else if (blk[1] == 0x8893)
+      g_element_buffer_binding = (GLuint)blk[2];
+  }
+  if (!strcmp(name, "glVertexAttribPointer")) {
+    unsigned idx = (unsigned)blk[0];
+    if (idx < 16) {
+      if (!g_array_buffer_binding) {
+        eom_client_attr_t *attr = &g_client_attr[idx];
+        attr->active = 1;
+        attr->size = (GLint)blk[1];
+        attr->type = (GLenum)blk[2];
+        attr->normalized = (GLboolean)blk[3];
+        attr->stride = (GLsizei)blk[4];
+        attr->ptr = (const void *)(uintptr_t)blk[5];
+        return 0; /* deferred: a client pointer is invalid without a buffer */
+      }
+      g_client_attr[idx].active = 0;
+    }
+  }
+  int is_draw_arrays = !strcmp(name, "glDrawArrays");
+  int is_draw_elements = !strcmp(name, "glDrawElements");
+  int converted = 0, uploaded_indices = 0;
+  if (is_draw_arrays) {
+    converted = prepare_client_arrays(0, (GLint)blk[1], (GLsizei)blk[2], 0, NULL);
+  } else if (is_draw_elements) {
+    const void *indices = (const void *)(uintptr_t)blk[3];
+    converted = prepare_client_arrays(1, 0, (GLsizei)blk[1], (GLenum)blk[2], indices);
+    if (upload_client_indices((GLenum)blk[2], (GLsizei)blk[1], indices)) {
+      blk[3] = 0;
+      uploaded_indices = 1;
+    }
   }
   /* The app's framebuffer 0 is really hw_fbo, but it still queries it with
    * default-framebuffer attachment enums (GL_BACK_LEFT...), which are
@@ -1036,6 +1215,8 @@ static int64_t gl_generic_call(uint64_t *blk) {
   }
   uint64_t a0 = blk[0], a1 = blk[1];
   eom_gl_invoke(fn, blk);
+  if (converted || uploaded_indices)
+    restore_client_buffers();
   if (getenv("ELFONMAC_DEBUG")) {
     GLenum e = glGetError();
     if (e)
@@ -1411,7 +1592,10 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_DRAWARRAYS:
     if (hw_state != 1)
       return 0;
+    int converted = prepare_client_arrays(0, (GLint)i[1], (GLsizei)i[2], 0, NULL);
     glDrawArrays((GLenum)i[0], (GLint)i[1], (GLsizei)i[2]);
+    if (converted)
+      restore_client_buffers();
     if (getenv("EOM_GL_CALLS")) {
       unsigned char px[4] = {0, 0, 0, 0};
       glReadPixels(hw_w / 2, hw_h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -1532,11 +1716,18 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       }
     }
     break;
-  case GL_OP_DRAWELEMENTS:
+  case GL_OP_DRAWELEMENTS: {
     if (hw_state != 1)
       return 0;
-    glDrawElements((GLenum)i[0], (GLsizei)i[1], (GLenum)i[2], (const void *)(uintptr_t)i[3]);
+    const void *indices = (const void *)(uintptr_t)i[3];
+    int converted = prepare_client_arrays(1, 0, (GLsizei)i[1], (GLenum)i[2], indices);
+    int uploaded = upload_client_indices((GLenum)i[2], (GLsizei)i[1], indices);
+    glDrawElements((GLenum)i[0], (GLsizei)i[1], (GLenum)i[2],
+                   uploaded ? 0 : indices);
+    if (converted || uploaded)
+      restore_client_buffers();
     break;
+  }
   case GL_OP_VERTEXPOINTER:
     if (hw_state != 1)
       return 0;

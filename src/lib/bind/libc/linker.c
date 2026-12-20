@@ -911,6 +911,15 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     extern int elf_dyn_object_count(void);
     extern int elf_dyn_object_init(int, uint64_t *, uint64_t *, uint64_t *);
     int objects = elf_dyn_object_count();
+    /* Dependency constructors run before arch_enter(), which is what
+     * normally registers the main thread's guest TP: register it now so x18
+     * shadow accesses in constructors find their slot. */
+    {
+      extern void arch_register_tp(uintptr_t);
+      extern uintptr_t g_guest_tp;
+      if (g_guest_tp)
+        arch_register_tp(g_guest_tp);
+    }
     for (int oi = objects - 1; oi >= 0; oi--) {
       uint64_t init = 0, ia = 0, ic = 0;
       if (elf_dyn_object_init(oi, &init, &ia, &ic))

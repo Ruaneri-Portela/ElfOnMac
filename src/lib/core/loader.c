@@ -626,9 +626,12 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       __asm__ volatile("msr tpidr_el0, %0" ::"r"(htp) : "memory");
     {
       /* regiao de memoria do endereco que falhou (via mach) */
-      uint64_t probes[] = {far, sp, pc};
-      const char *labels[] = {"far", "sp", "pc"};
-      for (int pi = 0; pi < 3; pi++) {
+      uint64_t probes[] = {far, sp, pc,
+                           (uint64_t)uc->uc_mcontext->__ss.__x[10],
+                           (uint64_t)uc->uc_mcontext->__ss.__x[21],
+                           (uint64_t)uc->uc_mcontext->__ss.__x[2]};
+      const char *labels[] = {"far", "sp", "pc", "x10", "x21", "x2"};
+      for (int pi = 0; pi < 6; pi++) {
         if (pi && probes[pi] == probes[0])
           continue;
         mach_vm_address_t ra = probes[pi] & ~0xfffULL;
@@ -734,6 +737,49 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               (unsigned long long)uc->uc_mcontext->__ss.__x[26],
               (unsigned long long)uc->uc_mcontext->__ss.__x[27],
               (unsigned long long)uc->uc_mcontext->__ss.__x[28]);
+      if (getenv("EOM_CRASH_DUMP")) {
+        uint64_t x10 = uc->uc_mcontext->__ss.__x[10];
+        uint64_t x2 = uc->uc_mcontext->__ss.__x[2];
+        uintptr_t off = 0;
+        {
+          extern void *guest_heap_base, *guest_mmap_arena;
+          extern size_t guest_heap_size, guest_mmap_used;
+          uintptr_t hb = (uintptr_t)guest_heap_base;
+          fprintf(stderr,
+                  "[DUMP] heap=%#llx-%#llx arena=%#llx used=%#llx "
+                  "x21_in_heap=%d x10_in_heap=%d\n",
+                  (unsigned long long)hb,
+                  (unsigned long long)(hb + guest_heap_size),
+                  (unsigned long long)(uintptr_t)guest_mmap_arena,
+                  (unsigned long long)guest_mmap_used,
+                  x10 - 0x10 >= hb && x10 - 0x10 < hb + guest_heap_size,
+                  x10 >= hb && x10 < hb + guest_heap_size);
+        }
+        uint64_t tbl_buckets = 0;
+        if (crash_read(x10 - 0x10, &tbl_buckets, sizeof(tbl_buckets)))
+          fprintf(stderr, "[DUMP] [x21]=%#llx x10==x21+0x10: %s\n",
+                  (unsigned long long)tbl_buckets,
+                  tbl_buckets == x10 ? "sim" : "nao");
+        fprintf(stderr, "[DUMP] x10=%#llx mod=%s+%#llx x2=%#llx mod=%s+%#llx\n",
+                (unsigned long long)x10,
+                eom_module_name(x10, &off) ? eom_module_name(x10, &off) : "?",
+                (unsigned long long)off, (unsigned long long)x2,
+                eom_module_name(x2, &off) ? eom_module_name(x2, &off) : "?",
+                (unsigned long long)off);
+        for (int row = 0; row < 2; row++) {
+          uint64_t base = row ? x2 : (x10 - 0x40);
+          fprintf(stderr, "[DUMP] %#llx:", (unsigned long long)base);
+          for (int i = 0; i < 24; i++) {
+            uint64_t v = 0;
+            if (!crash_read(base + (uint64_t)i * 8, &v, sizeof(v))) {
+              fprintf(stderr, " ??");
+              continue;
+            }
+            fprintf(stderr, " %#llx", (unsigned long long)v);
+          }
+          fprintf(stderr, "\n");
+        }
+      }
       uint64_t fp = (uint64_t)uc->uc_mcontext->__ss.__fp;
       for (int d = 0; d < 16 && fp > 0x10000; d++) {
         uint64_t nfp = 0, nlr = 0;
@@ -920,7 +966,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
               ins[2], ins[3]);
     if (crash_read(pc, &fault_ins, sizeof(fault_ins)))
       fprintf(stderr, "[CRASH] fault ins: %08x\n", fault_ins);
-    if (fault_ins == 0xf842054bu) { /* ldr c,[b],#32: TP shadow walk */
+    if (fault_ins == 0xf842054bu || fault_ins == 0xfd435977u) {
       uintptr_t slots = eom_tp_slots_base();
       int used = 0;
       for (int i = 0; i < 1025; i++) {

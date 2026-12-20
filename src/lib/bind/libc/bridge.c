@@ -143,6 +143,21 @@ static int32_t guest_ctype_toupper_table[384];
 static const uint16_t *guest_ctype_b_pointer=&guest_ctype_b_table[128];
 static const int32_t *guest_ctype_tolower_pointer=&guest_ctype_tolower_table[128];
 static const int32_t *guest_ctype_toupper_pointer=&guest_ctype_toupper_table[128];
+/* Guest-side glibc __locale_struct layout. libstdc++ built for glibc reads
+ * __ctype_b/__ctype_tolower/__ctype_toupper straight out of this structure,
+ * so a Darwin locale_t cannot be handed back as-is. */
+typedef struct guest_locale {
+  void *locales[13];             /* 0x00 */
+  const uint16_t *ctype_b;       /* 0x68 */
+  const int32_t *ctype_tolower;  /* 0x70 */
+  const int32_t *ctype_toupper;  /* 0x78 */
+  const char *names[13];         /* 0x80 */
+  uint32_t magic;
+  int32_t refs;
+  char *owned_name;
+} guest_locale;
+#define GUEST_LOCALE_MAGIC UINT32_C(0x454f4d4c)
+static _Thread_local guest_locale *guest_current_locale;
 typedef struct {
   char *name,*password;
   uint32_t uid,gid;
@@ -2033,6 +2048,21 @@ static int guest_fgetc(void *stream) {
   if(guest_fread(&byte,1,1,stream)!=1)return -1; /* EOF or error */
   return byte;
 }
+/* Minimal UTF-8 decoder for getwc/fgetwc over the guest FILE. */
+static int guest_fgetwc(void *stream) {
+  int c = guest_fgetc(stream);
+  if (c < 0) return -1;
+  if (c < 0x80) return c;
+  int extra = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : -1;
+  if (extra < 0) return -1;
+  int wc = c & (0x3f >> extra);
+  for (int i = 0; i < extra; i++) {
+    int n = guest_fgetc(stream);
+    if (n < 0 || (n & 0xc0) != 0x80) return -1;
+    wc = (wc << 6) | (n & 0x3f);
+  }
+  return wc;
+}
 typedef struct {
   char *name,*directory,*type,*options;
   int frequency,passno;
@@ -2261,6 +2291,11 @@ static int guest_optind_value=1, guest_opterr_value=1, guest_optopt_value;
 static char guest_single_threaded;
 static int guest_optreset;
 static struct in6_addr guest_in6addr_any;
+static struct in6_addr guest_in6addr_loopback;
+static long guest_timezone;
+static int guest_daylight;
+static char guest_tz_utc[] = "UTC";
+static char *guest_tzname[2] = {guest_tz_utc, guest_tz_utc};
 static const char guest_intl_domainname[] = "libc";
 /* Data symbols referenced by glibc consumers. */
 static unsigned guest_error_message_count;
@@ -5133,24 +5168,67 @@ static int guest_dl_iterate_phdr(int (*cb)(guest_phdr_info *, size_t, void *),
   return 0;
 }
 
-/* Linux passes a bitmask of LC_* categories; Darwin's newlocale takes one
- * category at a time, so compose them on the base handle. */
+/* Linux passes a bitmask of LC_* categories. The guest ABI expects a glibc
+ * __locale_struct, so keep handles in that layout and only borrow the host
+ * for the name lookup. */
+static guest_locale *guest_locale_handle(void *p) {
+  guest_locale *l = (guest_locale *)p;
+  return l && l->magic == GUEST_LOCALE_MAGIC ? l : NULL;
+}
+
+static guest_locale *guest_locale_new(const char *name) {
+  guest_locale *l = (guest_locale *)calloc(1, sizeof(*l));
+  if (!l) return NULL;
+  l->magic = GUEST_LOCALE_MAGIC;
+  l->refs = 1;
+  l->ctype_b = guest_ctype_b_pointer;
+  l->ctype_tolower = guest_ctype_tolower_pointer;
+  l->ctype_toupper = guest_ctype_toupper_pointer;
+  l->owned_name = strdup(name && *name ? name : "C");
+  for (int i = 0; i < 13; i++) l->names[i] = l->owned_name ? l->owned_name : "C";
+  return l;
+}
+
 static void *guest_newlocale(int mask, const char *name, void *base) {
-  static const struct { int bit, cat; } cats[] = {
-      {1 << 0, LC_CTYPE},  {1 << 1, LC_NUMERIC}, {1 << 2, LC_TIME},
-      {1 << 3, LC_COLLATE},{1 << 4, LC_MONETARY},{1 << 5, LC_MESSAGES},
-  };
-  locale_t loc = (locale_t)base;
-  int any = 0;
-  for (unsigned i = 0; i < sizeof(cats) / sizeof(cats[0]); i++)
-    if (mask & cats[i].bit) {
-      loc = newlocale(cats[i].cat, name, loc);
-      if (!loc) return NULL;
-      any = 1;
+  (void)mask;
+  guest_locale *old = guest_locale_handle(base);
+  if (!name) {
+    if (!old) { guest_errno = 22; /* EINVAL */ return NULL; }
+    name = old->names[0];
+  }
+  guest_locale *l = guest_locale_new(name);
+  if (!l) return NULL;
+  if (old) memcpy(l->locales, old->locales, sizeof(l->locales));
+  return l;
+}
+
+static void *guest_duplocale(void *p) {
+  if (p == (void *)-1) return guest_locale_new("C");
+  guest_locale *src = guest_locale_handle(p);
+  if (!src) return NULL;
+  guest_locale *l = guest_locale_new(src->names[0]);
+  if (!l) return NULL;
+  memcpy(l->locales, src->locales, sizeof(l->locales));
+  return l;
+}
+
+static void guest_freelocale(void *p) {
+  guest_locale *l = guest_locale_handle(p);
+  if (!l) return;
+  if (--l->refs <= 0) { free(l->owned_name); free(l); }
+}
+
+static void *guest_uselocale(void *p) {
+  guest_locale *old = guest_current_locale;
+  if (p) {
+    if (p == (void *)-1) guest_current_locale = NULL;
+    else {
+      guest_locale *l = guest_locale_handle(p);
+      if (!l) return (void *)-1;
+      guest_current_locale = l;
     }
-  if (!any || (mask & ~0x3f))
-    loc = newlocale(LC_ALL, name, loc);
-  return loc;
+  }
+  return old ? (void *)old : (void *)-1;
 }
 
 static long dispatch(unsigned id, long a, long b, long c, long d, long e,
@@ -5657,9 +5735,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_newlocale: case EOM_LC___newlocale:
     return (long)guest_newlocale((int)a, (const char *)b, (void *)c);
   case EOM_LC_duplocale: case EOM_LC___duplocale:
-    return (long)duplocale((locale_t)a);
+    return (long)guest_duplocale((void *)a);
   case EOM_LC_freelocale: case EOM_LC___freelocale:
-    if (a) freelocale((locale_t)a);
+    guest_freelocale((void *)a);
     return 0;
   case EOM_LC_getservent: return (long)getservent();
   case EOM_LC_setservent: setservent((int)a); return 0;
@@ -5758,7 +5836,12 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_getpeercon_raw:
     if (a) *(char **)(uintptr_t)a = NULL;
     return -1;
-  case EOM_LC___open_catalog: return 0; /* no message catalogs */
+  case EOM_LC___open_catalog:
+    /* No message catalog database: report ENOENT so callers (e.g. gencat)
+     * take their "catalog does not exist yet" path instead of reading an
+     * uninitialized descriptor. */
+    guest_errno = 2;
+    return -1;
   case EOM_LC_innetgr:
     return innetgr((const char *)a, (const char *)b, (const char *)c, (const char *)d);
   case EOM_LC_pcre2_compile_context_free_8:
@@ -5911,7 +5994,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     *(int *)b = *(const int *)a;
     return 0;
   case EOM_LC_uselocale: case EOM_LC___uselocale:
-    return (long)uselocale((locale_t)a);
+    return (long)guest_uselocale((void *)a);
   case EOM_LC_getgrnam_r:
     return guest_gr_r((const char *)a, 0, 1, (guest_group_aarch64 *)b, (char *)c, (size_t)d,
                       (guest_group_aarch64 **)e);
@@ -5933,12 +6016,18 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return (long)base;
   }
   case EOM_LC_fgetpos: {
-    off_t o = ftello((FILE *)a);
+    guest_FILE *f = guest_file_get((void *)a);
+    if (!f) return -1;
+    off_t o = lseek(f->fd, 0, SEEK_CUR);
     if (o < 0) return -1;
     *(long long *)b = (long long)o;
     return 0;
   }
-  case EOM_LC_fsetpos: return fseeko((FILE *)a, (off_t) * (long long *)b, SEEK_SET);
+  case EOM_LC_fsetpos: {
+    guest_FILE *f = guest_file_get((void *)a);
+    if (!f) return -1;
+    return lseek(f->fd, (off_t)*(long long *)b, SEEK_SET) < 0 ? -1 : 0;
+  }
   case EOM_LC_error_at_line: {
     uint64_t gp[8], fp[8][2];
     guest_aarch64_va_list ap;
@@ -6033,11 +6122,13 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return 0;
   }
   case EOM_LC_argp_help: {
-    FILE *stream = (FILE *)(uintptr_t)b;
+    guest_FILE *stream = guest_file_get((void *)(uintptr_t)b);
     const char *name = (const char *)(uintptr_t)d;
-    if (!stream) stream = stderr;
-    fprintf(stream, "Usage: %s [OPTION...]\n",
-            name && *name ? name : (program_invocation_short_name ? program_invocation_short_name : "?"));
+    if (!stream) stream = guest_file_get(guest_stderr);
+    char msg[1024];
+    snprintf(msg, sizeof(msg), "Usage: %s [OPTION...]\n",
+             name && *name ? name : (program_invocation_short_name ? program_invocation_short_name : "?"));
+    if (stream) guest_fputs(msg, stream);
     return 0;
   }
   case EOM_LC_glob: return guest_glob((const char *)a, (int)b, (void *)c, (void *)d);
@@ -6056,7 +6147,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_parse_printf_format: return 0;
   case EOM_LC_signalfd: case EOM_LC_signalfd4:
     return result(hook_signalfd4((int)a, (const uint64_t *)b, 8, (int)c));
-  case EOM_LC_setlinebuf: setlinebuf((FILE *)a); return 0;
+  case EOM_LC_setlinebuf: return 0; /* line buffering is not tracked for guest FILEs */
   case EOM_LC_fputws: return fputws((const wchar_t *)a, (FILE *)b);
   case EOM_LC___getauxval: case EOM_LC_getauxval: {
     extern const uint64_t *g_guest_auxv;
@@ -6093,14 +6184,14 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     syn = (unsigned long)a;
     return (long)old;
   }
-  /* glibc stdio internals: Darwin's __SWR bit means write mode. */
-  case EOM_LC___fwriting: return (((FILE *)a)->_flags & 0x8) != 0;
+  /* glibc stdio internals: the stub's FILE is not a Darwin FILE. */
+  case EOM_LC___fwriting: return 0;
   case EOM_LC_seekdir: seekdir((DIR *)a, b); return 0;
   case EOM_LC_telldir: return telldir((DIR *)a);
   case EOM_LC___sched_cpufree: free((void *)a); return 0;
   case EOM_LC_wctype: return (long)wctype((const char *)a);
   case EOM_LC_gai_strerror: return (long)gai_strerror((int)a);
-  case EOM_LC___uflow: return fgetc((FILE *)a);
+  case EOM_LC___uflow: return guest_fgetc((void *)(uintptr_t)a);
   case EOM_LC_closelog: closelog(); return 0;
   case EOM_LC_tmpfile: return (long)tmpfile();
   case EOM_LC_freopen: return (long)freopen((const char *)a, (const char *)b, (FILE *)c);
@@ -6816,6 +6907,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return (long)n;
   }
   case EOM_LC_mlock: return result(hook_mlock((const void *)(uintptr_t)a, (size_t)b));
+  case EOM_LC_munlock: return result(hook_munlock((const void *)(uintptr_t)a, (size_t)b));
+  case EOM_LC_lockf: return result(lockf((int)a, (int)b, (off_t)c));
   case EOM_LC_wcscoll: {
     const int *x = (const int *)(uintptr_t)a, *y = (const int *)(uintptr_t)b;
     while (x && y && *x && *x == *y) { x++; y++; }
@@ -7227,6 +7320,34 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return 0;
   }
   case EOM_LC_getutent: return (long)(uintptr_t)guest_utmp_next();
+  case EOM_LC_getutxid: {
+    short type = 0;
+    char id[4];
+    memcpy(&type, (const void *)(uintptr_t)a, sizeof(type));
+    memcpy(id, (const void *)((uintptr_t)a + 40), sizeof(id));
+    unsigned char *e;
+    while ((e = guest_utmp_next())) {
+      short et = 0;
+      memcpy(&et, e, sizeof(et));
+      if (et == type && !memcmp(e + 40, id, sizeof(id)))
+        return (long)(uintptr_t)e;
+    }
+    return 0;
+  }
+  case EOM_LC_getutxline: {
+    short type = 0;
+    char line[32];
+    memcpy(&type, (const void *)(uintptr_t)a, sizeof(type));
+    memcpy(line, (const void *)((uintptr_t)a + 8), sizeof(line));
+    unsigned char *e;
+    while ((e = guest_utmp_next())) {
+      short et = 0;
+      memcpy(&et, e, sizeof(et));
+      if (et == type && !memcmp(e + 8, line, sizeof(line)))
+        return (long)(uintptr_t)e;
+    }
+    return 0;
+  }
   case EOM_LC_getutid: {
     short type = 0;
     char id[4];
@@ -7632,9 +7753,8 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_mknodat:
     return result(hook_mknodat((int)a, (const char *)b, (int)c, (unsigned)d));
-  case EOM_LC_flockfile: flockfile((FILE *)a); return 0;
-  case EOM_LC_funlockfile: funlockfile((FILE *)a); return 0;
-  case EOM_LC_ftrylockfile: return ftrylockfile((FILE *)a);
+  case EOM_LC_flockfile: case EOM_LC_funlockfile: return 0;
+  case EOM_LC_ftrylockfile: return 0;
   case EOM_LC_sigaltstack: {
     struct linux_stack { void *sp; int flags; int pad; unsigned long size; };
     struct linux_stack *lin = (void *)a, *lold = (void *)b, tmp;
@@ -7694,7 +7814,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
       if (argv[i] && (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-?"))) {
         const char *name = argv[0] ? argv[0] : "?";
         const char *slash = strrchr(name, '/');
-        printf("Usage: %s [OPTION...]\n", slash ? slash + 1 : name);
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "Usage: %s [OPTION...]\n", slash ? slash + 1 : name);
+        guest_fputs(msg, guest_stdout);
         break;
       }
     return 0;
@@ -7716,7 +7838,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_fpathconf: return result(fpathconf((int)a, (int)b));
   case EOM_LC_getdomainname: return result(getdomainname((char *)a, (int)b));
-    case EOM_LC_getwc: return fgetwc((FILE *)a);
+    case EOM_LC_getwc: return guest_fgetwc((void *)(uintptr_t)a);
   case EOM_LC_fscanf: case EOM_LC___isoc99_fscanf: {
     uint64_t gp[8], fp[8][2];
     guest_aarch64_va_list ap;
@@ -7844,6 +7966,12 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return 0;
   case EOM_LC_setsgent: case EOM_LC_endsgent: return 0;
   case EOM_LC_putsgent: return -1;
+  case EOM_LC_getsgnam_r:
+    if (e) *(void **)(uintptr_t)e = NULL;
+    return 2; /* ENOENT */
+  case EOM_LC_getsgent_r:
+    if (d) *(void **)(uintptr_t)d = NULL;
+    return 2; /* ENOENT */
   case EOM_LC_ns_get16: return (long)(((const unsigned char *)(uintptr_t)a)[0] << 8 | ((const unsigned char *)(uintptr_t)a)[1]);
   case EOM_LC_ns_get32: {
     const unsigned char *p = (const unsigned char *)(uintptr_t)a;
@@ -8132,6 +8260,16 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"_libc_intl_domainname")) return (uintptr_t)&guest_intl_domainname;
   if (!strcmp(name,"optreset")) return (uintptr_t)&guest_optreset;
   if (!strcmp(name,"in6addr_any")) return (uintptr_t)&guest_in6addr_any;
+  if (!strcmp(name,"in6addr_loopback")) {
+    guest_in6addr_loopback.s6_addr[15] = 1;
+    return (uintptr_t)&guest_in6addr_loopback;
+  }
+  if (!strcmp(name,"timezone") || !strcmp(name,"__timezone"))
+    return (uintptr_t)&guest_timezone;
+  if (!strcmp(name,"daylight") || !strcmp(name,"__daylight"))
+    return (uintptr_t)&guest_daylight;
+  if (!strcmp(name,"tzname") || !strcmp(name,"__tzname"))
+    return (uintptr_t)&guest_tzname;
   if (!strcmp(name,"error_message_count")) return (uintptr_t)&guest_error_message_count;
   if (!strcmp(name,"error_print_progname")) return (uintptr_t)&guest_error_print_progname;
   if (!strcmp(name,"argp_err_exit_status")) return (uintptr_t)&guest_argp_err_exit_status;
