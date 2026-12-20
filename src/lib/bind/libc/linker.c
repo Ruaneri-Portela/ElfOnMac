@@ -639,10 +639,12 @@ static int load_guest_dependency(const char *name, unsigned machine,
                                  size_t loaded_cap);
 /* dlopen bridge: loads a guest shared object into the same table as the
  * DT_NEEDED graph. Returns 1 on success. */
+static int load_guest_dependency_tree(const char *name, unsigned machine,
+                                      const char *origin);
 int eom_libc_dlopen(const char *name) {
   if (!name || !*name)
     return 0;
-  if (!load_guest_dependency(name, arch_machine(), NULL, NULL, 0))
+  if (!load_guest_dependency_tree(name, arch_machine(), NULL))
     return 0;
   extern int elf_dyn_find_object(const char *name);
   int idx = elf_dyn_find_object(name);
@@ -681,6 +683,19 @@ static int load_guest_dependency_tree(const char *name, unsigned machine,
 static int load_guest_dependency(const char *name, unsigned machine,
                                  const char *origin, char *loaded,
                                  size_t loaded_cap) {
+  /* dlopen() may receive an explicit path instead of a soname. Linux uses
+   * it as-is (no search), so resolve it through the guest root. */
+  if (strchr(name, '/')) {
+    char host[EOM_PATH_CAP];
+    const char *hp = map_guest_path(name, host, sizeof(host));
+    if (!hp && name[0] == '/')
+      hp = name; /* already a host path */
+    if (hp && !elf_dyn_load(hp)) {
+      if (loaded) snprintf(loaded, loaded_cap, "%s", hp);
+      return 1;
+    }
+    return 0;
+  }
   const char *dir = getenv("ELFONMAC_LIB_PATH");
   if (!dir) dir = "/tmp/elfonmac_lib";
   char path[EOM_PATH_CAP];
