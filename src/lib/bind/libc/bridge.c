@@ -6754,10 +6754,11 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC___getauxval: case EOM_LC_getauxval: {
     extern const uint64_t *g_guest_auxv;
     long ret = 0;
+    int found = 0;
     if (g_guest_auxv)
       for (size_t k = 0; g_guest_auxv[k]; k += 2)
-        if (g_guest_auxv[k] == (uint64_t)a) { ret = (long)g_guest_auxv[k + 1]; break; }
-    if (!ret) guest_errno = 2;
+        if (g_guest_auxv[k] == (uint64_t)a) { ret = (long)g_guest_auxv[k + 1]; found = 1; break; }
+    if (!found) guest_errno = 2;
     if (getenv("GLPROCDBG"))
       fprintf(stderr, "[ENV] getauxval(%#lx) -> %#lx\n", (unsigned long)a, (unsigned long)ret);
     return ret;
