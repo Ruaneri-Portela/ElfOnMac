@@ -54,6 +54,20 @@ eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocatio
 eom_regression(dynload dynload_test.c dynload_tls_stub.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
 eom_regression(software_gl software_gl_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
 target_link_libraries(software_gl_test PRIVATE m)
+if(X11_INCLUDE_DIR AND X11_LIBRARY AND XEXT_LIBRARY)
+  eom_regression(x11_present x11_present_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c
+    ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c)
+  target_include_directories(x11_present_test PRIVATE
+    ${X11_INCLUDE_DIR} ${X11_PROTO_INCLUDE_DIR}
+    ${EOM_ROOT}/src/lib/bind/graphics)
+  target_link_libraries(x11_present_test PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY})
+  if(XCB_INCLUDE_DIR AND XCB_LIBRARY AND XCB_SHM_LIBRARY)
+    target_compile_definitions(x11_present_test PRIVATE EOM_HAVE_XCB_SHM=1)
+    target_include_directories(x11_present_test PRIVATE ${XCB_INCLUDE_DIR})
+    target_link_libraries(x11_present_test PRIVATE ${XCB_LIBRARY} ${XCB_SHM_LIBRARY})
+  endif()
+endif()
 eom_regression(opencl_handles opencl_handles_test.c
   ${EOM_ROOT}/src/lib/bind/graphics/opencl_handles.c)
 if(APPLE)

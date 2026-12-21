@@ -73,15 +73,36 @@ int main(void) {
     return 77;
   }
 
-  /* A drawable from the process Xlib (a different image than the GLX Xlib in
-   * the ElfOnMac process) must be rejected instead of silently losing pixels. */
+  /* A drawable from the process Xlib is usable when that Xlib is the same
+   * image as the GLX one (XQuartz libX11 preferred by the build). With a
+   * different image the backend must reject it instead of silently losing
+   * pixels. The window creation has to reach the server first: the GLX
+   * connection cannot see a request still buffered by the app connection. */
   Window foreign = XCreateSimpleWindow(dpy, DefaultRootWindow(dpy), 0, 0, W, H, 0, 0, 0);
+  XMapWindow(dpy, foreign);
+  XSync(dpy, False);
   int accepted = eom_glx_make_current_visual(dpy, foreign, 0, 0);
-  printf("[GLX-NATIVE] foreign drawable accepted=%d reason=%s\n", accepted,
+  printf("[GLX-NATIVE] app drawable accepted=%d reason=%s\n", accepted,
          eom_glx_last_error());
   if (accepted) {
-    printf("FAIL: a drawable from another libX11 image was accepted\n");
-    return 1;
+    void (*clear_color)(GLclampf, GLclampf, GLclampf, GLclampf) =
+        (void (*)(GLclampf, GLclampf, GLclampf, GLclampf))eom_glx_resolve("glClearColor");
+    void (*clear)(GLbitfield) = (void (*)(GLbitfield))eom_glx_resolve("glClear");
+    void (*finish)(void) = (void (*)(void))eom_glx_resolve("glFinish");
+    if (!clear_color || !clear || !finish) {
+      printf("FAIL: GLX dispatch is missing core entry points\n");
+      return 1;
+    }
+    clear_color(1.0f, 0.0f, 0.0f, 1.0f);
+    clear(GL_COLOR_BUFFER_BIT);
+    finish();
+    unsigned long px = center_pixel();
+    printf("[GLX-NATIVE] app drawable clear readback=%#lx\n", px);
+    if (px != 0xff0000) {
+      printf("FAIL: app-created drawable accepted but rendering was lost\n");
+      return 1;
+    }
+    eom_glx_release_current();
   }
 
   /* Positive path: drawable from the GLX connection. */

@@ -116,10 +116,13 @@ target_include_directories(ElfOnMacCore
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} /opt/local/include)
 
 # Graphics bridge: macOS OpenGL.framework and X11 (XQuartz).
-# Prefer real X11 installations to the SDK's Tk.framework stub.
-find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/local/include /opt/X11/include /usr/X11/include NO_DEFAULT_PATH)
+# Prefer real X11 installations to the SDK's Tk.framework stub and prefer
+# XQuartz when installed: its libGL links against its own libX11 image, and
+# GLX silently discards rendering when the drawable was created by a
+# different libX11 image (see docs/GPU_INTEROP.md 5.1).
+find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/X11/include /opt/local/include /opt/homebrew/include /usr/local/include /usr/X11/include NO_DEFAULT_PATH)
 if(NOT X11_INCLUDE_DIR)
-  find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/local/include /opt/homebrew/include /usr/X11/include)
+  find_path(X11_INCLUDE_DIR X11/Xlib.h PATHS /opt/X11/include /opt/local/include /opt/homebrew/include /usr/X11/include)
 endif()
 if(NOT X11_INCLUDE_DIR)
   message(FATAL_ERROR "X11 headers not found (brew install libx11 or sudo port install xorg-libX11)")
@@ -130,7 +133,7 @@ if(X11_INCLUDE_DIR)
     message(FATAL_ERROR "Invalid X11 headers in ${X11_INCLUDE_DIR} (missing XOpenDisplay; Tk.framework stub?). Install libX11: brew install libx11 or sudo port install xorg-libX11")
   endif()
 endif()
-find_library(X11_LIBRARY X11 PATHS /opt/local/lib /opt/homebrew/lib /opt/X11/lib /usr/X11/lib /usr/local/lib)
+find_library(X11_LIBRARY X11 HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/X11/lib /usr/local/lib)
 if(NOT X11_LIBRARY)
   message(FATAL_ERROR "libX11 not found; install libx11 or XQuartz")
 endif()
@@ -140,6 +143,21 @@ find_library(XEXT_LIBRARY Xext HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/l
 
 if(NOT XEXT_LIBRARY)
   message(FATAL_ERROR "libXext not found; install libxext or XQuartz")
+endif()
+# Optional MIT-SHM fd transport. It runs on its own XCB connection: libX11
+# and XCB cannot share one connection without corrupting Xlib's sequence
+# state. Without XCB the presenter keeps SysV MIT-SHM and XPutImage.
+find_path(XCB_INCLUDE_DIR xcb/xcb.h HINTS ${X11_INCLUDE_DIR} /opt/X11/include
+          /opt/local/include /opt/homebrew/include /usr/local/include)
+find_library(XCB_LIBRARY xcb HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib)
+find_library(XCB_SHM_LIBRARY xcb-shm HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib)
+if(XCB_INCLUDE_DIR AND XCB_LIBRARY AND XCB_SHM_LIBRARY)
+  target_compile_definitions(ElfOnMacCore PRIVATE EOM_HAVE_XCB_SHM=1)
+  target_include_directories(ElfOnMacCore PRIVATE ${XCB_INCLUDE_DIR})
+  target_link_libraries(ElfOnMacCore PRIVATE ${XCB_LIBRARY} ${XCB_SHM_LIBRARY})
+  message(STATUS "ElfOnMac: MIT-SHM fd transport (XCB) enabled")
+else()
+  message(STATUS "ElfOnMac: XCB not found; MIT-SHM fd transport disabled")
 endif()
 if(X11_INCLUDE_DIR)
   target_include_directories(ElfOnMacCore PRIVATE ${X11_INCLUDE_DIR})

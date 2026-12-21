@@ -1,4 +1,4 @@
-# X11 presentation: MIT-SHM, caching and measurements
+# X11 presentation: MIT-SHM fd transport, caching and measurements
 
 [Português (BR)](X11_PRESENTATION.pt-BR.md)
 
@@ -9,22 +9,27 @@ not claim features that are not implemented.
 
 ## Scope
 
-- The XQuartz server is used unmodified. ElfOnMac only uses the public Xlib
-  and MIT-SHM APIs.
-- OpenGL, Vulkan and the software renderer all reach X11 through
-  `eom_x11_present_rgba()` in `src/lib/bind/graphics/opengl.c`, which now
-  delegates to the shared presenter.
-- Both ARM64 and AMD64 builds compile the same C code; the SysV shared
-  memory calls are the macOS ones, never guest-emulated IDs.
+- The XQuartz server is used unmodified. ElfOnMac only uses the public Xlib,
+  XCB and MIT-SHM APIs.
+- OpenGL, Vulkan and the software renderer reach X11 through the shared
+  presenter. Native GLX presentation is a separate OpenGL backend
+  (`src/lib/bind/graphics/glx_backend.c`).
+- Both ARM64 and AMD64 builds compile the same C code; the shared-memory
+  calls are the macOS ones, never guest-emulated IDs.
 
 ## Presenter
 
 Each drawable owns a small cached entry:
 
 - GC, visual, depth and size are created once and reused.
-- A bounded ring of 2 (default) or 3 MIT-SHM slots. Each slot is an
-  `XShmCreateImage` image over a macOS SysV segment.
-- A single reusable `XImage` when MIT-SHM is unavailable.
+- Preferred transport: MIT-SHM 1.2 over file descriptors. The XCB library
+  runs on its **own connection**: libX11 does not track XCB request sequence
+  numbers, so mixing both on one connection corrupts Xlib's internal state.
+  Each slot uses `xcb_shm_create_segment` (the server allocates and returns
+  an fd) or `xcb_shm_attach_fd` (ElfOnMac supplies an fd) and `mmap`.
+- Fallback: SysV MIT-SHM through `XShmCreateImage`/`XShmAttach` with a
+  bounded ring of `XImage`s.
+- Last fallback: one reusable `XImage` with `XPutImage`.
 
 Slot lifecycle:
 
@@ -32,23 +37,25 @@ Slot lifecycle:
 FREE -> X11_IN_FLIGHT -> FREE
 ```
 
-`XShmPutImage(..., True)` asks the server to send a `ShmCompletion` event.
-The event is consumed by the presenter (`eom_x11_present_event`) and filtered
-out of the guest event stream in `elf_x11_call` operation 4, so the guest
-never sees transport-internal events. When the ring is full, the presenter
-performs one `XSync`, drains completions and retries; it never overwrites an
-in-flight buffer.
+With the XCB transport the server sends `ShmCompletion` on that connection;
+the presenter polls it (`xcb_poll_for_event`) and reuses a slot only after the
+completion. With the Xlib transport the event is consumed by
+`eom_x11_present_event` and filtered out of the guest stream in
+`elf_x11_call` operation 4. When the ring is full the presenter synchronizes
+with the server (`xcb_get_input_focus` reply / `XSync`), drains completions
+and retries; it never overwrites an in-flight buffer. If the server never
+sends completions, the Xlib path reuses the slots after `XSync` and records
+`completion=0` in the capability record.
 
-Segments are marked `IPC_RMID` immediately after a successful
-`XShmAttach`. The memory stays valid while both the presenter and the X
-server are attached and is released by the kernel afterwards, including when
-the guest exits through `_exit` or is killed. This avoids a slow leak of the
-system-wide shared memory pool.
+SysV segments are marked `IPC_RMID` right after a successful attach: the
+memory lives while the presenter and the X server are attached and is
+released by the kernel afterwards, including when the guest exits through
+`_exit` or is killed. fd-backed segments are owned by the fd mapping and are
+`munmap`ed + closed on teardown.
 
-Failure handling: extension missing, `XShmCreateImage`, `shmget`, `shmat`
-or `XShmAttach` failure falls back to the reusable `XPutImage` image. If only
-part of the ring can be attached, the attached slots are kept ("ring
-reduced") instead of discarding all of them.
+A frame is clipped to the current drawable size before conversion. A window
+manager may not have applied a requested resize yet, so the transport buffer
+can be smaller than the requested frame.
 
 ## Geometry cache
 
@@ -56,9 +63,9 @@ reduced") instead of discarding all of them.
 `XGetGeometry` round trip per frame. The cache is invalidated by
 `ConfigureNotify`/`DestroyNotify` when those events pass through the X11
 bridge, and is revalidated after four uses regardless. Guests linked against
-the real libX11 consume events in their own event loop, so an unbounded
-cache would keep presenting into a stale (smaller) extent after a resize;
-this was observed as video confined to the window corner.
+the real libX11 consume events in their own loop, so an unbounded cache would
+keep presenting into the stale (smaller) extent after a resize; this was
+observed as video confined to the window corner.
 
 ## Backend selection and diagnostics
 
@@ -68,14 +75,18 @@ this was observed as video confined to the window corner.
 | `EOM_PRESENT=shm` | Prefer MIT-SHM; still falls back safely |
 | `EOM_PRESENT=xputimage` | Force the compatibility transport |
 | `EOM_PRESENT_BUFFERS=N` | Ring size, 1-3 (default 2) |
+| `EOM_SHMFD=0` | Disable the fd transport, keep SysV MIT-SHM |
 | `EOM_PRESENT_METRICS=1` | Aggregate counters on stderr |
 | `EOM_PRESENT_METRICS_EVERY=N` | Frames between metric lines (default 300) |
 | `EOM_PRESENT_VERIFY=1` | Opt-in `XGetImage` pixel comparison after present |
+| `EOM_PBO=0` | Disable the OpenGL PBO/fence present ring |
+| `EOM_PBO_WAIT_MS=N` | Bound (ms) a swap waits for an older readback (default 5) |
 
-One line per drawable reports the selected backend, ring size, dimensions and
-depth (when `ELFONMAC_DEBUG` or metrics are enabled). Metric lines contain:
-frames, SHM/PutImage frames, ring-full waits, errors, average conversion time
-and average X11 enqueue time.
+One line per drawable reports the selected backend (`xshm-fd`, `xshm` or
+`xputimage`), ring size, dimensions and depth (with `ELFONMAC_DEBUG` or
+metrics enabled). Metric lines contain: frames, fd-SHM/SysV-SHM/PutImage
+frames, ring-full waits, errors, average conversion time and average X11
+enqueue time.
 
 `EOM_PRESENT_VERIFY` is the only path that reads pixels back; production
 presentation does not call `XGetImage` or `XSync` per frame.
@@ -92,63 +103,91 @@ kern.sysv.shmmni = 32
 
 Consequences:
 
-- A 1920x1080 32-bpp image is about 8.3 MiB, larger than `shmmax`: SysV
-  MIT-SHM cannot be used at 1080p with stock defaults. The presenter falls
-  back to `XPutImage`.
-- At 800x600 (about 1.9 MiB per slot) a two-slot ring fits in `shmall`
-  only when no other segment is in use; a second drawable falls back.
-- Raising the sysctls requires root and changes host configuration, so it is
-  not a requirement of this implementation.
-- XCB MIT-SHM descriptor passing (`ShmAttachFd`/`ShmCreateSegment`) could
-  bypass the SysV limit, but only if the XQuartz server supports it. That is
-  not implemented or verified here.
+- A 1920x1080 32-bpp image is about 8.3 MiB, larger than `shmmax`: MIT-SHM
+  over SysV is impossible at 1080p with stock defaults.
+- The fd transport is not subject to those limits. A probe at 4K
+  (3840x2160, 33 MiB) attached and mapped successfully through both
+  `ShmAttachFd` and `ShmCreateSegment` while `shmmax` stayed at 4 MiB.
+- Raising the sysctls requires root and changes host configuration, so it
+  is not a requirement of this implementation and is never done
+  automatically.
 
 MIT-SHM removes the pixel payload from the X11 protocol stream. It does not
 remove GPU readback, the RGBA-to-visual conversion, or XQuartz's internal
 copies.
 
+## OpenGL readback
+
+`hw_present()` in `src/lib/bind/graphics/opengl.c` reads the CGL FBO through
+a two-slot PBO ring when the context supports it:
+
+- `glReadPixels` packs into a `GL_PIXEL_PACK_BUFFER` and a fence is inserted
+  (`glFenceSync` in core profiles, `GL_APPLE_fence` in the legacy context).
+- A slot is mapped only after its fence signals. If the GPU already finished,
+  the frame is presented immediately; otherwise it is presented on the next
+  swap while the GPU works on the new frame. `EOM_PBO_WAIT_MS` bounds the
+  wait.
+- The mapped bottom-up RGBA buffer goes straight to the presenter with
+  `EOM_X11_FMT_RGBA_BOTTOMUP`, so there is no intermediate top-down copy.
+- Without PBO/fence support the old path (one `glFinish` + client readback)
+  remains as the compatibility fallback.
+
+This removes `glFinish` from the normal presentation path when the ring is
+available. It is a readback optimization, not zero-copy: the GPU still writes
+into shared PBO memory and the CPU still converts into the X11 image.
+
 ## Measurements
 
-Workload: mpv decoding the same 1080p H.264 clip, `--no-audio`,
-`--vo=gpu --gpu-context=x11vk`, fixed `--geometry`, 120 presented frames.
-"enqueue" is the time inside `XShmPutImage`/`XPutImage` plus flush, averaged
-per frame by the presenter itself.
+Host presenter benchmark (`tests/x11_present_test.c`, this host: Apple M4
+Pro, XQuartz). "ms/frame" is the time inside the presenter to convert and
+enqueue/flush one frame, including ring backpressure; it is not FPS and not
+scanout latency.
 
-| Size | Backend | Frames | enqueue ms/frame | ring waits |
-|---|---|---:|---:|---:|
-| 320x240 | MIT-SHM (ring 2) | 120 | 0.01 | 0 |
-| 320x240 | XPutImage | 120 | 0.16-0.20 | 0 |
-| 800x600 | XPutImage (SysV `shmall`) | 120 | ~5 | 0 |
-| 1512x851 / 1080p | XPutImage (exceeds `shmmax`) | 120 | ~5 | 0 |
+| Size | Backend | Ring | ms/frame |
+|---|---|---:|---:|
+| 1280x720 | xshm-fd | 2 | 3.03 |
+| 1920x1080 | xshm-fd | 2 | 11.08 |
+| 1920x1080 | xshm-fd | 3 | 11.07 |
+| 2560x1440 | xshm-fd | 2 | 10.98 |
+| 3840x2160 | xshm-fd | 2 | 10.47 |
+| 1920x1080 | XPutImage | 2 | 8.50 |
 
-At 320x240 the shared-memory transport reduced the measured X11 enqueue cost
-by roughly one order of magnitude (0.01 ms versus 0.16-0.20 ms per frame).
-Whole-run CPU times were dominated by video decoding and, at this small
-window, showed no significant difference; end-to-end FPS is limited by the
-video timing in this workload. The 800x600 and 1080p rows are not an SHM
-improvement: the segment does not fit in the default host limits.
+Reading these numbers:
+
+- `XPutImage` returns after copying the payload into the Xlib output buffer;
+  it does not wait for the server to consume it. The MIT-SHM path measures
+  actual server consumption because the ring waits for completions. The
+  numbers are therefore not a like-for-like latency comparison.
+- Ring 2 and ring 3 are indistinguishable at 1080p on this host: the
+  XQuartz server consumption rate, not the ring depth, is the bottleneck.
+  Extra buffering adds latency without throughput, so 2 stays the default.
+- At 320x240 the earlier SysV measurement was 0.01 ms/frame with MIT-SHM
+  versus 0.16-0.20 ms/frame with `XPutImage` (mpv, 120 frames).
 
 ## Validation performed
 
-- Guest Python: `setsockopt` keepalive options (separate fix).
-- Guest mpv at 320x240, 800x600 and 1512x851 windows; pixel window capture
-  (`xwd`) parsed to confirm that the video covers the full drawable
-  (bounding box 1512x851 after the geometry-cache fix).
-- `ctest` host suite.
-- BusyBox ARM64 smoke tests (`echo`, `uname`).
+- `x11_present_regression` (CTest): pixel verification with `XGetImage` for
+  RGBA and bottom-up RGBA, resize, two independent windows, teardown with
+  pending work, and a 1920x1080 present through `xshm-fd` (above the SysV
+  limit). Skips cleanly without a display.
+- Guest GL probe on ARM64 with `EOM_GLX_NATIVE=0 EOM_GL_HARDWARE=1 EOM_PBO=1`:
+  `[GL-PBO] enabled fence=glFenceSync`, the triangle/lighting test matched its
+  center color and presented to X11, and the presenter reported
+  `backend=xshm-fd ring=2 800x600 depth=24`.
+- Guest Vulkan/X11 probe: existing clear/readback and multi-swapchain tests
+  pass (MoltenVK, Apple M4 Pro). The guest `xcb_connect` sub-test fails in
+  this environment for a separate XCB-socket reason unrelated to this
+  transport.
+- Full host suite: 47 tests pass.
 
 ## Remaining roadmap phases and blockers
 
-- Async PBO readback (OpenGL): not implemented. The host CGL present path
-  still does `glFinish` before the pack readback; a PBO/fence ring is the
-  next feasible step.
-- Native GLX/AppleGL presentation: not implemented. The bridge calls
-  `OpenGL.framework` entry points directly throughout `opengl.c`; using a
-  XQuartz GLX context requires routing every call through the GLX dispatch
-  table, not just creating a context. This is a larger refactor and was not
-  attempted here.
-- Vulkan staging ring: not implemented. The existing Vulkan Xlib bridge
-  already copies images to host-visible buffers; asynchronous per-slot
-  fences must be added without breaking the guest acquire/present semaphore
-  rules.
-- Optional Cocoa Vulkan window: out of scope for this change.
+- Vulkan staging ring: not implemented. The Xlib present path still creates a
+  command pool/buffer/staging buffer per frame and calls `vkQueueWaitIdle`;
+  per-slot fences and a bounded staging ring are the next step. The existing
+  acquire/present semaphore rules must not change.
+- Optional Cocoa/CAMetalLayer Vulkan window: not implemented beyond the
+  existing native-window infrastructure.
+- VA-API/VideoToolbox interop and IOSurface sharing across OpenGL/Vulkan are
+  covered by the separate GPU interop work and its tests, not by this
+  document.

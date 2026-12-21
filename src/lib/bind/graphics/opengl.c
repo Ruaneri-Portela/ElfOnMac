@@ -29,6 +29,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
+
+/* PBO/fence entry points may come from a legacy header set. */
+#ifndef GL_PIXEL_PACK_BUFFER
+#define GL_PIXEL_PACK_BUFFER 0x88EB
+#endif
+#ifndef GL_STREAM_READ
+#define GL_STREAM_READ 0x88E1
+#endif
+#ifndef GL_READ_ONLY
+#define GL_READ_ONLY 0x88B8
+#endif
+#ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#endif
+#ifndef GL_SYNC_FLUSH_COMMANDS_BIT
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001
+#endif
+#ifndef GL_ALREADY_SIGNALED
+#define GL_ALREADY_SIGNALED 0x911A
+#endif
+#ifndef GL_CONDITION_SATISFIED
+#define GL_CONDITION_SATISFIED 0x911C
+#endif
 
 /* Every GL entry point used below goes through a refreshable pointer so a
  * native GLX context can be served by the XQuartz libGL dispatch (which does
@@ -397,7 +421,7 @@ int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height);
  * color, then presents the image to the X11 window (XPutImage/XGetImage). */
 /* Debug: EOM_GL_DUMP=<file.ppm> writes every 120th presented frame so a
  * benchmark run can be inspected without an X11 screenshot tool. */
-static void hw_dump_frame(const unsigned char *rgba, int w, int h) {
+static void hw_dump_frame(const unsigned char *rgba, int w, int h, int bottom_up) {
   const char *path = getenv("EOM_GL_DUMP");
   static int frame;
   int every = 120;
@@ -415,10 +439,221 @@ static void hw_dump_frame(const unsigned char *rgba, int w, int h) {
   if (!f)
     return;
   fprintf(f, "P6\n%d %d\n255\n", w, h);
-  for (int y = 0; y < h; y++)
+  for (int y = 0; y < h; y++) {
+    int sy = bottom_up ? h - 1 - y : y;
     for (int x = 0; x < w; x++)
-      fwrite(rgba + ((size_t)y * w + x) * 4, 1, 3, f);
+      fwrite(rgba + ((size_t)sy * w + x) * 4, 1, 3, f);
+  }
   fclose(f);
+}
+
+/* ---- asynchronous presentation readback ------------------------------
+ * The present readback goes through a two-slot PBO ring instead of a
+ * blocking glFinish + glReadPixels into client memory. Each slot owns a
+ * fence (GLsync in core profiles, GL_APPLE_fence in the legacy context).
+ * A frame is mapped only after its fence signals; when the GPU is already
+ * done it is presented immediately, otherwise it is presented on the next
+ * swap while the GPU works on the new one. EOM_PBO=0 disables the ring;
+ * EOM_PBO_WAIT_MS bounds how long a swap waits for an older frame. */
+#define HW_PBO_SLOTS 2
+
+typedef struct {
+  GLuint buffer;
+  void *fence;        /* GLsync */
+  GLuint apple_fence; /* GL_APPLE_fence */
+  int pending;
+  int width, height;
+} hw_pbo_slot;
+
+static struct {
+  int probed, ready;
+  void (*gen)(GLsizei, GLuint *);
+  void (*bind)(GLenum, GLuint);
+  void (*data)(GLenum, GLsizeiptr, const void *, GLenum);
+  void *(*map)(GLenum, GLenum);
+  GLboolean (*unmap)(GLenum);
+  void (*del)(GLsizei, const GLuint *);
+  void *(*fence_sync)(GLenum, GLbitfield);
+  GLenum (*client_wait)(void *, GLbitfield, uint64_t);
+  void (*delete_sync)(void *);
+  void (*flush)(void);
+  void (*set_fence)(GLenum);
+  GLboolean (*test_fence)(GLenum);
+  void (*finish_fence)(GLenum);
+  void (*gen_fences)(GLsizei, GLuint *);
+  void (*delete_fences)(GLsizei, const GLuint *);
+} g_pbo;
+
+static hw_pbo_slot g_pbo_slots[HW_PBO_SLOTS];
+static int g_pbo_w, g_pbo_h, g_pbo_next, g_pbo_pending = -1;
+
+static int pbo_probe(void) {
+  if (g_pbo.probed)
+    return g_pbo.ready;
+  g_pbo.probed = 1;
+  const char *ev = getenv("EOM_PBO");
+  if (ev && !atoi(ev))
+    return 0;
+  g_pbo.gen = (void (*)(GLsizei, GLuint *))resolve_gl_proc("glGenBuffers");
+  g_pbo.bind = (void (*)(GLenum, GLuint))resolve_gl_proc("glBindBuffer");
+  g_pbo.data =
+      (void (*)(GLenum, GLsizeiptr, const void *, GLenum))resolve_gl_proc("glBufferData");
+  g_pbo.map = (void *(*)(GLenum, GLenum))resolve_gl_proc("glMapBuffer");
+  g_pbo.unmap = (GLboolean (*)(GLenum))resolve_gl_proc("glUnmapBuffer");
+  g_pbo.del = (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteBuffers");
+  g_pbo.fence_sync = (void *(*)(GLenum, GLbitfield))resolve_gl_proc("glFenceSync");
+  g_pbo.client_wait =
+      (GLenum (*)(void *, GLbitfield, uint64_t))resolve_gl_proc("glClientWaitSync");
+  g_pbo.delete_sync = (void (*)(void *))resolve_gl_proc("glDeleteSync");
+  g_pbo.flush = (void (*)(void))resolve_gl_proc("glFlush");
+  if (!g_pbo.gen || !g_pbo.bind || !g_pbo.data || !g_pbo.map || !g_pbo.unmap ||
+      !g_pbo.del)
+    return 0;
+  if (g_core_mode) {
+    if (!g_pbo.fence_sync || !g_pbo.client_wait || !g_pbo.delete_sync)
+      return 0;
+  } else {
+    g_pbo.set_fence = (void (*)(GLenum))resolve_gl_proc("glSetFenceAPPLE");
+    g_pbo.test_fence = (GLboolean (*)(GLenum))resolve_gl_proc("glTestFenceAPPLE");
+    g_pbo.finish_fence = (void (*)(GLenum))resolve_gl_proc("glFinishFenceAPPLE");
+    g_pbo.gen_fences = (void (*)(GLsizei, GLuint *))resolve_gl_proc("glGenFencesAPPLE");
+    g_pbo.delete_fences =
+        (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteFencesAPPLE");
+    if (!g_pbo.set_fence || !g_pbo.test_fence || !g_pbo.finish_fence)
+      return 0;
+  }
+  g_pbo.ready = 1;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[GL-PBO] enabled fence=%s\n",
+            g_pbo.fence_sync ? "glFenceSync" : "APPLE");
+  return 1;
+}
+
+/* -1 when unknown, otherwise the configured bound in milliseconds. */
+static int pbo_wait_ms(void) {
+  const char *v = getenv("EOM_PBO_WAIT_MS");
+  int ms = v ? atoi(v) : 5;
+  return ms < 0 ? 0 : ms;
+}
+
+static int pbo_fence_ready(hw_pbo_slot *s, int wait_ms) {
+  if (s->fence) {
+    uint64_t ns = (uint64_t)wait_ms * 1000000ull;
+    GLenum r = g_pbo.client_wait(s->fence, wait_ms ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, ns);
+    return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
+  }
+  if (s->apple_fence) {
+    for (int i = 0; i < wait_ms; i++) {
+      if (g_pbo.test_fence(s->apple_fence))
+        return 1;
+      usleep(1000);
+    }
+    if (g_pbo.test_fence(s->apple_fence))
+      return 1;
+    if (!wait_ms)
+      return 0;
+    g_pbo.finish_fence(s->apple_fence); /* no timeout API: block once */
+    return 1;
+  }
+  return 1;
+}
+
+static void pbo_ring_release(void) {
+  if (!g_pbo.ready)
+    return;
+  for (int i = 0; i < HW_PBO_SLOTS; i++) {
+    hw_pbo_slot *s = &g_pbo_slots[i];
+    if (s->fence) {
+      g_pbo.delete_sync(s->fence);
+      s->fence = NULL;
+    }
+    if (s->apple_fence) {
+      g_pbo.delete_fences(1, &s->apple_fence);
+      s->apple_fence = 0;
+    }
+    if (s->buffer) {
+      g_pbo.del(1, &s->buffer);
+      s->buffer = 0;
+    }
+    s->pending = 0;
+  }
+  g_pbo_w = g_pbo_h = 0;
+  g_pbo_next = 0;
+  g_pbo_pending = -1;
+}
+
+static int pbo_ring_ensure(int w, int h) {
+  if (g_pbo_w == w && g_pbo_h == h)
+    return 1;
+  pbo_ring_release();
+  size_t size = (size_t)w * h * 4;
+  if (!size || size > ((size_t)1 << 31))
+    return 0;
+  for (int i = 0; i < HW_PBO_SLOTS; i++) {
+    hw_pbo_slot *s = &g_pbo_slots[i];
+    g_pbo.gen(1, &s->buffer);
+    if (!s->buffer) {
+      pbo_ring_release();
+      return 0;
+    }
+    g_pbo.bind(GL_PIXEL_PACK_BUFFER, s->buffer);
+    g_pbo.data(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)size, NULL, GL_STREAM_READ);
+  }
+  g_pbo.bind(GL_PIXEL_PACK_BUFFER, 0);
+  g_pbo_w = w;
+  g_pbo_h = h;
+  return 1;
+}
+
+/* Checks the center pixel against the guest's expected color. */
+static int hw_color_check(const unsigned char *rgba, int pw, int ph) {
+  const unsigned char *center = rgba + ((size_t)(ph / 2) * pw + pw / 2) * 4;
+  int lit = hw_lighting;
+  int color_ok = 1;
+  if (lit)
+    color_ok = center[0] || center[1] || center[2];
+  else if (hw_expected_valid)
+    for (int k = 0; k < 3; k++) {
+      int delta = (int)center[k] - (int)hw_expected[k];
+      if (delta < -3 || delta > 3)
+        color_ok = 0;
+    }
+  if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GL_CALLS"))
+    fprintf(stderr, "[GL-HW] %s CGL center=(%u,%u,%u) expected=(%u,%u,%u) color=%s\n",
+            lit ? "lit" : "solid", center[0], center[1], center[2], hw_expected[0],
+            hw_expected[1], hw_expected[2], color_ok ? "PASS" : "FAIL");
+  return color_ok;
+}
+
+/* Maps a completed slot and presents it. Returns 1 when presented, 0 when
+ * the fence is not ready (wait_ms == 0) or the present failed. */
+static int pbo_slot_present(hw_pbo_slot *s, int wait_ms) {
+  if (!s->pending)
+    return 0;
+  if (!pbo_fence_ready(s, wait_ms))
+    return 0;
+  g_pbo.bind(GL_PIXEL_PACK_BUFFER, s->buffer);
+  const unsigned char *p = g_pbo.map(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+  int present_ok = 0;
+  if (p) {
+    hw_color_check(p, s->width, s->height);
+    hw_dump_frame(p, s->width, s->height, 1);
+    present_ok = eom_x11_present_window_fmt(
+        xdisplay, (Window)xwindow, p, (uint32_t)s->width, (uint32_t)s->height,
+        (uint32_t)s->width * 4, EOM_X11_FMT_RGBA_BOTTOMUP);
+    g_pbo.unmap(GL_PIXEL_PACK_BUFFER);
+  }
+  g_pbo.bind(GL_PIXEL_PACK_BUFFER, 0);
+  if (s->fence) {
+    g_pbo.delete_sync(s->fence);
+    s->fence = NULL;
+  }
+  if (s->apple_fence) {
+    g_pbo.delete_fences(1, &s->apple_fence);
+    s->apple_fence = 0;
+  }
+  s->pending = 0;
+  return present_ok;
 }
 
 static int64_t hw_present(void) {
@@ -450,15 +685,8 @@ static int64_t hw_present(void) {
     if ((int)win_h > 0 && (int)win_h < ph)
       ph = (int)win_h;
   }
-  size_t pixels = (size_t)pw * ph;
-  unsigned char *rgba = malloc(pixels * 4);
-  unsigned char *top_down = malloc(pixels * 4);
-  if (!rgba || !top_down) {
-    free(rgba);
-    free(top_down);
+  if (pw <= 0 || ph <= 0)
     return 0;
-  }
-  glFinish();
   /* Apps may have left their own framebuffer bound: present the bridge FBO. */
   if (hw_fbo && g_core_mode) {
     void (*bind_fb)(GLenum, GLuint) =
@@ -469,38 +697,57 @@ static int64_t hw_present(void) {
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, hw_fbo);
   }
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-  const unsigned char *center = rgba + ((size_t)(ph / 2) * pw + pw / 2) * 4;
-  int lit = hw_lighting;
-  int color_ok = 1;
-  if (lit)
-    color_ok = center[0] || center[1] || center[2];
-  else if (hw_expected_valid)
-    for (int k = 0; k < 3; k++) {
-      int delta = (int)center[k] - (int)hw_expected[k];
-      if (delta < -3 || delta > 3)
-        color_ok = 0;
+
+  if (pbo_probe() && pbo_ring_ensure(pw, ph)) {
+    /* An older frame still in flight: give it the bounded wait, then block
+     * once (same worst case as the old glFinish) instead of dropping it. */
+    if (g_pbo_pending >= 0) {
+      hw_pbo_slot *old = &g_pbo_slots[g_pbo_pending];
+      if (!pbo_slot_present(old, pbo_wait_ms()))
+        pbo_slot_present(old, 1000);
+      g_pbo_pending = -1;
     }
-  for (int y = 0; y < ph; y++)
-    memcpy(top_down + (size_t)y * pw * 4, rgba + (size_t)(ph - 1 - y) * pw * 4,
-           (size_t)pw * 4);
-  hw_dump_frame(top_down, pw, ph);
-  int present_ok =
-      eom_x11_present_rgba((uint64_t)xwindow, top_down, (uint32_t)pw, (uint32_t)ph);
-  if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GL_CALLS")) {
-    size_t nonblack = 0;
-    for (size_t q = 0; q < pixels; q++)
-      if (rgba[q * 4] || rgba[q * 4 + 1] || rgba[q * 4 + 2])
-        nonblack++;
-    fprintf(stderr,
-            "[GL-HW] %s CGL center=(%u,%u,%u) expected=(%u,%u,%u) color=%s "
-            "X11-present=%s nonblack=%zu/%zu\n",
-            lit ? "lit" : "solid", center[0], center[1], center[2], hw_expected[0],
-            hw_expected[1], hw_expected[2], color_ok ? "PASS" : "FAIL",
-            present_ok ? "PASS" : "FAIL", nonblack, pixels);
+    int cur = g_pbo_next;
+    hw_pbo_slot *s = &g_pbo_slots[cur];
+    if (s->pending)
+      pbo_slot_present(s, 1000);
+    g_pbo.bind(GL_PIXEL_PACK_BUFFER, s->buffer);
+    glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    if (g_pbo.fence_sync) {
+      s->fence = g_pbo.fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    } else if (g_pbo.set_fence) {
+      if (!s->apple_fence)
+        g_pbo.gen_fences(1, &s->apple_fence);
+      g_pbo.set_fence(s->apple_fence);
+    }
+    if (g_pbo.flush)
+      g_pbo.flush();
+    s->pending = 1;
+    s->width = pw;
+    s->height = ph;
+    g_pbo.bind(GL_PIXEL_PACK_BUFFER, 0);
+    g_pbo_next ^= 1;
+    /* Fast case: the GPU already finished, present without added latency. */
+    if (pbo_fence_ready(s, 0) && pbo_slot_present(s, 0)) {
+      g_pbo_pending = -1;
+      return 1;
+    }
+    g_pbo_pending = cur;
+    return 1;
   }
+
+  /* Compatibility path (no PBO/fence support): one blocking readback. */
+  unsigned char *rgba = malloc((size_t)pw * ph * 4);
+  if (!rgba)
+    return 0;
+  glFinish();
+  glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+  int color_ok = hw_color_check(rgba, pw, ph);
+  hw_dump_frame(rgba, pw, ph, 1);
+  int present_ok = eom_x11_present_window_fmt(
+      xdisplay, (Window)xwindow, rgba, (uint32_t)pw, (uint32_t)ph, (uint32_t)pw * 4,
+      EOM_X11_FMT_RGBA_BOTTOMUP);
   free(rgba);
-  free(top_down);
   return color_ok && present_ok;
 }
 

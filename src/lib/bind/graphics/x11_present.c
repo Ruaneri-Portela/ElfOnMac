@@ -8,6 +8,12 @@
  *
  * MIT-SHM remove apenas o payload de pixels do protocolo X11; nao remove
  * o readback da GPU nem as copias internas do XQuartz.
+ *
+ * Com MIT-SHM 1.2 o transporte usa descritores de arquivo em vez de SysV,
+ * fugindo do limite de 4 MiB por segmento do macOS. O fd vem de
+ * xcb_shm_create_segment (o servidor aloca) ou de um arquivo nosso via
+ * xcb_shm_attach_fd. O XCB usa uma conexao propria: a libX11 nao acompanha
+ * os numeros de sequencia de requests feitos por XCB na mesma conexao.
  */
 #include "x11_present.h"
 
@@ -26,6 +32,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef EOM_HAVE_XCB_SHM
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <xcb/shm.h>
+#include <xcb/xcb.h>
+#endif
+
 #define PRESENT_MAX_WINDOWS 8
 #define PRESENT_MAX_SLOTS 3
 #define PRESENT_SLOT_FREE 0
@@ -38,6 +51,24 @@ typedef struct {
   int shm_attached;
 } present_slot;
 
+#ifdef EOM_HAVE_XCB_SHM
+typedef struct {
+  int state;
+  xcb_shm_seg_t seg;
+  void *addr;
+  size_t size;
+  int fd;
+} present_xcb_slot;
+
+typedef struct {
+  xcb_gcontext_t gc;
+  uint8_t completion_event;
+  int slots;
+  unsigned long red_mask, green_mask, blue_mask;
+  present_xcb_slot slot[PRESENT_MAX_SLOTS];
+} present_xcb;
+#endif
+
 typedef struct {
   Display *dpy;
   Window win;
@@ -48,6 +79,10 @@ typedef struct {
   int shm_ok; /* 1 anexado, 0 indisponivel */
   int slots;
   present_slot slot[PRESENT_MAX_SLOTS];
+#ifdef EOM_HAVE_XCB_SHM
+  present_xcb xcb;
+  int xcb_ok;
+#endif
   uint64_t last_used;
   int reported;
   pid_t owner; /* segmentos SysV sao por processo; filhos do fork nao mexem */
@@ -62,9 +97,12 @@ static int g_shm_event = -1;
 /* -1 desconhecido, 0 servidor nao envia ShmCompletion, 1 envia. */
 static int g_shm_completion = -1;
 static uint64_t g_tick;
+#ifdef EOM_HAVE_XCB_SHM
+static xcb_connection_t *g_xcb;
+#endif
 
 static struct {
-  unsigned long frames, shm_frames, put_frames, in_flight_waits, errors;
+  unsigned long frames, shm_frames, fd_frames, put_frames, in_flight_waits, errors;
   uint64_t convert_ns, enqueue_ns, pixel_bytes;
   uint64_t last_report;
 } g_stats;
@@ -83,9 +121,9 @@ void eom_x11_present_metrics(void) {
   double conv_ms = (double)g_stats.convert_ns / 1e6 / (double)g_stats.frames;
   double enq_ms = (double)g_stats.enqueue_ns / 1e6 / (double)g_stats.frames;
   fprintf(stderr,
-          "[X11-PRESENT] frames=%lu shm=%lu put=%lu waits=%lu errors=%lu "
+          "[X11-PRESENT] frames=%lu shmfd=%lu shm=%lu put=%lu waits=%lu errors=%lu "
           "convert_ms=%.2f enqueue_ms=%.2f pixel_mb=%.1f completion=%d\n",
-          g_stats.frames, g_stats.shm_frames, g_stats.put_frames,
+          g_stats.frames, g_stats.fd_frames, g_stats.shm_frames, g_stats.put_frames,
           g_stats.in_flight_waits, g_stats.errors, conv_ms, enq_ms,
           (double)g_stats.pixel_bytes / (1024.0 * 1024.0), g_shm_completion);
   g_stats.last_report = g_stats.frames;
@@ -143,6 +181,34 @@ static void shm_slot_release(Display *dpy, present_slot *s) {
   s->state = PRESENT_SLOT_FREE;
 }
 
+#ifdef EOM_HAVE_XCB_SHM
+static void xcb_slot_release(present_xcb_slot *s) {
+  if (s->seg && g_xcb) {
+    xcb_shm_detach(g_xcb, s->seg);
+    s->seg = 0;
+  }
+  if (s->addr) {
+    munmap(s->addr, s->size);
+    s->addr = NULL;
+  }
+  if (s->fd >= 0) {
+    close(s->fd);
+    s->fd = -1;
+  }
+  s->state = PRESENT_SLOT_FREE;
+}
+
+static void xcb_release(present_xcb *t) {
+  for (int i = 0; i < PRESENT_MAX_SLOTS; i++)
+    xcb_slot_release(&t->slot[i]);
+  if (t->gc && g_xcb) {
+    xcb_free_gc(g_xcb, t->gc);
+    t->gc = 0;
+  }
+  t->slots = 0;
+}
+#endif
+
 static void window_destroy(present_window *w) {
   if (!w->dpy)
     return;
@@ -152,6 +218,10 @@ static void window_destroy(present_window *w) {
   }
   for (int i = 0; i < PRESENT_MAX_SLOTS; i++)
     shm_slot_release(w->dpy, &w->slot[i]);
+#ifdef EOM_HAVE_XCB_SHM
+  if (w->xcb_ok)
+    xcb_release(&w->xcb);
+#endif
   memset(w, 0, sizeof(*w));
 }
 
@@ -164,6 +234,12 @@ void eom_x11_present_shutdown(void) {
     if (w->dpy && w->owner == getpid())
       window_destroy(w);
   }
+#ifdef EOM_HAVE_XCB_SHM
+  if (g_xcb) {
+    xcb_disconnect(g_xcb);
+    g_xcb = NULL;
+  }
+#endif
   pthread_mutex_unlock(&g_present_lock);
 }
 
@@ -277,6 +353,210 @@ fail:
   return 1;
 }
 
+#ifdef EOM_HAVE_XCB_SHM
+/* Abre (uma vez) a conexao XCB usada apenas pelo transporte de pixels.
+ * A Xlib nao sabe dos requests feitos por XCB na mesma conexao, entao o
+ * presenter nunca mistura as duas no mesmo canal. */
+static xcb_connection_t *xcb_conn_locked(Display *dpy) {
+  if (g_xcb)
+    return g_xcb;
+  const char *disp = DisplayString(dpy);
+  if (!disp || !*disp)
+    return NULL;
+  const char *host_auth = getenv("EOM_X11_HOST_AUTHORITY");
+  char *saved = NULL;
+  int had_auth = getenv("XAUTHORITY") != NULL;
+  if (host_auth && *host_auth) {
+    const char *cur = getenv("XAUTHORITY");
+    if (cur)
+      saved = strdup(cur);
+    setenv("XAUTHORITY", host_auth, 1);
+  }
+  int screen = 0;
+  xcb_connection_t *c = xcb_connect(disp, &screen);
+  if (host_auth && *host_auth) {
+    if (saved)
+      setenv("XAUTHORITY", saved, 1);
+    else if (!had_auth)
+      unsetenv("XAUTHORITY");
+    free(saved);
+  }
+  if (!c || xcb_connection_has_error(c)) {
+    if (c)
+      xcb_disconnect(c);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[X11-PRESENT] conexao XCB indisponivel para %s\n", disp);
+    return NULL;
+  }
+  g_xcb = c;
+  return c;
+}
+
+/* Verifica um request void pelo proximo reply da conexao XCB. */
+static int xcb_sync_error_locked(xcb_connection_t *c, xcb_generic_error_t **out) {
+  xcb_generic_error_t *err = NULL;
+  free(xcb_get_input_focus_reply(c, xcb_get_input_focus(c), &err));
+  if (out)
+    *out = err;
+  else
+    free(err);
+  return err == NULL;
+}
+
+static int xcb_slot_setup(xcb_connection_t *c, present_xcb_slot *s, size_t size) {
+  xcb_shm_seg_t seg = xcb_generate_id(c);
+  xcb_generic_error_t *err = NULL;
+  xcb_shm_create_segment_reply_t *rep =
+      xcb_shm_create_segment_reply(c, xcb_shm_create_segment(c, seg, (uint32_t)size, 0), &err);
+  if (rep) {
+    int *fds = xcb_shm_create_segment_reply_fds(c, rep);
+    int fd = (fds && rep->nfd) ? dup(fds[0]) : -1;
+    free(rep);
+    if (fd >= 0) {
+      void *addr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (addr != MAP_FAILED) {
+        s->seg = seg;
+        s->fd = fd;
+        s->addr = addr;
+        s->size = size;
+        s->state = PRESENT_SLOT_FREE;
+        return 1;
+      }
+      close(fd);
+    }
+    xcb_shm_detach(c, seg);
+    xcb_sync_error_locked(c, NULL);
+    return 0;
+  }
+  free(err);
+  /* Servidor recusou ShmCreateSegment: tenta entregar um fd nosso. */
+  const char *tmp = getenv("TMPDIR");
+  char path[512];
+  snprintf(path, sizeof(path), "%s/eom-shmfd-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+  int fd = mkstemp(path);
+  if (fd < 0)
+    return 0;
+  unlink(path);
+  if (ftruncate(fd, (off_t)size) != 0) {
+    close(fd);
+    return 0;
+  }
+  void *addr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (addr == MAP_FAILED) {
+    close(fd);
+    return 0;
+  }
+  seg = xcb_generate_id(c);
+  xcb_shm_attach_fd(c, seg, fd, 0);
+  if (!xcb_sync_error_locked(c, NULL)) {
+    munmap(addr, size);
+    close(fd);
+    return 0;
+  }
+  s->seg = seg;
+  s->fd = fd;
+  s->addr = addr;
+  s->size = size;
+  s->state = PRESENT_SLOT_FREE;
+  return 1;
+}
+
+static int xcb_setup_locked(Display *dpy, present_window *w, XWindowAttributes *attr,
+                           int slots) {
+  if (g_mode == EOM_PRESENT_XPUTIMAGE)
+    return 0;
+  if (getenv("EOM_SHMFD") && !atoi(getenv("EOM_SHMFD")))
+    return 0;
+  /* O caminho rapido de conversao cobre depth 24 (32 bpp, LSBFirst). */
+  if (attr->depth != 24)
+    return 0;
+  xcb_connection_t *c = xcb_conn_locked(dpy);
+  if (!c)
+    return 0;
+  const struct xcb_query_extension_reply_t *ext = xcb_get_extension_data(c, &xcb_shm_id);
+  if (!ext || !ext->present)
+    return 0;
+  xcb_shm_query_version_reply_t *ver =
+      xcb_shm_query_version_reply(c, xcb_shm_query_version(c), NULL);
+  if (!ver)
+    return 0;
+  int fd_ok = ver->major_version > 1 ||
+              (ver->major_version == 1 && ver->minor_version >= 2);
+  free(ver);
+  if (!fd_ok)
+    return 0;
+
+  present_xcb *t = &w->xcb;
+  memset(t, 0, sizeof(*t));
+  for (int i = 0; i < PRESENT_MAX_SLOTS; i++) {
+    t->slot[i].fd = -1;
+    t->slot[i].state = PRESENT_SLOT_FREE;
+  }
+  t->completion_event = ext->first_event + XCB_SHM_COMPLETION;
+  t->red_mask = attr->visual->red_mask;
+  t->green_mask = attr->visual->green_mask;
+  t->blue_mask = attr->visual->blue_mask;
+  t->gc = xcb_generate_id(c);
+  xcb_generic_error_t *err = xcb_request_check(c, xcb_create_gc(c, t->gc, w->win, 0, NULL));
+  if (err) {
+    free(err);
+    t->gc = 0;
+    return 0;
+  }
+  size_t size = (size_t)w->width * (size_t)w->height * 4;
+  if (!size || size > ((size_t)1 << 30))
+    return 0;
+  int attached = 0;
+  for (int i = 0; i < slots; i++) {
+    if (!xcb_slot_setup(c, &t->slot[i], size))
+      break;
+    attached++;
+  }
+  t->slots = attached;
+  if (!attached) {
+    xcb_free_gc(c, t->gc);
+    t->gc = 0;
+    return 0;
+  }
+  return 1;
+}
+
+static void xcb_drain_locked(present_xcb *t) {
+  if (!g_xcb)
+    return;
+  xcb_generic_event_t *ev;
+  while ((ev = xcb_poll_for_event(g_xcb))) {
+    if ((ev->response_type & 0x7f) == t->completion_event) {
+      xcb_shm_completion_event_t *se = (xcb_shm_completion_event_t *)ev;
+      for (int i = 0; i < t->slots; i++) {
+        present_xcb_slot *s = &t->slot[i];
+        if (s->state == PRESENT_SLOT_IN_FLIGHT && s->seg == se->shmseg) {
+          s->state = PRESENT_SLOT_FREE;
+          break;
+        }
+      }
+    }
+    free(ev);
+  }
+}
+
+static present_xcb_slot *xcb_slot_acquire_locked(present_xcb *t) {
+  xcb_drain_locked(t);
+  for (int i = 0; i < t->slots; i++)
+    if (t->slot[i].state == PRESENT_SLOT_FREE)
+      return &t->slot[i];
+  /* Anel cheio: o reply de GetInputFocus garante que o servidor processou
+   * os PutImage anteriores; as completions ja estao na fila. */
+  g_stats.in_flight_waits++;
+  xcb_sync_error_locked(g_xcb, NULL);
+  xcb_drain_locked(t);
+  for (int i = 0; i < t->slots; i++)
+    if (t->slot[i].state == PRESENT_SLOT_FREE)
+      return &t->slot[i];
+  return NULL;
+}
+#endif /* EOM_HAVE_XCB_SHM */
+
 static int window_setup_locked(Display *dpy, Window win, present_window *w) {
   XWindowAttributes attr;
   if (!XGetWindowAttributes(dpy, win, &attr) || attr.width <= 0 || attr.height <= 0)
@@ -302,31 +582,48 @@ static int window_setup_locked(Display *dpy, Window win, present_window *w) {
   if (slots > PRESENT_MAX_SLOTS)
     slots = PRESENT_MAX_SLOTS;
   w->slots = slots;
-  w->shm_ok = shm_setup_locked(dpy, w, slots);
-  if (w->shm_ok)
-    eom_gpu_caps_note_shm(1, g_shm_completion == 1);
-  if (!w->shm_ok) {
-    /* Um unico XImage reutilizavel no slot 0. */
-    present_slot *s = &w->slot[0];
-    s->shm.shmid = -1;
-    s->image = XCreateImage(dpy, w->visual, (unsigned)w->depth, ZPixmap, 0, NULL,
-                            (unsigned)w->width, (unsigned)w->height, 32, 0);
-    if (!s->image) {
-      window_destroy(w);
-      return 0;
-    }
-    size_t size = (size_t)s->image->bytes_per_line * (size_t)w->height;
-    s->image->data = calloc(1, size);
-    if (!s->image->data) {
-      s->image->data = NULL;
-      XDestroyImage(s->image);
-      s->image = NULL;
-      window_destroy(w);
-      return 0;
-    }
-    w->slots = 1;
+#ifdef EOM_HAVE_XCB_SHM
+  w->xcb_ok = xcb_setup_locked(dpy, w, &attr, slots);
+  if (w->xcb_ok) {
+    w->slots = w->xcb.slots;
+    eom_gpu_caps_note_shm(1, 1);
   }
-  const char *backend = w->shm_ok ? "xshm" : "xputimage";
+#endif
+  if (
+#ifdef EOM_HAVE_XCB_SHM
+      !w->xcb_ok &&
+#endif
+      1) {
+    w->shm_ok = shm_setup_locked(dpy, w, slots);
+    if (w->shm_ok)
+      eom_gpu_caps_note_shm(1, g_shm_completion == 1);
+    if (!w->shm_ok) {
+      /* Um unico XImage reutilizavel no slot 0. */
+      present_slot *s = &w->slot[0];
+      s->shm.shmid = -1;
+      s->image = XCreateImage(dpy, w->visual, (unsigned)w->depth, ZPixmap, 0, NULL,
+                              (unsigned)w->width, (unsigned)w->height, 32, 0);
+      if (!s->image) {
+        window_destroy(w);
+        return 0;
+      }
+      size_t size = (size_t)s->image->bytes_per_line * (size_t)w->height;
+      s->image->data = calloc(1, size);
+      if (!s->image->data) {
+        s->image->data = NULL;
+        XDestroyImage(s->image);
+        s->image = NULL;
+        window_destroy(w);
+        return 0;
+      }
+      w->slots = 1;
+    }
+  }
+  const char *backend =
+#ifdef EOM_HAVE_XCB_SHM
+      w->xcb_ok ? "xshm-fd" :
+#endif
+                  (w->shm_ok ? "xshm" : "xputimage");
   if (getenv("ELFONMAC_DEBUG") || metrics_on())
     fprintf(stderr,
             "[X11-PRESENT] win=%#llx backend=%s ring=%d %dx%d depth=%d\n",
@@ -407,12 +704,13 @@ static int slot_acquire_locked(Display *dpy, present_window *w) {
 /* Converte o frame top-down para o formato do XImage. */
 static void convert_frame(const uint8_t *src_base, uint32_t stride, int format,
                           XImage *img, int width, int height) {
+  int flip = format == EOM_X11_FMT_RGBA_BOTTOMUP;
   int fast = img->bits_per_pixel == 32 && img->byte_order == LSBFirst &&
              img->red_mask == 0xff0000 && img->green_mask == 0xff00 &&
              img->blue_mask == 0xff;
   for (int y = 0; y < height; y++) {
     uint32_t *dst = (uint32_t *)(void *)(img->data + (size_t)y * img->bytes_per_line);
-    const uint8_t *row = src_base + (size_t)y * stride;
+    const uint8_t *row = src_base + (size_t)(flip ? height - 1 - y : y) * stride;
     if (fast && format == EOM_X11_FMT_ARGB32) {
       memcpy(dst, row, (size_t)width * 4);
     } else if (fast) {
@@ -440,6 +738,50 @@ static void convert_frame(const uint8_t *src_base, uint32_t stride, int format,
   }
 }
 
+#ifdef EOM_HAVE_XCB_SHM
+/* Alvo 32 bpp LSBFirst (depth 24); o transporte XCB so aceita esse caso. */
+static void convert_to_xcb(const uint8_t *src_base, uint32_t stride, int format,
+                           present_xcb *t, void *dst_base, int width, int height) {
+  int flip = format == EOM_X11_FMT_RGBA_BOTTOMUP;
+  int fast = t->red_mask == 0xff0000 && t->green_mask == 0xff00 && t->blue_mask == 0xff;
+  for (int y = 0; y < height; y++) {
+    uint32_t *dst = (uint32_t *)(void *)((uint8_t *)dst_base + (size_t)y * width * 4);
+    const uint8_t *row = src_base + (size_t)(flip ? height - 1 - y : y) * stride;
+    if (fast && format == EOM_X11_FMT_ARGB32) {
+      memcpy(dst, row, (size_t)width * 4);
+    } else if (fast) {
+      for (int x = 0; x < width; x++)
+        dst[x] = ((uint32_t)row[x * 4] << 16) | ((uint32_t)row[x * 4 + 1] << 8) |
+                 (uint32_t)row[x * 4 + 2];
+    } else {
+      for (int x = 0; x < width; x++) {
+        unsigned src[3];
+        if (format == EOM_X11_FMT_ARGB32) {
+          src[0] = row[x * 4 + 2];
+          src[1] = row[x * 4 + 1];
+          src[2] = row[x * 4];
+        } else {
+          src[0] = row[x * 4];
+          src[1] = row[x * 4 + 1];
+          src[2] = row[x * 4 + 2];
+        }
+        unsigned long masks[3] = {t->red_mask, t->green_mask, t->blue_mask};
+        unsigned long v = 0;
+        for (int c = 0; c < 3; c++) {
+          unsigned long mask = masks[c];
+          if (!mask)
+            continue;
+          unsigned shift = (unsigned)__builtin_ctzl(mask);
+          unsigned long range = mask >> shift;
+          v |= ((src[c] * range + 127) / 255 << shift) & mask;
+        }
+        dst[x] = (uint32_t)v;
+      }
+    }
+  }
+}
+#endif
+
 int eom_x11_present_window(Display *dpy, Window win, const uint8_t *rgba,
                           uint32_t width, uint32_t height) {
   return eom_x11_present_window_fmt(dpy, win, rgba, width, height, width * 4,
@@ -464,26 +806,59 @@ int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *rgba,
     if (!window_setup_locked(dpy, win, w))
       goto out;
   }
+#ifdef EOM_HAVE_XCB_SHM
+  if (w->xcb_ok) {
+    present_xcb_slot *s = xcb_slot_acquire_locked(&w->xcb);
+    if (!s)
+      goto out;
+    /* A window manager may still not have applied a requested resize: never
+     * write past the transport buffer. The overlapping region is the same
+     * (0,0)-(pw,ph) policy used by the GL present path. */
+    uint32_t pw = width < (uint32_t)w->width ? width : (uint32_t)w->width;
+    uint32_t ph = height < (uint32_t)w->height ? height : (uint32_t)w->height;
+    if (!pw || !ph)
+      goto out;
+    convert_to_xcb(rgba, stride, format, &w->xcb, s->addr, (int)pw, (int)ph);
+    uint64_t t1 = now_ns();
+    s->state = PRESENT_SLOT_IN_FLIGHT;
+    xcb_shm_put_image(g_xcb, w->win, w->xcb.gc, (uint16_t)pw, (uint16_t)ph,
+                      0, 0, (uint16_t)pw, (uint16_t)ph, 0, 0, (uint8_t)w->depth,
+                      XCB_IMAGE_FORMAT_Z_PIXMAP, 1, s->seg, 0);
+    xcb_flush(g_xcb);
+    uint64_t t2 = now_ns();
+    g_stats.convert_ns += t1 - t0;
+    g_stats.enqueue_ns += t2 - t1;
+    g_stats.pixel_bytes += (uint64_t)pw * ph * 4u;
+    g_stats.frames++;
+    g_stats.fd_frames++;
+    ok = 1;
+    goto out;
+  }
+#endif
   int slot = slot_acquire_locked(dpy, w);
   if (slot < 0)
     goto out;
   present_slot *s = &w->slot[slot];
-  convert_frame(rgba, stride, format, s->image, (int)width, (int)height);
+  uint32_t pw = width < (uint32_t)w->width ? width : (uint32_t)w->width;
+  uint32_t ph = height < (uint32_t)w->height ? height : (uint32_t)w->height;
+  if (!pw || !ph)
+    goto out;
+  convert_frame(rgba, stride, format, s->image, (int)pw, (int)ph);
   uint64_t t1 = now_ns();
   if (w->shm_ok) {
     s->state = PRESENT_SLOT_IN_FLIGHT;
-    XShmPutImage(dpy, win, w->gc, s->image, 0, 0, 0, 0, width, height, True);
+    XShmPutImage(dpy, win, w->gc, s->image, 0, 0, 0, 0, pw, ph, True);
     XFlush(dpy);
     g_stats.shm_frames++;
   } else {
-    XPutImage(dpy, win, w->gc, s->image, 0, 0, 0, 0, width, height);
+    XPutImage(dpy, win, w->gc, s->image, 0, 0, 0, 0, pw, ph);
     XFlush(dpy);
     g_stats.put_frames++;
   }
   uint64_t t2 = now_ns();
   g_stats.convert_ns += t1 - t0;
   g_stats.enqueue_ns += t2 - t1;
-  g_stats.pixel_bytes += (uint64_t)width * height * 4u;
+  g_stats.pixel_bytes += (uint64_t)pw * ph * 4u;
   g_stats.frames++;
   ok = 1;
 out:
@@ -521,7 +896,11 @@ const char *eom_x11_present_backend(Display *dpy, Window win) {
   for (int i = 0; i < PRESENT_MAX_WINDOWS; i++) {
     present_window *w = &g_windows[i];
     if (w->dpy == dpy && w->win == win) {
-      name = w->shm_ok ? "xshm" : "xputimage";
+      name =
+#ifdef EOM_HAVE_XCB_SHM
+          w->xcb_ok ? "xshm-fd" :
+#endif
+                     (w->shm_ok ? "xshm" : "xputimage");
       break;
     }
   }

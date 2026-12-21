@@ -19,8 +19,9 @@ void eom_x11_present_configure(int mode, int buffers);
 
 /* Formatos de origem aceitos pelo presenter. */
 enum {
-  EOM_X11_FMT_RGBA = 0,  /* bytes R,G,B,A */
-  EOM_X11_FMT_ARGB32,    /* uint32 0xAARRGGBB (memoria B,G,R,A) */
+  EOM_X11_FMT_RGBA = 0,          /* bytes R,G,B,A, top-down */
+  EOM_X11_FMT_ARGB32,            /* uint32 0xAARRGGBB (memoria B,G,R,A) */
+  EOM_X11_FMT_RGBA_BOTTOMUP,      /* bytes R,G,B,A, origem OpenGL (y=0 embaixo) */
 };
 
 /* Apresenta um frame RGBA (top-down) na janela. Devolve 1 em sucesso. */

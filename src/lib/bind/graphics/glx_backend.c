@@ -477,6 +477,23 @@ static GLXFBConfig choose_config(Display *dpy, Window win, unsigned long visual_
   return best;
 }
 
+/* Syncs the GLX connection under the probe handler and returns the X error
+ * code seen since the last reset (0 = none). Debug aid for context setup. */
+static int probe_sync(Display *dpy) {
+  g_probe_xerror = 0;
+  XErrorHandler old = x_set_error_handler ? x_set_error_handler(probe_error_handler)
+                                          : XSetErrorHandler(probe_error_handler);
+  if (x_sync)
+    x_sync(dpy, False);
+  else
+    XSync(dpy, False);
+  if (x_set_error_handler)
+    x_set_error_handler(old);
+  else
+    XSetErrorHandler(old);
+  return g_probe_xerror;
+}
+
 static glx_context_slot *slot_for(Display *dpy, Window win, int core) {
   glx_context_slot *free_slot = NULL;
   for (int i = 0; i < EOM_GLX_MAX_CONTEXTS; i++) {
@@ -599,6 +616,8 @@ int eom_glx_make_current_visual(Display *dpy, Window win, int core_request,
       return 1;
     }
     p_make_current(gdp, None, NULL);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[EOM-GLX] released slot %d xerror=%d\n", tls_slot, probe_sync(gdp));
     tls_slot = -1;
   }
   glx_context_slot *slot = slot_for(gdp, win, core_request != 0);
@@ -648,6 +667,9 @@ int eom_glx_make_current_visual(Display *dpy, Window win, int core_request,
         (x_free ? x_free : XFree)(vi);
       if (!slot->ctx)
         slot->ctx = p_create_new_context(gdp, config, GLX_RGBA_TYPE, NULL, True);
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[EOM-GLX] legacy ctx=%p pre-sync xerror=%d\n", (void *)slot->ctx,
+                probe_sync(gdp));
     }
     if (x_sync)
       x_sync(gdp, False);
@@ -658,8 +680,8 @@ int eom_glx_make_current_visual(Display *dpy, Window win, int core_request,
     else
       XSetErrorHandler(old);
     if (!slot->ctx || g_probe_xerror) {
-      set_error("GLX context creation failed (xerror=%d core=%d)", g_probe_xerror,
-                core_request);
+      set_error("GLX context creation failed (ctx=%p xerror=%d core=%d)", (void *)slot->ctx,
+                g_probe_xerror, core_request);
       slot->ctx = NULL;
       pthread_mutex_unlock(&g_glx_lock);
       return 0;
