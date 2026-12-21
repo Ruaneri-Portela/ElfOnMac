@@ -11,6 +11,8 @@
  */
 #include "x11_present.h"
 
+#include "gpu_caps.h"
+
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
 #include <errno.h>
@@ -57,11 +59,13 @@ static int g_atexit_registered;
 static int g_mode = EOM_PRESENT_AUTO;
 static int g_buffers = 2;
 static int g_shm_event = -1;
+/* -1 desconhecido, 0 servidor nao envia ShmCompletion, 1 envia. */
+static int g_shm_completion = -1;
 static uint64_t g_tick;
 
 static struct {
   unsigned long frames, shm_frames, put_frames, in_flight_waits, errors;
-  uint64_t convert_ns, enqueue_ns;
+  uint64_t convert_ns, enqueue_ns, pixel_bytes;
   uint64_t last_report;
 } g_stats;
 
@@ -80,9 +84,10 @@ void eom_x11_present_metrics(void) {
   double enq_ms = (double)g_stats.enqueue_ns / 1e6 / (double)g_stats.frames;
   fprintf(stderr,
           "[X11-PRESENT] frames=%lu shm=%lu put=%lu waits=%lu errors=%lu "
-          "convert_ms=%.2f enqueue_ms=%.2f\n",
+          "convert_ms=%.2f enqueue_ms=%.2f pixel_mb=%.1f completion=%d\n",
           g_stats.frames, g_stats.shm_frames, g_stats.put_frames,
-          g_stats.in_flight_waits, g_stats.errors, conv_ms, enq_ms);
+          g_stats.in_flight_waits, g_stats.errors, conv_ms, enq_ms,
+          (double)g_stats.pixel_bytes / (1024.0 * 1024.0), g_shm_completion);
   g_stats.last_report = g_stats.frames;
 }
 
@@ -164,12 +169,16 @@ void eom_x11_present_shutdown(void) {
 
 static void present_atexit(void) { eom_x11_present_shutdown(); }
 
-static void drain_locked(Display *dpy) {
+/* Consome ShmCompletion do nosso anel. Devolve quantos eventos foram
+ * tratados. */
+static int drain_locked(Display *dpy) {
   if (g_shm_event < 0)
-    return;
+    return 0;
+  int handled = 0;
   XEvent ev;
   while (XCheckTypedEvent(dpy, g_shm_event + ShmCompletion, &ev)) {
     XShmCompletionEvent *se = (XShmCompletionEvent *)&ev;
+    handled++;
     for (int i = 0; i < PRESENT_MAX_WINDOWS; i++) {
       present_window *w = &g_windows[i];
       if (!w->dpy)
@@ -183,6 +192,9 @@ static void drain_locked(Display *dpy) {
       }
     }
   }
+  if (handled)
+    g_shm_completion = 1;
+  return handled;
 }
 
 static int shm_setup_locked(Display *dpy, present_window *w, int slots) {
@@ -291,6 +303,8 @@ static int window_setup_locked(Display *dpy, Window win, present_window *w) {
     slots = PRESENT_MAX_SLOTS;
   w->slots = slots;
   w->shm_ok = shm_setup_locked(dpy, w, slots);
+  if (w->shm_ok)
+    eom_gpu_caps_note_shm(1, g_shm_completion == 1);
   if (!w->shm_ok) {
     /* Um unico XImage reutilizavel no slot 0. */
     present_slot *s = &w->slot[0];
@@ -365,10 +379,28 @@ static int slot_acquire_locked(Display *dpy, present_window *w) {
    * fila e o drain as libera. */
   g_stats.in_flight_waits++;
   XSync(dpy, False);
-  drain_locked(dpy);
+  int completions = drain_locked(dpy);
   for (int i = 0; i < w->slots; i++)
     if (w->slot[i].state == PRESENT_SLOT_FREE)
       return i;
+  /* Servidor que nunca envia ShmCompletion (XQuartz em algumas versoes):
+   * depois do XSync o servidor ja leu os segmentos, entao reutilizar e
+   * seguro. Com completion conhecido, nunca reutilize antes do evento. */
+  if (g_shm_completion != 1 && !completions) {
+    if (g_shm_completion < 0) {
+      g_shm_completion = 0;
+      eom_gpu_caps_note_shm(1, 0);
+      if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GPU_REPORT"))
+        fprintf(stderr, "[X11-PRESENT] no ShmCompletion from server; "
+                        "reusing slots after XSync\n");
+    }
+    for (int i = 0; i < w->slots; i++)
+      if (w->slot[i].state == PRESENT_SLOT_IN_FLIGHT)
+        w->slot[i].state = PRESENT_SLOT_FREE;
+    for (int i = 0; i < w->slots; i++)
+      if (w->slot[i].state == PRESENT_SLOT_FREE)
+        return i;
+  }
   return -1;
 }
 
@@ -451,6 +483,7 @@ int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *rgba,
   uint64_t t2 = now_ns();
   g_stats.convert_ns += t1 - t0;
   g_stats.enqueue_ns += t2 - t1;
+  g_stats.pixel_bytes += (uint64_t)width * height * 4u;
   g_stats.frames++;
   ok = 1;
 out:

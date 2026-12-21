@@ -10,6 +10,8 @@
 #include "elfonmac.h"
 #include "x11_window.h"
 #include "x11_present.h"
+#include "gpu_caps.h"
+#include "glx_backend.h"
 #include "opencl_memory.h"
 #include "guest_paths.h"
 
@@ -27,6 +29,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+
+/* Every GL entry point used below goes through a refreshable pointer so a
+ * native GLX context can be served by the XQuartz libGL dispatch (which does
+ * not share dispatch with OpenGL.framework). Generated from this file. */
+#include "gl_dispatch_aliases.h"
 
 /* rasterizador de software */
 extern int glsw_init(int, int);
@@ -78,6 +85,9 @@ static int hw_w, hw_h;
 static unsigned char hw_expected[3] = {255, 255, 255};
 static int hw_expected_valid;
 static int hw_lighting;
+/* Visual chosen by the guest GLX shim, used only when the drawable is not yet
+ * queryable on the host X connection. */
+static unsigned long g_glx_visual_hint;
 static Display *xdisplay;
 static Window xwindow;
 static int g_x11_quiet_error;
@@ -106,6 +116,24 @@ static unsigned bounds_hits;
 static Display *host_display;
 void eom_gl_set_host_display(void *display) { host_display = (Display *)display; }
 
+/* Resolves a GL entry point from the active backend. While a native GLX
+ * context is current the XQuartz libGL owns dispatch; otherwise the process
+ * default (OpenGL.framework) is used. */
+static void *eom_gl_symbol(const char *name) {
+  if (eom_glx_is_current()) {
+    void *fn = eom_glx_resolve(name);
+    if (fn)
+      return fn;
+  }
+  return dlsym(RTLD_DEFAULT, name);
+}
+
+static void gl_dispatch_aliases_refresh(void) {
+#define EOM_LOAD(name) eom_##name = (__typeof__(&name))eom_gl_symbol(#name);
+  EOM_GL_ALIASES(EOM_LOAD)
+#undef EOM_LOAD
+}
+
 /* EOM_PRESENT=auto|shm|xputimage e EOM_PRESENT_BUFFERS=N (2..3). */
 static void present_config_from_env(void) {
   const char *m = getenv("EOM_PRESENT");
@@ -128,9 +156,13 @@ void elf_gl_init(void) {
   if (ready)
     return;
   ready = 1;
+  eom_gpu_caps_init();
   present_config_from_env();
   if (host_display) {
     xdisplay = host_display;
+    eom_gpu_caps_note_x11(1);
+    gl_dispatch_aliases_refresh();
+    eom_gpu_caps_report("init");
     return;
   }
   /* Xlib connects to a Unix socket in the kernel namespace, which does not
@@ -163,6 +195,9 @@ void elf_gl_init(void) {
             display ? display : "(null)",
             getenv("DISPLAY") ? getenv("DISPLAY") : "(null)",
             getenv("XAUTHORITY") ? getenv("XAUTHORITY") : "(null)", strerror(errno));
+  eom_gpu_caps_note_x11(xdisplay != NULL);
+  gl_dispatch_aliases_refresh();
+  eom_gpu_caps_report("init");
 }
 
 static void readback_and_put(void) {
@@ -231,8 +266,57 @@ static int present(void) {
 
 static int hw_enabled(void) { return getenv("EOM_GL_HARDWARE") != NULL; }
 
+/* Native GLX is part of the hardware path: it is tried when the app already
+ * opted into hardware rendering, when EOM_PRESENT=glx explicitly asks for it,
+ * or when a GLX context is already current. EOM_GLX_NATIVE=0 disables it and
+ * keeps the CGL FBO + presenter path. */
+static int glx_wanted(void) {
+  const char *v = getenv("EOM_GLX_NATIVE");
+  if (v && (!strcmp(v, "0") || !strcmp(v, "off")))
+    return 0;
+  const char *present = getenv("EOM_PRESENT");
+  return (v && strcmp(v, "0")) || (present && !strcmp(present, "glx")) ||
+         hw_enabled() || eom_glx_is_current();
+}
+
+/* Makes the XQuartz GLX context for the current window current. On success
+ * every GL entry point is refreshed from the GLX dispatch and the bridge FBO
+ * is retired (the drawable is the X11 window itself). */
+static int native_make_current(int core) {
+  if (!glx_wanted() || !xdisplay || !xwindow)
+    return 0;
+  /* The guest visual is only a hint for the case where the guest's own Xlib
+   * connection has not flushed the window creation yet. */
+  if (!eom_glx_make_current_visual(xdisplay, xwindow, core, g_glx_visual_hint)) {
+    static int reported;
+    if (!reported && (getenv("ELFONMAC_DEBUG") || getenv("EOM_GPU_REPORT"))) {
+      reported = 1;
+      fprintf(stderr, "[EOM-GLX] native unavailable: %s (using CGL FBO path)\n",
+              eom_glx_last_error());
+    }
+    return 0;
+  }
+  gl_dispatch_aliases_refresh();
+  hw_state = 1;
+  g_core_mode = core ? 1 : 0;
+  hw_fbo = hw_color = hw_depth = 0;
+  hw_w = win_w > 0 ? win_w : 640;
+  hw_h = win_h > 0 ? win_h : 480;
+  eom_gpu_caps_report("glx");
+  return 1;
+}
+
 /* Creates the CGL context once and an RGBA8 FBO of the requested size. */
 static int hw_init(int width, int height) {
+  /* The native GLX drawable is the window: there is no bridge FBO to size,
+   * and CGLSetCurrentContext would switch away from the GLX context. */
+  if (eom_glx_is_current()) {
+    if (width > 0 && height > 0) {
+      hw_w = width;
+      hw_h = height;
+    }
+    return 1;
+  }
   if (g_core_mode)
     return 0; /* a core context is current: fixed-function setup is invalid */
   if (hw_state < 0 || width <= 0 || height <= 0 || width > 4096 || height > 4096)
@@ -452,9 +536,13 @@ static void *resolve_gl_proc(const char *name) {
       lookup = arb_core[k].to;
       break;
     }
-  void *fn = dlsym(RTLD_DEFAULT, lookup);
+  /* A native GLX context is dispatched by the XQuartz libGL: resolving from
+   * the framework there would operate on a different context. */
+  void *fn = eom_glx_is_current() ? eom_glx_resolve(lookup) : NULL;
+  if (!fn)
+    fn = dlsym(RTLD_DEFAULT, lookup);
   if (!fn && lookup != name)
-    fn = dlsym(RTLD_DEFAULT, name);
+    fn = eom_glx_is_current() ? eom_glx_resolve(name) : dlsym(RTLD_DEFAULT, name);
   if (g_gl_proc_cached < (int)(sizeof(g_gl_proc_cache) / sizeof(g_gl_proc_cache[0]))) {
     snprintf(g_gl_proc_cache[g_gl_proc_cached].name,
              sizeof(g_gl_proc_cache[0].name), "%s", name);
@@ -1184,6 +1272,20 @@ static int legacy_only_op(uint32_t op, const int64_t *i) {
 static void leave_core_mode(uint32_t op) {
   if (!g_core_mode)
     return;
+  if (eom_glx_is_current()) {
+    if (getenv("EOM_KEEP_CORE") || (g_core_evidence && !getenv("EOM_FORCE_LEGACY")))
+      return;
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[EOM-GLX] fixed-function op %u (evidence=%d): legacy GLX context\n",
+              op, g_core_evidence);
+    g_legacy_demoted = 1;
+    g_core_mode = 0;
+    if (native_make_current(0))
+      return;
+    /* A core GLX context cannot serve fixed-function calls; keep it. */
+    g_core_mode = 1;
+    return;
+  }
   /* Diagnostic: keep the core context even when the app issues
    * fixed-function commands (they become GL errors instead of switching to
    * the 2.1 compatibility context). */
@@ -1533,6 +1635,12 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     int width = (int)d[2], height = (int)d[3];
     g_viewport[0] = (int)d[0]; g_viewport[1] = (int)d[1];
     g_viewport[2] = width; g_viewport[3] = height;
+    if (eom_glx_is_current()) {
+      if (width > 0 && height > 0) { hw_w = width; hw_h = height; }
+      glViewport((GLint)d[0], (GLint)d[1], (GLsizei)width, (GLsizei)height);
+      *result = 0;
+      return 1;
+    }
     if (g_core_mode) {
       /* The core FBO is sized by the EGL surface; honor the app's viewport. */
       glViewport((GLint)d[0], (GLint)d[1], (GLsizei)width, (GLsizei)height);
@@ -1555,6 +1663,22 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     return 1;
   case GL_OP_MAKECURRENT:
     xwindow = (Window)(uintptr_t)i[0];
+    if (i[1])
+      g_glx_visual_hint = (unsigned long)i[1];
+    if (!i[0]) {
+      if (eom_glx_is_current()) {
+        eom_glx_release_current();
+        gl_dispatch_aliases_refresh();
+        hw_state = 0;
+        *result = 1;
+        return 1;
+      }
+      break;
+    }
+    if (native_make_current(0)) {
+      *result = 1;
+      return 1;
+    }
     /* A legacy context request after a failed GL3+ attempt: go back to the
      * legacy CGL context (and its own FBO). */
     if (g_core_mode) {
@@ -1724,7 +1848,9 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_DRAWBUFFER:
     if (hw_state != 1)
       return 0;
-    glDrawBuffer(GL_COLOR_ATTACHMENT0_EXT);
+    /* The bridge FBO has a single color attachment; a GLX default drawable
+     * keeps the app's requested buffer (GL_BACK/GL_FRONT). */
+    glDrawBuffer(eom_glx_is_current() ? (GLenum)i[0] : GL_COLOR_ATTACHMENT0_EXT);
     break;
   case GL_OP_GETSTRING: {
     if (hw_state != 1)
@@ -1770,6 +1896,18 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     break;
   }
   case GL_OP_SWAPBUFFERS:
+    if (eom_glx_is_current()) {
+      /* i[1] is the guest's drawable: follow it when it is not the window
+       * that was made current (multi-window apps). i[0] is the guest
+       * Display*, which is not a host Xlib pointer and is never used. */
+      Window target = (Window)(uintptr_t)i[1];
+      if (target && target != xwindow) {
+        xwindow = target;
+        native_make_current(g_core_mode);
+      }
+      *result = eom_glx_swap();
+      return 1;
+    }
     *result = hw_present();
     return 1;
   case GL_OP_GETFLOATV:
@@ -2338,12 +2476,21 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
                                            (void *)(uintptr_t)i[1]);
     return 1;
   case GL_OP_CREATE_CONTEXT:
+    if (glx_wanted() && xdisplay) {
+      *result = 1; /* created per drawable at make-current time */
+      return 1;
+    }
     *result = core_create_context();
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-CORE] create context -> %lld\n", (long long)*result);
     return 1;
   case GL_OP_EGL_MAKECURRENT: {
     if (!i[0]) { /* release current */
+      if (eom_glx_is_current()) {
+        eom_glx_release_current();
+        gl_dispatch_aliases_refresh();
+        hw_state = 0;
+      }
       *result = 1;
       return 1;
     }
@@ -2370,6 +2517,10 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     }
     win_w = (int)ww;
     win_h = (int)hh;
+    if (native_make_current(1)) {
+      *result = 1;
+      return 1;
+    }
     *result = core_make_current(win_w, win_h);
     if (getenv("EOM_GL_CALLS")) {
       GLint mm = 0;
@@ -2386,6 +2537,10 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     return 1;
   }
   case GL_OP_EGL_SWAP:
+    if (eom_glx_is_current()) {
+      *result = eom_glx_swap();
+      return 1;
+    }
     *result = hw_present();
     return 1;
   default:
@@ -2407,14 +2562,21 @@ int64_t elf_gl_dispatch(elf_gl_call_t *c) {
   if (c->op == GL_OP_GLX_CURRENT)
     return (uint64_t)c->i[0] < 3 ? (int64_t)glx_current[c->i[0]] : 0;
   if (c->op == GL_OP_GLX_BIND) {
-    if (!c->i[2] && hw_enabled() && CGLSetCurrentContext(NULL) != kCGLNoError)
-      return 0;
+    if (!c->i[2]) {
+      if (eom_glx_is_current()) {
+        eom_glx_release_current();
+        gl_dispatch_aliases_refresh();
+        hw_state = 0;
+      } else if (hw_enabled() && CGLSetCurrentContext(NULL) != kCGLNoError) {
+        return 0;
+      }
+    }
     for (size_t i = 0; i < 3; i++)
       glx_current[i] = (uint64_t)c->i[i];
     return 1;
   }
   elf_gl_init();
-  if (hw_enabled()) {
+  if (hw_enabled() || eom_glx_is_current()) {
     int64_t result = 0;
     /* CGL is not thread-safe and several guest threads can reach the
      * bridge: serialize the host GL calls. */

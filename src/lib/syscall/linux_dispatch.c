@@ -4511,6 +4511,9 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_
     fprintf(stderr, "[SIG] leave sig=%d r=%d\n", sig, r);
   return RET(r);
 }
+/* Signals 32-64 have no Darwin counterpart, so their blocked state lives
+ * only here; the host mask carries 1-31. */
+static __thread uint64_t tls_guest_sig_blocked;
 long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sigsetsize) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   frame_check("sigprocmask");

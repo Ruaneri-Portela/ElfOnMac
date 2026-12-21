@@ -8,6 +8,9 @@ set(COMMON_SOURCES
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
   src/lib/bind/graphics/x11_present.c
+  src/lib/bind/graphics/gpu_caps.c
+  src/lib/bind/graphics/glx_backend.c
+
   src/lib/bind/audio/openal.c
   src/lib/bind/graphics/opencl.c
   src/lib/bind/graphics/opencl_handles.c
@@ -27,6 +30,7 @@ set(COMMON_SOURCES
   src/lib/net/interface_policy.c
   src/lib/net/abstract_unix.c
   src/lib/proc/peer_channel.c
+
   src/lib/sys/host_compat.c
   src/lib/fs/path_resolver.c
   src/lib/bind/libc/bridge.c
@@ -133,6 +137,7 @@ endif()
 # XQuartz's libXext is universal; Homebrew's is arm64-only and would be
 # ignored by an x86_64 link.
 find_library(XEXT_LIBRARY Xext HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/X11/lib /usr/local/lib)
+
 if(NOT XEXT_LIBRARY)
   message(FATAL_ERROR "libXext not found; install libxext or XQuartz")
 endif()

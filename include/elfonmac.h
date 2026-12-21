@@ -663,6 +663,7 @@ long hook_munmap_g(void *addr, size_t len);
 int eom_guest_stack_exec(void);
 /* Publish the cross-process memory service (started at guest startup). */
 void eom_peer_server_start(void);
+
 size_t eom_guest_stack_bytes(size_t fallback);
 
 /* Patch de syscalls em modulo compartilhado carregado. */

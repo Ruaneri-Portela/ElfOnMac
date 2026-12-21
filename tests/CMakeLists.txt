@@ -114,6 +114,37 @@ if(NOT APPLE)
   target_link_libraries(gl_software_test PRIVATE m)
 endif()
 
+# Native GLX backend against the stock XQuartz server. Skips (77) when no
+# display is available; CI without XQuartz therefore stays green.
+if(APPLE AND X11_LIBRARY)
+  eom_regression(glx_native glx_native_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/glx_backend.c
+    ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c
+    ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c)
+  target_include_directories(glx_native_test PRIVATE ${X11_INCLUDE_DIR}
+    ${EOM_ROOT}/src/lib/bind/graphics ${CMAKE_BINARY_DIR}/hostinclude)
+  target_link_libraries(glx_native_test PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY}
+    "-framework OpenGL" "-framework IOSurface" "-framework CoreFoundation")
+  set_tests_properties(glx_native_regression PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# IOSurface <-> GL <-> Metal interoperability. Headless: needs CGL and a GPU,
+# not an X server. Skips (77) where the frameworks are unavailable.
+if(APPLE)
+  eom_regression(gpu_interop gpu_interop_test.m)
+  target_link_libraries(gpu_interop_test PRIVATE
+    "-framework OpenGL" "-framework IOSurface" "-framework Metal"
+    "-framework CoreFoundation")
+  set_tests_properties(gpu_interop_regression PROPERTIES SKIP_RETURN_CODE 77)
+
+  # NV12 (VideoToolbox layout) -> Metal GPU conversion -> BGRA IOSurface.
+  eom_regression(va_nv12_metal va_nv12_metal_test.m)
+  target_link_libraries(va_nv12_metal_test PRIVATE
+    "-framework Metal" "-framework IOSurface" "-framework CoreVideo"
+    "-framework CoreFoundation" "-framework Foundation")
+  set_tests_properties(va_nv12_metal_regression PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # The legacy syscall shim currently targets Linux amd64 only.
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
   eom_regression(glx_abi glx_abi_test.c ${EOM_ROOT}/src/lib/bind/gl_shim.c)
@@ -141,4 +172,14 @@ if(EOM_VULKAN_HEADERS)
     ${EOM_ROOT}/src/lib/bind/vulkan_native_shim.c)
   target_include_directories(vulkan_shim_test PRIVATE ${EOM_VULKAN_HEADERS})
   target_compile_definitions(vulkan_shim_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
+  # Vulkan -> IOSurface -> Metal import (VK_EXT_metal_objects). Skips (77)
+  # without an ICD that supports it; KosmicKrisp does not, MoltenVK does.
+  find_library(VULKAN_LIBRARY vulkan PATHS /opt/homebrew/lib /opt/local/lib /usr/local/lib)
+  if(APPLE AND VULKAN_LIBRARY)
+    eom_regression(gpu_vulkan_interop gpu_vulkan_interop_test.m)
+    target_include_directories(gpu_vulkan_interop_test PRIVATE ${EOM_VULKAN_HEADERS})
+    target_link_libraries(gpu_vulkan_interop_test PRIVATE ${VULKAN_LIBRARY}
+      "-framework IOSurface" "-framework Metal" "-framework CoreFoundation")
+    set_tests_properties(gpu_vulkan_interop_regression PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
