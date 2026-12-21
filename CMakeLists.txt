@@ -25,6 +25,9 @@ else()
   endif()
   enable_language(OBJC)
   include(cmake/Launcher.cmake)
+  # Guest modules (modules/{gpu,va,libc}); opt-in targets, see
+  # cmake/GuestModules.cmake.
+  include(cmake/GuestModules.cmake)
 endif()
 
 if(BUILD_TESTING)

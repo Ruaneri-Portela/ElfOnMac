@@ -326,10 +326,11 @@ GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int di
     else if (a[0] == 0x9126) profile = a[1]; /* GLX_CONTEXT_PROFILE_MASK_ARB */
   }
   /* Apple exposes only a legacy 2.1 compatibility context or a 3.2/4.1 core
-   * one. Honor an explicit compatibility request (or a pre-3.0 version);
-   * a 3.0+ request without a profile keeps the core context, which is the
-   * only way to get GL 3 features on macOS. */
-  if ((profile & 0x2) || (profile == 0 && (major == 0 || major < 3)))
+   * one. There is no >= 3 compatibility profile on macOS, so a 3.0+ request
+   * (even one asking for a compatibility profile) gets the core context,
+   * which is the only way to provide GL 3 features here. A pre-3.0 or
+   * version-less request keeps the legacy context. */
+  if (major == 0 || major < 3)
     return (GLXContext)1;
   if (!gl_call(CREATE_CONTEXT,0,0,0,0,0,0))
     return 0;
@@ -741,7 +742,12 @@ XVisualInfo *glXGetVisualFromFBConfig(void *d, GLXFBConfig c) {
 GLXContext glXCreateNewContext(void *d, GLXFBConfig c, int renderType, GLXContext share, int direct) {
   (void)c; (void)renderType; (void)share; (void)direct;
   if (!d) return 0;
-  return (GLXContext)1;
+  /* Same policy as glXCreateContext: prefer the core context, which is the
+   * only one that can expose GL >= 3.2 on macOS. */
+  int ok = (int)gl_call(CREATE_CONTEXT,0,0,0,0,0,0);
+  if (!ok)
+    return (GLXContext)1;
+  return EOM_CORE_CONTEXT;
 }
 int glXIsDirect(void *d, GLXContext c) { (void)d; (void)c; return 1; }
 

@@ -781,9 +781,8 @@ static int load_guest_dependency(const char *name, unsigned machine,
     return 0;
   }
   const char *dir = getenv("ELFONMAC_LIB_PATH");
-  if (!dir) dir = "/tmp/elfonmac_lib";
   char path[EOM_PATH_CAP];
-  if (snprintf(path, sizeof(path), "%s/%s", dir, name) < (int)sizeof(path) &&
+  if (dir && snprintf(path, sizeof(path), "%s/%s", dir, name) < (int)sizeof(path) &&
       !elf_dyn_load(path)) {
     if (loaded) snprintf(loaded, loaded_cap, "%s", path);
     return 1;

@@ -97,8 +97,8 @@ These checks establish basic execution on both ISAs and loading of the universal
   3/3 ffplay runs completed with the hardware renderer (2026-12-19). Timed
   waits and bitset masks still use the queue.
 - `thunar` starts and stays up with `--x11`/`--pulseaudio`, including under
-  `--gl`, after the `SOCK_SEQPACKET`, memfd-seal and exec-policy fixes
-  (2026-12-19). Under `--gl`, execs now keep the in-process path unless the
+  `--gpu`, after the `SOCK_SEQPACKET`, memfd-seal and exec-policy fixes
+  (2026-12-19). Under `--gpu`, execs now keep the in-process path unless the
   process already created a CGL context or the target ELF links GL/EGL/Vulkan;
   GL targets (`glxgears`) still run at 140-170 FPS. The remaining warnings are
   the missing `dbus-launch` (Xfconf/thumbnailer).
@@ -136,3 +136,10 @@ Do not silently re-enable a disabled workflow.
   so cc1 starts with corrupted internal state. Independent of the x18 strategy
   and not the input file mmap (stdin reproduces). cc1 is stripped at the
   crashing function, so the faulting pc is not symbolized yet.
+- **VA-API H.264 hardware decode rejects some B-frame pictures**: on the M4
+  Pro, streams with B-frames intermittently return
+  `kVTVideoDecoderBadDataErr (-12909)` from the remote VideoToolbox decoder.
+  The same access units decode in a native VideoToolbox probe, and forcing the
+  original SPS/PPS does not change it. This is the documented B-frame
+  limitation of the VA-API row; software decode (`--hwdec=no`) is unaffected,
+  and `--hwdec=vaapi-copy` falls back to software.

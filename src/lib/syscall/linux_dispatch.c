@@ -3631,14 +3631,18 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         /* Diagnostic: does the frame corruption need the handler at all? */
       } else if (s.flags & 0x4UL) {
         void (*fn)(int, void *, void *) = (void (*)(int, void *, void *))s.handler;
+        eom_x18_guest_enter();
         fn(lsig, fake, lu);
+        eom_x18_guest_leave();
         if (guard_page) {
           mprotect(guard_page, guard_len, PROT_READ | PROT_WRITE);
           guard_page = NULL;
         }
       } else {
         void (*fn)(int) = (void (*)(int))s.handler;
+        eom_x18_guest_enter();
         fn(lsig);
+        eom_x18_guest_leave();
       }
 #if defined(__aarch64__) || defined(__arm64__)
       /* A plain guest brk (not an ElfOnMac trap: those were emulated before
@@ -3725,26 +3729,23 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   }
 #endif
   eom_resume_guest(uctx);
-  EOM_WRITE_TP(old_tp ? old_tp : g_host_tp);
+  /* Darwin owns TPIDR_EL0 in custom mode; it contains the x18 mode bit.
+   * The signal wrapper restores that mode through the public API. */
+  if (eom_x18_strategy() != EOM_X18_STRATEGY_CUSTOM)
+    EOM_WRITE_TP(old_tp ? old_tp : g_host_tp);
 
   g_sig_bridge_seq++;
   bridge_depth--;
 }
 
-/* Signal entry: the bridge runs macOS code, so leave the guest x18 ABI
- * first. The interrupted x18 stays in the signal context and is restored by
- * the resume path; nothing re-enables the custom ABI here because the
- * sigreturn trampoline is macOS code too. The next trampoline exit does. */
 static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
 #if defined(__aarch64__) || defined(__arm64__)
-  /* custom/legacy: the OS ABI already preserves x18 across the signal, so
-   * do not drop it here (dropping would force a re-enable before sigreturn,
-   * and without it the kernel resumes with the macOS-side x18). The
-   * shadow/rewrite modes still suspend because they reload x18 themselves. */
-  if (!eom_x18_native_abi())
-    eom_x18_suspend();
+  struct eom_x18_signal_state state = eom_x18_signal_enter();
 #endif
   eom_sig_bridge(sig, info, uctx);
+#if defined(__aarch64__) || defined(__arm64__)
+  eom_x18_signal_leave(state);
+#endif
 }
 
 long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_sigaction *old,
@@ -4184,6 +4185,10 @@ long hook_wait4(int pid, int *status, int options, void *rusage) {
     return 0; /* WNOHANG: leave output buffers unchanged */
   if (WIFEXITED(st) || WIFSIGNALED(st))
     eom_guest_reaped(r);
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[WAIT4] pid=%d reaped -> %d st=%#x exited=%d sig=%d code=%d\n", pid, (int)r,
+            st, WIFEXITED(st) ? 1 : 0, WIFSIGNALED(st) ? WTERMSIG(st) : 0,
+            WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   if (elf_debug())
     fprintf(stderr, "[DBG] wait4(self=%d,pid=%d,opt=%x) -> %d st=%#x exited=%d sig=%d code=%d\n",
             getpid(), pid, options, (int)r, st, WIFEXITED(st) ? 1 : 0,
@@ -4312,9 +4317,59 @@ long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev) {
  * not enforced on writes. */
 #define EOM_SEAL_FDS 4096
 #define EOM_SEAL_BITS 0x1f
+#define EOM_SEALED_FILES 64
 static unsigned char g_memfd_fd[EOM_SEAL_FDS];
 static unsigned char g_memfd_seals[EOM_SEAL_FDS];
+/* Seals belong to the file, not the descriptor: an fd received over
+ * SCM_RIGHTS (Firefox shares sealed memfds between processes) must report the
+ * seals added by its creator, or the receiver rejects it as unsafe to map. */
+static struct sealed_file {
+  dev_t dev;
+  ino_t ino;
+  unsigned char seals;
+} g_sealed_files[EOM_SEALED_FILES];
+static size_t g_sealed_file_count;
 static pthread_mutex_t g_seal_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Seals must survive exec: Firefox creates a sealed memfd in the parent,
+ * sends it to a content process and the receiver re-validates it. The temp
+ * file carries its seals as an extended attribute so any process holding an
+ * fd to it reports the same F_GET_SEALS answer. */
+#define EOM_SEAL_XATTR "user.eom.seals"
+
+static int seal_xattr_get(int fd, unsigned char *seals) {
+#ifdef __APPLE__
+  unsigned char v = 0;
+  if (fgetxattr(fd, EOM_SEAL_XATTR, &v, 1, 0, 0) == 1) {
+    *seals = v;
+    return 1;
+  }
+#else
+  (void)fd;
+  (void)seals;
+#endif
+  return 0;
+}
+
+static void seal_xattr_set(int fd, unsigned char seals) {
+#ifdef __APPLE__
+  (void)fsetxattr(fd, EOM_SEAL_XATTR, &seals, 1, 0, 0);
+#else
+  (void)fd;
+  (void)seals;
+#endif
+}
+
+static struct sealed_file *sealed_file_find(struct stat *st, int create) {
+  for (size_t i = 0; i < g_sealed_file_count; i++)
+    if (g_sealed_files[i].dev == st->st_dev && g_sealed_files[i].ino == st->st_ino)
+      return &g_sealed_files[i];
+  if (!create || g_sealed_file_count == EOM_SEALED_FILES)
+    return NULL;
+  struct sealed_file *f = &g_sealed_files[g_sealed_file_count++];
+  *f = (struct sealed_file){st->st_dev, st->st_ino, 0};
+  return f;
+}
 
 static void seal_mark(int fd, int memfd) {
   if (fd < 0 || fd >= EOM_SEAL_FDS)
@@ -4353,18 +4408,28 @@ static long seal_cmd(int fd, int cmd, long arg) {
    * file is treated as sealable. */
   if (!S_ISREG(st.st_mode))
     return fail(22);
-  if (fd >= EOM_SEAL_FDS)
-    return cmd == 1034 ? 0 : (arg & ~(long)EOM_SEAL_BITS ? fail(22) : 0);
   pthread_mutex_lock(&g_seal_lock);
+  struct sealed_file *sf = sealed_file_find(&st, cmd != 1034);
+  unsigned char known = fd >= 0 && fd < EOM_SEAL_FDS ? g_memfd_seals[fd] : 0;
+  if (sf && sf->seals > known)
+    known = sf->seals;
+  unsigned char file_seals = 0;
+  if (seal_xattr_get(fd, &file_seals) && file_seals > known)
+    known = file_seals;
   long r;
   if (cmd == 1034) /* F_GET_SEALS */
-    r = g_memfd_seals[fd];
-  else if (g_memfd_seals[fd] & 0x1) /* F_SEAL_SEAL */
+    r = known;
+  else if (known & 0x1) /* F_SEAL_SEAL */
     r = fail(1);
   else if (arg & ~(long)EOM_SEAL_BITS)
     r = fail(22);
   else {
-    g_memfd_seals[fd] = (unsigned char)(g_memfd_seals[fd] | arg);
+    known |= (unsigned char)arg;
+    if (fd >= 0 && fd < EOM_SEAL_FDS)
+      g_memfd_seals[fd] = known;
+    if (sf)
+      sf->seals = known;
+    seal_xattr_set(fd, known);
     r = 0;
   }
   pthread_mutex_unlock(&g_seal_lock);
@@ -5338,6 +5403,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, 
         g_vfork_wr_fd = high;
     }
     EOM_WRITE_TP(g_host_tp);
+    eom_x18_fork_child();
     /* The child returns through the same executable trampoline as the
      * parent. JIT write mode disables instruction fetch on those pages. */
     if (pthread_jit_write_protect_supported_np())
@@ -6079,8 +6145,8 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
   if (elf_debug()) {
     const struct iovec *iv = (const struct iovec *)m->msg_iov;
     const unsigned char *head = iv && iv->iov_base && iv->iov_len ? iv->iov_base : NULL;
-    fprintf(stderr, "[MSG] send fd=%d iov=%zu ctl=%zu head=%02x%02x%02x%02x", fd,
-            (size_t)m->msg_iovlen, (size_t)m->msg_controllen, head ? head[0] : 0,
+    fprintf(stderr, "[MSG] send pid=%d tid=%d fd=%d iov=%zu ctl=%zu head=%02x%02x%02x%02x", (int)getpid(),
+            g_guest_tid, fd, (size_t)m->msg_iovlen, (size_t)m->msg_controllen, head ? head[0] : 0,
             head ? head[1] : 0, head ? head[2] : 0, head ? head[3] : 0);
     if (m->msg_control && m->msg_controllen >= sizeof(struct linux_cmsghdr)) {
       const struct linux_cmsghdr *lc = (const struct linux_cmsghdr *)m->msg_control;
@@ -6094,7 +6160,26 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
     }
     fprintf(stderr, "\n");
   }
-  return RET(sendmsg(fd, &mm, eom_host_msg_flags(flags)));
+  int host_flags = eom_host_msg_flags(flags);
+  ssize_t sent = sendmsg(fd, &mm, host_flags);
+  if (sent < 0 && errno == EMSGSIZE && mm.msg_controllen) {
+    /* A full Darwin UNIX stream can reject SCM_RIGHTS with EMSGSIZE even
+     * though draining the peer would let the same nonblocking send succeed. */
+    const struct cmsghdr *control = CMSG_FIRSTHDR(&mm);
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local);
+    int type;
+    socklen_t type_len = sizeof(type);
+    int status = (host_flags & MSG_DONTWAIT) ? O_NONBLOCK : fcntl(fd, F_GETFL);
+    if (control && control->cmsg_level == SOL_SOCKET && control->cmsg_type == SCM_RIGHTS &&
+        status >= 0 && (status & O_NONBLOCK) &&
+        getsockname(fd, (struct sockaddr *)&local, &local_len) == 0 &&
+        local.ss_family == AF_UNIX &&
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) == 0 && type == SOCK_STREAM)
+      return fail(11); /* Linux EAGAIN */
+    errno = EMSGSIZE;
+  }
+  return RET(sent);
 }
 long hook_recvmsg(int fd, void *msg, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -6169,9 +6254,9 @@ long hook_recvmsg(int fd, void *msg, int flags) {
     if (elf_debug()) {
       const struct iovec *iv = (const struct iovec *)m->msg_iov;
       const unsigned char *head = iv && iv->iov_base && iv->iov_len ? iv->iov_base : NULL;
-      fprintf(stderr, "[MSG] recv fd=%d r=%ld ctl=%zu head=%02x%02x%02x%02x", fd, r,
-              (size_t)m->msg_controllen, head ? head[0] : 0, head ? head[1] : 0,
-              head ? head[2] : 0, head ? head[3] : 0);
+      fprintf(stderr, "[MSG] recv pid=%d tid=%d fd=%d r=%ld ctl=%zu head=%02x%02x%02x%02x", (int)getpid(),
+              g_guest_tid, fd, r, (size_t)m->msg_controllen, head ? head[0] : 0,
+              head ? head[1] : 0, head ? head[2] : 0, head ? head[3] : 0);
       if (m->msg_control && m->msg_controllen >= sizeof(struct linux_cmsghdr)) {
         const struct linux_cmsghdr *lc = (const struct linux_cmsghdr *)m->msg_control;
         if (lc->cmsg_level == 1 && lc->cmsg_type == 1) {
@@ -6181,6 +6266,11 @@ long hook_recvmsg(int fd, void *msg, int flags) {
           for (int k = 0; k < nf && k < 4; k++)
             fprintf(stderr, "%d,", fds[k]);
         }
+      }
+      if (r > 0 && r <= 16) {
+        fprintf(stderr, " bytes:");
+        for (long k = 0; k < r; k++)
+          fprintf(stderr, " %02x", ((const unsigned char *)iv->iov_base)[k]);
       }
       fprintf(stderr, "\n");
     }
@@ -6432,6 +6522,9 @@ long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
     socklen_t pl = sizeof(pid);
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pl) == 0)
       uc.pid = pid;
+    if (elf_debug())
+      fprintf(stderr, "[PEERCRED] caller=%d fd=%d peer=%d uid=%u gid=%u\n", (int)getpid(), fd,
+              uc.pid, uc.uid, uc.gid);
     if (g_chroot_dir && *g_chroot_dir) {
       if (uc.uid == (unsigned int)getuid())
         uc.uid = 0;
@@ -6876,9 +6969,48 @@ void eom_open_fail_dump(void) {
     fprintf(stderr, "[OPENFAIL] errno=%d %s\n", e->err, e->path);
   }
 }
+/* /proc/self/fd/N reopens the descriptor's file. Following the materialized
+ * symlink fails for unlinked files (the memfd temp files): Firefox's
+ * read-only dup of a memfd goes through this path. Returns -1 when the path
+ * is not a self fd link, otherwise the new descriptor or a negative errno. */
+static long proc_self_fd_reopen(const char *path, int flags) {
+  if (!path || strncmp(path, "/proc/", 6))
+    return -1;
+  const char *p = path + 6;
+  if (!strncmp(p, "self/fd/", 8))
+    p += 8;
+  else if (!strncmp(p, "thread-self/fd/", 15))
+    p += 15;
+  else {
+    char *end;
+    long pid = strtol(p, &end, 10);
+    if (end == p || pid != (long)getpid() || strncmp(end, "/fd/", 4))
+      return -1;
+    p = end + 4;
+  }
+  char *end;
+  long n = strtol(p, &end, 10);
+  if (end == p || *end || n < 0 || n > INT_MAX)
+    return -1;
+  char host[64];
+  snprintf(host, sizeof(host), "/dev/fd/%ld", n);
+  int nfd = open(host, flags & 3);
+  if (nfd < 0)
+    nfd = fcntl((int)n, F_DUPFD_CLOEXEC, 0);
+  if (nfd < 0)
+    return fail(to_linux_errno(errno));
+  if (!(flags & LINUX_O_CLOEXEC)) {
+    int f = fcntl(nfd, F_GETFD);
+    if (f >= 0)
+      fcntl(nfd, F_SETFD, f & ~FD_CLOEXEC);
+  }
+  return nfd;
+}
 long hook_openat(int dirfd, const char *path, int flags, int mode) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-  long r = impl_openat(dirfd, path, flags, mode);
+  long r = proc_self_fd_reopen(path, flags);
+  if (r == -1)
+    r = impl_openat(dirfd, path, flags, mode);
   if (r < 0 && r > -4096) {
     eom_open_fail_t *e = &g_open_fails[g_open_fail_pos];
     e->err = (int)-r;
@@ -7637,8 +7769,12 @@ long hook_read_g(int fd, void *buf, size_t n) {
   if (elf_debug()) {
     uintptr_t tp;
     EOM_READ_TP(tp);
-    fprintf(stderr, "[DBG] read(%d,%p,%zu) -> %ld tp=%#llx", fd, buf, n, _r,
-            (unsigned long long)tp);
+    struct stat _st;
+    int _fs = fstat(fd, &_st) == 0 ? 1 : 0;
+    fprintf(stderr, "[DBG] read pid=%d tid=%d (%d,%p,%zu) -> %ld tp=%#llx ident=%s:%llu", (int)getpid(),
+            g_guest_tid, fd, buf, n, _r, (unsigned long long)tp,
+            !_fs ? "?" : S_ISSOCK(_st.st_mode) ? "sock" : S_ISFIFO(_st.st_mode) ? "fifo" : S_ISREG(_st.st_mode) ? "reg" : "other",
+            _fs ? (unsigned long long)_st.st_ino : 0ULL);
     if (_r > 0 && _r <= 8) {
       fprintf(stderr, " bytes:");
       for (long i = 0; i < _r; i++)
@@ -8239,8 +8375,20 @@ long hook_write_g(int fd, const void *buf, size_t n) {
     r = eventfd_write(fd, buf, n);
   else
     r = RET(write(fd, buf, n));
-  if (elf_debug())
-    fprintf(stderr, "[DBG] write(%d,%zu) -> %ld nl=%d\n", fd, n, r, nl_is_fd(fd));
+  if (elf_debug()) {
+    struct stat _wst;
+    int _wfs = fstat(fd, &_wst) == 0 ? 1 : 0;
+    fprintf(stderr, "[DBG] write pid=%d tid=%d (%d,%zu) -> %ld nl=%d ident=%s:%llu", (int)getpid(),
+            g_guest_tid, fd, n, r, nl_is_fd(fd),
+            !_wfs ? "?" : S_ISSOCK(_wst.st_mode) ? "sock" : S_ISFIFO(_wst.st_mode) ? "fifo" : S_ISREG(_wst.st_mode) ? "reg" : "other",
+            _wfs ? (unsigned long long)_wst.st_ino : 0ULL);
+    if (r > 0 && r <= 8 && buf) {
+      fprintf(stderr, " bytes:");
+      for (long i = 0; i < r; i++)
+        fprintf(stderr, " %02x", ((const unsigned char *)buf)[i]);
+    }
+    fprintf(stderr, "\n");
+  }
   return r;
 }
 /* ---- pidfd sobre kqueue (EVFILT_PROC/NOTE_EXIT) --------------------- */
@@ -11242,8 +11390,17 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
              * platform x18 on exception returns and libraries mapped by the
              * guest's ld.so never pass through the main load path. */
 #if defined(__aarch64__) || defined(__arm64__)
-            if (getenv("EOM_X18_REWRITE_LIBS") && !strcmp(getenv("EOM_X18_REWRITE_LIBS"), "1"))
-              (void)eom_x18_rewrite_mapping(fd, &ieh, r, (uint64_t)off, len, segment_start);
+            if (getenv("EOM_X18_REWRITE_LIBS") && !strcmp(getenv("EOM_X18_REWRITE_LIBS"), "1")) {
+              int patched =
+                  eom_x18_rewrite_mapping(fd, &ieh, r, (uint64_t)off, len, segment_start);
+              if (getenv("EOM_X18_REWRITE_DEBUG")) {
+                char rp[1024] = "?";
+                fcntl(fd, F_GETPATH, rp, sizeof(rp));
+                fprintf(stderr, "[X18-MAP] %s off=%#llx len=%#zx vaddr=%#llx patched=%d\n",
+                        rp, (unsigned long long)off, len, (unsigned long long)segment_start,
+                        patched);
+              }
+            }
 #endif
             if (stage_dbg) {
               uint32_t w;

@@ -54,7 +54,7 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A
 |---|---|
 | `ELFONMAC_VERBOSE=1` | loader/JIT progress, unmapped syscalls |
 | `ELFONMAC_DEBUG=1` | per-syscall + subsystem traces (`[DBG]`, `[THR]`, `[RECOVER-TP]`…) |
-| `ELFONMAC_LIB_PATH=<dir>` | guest `.so` shim lookup dir (default `/tmp/elfonmac_lib`; see `src/lib/bind/build.sh`, `src/lib/core/elf/README.md`) |
+| `ELFONMAC_LIB_PATH=<dir>` | guest `.so` shim lookup dir (default: `modules/gpu` beside the launcher; see `cmake/GuestModules.cmake`, `src/lib/core/elf/README.md`) |
 | `EOM_PTR_RECOVER=1` | enable pointer recovery in the `src/lib/core/loader.c` crash handler (off by default) |
 | `EOM_NO_PTR_RECOVER=1` | disable raw image-pointer recovery in `src/lib/syscall/linux_dispatch.c` |
 | `EOM_NO_BRIDGE=1` | disable the guest signal bridge in `src/lib/syscall/linux_dispatch.c` |
@@ -204,7 +204,7 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A
 |---|---|
 | `ELFONMAC_VERBOSE=1` | progresso do loader/JIT, syscalls não mapeadas |
 | `ELFONMAC_DEBUG=1` | rastros por syscall + subsistemas (`[DBG]`, `[THR]`, `[RECOVER-TP]`…) |
-| `ELFONMAC_LIB_PATH=<dir>` | diretório de shims `.so` do convidado (padrão `/tmp/elfonmac_lib`; veja `src/lib/bind/build.sh`, `src/lib/core/elf/README.pt-BR.md`) |
+| `ELFONMAC_LIB_PATH=<dir>` | diretório de shims `.so` do convidado (padrão: `modules/gpu` ao lado do launcher; veja `cmake/GuestModules.cmake`, `src/lib/core/elf/README.pt-BR.md`) |
 | `EOM_PTR_RECOVER=1` | liga a recuperação de ponteiros do crash handler em `src/lib/core/loader.c` (desligada por padrão) |
 | `EOM_NO_PTR_RECOVER=1` | desliga a recuperação de ponteiro de imagem bruta em `src/lib/syscall/linux_dispatch.c` |
 | `EOM_NO_BRIDGE=1` | desliga a ponte de sinais do convidado em `src/lib/syscall/linux_dispatch.c` |

@@ -132,11 +132,10 @@ exit successfully after playing a generated clip. A Parole window counts
 only as a startup check.
 
 ```sh
-sh scripts/build-gl-shim.sh assets/eom-alpine build/gl-shim
+cmake --build build --target modules
 python3 tests/alpine_gui_smoke.py build/ElfOnMac assets/eom-alpine \
-  build/gl-shim build/alpine-gui-results
-sh scripts/build-vaapi-shim.sh assets/eom-alpine build/vaapi-shim
-python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim
+  build/modules/gpu build/alpine-gui-results
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/va
 ```
 
 Select desktop entries by repeating `--app ID`, or add `--pulseaudio` to
@@ -184,7 +183,7 @@ The VideoToolbox bridge retains IOSurface-backed NV12 decoder frames and passes 
 Build the launcher and shim together, then run the strict native transcode regression on macOS:
 
 ```sh
-python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim --codec h264 --native-transcode
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/va --codec h264 --native-transcode
 ```
 
 The test checks native decode/encode log counts, no guest download during transcode, and the decoded output frame count. `EOM_VAAPI_DEBUG=1` enables bridge diagnostics. Set `EOM_VAAPI_DISABLE_ZERO_COPY=1` in the guest environment to exercise the legacy packed path. Run the existing roundtrip suite on both ARM64 and x86-64 (Rosetta) before merging.

@@ -24,9 +24,7 @@ The launcher automatically enables the bridge if the headers are found;
 otherwise it still builds and returns VK_ERROR_INCOMPATIBLE_DRIVER.
 
     cmake -S . -B build -DEOM_VULKAN_HEADERS=/path/to/include
-    cmake --build build
-    VULKAN_HEADERS=/path/to/include ELFONMAC_LIB_PATH=/tmp/eom-vulkan-arm64 \
-      sh src/lib/bind/build-vulkan.sh arm64
+    cmake --build build --target modules-gpu
 
 Use amd64 instead of arm64 for an Intel guest, and keep architecture-specific
 shim directories separate. The result is libvulkan.so.1 (ELF), not the

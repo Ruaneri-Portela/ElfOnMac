@@ -20,6 +20,10 @@ int main(void) {
   char c;
   assert(read(p[0], &c, 1) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
   assert(write(p[1], "X", 1) == 1);
+  struct pollfd pipe_poll = {p[0], 0x2 | 0x80, 0}; /* POLLPRI | POLLRDBAND */
+  assert(eom_host_poll_linux(&pipe_poll, 1, 0) == 0 && pipe_poll.revents == 0);
+  pipe_poll.events |= 1; /* POLLIN */
+  assert(eom_host_poll_linux(&pipe_poll, 1, 0) == 1 && pipe_poll.revents == 1);
   assert(read(p[0], &c, 1) == 1 && c == 'X');
   assert(close(p[0]) == 0 && close(p[1]) == 0);
   assert(eom_host_pipe2(p, 0) == 0);

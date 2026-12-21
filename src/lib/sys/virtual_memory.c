@@ -165,22 +165,20 @@ static void *fixed_alloc(size_t n,int prot,int flags,int fd,off_t off){
 /* True when [addr, addr+len) has no host mapping: the only case where a guest
  * hint can be honoured with MAP_FIXED without replacing anything. */
 static int host_range_free(uintptr_t addr,size_t len){
-  mach_vm_address_t cur=addr,end=addr+len;
-  while(cur<end){
-    mach_vm_address_t region=cur;
-    mach_vm_size_t size=0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count=VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object=MACH_PORT_NULL;
-    if(mach_vm_region(mach_task_self(),&region,&size,VM_REGION_BASIC_INFO_64,
-                      (vm_region_info_t)&info,&count,&object)!=KERN_SUCCESS)
-      return 1;
-    if(object!=MACH_PORT_NULL)mach_port_deallocate(mach_task_self(),object);
-    if(region>=end)return 1;
-    if(!size||region+size<=cur)return 0;
-    cur=region+size;
-  }
-  return 1;
+  if (len > UINTPTR_MAX - addr)
+    return 0;
+  mach_vm_address_t region = addr;
+  mach_vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t object = MACH_PORT_NULL;
+  kern_return_t kr = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &count, &object);
+  if (object != MACH_PORT_NULL)
+    mach_port_deallocate(mach_task_self(), object);
+  /* The first mapping at or after addr is enough. Advancing past an
+   * overlapping mapping can mistake the following gap for a free range. */
+  return kr == KERN_INVALID_ADDRESS || (kr == KERN_SUCCESS && region >= addr + len);
 }
 
 static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace,

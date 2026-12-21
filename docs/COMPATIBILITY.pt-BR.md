@@ -99,8 +99,8 @@ Esses testes comprovam execução básica nas duas ISAs e carregamento do bundle
   renderizador de hardware (19/12/2026). Esperas com timeout e máscaras bitset
   ainda usam a fila.
 - O `thunar` inicia e permanece aberto com `--x11`/`--pulseaudio`, inclusive
-  sob `--gl`, após as correções de `SOCK_SEQPACKET`, selos de memfd e política
-  de exec (19/12/2026). Sob `--gl`, o exec mantém o caminho em processo a menos
+  sob `--gpu`, após as correções de `SOCK_SEQPACKET`, selos de memfd e política
+  de exec (19/12/2026). Sob `--gpu`, o exec mantém o caminho em processo a menos
   que o processo já tenha criado um contexto CGL ou que o ELF alvo linke
   GL/EGL/Vulkan; alvos GL (`glxgears`) continuam rodando a 140-170 FPS. Os
   avisos restantes são do `dbus-launch` ausente (Xfconf/thumbnailer).
@@ -139,3 +139,10 @@ Mantenha a matriz atualizada com evidências. Recurso não está completo só po
   ou seja, o cc1 já inicia com estado interno corrompido. Independe da estratégia
   x18 e não é o mmap do arquivo de entrada (stdin reproduz). O cc1 está stripped
   na função que falha, então o pc do fault ainda não foi simbolizado.
+- **Decode H.264 por hardware via VA-API rejeita alguns quadros B**: no M4 Pro,
+  streams com B-frames falham intermitentemente com
+  `kVTVideoDecoderBadDataErr (-12909)` vindo do decoder remoto do
+  VideoToolbox. Os mesmos access units decodificam num probe nativo do
+  VideoToolbox, e forçar o SPS/PPS original não muda o resultado. É a
+  limitação de B-frames já documentada na linha VA-API; o decode por software
+  (`--hwdec=no`) não é afetado, e `--hwdec=vaapi-copy` cai para software.

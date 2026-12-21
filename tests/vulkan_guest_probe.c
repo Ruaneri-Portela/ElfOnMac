@@ -154,7 +154,7 @@ int main(void) {
       .applicationVersion = 1,
       .pEngineName = "ElfOnMac",
       .engineVersion = 1,
-      .apiVersion = (1u << 22),
+      .apiVersion = (1u << 22) | (1u << 12), /* Vulkan 1.1 */
   };
   VkInstanceCreateInfo create = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -224,9 +224,14 @@ int main(void) {
   struct {
     uint32_t type;
     void *next;
+    uint32_t enabled;
+  } swapchain_maintenance = {.type = 1000275000, .enabled = 1};
+  struct {
+    uint32_t type;
+    void *next;
     uint32_t flags[55];
     uint32_t guard;
-  } features = {.type = 1000059000, .guard = 0xa5a5a5a5};
+  } features = {.type = 1000059000, .next = &swapchain_maintenance, .guard = 0xa5a5a5a5};
   if (!get_features2) {
     write_text("Vulkan core vkGetPhysicalDeviceFeatures2 lookup FAIL\n");
     finish(1);
@@ -239,8 +244,13 @@ int main(void) {
       finish(1);
     }
   }
-  if (features.type != 1000059000 || features.next || features.guard != 0xa5a5a5a5) {
+  if (features.type != 1000059000 || features.next != &swapchain_maintenance ||
+      features.guard != 0xa5a5a5a5) {
     write_text("Vulkan vkGetPhysicalDeviceFeatures2 modified storage outside features FAIL\n");
+    finish(1);
+  }
+  if (swapchain_maintenance.enabled) {
+    write_text("Vulkan advertised unsupported swapchain maintenance FAIL\n");
     finish(1);
   }
   write_text("Vulkan 1.1 vkGetPhysicalDeviceFeatures2 lookup and call PASS\n");

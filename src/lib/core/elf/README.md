@@ -13,7 +13,7 @@ a guest:
 
 - reads `PT_DYNAMIC` and `DT_NEEDED` from the guest;
 - loads each `.so` from the directory pointed to by `ELFONMAC_LIB_PATH`
-  (default: `/tmp/elfonmac_lib`);
+  (default: `modules/gpu` beside the launcher);
 - maps `PT_LOAD` of `ET_DYN`, applies `R_X86_64_RELATIVE`, `GLOB_DAT`,
   `JUMP_SLOT` and `R_X86_64_64` relocations;
 - `elf_dyn_resolve()` is the **linkage connector**: when the guest asks
@@ -43,8 +43,8 @@ src/lib/core/loader.c  → reads the ELF, maps PT_LOAD, applies the bias
         → arch_enter() jumps to the guest entry point
 ```
 
-Build the modules with: `sh src/lib/bind/build.sh`
-(output goes to `${ELFONMAC_LIB_PATH:-/tmp/elfonmac_lib}`).
+Build the modules with: `cmake --build build --target modules`
+(output: `build/modules/{gpu,va,libc}`).
 
 ## Static guests
 

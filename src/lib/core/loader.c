@@ -767,12 +767,38 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             (unsigned long long)uc->uc_mcontext->__ss.__x[21],
             (unsigned long long)uc->uc_mcontext->__ss.__fp,
             (unsigned long long)uc->uc_mcontext->__ss.__lr);
+    if (getenv("ELFONMAC_DEBUG") && pc < 0x10000) {
+      uint64_t table = uc->uc_mcontext->__ss.__x[19];
+      fprintf(stderr,
+              "[CRASH] low pc=%#llx x7=%#llx x18=%#llx x19=%#llx\n",
+              (unsigned long long)pc,
+              (unsigned long long)uc->uc_mcontext->__ss.__x[7],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[18],
+              (unsigned long long)table);
+      for (int i = 0; i < 16; i++) {
+        uint64_t v = 0;
+        if (!crash_read(table + (uint64_t)i * 8, &v, sizeof(v)))
+          break;
+        fprintf(stderr, "[CRASH]   [x19+%#x]=%#llx\n", i * 8,
+                (unsigned long long)v);
+      }
+    }
     if (getenv("ELFONMAC_DEBUG")) {
       void *jt = eom_jit_stack_top();
       void *cf = eom_cur_frame();
       fprintf(stderr, "[CRASH] jit top=%p cur=%p used=%#llx clamp=%s\n", jt,
               cf, (unsigned long long)((uintptr_t)jt - (uintptr_t)cf),
               cf == (void *)((uintptr_t)jt - 0xF0000) ? "SIM" : "nao");
+      fprintf(stderr,
+              "[CRASH] x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx "
+              "x14=0x%llx x15=0x%llx x18=0x%llx\n",
+              (unsigned long long)uc->uc_mcontext->__ss.__x[4],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[5],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[6],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[7],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[14],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[15],
+              (unsigned long long)uc->uc_mcontext->__ss.__x[18]);
       fprintf(stderr,
               "[CRASH] x22=0x%llx x23=0x%llx x24=0x%llx x25=0x%llx "
               "x26=0x%llx x27=0x%llx x28=0x%llx\n",
@@ -1483,14 +1509,48 @@ static int sibling_shim_dir(char *out, size_t capacity, const char *name) {
 }
 
 /* Create CGL contexts lazily, after guest exec, because CGL is not fork-safe. */
+/* Guest modules live beside the launcher. The universal app bundle keeps one
+ * set per guest ISA (modules/<isa>/<kind>); single-architecture builds use the
+ * flat CMake output (modules/<kind>). */
+static const char *guest_isa_name(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+  return "aarch64";
+#else
+  return "x86_64";
+#endif
+}
+
+static int find_module_dir(char *out, size_t capacity, const char *kind, const char *file) {
+  char name[64];
+  if (snprintf(name, sizeof(name), "modules/%s/%s", guest_isa_name(), kind) <
+          (int)sizeof(name) &&
+      !sibling_shim_dir(out, capacity, name) && shim_present(out, file))
+    return 0;
+  if (snprintf(name, sizeof(name), "modules/%s", kind) < (int)sizeof(name) &&
+      !sibling_shim_dir(out, capacity, name) && shim_present(out, file))
+    return 0;
+  /* App bundle: Contents/MacOS/ElfOnMac -> Contents/Resources/modules. */
+  const char *exe = g_loader_abs;
+  const char *slash = exe ? strrchr(exe, '/') : NULL;
+  char candidate[EOM_PATH_CAP];
+  if (slash &&
+      snprintf(candidate, sizeof(candidate), "%.*s/../Resources/modules/%s/%s",
+               (int)(slash - exe), exe, guest_isa_name(), kind) < (int)sizeof(candidate)) {
+    char resolved[EOM_PATH_CAP];
+    if (realpath(candidate, resolved) && shim_present(resolved, file) &&
+        snprintf(out, capacity, "%s", resolved) < (int)capacity)
+      return 0;
+  }
+  return -1;
+}
+
 static int enable_guest_gpu(int rooted) {
   char sibling[EOM_PATH_CAP];
   const char *shim = getenv("ELFONMAC_LIB_PATH");
   if (!shim || !*shim) {
-    shim = "/tmp/elfonmac_lib";
-    if (!sibling_shim_dir(sibling, sizeof(sibling), "gl-shim") &&
-        shim_present(sibling, "libGL.so.1"))
-      shim = sibling;
+    if (find_module_dir(sibling, sizeof(sibling), "gpu", "libGL.so.1"))
+      return -1;
+    shim = sibling;
   }
   if (!shim_present(shim, "libGL.so.1") || prepend_guest_shims(shim, "/run/eom/gl", rooted))
     return -1;
@@ -1515,7 +1575,7 @@ static int enable_guest_vaapi(int rooted) {
   char sibling[EOM_PATH_CAP];
   const char *shim = getenv("ELFONMAC_VAAPI_LIB_PATH");
   if (!shim || !*shim) {
-    if (sibling_shim_dir(sibling, sizeof(sibling), "vaapi-shim"))
+    if (find_module_dir(sibling, sizeof(sibling), "va", "elfonmac_drv_video.so"))
       return -1;
     shim = sibling;
   }
@@ -1554,6 +1614,27 @@ uintptr_t g_guest_tp_good;
 const uint64_t *g_guest_auxv;
 const char **g_guest_envp;
 int g_guest_envc;
+/* Owned copy of the environment handed to the next guest image. environ can
+ * be reallocated by setenv/unsetenv between image setup and arch_enter (apk
+ * triggers do exactly that), so a borrowed pointer is not safe. */
+static const char **env_snapshot(const char *const *src, int count) {
+  static const char *snap[4096];
+  static char *owned[4096];
+  static int owned_n;
+  for (int i = 0; i < owned_n; i++)
+    free(owned[i]);
+  owned_n = 0;
+  if (count > 4095)
+    count = 4095;
+  for (int i = 0; i < count; i++) {
+    char *copy = src && src[i] ? strdup(src[i]) : NULL;
+    snap[i] = copy ? copy : "";
+    if (copy)
+      owned[owned_n++] = copy;
+  }
+  snap[count] = NULL;
+  return snap;
+}
 void **g_applet_main;
 const char *g_applet_names;
 const char *g_applet_names_end;
@@ -2125,8 +2206,8 @@ static void print_help(const char *prog) {
 "                             (socket and Xauthority under /dev/x11)\n"
 "  --pulseaudio               verify and forward PulseAudio\n"
 "                             (socket, cookie under /dev/pulseaudio)\n"
- "  --gpu                      expose host OpenGL plus Vulkan/GLES shims\n"
- "                             (--gl is an alias; ELFONMAC_LIB_PATH overrides the directory)\n"
+ "  --gpu                      expose host OpenGL/OpenCL plus Vulkan/GLES/OpenAL shims\n"
+ "                             (ELFONMAC_LIB_PATH overrides the directory)\n"
  "  --vaapi                    enable the VideoToolbox VA-API shim\n"
  "  --sensors                  expose host sensors in /sys (battery, SMC\n"
  "                             temperature and fans via hwmon)\n"
@@ -2153,8 +2234,8 @@ static void print_help(const char *prog) {
 "Environment (all optional):\n"
 "\n"
 " Guest behaviour:\n"
- "  ELFONMAC_LIB_PATH=DIR      guest .so shim lookup dir\n"
- "  ELFONMAC_VAAPI_LIB_PATH=DIR  guest VA-API shim directory (default: vaapi-shim beside ElfOnMac)\n"
+ "  ELFONMAC_LIB_PATH=DIR      guest .so shim lookup dir (default: modules/gpu)\n"
+ "  ELFONMAC_VAAPI_LIB_PATH=DIR  guest VA-API shim directory (default: modules/va)\n"
 "  ELFONMAC_VULKAN_LIBRARY=FILE  MoltenVK dylib for the Vulkan shim\n"
 "  ELFONMAC_LIBC_STUB=1|0     force/disable the libc bridge\n"
 "  ELFONMAC_GUEST_PAGE_SIZE=N page size reported to the guest (4096..65536)\n"
@@ -2290,6 +2371,7 @@ static const size_t x86_image_reservation_size = 64ULL * 1024 * 1024;
 #endif
 
 int eom_main(int argc, const char **argv) {
+  eom_x18_capture_host();
   if (getenv("ELFONMAC_DEBUG")) {
     Dl_info info;
     if (dladdr((void *)eom_main, &info) && info.dli_fbase)
@@ -2410,7 +2492,7 @@ int eom_main(int argc, const char **argv) {
       continue;
     }
     if (!strcmp(opt, "--x11") || !strcmp(opt, "--pulseaudio") ||
-        !strcmp(opt, "--gpu") || !strcmp(opt, "--gl") || !strcmp(opt, "--vaapi")) {
+        !strcmp(opt, "--gpu") || !strcmp(opt, "--vaapi")) {
       if (inline_val) {
         fprintf(stderr, "[-] %s takes no argument\n", opt);
         return 1;
@@ -2542,8 +2624,8 @@ int eom_main(int argc, const char **argv) {
     return 1;
   }
   if (enable_vaapi && enable_guest_vaapi(rooted)) {
-    fprintf(stderr, "[-] --vaapi: %s (run scripts/build-vaapi-shim.sh or set "
-                    "ELFONMAC_VAAPI_LIB_PATH)\n", strerror(errno));
+    fprintf(stderr, "[-] --vaapi: %s (run cmake --build build --target modules-va "
+                    "or set ELFONMAC_VAAPI_LIB_PATH)\n", strerror(errno));
     return 1;
   }
   if (enable_x11 && enable_guest_x11(rooted)) {
@@ -3025,6 +3107,9 @@ int eom_main(int argc, const char **argv) {
   {
     const char *nm = strrchr(elf_path, '/');
     eom_add_module((uintptr_t)base, (size_t)(hi - lo), nm ? nm + 1 : elf_path);
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[LOAD] base=%#lx span=%#lx vmin=%#lx %s\n", (unsigned long)(uintptr_t)base,
+              (unsigned long)(hi - lo), (unsigned long)vmin, nm ? nm + 1 : elf_path);
   }
 
   /* Secoes executaveis: usadas pelo JIT para nao confundir dados com code */
@@ -4264,7 +4349,7 @@ int eom_main(int argc, const char **argv) {
     extern void eom_libc_set_invocation(char *);
     int ne = 0;
     while (environ && environ[ne]) ne++;
-    g_guest_envp = (const char **)environ;
+    g_guest_envp = env_snapshot((const char *const *)environ, ne);
     g_guest_envc = ne;
     /* TMPDIR do host aponta para fora da visao do convidado (chroot) ou para
      * um /tmp compartilhado; /tmp do convidado e sempre o diretorio gerado.
@@ -4305,7 +4390,7 @@ int eom_main(int argc, const char **argv) {
             patched_env[np++] = environ[i];
         }
         patched_env[np] = NULL;
-        g_guest_envp = patched_env;
+        g_guest_envp = env_snapshot(patched_env, np);
         g_guest_envc = np;
       }
     }
@@ -4342,8 +4427,7 @@ int eom_main(int argc, const char **argv) {
   /* Native guest ld.so owns its dependencies; these shims are x86-64 only. */
   if (!use_libc_stub && !has_interp && eh.e_machine == EM_X86_64) {
     const char *libdir = getenv("ELFONMAC_LIB_PATH");
-    if (!libdir) libdir = "/tmp/elfonmac_lib";
-    for (int i = 0; i < eh.e_phnum; i++) {
+    for (int i = 0; libdir && i < eh.e_phnum; i++) {
       Elf64_Phdr ph;
       pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
       if (ph.p_type != PT_DYNAMIC) continue;

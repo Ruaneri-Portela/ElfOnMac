@@ -4,8 +4,9 @@
 
 **Status: experimental vector-add slice.** A Linux guest shim, host dispatch
 and ELF loading are implemented for a small OpenCL 1.2 API subset. A vector-add
-guest has passed on the tested Apple Silicon and Intel Macs. This is not
-evidence of general OpenCL application compatibility.
+guest has passed on the tested Apple Silicon and Intel Macs, and `clinfo`
+enumerates the Apple platform and device through the shim. This is not evidence
+of general OpenCL application compatibility.
 
 ## Host runtime evidence
 
@@ -33,10 +34,13 @@ uses:
 1. A guest-ABI `libOpenCL.so.1` shim and loader mapping for its SONAME.
 2. A custom syscall bridge (`0x6000`) to host-side OpenCL framework dispatch.
 3. A deliberately small OpenCL 1.2 vertical slice: platform/device discovery,
-   context and command queue creation, buffer allocation/transfers, source
-   program build, kernel arguments, NDRange enqueue, blocking readback and
+   context (including `CL_CONTEXT_PLATFORM` properties) and command queue
+   creation, context info, buffer allocation/transfers, source program build,
+   kernel arguments and work-group info, NDRange enqueue, blocking readback and
    release operations. The vector-add fixture checks exact results and exits
-   successfully on both tested native ISAs.
+   successfully on both tested native ISAs. Callback notifications are dropped
+   because the host framework cannot run guest code on its own thread;
+   `clGetExtensionFunctionAddress` reports no extensions.
 
 Guest ranges are checked against current Mach VM mappings and required
 read/write permissions before access; the check does not prove that a mapping
@@ -45,9 +49,9 @@ tokens instead of exposing host pointers; unknown and wrong-type tokens are
 rejected. This is still not a security boundary: mapping checks are subject to
 races, the guest executes in the same host process, and the native OpenCL driver
 is exposed to guest-controlled kernels. Do not run untrusted guests with this
-binding enabled. Context properties, callback-bearing APIs, event
-lists/callbacks, images, GL sharing, extensions and asynchronous guest callbacks
-remain unsupported.
+binding enabled. Pointer-valued context properties, event lists/callbacks,
+images, GL sharing, extensions and asynchronous guest callbacks remain
+unsupported.
 
 ## Acceptance tests
 
@@ -67,6 +71,14 @@ ELFONMAC_LIB_PATH="$PWD/build/opencl-arm64/lib" \
 ```
 
 Use `x86_64` instead of `arm64` on an Intel Mac. The tested vector-add result
-was `OpenCL vector-add PASS` on both hosts. OpenCL remains deprecated by Apple,
-and device/runtime availability is not guaranteed on other macOS versions or
-hardware.
+was `OpenCL vector-add PASS` on both hosts.
+
+With the shims built by `cmake --build build --target modules` and `clinfo`
+installed in the guest rootfs, device enumeration can be checked directly:
+
+```sh
+timeout -k 1 30 ./build/ElfOnMac --root assets/eom-alpine --gpu /usr/bin/clinfo
+```
+
+OpenCL remains deprecated by Apple, and device/runtime availability is not
+guaranteed on other macOS versions or hardware.

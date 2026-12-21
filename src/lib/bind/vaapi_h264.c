@@ -1,9 +1,11 @@
 #include "vaapi_h264.h"
 #include "video_bitstream.h"
 
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int debug_enabled(void) {
   static int enabled = -1;
@@ -169,7 +171,26 @@ static void parameter_sets(enum eom_video_profile profile, const VAPictureParame
     video_ue(&seq, 0); /* crop top */
     video_ue(&seq, (coded_height - height) / 2);
   }
-  video_put(&seq, 0, 1); /* no VUI */
+  /* Minimal VUI: only bitstream restrictions, so VideoToolbox knows the
+   * reorder depth and DPB budget instead of assuming num_ref_frames for
+   * both. Without them it delays output far longer than the stream does. */
+  video_put(&seq, 1, 1); /* vui_parameters_present_flag */
+  video_put(&seq, 0, 1); /* aspect_ratio_info_present_flag */
+  video_put(&seq, 0, 1); /* overscan_info_present_flag */
+  video_put(&seq, 0, 1); /* video_signal_type_present_flag */
+  video_put(&seq, 0, 1); /* chroma_loc_info_present_flag */
+  video_put(&seq, 0, 1); /* timing_info_present_flag */
+  video_put(&seq, 0, 1); /* nal_hrd_parameters_present_flag */
+  video_put(&seq, 0, 1); /* vcl_hrd_parameters_present_flag */
+  video_put(&seq, 0, 1); /* pic_struct_present_flag */
+  video_put(&seq, 1, 1); /* bitstream_restriction_flag */
+  video_put(&seq, 1, 1); /* motion_vectors_over_pic_boundaries_flag */
+  video_ue(&seq, 0);     /* max_bytes_per_pic_denom */
+  video_ue(&seq, 0);     /* max_bits_per_mb_denom */
+  video_ue(&seq, 11);    /* log2_max_mv_length_horizontal */
+  video_ue(&seq, 11);    /* log2_max_mv_length_vertical */
+  video_ue(&seq, 2);     /* max_num_reorder_frames */
+  video_ue(&seq, pic->num_ref_frames); /* max_dec_frame_buffering */
   *sps_size = video_nal(sps, (const uint8_t[]){0x67}, 1, &seq);
 
   struct video_bits picture = {0};
@@ -211,9 +232,50 @@ static void close_session(struct vaapi_h264_decoder *decoder) {
   decoder->session = 0;
 }
 
+static int hex_digit(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+static size_t parse_hex(const char *text, uint8_t *out, size_t capacity) {
+  size_t count = 0;
+  while (text && text[0] && text[1] && count < capacity) {
+    int hi = hex_digit(text[0]), lo = hex_digit(text[1]);
+    if (hi < 0 || lo < 0)
+      break;
+    out[count++] = (uint8_t)(hi << 4 | lo);
+    text += 2;
+  }
+  return count;
+}
+
 static VAStatus open_decoder(struct vaapi_h264_decoder *decoder, const uint8_t *sps,
                              size_t sps_size, const uint8_t *pps, size_t pps_size, unsigned width,
                              unsigned height) {
+  static int delayed;
+  const char *delay_ms = getenv("EOM_VAAPI_OPEN_DELAY_MS");
+  if (!delayed && delay_ms) {
+    delayed = 1;
+    usleep((useconds_t)strtoul(delay_ms, NULL, 10) * 1000);
+  }
+  uint8_t forced_sps[256], forced_pps[256];
+  const char *force_sps = getenv("EOM_VAAPI_FORCE_SPS");
+  const char *force_pps = getenv("EOM_VAAPI_FORCE_PPS");
+  if (force_sps && force_pps) {
+    size_t sn = parse_hex(force_sps, forced_sps, sizeof(forced_sps));
+    size_t pn = parse_hex(force_pps, forced_pps, sizeof(forced_pps));
+    if (sn && pn) {
+      sps = forced_sps;
+      sps_size = sn;
+      pps = forced_pps;
+      pps_size = pn;
+    }
+  }
   close_session(decoder);
   eom_video_request req = {.operation = EOM_VIDEO_OPEN_DECODER,
                            .profile = decoder->profile,
@@ -226,6 +288,23 @@ static VAStatus open_decoder(struct vaapi_h264_decoder *decoder, const uint8_t *
   long handle = vaapi_video_request(&req);
   if (handle <= 0)
     return VA_STATUS_ERROR_DECODING_ERROR;
+  const char *dump_dir = getenv("EOM_VAAPI_DUMP");
+  if (dump_dir) {
+    static unsigned sets;
+    char path[1024];
+    for (int which = 0; which < 2; ++which) {
+      const uint8_t *nal = which ? pps : sps;
+      size_t nal_size = which ? pps_size : sps_size;
+      snprintf(path, sizeof(path), "%s/%s-%03u.bin", dump_dir,
+               which ? "pps" : "sps", sets);
+      int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) {
+        (void)write(fd, nal, nal_size);
+        close(fd);
+      }
+    }
+    sets++;
+  }
   decoder->session = (uint64_t)handle;
   decoder->sps_size = sps_size;
   decoder->pps_size = pps_size;
@@ -272,7 +351,7 @@ static VAStatus append_slices(struct vaapi_h264_decoder *decoder, const uint8_t 
                           slice->l1_references_minus_one != decoder->l1_default)) {
         decoder->l0_default = slice->l0_references_minus_one;
         decoder->l1_default = slice->l1_references_minus_one;
-        if (decoder->idr_sample)
+        if (decoder->idr_sample && !getenv("EOM_VAAPI_NO_RECONFIG"))
           decoder->reconfigure = 1;
       }
     }
@@ -348,6 +427,23 @@ VAStatus vaapi_h264_end(struct vaapi_h264_decoder *decoder, unsigned width, unsi
                         unsigned visible_width, unsigned visible_height, uint8_t *pixels) {
   if (!decoder->have_picture || decoder->slice_count || decoder->size < 6)
     return VA_STATUS_ERROR_INVALID_PARAMETER;
+  const char *dump_dir = getenv("EOM_VAAPI_DUMP");
+  if (dump_dir) {
+    static unsigned dump_index;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%04u.bin", dump_dir, dump_index++);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+      size_t done = 0;
+      while (done < decoder->size) {
+        ssize_t written = write(fd, decoder->sample + done, decoder->size - done);
+        if (written <= 0)
+          break;
+        done += (size_t)written;
+      }
+      close(fd);
+    }
+  }
   const VAPictureParameterBufferH264 *pic = &decoder->picture;
   unsigned coded_width = ((unsigned)pic->picture_width_in_mbs_minus1 + 1) * 16;
   unsigned coded_height = ((unsigned)pic->picture_height_in_mbs_minus1 + 1) * 16;
@@ -379,40 +475,63 @@ VAStatus vaapi_h264_end(struct vaapi_h264_decoder *decoder, unsigned width, unsi
    * rebuilt sets are only authoritative at an IDR: a real stream cannot
    * change its SPS/PPS without starting a new IDR picture. */
   int idr = (decoder->sample[4] & 31) == 5;
+  DEBUG("picture pps_id=%d idr=%d size=%zu num_ref=%u frame_num_bits=%u poc_type=%u "
+        "poc=%d/%d\n",
+        pps_id, idr, decoder->size, pic->num_ref_frames,
+        pic->seq_fields.bits.log2_max_frame_num_minus4 + 4,
+        pic->seq_fields.bits.pic_order_cnt_type, pic->CurrPic.TopFieldOrderCnt,
+        pic->CurrPic.BottomFieldOrderCnt);
   if (!decoder->session && !idr) {
     DEBUG("first picture is not an IDR (nal=%u)\n", decoder->sample[4] & 31);
     return VA_STATUS_ERROR_DECODING_ERROR;
   }
   if (decoder->reconfigure && decoder->idr_sample) {
     /* A later slice revealed the real PPS defaults. Reopen and replay the
-     * frames of this GOP so their reference pictures stay consistent. */
+     * frames of this GOP so their reference pictures stay consistent. The
+     * replayed pictures decode into a scratch buffer: the surfaces saved
+     * with them may already have been recycled by the guest. */
     DEBUG("reopening with learned PPS defaults l0=%u l1=%u\n", decoder->l0_default,
           decoder->l1_default);
-    VAStatus status = open_decoder(decoder, sps, sps_size, pps, pps_size, decoder->idr_width,
-                                   decoder->idr_height);
+    /* Keep the SPS of the running session: only the PPS defaults changed,
+     * and per-picture SPS fields are not authoritative outside an IDR. */
+    VAStatus status =
+        open_decoder(decoder, decoder->sps, decoder->sps_size, pps, pps_size,
+                     decoder->idr_width, decoder->idr_height);
     if (status)
       return status;
-    eom_video_request replay = {.operation = EOM_VIDEO_DECODE,
-                                .handle = decoder->session,
-                                .input = (uintptr_t)decoder->idr_sample,
-                                .input_size = decoder->idr_size,
-                                .output = (uintptr_t)decoder->idr_pixels,
-                                .output_size =
-                                    (size_t)decoder->idr_width * decoder->idr_height * 3 / 2};
-    if (vaapi_video_request(&replay))
-      return VA_STATUS_ERROR_DECODING_ERROR;
-    for (unsigned i = 0; i < decoder->replay_count; i++) {
-      eom_video_request frame = {.operation = EOM_VIDEO_DECODE,
-                                 .handle = decoder->session,
-                                 .input = (uintptr_t)decoder->replay_sample[i],
-                                 .input_size = decoder->replay_size[i],
-                                 .output = (uintptr_t)decoder->replay_pixels[i],
-                                 .output_size = (size_t)width * height * 3 / 2};
-      if (vaapi_video_request(&frame))
-        return VA_STATUS_ERROR_DECODING_ERROR;
+    int replay_ok = 1;
+    if (!getenv("EOM_VAAPI_NO_REPLAY")) {
+      size_t scratch_size = (size_t)decoder->idr_width * decoder->idr_height * 3 / 2;
+      uint8_t *scratch = malloc(scratch_size);
+      if (!scratch)
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+      eom_video_request replay = {.operation = EOM_VIDEO_DECODE,
+                                  .handle = decoder->session,
+                                  .input = (uintptr_t)decoder->idr_sample,
+                                  .input_size = decoder->idr_size,
+                                  .output = (uintptr_t)scratch,
+                                  .output_size = scratch_size,
+                                  .pts = -1};
+      replay_ok = vaapi_video_request(&replay) == 0;
+      for (unsigned i = 0; replay_ok && i < decoder->replay_count; i++) {
+        eom_video_request frame = {.operation = EOM_VIDEO_DECODE,
+                                   .handle = decoder->session,
+                                   .input = (uintptr_t)decoder->replay_sample[i],
+                                   .input_size = decoder->replay_size[i],
+                                   .output = (uintptr_t)scratch,
+                                   .output_size = scratch_size,
+                                   .pts = -1};
+        if (vaapi_video_request(&frame)) {
+          DEBUG("replay frame %u/%u failed\n", i, decoder->replay_count);
+          replay_ok = 0;
+        }
+      }
+      free(scratch);
     }
     decoder->replay_count = 0;
     decoder->reconfigure = 0;
+    if (!replay_ok)
+      return VA_STATUS_ERROR_DECODING_ERROR;
   } else if (idr &&
              (!decoder->session || sps_size != decoder->sps_size || pps_size != decoder->pps_size ||
               memcmp(sps, decoder->sps, sps_size) || memcmp(pps, decoder->pps, pps_size))) {
@@ -424,14 +543,28 @@ VAStatus vaapi_h264_end(struct vaapi_h264_decoder *decoder, unsigned width, unsi
     if (status)
       return status;
   }
+  static int64_t sequence;
+  int64_t pts = (int64_t)pic->CurrPic.TopFieldOrderCnt;
+  const char *pts_mode = getenv("EOM_VAAPI_PTS_MODE");
+  if (pts_mode && !strcmp(pts_mode, "zero"))
+    pts = 0;
+  else if (pts_mode && !strcmp(pts_mode, "seq"))
+    pts = ++sequence;
   eom_video_request req = {.operation = EOM_VIDEO_DECODE,
                            .handle = decoder->session,
                            .input = (uintptr_t)decoder->sample,
                            .input_size = decoder->size,
                            .output = (uintptr_t)pixels,
-                           .output_size = (size_t)width * height * 3 / 2};
+                           .output_size = (size_t)width * height * 3 / 2,
+                           .pts = pts};
   if (vaapi_video_request(&req) != 0) {
-    DEBUG("VideoToolbox decode failed (%zu bytes, %ux%u)\n", decoder->size, width, height);
+    DEBUG("VideoToolbox decode failed (%zu bytes, %ux%u) nal=%u head=%02x%02x%02x%02x "
+          "idr_ref=%d\n",
+          decoder->size, width, height, decoder->size > 4 ? decoder->sample[4] & 31 : 0,
+          decoder->size > 8 ? decoder->sample[4] : 0,
+          decoder->size > 8 ? decoder->sample[5] : 0,
+          decoder->size > 8 ? decoder->sample[6] : 0,
+          decoder->size > 8 ? decoder->sample[7] : 0, decoder->idr_sample != NULL);
     return VA_STATUS_ERROR_DECODING_ERROR;
   }
   if (idr) {

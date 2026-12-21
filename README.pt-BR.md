@@ -73,6 +73,17 @@ para codificar e decodificar H.264, HEVC e JPEG baseline, e decodificar VP9
 e AV1, pelo VideoToolbox do macOS. A ativação é explícita e independe de
 `--gpu`.
 
+Com XQuartz e `--x11 --gpu`, o mpv pode usar a ponte Vulkan experimental
+com `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. A biblioteca MoltenVK
+do host precisa ser compatível com a arquitetura do launcher, inclusive
+x86_64 sob Rosetta. Use `ELFONMAC_VULKAN_LIBRARY` para selecionar uma dylib.
+No x86_64 sob Rosetta, `--vf=format=rgb24 --gpu-dumb-mode=yes` reduz a
+quantidade de shaders que o mpv compila na inicialização.
+
+O shim EGL incluído usa OpenGL desktop do macOS. Para criar um contexto
+OpenGL ES, use o Mesa llvmpipe do convidado com `--x11` e sem `--gpu`.
+No arm64, carregue antes o [shim Mesa x18](docs/USAGE.pt-BR.md#alpine-arm64-glxgears-com-mesa).
+
 ## Estrutura do projeto
 
 | Caminho | Responsabilidade |

@@ -3227,7 +3227,7 @@ uintptr_t eom_x18_lookup_stub(void) {
       0x54ffff81, /* b.ne 3b */
       0xd65f03c0, /* 8: ret */
       0xf85f014b, /* 9: ldur x11, [x10, #-16] */
-      0xb4ffff6b, /* cbz x11, 8b */
+      0xb4ffffcb, /* cbz x11, 8b (return when the shadow is empty) */
       0xd61f0160, /* br x11 */
       0xd503201f, /* nop */
   };

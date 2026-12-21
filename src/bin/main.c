@@ -11,6 +11,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Lives in libdyld but is only declared by the private <mach-o/dyld_priv.h>,
+ * which the public SDK does not ship. */
+extern uint32_t dyld_get_program_sdk_version(void);
+
 /* Probe the sibling before replacing the process. Never rerun an ELF after
  * it has started: guest side effects may already have occurred. */
 static int legacy_launcher(char path[PATH_MAX])

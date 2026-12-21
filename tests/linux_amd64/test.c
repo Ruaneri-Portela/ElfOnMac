@@ -39,6 +39,31 @@ static void puts(const char *s) {
   write(1, s, n);
 }
 
+static int test_fs_sse(void) {
+  static u64 tls[4];
+  const u64 input[2] = {0x1122334455667788UL, 0x8877665544332211UL};
+  u64 direct_output[2];
+  u64 output[2];
+  if (sys6(158, 0x1002, (s64)tls, 0, 0, 0, 0))
+    return 0;
+  __asm__ volatile("movups (%[input]), %%xmm0\n\t"
+                   "xor %%eax, %%eax\n\t"
+                   "movups %%xmm0, %%fs:(%%rax)\n\t"
+                   "movups %%fs:(%%rax), %%xmm1\n\t"
+                   "movups %%xmm1, (%[direct_output])\n\t"
+                   "mov $8, %%eax\n\t"
+                   "mov $4, %%ecx\n\t"
+                   "movups %%xmm0, %%fs:(%%rax,%%rcx,2)\n\t"
+                   "movups %%fs:(%%rax,%%rcx,2), %%xmm1\n\t"
+                   "movups %%xmm1, (%[output])"
+                   :
+                   : [input] "r"(input), [direct_output] "r"(direct_output), [output] "r"(output)
+                   : "rax", "rcx", "xmm0", "xmm1", "cc", "memory");
+  return tls[0] == input[0] && tls[1] == input[1] &&
+         direct_output[0] == input[0] && direct_output[1] == input[1] &&
+         output[0] == input[0] && output[1] == input[1];
+}
+
 void _start(void) {
   puts("=== ElfOnMac: LOGIN x86_64 (sem libc) ===\n");
 
@@ -72,6 +97,12 @@ void _start(void) {
 
   puts("[5] getpid()\n");
   getpid();
+
+  if (!test_fs_sse()) {
+    puts("[6] FS-relative SSE load/store FAIL\n");
+    exit(1);
+  }
+  puts("[6] FS-relative SSE load/store PASS\n");
 
   puts("=== FIM ===\n");
   exit(0);

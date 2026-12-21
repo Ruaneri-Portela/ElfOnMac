@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 int eom_host_fd_flags(int fd, int flags) {
   if (flags & ~(O_CLOEXEC | O_NONBLOCK)) {
@@ -215,8 +216,18 @@ int eom_host_poll_linux(struct pollfd *fds, nfds_t count, int timeout) {
   struct pollfd local[64];
   struct pollfd *host = count <= 64 ? local : malloc((size_t)count * sizeof(*host));
   if (!host) { errno = ENOMEM; return -1; }
-  for (nfds_t i = 0; i < count; i++)
-    host[i] = (struct pollfd){fds[i].fd, eom_host_poll_events(fds[i].events), 0};
+  for (nfds_t i = 0; i < count; i++) {
+    short events = eom_host_poll_events(fds[i].events);
+#ifdef __APPLE__
+    /* Darwin reports ordinary pipe data as urgent when requested. Linux
+     * pipes have no urgent data; keep normal read readiness and hangups. */
+    struct stat st;
+    if (fds[i].fd >= 0 && (events & (POLLPRI | POLLRDBAND)) &&
+        fstat(fds[i].fd, &st) == 0 && S_ISFIFO(st.st_mode))
+      events &= ~(POLLPRI | POLLRDBAND);
+#endif
+    host[i] = (struct pollfd){fds[i].fd, events, 0};
+  }
   int r = poll(host, count, timeout), saved = errno;
   if (r >= 0) {
     r = 0;

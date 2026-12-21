@@ -621,9 +621,51 @@ static char *shader_translate(const char *src, GLenum type) {
       break;
     line = nl + 1;
   }
-  /* Desktop GLSL 1.40+ needs no translation. */
-  if (vmaj && !es && vmaj >= 140)
-    return strdup(src);
+  /* Desktop GLSL 1.40+ is mostly fine as-is, but some apps mix legacy
+   * qualifiers/globals into a modern #version (Luanti does:
+   * `#define ATTRIBUTE_(n) attribute` under #version 150). Alias them when
+   * the shader itself does not redefine them. */
+  if (vmaj && !es && vmaj >= 140) {
+    int fragment = type == GL_FRAGMENT_SHADER;
+    eom_sb defs = {0};
+    if (shader_has_token(src, "varying") && !strstr(src, "#define varying"))
+      sb_str(&defs, fragment ? "#define varying in\n" : "#define varying out\n");
+    if (shader_has_token(src, "attribute") && !strstr(src, "#define attribute"))
+      sb_str(&defs, "#define attribute in\n");
+    if (fragment && shader_has_token(src, "gl_FragColor") &&
+        !strstr(src, "#define gl_FragColor"))
+      sb_str(&defs, "out vec4 eom_FragColor;\n#define gl_FragColor eom_FragColor\n");
+    if (fragment && shader_has_token(src, "gl_FragData") &&
+        !strstr(src, "#define gl_FragData"))
+      sb_str(&defs, "out vec4 eom_FragData[4];\n#define gl_FragData eom_FragData\n");
+    if (shader_has_token(src, "texture2D") && !strstr(src, "#define texture2D"))
+      sb_str(&defs, "#define texture2D texture\n");
+    if (shader_has_token(src, "textureCube") && !strstr(src, "#define textureCube"))
+      sb_str(&defs, "#define textureCube texture\n");
+    if (!defs.p)
+      return strdup(src);
+    eom_sb out = {0};
+    int inserted = 0;
+    for (const char *line = src; *line;) {
+      const char *nl = strchr(line, '\n');
+      size_t n = nl ? (size_t)(nl - line) + 1 : strlen(line);
+      sb_mem(&out, line, n);
+      if (!inserted) {
+        const char *p = line;
+        while (p < line + n && (*p == ' ' || *p == '\t'))
+          p++;
+        if ((size_t)(line + n - p) >= 8 && !strncmp(p, "#version", 8)) {
+          sb_str(&out, defs.p);
+          inserted = 1;
+        }
+      }
+      if (!nl)
+        break;
+      line = nl + 1;
+    }
+    free(defs.p);
+    return out.p ? out.p : strdup(src);
+  }
 
   int legacy = !vmaj || (es && vmaj < 300) || (!es && vmaj < 140);
   int fragment = type == GL_FRAGMENT_SHADER;
@@ -1086,6 +1128,24 @@ static int core_make_current(int width, int height) {
  * are display lists, which a core profile rejects). Demote to the 2.1
  * compatibility CGL context before the command is lost. */
 static int g_legacy_demoted;
+/* Evidence that the app really uses the GL3+ pipeline (shader objects, VAOs):
+ * such apps mix modern rendering with fixed-function helpers and must keep the
+ * core context; pure fixed-function apps are the ones to demote. */
+static int g_core_evidence;
+static void note_core_evidence(const char *name) {
+  static const char *const evidence[] = {
+      "glCreateShader", "glCreateShaderObjectARB", "glCreateProgram",
+      "glCreateProgramObjectARB", "glUseProgram", "glUseProgramObjectARB",
+      "glGenVertexArrays", "glBindVertexArray", "glVertexAttribPointer",
+      "glGenBuffers", "glUniform"};
+  if (!name)
+    return;
+  for (size_t i = 0; i < sizeof(evidence) / sizeof(evidence[0]); i++)
+    if (!strncmp(name, evidence[i], strlen(evidence[i]))) {
+      g_core_evidence = 1;
+      return;
+    }
+}
 
 static int legacy_only_op(uint32_t op, const int64_t *i) {
   switch (op) {
@@ -1099,8 +1159,7 @@ static int legacy_only_op(uint32_t op, const int64_t *i) {
   case GL_OP_MULTMATRIXF: case GL_OP_ORTHO: case GL_OP_COLOR4UB:
   case GL_OP_RECTF: case GL_OP_ALPHAFUNC: case GL_OP_FOGF:
   case GL_OP_FOGFV: case GL_OP_FOGI: case GL_OP_TEXENVF:
-  case GL_OP_TEXENVI: case GL_OP_LINEWIDTH: case GL_OP_POINTSIZE:
-  case GL_OP_POLYGONMODE: case GL_OP_POLYGONOFFSET:
+  case GL_OP_TEXENVI:
   case GL_OP_PUSHATTRIB: case GL_OP_POPATTRIB:
   case GL_OP_SCALEF: case GL_OP_COLOR3D: case GL_OP_COLOR3UB:
   case GL_OP_COLOR4UBV: case GL_OP_TEXCOORD2I: case GL_OP_TEXENVFV:
@@ -1118,19 +1177,26 @@ static int legacy_only_op(uint32_t op, const int64_t *i) {
       return 0;
     }
   case GL_OP_GETSTRING:
-    /* A core profile returns NULL for GL_EXTENSIONS; only legacy apps ask
-     * for it that way (core apps use glGetStringi). */
-    return (GLenum)i[0] == GL_EXTENSIONS;
+    /* A core profile returns NULL for GL_EXTENSIONS; answer it empty
+     * instead of dropping to the compatibility context. */
+    return 0;
   default:
     return 0;
   }
 }
 
-static void leave_core_mode(void) {
+static void leave_core_mode(uint32_t op) {
   if (!g_core_mode)
     return;
+  /* Diagnostic: keep the core context even when the app issues
+   * fixed-function commands (they become GL errors instead of switching to
+   * the 2.1 compatibility context). */
+  if (getenv("EOM_KEEP_CORE") ||
+      (g_core_evidence && !getenv("EOM_FORCE_LEGACY")))
+    return;
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[GL-CORE] fixed-function op: back to the compatibility context\n");
+    fprintf(stderr, "[GL-CORE] fixed-function op %u (evidence=%d): back to the compatibility context\n",
+            op, g_core_evidence);
   g_legacy_demoted = 1;
   g_core_mode = 0;
   hw_state = 0;
@@ -1264,6 +1330,7 @@ static int64_t gl_generic_call(uint64_t *blk) {
   const char *name = (const char *)(uintptr_t)blk[17];
   if (!name || !*name)
     return 0;
+  note_core_evidence(name);
   /* The app's default framebuffer is the bridge FBO. */
   if (hw_fbo && blk[1] == 0 &&
       (!strcmp(name, "glBindFramebuffer") || !strcmp(name, "glBindFramebufferEXT"))) {
@@ -1462,7 +1529,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   double *d = c->d;
   int64_t *i = c->i;
   if (g_core_mode && legacy_only_op(c->op, i))
-    leave_core_mode();
+    leave_core_mode(c->op);
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[GL-HW-OP] op=%u state=%d\n", c->op, hw_state);
   switch (c->op) {
@@ -1685,9 +1752,11 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       return 0;
     GLint *out = (GLint *)(uintptr_t)i[1];
     switch ((GLenum)i[0]) {
-    case 0x9126: /* GL_CONTEXT_PROFILE_MASK: the legacy CGL context has no
-                  * profile, and 0 makes Irrlicht reject the driver. */
-      *out = g_core_mode ? 0x1 : 0x2;
+    case 0x9126: /* GL_CONTEXT_PROFILE_MASK: Apple only has the legacy context
+                  * or a core one, but Irrlicht's GL3 driver refuses a core
+                  * profile outright. Report compatibility; fixed-function
+                  * calls are still handled by the demotion/evidence logic. */
+      *out = 0x2;
       break;
     case 0x821B: /* GL_CONTEXT_MAJOR_VERSION */
       *out = g_core_mode ? 4 : 2;
@@ -2478,8 +2547,16 @@ int64_t elf_x11_call(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   }
 }
 
+/* Vulkan guests reach the X11 helpers without ever loading the GL shim, so
+ * make sure the host connection opened by --x11 is wired up on demand. */
+static int ensure_xdisplay(void) {
+  if (!xdisplay && (host_display || getenv("EOM_X11")))
+    elf_gl_init();
+  return xdisplay != NULL;
+}
+
 int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height) {
-  if (!xdisplay || !window || !width || !height)
+  if (!ensure_xdisplay() || !window || !width || !height)
     return 0;
   if (win_owned && (uint64_t)xwindow == window && win_w > 0 && win_h > 0) {
     *width = (uint32_t)win_w;
@@ -2527,7 +2604,7 @@ static uint8_t mask_to_channel(unsigned long pixel, unsigned long mask) {
 int eom_x11_present_rgba(uint64_t window, const uint8_t *pixels, uint32_t width, uint32_t height) {
   uint32_t window_width = 0, window_height = 0;
   if (!pixels || !eom_x11_window_bounds(window, &window_width, &window_height) ||
-      width > window_width || height > window_height || !xdisplay) {
+      width > window_width || height > window_height || !ensure_xdisplay()) {
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[X11-PRESENT] early return win=%#llx req=%ux%u have=%ux%u pixels=%p "
                       "xdisplay=%p\n",

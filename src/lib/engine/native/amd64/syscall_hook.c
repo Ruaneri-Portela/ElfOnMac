@@ -84,7 +84,7 @@ static uint8_t *build_trampoline(uint64_t hook_stack, uint64_t ret,
                                  const uint8_t *tail, size_t tail_len);
 
 /* tabela site -> trampoline JIT (usada pelo handler de int3) */
-#define MAX_TRAP_SITES 65536
+#define MAX_TRAP_SITES 262144
 static struct eom_trap_site trap_sites[MAX_TRAP_SITES];
 static int n_trap_sites;
 static struct sigaction prior_ill_action;
@@ -226,7 +226,7 @@ static void install_trap_handler(void *stack_top) {
 /* ------------------------------------------------------------------ */
 /*  JIT                                                                */
 /* ------------------------------------------------------------------ */
-#define JIT_SIZE (64 * 1024 * 1024)
+#define JIT_SIZE (256 * 1024 * 1024)
 #define TRAMP_SIZE EOM_X86_TRAMP_CAP
 
 static void die(const char *msg) {
@@ -391,7 +391,7 @@ void arch_add_imm_addr(uint64_t vaddr) {
     imm_addrs[n_imm_addrs++] = vaddr;
 }
 
-#define MAX_FS_ADDRS 8192
+#define MAX_FS_ADDRS 32768
 static uint64_t fs_addrs[MAX_FS_ADDRS];
 static int n_fs_addrs;
 
@@ -1354,12 +1354,18 @@ typedef struct {
 } fs_access_t;
 static const unsigned fs_reg_slot[16] = {0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
 
-static uint64_t fs_access(amd64_regs_t *r, uint64_t context) {
-  const fs_access_t *a = (const fs_access_t *)(uintptr_t)context;
-  uint64_t *regs = (uint64_t *)r;
+static uintptr_t fs_address(const amd64_regs_t *r, const fs_access_t *a) {
+  const uint64_t *regs = (const uint64_t *)r;
   uintptr_t address = guest_fs_base + a->disp;
   if (a->base >= 0) address += regs[fs_reg_slot[a->base]];
   if (a->index >= 0) address += regs[fs_reg_slot[a->index]] * a->scale;
+  return address;
+}
+
+static uint64_t fs_access(amd64_regs_t *r, uint64_t context) {
+  const fs_access_t *a = (const fs_access_t *)(uintptr_t)context;
+  uint64_t *regs = (uint64_t *)r;
+  uintptr_t address = fs_address(r, a);
   uint64_t mask = a->width == 8 ? UINT64_MAX : (UINT64_C(1) << (a->width * 8)) - 1;
   uint64_t mem = 0;
   memcpy(&mem, (void *)address, a->width);
@@ -1453,15 +1459,14 @@ static fs_access_t *describe_fs(csh h, const cs_insn *ins) {
   return a;
 }
 
+enum { FS_SSE_STACK_SPACE = 128 + 16 };
+
 /* SSE `%fs:` access (movups/movaps/movsd/movss/movdqa/movdqu). The XMM register
- * is not part of amd64_regs_t, so the patch spills it to the red zone and the
- * C helper copies between that slot and guest_fs_base+disp. op 10 = load
- * (memory -> xmm), op 11 = store (xmm -> memory); reg = xmm index and addr =
- * access width. */
+ * is spilled below the guest red zone, outside the trampoline register frame.
+ * op 10 = load, op 11 = store; addr points to the access descriptor. */
 static int collect_fs_sse(csh h, const cs_insn *in, size_t foff,
                           imm_patch_t *fsout, size_t fsmax, size_t *nfs) {
-  (void)h;
-  if (!in->detail || !nfs || !fsout || *nfs >= fsmax || in->size < 5)
+  if (!in->detail || !nfs || !fsout || *nfs >= fsmax || in->size < 2)
     return 0;
   switch (in->id) {
   case X86_INS_MOVUPS: case X86_INS_MOVAPS: case X86_INS_MOVDQU:
@@ -1474,22 +1479,25 @@ static int collect_fs_sse(csh h, const cs_insn *in, size_t foff,
   int store = x->operands[0].type == X86_OP_MEM;
   const cs_x86_op *m = &x->operands[store ? 0 : 1];
   const cs_x86_op *v = &x->operands[store ? 1 : 0];
-  if (m->type != X86_OP_MEM || m->mem.segment != X86_REG_FS ||
-      m->mem.base != X86_REG_INVALID || m->mem.index != X86_REG_INVALID ||
-      v->type != X86_OP_REG)
+  if (m->type != X86_OP_MEM || m->mem.segment != X86_REG_FS || v->type != X86_OP_REG)
     return 0;
   int xr = (int)v->reg - (int)X86_REG_XMM0;
-  unsigned width = v->size;
-  if (xr < 0 || xr > 15 || (width != 16 && width != 8 && width != 4))
+  unsigned width = m->size;
+  int base = reg_index(h, m->mem.base), index = reg_index(h, m->mem.index);
+  if (xr < 0 || xr > 15 || (width != 16 && width != 8 && width != 4) ||
+      (m->mem.base != X86_REG_INVALID && base < 0) ||
+      (m->mem.index != X86_REG_INVALID && index < 0))
     return 0;
   for (size_t d = 0; d < *nfs; d++)
     if (fsout[d].off == foff) return 1;
-  fsout[*nfs].off = foff;
-  fsout[*nfs].len = in->size;
-  fsout[*nfs].reg = xr;
-  fsout[*nfs].op = store ? 11 : 10;
-  fsout[*nfs].addr = width;
-  fsout[*nfs].disp = m->mem.disp;
+  fs_access_t *access = calloc(1, sizeof(*access));
+  if (!access)
+    die("FS SSE descriptor");
+  *access = (fs_access_t){.width = width, .reg = xr, .base = base, .index = index,
+                          .scale = m->mem.scale, .store = store,
+                          .disp = m->mem.disp + (base == 4 ? FS_SSE_STACK_SPACE : 0)};
+  fsout[*nfs] = (imm_patch_t){.off = foff, .len = in->size, .op = store ? 11 : 10,
+                             .addr = (uintptr_t)access};
   (*nfs)++;
   return 1;
 }
@@ -1874,33 +1882,37 @@ static uint64_t apply_guest_fs_arith(amd64_regs_t *r, uint64_t ctx) {
   return res;
 }
 
-/* SSE helper: copy `width' bytes between the red-zone spill slot and the
+/* SSE helper: copy between the reserved stack slot and the
  * guest TLS address. Returns rax unchanged (the destination is an XMM). */
 static uint64_t apply_guest_fs_sse(amd64_regs_t *r, uint64_t ctx) {
-  uint64_t disp = (uint64_t)(int64_t)(int32_t)(uint32_t)ctx;
-  unsigned width = (unsigned)((ctx >> 36) & 0xf);
-  int store = (int)((ctx >> 40) & 1);
-  unsigned char *addr = (unsigned char *)(uintptr_t)(guest_fs_base + disp);
-  unsigned char *slot = (unsigned char *)(uintptr_t)(r->rsp - 16);
-  if (store)
-    memcpy(addr, slot, width);
+  const fs_access_t *access = (const fs_access_t *)(uintptr_t)ctx;
+  unsigned char *addr = (void *)fs_address(r, access);
+  unsigned char *slot = (unsigned char *)(uintptr_t)r->rsp;
+  if (access->store)
+    memcpy(addr, slot, access->width);
   else
-    memcpy(slot, addr, width);
+    memcpy(slot, addr, access->width);
   return r->rax;
 }
 
-/* movups/movsd/movss between xmm[xr] and the red zone at -16(%rsp). */
-static void emit_xmm_redzone(uint8_t **pp, unsigned xr, int load,
-                             unsigned width) {
+static void emit_fs_sse_stack_adjust(uint8_t **pp, int32_t adjustment) {
+  static const uint8_t lea[] = {0x48, 0x8d, 0xa4, 0x24}; /* lea disp32(%rsp), %rsp */
+  memcpy(*pp, lea, sizeof(lea));
+  *pp += sizeof(lea);
+  memcpy(*pp, &adjustment, sizeof(adjustment));
+  *pp += sizeof(adjustment);
+}
+
+/* movups/movsd/movss between xmm[xr] and the reserved slot at (%rsp). */
+static void emit_fs_sse_spill(uint8_t **pp, unsigned xr, int load, unsigned width) {
   uint8_t *p = *pp;
   if (width == 8) *p++ = 0xf2;
   else if (width == 4) *p++ = 0xf3;
   if (xr >= 8) *p++ = 0x44; /* REX.R */
   *p++ = 0x0f;
   *p++ = load ? 0x10 : 0x11;
-  *p++ = (uint8_t)(0x40 | ((xr & 7) << 3) | 0x04); /* mod=01 rm=100 (SIB) */
-  *p++ = 0x24;                                   /* base=rsp */
-  *p++ = 0xf0;                                   /* -16 */
+  *p++ = (uint8_t)(((xr & 7) << 3) | 0x04); /* mod=00 rm=100 (SIB) */
+  *p++ = 0x24;                            /* base=rsp */
   *pp = p;
 }
 
@@ -2109,7 +2121,7 @@ void arch_patch_segment(void *seg, size_t size) {
 
 
   /* Capstone: lista de imediatos absolutos antes de qualquer patch */
-  static imm_patch_t imms[16384], fsimms[65536];
+  static imm_patch_t imms[16384], fsimms[262144];
   size_t nfs = 0;
   size_t nimms = collect_imm_patches(seg, size, imms, 16384, NULL, 0, NULL);
   if (getenv("ELFONMAC_NO_IMM"))
@@ -2124,8 +2136,8 @@ void arch_patch_segment(void *seg, size_t size) {
   int direct_enabled = !ud2_enabled && (!direct_mode || strcmp(direct_mode, "0")) &&
                        (!trap_mode || strcmp(trap_mode, "int3"));
   size_t nsites =
-      collect_code_info(seg, size, sites, 16384, fsimms, 65536, &nfs);
-  if (nfs == 65536)
+      collect_code_info(seg, size, sites, 16384, fsimms, 262144, &nfs);
+  if (nfs == 262144)
     fprintf(stderr, "[JIT] FS patch list full; some %%fs sites left unpatched\n");
   size_t hooks_here = 0, traps_here = 0, prefix_hooks = 0;
   for (size_t i = 0; i < nsites; i++) {
@@ -2233,46 +2245,58 @@ void arch_patch_segment(void *seg, size_t size) {
     uint8_t *site = (uint8_t *)seg + m->off;
     uint64_t ret = (uint64_t)(site + m->len);
     if (m->op == 10 || m->op == 11) {
-      /* SSE TLS access: spill/restore the XMM register in the red zone and
+      /* SSE TLS access: spill/restore the XMM register below the red zone and
        * copy the memory side from C, where guest_fs_base is available. */
-      if (m->len < 5 || has_incoming_branch((uint64_t)(uintptr_t)site))
-        continue;
-      int load = m->op == 10;
-      unsigned xr = (unsigned)m->reg, width = (unsigned)m->addr;
-      uint64_t ctx = (uint64_t)(uint32_t)m->disp |
-                     ((uint64_t)(xr & 0xf) << 32) |
-                     ((uint64_t)(width & 0xf) << 36) |
-                     ((uint64_t)(load ? 0 : 1) << 40);
-      if ((jit_cur - jit_base) + 512 > JIT_SIZE)
+      const fs_access_t *access = (const fs_access_t *)(uintptr_t)m->addr;
+      int load = !access->store;
+      /* Allow the emitter's full capacity plus the SSE spill/restore wrappers. */
+      if ((jit_cur - jit_base) + TRAMP_SIZE + 64 > JIT_SIZE)
         die("JIT region exhausted (FS SSE)");
       uint8_t *prefix = jit_cur;
+      emit_fs_sse_stack_adjust(&jit_cur, -FS_SSE_STACK_SPACE);
       if (!load)
-        emit_xmm_redzone(&jit_cur, xr, 0, width); /* spill the stored value */
+        emit_fs_sse_spill(&jit_cur, access->reg, 0, access->width);
       uint8_t *to_tramp = jit_cur;
       jit_cur[0] = 0xE9;
       jit_cur += 5;
       uint8_t *suffix = jit_cur;
       if (load)
-        emit_xmm_redzone(&jit_cur, xr, 1, width); /* restore the loaded value */
-      jit_cur[0] = 0xE9;
-      int32_t srel = (int32_t)((int64_t)ret - ((int64_t)jit_cur + 5));
-      memcpy(jit_cur + 1, &srel, 4);
-      jit_cur += 5;
+        emit_fs_sse_spill(&jit_cur, access->reg, 1, access->width);
+      emit_fs_sse_stack_adjust(&jit_cur, FS_SSE_STACK_SPACE);
+      /* jmp *0(%rip), followed by the absolute guest resume address. */
+      static const uint8_t jump[] = {0xff, 0x25, 0, 0, 0, 0};
+      memcpy(jit_cur, jump, sizeof(jump));
+      jit_cur += sizeof(jump);
+      memcpy(jit_cur, &ret, sizeof(ret));
+      jit_cur += sizeof(ret);
       uint8_t *tramp = jit_cur;
       size_t tn = eom_x86_emit(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
                               (uintptr_t)elfonmac_get_hook_stack,
-                              (uintptr_t)apply_guest_fs_sse, ctx, 0,
+                               (uintptr_t)apply_guest_fs_sse, m->addr, 0,
                               (uintptr_t)suffix, NULL, 0, NULL);
       if (!tn)
         die("FS SSE trampoline capacity");
       jit_cur += tn;
       int32_t trel = (int32_t)((int64_t)tramp - ((int64_t)to_tramp + 5));
       memcpy(to_tramp + 1, &trel, 4);
-      int32_t rel = (int32_t)((int64_t)prefix - ((int64_t)site + 5));
-      site[0] = 0xE9;
-      memcpy(site + 1, &rel, 4);
-      for (size_t k = 5; k < m->len; k++)
-        site[k] = 0x90;
+      int64_t rel = (int64_t)prefix - ((int64_t)site + 5);
+      if (m->len >= 5 && rel >= INT32_MIN && rel <= INT32_MAX &&
+          !has_incoming_branch((uintptr_t)site + 1, (uintptr_t)site + m->len)) {
+        int32_t rel32 = (int32_t)rel;
+        site[0] = 0xE9;
+        memcpy(site + 1, &rel32, sizeof(rel32));
+        for (size_t k = 5; k < m->len; k++)
+          site[k] = 0x90;
+      } else {
+        if (n_trap_sites >= MAX_TRAP_SITES)
+          die("FS SSE trap capacity");
+        trap_sites[n_trap_sites] = (struct eom_trap_site){
+            (uintptr_t)site, (uintptr_t)prefix,
+            ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
+        __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
+        site[0] = ud2_enabled ? 0x0f : 0xcc;
+        site[1] = ud2_enabled ? 0x0b : 0x90;
+      }
       continue;
     }
     if (m->op == 9) {
@@ -2286,9 +2310,11 @@ void arch_patch_segment(void *seg, size_t size) {
       int64_t delta = (int64_t)tramp - ((int64_t)site + 5);
       /* Same direct-jump scheme the simple FS helpers use: no signal round
        * trip per access when the instruction is long enough and nothing
-       * branches into the bytes we overwrite. */
+       * branches into the middle of the instruction. Its first byte
+       * remains a valid entry point for the replacement jump. */
       if (m->len >= 5 && delta >= INT32_MIN && delta <= INT32_MAX &&
-          !has_incoming_branch((uint64_t)(uintptr_t)site)) {
+          !has_incoming_branch((uint64_t)(uintptr_t)site + 1,
+                               (uint64_t)(uintptr_t)site + m->len)) {
         int32_t rel = (int32_t)delta;
         site[0] = 0xE9;
         memcpy(site + 1, &rel, 4);
@@ -2366,16 +2392,31 @@ void arch_enter(void *entry, int argc, const char **argv) {
   };
   unsigned char random[16];arc4random_buf(random,sizeof(random));
   uintptr_t q;
-  if (getenv("EOM_DEBUG_EXEC")) {
-    for (int i = 0; i < argc; i++)
-      if (!argv[i])
-        fprintf(stderr, "[EXECDBG] argv[%d]=NULL argc=%d\n", i, argc);
-    for (int i = 0; i < g_guest_envc; i++)
-      if (!g_guest_envp || !g_guest_envp[i])
-        fprintf(stderr, "[EXECDBG] envp[%d]=NULL envc=%d\n", i, g_guest_envc);
-    if (!g_guest_elf)
-      fprintf(stderr, "[EXECDBG] g_guest_elf=NULL argc=%d\n", argc);
-  }
+  /* Always scan for the NULL element that push_string rejects with EFAULT;
+   * print only when one is found so the next failing apk trigger is caught. */
+  if (!g_guest_envp && g_guest_envc)
+    fprintf(stderr, "[EXECDBG] g_guest_envp=NULL envc=%d exec=%s\n",
+            g_guest_envc, g_guest_elf ? g_guest_elf : "(null)");
+  for (int i = 0; i < argc; i++)
+    if (!argv[i])
+      fprintf(stderr, "[EXECDBG] argv[%d]=NULL argc=%d exec=%s\n", i, argc,
+              g_guest_elf ? g_guest_elf : "(null)");
+  for (int i = 0; i < g_guest_envc; i++)
+    if (g_guest_envp && !g_guest_envp[i]) {
+      extern char **environ;
+      fprintf(stderr,
+              "[EXECDBG] envp[%d]=NULL envc=%d exec=%s envp=%p environ=%p\n",
+              i, g_guest_envc, g_guest_elf ? g_guest_elf : "(null)",
+              (void *)(uintptr_t)g_guest_envp, (void *)(uintptr_t)environ);
+      for (int k = 0; k < g_guest_envc && k < 8; k++)
+        fprintf(stderr, "[EXECDBG]   envp[%d]=%p\n", k,
+                (void *)(uintptr_t)g_guest_envp[k]);
+      for (int k = 0; environ && environ[k] && k < 10; k++)
+        fprintf(stderr, "[EXECDBG]   environ[%d]=%s\n", k, environ[k]);
+      break;
+    }
+  if (!g_guest_elf && argc && !argv[0])
+    fprintf(stderr, "[EXECDBG] execfn candidate argv[0]=NULL argc=%d\n", argc);
   if(eom_stack_build((char *)mem+guard,stack_size,argc,argv,g_guest_envp,
                      (size_t)g_guest_envc,aux,sizeof(aux)/sizeof(aux[0])/2,
                      random,g_guest_elf?g_guest_elf:(argc?argv[0]:""),&q))

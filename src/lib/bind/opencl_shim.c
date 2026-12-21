@@ -63,6 +63,20 @@ cl_context clCreateContext(const cl_context_properties *props, cl_uint n,
                                        P(devices), P(notify), P(user), P(err),
                                        0, 0, 0);
 }
+cl_context clCreateContextFromType(const cl_context_properties *props,
+                                   cl_device_type type,
+                                   void (*notify)(const char *, const void *,
+                                                  size_t, void *),
+                                   void *user, cl_int *err) {
+  return (cl_context)(uintptr_t)invoke(EOM_CL_CREATE_CONTEXT_FROM_TYPE, P(props),
+                                      U(type), P(notify), P(user), P(err), 0,
+                                      0, 0, 0);
+}
+cl_int clGetContextInfo(cl_context context, cl_uint key, size_t size,
+                        void *value, size_t *actual) {
+  return (cl_int)invoke(EOM_CL_GET_CONTEXT_INFO, P(context), U(key), U(size),
+                        P(value), P(actual), 0, 0, 0, 0);
+}
 cl_int clReleaseContext(cl_context context) {
   return (cl_int)invoke(EOM_CL_RELEASE_CONTEXT, P(context), 0, 0, 0, 0,
                         0, 0, 0, 0);
@@ -147,6 +161,16 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue queue, cl_kernel kernel,
                         U(dimensions), P(offset), P(global), P(local), U(n),
                         P(wait), P(event));
 }
+cl_int clGetKernelWorkGroupInfo(cl_kernel kernel, cl_device_id device,
+                                cl_uint key, size_t size, void *value,
+                                size_t *actual) {
+  return (cl_int)invoke(EOM_CL_GET_KERNEL_WORK_GROUP_INFO, P(kernel), P(device),
+                        U(key), U(size), P(value), P(actual), 0, 0, 0);
+}
 cl_int clFinish(cl_command_queue queue) {
   return (cl_int)invoke(EOM_CL_FINISH, P(queue), 0, 0, 0, 0, 0, 0, 0, 0);
+}
+void *clGetExtensionFunctionAddress(const char *name) {
+  return (void *)(uintptr_t)invoke(EOM_CL_GET_EXTENSION_FUNCTION_ADDRESS, P(name),
+                                  0, 0, 0, 0, 0, 0, 0, 0);
 }

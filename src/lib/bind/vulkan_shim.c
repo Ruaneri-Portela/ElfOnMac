@@ -17,6 +17,13 @@ void *memset(void *destination, int value, size_t size) {
   return destination;
 }
 
+static void copy_bytes(void *destination, const void *source, size_t size) {
+  unsigned char *d = destination;
+  const unsigned char *s = source;
+  for (size_t i = 0; i < size; ++i)
+    d[i] = s[i];
+}
+
 /* Raw guest write(2) also works in the freestanding probe. */
 static void log_call(const char *prefix, const char *name) {
   char buf[160];
@@ -117,6 +124,111 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice device,
   (void)vulkan_call(&request);
 }
 
+/* Debug/validation callbacks cannot run guest code on the host framework's
+ * thread. Report success with an opaque handle so tools (vulkaninfo, vkcube)
+ * continue instead of treating the extension as missing. */
+/* The guest header only models the subset the bridge uses, so the debug
+ * callback types are passed as opaque pointers (same ABI as the real ones). */
+VkResult vkCreateDebugReportCallbackEXT(VkInstance instance, const void *create_info,
+                                       const VkAllocationCallbacks *allocator,
+                                       void **callback) {
+  (void)instance;
+  (void)create_info;
+  (void)allocator;
+  if (!callback)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  static uint64_t next;
+  *callback = (void *)(uintptr_t)(0xe04d000000002000ULL | (++next << 8));
+  return VK_SUCCESS;
+}
+
+void vkDestroyDebugReportCallbackEXT(VkInstance instance, void *callback,
+                                    const VkAllocationCallbacks *allocator) {
+  (void)instance;
+  (void)callback;
+  (void)allocator;
+}
+
+VkResult vkCreateDebugUtilsMessengerEXT(VkInstance instance, const void *create_info,
+                                       const VkAllocationCallbacks *allocator,
+                                       void **messenger) {
+  (void)instance;
+  (void)create_info;
+  (void)allocator;
+  if (!messenger)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  static uint64_t next;
+  *messenger = (void *)(uintptr_t)(0xe04d000000003000ULL | (++next << 8));
+  return VK_SUCCESS;
+}
+
+void vkDestroyDebugUtilsMessengerEXT(VkInstance instance, void *messenger,
+                                    const VkAllocationCallbacks *allocator) {
+  (void)instance;
+  (void)messenger;
+  (void)allocator;
+}
+
+/* Optional entry points vkcube probes through the dispatch table. The
+ * bridge does not need their work; returning success/zero keeps the tool
+ * from branching into a NULL slot. */
+VkResult vkCreatePipelineCache(VkDevice device, const void *create_info,
+                               const VkAllocationCallbacks *allocator, uint64_t *pipeline_cache) {
+  (void)device;
+  (void)create_info;
+  (void)allocator;
+  if (pipeline_cache)
+    *pipeline_cache = 0;
+  return VK_SUCCESS;
+}
+
+void vkDestroyPipelineCache(VkDevice device, uint64_t pipeline_cache,
+                            const VkAllocationCallbacks *allocator) {
+  (void)device;
+  (void)pipeline_cache;
+  (void)allocator;
+}
+
+void vkCmdBeginDebugUtilsLabelEXT(void *command_buffer, const void *label_info) {
+  (void)command_buffer;
+  (void)label_info;
+}
+
+void vkCmdEndDebugUtilsLabelEXT(void *command_buffer) { (void)command_buffer; }
+
+VkResult vkSetDebugUtilsObjectNameEXT(VkDevice device, const void *name_info) {
+  (void)device;
+  (void)name_info;
+  return VK_SUCCESS;
+}
+
+VkResult vkGetPastPresentationTimingGOOGLE(VkDevice device, VkSwapchainKHR swapchain,
+                                          uint32_t *count, void *timings) {
+  (void)device;
+  (void)swapchain;
+  (void)timings;
+  if (count)
+    *count = 0;
+  return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+VkResult vkGetRefreshCycleDurationGOOGLE(VkDevice device, VkSwapchainKHR swapchain,
+                                        void *properties) {
+  (void)device;
+  (void)swapchain;
+  (void)properties;
+  return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+VkResult vkGetDisplayPlaneCapabilitiesKHR(VkPhysicalDevice device, uint32_t mode,
+                                         uint32_t plane, void *capabilities) {
+  (void)device;
+  (void)mode;
+  (void)plane;
+  (void)capabilities;
+  return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
 VkResult vkCreateHeadlessSurfaceEXT(VkInstance instance,
                                     const VkHeadlessSurfaceCreateInfoEXT *create_info,
                                     const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface) {
@@ -209,6 +321,52 @@ VkResult vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice device, VkSurface
   return vulkan_call(&request);
 }
 
+/* The *2 KHR variants wrap the 1.0 queries: VkPhysicalDeviceSurfaceInfo2KHR
+ * carries the surface after sType/pNext, and the output structures carry the
+ * 1.0 payload after their own sType/pNext. */
+VkResult vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice device,
+                                                   const void *surface_info,
+                                                   void *capabilities) {
+  if (!surface_info || !capabilities)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  uint64_t surface = 0;
+  copy_bytes(&surface, (const char *)surface_info + 16, sizeof(surface));
+  return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+      device, (VkSurfaceKHR)surface,
+      (VkSurfaceCapabilitiesKHR *)((char *)capabilities + 16));
+}
+
+VkResult vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice device,
+                                               const void *surface_info, uint32_t *count,
+                                               void *formats) {
+  if (!surface_info || !count)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  uint64_t surface = 0;
+  copy_bytes(&surface, (const char *)surface_info + 16, sizeof(surface));
+  if (!formats)
+    return vkGetPhysicalDeviceSurfaceFormatsKHR(device, (VkSurfaceKHR)surface, count, NULL);
+  uint32_t capacity = *count > 32 ? 32 : *count;
+  VkSurfaceFormatKHR local[32];
+  uint32_t n = capacity;
+  VkResult result =
+      vkGetPhysicalDeviceSurfaceFormatsKHR(device, (VkSurfaceKHR)surface, &n, local);
+  if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+    return result;
+  for (uint32_t i = 0; i < n; ++i)
+    copy_bytes((char *)formats + (size_t)i * 24 + 16, &local[i], sizeof(local[i]));
+  *count = n;
+  return result;
+}
+
+VkResult vkGetPhysicalDeviceSurfaceCapabilities2EXT(VkPhysicalDevice device,
+                                                   VkSurfaceKHR surface, void *capabilities) {
+  if (!capabilities)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  memset((char *)capabilities + 16, 0, sizeof(VkSurfaceCapabilitiesKHR) + sizeof(uint32_t));
+  return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+      device, surface, (VkSurfaceCapabilitiesKHR *)((char *)capabilities + 16));
+}
+
 VkResult vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice device, VkSurfaceKHR surface,
                                                    uint32_t *count, uint32_t *modes) {
   eom_vulkan_request request = {
@@ -217,18 +375,13 @@ VkResult vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice device, VkSu
   return vulkan_call(&request);
 }
 
-/* Last logical device, so queue-only entry points can reach the device. */
-static VkDevice eom_last_device;
 VkResult vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *create_info,
                         const VkAllocationCallbacks *allocator, VkDevice *device) {
   trace_call("vkCreateDevice");
   eom_vulkan_request request = {.operation = EOM_VK_CREATE_DEVICE,
                                 .argument = {(uintptr_t)physical_device, (uintptr_t)create_info,
                                              (uintptr_t)allocator, (uintptr_t)device, 0, 0}};
-  VkResult result = vulkan_call(&request);
-  if (result == VK_SUCCESS && device && *device)
-    eom_last_device = *device;
-  return result;
+  return vulkan_call(&request);
 }
 
 void vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
@@ -349,6 +502,12 @@ void vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice device, con
                                                      void *properties);
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice device, void *properties);
 void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice device, uint32_t format, void *properties);
+void vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice device, uint32_t format, void *properties);
+VkResult vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice device, const void *info,
+                                                   void *properties);
+VkResult vkGetImageMemoryRequirements2(VkDevice device, const void *info, void *requirements);
+VkResult vkGetImageMemoryRequirements2KHR(VkDevice device, const void *info, void *requirements);
+VkResult vkGetBufferMemoryRequirements2(VkDevice device, const void *info, void *requirements);
 VkResult vkEnumerateDeviceLayerProperties(VkPhysicalDevice device, uint32_t *count, void *properties);
 void vkGetDeviceQueue2(VkDevice device, const void *info, VkQueue *queue);
 /* KHR aliases of the core 1.1 queries (chain structs carry the payload after
@@ -360,7 +519,6 @@ void vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice device, uint32_t f
                                             void *properties);
 VkResult vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice device,
                                                     const void *info, void *properties);
-void vkQueueWaitIdle(VkQueue queue);
 VkResult vkAllocateCommandBuffers(VkDevice device, const void *alloc_info, void *buffers);
 VkResult vkCreateDescriptorSetLayout(VkDevice device, const void *create_info,
                                     const void *allocator, void *layout);
@@ -399,6 +557,14 @@ void vkDestroyDescriptorSetLayout(VkDevice d, void *o, const void *a) { destroy_
 void vkDestroyFence(VkDevice d, void *o, const void *a) { destroy_object(d, o, a, 7); }
 void vkDestroyFramebuffer(VkDevice d, void *o, const void *a) { destroy_object(d, o, a, 8); }
 void vkDestroyImage(VkDevice d, void *o, const void *a) { destroy_object(d, o, a, 9); }
+void vkDestroyBufferView(VkDevice d, void *o, const void *a) { destroy_object(d, o, a, 12); }
+VkResult vkCreateBufferView(VkDevice device, const void *create_info, const void *allocator,
+                            uint64_t *view) {
+  eom_vulkan_request request = {.operation = EOM_VK_CREATE_BUFFER_VIEW,
+                                .argument = {(uintptr_t)device, (uintptr_t)create_info,
+                                             (uintptr_t)allocator, (uintptr_t)view, 0, 0}};
+  return vulkan_call(&request);
+}
 void vkDestroyPipelineLayout(VkDevice d, void *o, const void *a) { destroy_object(d, o, a, 10); }
 void vkFreeMemory(VkDevice d, void *o, const void *a) { destroy_object(d, o, a, 11); }
 
@@ -451,6 +617,14 @@ VkResult vkQueueSubmit(void *queue, unsigned count, const void *submits, void *f
   eom_vulkan_request request = {.operation = EOM_VK_QUEUE_SUBMIT,
                                 .argument = {(uintptr_t)queue, (uintptr_t)count,
                                              (uintptr_t)submits, (uintptr_t)fence, 0, 0}};
+  return vulkan_call(&request);
+}
+
+VkResult vkQueueWaitIdle(VkQueue queue) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_QUEUE_WAIT_IDLE,
+      .argument = {(uintptr_t)queue},
+  };
   return vulkan_call(&request);
 }
 
@@ -625,6 +799,25 @@ void vkCmdPipelineBarrier(void *buffer, unsigned src_stage, unsigned dst_stage, 
   (void)vulkan_call(&request);
 }
 
+VkResult vkGetImageSubresourceLayout(VkDevice device, void *image,
+                                    const VkImageSubresource *subresource,
+                                    VkImageSubresourceLayout *layout) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_GET_IMAGE_SUBRESOURCE_LAYOUT,
+      .argument = {(uintptr_t)device, (uintptr_t)image, (uintptr_t)subresource,
+                   (uintptr_t)layout, 0, 0}};
+  return vulkan_call(&request);
+}
+
+void vkCmdUpdateBuffer(void *buffer, void *dst_buffer, uint64_t dst_offset, uint64_t data_size,
+                       const void *data) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_CMD_UPDATE_BUFFER,
+      .argument = {(uintptr_t)buffer, (uintptr_t)dst_buffer, (uintptr_t)dst_offset,
+                   (uintptr_t)data_size, (uintptr_t)data, 0}};
+  (void)vulkan_call(&request);
+}
+
 void vkCmdDraw(void *buffer, unsigned vertex_count, unsigned instance_count, unsigned first_vertex,
                unsigned first_instance) {
   eom_vulkan_request request = {.operation = EOM_VK_CMD_DRAW,
@@ -632,6 +825,89 @@ void vkCmdDraw(void *buffer, unsigned vertex_count, unsigned instance_count, uns
                                              (uintptr_t)instance_count, (uintptr_t)first_vertex,
                                              (uintptr_t)first_instance, 0}};
   (void)vulkan_call(&request);
+}
+
+void vkCmdDrawIndexed(void *buffer, unsigned index_count, unsigned instance_count,
+                     unsigned first_index, int vertex_offset, unsigned first_instance) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_CMD_DRAW_INDEXED,
+      .argument = {(uintptr_t)buffer, (uintptr_t)index_count, (uintptr_t)instance_count,
+                   (uintptr_t)first_index, (uintptr_t)(intptr_t)vertex_offset,
+                   (uintptr_t)first_instance}};
+  (void)vulkan_call(&request);
+}
+
+void vkCmdBindIndexBuffer(void *buffer, void *index_buffer, uint64_t offset,
+                          unsigned index_type) {
+  eom_vulkan_request request = {.operation = EOM_VK_CMD_BIND_INDEX_BUFFER,
+                                .argument = {(uintptr_t)buffer, (uintptr_t)index_buffer,
+                                             (uintptr_t)offset, (uintptr_t)index_type, 0, 0}};
+  (void)vulkan_call(&request);
+}
+
+void vkCmdCopyBuffer(void *buffer, void *src, void *dst, unsigned region_count,
+                    const void *regions) {
+  eom_vulkan_request request = {.operation = EOM_VK_CMD_COPY_BUFFER,
+                                .argument = {(uintptr_t)buffer, (uintptr_t)src, (uintptr_t)dst,
+                                             (uintptr_t)region_count, (uintptr_t)regions, 0}};
+  (void)vulkan_call(&request);
+}
+
+void vkCmdDispatch(void *buffer, unsigned gx, unsigned gy, unsigned gz) {
+  eom_vulkan_request request = {.operation = EOM_VK_CMD_DISPATCH,
+                                .argument = {(uintptr_t)buffer, (uintptr_t)gx, (uintptr_t)gy,
+                                             (uintptr_t)gz, 0, 0}};
+  (void)vulkan_call(&request);
+}
+
+VkResult vkCreateComputePipelines(void *device, void *cache, unsigned count, const void *infos,
+                                 const void *allocator, uint64_t *pipelines) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_CREATE_COMPUTE_PIPELINES,
+      .argument = {(uintptr_t)device, (uintptr_t)cache, (uintptr_t)count, (uintptr_t)infos,
+                   (uintptr_t)allocator, (uintptr_t)pipelines}};
+  return vulkan_call(&request);
+}
+
+void vkCmdCopyImage(void *buffer, void *src, unsigned src_layout, void *dst, unsigned dst_layout,
+                   unsigned region_count, const void *regions) {
+  uint64_t args[7] = {(uint64_t)(uintptr_t)buffer, (uint64_t)(uintptr_t)src, src_layout,
+                     (uint64_t)(uintptr_t)dst,   dst_layout,               region_count,
+                     (uint64_t)(uintptr_t)regions};
+  eom_vulkan_request request = {
+      .operation = EOM_VK_CMD_COPY_IMAGE, .argument = {(uintptr_t)args, 0, 0, 0, 0, 0}};
+  (void)vulkan_call(&request);
+}
+
+void vkCmdBlitImage(void *buffer, void *src, unsigned src_layout, void *dst, unsigned dst_layout,
+                   unsigned region_count, const void *regions, unsigned filter) {
+  uint64_t args[8] = {(uint64_t)(uintptr_t)buffer, (uint64_t)(uintptr_t)src, src_layout,
+                     (uint64_t)(uintptr_t)dst,    dst_layout,               region_count,
+                     (uint64_t)(uintptr_t)regions, filter};
+  eom_vulkan_request request = {
+      .operation = EOM_VK_CMD_BLIT_IMAGE, .argument = {(uintptr_t)args, 0, 0, 0, 0, 0}};
+  (void)vulkan_call(&request);
+}
+
+void vkFlushMappedMemoryRanges(void *device, unsigned count, const void *ranges) {
+  eom_vulkan_request request = {.operation = EOM_VK_FLUSH_MAPPED_MEMORY_RANGES,
+                                .argument = {(uintptr_t)device, (uintptr_t)count,
+                                             (uintptr_t)ranges, 0, 0, 0}};
+  (void)vulkan_call(&request);
+}
+
+void vkInvalidateMappedMemoryRanges(void *device, unsigned count, const void *ranges) {
+  eom_vulkan_request request = {.operation = EOM_VK_INVALIDATE_MAPPED_MEMORY_RANGES,
+                                .argument = {(uintptr_t)device, (uintptr_t)count,
+                                             (uintptr_t)ranges, 0, 0, 0}};
+  (void)vulkan_call(&request);
+}
+
+VkResult vkWaitSemaphores(void *device, const void *info, uint64_t timeout) {
+  eom_vulkan_request request = {.operation = EOM_VK_WAIT_SEMAPHORES,
+                                .argument = {(uintptr_t)device, (uintptr_t)info, (uintptr_t)timeout,
+                                             0, 0, 0}};
+  return vulkan_call(&request);
 }
 
 void vkCmdCopyImageToBuffer(void *buffer, void *src_image, unsigned layout, void *dst_buffer,
@@ -660,6 +936,10 @@ void vkCmdClearColorImage(void *buffer, void *image, unsigned layout, const void
                                              (uintptr_t)ranges}};
   (void)vulkan_call(&request);
 }
+/* Universal ABI-safe fallback: ignore every argument and report success
+ * (x0/rax = 0). Used only for entry points the bridge does not implement. */
+static int64_t eom_vk_noop(void) { return 0; }
+
 static void *eom_vk_proc(const char *name) {
   static const struct {
     const char *name;
@@ -668,6 +948,16 @@ static void *eom_vk_proc(const char *name) {
 #define EOM_VK_PROC(f) {#f, (void *)f}
       EOM_VK_PROC(vkCreateInstance), EOM_VK_PROC(vkDestroyInstance),
       EOM_VK_PROC(vkEnumeratePhysicalDevices), EOM_VK_PROC(vkGetPhysicalDeviceProperties),
+      EOM_VK_PROC(vkCreateDebugReportCallbackEXT),
+      EOM_VK_PROC(vkDestroyDebugReportCallbackEXT),
+      EOM_VK_PROC(vkCreateDebugUtilsMessengerEXT),
+      EOM_VK_PROC(vkDestroyDebugUtilsMessengerEXT),
+      EOM_VK_PROC(vkCreatePipelineCache), EOM_VK_PROC(vkDestroyPipelineCache),
+      EOM_VK_PROC(vkCmdBeginDebugUtilsLabelEXT), EOM_VK_PROC(vkCmdEndDebugUtilsLabelEXT),
+      EOM_VK_PROC(vkSetDebugUtilsObjectNameEXT),
+      EOM_VK_PROC(vkGetPastPresentationTimingGOOGLE),
+      EOM_VK_PROC(vkGetRefreshCycleDurationGOOGLE),
+      EOM_VK_PROC(vkGetDisplayPlaneCapabilitiesKHR),
       EOM_VK_PROC(vkCreateHeadlessSurfaceEXT), EOM_VK_PROC(vkCreateMetalSurfaceEXT),
       EOM_VK_PROC(vkCreateXlibSurfaceKHR), EOM_VK_PROC(vkCreateXcbSurfaceKHR),
       EOM_VK_PROC(vkGetPhysicalDeviceXcbPresentationSupportKHR), EOM_VK_PROC(vkDestroySurfaceKHR),
@@ -675,6 +965,9 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkGetPhysicalDeviceSurfaceSupportKHR),
       EOM_VK_PROC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR),
       EOM_VK_PROC(vkGetPhysicalDeviceSurfaceFormatsKHR),
+      EOM_VK_PROC(vkGetPhysicalDeviceSurfaceCapabilities2KHR),
+      EOM_VK_PROC(vkGetPhysicalDeviceSurfaceFormats2KHR),
+      EOM_VK_PROC(vkGetPhysicalDeviceSurfaceCapabilities2EXT),
       EOM_VK_PROC(vkGetPhysicalDeviceSurfacePresentModesKHR), EOM_VK_PROC(vkCreateDevice),
       EOM_VK_PROC(vkDestroyDevice), EOM_VK_PROC(vkDeviceWaitIdle), EOM_VK_PROC(vkGetDeviceQueue),
       EOM_VK_PROC(vkCreateSwapchainKHR), EOM_VK_PROC(vkGetSwapchainImagesKHR),
@@ -698,6 +991,13 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkGetPhysicalDeviceExternalSemaphoreProperties),
       EOM_VK_PROC(vkGetPhysicalDeviceMemoryProperties),
       EOM_VK_PROC(vkGetPhysicalDeviceFormatProperties),
+      EOM_VK_PROC(vkGetPhysicalDeviceFormatProperties2),
+      EOM_VK_PROC(vkGetPhysicalDeviceFormatProperties2KHR),
+      EOM_VK_PROC(vkGetPhysicalDeviceImageFormatProperties2),
+      EOM_VK_PROC(vkGetPhysicalDeviceImageFormatProperties2KHR),
+      EOM_VK_PROC(vkGetImageMemoryRequirements2),
+      EOM_VK_PROC(vkGetImageMemoryRequirements2KHR),
+      EOM_VK_PROC(vkGetBufferMemoryRequirements2),
       EOM_VK_PROC(vkEnumerateDeviceLayerProperties), EOM_VK_PROC(vkGetDeviceQueue2),
       EOM_VK_PROC(vkQueueWaitIdle), EOM_VK_PROC(vkGetPhysicalDeviceFeatures2KHR),
       EOM_VK_PROC(vkGetPhysicalDeviceProperties2KHR),
@@ -714,6 +1014,11 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkCmdBindVertexBuffers), EOM_VK_PROC(vkCmdClearColorImage),
       EOM_VK_PROC(vkCmdCopyBufferToImage), EOM_VK_PROC(vkCmdCopyImageToBuffer),
       EOM_VK_PROC(vkCmdDraw), EOM_VK_PROC(vkCmdPipelineBarrier),
+      EOM_VK_PROC(vkCmdDrawIndexed), EOM_VK_PROC(vkCmdBindIndexBuffer),
+      EOM_VK_PROC(vkCmdCopyBuffer), EOM_VK_PROC(vkCmdCopyImage), EOM_VK_PROC(vkCmdBlitImage),
+      EOM_VK_PROC(vkCmdDispatch), EOM_VK_PROC(vkCreateComputePipelines),
+      EOM_VK_PROC(vkFlushMappedMemoryRanges), EOM_VK_PROC(vkInvalidateMappedMemoryRanges),
+      EOM_VK_PROC(vkWaitSemaphores),
       EOM_VK_PROC(vkCmdPushConstants), EOM_VK_PROC(vkCmdSetScissor),
       EOM_VK_PROC(vkCmdSetViewport), EOM_VK_PROC(vkCreateCommandPool),
       EOM_VK_PROC(vkCreateFence), EOM_VK_PROC(vkCreateFramebuffer),
@@ -722,6 +1027,7 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkCreateImage), EOM_VK_PROC(vkCreateImageView),
       EOM_VK_PROC(vkCreateSampler), EOM_VK_PROC(vkDestroyBuffer),
       EOM_VK_PROC(vkDestroyCommandPool), EOM_VK_PROC(vkDestroyDescriptorPool),
+      EOM_VK_PROC(vkCreateBufferView), EOM_VK_PROC(vkDestroyBufferView),
       EOM_VK_PROC(vkDestroySampler), EOM_VK_PROC(vkDestroyImageView),
       EOM_VK_PROC(vkDestroyShaderModule), EOM_VK_PROC(vkDestroyRenderPass),
       EOM_VK_PROC(vkDestroyPipeline), EOM_VK_PROC(vkDestroyDescriptorSetLayout),
@@ -729,6 +1035,7 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkDestroyImage), EOM_VK_PROC(vkDestroyPipelineLayout),
       EOM_VK_PROC(vkFreeCommandBuffers), EOM_VK_PROC(vkFreeMemory),
       EOM_VK_PROC(vkGetBufferMemoryRequirements), EOM_VK_PROC(vkGetImageMemoryRequirements),
+      EOM_VK_PROC(vkGetImageSubresourceLayout), EOM_VK_PROC(vkCmdUpdateBuffer),
       EOM_VK_PROC(vkGetFenceStatus), EOM_VK_PROC(vkMapMemory), EOM_VK_PROC(vkUnmapMemory),
       EOM_VK_PROC(vkQueueSubmit), EOM_VK_PROC(vkResetCommandBuffer),
       EOM_VK_PROC(vkResetCommandPool), EOM_VK_PROC(vkResetDescriptorPool),
@@ -745,16 +1052,18 @@ static void *eom_vk_proc(const char *name) {
     if (*a == *b)
       return procs[i].fn;
   }
-  log_call("[VK-NULL] ", name);
-  return NULL;
+  log_call("[VK-STUB] ", name);
+  return (void *)eom_vk_noop;
 }
 
 /* Loader queries and core 1.1 entry points that guest binaries (mpv and
  * libplacebo) need at relocation time. The bridge has no layer/extension
  * support and no display enumeration. */
+/* Only advertise WSI the shim actually implements for the guest. Headless and
+ * Metal surfaces stay internal: tools such as vulkaninfo wire a surface
+ * callback for every advertised extension and would call a NULL one. */
 static const char *const instance_extensions[] = {
-    "VK_KHR_surface", "VK_KHR_xlib_surface", "VK_EXT_headless_surface", "VK_EXT_metal_surface",
-    VK_KHR_XCB_SURFACE_EXTENSION_NAME, NULL};
+    "VK_KHR_surface", "VK_KHR_xlib_surface", VK_KHR_XCB_SURFACE_EXTENSION_NAME, NULL};
 
 VkResult vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *count,
                                                 void *properties) {
@@ -824,7 +1133,10 @@ VkResult vkCreateDisplayPlaneSurfaceKHR(VkInstance instance, const void *create_
 void vkGetPhysicalDeviceProperties2(VkPhysicalDevice device, void *properties) {
   /* VkPhysicalDeviceProperties2 starts with sType/pNext (16 bytes on
    * LP64) before the VkPhysicalDeviceProperties member. */
-  if (properties)
+  trace_call("vkGetPhysicalDeviceProperties2");
+  eom_vulkan_request request = {.operation = EOM_VK_GET_PHYSICAL_DEVICE_PROPERTIES2,
+                                .argument = {(uintptr_t)device, (uintptr_t)properties, 0, 0, 0, 0}};
+  if (vulkan_call(&request) != VK_SUCCESS && properties)
     vkGetPhysicalDeviceProperties(device, (VkPhysicalDeviceProperties *)((char *)properties + 16));
 }
 
@@ -886,17 +1198,18 @@ VkResult vkGetDisplayModePropertiesKHR(VkPhysicalDevice device, uint64_t display
 /* Instance/device capability queries answered locally: the bridge has a
  * single device and no advertised optional features. */
 VkResult vkEnumerateInstanceVersion(uint32_t *api_version) {
+  /* libplacebo (mpv --vo=gpu) requires at least 1.2; the host loader and
+   * MoltenVK ICD provide 1.2+ on supported hosts. */
   if (api_version)
-    *api_version = (1u << 22) | (1u << 12); /* 1.1.0 */
+    *api_version = (1u << 22) | (2u << 12); /* 1.2.0 */
   return VK_SUCCESS;
 }
 
 void vkGetPhysicalDeviceFeatures(VkPhysicalDevice device, void *features) {
-  (void)device;
-  /* VkPhysicalDeviceFeatures is a sequence of VkBool32 fields. */
-  if (features)
-    for (int i = 0; i < 55; i++)
-      ((uint32_t *)features)[i] = 0;
+  trace_call("vkGetPhysicalDeviceFeatures");
+  eom_vulkan_request request = {.operation = EOM_VK_GET_PHYSICAL_DEVICE_FEATURES,
+                                .argument = {(uintptr_t)device, (uintptr_t)features, 0, 0, 0, 0}};
+  (void)vulkan_call(&request);
 }
 
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice device, void *properties) {
@@ -912,6 +1225,43 @@ void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice device, uint32_t forma
       .argument = {(uintptr_t)device, format, (uintptr_t)properties},
   };
   (void)vulkan_call(&request);
+}
+
+void vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice device, uint32_t format, void *properties) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_GET_FORMAT_PROPERTIES2,
+      .argument = {(uintptr_t)device, format, (uintptr_t)properties},
+  };
+  (void)vulkan_call(&request);
+}
+
+VkResult vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice device, const void *info,
+                                                   void *properties) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_GET_IMAGE_FORMAT_PROPERTIES2,
+      .argument = {(uintptr_t)device, (uintptr_t)info, (uintptr_t)properties},
+  };
+  return vulkan_call(&request);
+}
+
+VkResult vkGetImageMemoryRequirements2(VkDevice device, const void *info, void *requirements) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_GET_IMAGE_MEMORY_REQUIREMENTS2,
+      .argument = {(uintptr_t)device, (uintptr_t)info, (uintptr_t)requirements},
+  };
+  return vulkan_call(&request);
+}
+
+VkResult vkGetImageMemoryRequirements2KHR(VkDevice device, const void *info, void *requirements) {
+  return vkGetImageMemoryRequirements2(device, info, requirements);
+}
+
+VkResult vkGetBufferMemoryRequirements2(VkDevice device, const void *info, void *requirements) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_GET_BUFFER_MEMORY_REQUIREMENTS2,
+      .argument = {(uintptr_t)device, (uintptr_t)info, (uintptr_t)requirements, 0, 0, 0},
+  };
+  return vulkan_call(&request);
 }
 
 VkResult vkEnumerateDeviceLayerProperties(VkPhysicalDevice device, uint32_t *count, void *properties) {
@@ -1035,17 +1385,6 @@ VkResult vkAllocateCommandBuffers(VkDevice device, const void *alloc_info, void 
   return vulkan_call(&request);
 }
 
-/* The bridge has no queue-scoped wait: waiting on the device is a superset
- * and keeps the queue API surface usable. */
-void vkQueueWaitIdle(VkQueue queue) {
-  (void)queue;
-  if (!eom_last_device)
-    return;
-  eom_vulkan_request request = {.operation = EOM_VK_DEVICE_WAIT_IDLE,
-                                .argument = {(uintptr_t)eom_last_device, 0, 0, 0, 0, 0}};
-  (void)vulkan_call(&request);
-}
-
 void vkGetDeviceQueue2(VkDevice device, const void *info, VkQueue *queue) {
   /* VkDeviceQueueInfo2: sType(4) pad, pNext(8), flags(4), family(4), index(4). */
   if (!info)
@@ -1061,8 +1400,9 @@ void vkGetDeviceQueue2(VkDevice device, const void *info, VkQueue *queue) {
 
 void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice device, void *properties) {
   trace_call("vkGetPhysicalDeviceFeatures2");
-  if (properties)
-    vkGetPhysicalDeviceFeatures(device, (char *)properties + 16);
+  eom_vulkan_request request = {.operation = EOM_VK_GET_PHYSICAL_DEVICE_FEATURES2,
+                                .argument = {(uintptr_t)device, (uintptr_t)properties, 0, 0, 0, 0}};
+  (void)vulkan_call(&request);
 }
 
 void vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice device, void *properties) {
@@ -1099,28 +1439,12 @@ void vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice device, void *prop
 
 void vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice device, uint32_t format,
                                             void *properties) {
-  if (properties)
-    vkGetPhysicalDeviceFormatProperties(device, format, (char *)properties + 16);
+  vkGetPhysicalDeviceFormatProperties2(device, format, properties);
 }
 
 VkResult vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice device,
                                                     const void *info, void *properties) {
-  (void)device;
-  (void)info;
-  if (properties) {
-    /* VkImageFormatProperties: 5 u32 fields after sType/pNext. */
-    unsigned char *p = properties;
-    for (int i = 16; i < 16 + 32; i++)
-      p[i] = 0;
-    *(uint32_t *)(p + 16) = 4096; /* maxExtent.width */
-    *(uint32_t *)(p + 20) = 4096;
-    *(uint32_t *)(p + 24) = 1;
-    *(uint32_t *)(p + 28) = 1;    /* maxMipLevels */
-    *(uint32_t *)(p + 32) = 1;    /* maxArrayLayers */
-    *(uint32_t *)(p + 36) = 0x7;  /* sampleCounts */
-    *(uint64_t *)(p + 40) = 256ULL << 20; /* maxResourceSize */
-  }
-  return VK_SUCCESS;
+  return vkGetPhysicalDeviceImageFormatProperties2(device, info, properties);
 }
 
 eom_vk_proc_fn vkGetInstanceProcAddr(VkInstance instance, const char *name) {

@@ -1,6 +1,8 @@
 #ifndef EOM_X18_ABI_H
 #define EOM_X18_ABI_H
 
+#include <stdint.h>
+
 /* ARM64 x18 compatibility strategies, in priority order:
  *   custom  - Apple's per-thread custom x18 ABI (macOS 26.4+, needs the
  *             com.apple.security.custom-x18-abi-toggle entitlement)
@@ -51,10 +53,28 @@ int eom_x18_rewrite_active(void);
 void eom_x18_guest_enter(void);
 void eom_x18_guest_leave(void);
 
-/* Signal-handler entry: force the host ABI and return the suspended nesting
- * so the interrupted guest state can be tracked. Never re-enable from a
- * signal handler that is about to call macOS code (sigreturn included). */
-unsigned eom_x18_suspend(void);
+/* Bracket the host portion of a signal handler. Restore the interrupted
+ * thread's ABI immediately before returning to Darwin's signal trampoline. */
+struct eom_x18_signal_state {
+  unsigned depth;
+  int enabled;
+};
+struct eom_x18_signal_state eom_x18_signal_enter(void);
+void eom_x18_signal_leave(struct eom_x18_signal_state state);
+
+/* After a guest fork(): the child continues on the host TP, so its nesting
+ * counter and kernel ABI state are reset to disabled. */
+void eom_x18_fork_child(void);
+
+/* Diagnostics: capture the platform x18 before guest execution and read it
+ * again later. A mismatch in host code means guest code clobbered it. */
+uintptr_t eom_read_x18(void);
+uintptr_t eom_read_tpidr(void);
+void eom_x18_capture_host(void);
+uintptr_t eom_x18_host_reference(void);
+uintptr_t eom_x18_current(void);
+uintptr_t eom_tp_host_reference(void);
+uintptr_t eom_tp_current(void);
 
 #else /* x18 is an ARM64 register: other architectures are inert. */
 
@@ -68,7 +88,14 @@ static inline int eom_x18_native_abi(void) { return 0; }
 static inline int eom_x18_rewrite_active(void) { return 0; }
 static inline void eom_x18_guest_enter(void) {}
 static inline void eom_x18_guest_leave(void) {}
-static inline unsigned eom_x18_suspend(void) { return 0; }
+static inline void eom_x18_fork_child(void) {}
+static inline uintptr_t eom_read_x18(void) { return 0; }
+static inline uintptr_t eom_read_tpidr(void) { return 0; }
+static inline void eom_x18_capture_host(void) {}
+static inline uintptr_t eom_x18_host_reference(void) { return 0; }
+static inline uintptr_t eom_x18_current(void) { return 0; }
+static inline uintptr_t eom_tp_host_reference(void) { return 0; }
+static inline uintptr_t eom_tp_current(void) { return 0; }
 
 #endif
 

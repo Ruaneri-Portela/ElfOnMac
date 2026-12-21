@@ -40,6 +40,6 @@ if [ -n "$ROOTFS" ]; then
 else
   set -- "$BIN" /tmp/glxgears
 fi
-DISPLAY=:0 ELFONMAC_LIB_PATH=${ELFONMAC_LIB_PATH:-/tmp/elfonmac_lib} \
+DISPLAY=:0 ELFONMAC_LIB_PATH=${ELFONMAC_LIB_PATH:-"$ROOT/build/modules/gpu"} \
   python3 "$ROOT/scripts/supervise.py" --wall-seconds "$WALL_SECONDS" -- \
   "$@"

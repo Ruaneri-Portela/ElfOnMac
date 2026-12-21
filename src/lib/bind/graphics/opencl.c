@@ -89,6 +89,45 @@ static cl_int translate_devices(cl_uint count, uint64_t guest_address, cl_device
   return CL_SUCCESS;
 }
 
+#define EOM_CL_CONTEXT_PLATFORM 0x1084
+#define EOM_CL_CONTEXT_INTEROP_USER_SYNC 0x1085
+
+/* Copies a guest (name, value) property list, translating platform tokens to
+ * native handles. Pointer-valued properties are rejected: the host driver
+ * must not receive a guest address. */
+static cl_int translate_context_properties(uint64_t guest_address,
+                                            cl_context_properties *out,
+                                            size_t capacity) {
+  if (!guest_address)
+    return CL_SUCCESS;
+  for (size_t pairs = 0; 2 * pairs + 2 <= capacity; ++pairs) {
+    uint64_t slot = guest_address + (uint64_t)pairs * 2 * sizeof(intptr_t);
+    if (!valid_range(slot, 2 * sizeof(intptr_t), 0))
+      return CL_INVALID_VALUE;
+    intptr_t pair[2];
+    memcpy(pair, (const void *)(uintptr_t)slot, sizeof(pair));
+    if (!pair[0]) {
+      out[2 * pairs] = 0;
+      out[2 * pairs + 1] = 0;
+      return CL_SUCCESS;
+    }
+    if (pair[0] == EOM_CL_CONTEXT_PLATFORM) {
+      uintptr_t platform =
+          lookup_handle(EOM_OPENCL_HANDLE_PLATFORM, (uint64_t)pair[1]);
+      if (!platform)
+        return CL_INVALID_PLATFORM;
+      out[2 * pairs] = (cl_context_properties)pair[0];
+      out[2 * pairs + 1] = (cl_context_properties)platform;
+    } else if (pair[0] == EOM_CL_CONTEXT_INTEROP_USER_SYNC) {
+      out[2 * pairs] = (cl_context_properties)pair[0];
+      out[2 * pairs + 1] = (cl_context_properties)pair[1];
+    } else {
+      return CL_INVALID_PROPERTY;
+    }
+  }
+  return CL_INVALID_VALUE;
+}
+
 static cl_int validate_optional_output(uint64_t address, size_t size) {
   return !address || valid_range(address, size, 1) ? CL_SUCCESS : CL_INVALID_VALUE;
 }
@@ -196,13 +235,23 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
                            (void *)(uintptr_t)a[3], (size_t *)(uintptr_t)a[4]);
   }
   case EOM_CL_CREATE_CONTEXT: {
-    if (a[1] > EOM_OPENCL_MAX_ITEMS)
+    if (a[1] > EOM_OPENCL_MAX_ITEMS || (a[4] && !a[3]))
       return write_error(a[5], CL_INVALID_VALUE);
+    /* Guest callbacks cannot run on the host framework's thread; drop the
+     * notification (the guest can still query errors synchronously). */
+    if (a[3] && getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[OPENCL] ignoring clCreateContext callback\n");
+    cl_context_properties properties[130];
+    cl_int error = translate_context_properties(
+        a[0], properties, sizeof(properties) / sizeof(properties[0]));
+    if (error != CL_SUCCESS)
+      return write_error(a[5], error);
     cl_uint n = (cl_uint)a[1];
-    if (a[0] || a[3])
-      return write_error(a[5], CL_INVALID_OPERATION);
     cl_device_id *devices = NULL;
-    cl_int error = translate_devices(n, a[2], &devices);
+    if (n)
+      error = translate_devices(n, a[2], &devices);
+    else if (a[2])
+      error = CL_INVALID_VALUE;
     if (error != CL_SUCCESS)
       return write_error(a[5], error);
     if (validate_optional_output(a[5], sizeof(cl_int)) != CL_SUCCESS) {
@@ -210,8 +259,8 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
       return CL_INVALID_VALUE;
     }
     cl_int host_error = CL_SUCCESS;
-    cl_context native =
-        clCreateContext(NULL, n, devices, NULL, (void *)(uintptr_t)a[4], &host_error);
+    cl_context native = clCreateContext(a[0] ? properties : NULL, n, devices, NULL,
+                                        NULL, &host_error);
     free(devices);
     uintptr_t guest = 0;
     if (native &&
@@ -230,6 +279,66 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
     cl_int error = clReleaseContext((cl_context)native);
     if (error == CL_SUCCESS)
       eom_opencl_handle_remove(EOM_OPENCL_HANDLE_CONTEXT, (uintptr_t)a[0], NULL);
+    return error;
+  }
+  case EOM_CL_CREATE_CONTEXT_FROM_TYPE: {
+    if (a[3] && !a[2])
+      return write_error(a[4], CL_INVALID_VALUE);
+    if (a[2] && getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[OPENCL] ignoring clCreateContextFromType callback\n");
+    cl_context_properties properties[130];
+    cl_int error = translate_context_properties(
+        a[0], properties, sizeof(properties) / sizeof(properties[0]));
+    if (error != CL_SUCCESS)
+      return write_error(a[4], error);
+    if (validate_optional_output(a[4], sizeof(cl_int)) != CL_SUCCESS)
+      return CL_INVALID_VALUE;
+    cl_int host_error = CL_SUCCESS;
+    cl_context native = clCreateContextFromType(a[0] ? properties : NULL,
+                                                (cl_device_type)a[1], NULL, NULL,
+                                                &host_error);
+    uintptr_t guest = 0;
+    if (native &&
+        insert_handle(EOM_OPENCL_HANDLE_CONTEXT, (uintptr_t)native, &guest) != CL_SUCCESS) {
+      clReleaseContext(native);
+      host_error = CL_OUT_OF_HOST_MEMORY;
+    }
+    if (a[4])
+      memcpy((void *)(uintptr_t)a[4], &host_error, sizeof(host_error));
+    return native && host_error == CL_SUCCESS ? (int64_t)guest : 0;
+  }
+  case EOM_CL_GET_CONTEXT_INFO: {
+    uintptr_t context = lookup_handle(EOM_OPENCL_HANDLE_CONTEXT, a[0]);
+    if (!context)
+      return CL_INVALID_CONTEXT;
+    if (validate_optional_output(a[3], (size_t)a[2]) != CL_SUCCESS ||
+        validate_optional_output(a[4], sizeof(size_t)) != CL_SUCCESS)
+      return CL_INVALID_VALUE;
+    if ((cl_context_info)a[1] != CL_CONTEXT_DEVICES || !a[3])
+      return clGetContextInfo((cl_context)context, (cl_context_info)a[1],
+                              (size_t)a[2], (void *)(uintptr_t)a[3],
+                              (size_t *)(uintptr_t)a[4]);
+    size_t needed = 0;
+    cl_int error = clGetContextInfo((cl_context)context, CL_CONTEXT_DEVICES, 0,
+                                    NULL, &needed);
+    if (error != CL_SUCCESS)
+      return error;
+    if ((size_t)a[2] < needed)
+      return CL_INVALID_VALUE;
+    cl_uint count = (cl_uint)(needed / sizeof(cl_device_id));
+    cl_device_id *native = count ? calloc(count, sizeof(*native)) : NULL;
+    if (count && !native)
+      return CL_OUT_OF_HOST_MEMORY;
+    size_t actual = 0;
+    error = clGetContextInfo((cl_context)context, CL_CONTEXT_DEVICES, needed,
+                             native, &actual);
+    if (error == CL_SUCCESS) {
+      error = map_devices((cl_uint)(actual / sizeof(*native)), native,
+                          (cl_device_id *)(uintptr_t)a[3]);
+      if (error == CL_SUCCESS && a[4])
+        memcpy((void *)(uintptr_t)a[4], &actual, sizeof(actual));
+    }
+    free(native);
     return error;
   }
   case EOM_CL_CREATE_COMMAND_QUEUE: {
@@ -379,8 +488,10 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
     uintptr_t program = lookup_handle(EOM_OPENCL_HANDLE_PROGRAM, a[0]);
     if (!program)
       return CL_INVALID_PROGRAM;
-    if (a[4] || a[5])
-      return CL_INVALID_OPERATION;
+    /* Build callbacks are host-thread notifications we cannot deliver into
+     * the guest; the build log stays available via clGetProgramBuildInfo. */
+    if ((a[4] || a[5]) && getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[OPENCL] ignoring clBuildProgram callback\n");
     if (a[1] > EOM_OPENCL_MAX_ITEMS)
       return CL_INVALID_VALUE;
     cl_uint n = (cl_uint)a[1];
@@ -480,6 +591,21 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
     free(copy);
     return error;
   }
+  case EOM_CL_GET_KERNEL_WORK_GROUP_INFO: {
+    uintptr_t kernel = lookup_handle(EOM_OPENCL_HANDLE_KERNEL, a[0]);
+    uintptr_t device = lookup_handle(EOM_OPENCL_HANDLE_DEVICE, a[1]);
+    if (!kernel)
+      return CL_INVALID_KERNEL;
+    if (!device)
+      return CL_INVALID_DEVICE;
+    if (validate_optional_output(a[4], (size_t)a[3]) != CL_SUCCESS ||
+        validate_optional_output(a[5], sizeof(size_t)) != CL_SUCCESS)
+      return CL_INVALID_VALUE;
+    return clGetKernelWorkGroupInfo((cl_kernel)kernel, (cl_device_id)device,
+                                    (cl_kernel_work_group_info)a[2], (size_t)a[3],
+                                    (void *)(uintptr_t)a[4],
+                                    (size_t *)(uintptr_t)a[5]);
+  }
   case EOM_CL_ENQUEUE_NDRANGE_KERNEL: {
     uintptr_t queue = lookup_handle(EOM_OPENCL_HANDLE_QUEUE, a[0]);
     uintptr_t kernel = lookup_handle(EOM_OPENCL_HANDLE_KERNEL, a[1]);
@@ -507,6 +633,14 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
   case EOM_CL_FINISH: {
     uintptr_t queue = lookup_handle(EOM_OPENCL_HANDLE_QUEUE, a[0]);
     return queue ? clFinish((cl_command_queue)queue) : CL_INVALID_COMMAND_QUEUE;
+  }
+  case EOM_CL_GET_EXTENSION_FUNCTION_ADDRESS: {
+    size_t length = 0;
+    if (!eom_opencl_guest_string((uintptr_t)a[0], 4096, &length))
+      return CL_INVALID_VALUE;
+    /* Host function pointers are not valid guest addresses. Extensions that
+     * the guest needs are exported by the shim itself. */
+    return 0;
   }
   default:
     return CL_INVALID_OPERATION;

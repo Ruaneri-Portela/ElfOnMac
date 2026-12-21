@@ -132,11 +132,10 @@ ffplay e mpv concluam a reprodução de um clipe gerado e saiam com sucesso.
 Uma janela do Parole confirma somente a inicialização.
 
 ```sh
-sh scripts/build-gl-shim.sh assets/eom-alpine build/gl-shim
+cmake --build build --target modules
 python3 tests/alpine_gui_smoke.py build/ElfOnMac assets/eom-alpine \
-  build/gl-shim build/alpine-gui-results
-sh scripts/build-vaapi-shim.sh assets/eom-alpine build/vaapi-shim
-python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim
+  build/modules/gpu build/alpine-gui-results
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/va
 ```
 
 Selecione entradas repetindo `--app ID`, ou adicione `--pulseaudio` para
@@ -185,7 +184,7 @@ O bridge VideoToolbox retém os quadros NV12 do decodificador respaldados por IO
 Recompile o launcher e o shim juntos e execute no macOS:
 
 ```sh
-python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/vaapi-shim --codec h264 --native-transcode
+python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/va --codec h264 --native-transcode
 ```
 
 O teste verifica a contagem de quadros no caminho nativo, ausência de download de pixels durante a transcodificação e contagem de quadros na saída decodificada. `EOM_VAAPI_DEBUG=1` ativa os diagnósticos. Defina `EOM_VAAPI_DISABLE_ZERO_COPY=1` no ambiente convidado para testar o caminho compacto anterior. Execute a suíte existente em ARM64 e x86-64 (Rosetta) antes do merge.

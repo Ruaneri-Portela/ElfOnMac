@@ -6,6 +6,9 @@
 #   build-x64/  x86_64  (Rosetta on Apple Silicon)
 #   dist/ElfOnDarwin.app
 #
+# Guest modules are bundled per ISA under Contents/MacOS/modules/<isa>/
+# {gpu,va,libc}; the launcher picks the set matching its own architecture.
+#
 # Dependency handling:
 #   - a dylib needed by both slices is merged into one universal file;
 #   - a dylib needed by a single slice is kept as that thin slice (for
@@ -43,12 +46,42 @@ if [ ! -x "$X86_BUILD/ElfOnMac" ]; then
   exit 1
 fi
 
+# Guest modules per ISA: modules/<isa>/{gpu,va,libc} in the bundle. Build them
+# when the per-ISA tree does not have them yet (the x86_64 build runs under
+# Rosetta on Apple Silicon; on Intel the arm64 modules cannot be built).
+for pair in "arm64 $ARM_BUILD" "x86_64 $X86_BUILD"; do
+  set -- $pair
+  cmake --build "$2" --target modules >/dev/null 2>&1 ||
+    echo "Warning: could not build guest modules in $2" >&2
+done
+
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/eom-universal.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 WORK="$STAGE/work"
 APP="$STAGE/ElfOnDarwin.app"
 MACOS="$APP/Contents/MacOS"
-mkdir -p "$MACOS/lib" "$WORK"
+RESOURCES="$APP/Contents/Resources"
+mkdir -p "$MACOS/lib" "$RESOURCES" "$WORK"
+
+# Copy one ISA's guest modules into Resources (not MacOS: codesign treats
+# executable files there as nested code), without the .obj dirs.
+copy_modules() { # build-dir isa
+  [ -d "$1/modules" ] || {
+    echo "Missing guest modules in $1/modules (build the 'modules' target)" >&2
+    return 0
+  }
+  for m in gpu va libc; do
+    [ -d "$1/modules/$m" ] || continue
+    dest="$RESOURCES/modules/$2/$m"
+    mkdir -p "$dest"
+    for f in "$1/modules/$m"/*; do
+      [ -e "$f" ] || [ -L "$f" ] || continue
+      cp -R "$f" "$dest/"
+    done
+  done
+}
+copy_modules "$ARM_BUILD" aarch64
+copy_modules "$X86_BUILD" x86_64
 
 have_arch() { lipo -verify_arch "$1" "$2" >/dev/null 2>&1; }
 

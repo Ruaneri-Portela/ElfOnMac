@@ -12,7 +12,12 @@ struct eom_video_session {
   VTCompressionSessionRef encoder;
   VTDecompressionSessionRef decoder;
   CMVideoFormatDescriptionRef format;
+  int counted;
 };
+
+/* VideoToolbox hardware decoders are a scarce per-process resource: on the
+ * M4 Pro only two H.264 sessions can be open at once. */
+static int open_vt_decoders;
 
 static eom_video_session *session_create(unsigned width, unsigned height) {
   if (!width || !height || width > 8192 || height > 8192 || (width | height) & 1)
@@ -159,8 +164,21 @@ static int start_decoder(eom_video_session *session) {
       pixel && surface_properties ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2,
                                  &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
             : NULL;
-  CFDictionaryRef spec =
-      hardware_spec(kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder);
+  CFDictionaryRef spec;
+  if (getenv("EOM_VIDEO_VT_FORCE_SOFTWARE")) {
+    const void *spec_keys[] = {
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+        kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder};
+    const void *spec_values[] = {kCFBooleanFalse, kCFBooleanFalse};
+    spec = CFDictionaryCreate(kCFAllocatorDefault, spec_keys, spec_values, 2,
+                              &kCFTypeDictionaryKeyCallBacks,
+                              &kCFTypeDictionaryValueCallBacks);
+  } else {
+    spec = hardware_spec(
+        getenv("EOM_VIDEO_VT_ALLOW_SOFTWARE")
+            ? kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
+            : kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder);
+  }
   int failed = !attributes || !spec ||
                 VTDecompressionSessionCreate(kCFAllocatorDefault, session->format, spec, attributes,
                                             NULL, &session->decoder);
@@ -191,6 +209,10 @@ eom_video_session *eom_video_h264_decoder(unsigned width, unsigned height, const
     eom_video_session_destroy(session);
     return NULL;
   }
+  open_vt_decoders++;
+  session->counted = 1;
+  if (getenv("EOM_VAAPI_DEBUG"))
+    fprintf(stderr, "[VIDEO] H.264 decoder open (%d live)\n", open_vt_decoders);
   return session;
 }
 
@@ -453,11 +475,12 @@ int eom_video_encode_frame(eom_video_session *session, CVPixelBufferRef frame, i
   return rc;
 }
 
-CVPixelBufferRef eom_video_decode_frame(eom_video_session *session,
-                                        const uint8_t *access_unit, size_t size, size_t nv12_size) {
+int eom_video_decode_frames(eom_video_session *session, const uint8_t *access_unit,
+                            size_t size, size_t nv12_size, int64_t pts,
+                            eom_video_decoded_frame *frames, unsigned capacity) {
   if (!session || !session->decoder || !access_unit || !size ||
-      nv12_size != (size_t)session->width * session->height * 3 / 2)
-    return NULL;
+      nv12_size != (size_t)session->width * session->height * 3 / 2 || !frames || !capacity)
+    return -1;
   CMBlockBufferRef data = NULL;
   CMSampleBufferRef sample = NULL;
   OSStatus status =
@@ -468,35 +491,56 @@ CVPixelBufferRef eom_video_decode_frame(eom_video_session *session,
   if (!status)
     status = CMSampleBufferCreateReady(kCFAllocatorDefault, data, session->format, 1, 0, NULL, 1,
                                        &size, &sample);
-  __block CVImageBufferRef decoded = NULL;
+  if (!status)
+    status = CMSampleBufferSetOutputPresentationTimeStamp(sample, CMTimeMake(pts, 1));
+  __block unsigned count = 0;
   __block OSStatus decode_status = 0;
   if (!status) {
     status = VTDecompressionSessionDecodeFrameWithOutputHandler(
         session->decoder, sample, 0, NULL,
-        ^(OSStatus result, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime pts,
+        ^(OSStatus result, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime out_pts,
           CMTime duration) {
-          (void)pts;
           (void)duration;
           if (result) {
             decode_status = result;
           } else if (!(flags & kVTDecodeInfo_FrameDropped) && image) {
-            decoded = (CVImageBufferRef)CFRetain(image);
+            if (count < capacity) {
+              frames[count].image = (CVPixelBufferRef)CFRetain(image);
+              frames[count].pts = out_pts.value;
+              count++;
+            }
           }
         });
+    /* The output handler runs on a VideoToolbox dispatch queue: wait for it
+     * before reading the results or releasing the sample. */
+    if (!status)
+      status = VTDecompressionSessionWaitForAsynchronousFrames(session->decoder);
   }
   if (getenv("EOM_VAAPI_DEBUG"))
-    fprintf(stderr, "[VIDEO] decode %zu bytes: status=%d callback=%d decoded=%d\n", size,
-            (int)status, (int)decode_status, decoded != NULL);
+    fprintf(stderr,
+            "[VIDEO] decode %zu bytes pts=%lld: status=%d callback=%d frames=%u\n", size,
+            (long long)pts, (int)status, (int)decode_status, count);
   if (sample)
     CFRelease(sample);
   if (data)
     CFRelease(data);
   if (status || decode_status) {
-    if (decoded)
-      CFRelease(decoded);
-    return NULL;
+    for (unsigned i = 0; i < count; i++)
+      CFRelease(frames[i].image);
+    return -1;
   }
-  return decoded;
+  return (int)count;
+}
+
+CVPixelBufferRef eom_video_decode_frame(eom_video_session *session,
+                                        const uint8_t *access_unit, size_t size, size_t nv12_size) {
+  eom_video_decoded_frame frames[4];
+  int count = eom_video_decode_frames(session, access_unit, size, nv12_size, 0, frames, 4);
+  if (count <= 0)
+    return NULL;
+  for (int i = 1; i < count; i++)
+    CFRelease(frames[i].image);
+  return frames[0].image;
 }
 
 int eom_video_download_frame(eom_video_session *session, CVPixelBufferRef frame,
@@ -526,6 +570,10 @@ void eom_video_session_destroy(eom_video_session *session) {
     CFRelease(session->encoder);
   }
   if (session->decoder) {
+    if (session->counted)
+      open_vt_decoders--;
+    if (getenv("EOM_VAAPI_DEBUG"))
+      fprintf(stderr, "[VIDEO] H.264 decoder close (%d live)\n", open_vt_decoders);
     VTDecompressionSessionInvalidate(session->decoder);
     CFRelease(session->decoder);
   }

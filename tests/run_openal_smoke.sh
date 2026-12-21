@@ -1,21 +1,21 @@
 #!/bin/sh
-# Build and run the OpenAL shim smoke test under `ElfOnMac --gl`.
-# Requires the guest shims (`sh scripts/build-gl-shim.sh`) and a built
-# ElfOnMac binary. Usage: tests/run_openal_smoke.sh [guest-rootfs] [out-dir]
+# Build and run the OpenAL shim smoke test under `ElfOnMac --gpu`.
+# Requires the guest shims (`cmake --build build --target modules-gpu`) and a
+# built ElfOnMac binary. Usage: tests/run_openal_smoke.sh [guest-rootfs] [out-dir]
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 GUEST_ROOT=${1:-"$ROOT/assets/eom-alpine"}
 OUT=${2:-"$ROOT/build/openal-smoke"}
 BIN=${ELFONMAC_BIN:-"$ROOT/build/ElfOnMac"}
-SHIM_DIR=${ELFONMAC_LIB_PATH:-"$ROOT/build/gl-shim"}
+SHIM_DIR=${ELFONMAC_LIB_PATH:-"$ROOT/build/modules/gpu"}
 
 if [ ! -x "$BIN" ]; then
   echo "Build ElfOnMac first: $BIN not found." >&2
   exit 1
 fi
 if [ ! -f "$SHIM_DIR/libopenal.so.1" ]; then
-  echo "Build the guest shims first: sh scripts/build-gl-shim.sh" >&2
+  echo "Build the guest shims first: cmake --build build --target modules-gpu" >&2
   exit 1
 fi
 if [ ! -f "$GUEST_ROOT/usr/include/dlfcn.h" ]; then
@@ -37,6 +37,6 @@ timeout -k 1 30 "$BIN" --root "$GUEST_ROOT" --bind "$OUT:/mnt/eom-openal" \
   /usr/lib/crt1.o /usr/lib/crti.o /mnt/eom-openal/openal_smoke.o \
   /mnt/eom-openal/libopenal.so.1 -lc /usr/lib/crtn.o
 
-# --gl puts the shim directory on the guest LD_LIBRARY_PATH.
-ELFONMAC_LIB_PATH="$SHIM_DIR" timeout -k 1 60 "$BIN" --root "$GUEST_ROOT" --gl \
+# --gpu puts the shim directory on the guest LD_LIBRARY_PATH.
+ELFONMAC_LIB_PATH="$SHIM_DIR" timeout -k 1 60 "$BIN" --root "$GUEST_ROOT" --gpu \
   --bind "$OUT:/mnt/eom-openal" /mnt/eom-openal/openal_smoke

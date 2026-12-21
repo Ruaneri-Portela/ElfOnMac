@@ -92,6 +92,9 @@ struct driver {
 
 long vaapi_video_request(eom_video_request *req) {
   req->abi = EOM_VIDEO_ABI;
+  if (getenv("EOM_VAAPI_DEBUG") && req->operation == EOM_VIDEO_DECODE)
+    fprintf(stderr, "[VAAPI-SHIM] decode req=%p size=%zu pts=%lld out=%#llx\n", (void *)req,
+            sizeof(*req), (long long)req->pts, (unsigned long long)req->output);
   return mod_sys6(EOM_VIDEO_SYSCALL, (s64)(uintptr_t)req, 0, 0, 0, 0, 0);
 }
 
@@ -324,6 +327,7 @@ static VAStatus create_surfaces2(VADriverContextP ctx, unsigned format, unsigned
   size_t size = frame_size(width, height);
   if (!size)
     return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+  SHIM_DBG("create surfaces %ux%u count=%u attrs=%u\n", width, height, count, attributes);
   for (unsigned i = 0; i < attributes; i++) {
     if (!(list[i].flags & VA_SURFACE_ATTRIB_SETTABLE))
       continue;
@@ -357,6 +361,7 @@ static VAStatus create_surfaces(VADriverContextP ctx, int width, int height, int
 }
 
 static VAStatus destroy_surfaces(VADriverContextP ctx, VASurfaceID *ids, int count) {
+  SHIM_DBG("destroy surfaces count=%d\n", count);
   for (int i = 0; i < count; i++) {
     struct object *surface = find(ctx, ids[i], SURFACE);
     if (!surface)

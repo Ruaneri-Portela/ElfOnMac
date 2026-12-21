@@ -19,7 +19,7 @@ To assemble the universal app bundle in `dist/ElfOnDarwin.app`, build both prese
 scripts/universal-bundle.sh
 ```
 
-The script reads `build/` (arm64) and `build-x64/` (x86_64) by default - override with `EOM_ARM64_BUILD_DIR`/`EOM_X86_64_BUILD_DIR` - merges the launchers and each bundled dylib with `lipo`, rewrites install names to `@loader_path`, and ad-hoc signs the result with the launcher entitlements. A dylib needed by both slices becomes universal; one needed by a single slice (Capstone is arm64-only here) stays thin, which is valid inside a universal app. Missing slices are looked up in `EOM_UNIVERSAL_LIB_DIRS` (default `/opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib`).
+The script reads `build/` (arm64) and `build-x64/` (x86_64) by default - override with `EOM_ARM64_BUILD_DIR`/`EOM_X86_64_BUILD_DIR` - builds the guest modules when needed, copies them per ISA to `Contents/MacOS/modules/<isa>/{gpu,va,libc}`, merges the launchers and each bundled dylib with `lipo`, rewrites install names to `@loader_path`, and ad-hoc signs the result with the launcher entitlements. A dylib needed by both slices becomes universal; one needed by a single slice (Capstone is arm64-only here) stays thin, which is valid inside a universal app. Missing slices are looked up in `EOM_UNIVERSAL_LIB_DIRS` (default `/opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib`).
 
 Each build directory must contain `ElfOnMac`; `lib/*.dylib` dependencies are taken from the build directories or the fallback dirs. Validate the resulting bundle on both hosts before distribution. The build rejects the incomplete Tk.framework X11 stub.
 
@@ -41,8 +41,8 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--v
 | `--bind /absolute/path` | Map the same path in host and guest |
 | `--x11` | Verify the X11 display named by `DISPLAY` (XQuartz) and expose its socket and `XAUTHORITY` inside `--root`; aborts before the guest starts if the display is unusable |
 | `--pulseaudio` | Verify the PulseAudio server (Unix socket from `PULSE_SERVER`, `PULSE_RUNTIME_PATH` or `XDG_RUNTIME_DIR`) with `PULSE_COOKIE`, mask it at `/dev/pulseaudio/native` with the cookie and client config and forward them; aborts before the guest starts if the server is unreachable |
-| `--gpu` (`--gl` alias) | Bind the guest GPU shims at `/run/eom/gl`, enable host GPU OpenGL and expose Vulkan/MoltenVK when present. Uses `ELFONMAC_LIB_PATH`, `gl-shim` beside the launcher, or `/tmp/elfonmac_lib` |
-| `--vaapi` | Bind the VA-API shims at `/run/eom/vaapi` and configure libva to load the VideoToolbox driver. Uses `vaapi-shim` beside the launcher or `ELFONMAC_VAAPI_LIB_PATH` |
+| `--gpu` | Bind the guest GPU shims at `/run/eom/gl`, enable host GPU OpenGL/OpenCL and expose Vulkan/MoltenVK and OpenAL when present. Uses `ELFONMAC_LIB_PATH` or `modules/gpu` beside the launcher |
+| `--vaapi` | Bind the VA-API shims at `/run/eom/vaapi` and configure libva to load the VideoToolbox driver. Uses `modules/va` beside the launcher or `ELFONMAC_VAAPI_LIB_PATH` |
 | `--sensors` | Expose host sensors in the guest `/sys`: the battery under `/sys/class/power_supply` and AppleSMC temperatures/fans as `/sys/class/hwmon/hwmon0` (`applesmc`). Off by default; without it neither tree is generated |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
 | `--block DEV[,DEV...]` | Expose only these block devices in the guest `/dev` (`all`, `none`; repeatable). Default inside `--root`: none |
@@ -140,7 +140,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | Setting | Purpose |
 | --- | --- |
 | **Guest behaviour** | |
-| `ELFONMAC_LIB_PATH` | Linux shim directory (default /tmp/elfonmac_lib) |
+| `ELFONMAC_LIB_PATH` | Linux shim directory (default: `modules/gpu` beside the launcher) |
 | `ELFONMAC_LIBC_STUB=1` or `0` | Force or disable fallback |
 | `ELFONMAC_GUEST_PAGE_SIZE` | Guest-reported power-of-two page size, 4096-65536; does not change host alignment |
 | `EOM_HWCAP` | HWCAP value reported to the guest |
@@ -291,7 +291,7 @@ The socket is mode `0600`; the service starts each command in its own process gr
 
 ## Graphics
 
-With XQuartz running, build the experimental guest shims with `ZIG=/path/to/zig sh src/lib/bind/build.sh` (x86-64 X11/GL; default output `/tmp/elfonmac_lib`). On Apple Silicon, `scripts/build-gl-shim.sh` builds the AArch64 GL/Vulkan shims. This is an experimental X11/software-OpenGL path available for both guest ISAs: it supports a small Xlib/fixed-function GL subset and does not make arbitrary desktop environments work.
+With XQuartz running, build the guest shims with `cmake --build build --target modules-gpu` (output `modules/gpu`). This is an experimental X11/software-OpenGL path available for both guest ISAs: it supports a small Xlib/fixed-function GL subset and does not make arbitrary desktop environments work.
 
 For a Debian or Alpine x86-64 rootfs containing `glxgears` (for example, install `mesa-utils` on Debian or `mesa-demos` on Alpine), start the XQuartz-backed demo with:
 
@@ -321,26 +321,39 @@ code generated without the shim. Verified with Alpine Mesa 26.3.1 and LLVM 23.1.
 ### Host GPU OpenGL with `--gpu`
 
 `--gpu` routes fixed-function OpenGL/GLX calls from the guest to a macOS CGL
-context on the host GPU. Build the ARM64 guest shims with `binutils` and
-`musl-dev` installed in the Alpine rootfs, then run with `--gpu`:
+context on the host GPU. The guest shims are built by CMake into
+`modules/{gpu,va,libc}` next to the launcher, where `--gpu` and `--vaapi` find
+them automatically:
 
 ```sh
-sh scripts/build-gl-shim.sh            # output: build/gl-shim/{libGL.so.1,libvulkan.so.1}
-DISPLAY=unix/:0 ELFONMAC_LIB_PATH="$PWD/build/gl-shim" \
-timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
+cmake --build build --target modules   # or modules-gpu / modules-va / modules-libc
+DISPLAY=unix/:0 timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
   /usr/bin/glxgears
 ```
 
+`ELFONMAC_LIB_PATH` (GPU) and `ELFONMAC_VAAPI_LIB_PATH` (VA-API) still override
+the module directory. The shims run inside the guest, so their ISA must match
+the guest: an x64 guest cannot load the AArch64 shims (relocation errors such as
+`unsupported relocation type 1026`). Build the x64 modules in the x64 build
+tree (configured with `-DCMAKE_OSX_ARCHITECTURES=x86_64`):
+
+```sh
+cmake --build build-x64 --target modules
+```
+
 The flag checks that CGL can create a 3.2 Core context and that
-`$ELFONMAC_LIB_PATH/libGL.so.1` exists, binds the directory at `/run/eom/gl`,
+`modules/gpu/libGL.so.1` (or `$ELFONMAC_LIB_PATH/libGL.so.1`) exists, binds the
+directory at `/run/eom/gl`,
 adds it to `LD_LIBRARY_PATH`, and sets `EOM_GL_HARDWARE`. Each frame is
 rendered by macOS OpenGL into an FBO and presented into the guest's own X11
 window with `XPutImage`. A `libvulkan.so.1` shim in the same directory is
-exposed together with MoltenVK (`ELFONMAC_VULKAN_LIBRARY`), and OpenGL ES/EGL
-apps pick up whatever EGL/GLES shim is placed there. The bridge implements the
-fixed-function GL subset (enough for `glxgears`); `mpv`'s modern EGL/GLES and
-Vulkan renderers still need the full shader/Vulkan entry points and keep
-using the rootfs Mesa (software) path for now. GLSL ES shader sources are
+exposed together with MoltenVK (`ELFONMAC_VULKAN_LIBRARY`). With the bundled
+EGL shim, mpv's `x11egl` context uses CGL desktop OpenGL even when
+`--opengl-es=yes` is passed. For OpenGL ES with mpv, omit `--gpu` and use
+Mesa in the guest with `LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe`
+and `--gpu-context=x11egl --opengl-es=yes`. On arm64, preload the Mesa x18
+shim as shown above. Check `GL_VERSION` in mpv's `-v` output to verify the
+context. With the bundled shim, GLSL ES shader sources are
 rewritten to desktop GLSL 330 when they are submitted: ES 1.00 and 3.00
 (`#version 100`, `#version 300 es`) plus legacy `attribute`/`varying`/
 `gl_FragColor` code. That lets GLES games such as SuperTuxKart and SuperTux
@@ -361,7 +374,7 @@ Build the opt-in ELF driver against Alpine's `libva-dev`, `musl-dev` and
 is the display shim's placeholder fd and does not require a DRM device.
 
 ```sh
-sh scripts/build-vaapi-shim.sh assets/eom-alpine build/vaapi-shim
+cmake --build build --target modules-va   # output: modules/va
 timeout -k 1 10 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
   /usr/bin/vainfo --display drm --device /dev/null
 

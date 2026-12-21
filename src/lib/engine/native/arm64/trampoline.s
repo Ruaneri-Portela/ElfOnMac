@@ -835,3 +835,15 @@ _eom_guest_sigresume_x16:
     ldr     x9, [sp, #8]
     add     sp, sp, #32
     br      x16
+
+/* uintptr_t eom_read_x18(void): observe the live platform register. */
+.globl _eom_read_x18
+_eom_read_x18:
+    mov     x0, x18
+    ret
+
+/* uintptr_t eom_read_tpidr(void): observe the live thread pointer. */
+.globl _eom_read_tpidr
+_eom_read_tpidr:
+    mrs     x0, tpidr_el0
+    ret

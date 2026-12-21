@@ -164,6 +164,21 @@ typedef struct VkSemaphoreCreateInfo {
 
 typedef void VkAllocationCallbacks;
 
+typedef uint32_t VkImageAspectFlags;
+typedef struct VkImageSubresource {
+  VkImageAspectFlags aspectMask;
+  uint32_t mipLevel;
+  uint32_t arrayLayer;
+} VkImageSubresource;
+
+typedef struct VkImageSubresourceLayout {
+  uint64_t offset;
+  uint64_t size;
+  uint64_t rowPitch;
+  uint64_t arrayPitch;
+  uint64_t depthPitch;
+} VkImageSubresourceLayout;
+
 #define VK_SUCCESS 0
 #define VK_INCOMPLETE 5
 #define VK_SUBOPTIMAL_KHR 1000001003
@@ -268,5 +283,10 @@ VkResult vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64
 VkResult eomVulkanTestClearReadbackXlib(VkDevice device, VkQueue queue, VkSwapchainKHR swapchain,
                                         uint32_t image_index, uint64_t acquire_semaphore,
                                         uint64_t present_semaphore);
+VkResult vkGetImageSubresourceLayout(VkDevice device, void *image,
+                                    const VkImageSubresource *subresource,
+                                    VkImageSubresourceLayout *layout);
+void vkCmdUpdateBuffer(void *command_buffer, void *dst_buffer, uint64_t dst_offset,
+                       uint64_t data_size, const void *data);
 
 #endif

@@ -14,7 +14,9 @@ case "$ARCH" in
     ;;
 esac
 mkdir -p "$OUT/lib"
-sh "$ROOT/scripts/build-opencl-shim.sh" "$ARCH" "$OUT/lib"
+# The guest OpenCL shim is part of the CMake GPU module (modules-gpu).
+SHIM_DIR=${ELFONMAC_LIB_PATH:-"$ROOT/build/modules/gpu"}
+cp "$SHIM_DIR/libOpenCL.so.1" "$OUT/lib/"
 "$ZIG" cc -target "$TARGET" -nostdlib -O0 -fno-builtin \
   -fno-sanitize=all -I "$ROOT/include" -L"$OUT/lib" \
   -Wl,-e,main -Wl,-rpath,'$ORIGIN/lib' \

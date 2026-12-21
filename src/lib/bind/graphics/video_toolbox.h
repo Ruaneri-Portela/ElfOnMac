@@ -27,6 +27,19 @@ int eom_video_encode(eom_video_session *session, const uint8_t *nv12, size_t nv1
                      int keyframe, uint8_t *output, size_t capacity, size_t *written);
 int eom_video_decode(eom_video_session *session, const uint8_t *access_unit, size_t size,
                      uint8_t *nv12, size_t nv12_size);
+/* One decoded picture: a retained pixel buffer plus the presentation key
+ * (picture order count) it was submitted with. */
+typedef struct {
+  CVPixelBufferRef image;
+  int64_t pts;
+} eom_video_decoded_frame;
+
+/* Decodes one access unit. VideoToolbox can emit several reordered pictures
+ * per call, so all outputs are appended to frames[] (up to capacity).
+ * Returns the number written, or -1 on failure. */
+int eom_video_decode_frames(eom_video_session *session, const uint8_t *access_unit,
+                            size_t size, size_t nv12_size, int64_t pts,
+                            eom_video_decoded_frame *frames, unsigned capacity);
 /* A successful native decode returns a retained pixel buffer. */
 CVPixelBufferRef eom_video_decode_frame(eom_video_session *session, const uint8_t *access_unit,
                                         size_t size, size_t nv12_size);

@@ -1,6 +1,7 @@
 #include "video_bridge.h"
 #include "opencl_memory.h"
 #include "video_toolbox.h"
+#include "x18_abi.h"
 #include <CoreVideo/CVPixelBufferIOSurface.h>
 
 #include <pthread.h>
@@ -16,6 +17,10 @@ static uint64_t next_handle = 1;
 static struct {
   uint64_t handle;
   eom_video_session *session;
+  /* Diagnostic parallel decoder, fed the same access units with the
+   * container's original SPS/PPS, to separate driver state from the
+   * process environment. */
+  eom_video_session *shadow;
 } sessions[32];
 
 int eom_host_video_active(void) { return atomic_load(&owner) != 0; }
@@ -33,6 +38,50 @@ struct native_surface {
   CVPixelBufferRef frame;
 };
 static struct native_surface native_surfaces[512];
+
+/* Pictures submitted to VideoToolbox but not returned yet. VT emits pictures
+ * in presentation order, so each output is routed back to the surface that
+ * was submitted with the same picture order count. */
+#define EOM_VIDEO_MAX_PENDING 32
+static struct {
+  int64_t pts;
+  struct native_surface *surface;
+} pending[EOM_VIDEO_MAX_PENDING];
+static unsigned pending_count;
+
+static void pending_add(int64_t pts, struct native_surface *surface) {
+  for (unsigned i = 0; i < pending_count; ++i)
+    if (pending[i].pts == pts) {
+      pending[i].surface = surface;
+      return;
+    }
+  if (pending_count == EOM_VIDEO_MAX_PENDING) {
+    memmove(pending, pending + 1, sizeof(pending[0]) * (pending_count - 1));
+    pending_count--;
+  }
+  pending[pending_count].pts = pts;
+  pending[pending_count].surface = surface;
+  pending_count++;
+  if (getenv("EOM_VAAPI_DEBUG"))
+    fprintf(stderr, "[VIDEO-PENDING] add pts=%lld count=%u surface=%p\n", (long long)pts,
+            pending_count, (void *)surface);
+}
+
+static struct native_surface *pending_take(int64_t pts) {
+  for (unsigned i = 0; i < pending_count; ++i)
+    if (pending[i].pts == pts) {
+      struct native_surface *surface = pending[i].surface;
+      pending[i] = pending[--pending_count];
+      if (getenv("EOM_VAAPI_DEBUG"))
+        fprintf(stderr, "[VIDEO-PENDING] take pts=%lld hit count=%u\n", (long long)pts,
+                pending_count);
+      return surface;
+    }
+  if (getenv("EOM_VAAPI_DEBUG"))
+    fprintf(stderr, "[VIDEO-PENDING] take pts=%lld miss count=%u\n", (long long)pts,
+            pending_count);
+  return NULL;
+}
 
 static struct native_surface *find_surface(uint64_t address) {
   for (size_t i = 0; i < sizeof(native_surfaces) / sizeof(native_surfaces[0]); i++)
@@ -73,9 +122,34 @@ static int download_surface(struct native_surface *surface) {
   if (!result) {
     if (getenv("EOM_VAAPI_DEBUG"))
       fprintf(stderr, "[VIDEO] native surface download\n");
-    drop_frame(surface); /* CPU storage is now authoritative, including future writes. */
+    if (getenv("EOM_VIDEO_KEEP_DOWNLOADED"))
+      ; /* diagnostic: keep the decoder frame alive with the surface */
+    else
+      drop_frame(surface); /* CPU storage is now authoritative, including future writes. */
   }
   return result;
+}
+
+/* Stores a decoded picture in its surface: native IOSurface-backed frame when
+ * the layout matches, packed NV12 otherwise. Takes ownership of frame. */
+static int deliver_frame(eom_video_session *session, struct native_surface *surface,
+                         CVPixelBufferRef frame, size_t nv12_size) {
+  if (surface->size == nv12_size &&
+      CVPixelBufferGetWidth(frame) == surface->width &&
+      CVPixelBufferGetHeight(frame) == surface->height &&
+      eom_video_frame_matches(session, frame) && CVPixelBufferGetIOSurface(frame)) {
+    drop_frame(surface);
+    surface->frame = frame;
+    if (getenv("EOM_VAAPI_DEBUG"))
+      fprintf(stderr, "[VIDEO] native surface decode\n");
+    return 0;
+  }
+  int rc = download_surface(surface);
+  if (!rc)
+    rc = eom_video_download_frame(session, frame, (uint8_t *)(uintptr_t)surface->address,
+                                 surface->size);
+  CVPixelBufferRelease(frame);
+  return rc;
 }
 
 static long surface_request(const eom_video_request *req) {
@@ -122,6 +196,48 @@ static long surface_request(const eom_video_request *req) {
   return 0;
 }
 
+static int hex_digit(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+static size_t parse_hex(const char *text, uint8_t *out, size_t capacity) {
+  size_t count = 0;
+  while (text && text[0] && text[1] && count < capacity) {
+    int hi = hex_digit(text[0]), lo = hex_digit(text[1]);
+    if (hi < 0 || lo < 0)
+      break;
+    out[count++] = (uint8_t)(hi << 4 | lo);
+    text += 2;
+  }
+  return count;
+}
+
+/* Diagnostic: run the shadow decode on a plain pthread stack instead of the
+ * guest JIT stack. */
+struct shadow_job {
+  eom_video_session *session;
+  const uint8_t *input;
+  size_t size, nv12_size;
+  int64_t pts;
+  int result;
+};
+static void *shadow_worker(void *opaque) {
+  struct shadow_job *job = opaque;
+  eom_video_decoded_frame frames[16];
+  int count = eom_video_decode_frames(job->session, job->input, job->size, job->nv12_size,
+                                      job->pts, frames, 16);
+  for (int k = 0; k < count; k++)
+    CFRelease(frames[k].image);
+  job->result = count;
+  return NULL;
+}
+
 static long open_session(const eom_video_request *req) {
   for (size_t i = 0; i < sizeof(sessions) / sizeof(sessions[0]); i++) {
     if (sessions[i].session)
@@ -160,6 +276,17 @@ static long open_session(const eom_video_request *req) {
       return -1;
     sessions[i].session = session;
     sessions[i].handle = next_handle++;
+    if (getenv("EOM_VIDEO_SHADOW") && req->operation == EOM_VIDEO_OPEN_DECODER &&
+        req->profile >= EOM_VIDEO_H264_MAIN && req->profile <= EOM_VIDEO_H264_HIGH) {
+      uint8_t shadow_sps[256], shadow_pps[256];
+      size_t sn = parse_hex(getenv("EOM_VIDEO_SHADOW_SPS"), shadow_sps, sizeof(shadow_sps));
+      size_t pn = parse_hex(getenv("EOM_VIDEO_SHADOW_PPS"), shadow_pps, sizeof(shadow_pps));
+      if (sn && pn)
+        sessions[i].shadow = eom_video_h264_decoder(req->width, req->height, shadow_sps, sn,
+                                                   shadow_pps, pn);
+      if (getenv("EOM_VAAPI_DEBUG"))
+        fprintf(stderr, "[VIDEO-SHADOW] open %p\n", (void *)sessions[i].shadow);
+    }
     return (long)sessions[i].handle;
   }
   return -1;
@@ -177,8 +304,11 @@ static long run_request(const eom_video_request *req) {
     if (!session || sessions[i].handle != req->handle)
       continue;
     if (req->operation == EOM_VIDEO_CLOSE) {
+      if (sessions[i].shadow)
+        eom_video_session_destroy(sessions[i].shadow);
       eom_video_session_destroy(session);
       sessions[i].session = NULL;
+      sessions[i].shadow = NULL;
       return 0;
     }
     if (!valid_buffer(req->input, req->input_size, 0) ||
@@ -206,28 +336,60 @@ static long run_request(const eom_video_request *req) {
       return (long)written;
     }
     if (req->operation == EOM_VIDEO_DECODE) {
+      if (sessions[i].shadow) {
+        int shadow_count;
+        if (getenv("EOM_VIDEO_SHADOW_THREAD")) {
+          struct shadow_job job = {sessions[i].shadow, input, (size_t)req->input_size,
+                                   (size_t)req->output_size, req->pts, -1};
+          pthread_t worker;
+          pthread_attr_t attr;
+          pthread_attr_init(&attr);
+          pthread_attr_setstacksize(&attr, 8u << 20);
+          if (pthread_create(&worker, &attr, shadow_worker, &job) == 0)
+            pthread_join(worker, NULL);
+          pthread_attr_destroy(&attr);
+          shadow_count = job.result;
+        } else {
+          eom_video_decoded_frame shadow_frames[16];
+          shadow_count = eom_video_decode_frames(
+              sessions[i].shadow, input, req->input_size, req->output_size, req->pts,
+              shadow_frames, 16);
+          for (int k = 0; k < shadow_count; k++)
+            CFRelease(shadow_frames[k].image);
+        }
+        if (getenv("EOM_VAAPI_DEBUG"))
+          fprintf(stderr,
+                  "[VIDEO-SHADOW] size=%zu pts=%lld result=%d x18=%#llx host=%#llx "
+                  "tp=%#llx host_tp=%#llx\n",
+                  (size_t)req->input_size, (long long)req->pts, shadow_count,
+                  (unsigned long long)eom_x18_current(),
+                  (unsigned long long)eom_x18_host_reference(),
+                  (unsigned long long)eom_tp_current(),
+                  (unsigned long long)eom_tp_host_reference());
+      }
       struct native_surface *surface = find_surface(req->output);
       if (!surface)
         return eom_video_decode(session, input, req->input_size, output, req->output_size);
-      CVPixelBufferRef frame = eom_video_decode_frame(session, input, req->input_size,
-                                                      req->output_size);
-      if (!frame)
+      pending_add(req->pts, surface);
+      eom_video_decoded_frame frames[16];
+      int count = eom_video_decode_frames(session, input, req->input_size, req->output_size,
+                                         req->pts, frames, 16);
+      if (count < 0)
         return -1;
-      if (surface->size == req->output_size &&
-          CVPixelBufferGetWidth(frame) == surface->width &&
-          CVPixelBufferGetHeight(frame) == surface->height &&
-          eom_video_frame_matches(session, frame) && CVPixelBufferGetIOSurface(frame)) {
-        drop_frame(surface);
-        surface->frame = frame; /* transfer the decoder's retained reference */
-        if (getenv("EOM_VAAPI_DEBUG"))
-          fprintf(stderr, "[VIDEO] native surface decode\n");
-        return 0;
+      int rc = 0;
+      for (int i = 0; i < count; ++i) {
+        struct native_surface *target = pending_take(frames[i].pts);
+        if (!target) {
+          if (getenv("EOM_VAAPI_DEBUG"))
+            fprintf(stderr, "[VIDEO] no pending surface for pts=%lld\n",
+                    (long long)frames[i].pts);
+          CVPixelBufferRelease(frames[i].image);
+          continue;
+        }
+        int delivered = deliver_frame(session, target, frames[i].image, req->output_size);
+        if (delivered)
+          rc = delivered;
       }
-      /* Preserve legacy packed output for unsupported layouts or dimensions. */
-      int rc = download_surface(surface);
-      if (!rc)
-        rc = eom_video_download_frame(session, frame, output, req->output_size);
-      CVPixelBufferRelease(frame);
       return rc;
     }
     return -1;

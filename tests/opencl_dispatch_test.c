@@ -33,6 +33,10 @@ int main(void) {
   assert(dispatch(EOM_CL_RELEASE_CONTEXT, 1, 0, 0, 0) == CL_INVALID_CONTEXT);
   assert(dispatch(EOM_CL_RELEASE_MEM_OBJECT, 1, 0, 0, 0) == CL_INVALID_MEM_OBJECT);
   assert(dispatch(EOM_CL_GET_PLATFORM_INFO, 1, CL_PLATFORM_NAME, 0, 0) == CL_INVALID_PLATFORM);
+  assert(dispatch(EOM_CL_GET_CONTEXT_INFO, 1, CL_CONTEXT_DEVICES, 0, 0) ==
+         CL_INVALID_CONTEXT);
+  assert(dispatch(EOM_CL_GET_KERNEL_WORK_GROUP_INFO, 1, 1, 0, 0) == CL_INVALID_KERNEL);
+  assert(dispatch(EOM_CL_GET_EXTENSION_FUNCTION_ADDRESS, 0, 0, 0, 0) == CL_INVALID_VALUE);
 
   uintptr_t platform_token =
       eom_opencl_handle_insert(EOM_OPENCL_HANDLE_PLATFORM, UINT64_C(0x12345678));

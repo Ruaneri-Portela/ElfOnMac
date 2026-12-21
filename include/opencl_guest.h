@@ -49,6 +49,10 @@ cl_int clGetDeviceInfo(cl_device_id, cl_device_info, size_t, void *, size_t *);
 cl_context clCreateContext(const cl_context_properties *, cl_uint,
                            const cl_device_id *, void (*)(const char *, const void *,
                            size_t, void *), void *, cl_int *);
+cl_context clCreateContextFromType(const cl_context_properties *, cl_device_type,
+                                   void (*)(const char *, const void *, size_t,
+                                            void *), void *, cl_int *);
+cl_int clGetContextInfo(cl_context, cl_uint, size_t, void *, size_t *);
 cl_int clReleaseContext(cl_context);
 cl_command_queue clCreateCommandQueue(cl_context, cl_device_id, cl_bitfield,
                                       cl_int *);
@@ -69,9 +73,12 @@ cl_int clReleaseProgram(cl_program);
 cl_kernel clCreateKernel(cl_program, const char *, cl_int *);
 cl_int clReleaseKernel(cl_kernel);
 cl_int clSetKernelArg(cl_kernel, cl_uint, size_t, const void *);
+cl_int clGetKernelWorkGroupInfo(cl_kernel, cl_device_id, cl_uint, size_t,
+                                void *, size_t *);
 cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel, cl_uint,
                               const size_t *, const size_t *, const size_t *,
                               cl_uint, const cl_event *, cl_event *);
 cl_int clFinish(cl_command_queue);
+void *clGetExtensionFunctionAddress(const char *);
 
 #endif

@@ -13,7 +13,7 @@ ElfOnMac dentro de um convidado:
 
 - lê `PT_DYNAMIC` e `DT_NEEDED` do convidado;
 - carrega cada `.so` da pasta apontada por `ELFONMAC_LIB_PATH`
-  (padrão: `/tmp/elfonmac_lib`);
+  (padrão: `modules/gpu` ao lado do launcher);
 - mapeia `PT_LOAD` de `ET_DYN`, aplica relocações `R_X86_64_RELATIVE`,
   `GLOB_DAT`, `JUMP_SLOT` e `R_X86_64_64`;
 - `elf_dyn_resolve()` é o **conector de linkagem**: quando o convidado
@@ -43,8 +43,8 @@ src/lib/core/loader.c  → lê o ELF, mapeia PT_LOAD, aplica o bias
         → arch_enter() entra no entry point do convidado
 ```
 
-Build dos módulos: `sh src/lib/bind/build.sh`
-(a saída vai para `${ELFONMAC_LIB_PATH:-/tmp/elfonmac_lib}`).
+Build dos módulos: `cmake --build build --target modules`
+(saída: `build/modules/{gpu,va,libc}`).
 
 ## Convidados estáticos
 

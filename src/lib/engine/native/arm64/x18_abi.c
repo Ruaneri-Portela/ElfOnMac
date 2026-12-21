@@ -34,6 +34,19 @@ extern bool os_custom_x18_abi_enabled(void) __attribute__((weak_import));
 
 static _Thread_local unsigned x18_depth;
 static int x18_strategy = -1;
+static int x18_skip_enter;
+static int x18_skip_leave;
+static uintptr_t host_x18_reference;
+static uintptr_t host_tp_reference;
+
+void eom_x18_capture_host(void) {
+  host_x18_reference = eom_read_x18();
+  host_tp_reference = eom_read_tpidr();
+}
+uintptr_t eom_x18_host_reference(void) { return host_x18_reference; }
+uintptr_t eom_x18_current(void) { return eom_read_x18(); }
+uintptr_t eom_tp_host_reference(void) { return host_tp_reference; }
+uintptr_t eom_tp_current(void) { return eom_read_tpidr(); }
 
 static int custom_api(void) {
 #ifdef EOM_X18_ABI_API
@@ -55,7 +68,14 @@ static int x18_enabled(void) {
 
 static void x18_set(int enable) {
 #ifdef EOM_X18_ABI_API
-  if (custom_api())
+  /* Toggling to the state the thread already has traps (brk #1) inside the
+   * API, so only call it on an actual transition. */
+  if (!custom_api())
+    return;
+  if (getenv("EOM_X18_TRACE"))
+    fprintf(stderr, "[X18DBG] pid=%d want=%d now=%d tp=%#lx depth=%u\n", (int)getpid(), enable,
+            (int)os_custom_x18_abi_enabled(), (unsigned long)eom_read_tpidr(), x18_depth);
+  if (os_custom_x18_abi_enabled() != (enable != 0))
     os_set_custom_x18_abi_enabled(enable != 0);
 #else
   (void)enable;
@@ -69,14 +89,14 @@ static void x18_set(int enable) {
  * No host function is called with a live test value in the platform register. */
 static int probe_register(void) {
   const uint64_t sentinel = UINT64_C(0x5a18c0de12345678);
-  unsigned ok;
+  unsigned ok_syscall, ok_switch;
   __asm__ volatile(
       "mov x9, x18\n"
       "mov x18, %x[value]\n"
       "mov x16, #20\n"       /* Darwin SYS_getpid */
       "svc #0x80\n"
       "cmp x18, %x[value]\n"
-      "b.ne 1f\n"
+      "cset %w[sys], eq\n"
       "mov x0, #0\n"
       "mov x1, #2\n"        /* SWITCH_OPTION_WAIT */
       "mov x2, #10\n"       /* milliseconds */
@@ -84,14 +104,17 @@ static int probe_register(void) {
       "svc #0x80\n"
       "cbnz x0, 1f\n"
       "cmp x18, %x[value]\n"
-      "cset %w[ok], eq\n"
+      "cset %w[sw], eq\n"
       "b 2f\n"
-      "1: mov %w[ok], #0\n"
+      "1: mov %w[sw], #0\n"
       "2: mov x18, x9\n"
-      : [ok] "=&r"(ok)
+      : [sys] "=&r"(ok_syscall), [sw] "=&r"(ok_switch)
       : [value] "r"(sentinel)
       : "x0", "x1", "x2", "x9", "x16", "cc", "memory");
-  return ok != 0;
+  if (getenv("EOM_X18_PROBE_DEBUG"))
+    fprintf(stderr, "[X18-PROBE] register syscall=%u switch=%u enabled=%d\n", ok_syscall,
+            ok_switch, x18_enabled());
+  return (ok_syscall ? 1 : 0) | (ok_switch ? 2 : 0);
 }
 
 static int probe_abi(int custom) {
@@ -111,9 +134,9 @@ static int probe_abi(int custom) {
       if (!x18_enabled())
         _exit(1);
     }
-    int ok = 1;
+    int ok = 3;
     for (unsigned i = 0; i < 3 && ok; ++i)
-      ok = probe_register();
+      ok &= probe_register();
     if (custom && x18_enabled())
       x18_set(0);
     _exit(ok ? 0 : 1);
@@ -123,20 +146,30 @@ static int probe_abi(int custom) {
   do {
     waited = waitpid(pid, &status, 0);
   } while (waited < 0 && errno == EINTR);
-  return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  int ok = waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+  if (getenv("EOM_X18_PROBE_DEBUG"))
+    fprintf(stderr, "[X18-PROBE] custom=%d wait=%d status=%#x ok=%d\n", custom,
+            (int)waited, status, ok);
+  return ok;
 }
 
 static int custom_available(void) {
   static int result = -1;
-  if (result < 0)
-    result = EOM_X18_ENABLE_CUSTOM && custom_api() && probe_abi(1);
+  if (result < 0) {
+    /* The raw thread_switch probe is not representative of ordinary
+     * preemption; a preserved BSD syscall return is the practical gate.
+     * EOM_X18_STRICT_PROBE=1 restores the strict scheduling check. */
+    int mask = EOM_X18_ENABLE_CUSTOM && custom_api() ? probe_abi(1) : 0;
+    int strict = getenv("EOM_X18_STRICT_PROBE") != NULL;
+    result = (mask & 1) && (!strict || (mask & 2));
+  }
   return result;
 }
 
 static int legacy_available(void) {
   static int result = -1;
   if (result < 0)
-    result = EOM_X18_ENABLE_LEGACY && probe_abi(0);
+    result = EOM_X18_ENABLE_LEGACY && (probe_abi(0) & 3) == 3;
   return result;
 }
 
@@ -218,20 +251,18 @@ int eom_x18_configure(const char *choice) {
     return -1;
   }
   x18_strategy = effective;
+  const char *skip_enter = getenv("EOM_NO_X18_ENTER");
+  const char *skip_leave = getenv("EOM_NO_X18_LEAVE");
+  x18_skip_enter = skip_enter && *skip_enter == '1';
+  x18_skip_leave = skip_leave && *skip_leave == '1';
   if (getenv("ELFONMAC_VERBOSE") || strcmp(choice, "auto"))
     fprintf(stderr, "[X18] requested=%s effective=%s\n", choice,
             eom_x18_strategy_name(effective));
   return 0;
 }
 
-/* Diagnostic switches (cached on first use, never in a signal context). */
-static int x18_env_off(const char *name) {
-  const char *v = getenv(name);
-  return v && *v == '1';
-}
-
 void eom_x18_guest_enter(void) {
-  if (eom_x18_strategy() != EOM_X18_STRATEGY_CUSTOM || x18_env_off("EOM_NO_X18_ENTER"))
+  if (x18_strategy != EOM_X18_STRATEGY_CUSTOM || x18_skip_enter)
     return;
   x18_depth++;
   if (x18_depth == 1 && !x18_enabled())
@@ -239,7 +270,7 @@ void eom_x18_guest_enter(void) {
 }
 
 void eom_x18_guest_leave(void) {
-  if (eom_x18_strategy() != EOM_X18_STRATEGY_CUSTOM || x18_env_off("EOM_NO_X18_LEAVE"))
+  if (x18_strategy != EOM_X18_STRATEGY_CUSTOM || x18_skip_leave)
     return;
   if (!x18_depth)
     return;
@@ -247,12 +278,32 @@ void eom_x18_guest_leave(void) {
     x18_set(0);
 }
 
-unsigned eom_x18_suspend(void) {
-  unsigned saved = x18_depth;
+struct eom_x18_signal_state eom_x18_signal_enter(void) {
+  if (x18_strategy != EOM_X18_STRATEGY_CUSTOM)
+    return (struct eom_x18_signal_state){0};
+  struct eom_x18_signal_state state = {x18_depth, x18_enabled()};
   x18_depth = 0;
-  if (saved && x18_enabled())
+  if (state.enabled)
     x18_set(0);
-  return saved;
+  return state;
+}
+
+void eom_x18_signal_leave(struct eom_x18_signal_state state) {
+  if (x18_strategy != EOM_X18_STRATEGY_CUSTOM)
+    return;
+  x18_depth = state.depth;
+  x18_set(state.enabled);
+}
+
+void eom_x18_fork_child(void) {
+  if (x18_strategy != EOM_X18_STRATEGY_CUSTOM)
+    return;
+  /* The child inherits the forking thread's nesting counter but continues on
+   * the host TP installed by hook_clone, so the counter no longer describes
+   * the kernel ABI state. Start from the disabled state the host TP implies. */
+  x18_depth = 0;
+  if (os_custom_x18_abi_enabled())
+    os_set_custom_x18_abi_enabled(false);
 }
 
 #else
@@ -268,8 +319,15 @@ const char *eom_x18_strategy_name(int strategy) {
 }
 int eom_x18_native_abi(void) { return 0; }
 int eom_x18_rewrite_active(void) { return 0; }
+void eom_x18_capture_host(void) {}
+uintptr_t eom_x18_host_reference(void) { return 0; }
+uintptr_t eom_x18_current(void) { return 0; }
+uintptr_t eom_tp_host_reference(void) { return 0; }
+uintptr_t eom_tp_current(void) { return 0; }
 void eom_x18_guest_enter(void) {}
 void eom_x18_guest_leave(void) {}
-unsigned eom_x18_suspend(void) { return 0; }
+struct eom_x18_signal_state eom_x18_signal_enter(void) { return (struct eom_x18_signal_state){0}; }
+void eom_x18_signal_leave(struct eom_x18_signal_state state) { (void)state; }
+void eom_x18_fork_child(void) {}
 
 #endif

@@ -3,8 +3,8 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 ZIG=${ZIG:-/opt/local/bin/zig}
-OUT=${ELFONMAC_LIB_PATH:-/tmp/elfonmac_lib}
-sh "$ROOT/src/lib/bind/build.sh" >/dev/null
+OUT=${ELFONMAC_LIB_PATH:-"$ROOT/build/modules/gpu"}
+cmake --build "$ROOT/build" --target modules-gpu >/dev/null
 "$ZIG" cc -target x86_64-linux-musl -nostdlib -O0 -fno-builtin \
   -fno-sanitize=all -I "$ROOT/src/lib/bind/include" \
   -L"$OUT" -Wl,-rpath,"$OUT" \

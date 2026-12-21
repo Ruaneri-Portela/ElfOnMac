@@ -70,6 +70,17 @@ The native backend can use the [VA-API shim](docs/USAGE.md#va-api-video-accelera
 to encode and decode H.264, HEVC and baseline JPEG, and to decode VP9 and AV1,
 through macOS VideoToolbox. It is opt-in and independent of `--gpu`.
 
+With XQuartz and `--x11 --gpu`, mpv can use the experimental Vulkan bridge
+with `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. The host MoltenVK
+library must match the launcher's architecture, including x86_64 under
+Rosetta. Use `ELFONMAC_VULKAN_LIBRARY` to select a specific dylib.
+On x86_64 under Rosetta, `--vf=format=rgb24 --gpu-dumb-mode=yes` reduces
+the number of shaders mpv compiles at startup.
+
+The bundled EGL shim uses macOS desktop OpenGL. For an OpenGL ES context,
+use the guest's Mesa llvmpipe with `--x11` and omit `--gpu`. On arm64,
+preload the [Mesa x18 shim](docs/USAGE.md#alpine-arm64-glxgears-with-mesa).
+
 ## Project layout
 
 | Path | Responsibility |

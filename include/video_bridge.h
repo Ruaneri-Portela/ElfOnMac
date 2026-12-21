@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define EOM_VIDEO_SYSCALL 0x6002
-#define EOM_VIDEO_ABI 3
+#define EOM_VIDEO_ABI 4
 #define EOM_VIDEO_MAX_BYTES (128u * 1024 * 1024)
 
 enum eom_video_operation {
@@ -42,6 +42,10 @@ typedef struct {
   uint64_t output, output_size;
   uint64_t pps, pps_size;
   uint64_t vps, vps_size;
+  /* Decode: picture order count of the target surface. VideoToolbox may
+   * return pictures out of submission order, and each output carries this
+   * value back so the bridge can route it to the right surface. */
+  int64_t pts;
 } eom_video_request;
 
 /* Open returns a positive session handle, encode returns the length in bytes.
