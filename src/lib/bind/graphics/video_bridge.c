@@ -90,6 +90,105 @@ static struct native_surface *find_surface(uint64_t address) {
   return NULL;
 }
 
+/* Opaque tokens exported to guest DRM PRIME descriptors. The guest never
+ * receives a native pointer: it gets a number that only this process can
+ * resolve. Entries are per surface and updated by every export. */
+#define EOM_VIDEO_MAX_TOKENS 64
+static struct {
+  uint64_t token;
+  CVPixelBufferRef frame;
+  unsigned width, height;
+} exported_tokens[EOM_VIDEO_MAX_TOKENS];
+static uint64_t next_token = 0x454f4d0000000001ull;
+static pthread_mutex_t token_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static long export_surface(const eom_video_request *req) {
+  struct native_surface *surface = find_surface(req->input);
+  if (!surface || !surface->frame || !req->output || req->output_size < sizeof(uint64_t) ||
+      !valid_buffer(req->output, sizeof(uint64_t), 1))
+    return -1;
+  long result = -1;
+  pthread_mutex_lock(&token_lock);
+  int slot = -1;
+  for (int i = 0; i < EOM_VIDEO_MAX_TOKENS; i++) {
+    if (req->handle ? exported_tokens[i].token == req->handle : !exported_tokens[i].token) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot >= 0) {
+    if (!exported_tokens[slot].token)
+      exported_tokens[slot].token = next_token++;
+    if (exported_tokens[slot].frame)
+      CVPixelBufferRelease(exported_tokens[slot].frame);
+    exported_tokens[slot].frame = CVPixelBufferRetain(surface->frame);
+    exported_tokens[slot].width = surface->width;
+    exported_tokens[slot].height = surface->height;
+    *(uint64_t *)(uintptr_t)req->output = exported_tokens[slot].token;
+    result = 0;
+  }
+  pthread_mutex_unlock(&token_lock);
+  return result;
+}
+
+static long release_token(uint64_t token) {
+  long result = -1;
+  pthread_mutex_lock(&token_lock);
+  for (int i = 0; i < EOM_VIDEO_MAX_TOKENS; i++)
+    if (exported_tokens[i].token == token) {
+      if (exported_tokens[i].frame)
+        CVPixelBufferRelease(exported_tokens[i].frame);
+      exported_tokens[i].token = 0;
+      exported_tokens[i].frame = NULL;
+      exported_tokens[i].width = exported_tokens[i].height = 0;
+      result = 0;
+      break;
+    }
+  pthread_mutex_unlock(&token_lock);
+  return result;
+}
+
+int eom_video_token_retain(uint64_t token, void **frame, unsigned *width, unsigned *height) {
+  if (!frame)
+    return -1;
+  int result = -1;
+  pthread_mutex_lock(&token_lock);
+  for (int i = 0; i < EOM_VIDEO_MAX_TOKENS; i++)
+    if (exported_tokens[i].token == token && exported_tokens[i].frame) {
+      *frame = CVPixelBufferRetain(exported_tokens[i].frame);
+      if (width)
+        *width = exported_tokens[i].width;
+      if (height)
+        *height = exported_tokens[i].height;
+      result = 0;
+      break;
+    }
+  pthread_mutex_unlock(&token_lock);
+  return result;
+}
+
+void eom_video_token_release(void *frame) {
+  if (frame)
+    CVPixelBufferRelease((CVPixelBufferRef)frame);
+}
+
+int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurface,
+                                    unsigned *width, unsigned *height) {
+  if (!frame || !iosurface)
+    return -1;
+  *iosurface = NULL;
+  if (eom_video_token_retain(token, frame, width, height))
+    return -1;
+  IOSurfaceRef surface = CVPixelBufferGetIOSurface((CVPixelBufferRef)*frame);
+  if (!surface) {
+    eom_video_token_release(*frame);
+    *frame = NULL;
+    return -1;
+  }
+  *iosurface = surface;
+  return 0;
+}
+
 static void drop_frame(struct native_surface *surface) {
   if (surface->frame)
     CVPixelBufferRelease(surface->frame);
@@ -153,6 +252,10 @@ static int deliver_frame(eom_video_session *session, struct native_surface *surf
 }
 
 static long surface_request(const eom_video_request *req) {
+  if (req->operation == EOM_VIDEO_EXPORT_SURFACE)
+    return export_surface(req);
+  if (req->operation == EOM_VIDEO_RELEASE_TOKEN)
+    return release_token(req->handle);
   if (!req->output)
     return -1;
   struct native_surface *surface = find_surface(req->output);
@@ -403,7 +506,7 @@ long eom_video_dispatch(uint64_t address) {
   eom_video_request req;
   memcpy(&req, (const void *)(uintptr_t)address, sizeof(req));
   if (req.abi != EOM_VIDEO_ABI || req.operation < EOM_VIDEO_OPEN_ENCODER ||
-      req.operation > EOM_VIDEO_ALIAS_SURFACE)
+      req.operation > EOM_VIDEO_RELEASE_TOKEN)
     return -1;
   pid_t pid = getpid();
   pid_t expected = 0;

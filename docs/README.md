@@ -16,6 +16,7 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | elftrans parity review and gap matrix | [elftrans parity](ELFTRANS_PARITY.md) |
 | OpenCL binding status and limits | [OpenCL](OPENCL.md) |
 | Runtime audit notes and follow-ups | [Runtime audit](RUNTIME_AUDIT.md) |
+| Open work and follow-ups | [TODO](TODO.md) |
 | Portable unit tests and macOS integration | [Testing](TESTING.md) |
 | Dynamic linking and libc bridge | [ELF internals](../src/lib/core/elf/README.md) |
 | Source layout and subsystem ownership | [Source architecture](../src/README.md) |

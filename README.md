@@ -78,6 +78,12 @@ The native backend can use the [VA-API shim](docs/USAGE.md#va-api-video-accelera
 to encode and decode H.264, HEVC and baseline JPEG, and to decode VP9 and AV1,
 through macOS VideoToolbox. It is opt-in and independent of `--gpu`.
 
+With XQuartz and Firefox or Chromium installed in `assets/eom-alpine` on
+ARM64, run `sh scripts/alpine-browser.sh firefox` or
+`sh scripts/alpine-browser.sh chromium` to open Google. These smoke runs use
+temporary profiles, software rendering, `--net all`, reduced browser sandboxing
+and a one-hour timeout. Avoid sensitive sessions.
+
 With XQuartz and `--x11 --gpu`, mpv can use the experimental Vulkan bridge
 with `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. The host MoltenVK
 library must match the launcher's architecture, including x86_64 under

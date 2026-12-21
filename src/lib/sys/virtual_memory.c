@@ -15,6 +15,8 @@
 #define MAX_REGIONS 4096
 typedef struct { uintptr_t lo,hi; int image,prot,anonymous,shared,jit; } region;
 static region regions[MAX_REGIONS];
+static int remap_jit_preserve(uintptr_t addr, size_t size, int prot);
+static int rwx_elf_split_locked(uintptr_t addr, size_t size);
 /* Desktop guests reserve large address-space pools up front (Chromium's
  * allocator reserves 32 GiB PROT_NONE), so the defaults must not treat the
  * virtual reservation as committed memory. */
@@ -288,12 +290,15 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     }
   }
   if(!fixed&&n>budget-used){errno=ENOMEM;goto done;}
+  int map_prot = prot;
+  if ((prot & PROT_EXEC) && !(flags & MAP_JIT))
+    map_prot = (prot & ~PROT_EXEC) | PROT_READ;
   if(!fixed&&!honor_hint&&fixed_layout())
-    p=fixed_alloc(n,prot,flags,fd,off);
+    p=fixed_alloc(n,map_prot,flags,fd,off);
   else if (padding) {
     /* Leave gaps on both sides for ARM64 branch trampolines. One end
      * of a large image can be outside branch range of the other. */
-    p = mmap(NULL, n + 2 * padding, prot, flags, fd, off);
+    p = mmap(NULL, n + 2 * padding, map_prot, flags, fd, off);
     if (p != MAP_FAILED) {
       char *image = (char *)p + padding;
       munmap(p, padding);
@@ -301,6 +306,8 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
       p = image;
     }
   } else
+    p=mmap(addr,n,map_prot,flags,fd,off);
+  if(p==MAP_FAILED&&map_prot!=prot)
     p=mmap(addr,n,prot,flags,fd,off);
   if(p==MAP_FAILED)goto done;
   if(honor_hint&&p!=addr){
@@ -318,6 +325,23 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
   insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),
                   !!(flags&MAP_SHARED),!!(flags&MAP_JIT)});
   used+=n;coalesce();
+  /* The host refused RWX/RX: the range is mapped without PROT_EXEC and
+   * executable pages are moved to MAP_JIT. Writes to RWX pages are replayed
+   * by the JIT store handler. */
+  if(map_prot!=prot){
+    if((prot & PROT_WRITE) && rwx_elf_split_locked(lo,hi)==0) {
+      /* split already updated the registry */
+    } else {
+      int jit = remap_jit_preserve(lo,hi-lo,prot)==0;
+      split(lo);split(hi);
+      for(size_t i=0;i<count;i++)
+        if(regions[i].lo>=lo&&regions[i].hi<=hi){
+          if(jit)regions[i].jit=1;
+          else regions[i].prot=map_prot;
+        }
+      coalesce();
+    }
+  }
 done:
   if(vmdbg()&&len>(1ULL<<30))
     fprintf(stderr,"[VM] big map addr=%p len=%#zx prot=%d flags=%#x -> %p errno=%d\n",
@@ -387,6 +411,116 @@ static int protect_jit(uintptr_t addr, size_t size, int prot) {
   return err(kr == KERN_PROTECTION_FAILURE ? EACCES : EINVAL);
 }
 
+/* Turn an RWX request on ordinary anonymous memory into a MAP_JIT mapping
+ * that keeps the old contents. The guest then runs with Darwin's per-thread
+ * W^X state; writes are replayed by the JIT store fault handler. */
+static int remap_jit_preserve(uintptr_t addr, size_t size, int prot) {
+  void *fresh = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (fresh == MAP_FAILED)
+    return -1;
+  int wp = pthread_jit_write_protect_supported_np();
+  if (wp)
+    pthread_jit_write_protect_np(0);
+  memcpy(fresh, (void *)addr, size);
+  if (wp)
+    pthread_jit_write_protect_np(1);
+  mach_vm_address_t target = addr;
+  vm_prot_t current = prot, maximum = PROT_READ | PROT_WRITE | PROT_EXEC;
+  kern_return_t kr = mach_vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_OVERWRITE,
+                                  mach_task_self(), (mach_vm_address_t)fresh, TRUE, &current,
+                                  &maximum, VM_INHERIT_COPY);
+  munmap(fresh, size);
+  if (kr == KERN_SUCCESS)
+    return 0;
+  if (kr == KERN_NO_SPACE || kr == KERN_RESOURCE_SHORTAGE)
+    return err(ENOMEM);
+  return err(kr == KERN_PROTECTION_FAILURE ? EACCES : EINVAL);
+}
+
+/* An RWX request on a mapped ELF image is really "text RX, data RW". Split
+ * the range by the image's PT_LOAD flags instead of granting RWX: executable
+ * pages go to MAP_JIT, writable pages stay ordinary memory. */
+static int rwx_elf_split_locked(uintptr_t addr, size_t size) {
+  const int dbg = getenv("ELFONMAC_DEBUG") != NULL;
+  const unsigned char *img = (const unsigned char *)addr;
+  if (size < 64 || memcmp(img, "\177ELF", 4) || img[4] != 2 || img[5] != 1)
+    return -1;
+  uint64_t phoff;
+  uint16_t phentsize, phnum;
+  memcpy(&phoff, img + 32, sizeof(phoff));
+  memcpy(&phentsize, img + 54, sizeof(phentsize));
+  memcpy(&phnum, img + 56, sizeof(phnum));
+  if (dbg)
+    fprintf(stderr, "[RWX-SPLIT] hdr phoff=%#llx phentsize=%u phnum=%u size=%#zx\n",
+            (unsigned long long)phoff, phentsize, phnum, size);
+  if (phentsize != 56 || !phnum || phnum > 64 || phoff > size || phoff + (uint64_t)phnum * 56 > size)
+    return -1;
+  enum { MAX_PAGES = 1024 };
+  if (size / page > MAX_PAGES)
+    return -1;
+  unsigned char want[MAX_PAGES];
+  memset(want, 0, size / page);
+  int loads = 0;
+  for (uint16_t i = 0; i < phnum; i++) {
+    const unsigned char *ph = img + phoff + (uint64_t)i * phentsize;
+    uint32_t type, flags;
+    uint64_t vaddr, memsz;
+    memcpy(&type, ph, 4);
+    memcpy(&flags, ph + 4, 4);
+    memcpy(&vaddr, ph + 16, 8);
+    memcpy(&memsz, ph + 40, 8);
+    if (type != 1 /* PT_LOAD */ || !memsz)
+      continue;
+    uintptr_t s = addr + (uintptr_t)(vaddr & ~(uint64_t)(page - 1));
+    uintptr_t e = addr + (uintptr_t)((vaddr + memsz + page - 1) & ~(uint64_t)(page - 1));
+    if (s < addr)
+      s = addr;
+    if (e > addr + size)
+      e = addr + size;
+    if (s >= e)
+      continue;
+    loads++;
+    for (uintptr_t p = s; p < e; p += page)
+      want[(p - addr) / page] = (flags & 1 /* PF_X */) ? 2 : 1;
+  }
+  if (!loads)
+    return -1;
+  if (dbg)
+    fprintf(stderr, "[RWX-SPLIT] loads=%d\n", loads);
+  for (size_t i = 0; i < size / page;) {
+    unsigned char k = want[i];
+    size_t j = i;
+    while (j < size / page && want[j] == k)
+      j++;
+    uintptr_t a = addr + i * page, b = addr + j * page;
+    if (dbg)
+      fprintf(stderr, "[RWX-SPLIT] run %#lx-%#lx k=%u\n", (unsigned long)a,
+              (unsigned long)b, k);
+    if (k == 2) {
+      if (remap_jit_preserve(a, b - a, PROT_READ | PROT_EXEC))
+        return -1;
+    } else if (k == 1) {
+      if (mprotect((void *)a, b - a, PROT_READ | PROT_WRITE))
+        return -1;
+    }
+    split(a);
+    split(b);
+    for (size_t r = 0; r < count; r++) {
+      if (regions[r].lo >= a && regions[r].hi <= b) {
+        /* Text pages run as MAP_JIT RX, but keep the guest's RWX intent in
+         * the registry: the JIT store fault handler replays writes. */
+        regions[r].prot = k == 2 ? (PROT_READ | PROT_WRITE | PROT_EXEC)
+                                 : (PROT_READ | PROT_WRITE);
+        regions[r].jit = k == 2;
+      }
+    }
+    i = j;
+  }
+  coalesce();
+  return 0;
+}
+
 int eom_vm_protect(void *addr,size_t len,int prot){
   trace_op("protect",(uintptr_t)addr,len,prot);
   pthread_once(&once,init_once);
@@ -395,6 +529,7 @@ int eom_vm_protect(void *addr,size_t len,int prot){
   if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC))return err(EINVAL);
   pthread_mutex_lock(&lock);int rc;
   int jit_ok = 0;
+  int split_done = 0;
   int cov = covered(lo,hi,0,0,0);
   /* Watch the latest multi-megabyte commit: later maps/unmaps/protects that
    * touch it are logged with the calling thread to find re-protections. */
@@ -428,12 +563,29 @@ int eom_vm_protect(void *addr,size_t len,int prot){
                  (prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC)) {
         rc = protect_jit(lo, hi - lo, prot);
       }
+      /* W^X path: adding PROT_EXEC to ordinary anonymous memory becomes
+       * MAP_JIT while keeping the contents. RWX requests keep the guest's
+       * write intent so the JIT store fault handler can replay writes. */
+      if (rc && (prot & PROT_EXEC) && covered(lo, hi, 1, 0, 1)) {
+        int readable = covered(lo, hi, 0, PROT_READ, 0);
+        if (!readable && mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE) == 0)
+          readable = 1;
+        if (readable) {
+          if ((prot & PROT_WRITE) && rwx_elf_split_locked(lo, hi - lo) == 0) {
+            rc = 0;
+            split_done = 1;
+          } else {
+            rc = remap_jit_preserve(lo, hi - lo, prot);
+            jit_ok = rc == 0;
+          }
+        }
+      }
     }
     if(rc && getenv("ELFONMAC_DEBUG"))
       fprintf(stderr,"[VM-PROT] pid=%d FAILED addr=%#lx len=%#zx prot=%d errno=%d\n",
               (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,errno);
   }
-  if(!rc){
+  if(!rc && !split_done){
     split(lo);split(hi);
     for(size_t i = 0; i < count; i++) {
       if (regions[i].lo >= lo && regions[i].hi <= hi) {
@@ -530,7 +682,7 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
    * wait forever. Another thread normally releases it within microseconds:
    * spin briefly before giving up. Hold the lock until the store completes
    * so the target cannot be unmapped or replaced after validation. */
-  if (size != 1 && size != 2 && size != 4 && size != 8 && size != 16 && size != 32)
+  if (size == 0 || size > 1024)
     return 0;
   int locked = lock_try_spin();
   if (locked) {

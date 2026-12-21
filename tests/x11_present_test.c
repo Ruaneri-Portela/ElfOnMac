@@ -178,7 +178,7 @@ int main(void) {
   dpy = XOpenDisplay(NULL);
   if (!dpy) {
     printf("x11_present: SKIP (no X display)\n");
-    return 0;
+    return 77;
   }
   int screen_w = DisplayWidth(dpy, DefaultScreen(dpy));
   int screen_h = DisplayHeight(dpy, DefaultScreen(dpy));
@@ -263,6 +263,22 @@ int main(void) {
   benchmark("1440p shmfd", 2560, 1440, 45, EOM_PRESENT_AUTO, 2);
   benchmark("4K shmfd", 3840, 2160, 24, EOM_PRESENT_AUTO, 2);
   benchmark("1080p xputimage", 1920, 1080, 30, EOM_PRESENT_XPUTIMAGE, 2);
+
+  /* ---- forced SysV MIT-SHM transport (EOM_SHMFD=0) ---- */
+  eom_x11_present_shutdown();
+  setenv("EOM_SHMFD", "0", 1);
+  eom_x11_present_configure(EOM_PRESENT_AUTO, 1);
+  Window win_sysv = make_window(cw, ch);
+  uint8_t *sv = malloc((size_t)cw * ch * 4);
+  fill_rgba(sv, cw, ch, 11);
+  CHECK(present_synced(win_sysv, sv, cw, ch, EOM_X11_FMT_RGBA), "present SysV MIT-SHM");
+  printf("x11_present: %dx%d forced EOM_SHMFD=0 backend=%s\n", cw, ch,
+         eom_x11_present_backend(dpy, win_sysv));
+  verify(win_sysv, cw, ch, sv, "SysV MIT-SHM");
+  XDestroyWindow(dpy, win_sysv);
+  XSync(dpy, False);
+  free(sv);
+  unsetenv("EOM_SHMFD");
 
   /* Presenter resources use the X Display: release them before closing it.
    * The atexit handler is a safety net for the guest's _exit paths. */

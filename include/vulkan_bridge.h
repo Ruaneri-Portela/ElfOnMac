@@ -106,7 +106,11 @@ enum eom_vulkan_operation {
   EOM_VK_GET_BUFFER_MEMORY_REQUIREMENTS2,
   EOM_VK_CREATE_COMPUTE_PIPELINES,
   EOM_VK_CMD_DISPATCH,
-  EOM_VK_QUEUE_WAIT_IDLE
+  EOM_VK_QUEUE_WAIT_IDLE,
+  /* DRM PRIME import: a[0]=device, a[1]=fd, a[2]=VkMemoryFdPropertiesKHR out */
+  EOM_VK_GET_MEMORY_FD_PROPERTIES,
+  /* DRM format modifier query: a[0]=device, a[1]=image, a[2]=properties out */
+  EOM_VK_GET_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES
 };
 
 typedef struct {

@@ -42,7 +42,9 @@ eom_regression(guest_root_session guest_root_session_test.c
   ${EOM_ROOT}/src/lib/proc/root_session.c)
 eom_regression(guest_vm guest_vm_test.c ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
 eom_regression(lfs_cursor lfs_cursor_test.c)
-eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/fs/path_resolver.c)
+eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/fs/path_resolver.c
+  ${EOM_ROOT}/src/lib/fs/drm_device.c)
+eom_regression(drm_device drm_device_test.c ${EOM_ROOT}/src/lib/fs/drm_device.c)
 eom_regression(network_policy network_policy_test.c
   ${EOM_ROOT}/src/lib/net/interface_policy.c)
 eom_regression(abstract_unix abstract_unix_test.c ${EOM_ROOT}/src/lib/net/abstract_unix.c)
@@ -58,6 +60,7 @@ if(X11_INCLUDE_DIR AND X11_LIBRARY AND XEXT_LIBRARY)
   eom_regression(x11_present x11_present_test.c
     ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c)
+  set_tests_properties(x11_present_regression PROPERTIES SKIP_RETURN_CODE 77)
   target_include_directories(x11_present_test PRIVATE
     ${X11_INCLUDE_DIR} ${X11_PROTO_INCLUDE_DIR}
     ${EOM_ROOT}/src/lib/bind/graphics)
@@ -81,9 +84,47 @@ if(APPLE)
   eom_regression(vulkan_dispatch vulkan_dispatch_test.c
     ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
     ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
+    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
     ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
   target_link_libraries(vulkan_dispatch_test PRIVATE
-    "-framework AppKit" "-framework QuartzCore" "-framework Metal")
+    "-framework AppKit" "-framework QuartzCore" "-framework Metal"
+    "-framework OpenGL" "-framework CoreVideo" "-framework IOSurface"
+    "-framework CoreFoundation")
+  # Guest Vulkan shim -> host bridge -> MoltenVK, importing a DRM PRIME
+  # descriptor (VA-API export) as VkDeviceMemory. Skips (77) without an ICD.
+  eom_regression(vulkan_import vulkan_import_test.c
+    ${EOM_ROOT}/src/lib/bind/vulkan_shim.c
+    ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
+    ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
+    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+  target_compile_definitions(vulkan_import_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
+  target_link_libraries(vulkan_import_test PRIVATE
+    "-framework AppKit" "-framework QuartzCore" "-framework Metal"
+    "-framework OpenGL"
+    "-framework CoreVideo" "-framework IOSurface" "-framework CoreFoundation")
+  set_tests_properties(vulkan_import_regression PROPERTIES SKIP_RETURN_CODE 77)
+  # Headless virtual-WSI present regression: acquire/present batching, one
+  # wait semaphore shared by several swapchains, per-swapchain pResults,
+  # pNext hint validation, OUT_OF_DATE/resize and teardown with pending work.
+  # Skips (77) without an ICD / Metal device; no window or X server.
+  eom_regression(vulkan_present vulkan_present_test.c
+    ${EOM_ROOT}/src/lib/bind/vulkan_shim.c
+    ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
+    ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
+    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+  target_compile_definitions(vulkan_present_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
+  target_link_libraries(vulkan_present_test PRIVATE
+    "-framework AppKit" "-framework QuartzCore" "-framework Metal"
+    "-framework OpenGL"
+    "-framework CoreVideo" "-framework IOSurface" "-framework CoreFoundation")
+  set_tests_properties(vulkan_present_regression PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "EOM_VK_WSI_STRICT=1")
+  # Same binary without the strict resize policy: the WSI must keep presenting
+  # the valid swapchain images scaled into the resized window.
+  add_test(NAME vulkan_resize_regression COMMAND vulkan_present_test)
+  set_tests_properties(vulkan_resize_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
   eom_regression(opencl_memory opencl_memory_test.c
     ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
   eom_regression(opencl_dispatch opencl_dispatch_test.c
@@ -138,18 +179,27 @@ if(APPLE AND X11_LIBRARY)
   target_include_directories(glx_native_test PRIVATE ${X11_INCLUDE_DIR}
     ${EOM_ROOT}/src/lib/bind/graphics ${CMAKE_BINARY_DIR}/hostinclude)
   target_link_libraries(glx_native_test PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY}
-    "-framework OpenGL" "-framework IOSurface" "-framework CoreFoundation")
+    "-framework OpenGL" "-framework IOSurface" "-framework CoreFoundation"
+    "-framework ApplicationServices" "-framework ImageIO")
   set_tests_properties(glx_native_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # IOSurface <-> GL <-> Metal interoperability. Headless: needs CGL and a GPU,
 # not an X server. Skips (77) where the frameworks are unavailable.
 if(APPLE)
-  eom_regression(gpu_interop gpu_interop_test.m)
+  eom_regression(gpu_interop gpu_interop_test.m
+    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m)
   target_link_libraries(gpu_interop_test PRIVATE
     "-framework OpenGL" "-framework IOSurface" "-framework Metal"
-    "-framework CoreFoundation")
+    "-framework CoreVideo" "-framework Foundation" "-framework CoreFoundation")
   set_tests_properties(gpu_interop_regression PROPERTIES SKIP_RETURN_CODE 77)
+
+  # Shared CGL context visibility and the thread that may perform the
+  # IOSurface import. Headless like gpu_interop.
+  eom_regression(gpu_cgl_share gpu_cgl_share_test.m)
+  target_link_libraries(gpu_cgl_share_test PRIVATE
+    "-framework OpenGL" "-framework IOSurface" "-framework CoreFoundation")
+  set_tests_properties(gpu_cgl_share_regression PROPERTIES SKIP_RETURN_CODE 77)
 
   # NV12 (VideoToolbox layout) -> Metal GPU conversion -> BGRA IOSurface.
   eom_regression(va_nv12_metal va_nv12_metal_test.m)
@@ -195,5 +245,202 @@ if(EOM_VULKAN_HEADERS)
     target_link_libraries(gpu_vulkan_interop_test PRIVATE ${VULKAN_LIBRARY}
       "-framework IOSurface" "-framework Metal" "-framework CoreFoundation")
     set_tests_properties(gpu_vulkan_interop_regression PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endif()
+
+# Guest VA-API DRM PRIME export through /dev/dri/renderD128. Only registered
+# when the guest VA modules have already been built (modules-va is opt-in).
+if(EXISTS "${CMAKE_BINARY_DIR}/modules/va/elfonmac_drv_video.so" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/assets/eom-alpine/usr/bin/python3")
+  add_test(NAME va_prime_export_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine" --vaapi
+    --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/va_prime_export_guest.py)
+  set_tests_properties(va_prime_export_regression PROPERTIES TIMEOUT 60)
+  add_test(NAME va_buffer_handle_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine" --vaapi
+    --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/va_buffer_handle_guest.py)
+  set_tests_properties(va_buffer_handle_regression PROPERTIES TIMEOUT 60)
+endif()
+
+# EGL DMA-BUF import + glEGLImageTargetTexture2DOES through the guest GL shims.
+if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
+   EXISTS "${CMAKE_BINARY_DIR}/modules/va/elfonmac_drv_video.so" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/assets/eom-alpine/usr/bin/python3")
+  add_test(NAME egl_dmabuf_import_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine"
+    --x11 --gpu --vaapi --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/egl_dmabuf_import_guest.py)
+  set_tests_properties(egl_dmabuf_import_regression PROPERTIES
+    TIMEOUT 60 SKIP_RETURN_CODE 77)
+endif()
+
+# Real guest consumer of the DRM PRIME -> Vulkan per-plane import: FFmpeg
+# decodes H.264 on the virtual VA-API device, maps the surface to DRM PRIME and
+# the guest Vulkan shim imports the NV12 planes as R8/RG8. Cross-compiled with
+# zig against the guest rootfs (FFmpeg headers come from the host install; the
+# guest libav* versions in assets/eom-alpine match them).
+find_program(EOM_ZIG zig)
+find_path(EOM_FFMPEG_INCLUDE libavcodec/avcodec.h
+  HINTS /opt/homebrew/include /opt/local/include /usr/local/include)
+# The headers must match the guest libav* ABI (63.x/61.x in assets/eom-alpine).
+set(EOM_FFMPEG_ABI_OK 0)
+if(EOM_FFMPEG_INCLUDE)
+  file(STRINGS "${EOM_FFMPEG_INCLUDE}/libavcodec/version_major.h" _avcodec_major
+       REGEX "^#define LIBAVCODEC_VERSION_MAJOR")
+  file(STRINGS "${EOM_FFMPEG_INCLUDE}/libavutil/version.h" _avutil_major
+       REGEX "^#define LIBAVUTIL_VERSION_MAJOR")
+  if(_avcodec_major MATCHES " 63$" AND _avutil_major MATCHES " 61$")
+    set(EOM_FFMPEG_ABI_OK 1)
+  endif()
+endif()
+if(APPLE AND EOM_ZIG AND EOM_FFMPEG_ABI_OK AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
+   EXISTS "${EOM_GUEST_ROOT}/usr/lib/libavcodec.so.63" AND
+   EXISTS "${EOM_GUEST_ROOT}/usr/lib/libavutil.so.61")
+  set(EOM_VK_PRIME_GUEST "${CMAKE_CURRENT_BINARY_DIR}/vulkan_prime_guest.elf")
+  add_custom_command(
+    OUTPUT "${EOM_VK_PRIME_GUEST}"
+    COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -O2
+            -I "${PROJECT_SOURCE_DIR}/include" -I "${EOM_FFMPEG_INCLUDE}"
+            -L "${EOM_GUEST_ROOT}/usr/lib"
+            -o "${EOM_VK_PRIME_GUEST}" "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_prime_guest.c"
+            -l:libavcodec.so.63 -l:libavutil.so.61
+            "${CMAKE_BINARY_DIR}/modules/gpu/libvulkan.so.1"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_prime_guest.c" modules-gpu modules-va
+    COMMENT "Building the guest Vulkan DRM PRIME consumer"
+    VERBATIM)
+  add_custom_target(vulkan_prime_guest_elf DEPENDS "${EOM_VK_PRIME_GUEST}")
+  add_test(NAME vulkan_prime_guest_build
+    COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target vulkan_prime_guest_elf)
+  set_tests_properties(vulkan_prime_guest_build PROPERTIES
+    FIXTURES_SETUP vulkan_prime_guest TIMEOUT 300)
+  add_test(NAME vulkan_prime_guest_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu --vaapi
+    --bind "${CMAKE_CURRENT_SOURCE_DIR}:/mnt/eom-tests"
+    --bind "${CMAKE_CURRENT_BINARY_DIR}:/mnt/eom-bin"
+    /mnt/eom-bin/vulkan_prime_guest.elf /mnt/eom-tests/media/h264_64x64.h264)
+  set_tests_properties(vulkan_prime_guest_regression PROPERTIES
+    FIXTURES_REQUIRED vulkan_prime_guest TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
+
+# Guest OpenCL kernel execution: clBuildProgram + NDRange + buffer
+# roundtrip through the OpenCL shim. The shim comes from modules-gpu.
+if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
+   EXISTS "${EOM_GUEST_ROOT}/usr/lib/libc.so")
+  set(EOM_OPENCL_GUEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/opencl_guest")
+  set(EOM_OPENCL_GUEST_ELF "${EOM_OPENCL_GUEST_DIR}/opencl-vector-add.elf")
+  add_custom_command(
+    OUTPUT "${EOM_OPENCL_GUEST_ELF}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${EOM_OPENCL_GUEST_DIR}/lib"
+    COMMAND ${CMAKE_COMMAND} -E copy
+            "${CMAKE_BINARY_DIR}/modules/gpu/libOpenCL.so.1"
+            "${EOM_OPENCL_GUEST_DIR}/lib/libOpenCL.so.1"
+    COMMAND ${CMAKE_COMMAND} -E create_symlink libOpenCL.so.1
+            "${EOM_OPENCL_GUEST_DIR}/lib/libOpenCL.so"
+    COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -nostdlib -O0
+            -fno-builtin -fno-sanitize=all -I "${PROJECT_SOURCE_DIR}/include"
+            -L "${EOM_OPENCL_GUEST_DIR}/lib" -Wl,-e,main
+            -Wl,-rpath,'$ORIGIN/lib'
+            -o "${EOM_OPENCL_GUEST_ELF}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/opencl_vector_add_linux.c" -lOpenCL
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/opencl_vector_add_linux.c" modules-gpu
+    COMMENT "Building the guest OpenCL vector-add probe"
+    VERBATIM)
+  add_custom_target(opencl_vector_add_guest DEPENDS "${EOM_OPENCL_GUEST_ELF}")
+  add_test(NAME opencl_vector_add_build COMMAND
+    ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target opencl_vector_add_guest)
+  set_tests_properties(opencl_vector_add_build PROPERTIES
+    FIXTURES_SETUP opencl_guest TIMEOUT 300)
+  add_test(NAME opencl_vector_add_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu
+    --bind "${EOM_OPENCL_GUEST_DIR}:/mnt/eom-oc"
+    /mnt/eom-oc/opencl-vector-add.elf)
+  set_tests_properties(opencl_vector_add_regression PROPERTIES
+    FIXTURES_REQUIRED opencl_guest TIMEOUT 60)
+  if(EXISTS "${EOM_GUEST_ROOT}/usr/bin/clinfo")
+    add_test(NAME opencl_clinfo_regression COMMAND
+      $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu /usr/bin/clinfo)
+    set_tests_properties(opencl_clinfo_regression PROPERTIES
+      FIXTURES_REQUIRED opencl_guest TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "OpenCL 1\\.2"
+      FAIL_REGULAR_EXPRESSION "Number of platforms +0")
+  endif()
+endif()
+
+# Guest EGL/GLES2 probes: depth occlusion on a headless pbuffer and FBO
+# tracking after an X11 window resize (77 without a display).
+if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
+   EXISTS "${EOM_GUEST_ROOT}/usr/include/EGL/egl.h" AND
+   EXISTS "${EOM_GUEST_ROOT}/usr/lib/libc.so")
+  set(EOM_GLES_GUEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/gles_guest")
+  set(EOM_GLES_DEPTH_ELF "${EOM_GLES_GUEST_DIR}/gles_depth_probe.elf")
+  set(EOM_GLES_RESIZE_ELF "${EOM_GLES_GUEST_DIR}/gles_resize_probe.elf")
+  set(EOM_GLES_COMMON
+      -target "${EOM_GUEST_TARGET}" -nostdlib -O1 -fno-builtin
+      -I "${EOM_GUEST_ROOT}/usr/include"
+      -L "${CMAKE_BINARY_DIR}/modules/gpu" -L "${EOM_GUEST_ROOT}/usr/lib"
+      -Wl,-e,main -Wl,--allow-shlib-undefined -Wl,--no-as-needed)
+  add_custom_command(
+    OUTPUT "${EOM_GLES_DEPTH_ELF}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${EOM_GLES_GUEST_DIR}"
+    COMMAND ${EOM_ZIG} cc ${EOM_GLES_COMMON} -o "${EOM_GLES_DEPTH_ELF}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/gles_depth_probe.c"
+            -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libc.so
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles_depth_probe.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+    COMMENT "Building the guest EGL/GLES2 depth probe"
+    VERBATIM)
+  add_custom_target(gles_depth_guest DEPENDS "${EOM_GLES_DEPTH_ELF}")
+  add_test(NAME gles_depth_build COMMAND
+    ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target gles_depth_guest)
+  set_tests_properties(gles_depth_build PROPERTIES
+    FIXTURES_SETUP gles_depth TIMEOUT 300)
+  add_test(NAME gles_depth_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu
+    --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles_depth_probe.elf)
+  set_tests_properties(gles_depth_regression PROPERTIES
+    FIXTURES_REQUIRED gles_depth TIMEOUT 60)
+
+  if(EXISTS "${EOM_GUEST_ROOT}/usr/lib/libX11.so.6")
+    add_custom_command(
+      OUTPUT "${EOM_GLES_RESIZE_ELF}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${EOM_GLES_GUEST_DIR}"
+      COMMAND ${EOM_ZIG} cc ${EOM_GLES_COMMON} -o "${EOM_GLES_RESIZE_ELF}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/gles_resize_probe.c"
+              -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libX11.so.6 -l:libc.so
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles_resize_probe.c"
+              "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+      COMMENT "Building the guest EGL/GLES2 resize probe"
+      VERBATIM)
+    add_custom_target(gles_resize_guest DEPENDS "${EOM_GLES_RESIZE_ELF}")
+    add_test(NAME gles_resize_build COMMAND
+      ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target gles_resize_guest)
+    set_tests_properties(gles_resize_build PROPERTIES
+      FIXTURES_SETUP gles_resize TIMEOUT 300)
+    add_test(NAME gles_resize_regression COMMAND
+      $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --x11 --gpu
+      --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles_resize_probe.elf)
+    set_tests_properties(gles_resize_regression PROPERTIES
+      FIXTURES_REQUIRED gles_resize TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endif()
+endif()
+
+# Real OpenAL device/capability smoke through the guest shim (the script
+# builds the guest binary with the guest linker and runs it under --gpu).
+if(EOM_GUEST_ROOT AND EXISTS "${EOM_GUEST_ROOT}/usr/include/dlfcn.h" AND
+   EXISTS "${EOM_GUEST_ROOT}/usr/bin/ld.bfd")
+  find_program(EOM_TIMEOUT timeout)
+  if(EOM_TIMEOUT)
+    add_test(NAME gpu_modules_build COMMAND
+      ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target modules-gpu)
+    set_tests_properties(gpu_modules_build PROPERTIES
+      FIXTURES_SETUP gpu_modules TIMEOUT 300)
+    add_test(NAME openal_smoke_regression COMMAND
+      sh "${CMAKE_CURRENT_SOURCE_DIR}/run_openal_smoke.sh" "${EOM_GUEST_ROOT}"
+      "${CMAKE_CURRENT_BINARY_DIR}/openal-smoke")
+    set_tests_properties(openal_smoke_regression PROPERTIES
+      FIXTURES_REQUIRED gpu_modules TIMEOUT 180
+      PASS_REGULAR_EXPRESSION "RESULT: PASS")
   endif()
 endif()

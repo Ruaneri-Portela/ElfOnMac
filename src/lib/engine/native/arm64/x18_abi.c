@@ -330,7 +330,10 @@ int eom_x18_brk_recover(uint64_t pc, uint64_t lr) {
     return 0;
   uintptr_t base = (uintptr_t)&x18_set;
   uintptr_t off = (uintptr_t)lr - base;
-  return off < 0x140 ? 1 : 0;
+  /* Bound is a window, not the exact function size: x18_set has grown past
+   * the old 0x140 constant and the optimizer is free to inline helpers.
+   * Only x18_set calls the toggle API, so a wider window is safe. */
+  return off < 0x1000 ? 1 : 0;
 #else
   (void)pc;
   (void)lr;

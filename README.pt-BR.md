@@ -82,6 +82,12 @@ para codificar e decodificar H.264, HEVC e JPEG baseline, e decodificar VP9
 e AV1, pelo VideoToolbox do macOS. A ativação é explícita e independe de
 `--gpu`.
 
+Com XQuartz e Firefox ou Chromium instalado em `assets/eom-alpine` no
+ARM64, execute `sh scripts/alpine-browser.sh firefox` ou
+`sh scripts/alpine-browser.sh chromium` para abrir o Google. Esses testes usam
+perfis temporários, renderização por software, `--net all`, isolamento reduzido
+dos navegadores e limite de uma hora. Evite sessões com dados sensíveis.
+
 Com XQuartz e `--x11 --gpu`, o mpv pode usar a ponte Vulkan experimental
 com `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. A biblioteca MoltenVK
 do host precisa ser compatível com a arquitetura do launcher, inclusive

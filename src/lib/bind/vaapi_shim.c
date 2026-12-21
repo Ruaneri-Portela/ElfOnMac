@@ -1,10 +1,14 @@
 /* libva driver for the native ElfOnMac VideoToolbox bridge. */
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <va/va_backend.h>
 #include <va/va_backend_vpp.h>
+#include <va/va_drmcommon.h>
 #include <va/va_enc_h264.h>
 #include <va/va_enc_hevc.h>
 #include <va/va_enc_vp9.h>
@@ -12,6 +16,7 @@
 #include <va/va_enc_jpeg.h>
 
 #include "common.h"
+#include "guest_drm.h"
 #include "vaapi_av1.h"
 #include "vaapi_h264.h"
 #include "vaapi_hevc.h"
@@ -20,6 +25,7 @@
 #include "video_bridge.h"
 
 static int shim_debug(void) { return getenv("EOM_VAAPI_SHIM_DEBUG") != NULL; }
+static int g_prime_live;
 #define SHIM_DBG(...)                                                                              \
   do {                                                                                             \
     if (shim_debug())                                                                              \
@@ -53,6 +59,8 @@ struct object {
       unsigned width, height;
       uint8_t *pixels;
       unsigned native_registered, derived_buffers;
+      int export_fd; /* DRM PRIME descriptor, -1 when not exported */
+      uint64_t export_token;
     };
     struct {
       VABufferType type;
@@ -62,6 +70,10 @@ struct object {
       VAContextID context;
       void *bytes;
       VACodedBufferSegment segment;
+      /* vaAcquireBufferHandle state: the descriptor fd handed to the guest and
+       * the buffer id that owns it (the tracked handle). */
+      int prime_fd;
+      uint64_t prime_handle;
     } buffer;
     VAImage image;
     struct {
@@ -118,6 +130,10 @@ static struct object *allocate(VADriverContextP ctx, enum object_kind kind) {
     struct object *obj = &driver->objects[id % MAX_OBJECTS];
     if (!obj->kind) {
       *obj = (struct object){.kind = kind, .id = id};
+      if (kind == SURFACE)
+        obj->export_fd = -1;
+      else if (kind == BUFFER)
+        obj->buffer.prime_fd = -1;
       result = obj;
       break;
     }
@@ -157,6 +173,16 @@ static int surface_unregister(struct object *surface) {
 
 static void release(VADriverContextP ctx, struct object *obj) {
   if (obj->kind == SURFACE) {
+    if (obj->export_fd >= 0) {
+      SHIM_DBG("prime close fd=%d live=%d\n", obj->export_fd, --g_prime_live);
+      close(obj->export_fd);
+      obj->export_fd = -1;
+    }
+    if (obj->export_token) {
+      eom_video_request release_token = {.operation = EOM_VIDEO_RELEASE_TOKEN,
+                                         .handle = obj->export_token};
+      vaapi_video_request(&release_token);
+    }
     surface_unregister(obj);
     free(obj->pixels);
   }
@@ -167,6 +193,14 @@ static void release(VADriverContextP ctx, struct object *obj) {
   }
   if (obj->kind == BUFFER && obj->buffer.owns_bytes)
     free(obj->buffer.bytes);
+  if (obj->kind == BUFFER && obj->buffer.prime_fd >= 0) {
+    /* Destroyed while a handle was still acquired: close it exactly once. */
+    SHIM_DBG("buffer prime close fd=%d handle=%llu live=%d\n", obj->buffer.prime_fd,
+             (unsigned long long)obj->buffer.prime_handle, --g_prime_live);
+    close(obj->buffer.prime_fd);
+    obj->buffer.prime_fd = -1;
+    obj->buffer.prime_handle = 0;
+  }
   if (obj->kind == CONTEXT && obj->context.session) {
     eom_video_request close = {.operation = EOM_VIDEO_CLOSE, .handle = obj->context.session};
     vaapi_video_request(&close);
@@ -1093,6 +1127,299 @@ static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage 
   return VA_STATUS_SUCCESS;
 }
 
+/* Virtual DRM PRIME descriptor: a regular file carrying the shared header and,
+ * for CPU-backed surfaces, the NV12 payload. The caller owns the returned fd
+ * (dup/close are ordinary host semantics). */
+static int create_prime_fd(const struct eom_drm_descriptor *desc, const void *payload,
+                           size_t payload_size) {
+  char name[128];
+  for (unsigned attempt = 0; attempt < 32; attempt++) {
+    snprintf(name, sizeof(name), "/tmp/.eom-drm-%d-%u", (int)getpid(), attempt);
+    int fd = open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+      if (errno == EEXIST)
+        continue;
+      return -1;
+    }
+    unlink(name);
+    SHIM_DBG("prime fd=%d live=%d\n", fd, ++g_prime_live);
+    if (pwrite(fd, desc, sizeof(*desc), 0) == (ssize_t)sizeof(*desc) &&
+        (!payload_size ||
+         pwrite(fd, payload, payload_size, sizeof(*desc)) == (ssize_t)payload_size))
+      return fd;
+    close(fd);
+    return -1;
+  }
+  return -1;
+}
+
+/* Exports a surface as an ElfOnMac DRM PRIME descriptor. This is the
+ * in-process interop contract (EGL/DMA-BUF import understands it); it is not
+ * a claim of Linux DMA-BUF compatibility outside ElfOnMac. Native frames carry
+ * an opaque host token; CPU-only surfaces carry the NV12 payload. */
+static VAStatus export_surface(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type,
+                               uint32_t flags, void *descriptor) {
+  if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 &&
+      mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_3)
+    return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+  struct object *surface = find(ctx, id, SURFACE);
+  if (!surface)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (!descriptor)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  /* Writes through the descriptor are not imported back into the VA surface
+   * yet. Callers that do not ask for WRITE_ONLY (VLC passes flags = 0) only
+   * need read access. */
+  if (flags & VA_EXPORT_SURFACE_WRITE_ONLY)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  surface_register(surface);
+  uint64_t token = surface->export_token;
+  eom_video_request req = {
+      .operation = EOM_VIDEO_EXPORT_SURFACE,
+      .handle = token,
+      .input = (uintptr_t)surface->pixels,
+      .input_size = (uint64_t)surface->width * surface->height * 3 / 2,
+      .width = surface->width,
+      .height = surface->height,
+      .output = (uintptr_t)&token,
+      .output_size = sizeof(token)};
+  int native = vaapi_video_request(&req) == 0 && token;
+  if (native) {
+    surface->export_token = token;
+  } else if (surface->native_registered &&
+             surface_request(surface, EOM_VIDEO_DOWNLOAD_SURFACE) != 0) {
+    return VA_STATUS_ERROR_OPERATION_FAILED;
+  }
+  struct eom_drm_descriptor d = {
+      .magic = EOM_DRM_MAGIC,
+      .abi = EOM_DRM_ABI,
+      .kind = EOM_DRM_KIND_SURFACE,
+      .pid = (uint32_t)getpid(),
+      .surface = id,
+      .fourcc = EOM_DRM_FORMAT_NV12,
+      .width = surface->width,
+      .height = surface->height,
+      .num_objects = 1,
+      .num_planes = 2,
+      .flags = native ? 0 : EOM_DRM_FLAG_CPU_PIXELS,
+      .objects = {native ? token : 0},
+      .planes = {{.object = 0,
+                  .offset = 0,
+                  .pitch = surface->width,
+                  .size = (uint64_t)surface->width * surface->height},
+                 {.object = 0,
+                  .offset = surface->width * surface->height,
+                  .pitch = surface->width,
+                  .size = (uint64_t)surface->width * surface->height / 2}},
+  };
+  size_t payload = native ? 0 : (size_t)surface->width * surface->height * 3 / 2;
+  if (surface->export_fd < 0) {
+    surface->export_fd = create_prime_fd(&d, surface->pixels, payload);
+    if (surface->export_fd < 0) {
+      if (surface->export_token) {
+        eom_video_request release_token = {.operation = EOM_VIDEO_RELEASE_TOKEN,
+                                           .handle = surface->export_token};
+        vaapi_video_request(&release_token);
+        surface->export_token = 0;
+      }
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+  } else {
+    if (ftruncate(surface->export_fd, (off_t)(sizeof(d) + payload)) ||
+        pwrite(surface->export_fd, &d, sizeof(d), 0) != (ssize_t)sizeof(d) ||
+        (payload && pwrite(surface->export_fd, surface->pixels, payload, sizeof(d)) !=
+                        (ssize_t)payload))
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+  }
+  int fd = dup(surface->export_fd);
+  if (fd < 0)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  VADRMPRIMESurfaceDescriptor *out = descriptor;
+  memset(out, 0, sizeof(*out));
+  out->fourcc = VA_FOURCC_NV12;
+  out->width = surface->width;
+  out->height = surface->height;
+  out->num_objects = 1;
+  out->objects[0].fd = fd;
+  out->objects[0].size = surface->width * surface->height * 3 / 2;
+  out->objects[0].drm_format_modifier = 0;
+  if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) {
+    out->num_layers = 2;
+    out->layers[0].drm_format = EOM_DRM_FORMAT_R8;
+    out->layers[0].num_planes = 1;
+    out->layers[0].object_index[0] = 0;
+    out->layers[0].offset[0] = 0;
+    out->layers[0].pitch[0] = surface->width;
+    out->layers[1].drm_format = EOM_DRM_FORMAT_GR88;
+    out->layers[1].num_planes = 1;
+    out->layers[1].object_index[0] = 0;
+    out->layers[1].offset[0] = surface->width * surface->height;
+    out->layers[1].pitch[0] = surface->width;
+  } else {
+    out->num_layers = 1;
+    out->layers[0].drm_format = EOM_DRM_FORMAT_NV12;
+    out->layers[0].num_planes = 2;
+    out->layers[0].object_index[0] = 0;
+    out->layers[0].object_index[1] = 0;
+    out->layers[0].offset[0] = 0;
+    out->layers[0].offset[1] = surface->width * surface->height;
+    out->layers[0].pitch[0] = surface->width;
+    out->layers[0].pitch[1] = surface->width;
+  }
+  return VA_STATUS_SUCCESS;
+}
+
+/* Finds the VAImage whose backing buffer is id (vaCreateImage/vaDeriveImage). */
+static struct object *find_image_buffer(VADriverContextP ctx, VABufferID id) {
+  struct driver *driver = ctx->pDriverData;
+  struct object *result = NULL;
+  pthread_mutex_lock(&driver->lock);
+  for (unsigned i = 0; i < MAX_OBJECTS; i++) {
+    struct object *obj = &driver->objects[i];
+    if (obj->kind == IMAGE && obj->image.buf == id) {
+      result = obj;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&driver->lock);
+  return result;
+}
+
+/* Exports the surface's native VideoToolbox frame as an opaque token when it
+ * still has one; the token stays on the surface until it is destroyed, like
+ * export_surface(). Returns 1 for a native token, 0 for CPU pixels and -1 when
+ * the pixels could not be materialized. */
+static int surface_native_token(struct object *surface, uint64_t *token) {
+  if (!surface->native_registered)
+    return 0;
+  uint64_t value = surface->export_token;
+  eom_video_request req = {
+      .operation = EOM_VIDEO_EXPORT_SURFACE,
+      .handle = value,
+      .input = (uintptr_t)surface->pixels,
+      .input_size = (uint64_t)surface->width * surface->height * 3 / 2,
+      .width = surface->width,
+      .height = surface->height,
+      .output = (uintptr_t)&value,
+      .output_size = sizeof(value)};
+  if (vaapi_video_request(&req) == 0 && value) {
+    surface->export_token = value;
+    *token = value;
+    return 1;
+  }
+  return surface_request(surface, EOM_VIDEO_DOWNLOAD_SURFACE) ? -1 : 0;
+}
+
+/* Descriptor for an image backing store. A derived image follows its parent
+ * surface; a standalone VAImage owns its NV12 bytes. */
+static VAStatus image_prime_descriptor(VADriverContextP ctx, struct object *buffer,
+                                       struct eom_drm_descriptor *d,
+                                       const uint8_t **payload, size_t *payload_size) {
+  struct object *surface = NULL;
+  const struct object *image = find_image_buffer(ctx, buffer->id);
+  unsigned width, height;
+  const uint8_t *pixels;
+  if (buffer->buffer.derived_surface) {
+    surface = find(ctx, buffer->buffer.derived_surface, SURFACE);
+    if (!surface)
+      return VA_STATUS_ERROR_INVALID_SURFACE;
+    width = surface->width;
+    height = surface->height;
+    pixels = surface->pixels;
+  } else if (image) {
+    width = image->image.width;
+    height = image->image.height;
+    pixels = buffer->buffer.bytes;
+  } else {
+    return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+  }
+  size_t size = frame_size(width, height);
+  if (!size || !pixels)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  uint64_t token = 0;
+  int native = 0;
+  if (surface) {
+    int result = surface_native_token(surface, &token);
+    if (result < 0)
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+    native = result;
+  }
+  *d = (struct eom_drm_descriptor){
+      .magic = EOM_DRM_MAGIC,
+      .abi = EOM_DRM_ABI,
+      .kind = EOM_DRM_KIND_SURFACE,
+      .pid = (uint32_t)getpid(),
+      .surface = surface ? surface->id : 0,
+      .fourcc = EOM_DRM_FORMAT_NV12,
+      .width = width,
+      .height = height,
+      .num_objects = 1,
+      .num_planes = 2,
+      .flags = native ? 0 : EOM_DRM_FLAG_CPU_PIXELS,
+      .objects = {native ? token : 0},
+      .planes = {{.object = 0,
+                  .offset = 0,
+                  .pitch = width,
+                  .size = (uint64_t)width * height},
+                 {.object = 0,
+                  .offset = width * height,
+                  .pitch = width,
+                  .size = (uint64_t)width * height / 2}},
+  };
+  *payload = pixels;
+  *payload_size = native ? 0 : size;
+  return VA_STATUS_SUCCESS;
+}
+
+/* vaAcquireBufferHandle(): DRM PRIME descriptor for a VAImage backing buffer.
+ * VABufferInfo.handle carries the descriptor fd because that is what libva
+ * consumers (VLC's EGL dmabuf import, FFmpeg) use as the DMA-BUF fd; the
+ * per-buffer bookkeeping tracks it so release closes it exactly once. */
+static VAStatus acquire_buffer(VADriverContextP ctx, VABufferID id, VABufferInfo *info) {
+  if (!info)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  /* mem_type is an input hint; only the classic DRM PRIME handle is exported. */
+  if (info->mem_type && info->mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME)
+    return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+  struct object *buffer = find(ctx, id, BUFFER);
+  if (!buffer)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  if (buffer->buffer.type != VAImageBufferType)
+    return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+  if (buffer->buffer.prime_fd >= 0)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  struct eom_drm_descriptor d = {0};
+  const uint8_t *payload = NULL;
+  size_t payload_size = 0;
+  VAStatus status = image_prime_descriptor(ctx, buffer, &d, &payload, &payload_size);
+  if (status)
+    return status;
+  int fd = create_prime_fd(&d, payload, payload_size);
+  if (fd < 0)
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  buffer->buffer.prime_fd = fd;
+  buffer->buffer.prime_handle = id;
+  info->handle = (uintptr_t)fd;
+  info->type = buffer->buffer.type;
+  info->mem_type = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+  info->mem_size = buffer->buffer.size;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus release_buffer_handle(VADriverContextP ctx, VABufferID id) {
+  struct object *buffer = find(ctx, id, BUFFER);
+  if (!buffer)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  if (buffer->buffer.prime_fd < 0)
+    return VA_STATUS_ERROR_INVALID_BUFFER;
+  SHIM_DBG("buffer prime close fd=%d handle=%llu live=%d\n", buffer->buffer.prime_fd,
+           (unsigned long long)buffer->buffer.prime_handle, --g_prime_live);
+  close(buffer->buffer.prime_fd);
+  buffer->buffer.prime_fd = -1;
+  buffer->buffer.prime_handle = 0;
+  return VA_STATUS_SUCCESS;
+}
+
 /* libva 1.x requires entries even for unsupported image and display APIs. */
 #define UNSUPPORTED(name, ...)                                                                     \
   static VAStatus name(__VA_ARGS__) { return VA_STATUS_ERROR_UNIMPLEMENTED; }
@@ -1175,6 +1502,29 @@ static VAStatus query_proc_pipeline_caps(VADriverContextP ctx, VAContextID id, V
   return VA_STATUS_SUCCESS;
 }
 
+/* libva asks the display context for driver names. libva-x11 does not set
+ * these callbacks, so install them from the driver side as well. */
+static VAStatus driver_names(VADisplayContextP display, char **drivers,
+                             unsigned *count) {
+  (void)display;
+  if (!drivers || !count || !*count)
+    return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+  drivers[0] = strdup("elfonmac");
+  if (!drivers[0])
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  *count = 1;
+  return VA_STATUS_SUCCESS;
+}
+
+static VAStatus driver_name_by_index(VADisplayContextP display, char **name,
+                                     int index) {
+  (void)display;
+  if (!name || index)
+    return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+  *name = strdup("elfonmac");
+  return *name ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_ALLOCATION_FAILED;
+}
+
 VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
   struct driver *driver = calloc(1, sizeof(*driver));
   if (!driver)
@@ -1205,6 +1555,13 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
   ctx->max_image_formats = 1;
   ctx->max_subpic_formats = 1;
   ctx->str_vendor = "ElfOnMac VideoToolbox";
+  if (ctx->pDisplayContext) {
+    VADisplayContextP display = ctx->pDisplayContext;
+    if (!display->vaGetDriverNames)
+      display->vaGetDriverNames = driver_names;
+    if (!display->vaGetDriverNameByIndex)
+      display->vaGetDriverNameByIndex = driver_name_by_index;
+  }
   *ctx->vtable_vpp = (struct VADriverVTableVPP){
       .vaQueryVideoProcFilters = query_proc_filters,
       .vaQueryVideoProcFilterCaps = query_proc_filter_caps,
@@ -1243,6 +1600,9 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
       .vaSetImagePalette = set_palette,
       .vaGetImage = get_image,
       .vaPutImage = put_image,
+      .vaExportSurfaceHandle = export_surface,
+      .vaAcquireBufferHandle = acquire_buffer,
+      .vaReleaseBufferHandle = release_buffer_handle,
       .vaQuerySubpictureFormats = subpicture_formats,
       .vaCreateSubpicture = create_subpicture,
       .vaDestroySubpicture = destroy_subpicture,

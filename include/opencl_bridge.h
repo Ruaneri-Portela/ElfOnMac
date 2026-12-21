@@ -30,7 +30,12 @@ enum eom_opencl_operation {
   EOM_CL_CREATE_CONTEXT_FROM_TYPE,
   EOM_CL_GET_CONTEXT_INFO,
   EOM_CL_GET_KERNEL_WORK_GROUP_INFO,
-  EOM_CL_GET_EXTENSION_FUNCTION_ADDRESS
+  EOM_CL_GET_EXTENSION_FUNCTION_ADDRESS,
+  /* Appended to keep the existing operation numbers stable. clinfo detects
+   * the library version by these symbols (clCreateSubBuffer = 1.1,
+   * clCreateImage = 1.2). */
+  EOM_CL_CREATE_SUB_BUFFER,
+  EOM_CL_CREATE_IMAGE
 };
 
 typedef struct {

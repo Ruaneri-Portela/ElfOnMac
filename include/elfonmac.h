@@ -349,6 +349,11 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz);
 long hook_chdir(const char *path);
 long hook_chroot(const char *path);
 extern const char *g_chroot_dir;
+/* --no-root: o convidado ve a identidade do usuario que iniciou o launcher
+ * em vez de uid/gid 0 dentro do chroot. */
+extern int g_guest_forward_user;
+uint32_t eom_guest_uid(void);
+uint32_t eom_guest_gid(void);
 extern int g_prefer_low_mmap;
 /* Faixa de vaddrs da imagem principal em runtime (para recuperacao de
  * ponteiros absolutos nao rebaseados de ET_EXEC). */
@@ -472,7 +477,8 @@ long hook_pidfd_open(int pid, unsigned flags);
 long hook_pidfd_send_signal(int pidfd, int sig, void *info, unsigned flags);
 long hook_pidfd_getfd(int pidfd, int targetfd, unsigned flags);
 int eom_pidfd_make(int pid);
-long hook_clone3(void *uargs, size_t size, unsigned long resume_pc,
+long hook_clone3(void *uargs, size_t size, unsigned long unused_x2, unsigned long unused_x3,
+                 unsigned long unused_x4, unsigned long unused_x5, unsigned long resume_pc,
                  void *frame);
 long hook_sync_file_range(int fd, long long off, long long nbytes,
                           unsigned flags);

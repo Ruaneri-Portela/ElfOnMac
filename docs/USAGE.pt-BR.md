@@ -28,7 +28,7 @@ O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxilia
 ## Interface de execução
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi] [--sensors]
+ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi] [--sensors]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -37,6 +37,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--v
 | Opção | Comportamento |
 | --- | --- |
 | `--root DIR`, `--chroot DIR` | Traduz caminhos relativos à raiz do convidado |
+| `--no-root` | Encaminha uid/gid/grupos do usuário que iniciou o launcher em vez de apresentar o `--root` como uid/gid 0 |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Mapeamento repetível de diretórios para caminho absoluto do convidado |
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
 | `--x11` | Verifica o display X11 indicado por `DISPLAY` (XQuartz) e expõe no `--root` o socket e o `XAUTHORITY`; aborta antes do convidado se o display não abrir |
@@ -118,10 +119,11 @@ Com `--root DIR` o convidado fica restrito a `DIR` mais os binds declarados:
 - **Caminhos**: caminhos absolutos do convidado resolvem sob `DIR`; binds vencem pelo maior prefixo; `/Users/<user>` é traduzido para `/home/<user>` (e `HOME` é reescrito).
 - **/dev**: diretório sintético sob o tmp root da sessão (`EOM_TMP_DIR`, estável entre execs) com os devices do host em nomes Linux: `null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`, `pts/N` (mapeado para `ttysNNN`), `stdin`/`stdout`/`stderr` e aliases `sd[a-z][N]` para `/dev/disk*`. O conteúdo de `/dev` do rootfs não aparece.
 - **/tmp**: o `DIR/tmp` do rootfs por padrão; `--tmp DIR2` força `DIR2` (também fora do chroot).
-- **Mounts**: `/proc/mounts`, `/proc/self/mounts` e `/proc/<pid>/mountinfo` listam apenas `/dev/root /` e os binds, nunca a tabela de mounts do host.
+- **Mounts**: `/proc/mounts`, `/proc/self/mounts` e `/proc/<pid>/mountinfo` listam apenas `/dev/eom /` e os binds, nunca a tabela de mounts do host. As origens dos binds aparecem sob `/dev/eom/<nome>`, e caminhos do host em `/proc/<pid>/maps` são reescritos para a visão do convidado (`/dev/eom/<nome>` quando fora da raiz).
 - **Processos**: `/proc` lista processos de sessões convidadas que usam o mesmo diretório raiz (mais o pid 1 virtual), inclusive entre instâncias separadas do launcher; sessões com raízes diferentes ficam ocultas. `/proc/<pid>` de processos do host sem relação não é materializado. Isso emula visibilidade, não é uma barreira de segurança.
 - **Blocks**: `/proc/partitions` e `/sys/block` derivam do `/dev` mapeado (`sd*`), não dos discos do host.
-- **Credenciais**: os arquivos de status do `/proc` reportam uid/gid 0 (root); `id`, `setuid` e afins usam a camada de credenciais virtuais.
+- **Credenciais**: os arquivos de status do `/proc` reportam uid/gid 0 (root); `id`, `setuid` e afins usam a camada de credenciais virtuais. Com `--no-root` o convidado vê o usuário que iniciou o launcher (uid/gid/grupos e entradas de passwd/group), mantendo a mesma raiz.
+- **Ambiente**: o ambiente do macOS não atravessa para o convidado. Só variáveis neutras de SO (`TERM`, `LANG`/`LC_*`, `TZ`, variáveis de proxy) sobrevivem; `HOME`, `USER`, `LOGNAME`, `PATH`, `PWD`, `TMPDIR`, `DISPLAY`, `LD_LIBRARY_PATH` e as variáveis dos serviços encaminhados são reconstruídas pela visão do convidado, e listas de caminhos são filtradas para entradas que existem dentro da raiz.
 - **Rede**: governada por `--net` (padrão: nenhuma dentro de `--root`).
 
 Essa emulação é uma camada de conveniência, não uma barreira de segurança: binds e permissões do usuário do host continuam valendo.

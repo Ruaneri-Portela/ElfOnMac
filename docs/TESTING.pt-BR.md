@@ -82,6 +82,7 @@ cross-compilação) para as duas arquiteturas de convidado.
 ```sh
 python3 tests/virtual_fs_guest_smoke.py build/ElfOnMac assets/busybox.elf
 python3 tests/bind_no_root_smoke.py build/ElfOnMac assets/busybox.elf
+python3 tests/no_root_identity_smoke.py build/ElfOnMac assets/busybox.elf
 python3 tests/lzo_guest_roundtrip.py build/ElfOnMac assets/busybox.elf
 python3 tests/ssl_client_loopback.py build/ElfOnMac assets/busybox.elf
 python3 tests/bb_functional.py [APPLET...]

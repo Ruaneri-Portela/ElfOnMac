@@ -636,6 +636,9 @@ long nl_sendto(int fd, const void *buf, size_t len) {
       return r;
     g_nl_pending[fd] += (size_t)r;
     size_t step = NLMSG_ALIGN4(h->nlmsg_len);
+    /* The last request may omit alignment padding (glibc RTM_GETADDR). */
+    if (step >= left)
+      break;
     p += step;
     left -= step;
   }

@@ -99,7 +99,18 @@ static int g_shm_completion = -1;
 static uint64_t g_tick;
 #ifdef EOM_HAVE_XCB_SHM
 static xcb_connection_t *g_xcb;
+/* Tracked separately: the XCB transport has its own connection and event
+ * queue, so its completion state must not feed the Xlib reuse decision. */
+static int g_xcb_shm_completion = -1;
 #endif
+
+static int completion_state(void) {
+#ifdef EOM_HAVE_XCB_SHM
+  if (g_xcb_shm_completion == 1)
+    return 1;
+#endif
+  return g_shm_completion;
+}
 
 static struct {
   unsigned long frames, shm_frames, fd_frames, put_frames, in_flight_waits, errors;
@@ -125,7 +136,7 @@ void eom_x11_present_metrics(void) {
           "convert_ms=%.2f enqueue_ms=%.2f pixel_mb=%.1f completion=%d\n",
           g_stats.frames, g_stats.fd_frames, g_stats.shm_frames, g_stats.put_frames,
           g_stats.in_flight_waits, g_stats.errors, conv_ms, enq_ms,
-          (double)g_stats.pixel_bytes / (1024.0 * 1024.0), g_shm_completion);
+          (double)g_stats.pixel_bytes / (1024.0 * 1024.0), completion_state());
   g_stats.last_report = g_stats.frames;
 }
 
@@ -528,6 +539,10 @@ static void xcb_drain_locked(present_xcb *t) {
   while ((ev = xcb_poll_for_event(g_xcb))) {
     if ((ev->response_type & 0x7f) == t->completion_event) {
       xcb_shm_completion_event_t *se = (xcb_shm_completion_event_t *)ev;
+      if (g_xcb_shm_completion != 1) {
+        g_xcb_shm_completion = 1;
+        eom_gpu_caps_note_shm(1, 1);
+      }
       for (int i = 0; i < t->slots; i++) {
         present_xcb_slot *s = &t->slot[i];
         if (s->state == PRESENT_SLOT_IN_FLIGHT && s->seg == se->shmseg) {
@@ -559,7 +574,12 @@ static present_xcb_slot *xcb_slot_acquire_locked(present_xcb *t) {
 
 static int window_setup_locked(Display *dpy, Window win, present_window *w) {
   XWindowAttributes attr;
-  if (!XGetWindowAttributes(dpy, win, &attr) || attr.width <= 0 || attr.height <= 0)
+  XErrorHandler old = XSetErrorHandler(present_error_handler);
+  g_xerror = 0;
+  Status ok = XGetWindowAttributes(dpy, win, &attr);
+  XSync(dpy, False);
+  XSetErrorHandler(old);
+  if (!ok || g_xerror || attr.width <= 0 || attr.height <= 0)
     return 0;
   w->dpy = dpy;
   w->win = win;
@@ -571,8 +591,12 @@ static int window_setup_locked(Display *dpy, Window win, present_window *w) {
     window_destroy(w);
     return 0;
   }
+  old = XSetErrorHandler(present_error_handler);
+  g_xerror = 0;
   w->gc = XCreateGC(dpy, win, 0, NULL);
-  if (!w->gc) {
+  XSync(dpy, False);
+  XSetErrorHandler(old);
+  if (!w->gc || g_xerror) {
     window_destroy(w);
     return 0;
   }
@@ -586,7 +610,7 @@ static int window_setup_locked(Display *dpy, Window win, present_window *w) {
   w->xcb_ok = xcb_setup_locked(dpy, w, &attr, slots);
   if (w->xcb_ok) {
     w->slots = w->xcb.slots;
-    eom_gpu_caps_note_shm(1, 1);
+    eom_gpu_caps_note_shm(1, completion_state() == 1);
   }
 #endif
   if (
@@ -801,7 +825,11 @@ int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *rgba,
   if (!w)
     goto out;
   w->last_used = ++g_tick;
-  if ((uint32_t)w->width != width || (uint32_t)w->height != height) {
+  /* Only a frame larger than the transport buffer forces a new window setup.
+   * A smaller frame is clipped below: recreating on every size mismatch made
+   * a viewport smaller than its window re-attach the SHM segments each frame,
+   * so no ShmCompletion ever matched and the ring-full sync could block. */
+  if (width > (uint32_t)w->width || height > (uint32_t)w->height) {
     window_destroy(w);
     if (!window_setup_locked(dpy, win, w))
       goto out;

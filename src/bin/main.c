@@ -163,6 +163,7 @@ int main(int argc, const char **argv)
             if (!strcmp(a, "--root") || !strcmp(a, "--chroot")) root = filt[++i];
             else if (!strncmp(a, "--root=", 7)) root = a + 7;
             else if (!strncmp(a, "--chroot=", 9)) root = a + 9;
+            else if (!strcmp(a, "--no-root")) g_guest_forward_user = 1;
             else if (!strcmp(a, "--net")) {
                 if (i + 1 >= end) { fprintf(stderr, "hvf: missing --net value\n"); free(filt); return 2; }
                 if (lfs_net_config(filt[++i])) { free(filt); return 2; }

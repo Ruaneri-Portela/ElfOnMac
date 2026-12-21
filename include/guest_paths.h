@@ -36,9 +36,14 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
                  const char *path, int follow_final, char *out, size_t cap);
 int eom_path_reverse(const char *root, const char *proc, const char *host,
                      char *out, size_t cap);
+/* Visao do convidado de um caminho do host. Dentro do chroot a raiz, binds,
+ * /dev e /tmp sao rebaseados; o que ficou de fora vira /dev/eom/<nome>. */
+int eom_path_guest_view(const char *root, const char *host, char *out, size_t cap);
 /* Arvore sintetica de /dev para o chroot (devices do host com nomes Linux). */
 int eom_dev_init(const char *root);
 const char *eom_dev_root(void);
+/* Executavel do launcher exposto ao convidado como /dev/eom. */
+void eom_launcher_exec_set(const char *path);
 /* Blocos visiveis no /dev sintetico (--block): nomes Linux (sda, sdb1)
  * ou "all"/"none". Padrao dentro do chroot: nenhum. */
 int eom_block_add(const char *spec);

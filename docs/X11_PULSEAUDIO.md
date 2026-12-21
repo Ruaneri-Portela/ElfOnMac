@@ -210,7 +210,7 @@ listing comes from that table and every open/stat/connect on a listed
 name resolves straight to the real host file. There is no symlink, hard
 link or bind mount, so:
 
-- the guest's `df` and `/proc/mounts` show nothing beyond `/dev/root`;
+- the guest's `df` and `/proc/mounts` show nothing beyond `/dev/eom`;
 - `ls -la /dev/x11` and `/dev/pulseaudio` show ordinary files (no arrows
   to host paths);
 - `cd /dev/x11 && ls` works too.

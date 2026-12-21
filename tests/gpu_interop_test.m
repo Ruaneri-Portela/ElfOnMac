@@ -20,9 +20,14 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <IOSurface/IOSurface.h>
+#include <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include "gpu_interop.h"
 
 #define W 64
 #define H 64
@@ -70,6 +75,140 @@ static int check(const char *what, uint32_t got, uint32_t want, uint32_t mask) {
   int ok = (got & mask) == (want & mask);
   printf("[GPU-INTEROP] %s got=%#x want=%#x %s\n", what, got, want, ok ? "PASS" : "FAIL");
   return ok;
+}
+
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+#ifndef GL_RG8
+#define GL_RG8 0x822B
+#endif
+#ifndef GL_RG
+#define GL_RG 0x8227
+#endif
+
+/* IOSurface-backed NV12 frame, as VideoToolbox produces it. */
+static CVPixelBufferRef make_nv12(void) {
+  CFDictionaryRef empty = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+  CFMutableDictionaryRef attrs =
+      CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                &kCFTypeDictionaryValueCallBacks);
+  CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, empty);
+  CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+  CVPixelBufferRef pb = NULL;
+  CVReturn cv = CVPixelBufferCreate(NULL, W, H, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                   attrs, &pb);
+  CFRelease(attrs);
+  CFRelease(empty);
+  if (cv || !pb)
+    return NULL;
+  CVPixelBufferLockBaseAddress(pb, 0);
+  uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+  uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+  size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+  size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+  for (int r = 0; r < H; r++)
+    for (int c = 0; c < W; c++)
+      y[r * ys + c] = (uint8_t)(r * 3 + c * 5);
+  for (int r = 0; r < H / 2; r++)
+    for (int c = 0; c < W / 2; c++) {
+      uv[r * uvs + c * 2] = (uint8_t)(r * 7 + c * 11);
+      uv[r * uvs + c * 2 + 1] = (uint8_t)(r * 13 + c * 17);
+    }
+  CVPixelBufferUnlockBaseAddress(pb, 0);
+  return pb;
+}
+
+static int check_plane_upload(CVPixelBufferRef pb, unsigned plane, unsigned pw, unsigned ph) {
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  void *surface = eom_gpu_nv12_plane_surface(plane, pw, ph);
+  int rc = eom_gpu_nv12_plane_upload(pb, plane, surface, pw, ph, GL_TEXTURE_2D, tex);
+  unsigned channels = plane ? 2 : 1;
+  unsigned char *readback = calloc((size_t)pw * ph, channels);
+  int bad = -1, max_diff = -1;
+  if (rc == 0 && readback) {
+    glGetTexImage(GL_TEXTURE_2D, 0, plane ? GL_RG : GL_RED, GL_UNSIGNED_BYTE, readback);
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(pb, plane);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
+    bad = 0;
+    max_diff = 0;
+    for (unsigned r = 0; r < ph; r++)
+      for (unsigned c = 0; c < pw; c++)
+        for (unsigned k = 0; k < channels; k++) {
+          int got = readback[((size_t)r * pw + c) * channels + k];
+          int want = base[(size_t)r * stride + (size_t)c * channels + k];
+          int diff = got > want ? got - want : want - got;
+          if (diff)
+            bad++;
+          if (diff > max_diff)
+            max_diff = diff;
+        }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+  }
+  free(readback);
+  glDeleteTextures(1, &tex);
+  int ok = rc == 0 && bad == 0;
+  printf("[GPU-INTEROP] upload plane=%u %ux%u rc=%d bad=%d max_diff=%d %s\n", plane, pw, ph, rc,
+         bad, max_diff, ok ? "PASS" : "FAIL");
+  return ok;
+}
+
+struct no_context_job {
+  CVPixelBufferRef pb;
+  void *surface;
+  int result;
+};
+
+static void *no_context_thread(void *arg) {
+  struct no_context_job *job = arg;
+  /* No CGL context is current on this thread: the upload must decline
+   * instead of touching GL. */
+  job->result = eom_gpu_nv12_plane_upload(job->pb, 0, job->surface, W, H, GL_TEXTURE_2D, 1);
+  return NULL;
+}
+
+static int test_nv12_upload(void) {
+  CVPixelBufferRef pb = make_nv12();
+  if (!pb) {
+    printf("[GPU-INTEROP] SKIP no NV12 CVPixelBuffer\n");
+    return 77;
+  }
+  int ok = 1;
+  ok &= check_plane_upload(pb, 0, W, H);
+  ok &= check_plane_upload(pb, 1, W / 2, H / 2);
+
+  /* Fallback: an invalid plane must fail and leave the destination intact. */
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  unsigned char sentinel[16 * 16 * 4];
+  memset(sentinel, 0xAB, sizeof(sentinel));
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, sentinel);
+  void *surface = eom_gpu_nv12_plane_surface(0, 16, 16);
+  int rc = eom_gpu_nv12_plane_upload(pb, 2, surface, 16, 16, GL_TEXTURE_2D, tex);
+  unsigned char after[16 * 16 * 4];
+  glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, after);
+  int intact = memcmp(sentinel, after, sizeof(sentinel)) == 0;
+  printf("[GPU-INTEROP] fallback invalid plane rc=%d destination_intact=%d %s\n", rc, intact,
+         rc != 0 && intact ? "PASS" : "FAIL");
+  ok &= rc != 0 && intact;
+  glDeleteTextures(1, &tex);
+
+  /* Fallback: no CGL context on the calling thread. */
+  struct no_context_job job = {pb, eom_gpu_nv12_plane_surface(0, W, H), 0};
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, no_context_thread, &job) == 0)
+    pthread_join(thread, NULL);
+  printf("[GPU-INTEROP] fallback no context rc=%d %s\n", job.result,
+         job.result != 0 ? "PASS" : "FAIL");
+  ok &= job.result != 0;
+
+  CVPixelBufferRelease(pb);
+  return ok ? 0 : 1;
 }
 
 int main(void) {
@@ -215,6 +354,10 @@ int main(void) {
   uint32_t *p = (uint32_t *)[rb contents];
   ok &= check("Metal reads GL-written IOSurface", p[(H / 2) * W + W / 2], 0xffff0000u,
               0xffffffffu);
+
+  int upload = test_nv12_upload();
+  if (upload != 77)
+    ok &= upload == 0;
 
   glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
   glDeleteFramebuffersEXT(1, &read_fbo);

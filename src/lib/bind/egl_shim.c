@@ -7,6 +7,10 @@
  * artificial basta para SDL/mpv/Irrlicht pedirem uma janela.
  */
 #include "common.h"
+#include "guest_drm.h"
+
+#include <stdlib.h>
+#include <unistd.h>
 
 typedef void *EGLDisplay;
 typedef void *EGLConfig;
@@ -17,6 +21,7 @@ typedef unsigned int EGLint;
 typedef unsigned int EGLenum;
 typedef int EGLNativeDisplayType;
 typedef unsigned long EGLNativeWindowType;
+typedef unsigned long EGLNativePixmapType;
 typedef void *EGLImageKHR;
 
 #define EGL_SUCCESS 0x3000
@@ -135,6 +140,9 @@ static EGLDisplay current_display;
 static EGLSurface current_draw, current_read;
 static EGLContext current_context;
 static EGLSurface window_surface;
+/* Pbuffer surfaces are not X11 windows: the host must not treat their
+ * sentinel handle as an XID. */
+static EGLSurface pbuffer_surface;
 static unsigned surface_width = 320, surface_height = 240;
 
 /* libGL may not be loaded yet: weak so libEGL can load alone. */
@@ -204,16 +212,21 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
   case EGL_VERSION: return "1.5 ElfOnMac";
   case EGL_EXTENSIONS:
     return "EGL_KHR_create_context EGL_KHR_surfaceless_context "
-           "EGL_EXT_platform_base EGL_EXT_platform_x11";
+           "EGL_EXT_platform_base EGL_EXT_platform_x11 "
+           "EGL_KHR_image_base EGL_EXT_image_dma_buf_import";
   case EGL_CLIENT_APIS: return "OpenGL_ES OpenGL";
   default: return "";
   }
 }
+static EGLenum bound_api = EGL_OPENGL_ES_API;
 EGLBoolean eglBindAPI(EGLenum api) {
   trace("eglBindAPI", (long)(api), (long)(0));
-  return api == EGL_OPENGL_ES_API || api == EGL_OPENGL_API;
+  if (api != EGL_OPENGL_ES_API && api != EGL_OPENGL_API)
+    return 0;
+  bound_api = api;
+  return 1;
 }
-EGLenum eglQueryAPI(void) { return EGL_OPENGL_ES_API; }
+EGLenum eglQueryAPI(void) { return bound_api; }
 EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrib, EGLConfig *configs,
                            EGLint size, EGLint *num) {
   trace("eglChooseConfig", (long)(dpy), (long)(num ? *num : -1));
@@ -267,8 +280,23 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativeWindow
   return window_surface;
 }
 EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig cfg, const EGLint *attrib) {
-  (void)attrib;
-  return dpy == (EGLDisplay)1 && cfg == (EGLConfig)1 ? (EGLSurface)1 : 0;
+  if (dpy != (EGLDisplay)1 || cfg != (EGLConfig)1)
+    return 0;
+  for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) {
+    if (a[0] == EGL_WIDTH && a[1] > 0)
+      surface_width = (unsigned)a[1];
+    else if (a[0] == EGL_HEIGHT && a[1] > 0)
+      surface_height = (unsigned)a[1];
+  }
+  pbuffer_surface = (EGLSurface)1;
+  return pbuffer_surface;
+}
+/* Pixmap surfaces are not backed by this shim (the GL bridge presents to an
+ * X11 window); the entry point exists so ES2 apps relocate and can fall back. */
+EGLSurface eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativePixmapType pixmap,
+                                 const EGLint *attrib) {
+  (void)dpy; (void)cfg; (void)pixmap; (void)attrib;
+  return 0;
 }
 EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig cfg, EGLContext share,
                             const EGLint *attrib) {
@@ -284,6 +312,8 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surf) {
   (void)dpy;
   if (surf == window_surface)
     window_surface = 0;
+  if (surf == pbuffer_surface)
+    pbuffer_surface = 0;
   return 1;
 }
 EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
@@ -294,8 +324,12 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
   current_draw = draw;
   current_read = read;
   current_context = ctx;
-  if (ctx && draw)
-    gl_call(EGL_MAKECURRENT, (u64)draw, 0, 0, 0, 0, 0);
+  if (ctx && draw) {
+    /* The host receives the drawable plus a flag saying whether it is an X11
+     * window (0) or an offscreen pbuffer sentinel (1). */
+    int offscreen = draw == pbuffer_surface && draw != window_surface;
+    gl_call(EGL_MAKECURRENT, (u64)draw, (u64)offscreen, 0, 0, 0, 0);
+  }
   return 1;
 }
 EGLContext eglGetCurrentContext(void) { return current_context; }
@@ -304,7 +338,10 @@ EGLSurface eglGetCurrentSurface(EGLint readdraw) {
 }
 EGLDisplay eglGetCurrentDisplay(void) { return current_display; }
 EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
-  (void)dpy; (void)surf;
+  (void)dpy;
+  /* A pbuffer has no window to present to; swap is a no-op. */
+  if (surf && surf == pbuffer_surface && surf != window_surface)
+    return 1;
   return gl_call(EGL_SWAP, 0, 0, 0, 0, 0, 0) != 0;
 }
 EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
@@ -351,7 +388,7 @@ EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image);
   X(eglGetPlatformDisplayEXT) X(eglInitialize) X(eglTerminate) \
   X(eglQueryString) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
   X(eglGetConfigs) X(eglGetConfigAttrib) X(eglCreateWindowSurface) \
-  X(eglCreatePbufferSurface) X(eglCreateContext) X(eglMakeCurrent) \
+  X(eglCreatePbufferSurface) X(eglCreatePixmapSurface) X(eglCreateContext) X(eglMakeCurrent) \
   X(eglQueryContext) X(eglQuerySurface) X(eglSwapBuffers) X(eglSwapInterval) \
   X(eglDestroySurface) X(eglDestroyContext) X(eglReleaseThread) \
   X(eglWaitGL) X(eglWaitClient) X(eglWaitNative) X(eglGetCurrentContext) \
@@ -388,10 +425,102 @@ EGLBoolean eglReleaseTexImage(EGLDisplay dpy, EGLSurface surf, EGLint buffer) {
 }
 EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
                               void *buffer, const EGLint *attrib) {
-  (void)dpy; (void)ctx; (void)target; (void)buffer; (void)attrib;
-  return 0;
+  (void)ctx;
+  trace("createImageKHR", (long)dpy, (long)target);
+  if (dpy != (EGLDisplay)1)
+    return 0;
+  if (target != 0x3270 /* EGL_LINUX_DMA_BUF_EXT */)
+    return 0;
+  EGLint width = 0, height = 0, fourcc = 0;
+  EGLint plane_fd[4] = {-1, -1, -1, -1};
+  EGLint plane_offset[4] = {0, 0, 0, 0};
+  EGLint plane_pitch[4] = {0, 0, 0, 0};
+  for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) {
+    if (a[0] == EGL_WIDTH) { width = a[1]; continue; }
+    if (a[0] == EGL_HEIGHT) { height = a[1]; continue; }
+    if (a[0] == 0x3271 /* EGL_LINUX_DRM_FOURCC_EXT */) { fourcc = a[1]; continue; }
+    for (int p = 0; p < 4; p++) {
+      EGLint base = p < 3 ? (0x3272 + p * 3) : 0x3440;
+      if (a[0] == base) plane_fd[p] = a[1];
+      else if (a[0] == base + 1) plane_offset[p] = a[1];
+      else if (a[0] == base + 2) plane_pitch[p] = a[1];
+    }
+  }
+  int plane = 0;
+  for (int p = 3; p >= 0; p--)
+    if ((int)plane_fd[p] >= 0 || plane_pitch[p]) { plane = p; break; }
+  int fd = (int)plane_fd[plane] >= 0 ? (int)plane_fd[plane] : (int)(long)buffer;
+  trace("dmabuf-plane", (long)plane, (long)fd);
+  if (fd < 0)
+    return 0;
+  struct eom_drm_descriptor d = {0};
+  long got = pread(fd, &d, sizeof(d), 0);
+  trace("dmabuf-hdr", got, ((long)d.magic << 32) | (long)d.abi);
+  trace("dmabuf-id", ((long)d.kind << 32) | (long)d.pid, (long)getpid());
+  trace("dmabuf-geom", ((long)d.num_objects << 32) | (long)d.num_planes, (long)plane);
+  if (got != (long)sizeof(d) || !eom_drm_descriptor_valid(&d) ||
+      d.kind != EOM_DRM_KIND_SURFACE || d.pid != (uint32_t)getpid())
+    return 0;
+  /* Consumers such as mpv always fill the PLANE0_* attribute slots, even for
+   * the chroma image. Match the requested offset/pitch against the exported
+   * plane layout to recover the real plane index. */
+  if (plane == 0) {
+    for (unsigned p = 1; p < d.num_planes; p++)
+      if ((EGLint)d.planes[p].offset == plane_offset[0] &&
+          (!plane_pitch[0] || (EGLint)d.planes[p].pitch == plane_pitch[0])) {
+        plane = (int)p;
+        break;
+      }
+  }
+  if (plane >= (int)d.num_planes)
+    return 0;
+  if (!width) width = (EGLint)d.width;
+  if (!height) height = (EGLint)d.height;
+  if (!fourcc) fourcc = (EGLint)d.fourcc;
+  struct eom_egl_image *image = calloc(1, sizeof(*image));
+  if (!image)
+    return 0;
+  image->magic = EOM_EGL_IMAGE_MAGIC;
+  image->abi = EOM_DRM_ABI;
+  image->width = (unsigned)width;
+  image->height = (unsigned)height;
+  image->fourcc = (uint32_t)fourcc;
+  image->plane = (unsigned)plane;
+  image->num_planes = d.num_planes;
+  image->flags = d.flags;
+  image->token = d.objects[0];
+  for (unsigned p = 0; p < d.num_planes && p < EOM_DRM_MAX_PLANES; p++) {
+    image->planes[p].offset = d.planes[p].offset;
+    image->planes[p].pitch = d.planes[p].pitch;
+    image->planes[p].width = p ? (d.width + 1) / 2 : d.width;
+    image->planes[p].height = p ? (d.height + 1) / 2 : d.height;
+  }
+  if (d.flags & EOM_DRM_FLAG_CPU_PIXELS) {
+    unsigned size = image->planes[plane].width * image->planes[plane].height;
+    if (plane)
+      size *= 2; /* interleaved U/V bytes */
+    void *pixels = malloc(size);
+    if (!pixels) {
+      free(image);
+      return 0;
+    }
+    if (pread(fd, pixels, size, (long)sizeof(d) + d.planes[plane].offset) != (long)size) {
+      free(pixels);
+      free(image);
+      return 0;
+    }
+    image->pixels = (uint64_t)(unsigned long)pixels;
+  }
+  return (EGLImageKHR)image;
 }
 EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
-  (void)dpy; (void)image;
-  return 0;
+  (void)dpy;
+  struct eom_egl_image *img = (struct eom_egl_image *)image;
+  if (!img || img->magic != EOM_EGL_IMAGE_MAGIC)
+    return 0;
+  if (img->pixels)
+    free((void *)(unsigned long)img->pixels);
+  img->magic = 0;
+  free(img);
+  return 1;
 }

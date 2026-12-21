@@ -1,6 +1,11 @@
 #include "vulkan_bridge.h"
 #include "vulkan_guest.h"
+#include "guest_drm.h"
 #include <stddef.h>
+#include <unistd.h>
+#ifdef EOM_VK_TEST_TRANSPORT
+#include <string.h>
+#endif
 
 static int name_eq(const char *a, const char *b) {
   while (*a && *a == *b) {
@@ -10,12 +15,15 @@ static int name_eq(const char *a, const char *b) {
   return *a == *b;
 }
 
+#ifndef EOM_VK_TEST_TRANSPORT
+/* Host builds of the shim (the regression test) link the real libc. */
 void *memset(void *destination, int value, size_t size) {
   unsigned char *bytes = destination;
   for (size_t i = 0; i < size; ++i)
     bytes[i] = (unsigned char)value;
   return destination;
 }
+#endif
 
 static void copy_bytes(void *destination, const void *source, size_t size) {
   unsigned char *d = destination;
@@ -33,7 +41,10 @@ static void log_call(const char *prefix, const char *name) {
   for (unsigned i = 0; name[i] && n < sizeof(buf); i++)
     buf[n++] = name[i];
   buf[n++] = '\n';
-#if defined(__x86_64__)
+#ifdef EOM_VK_TEST_TRANSPORT
+  if (write(2, buf, n) < 0)
+    return;
+#elif defined(__x86_64__)
   register long rax __asm__("rax") = 1; /* write */
   register long rdi __asm__("rdi") = 2;
   register long rsi __asm__("rsi") = (long)buf;
@@ -59,7 +70,10 @@ static void trace_call(const char *name) {
 }
 
 static VkResult vulkan_call(eom_vulkan_request *request) {
-#if defined(__x86_64__)
+#ifdef EOM_VK_TEST_TRANSPORT
+  extern VkResult eom_vk_test_transport(eom_vulkan_request * request);
+  return eom_vk_test_transport(request);
+#elif defined(__x86_64__)
   int64_t result = EOM_VULKAN_SYSCALL;
   register int64_t r10 __asm__("r10") = 0;
   register int64_t r8 __asm__("r8") = 0;
@@ -77,6 +91,103 @@ static VkResult vulkan_call(eom_vulkan_request *request) {
 #else
 #error Unsupported guest architecture
 #endif
+}
+
+/* Reads and validates the DRM PRIME descriptor carried by an imported fd.
+ * Only descriptors exported by this process are accepted: the objects[] are
+ * in-process tokens that mean nothing elsewhere. */
+static int read_drm_descriptor(int fd, struct eom_drm_descriptor *out) {
+  if (fd < 0 || !out)
+    return -1;
+  struct eom_drm_descriptor d;
+  long n = pread(fd, &d, sizeof(d), 0);
+  if (n != (long)sizeof(d) || !eom_drm_descriptor_valid(&d))
+    return -1;
+  if (d.kind != EOM_DRM_KIND_SURFACE || d.pid != (uint32_t)getpid())
+    return -1;
+  if (!d.num_objects || !d.num_planes || d.width == 0 || d.height == 0 ||
+      d.width > 16384 || d.height > 16384)
+    return -1;
+  for (unsigned p = 0; p < d.num_planes; p++)
+    if (d.planes[p].object >= d.num_objects || !d.planes[p].pitch)
+      return -1;
+  *out = d;
+  return 0;
+}
+
+/* Walks a pNext chain looking for one structure type. Bounded; the chain is
+ * guest memory in the calling process. */
+static const void *find_chain_struct(const void *head, uint32_t type, int depth) {
+  for (const void *node = head; node && depth-- > 0;) {
+    struct {
+      uint32_t type;
+      uint32_t pad;
+      const void *next;
+    } header;
+    copy_bytes(&header, node, sizeof(header));
+    if (header.type == type)
+      return node;
+    node = header.next;
+  }
+  return NULL;
+}
+
+/* The guest fd contract is an eom_drm_descriptor, not a generic dma-buf.
+ * Both OPAQUE_FD (the VA-API/PRIME import used by FFmpeg) and DMA_BUF (the
+ * handle type libplacebo/mpv asks for) are accepted for such a descriptor;
+ * any other fd is rejected before it reaches the bridge. */
+static int importable_handle_type(uint32_t handle_type) {
+  return handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+         handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+}
+
+VkResult vkGetMemoryFdPropertiesKHR(VkDevice device, uint32_t handle_type, int fd,
+                                   VkMemoryFdPropertiesKHR *properties) {
+  struct eom_drm_descriptor descriptor;
+  if (!properties)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  properties->memoryTypeBits = 0;
+  if (!importable_handle_type(handle_type) || read_drm_descriptor(fd, &descriptor))
+    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+  eom_vulkan_request request = {.operation = EOM_VK_GET_MEMORY_FD_PROPERTIES,
+                                .argument = {(uintptr_t)device, (uintptr_t)fd,
+                                             (uintptr_t)properties, 0, 0, 0}};
+  return vulkan_call(&request);
+}
+
+/* Export is not implemented: the bridge imports descriptors, it never hands
+ * one back. A real function pointer that fails is safer than the generic
+ * no-op stub (which would report success with an uninitialized fd). */
+VkResult vkGetMemoryFdKHR(VkDevice device, const void *info, int *fd) {
+  (void)device;
+  (void)info;
+  if (fd)
+    *fd = -1;
+  return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+static VkResult validate_memory_import(const void *alloc_info) {
+  if (!alloc_info)
+    return VK_SUCCESS;
+  const VkImportMemoryFdInfoKHR *import =
+      find_chain_struct(alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, 16);
+  if (!import)
+    return VK_SUCCESS;
+  struct eom_drm_descriptor descriptor;
+  if (!importable_handle_type(import->handleType) ||
+      read_drm_descriptor(import->fd, &descriptor))
+    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+  return VK_SUCCESS;
+}
+
+/* VK_EXT_image_drm_format_modifier entry point. The bridge owns the image
+ * table and answers only for images it created with DRM tiling. */
+VkResult vkGetImageDrmFormatModifierPropertiesEXT(VkDevice device, uint64_t image,
+                                                 void *properties) {
+  eom_vulkan_request request = {
+      .operation = EOM_VK_GET_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES,
+      .argument = {(uintptr_t)device, (uintptr_t)image, (uintptr_t)properties, 0, 0, 0}};
+  return vulkan_call(&request);
 }
 
 VkResult vkCreateInstance(const VkInstanceCreateInfo *create_info,
@@ -998,6 +1109,8 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkGetImageMemoryRequirements2),
       EOM_VK_PROC(vkGetImageMemoryRequirements2KHR),
       EOM_VK_PROC(vkGetBufferMemoryRequirements2),
+      EOM_VK_PROC(vkGetMemoryFdPropertiesKHR), EOM_VK_PROC(vkGetMemoryFdKHR),
+      EOM_VK_PROC(vkGetImageDrmFormatModifierPropertiesEXT),
       EOM_VK_PROC(vkEnumerateDeviceLayerProperties), EOM_VK_PROC(vkGetDeviceQueue2),
       EOM_VK_PROC(vkQueueWaitIdle), EOM_VK_PROC(vkGetPhysicalDeviceFeatures2KHR),
       EOM_VK_PROC(vkGetPhysicalDeviceProperties2KHR),
@@ -1365,6 +1478,9 @@ VkResult vkEndCommandBuffer(void *buffer) {
 
 VkResult vkAllocateMemory(VkDevice device, const void *alloc_info, const void *allocator,
                          void *memory) {
+  VkResult validation = validate_memory_import(alloc_info);
+  if (validation != VK_SUCCESS)
+    return validation;
   eom_vulkan_request request = {.operation = EOM_VK_ALLOCATE_MEMORY,
                                 .argument = {(uintptr_t)device, (uintptr_t)alloc_info,
                                              (uintptr_t)allocator, (uintptr_t)memory, 0, 0}};

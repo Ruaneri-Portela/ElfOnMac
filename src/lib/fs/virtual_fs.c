@@ -13,6 +13,12 @@
 /* Raiz do chroot emulado (definida em linux_syscalls.c): quando presente,
  * /proc/mounts e /proc/partitions mostram so o que o convidado enxerga. */
 extern const char *g_chroot_dir;
+extern int g_guest_forward_user;
+extern uint32_t eom_guest_uid(void);
+extern uint32_t eom_guest_gid(void);
+/* Ambiente efetivamente entregue ao convidado (sanitizado no chroot). */
+extern const char **g_guest_envp;
+extern int g_guest_envc;
 extern int eom_guest_pid_visible(int pid);
 
 #include <dirent.h>
@@ -271,12 +277,12 @@ static const char *host_proc_comm(int pid, char *buf, size_t n) {
 }
 
 /* Credenciais virtuais: no chroot o convidado enxerga root (uid 0), nao o
- * usuario que executa o ElfOnMac no host. */
+ * usuario que executa o ElfOnMac no host; --no-root encaminha o usuario. */
 static int lfs_uid(void) {
-  return (g_chroot_dir && *g_chroot_dir) ? 0 : (int)getuid();
+  return (int)eom_guest_uid();
 }
 static int lfs_gid(void) {
-  return (g_chroot_dir && *g_chroot_dir) ? 0 : (int)getgid();
+  return (int)eom_guest_gid();
 }
 
 extern char **environ;
@@ -492,6 +498,38 @@ static int str_append(char **buf, size_t *cap, size_t *used, const char *s) {
   return 0;
 }
 
+/* No chroot o convidado nao deve ver caminhos do host: a raiz e os binds sao
+ * rebaseados e o que ficou de fora aparece em /dev/eom/<nome>. */
+static void guest_map_path(char *path, size_t n) {
+  if (!g_chroot_dir || !*g_chroot_dir || path[0] != '/')
+    return;
+  char view[EOM_PATH_CAP];
+  if (!eom_path_guest_view(g_chroot_dir, path, view, sizeof(view)))
+    snprintf(path, n, "%s", view);
+}
+
+/* Aplica a visao do convidado a cada argumento de um cmdline NUL-separado,
+ * sem mudar o tamanho do buffer (argumentos so encolhem). */
+static void guest_cmdline(char *buf, size_t len) {
+  size_t i = 0;
+  while (i < len) {
+    char *arg = buf + i;
+    size_t l = strnlen(arg, len - i);
+    if (!l)
+      break;
+    if (arg[0] == '/' && g_chroot_dir && *g_chroot_dir) {
+      char view[EOM_PATH_CAP];
+      if (!eom_path_guest_view(g_chroot_dir, arg, view, sizeof(view)) &&
+          strlen(view) <= l) {
+        size_t vl = strlen(view);
+        memcpy(arg, view, vl);
+        memset(arg + vl, 0, l - vl);
+      }
+    }
+    i += l + 1;
+  }
+}
+
 /* /proc/<pid>/maps (e smaps) do processo atual, a partir das regioes reais
  * da VM do Darwin. Outros processos nao expoem a VM sem task port. */
 static int proc_maps_string(int pid, int smaps, char **out, size_t *len) {
@@ -515,6 +553,14 @@ static int proc_maps_string(int pid, int smaps, char **out, size_t *len) {
     char path[PROC_PIDPATHINFO_MAXSIZE] = "";
     proc_regionfilename(getpid(), start, path, sizeof(path));
     unsigned long long file_off = (unsigned long long)info.offset;
+    if (!path[0]) {
+      /* musl's pthread_getattr_np() finds the main thread stack by the
+       * [stack] marker; without it the stack is reported as one page. */
+      extern void *g_guest_stack_top;
+      if (g_guest_stack_top && start < (uintptr_t)g_guest_stack_top &&
+          (uintptr_t)g_guest_stack_top <= start + size)
+        snprintf(path, sizeof(path), "[stack]");
+    }
     if (!path[0]) {
       /* Guest ELF modules are mapped anonymously by the ElfOnMac loader:
        * the kernel has no vnode name, so use the module registry. */
@@ -540,6 +586,7 @@ static int proc_maps_string(int pid, int smaps, char **out, size_t *len) {
         dev_minor = (unsigned)(st.st_dev & 0xffffff);
       }
     }
+    guest_map_path(path, sizeof(path));
     char line[1600];
     snprintf(line, sizeof(line), "%llx-%llx %s %08llx %02x:%02x %lu %s\n",
              (unsigned long long)start, (unsigned long long)(start + size), perms,
@@ -1516,14 +1563,14 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       const char *root_type = "apfs";
       if (statfs(g_chroot_dir, &root_st) == 0 && root_st.f_fstypename[0])
         root_type = root_st.f_fstypename;
-      /* /dev/root: o df do busybox pula a entrada chamada "rootfs"
-       * (FEATURE_SKIP_ROOTFS), mas mostra o device classico do Linux. */
+      /* /dev/eom: o df do busybox pula a entrada chamada "rootfs"
+       * (FEATURE_SKIP_ROOTFS), e /dev/eom representa o que vem de fora. */
       if (mount_kind == 1)
         k += (size_t)snprintf(data + k, 8192 - k,
-                             "/dev/root / %s rw,relatime 0 0\n", root_type);
+                             "/dev/eom / %s rw,relatime 0 0\n", root_type);
       else
         k += (size_t)snprintf(data + k, 8192 - k,
-                             "1 0 0:1 / / rw - %s /dev/root rw\n",
+                             "1 0 0:1 / / rw - %s /dev/eom rw\n",
                              root_type);
     } else {
       for (int i = 0; n > 0 && i < n; i++) {
@@ -1547,7 +1594,13 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
      * precisam vir daqui (nao apenas do arquivo inicial em init_proc_fs). */
     for (size_t i = 0; i < eom_bind_count() && k < 7500; i++) {
       char src[EOM_PATH_CAP], tgt[EOM_PATH_CAP];
-      if (!mount_field_escape(src, sizeof(src), eom_bind_source(i)) ||
+      const char *host_src = eom_bind_source(i);
+      if (g_chroot_dir && *g_chroot_dir) {
+        /* No chroot o convidado nao ve a origem no host; tudo que vem de fora
+         * colapsa em /dev/eom (repeticoes no df sao aceitaveis). */
+        host_src = "/dev/eom";
+      }
+      if (!mount_field_escape(src, sizeof(src), host_src) ||
           !mount_field_escape(tgt, sizeof(tgt), eom_bind_target(i)))
         continue;
       if (mount_kind == 1)
@@ -1574,18 +1627,27 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     }
     *out = malloc(k ? k : 1);
     memcpy(*out, buf, k);
+    guest_cmdline(*out, k);
     *len = k;
     return 0;
   }
   if (!strcmp(p, "/proc/self/environ")) {
+    const char *const *env = g_guest_envp;
+    int envc = g_guest_envc;
+    if (!env) {
+      env = (const char *const *)environ;
+      envc = 0;
+      while (env && env[envc])
+        envc++;
+    }
     size_t total = 0;
-    for (int i = 0; environ && environ[i]; i++)
-      total += strlen(environ[i]) + 1;
+    for (int i = 0; i < envc; i++)
+      total += strlen(env[i]) + 1;
     *out = calloc(1, total + 1);
     size_t k = 0;
-    for (int i = 0; environ && environ[i]; i++) {
-      size_t l = strlen(environ[i]) + 1;
-      memcpy(*out + k, environ[i], l);
+    for (int i = 0; i < envc; i++) {
+      size_t l = strlen(env[i]) + 1;
+      memcpy(*out + k, env[i], l);
       k += l;
     }
     *len = k;
@@ -1609,13 +1671,13 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   }
   if (!strcmp(p, "/proc/cmdline")) {
     /* Linha de boot sintetica coerente com /proc/mounts (root emulado em
-     * /dev/root). Sem ela, init scripts e fastfetch nao tem o que ler. */
+     * /dev/eom). Sem ela, init scripts e fastfetch nao tem o que ler. */
     struct statfs root_st;
     const char *type = "apfs";
     if (g_chroot_dir && *g_chroot_dir && statfs(g_chroot_dir, &root_st) == 0 &&
         root_st.f_fstypename[0])
       type = root_st.f_fstypename;
-    *out = xasprintf("root=/dev/root rw rootfstype=%s\n", type);
+    *out = xasprintf("root=/dev/eom rw rootfstype=%s\n", type);
     *len = strlen(*out);
     return 0;
   }
@@ -2108,7 +2170,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             uid = (int)bi.pbi_uid;
             gid = (int)bi.pbi_gid;
           }
-          if (g_chroot_dir && *g_chroot_dir) { uid = 0; gid = 0; }
+          if (g_chroot_dir && *g_chroot_dir) { uid = lfs_uid(); gid = lfs_gid(); }
           unsigned long long vsize = 0, rss = 0;
           struct proc_taskinfo ti;
           memset(&ti, 0, sizeof(ti));
@@ -2150,14 +2212,22 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         }
         if (!strcmp(what, "environ")) {
           if (pid == getpid()) {
+            const char *const *env = g_guest_envp;
+            int envc = g_guest_envc;
+            if (!env) {
+              env = (const char *const *)environ;
+              envc = 0;
+              while (env && env[envc])
+                envc++;
+            }
             size_t total = 0;
-            for (int i = 0; environ && environ[i]; i++)
-              total += strlen(environ[i]) + 1;
+            for (int i = 0; i < envc; i++)
+              total += strlen(env[i]) + 1;
             *out = calloc(1, total + 1);
             size_t kk = 0;
-            for (int i = 0; environ && environ[i]; i++) {
-              size_t l = strlen(environ[i]) + 1;
-              memcpy(*out + kk, environ[i], l);
+            for (int i = 0; i < envc; i++) {
+              size_t l = strlen(env[i]) + 1;
+              memcpy(*out + kk, env[i], l);
               kk += l;
             }
             *len = kk;
@@ -2269,6 +2339,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
               memcpy(*out + k, g_argv[i], l);
               k += l;
             }
+            guest_cmdline(*out, k);
             *len = k;
             return 0;
           }
@@ -2283,6 +2354,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             if (!*out)
               return -1;
             memcpy(*out, buf, alen);
+            guest_cmdline(*out, alen);
             *len = alen;
             return 0;
           }

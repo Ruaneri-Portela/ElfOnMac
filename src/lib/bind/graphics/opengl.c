@@ -14,6 +14,14 @@
 #include "glx_backend.h"
 #include "opencl_memory.h"
 #include "guest_paths.h"
+#include "guest_drm.h"
+#include "gpu_interop.h"
+#include <IOSurface/IOSurface.h>
+#include "video_bridge.h"
+#include <CoreVideo/CoreVideo.h>
+#ifndef GL_NUM_EXTENSIONS
+#define GL_NUM_EXTENSIONS 0x821D
+#endif
 
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
@@ -120,6 +128,17 @@ static int x11_quiet_error(Display *d, XErrorEvent *e) {
   (void)e;
   g_x11_quiet_error = 1;
   return 0;
+}
+/* Query attributes of a guest-provided id. A non-XID (EGL pbuffer sentinel,
+ * stale surface) would otherwise hit Xlib's default handler and exit. */
+static Status x11_window_attributes_quiet(Display *dpy, Window window,
+                                         XWindowAttributes *attr) {
+  XErrorHandler old = XSetErrorHandler(x11_quiet_error);
+  g_x11_quiet_error = 0;
+  Status ok = XGetWindowAttributes(dpy, window, attr);
+  XSync(dpy, False);
+  XSetErrorHandler(old);
+  return ok && !g_x11_quiet_error;
 }
 static int win_w = 640, win_h = 480;
 /* 1 when xwindow was created by elf_x11_call (shim X11); 0 for a window
@@ -277,7 +296,7 @@ static void set_window(Window window) {
 static int present(void) {
   if(!xdisplay || !xwindow || !glsw_pixels())return 0;
   XWindowAttributes attr;
-  if(!XGetWindowAttributes(xdisplay,xwindow,&attr))return 0;
+  if(!x11_window_attributes_quiet(xdisplay,xwindow,&attr))return 0;
   int w=glsw_width(), h=glsw_height();
   if(w>attr.width)w=attr.width;
   if(h>attr.height)h=attr.height;
@@ -290,17 +309,18 @@ static int present(void) {
 
 static int hw_enabled(void) { return getenv("EOM_GL_HARDWARE") != NULL; }
 
-/* Native GLX is part of the hardware path: it is tried when the app already
- * opted into hardware rendering, when EOM_PRESENT=glx explicitly asks for it,
- * or when a GLX context is already current. EOM_GLX_NATIVE=0 disables it and
- * keeps the CGL FBO + presenter path. */
+/* Native GLX is opt-in: EOM_PRESENT=glx, EOM_GLX_NATIVE=1, or an already
+ * current GLX context. It is not implied by --gpu/hardware mode: measured
+ * presentation into guest windows is intermittent (see docs/GPU_INTEROP.md),
+ * so the CGL FBO + X11 presenter stays the default. EOM_GLX_NATIVE=0
+ * disables it. */
 static int glx_wanted(void) {
   const char *v = getenv("EOM_GLX_NATIVE");
   if (v && (!strcmp(v, "0") || !strcmp(v, "off")))
     return 0;
   const char *present = getenv("EOM_PRESENT");
   return (v && strcmp(v, "0")) || (present && !strcmp(present, "glx")) ||
-         hw_enabled() || eom_glx_is_current();
+         eom_glx_is_current();
 }
 
 /* Makes the XQuartz GLX context for the current window current. On success
@@ -1340,8 +1360,9 @@ done:
  * core context and a core FBO used as the presented default framebuffer. */
 static CGLContextObj core_ctx;
 static int core_state; /* 0 untried, 1 ready, -1 unavailable */
-static GLuint core_fbo, core_color;
+static GLuint core_fbo, core_color, core_depth;
 static int core_w, core_h;
+static int core_viewport_set;
 
 static int core_create_context(void) {
   if (core_state)
@@ -1383,6 +1404,89 @@ static int core_create_context(void) {
   return 1;
 }
 
+/* (Re)creates the core FBO at width x height. The guest EGL config advertises
+ * a 24-bit depth buffer, so the FBO must have one: without it GL_DEPTH_TEST
+ * silently always passes and 3D ES2 scenes draw in submission order. */
+static int core_fbo_ensure(int width, int height) {
+  if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
+    return 0;
+  if (core_fbo && core_w == width && core_h == height)
+    return 1;
+  typedef void (*gen_t)(GLsizei, GLuint *);
+  typedef void (*bind_t)(GLenum, GLuint);
+  typedef void (*tex2d_t)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum,
+                          GLenum, const void *);
+  typedef void (*texpar_t)(GLenum, GLenum, GLint);
+  typedef void (*fbtex_t)(GLenum, GLenum, GLenum, GLuint, GLint);
+  typedef void (*fbrb_t)(GLenum, GLenum, GLenum, GLuint);
+  typedef void (*rbstore_t)(GLenum, GLenum, GLsizei, GLsizei);
+  typedef GLenum (*check_t)(GLenum);
+  gen_t gen_fb = (gen_t)resolve_gl_proc("glGenFramebuffers");
+  bind_t bind_fb = (bind_t)resolve_gl_proc("glBindFramebuffer");
+  gen_t gen_tex = (gen_t)resolve_gl_proc("glGenTextures");
+  bind_t bind_tex = (bind_t)resolve_gl_proc("glBindTexture");
+  tex2d_t tex2d = (tex2d_t)resolve_gl_proc("glTexImage2D");
+  texpar_t texpar = (texpar_t)resolve_gl_proc("glTexParameteri");
+  fbtex_t fbtex = (fbtex_t)resolve_gl_proc("glFramebufferTexture2D");
+  gen_t gen_rb = (gen_t)resolve_gl_proc("glGenRenderbuffers");
+  bind_t bind_rb = (bind_t)resolve_gl_proc("glBindRenderbuffer");
+  rbstore_t rbstore = (rbstore_t)resolve_gl_proc("glRenderbufferStorage");
+  fbrb_t fbrb = (fbrb_t)resolve_gl_proc("glFramebufferRenderbuffer");
+  check_t check = (check_t)resolve_gl_proc("glCheckFramebufferStatus");
+  if (!gen_fb || !bind_fb || !gen_tex || !bind_tex || !tex2d || !texpar ||
+      !fbtex || !check)
+    return 0;
+  if (core_fbo) {
+    void (*del_fb)(GLsizei, const GLuint *) =
+        (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteFramebuffers");
+    void (*del_tex)(GLsizei, const GLuint *) =
+        (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteTextures");
+    void (*del_rb)(GLsizei, const GLuint *) =
+        (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteRenderbuffers");
+    if (del_fb)
+      del_fb(1, &core_fbo);
+    if (del_tex)
+      del_tex(1, &core_color);
+    if (del_rb && core_depth)
+      del_rb(1, &core_depth);
+    core_fbo = core_color = core_depth = 0;
+  }
+  gen_fb(1, &core_fbo);
+  bind_fb(GL_FRAMEBUFFER, core_fbo);
+  gen_tex(1, &core_color);
+  bind_tex(GL_TEXTURE_2D, core_color);
+  tex2d(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+        GL_UNSIGNED_BYTE, NULL);
+  texpar(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  texpar(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  fbtex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, core_color, 0);
+  if (gen_rb && bind_rb && rbstore && fbrb) {
+    gen_rb(1, &core_depth);
+    bind_rb(GL_RENDERBUFFER, core_depth);
+    rbstore(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    fbrb(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER, core_depth);
+  }
+  if (check(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    fprintf(stderr, "[GL-EGL] incomplete FBO\n");
+    return 0;
+  }
+  if (getenv("ELFONMAC_DEBUG")) {
+    GLint depth_type = 0, tex_w = 0, tex_h = 0;
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT_EXT,
+                                         GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                                         &depth_type);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tex_w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &tex_h);
+    fprintf(stderr, "[GL-EGL] fbo=%u color=%u depth=%u %dx%d tex=%dx%d "
+            "depth_attach=%d err=%d\n",
+            core_fbo, core_color, core_depth, width, height, (int)tex_w,
+            (int)tex_h, (int)depth_type, (int)glGetError());
+  }
+  core_w = width;
+  core_h = height;
+  return 1;
+}
+
 static int core_make_current(int width, int height) {
   if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
     return 0;
@@ -1399,58 +1503,44 @@ static int core_make_current(int width, int height) {
       bind_va(core_vao);
     }
   }
-  typedef void (*gen_t)(GLsizei, GLuint *);
-  typedef void (*bind_t)(GLenum, GLuint);
-  typedef void (*tex2d_t)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum,
-                          GLenum, const void *);
-  typedef void (*texpar_t)(GLenum, GLenum, GLint);
-  typedef void (*fbtex_t)(GLenum, GLenum, GLenum, GLuint, GLint);
-  typedef GLenum (*check_t)(GLenum);
-  gen_t gen_fb = (gen_t)resolve_gl_proc("glGenFramebuffers");
-  bind_t bind_fb = (bind_t)resolve_gl_proc("glBindFramebuffer");
-  gen_t gen_tex = (gen_t)resolve_gl_proc("glGenTextures");
-  bind_t bind_tex = (bind_t)resolve_gl_proc("glBindTexture");
-  tex2d_t tex2d = (tex2d_t)resolve_gl_proc("glTexImage2D");
-  texpar_t texpar = (texpar_t)resolve_gl_proc("glTexParameteri");
-  fbtex_t fbtex = (fbtex_t)resolve_gl_proc("glFramebufferTexture2D");
-  check_t check = (check_t)resolve_gl_proc("glCheckFramebufferStatus");
-  if (!gen_fb || !bind_fb || !gen_tex || !bind_tex || !tex2d || !texpar ||
-      !fbtex || !check)
+  if (!core_fbo_ensure(width, height))
     return 0;
-  if (!core_fbo || core_w != width || core_h != height) {
-    if (core_fbo) {
-      void (*del_fb)(GLsizei, const GLuint *) =
-          (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteFramebuffers");
-      void (*del_tex)(GLsizei, const GLuint *) =
-          (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteTextures");
-      if (del_fb)
-        del_fb(1, &core_fbo);
-      if (del_tex)
-        del_tex(1, &core_color);
-      core_fbo = core_color = 0;
-    }
-    gen_fb(1, &core_fbo);
-    bind_fb(GL_FRAMEBUFFER, core_fbo);
-    gen_tex(1, &core_color);
-    bind_tex(GL_TEXTURE_2D, core_color);
-    tex2d(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
-          GL_UNSIGNED_BYTE, NULL);
-    texpar(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    texpar(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    fbtex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, core_color, 0);
-    if (check(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-      fprintf(stderr, "[GL-EGL] incomplete FBO\n");
-      return 0;
-    }
-    core_w = width;
-    core_h = height;
-  }
+  void (*bind_fb)(GLenum, GLuint) =
+      (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+  if (!bind_fb)
+    return 0;
   bind_fb(GL_FRAMEBUFFER, core_fbo);
-  glViewport(0, 0, width, height);
+  /* Default viewport of a fresh drawable; later resizes keep the app's
+   * glViewport state untouched. */
+  if (!core_viewport_set) {
+    glViewport(0, 0, width, height);
+    core_viewport_set = 1;
+  }
   hw_fbo = core_fbo;
   hw_w = width;
   hw_h = height;
   hw_state = 1;
+  return 1;
+}
+
+/* Tracks a resized X11 drawable without touching the app's viewport. */
+static int core_resize(int width, int height) {
+  if (!g_core_mode || width <= 0 || height <= 0)
+    return 0;
+  if (core_fbo && core_w == width && core_h == height) {
+    hw_w = width;
+    hw_h = height;
+    return 1;
+  }
+  if (!core_fbo_ensure(width, height))
+    return 0;
+  void (*bind_fb)(GLenum, GLuint) =
+      (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+  if (bind_fb)
+    bind_fb(GL_FRAMEBUFFER, core_fbo);
+  hw_fbo = core_fbo;
+  hw_w = width;
+  hw_h = height;
   return 1;
 }
 
@@ -1686,7 +1776,7 @@ static int64_t gl_generic_call(uint64_t *blk) {
     if (g_core_mode && xwindow &&
         eom_x11_window_bounds((uint64_t)xwindow, &bw, &bh) &&
         ((int)bw != core_w || (int)bh != core_h))
-      core_make_current((int)bw, (int)bh);
+      core_resize((int)bw, (int)bh);
     blk[1] = hw_fbo;
   }
   /* Same idea for VAOs: the app's 0 means "no VAO", which is invalid in a
@@ -1750,6 +1840,24 @@ static int64_t gl_generic_call(uint64_t *blk) {
     }
   }
   void *fn = resolve_gl_proc(name);
+  if (fn && !strcmp(name, "glGetIntegerv") && (GLenum)blk[0] == GL_NUM_EXTENSIONS) {
+    GLint *out = (GLint *)(uintptr_t)blk[1];
+    eom_gl_invoke(fn, blk);
+    if (out)
+      *out += 2;
+    return (int64_t)blk[0];
+  }
+  if (fn && !strcmp(name, "glGetStringi") && (GLenum)blk[0] == GL_EXTENSIONS) {
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    GLuint index = (GLuint)blk[1];
+    if (index >= (GLuint)count) {
+      static const char *extra[] = {"GL_OES_EGL_image", "GL_EXT_EGL_image_storage"};
+      unsigned k = index - (GLuint)count;
+      blk[0] = (uint64_t)(uintptr_t)(k < 2 ? extra[k] : "");
+      return (int64_t)blk[0];
+    }
+  }
   if (!fn) {
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-MISS] %s\n", name);
@@ -1804,6 +1912,157 @@ static void *make_stub(const char *name, void *trampoline) {
   return NULL;
 }
 #endif
+
+
+/* Binds one plane of an eom_egl_image (EGL DMA-BUF import) to a GL texture.
+ * Y goes to GL_R8, interleaved UV to GL_RG8, so the application's own YUV
+ * shader keeps working. */
+static GLuint egl_image_texture(GLenum target, uint64_t address) {
+  const struct eom_egl_image *img = (const void *)(uintptr_t)address;
+  if (getenv("EOM_GPU_PROBE")) {
+    IOSurfaceRef probe_surface = eom_gpu_nv12_plane_surface(0, 64, 64);
+    CGLContextObj probe_cgl = CGLGetCurrentContext();
+    int direct = probe_surface && probe_cgl
+                     ? (int)CGLTexImageIOSurface2D(probe_cgl, GL_TEXTURE_2D, GL_RGBA8, 64, 64,
+                                                  GL_BGRA, GL_UNSIGNED_BYTE, probe_surface, 0)
+                     : -1;
+    GLuint rect_texture = 0;
+    int rect = -1;
+    if (probe_surface && probe_cgl) {
+      glGenTextures(1, &rect_texture);
+      glBindTexture(GL_TEXTURE_RECTANGLE_ARB, rect_texture);
+      rect = (int)CGLTexImageIOSurface2D(probe_cgl, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA8, 64, 64,
+                                        GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, probe_surface, 0);
+      glDeleteTextures(1, &rect_texture);
+    }
+    fprintf(stderr, "[EGL-PROBE] direct=%d rect=%d thread=%d\n", direct, rect,
+            eom_gpu_probe_thread(probe_surface, 64, 64));
+  }
+  if (getenv("GLPROCDBG"))
+    fprintf(stderr, "[EGL-IMG] address=%#llx img=%p magic=%#x plane=%u\n",
+            (unsigned long long)address, (const void *)img, img ? img->magic : 0,
+            img ? img->plane : 0);
+  if (!img || img->magic != EOM_EGL_IMAGE_MAGIC || img->plane >= EOM_DRM_MAX_PLANES)
+    return 0;
+  unsigned plane = img->plane;
+  unsigned pw = img->planes[plane].width, ph = img->planes[plane].height;
+  if (!pw || !ph)
+    return 0;
+  const uint8_t *data = NULL;
+  size_t stride = img->planes[plane].pitch;
+  void *frame = NULL;
+  if (img->token) {
+    unsigned fw = 0, fh = 0;
+    if (eom_video_token_retain(img->token, &frame, &fw, &fh))
+      return 0;
+    CVPixelBufferRef pb = (CVPixelBufferRef)frame;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) {
+      eom_video_token_release(frame);
+      return 0;
+    }
+    data = CVPixelBufferGetBaseAddressOfPlane(pb, plane);
+    stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
+    if (getenv("GLPROCDBG") && data) {
+      const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+      const uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+      fprintf(stderr, "[EGL-NV12] plane=%u Y=%u U=%u V=%u\n", plane,
+              y ? y[0] : 0, uv ? uv[0] : 0, uv ? uv[1] : 0);
+    }
+    if (!data) {
+      CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+      eom_video_token_release(frame);
+      return 0;
+    }
+  } else if (img->pixels) {
+    data = (const uint8_t *)(uintptr_t)img->pixels;
+  } else {
+    return 0;
+  }
+  /* EGLImageTargetTexture2DOES fills the texture already bound to the
+   * target (the application owns its name). Only create one when the app
+   * never bound anything, as in a bare probe. */
+  GLuint texture = 0;
+  if (target == GL_TEXTURE_2D)
+    glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, (GLint *)&texture);
+  if (!texture) {
+    glGenTextures(1, &texture);
+    glBindTexture(target, texture);
+  }
+  if (getenv("GLPROCDBG"))
+    fprintf(stderr, "[EGL-TEX] plane=%u %ux%u target=%#x texture=%u stride=%zu token=%#llx\n",
+            plane, pw, ph, (unsigned)target, texture, stride,
+            (unsigned long long)img->token);
+  glBindTexture(target, texture);
+  int gpu_imported = 0;
+  /* GPU upload is the default; EOM_GPU_IMPORT=0 forces the CPU path. */
+  const char *gpu_import = getenv("EOM_GPU_IMPORT");
+  if (frame && plane < 2 && target == GL_TEXTURE_2D &&
+      (!gpu_import || strcmp(gpu_import, "0"))) {
+    IOSurfaceRef surface = eom_gpu_nv12_plane_surface(plane, pw, ph);
+    int upload = surface ? eom_gpu_nv12_plane_upload(frame, plane, surface, pw, ph, target,
+                                                    texture)
+                         : -1;
+    if (getenv("GLPROCDBG"))
+      fprintf(stderr, "[EGL-GPU] plane=%u surface=%p cgl=%p upload=%d %ux%u\n", plane,
+              surface, (void *)CGLGetCurrentContext(), upload, pw, ph);
+    if (upload == 0)
+      gpu_imported = 1;
+  }
+  if (!gpu_imported) {
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, plane ? (GLint)(stride / 2) : (GLint)stride);
+    while (glGetError() != GL_NO_ERROR) { }
+    glTexImage2D(target, 0, plane ? GL_RG8 : GL_R8, (GLsizei)pw, (GLsizei)ph, 0,
+                 plane ? GL_RG : GL_RED, GL_UNSIGNED_BYTE, data);
+  } else if (getenv("EOM_GPU_VERIFY") && data) {
+    /* Diagnostic: the GPU-uploaded texture must hold the same plane bytes the
+     * CPU upload would have produced. */
+    unsigned channels = plane ? 2 : 1;
+    unsigned char *readback = malloc((size_t)pw * ph * channels);
+    if (readback) {
+      glGetTexImage(target, 0, plane ? GL_RG : GL_RED, GL_UNSIGNED_BYTE, readback);
+      unsigned bad = 0, max_diff = 0;
+      for (unsigned y = 0; y < ph; y++)
+        for (unsigned x = 0; x < pw; x++)
+          for (unsigned c = 0; c < channels; c++) {
+            unsigned got = readback[((size_t)y * pw + x) * channels + c];
+            unsigned want = data[(size_t)y * stride + (size_t)x * channels + c];
+            unsigned diff = got > want ? got - want : want - got;
+            if (diff) bad++;
+            if (diff > max_diff) max_diff = diff;
+          }
+      fprintf(stderr, "[EGL-GPU-VERIFY] plane=%u %ux%u bad=%u/%u max_diff=%u\n", plane, pw, ph,
+              bad, pw * ph * channels, max_diff);
+      if (bad) {
+        fprintf(stderr, "[EGL-GPU-VERIFY] sample want=(%u,%u) got=(%u,%u)\n",
+                data[0], data[1], readback[0], readback[1]);
+        if (plane)
+          fprintf(stderr, "[EGL-GPU-VERIFY] sample want=(%u,%u) got=(%u,%u)\n",
+                  data[stride], data[stride + 1], readback[pw * 2], readback[pw * 2 + 1]);
+      }
+      free(readback);
+    }
+  }
+  if (getenv("GLPROCDBG")) {
+    GLenum e = glGetError();
+    GLint w = 0, h = 0, ifmt = 0;
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &h);
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_INTERNAL_FORMAT, &ifmt);
+    fprintf(stderr, "[EGL-TEX-POST] plane=%u err=%#x size=%dx%d ifmt=%#x gpu=%d\n", plane, e, w, h,
+            ifmt, gpu_imported);
+  }
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  if (frame) {
+    CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)frame, kCVPixelBufferLock_ReadOnly);
+    eom_video_token_release(frame);
+  }
+  return texture;
+}
 
 /* Routes the supported fixed-function subset to the CGL context. Returns 1
  * when the operation was handled by the hardware path. */
@@ -1889,7 +2148,20 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       return 1;
     }
     if (g_core_mode) {
-      /* The core FBO is sized by the EGL surface; honor the app's viewport. */
+      /* The EGL drawable can grow after make-current: track the X11 window
+       * bounds for the core FBO, but keep the app's viewport coordinates. */
+      uint32_t bw = 0, bh = 0;
+      if (xwindow && eom_x11_window_bounds_refresh((uint64_t)xwindow, &bw, &bh) &&
+          bw && bh && ((int)bw != core_w || (int)bh != core_h)) {
+        GLint bound = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
+        if (core_resize((int)bw, (int)bh) && bound && (GLuint)bound != core_fbo) {
+          void (*bind_fb)(GLenum, GLuint) =
+              (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+          if (bind_fb)
+            bind_fb(GL_FRAMEBUFFER, (GLuint)bound);
+        }
+      }
       glViewport((GLint)d[0], (GLint)d[1], (GLsizei)width, (GLsizei)height);
       *result = 0;
       return 1;
@@ -1904,8 +2176,10 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     if (hw_state != 1)
       return 0;
     /* The guest's glClearColor is forwarded as its own op (default is
-     * transparent black, like OpenGL); do not override it here. */
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+     * transparent black, like OpenGL); do not override it here. Forward the
+     * caller's mask: clearing depth on a color-only clear would also hide
+     * geometry the app expects to keep. */
+    glClear((GLbitfield)i[0]);
     *result = 0;
     return 1;
   case GL_OP_MAKECURRENT:
@@ -2113,6 +2387,14 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
 #endif
     if (!s)
       s = (const GLubyte *)"";
+    if ((GLenum)i[0] == GL_EXTENSIONS) {
+      /* EGL images are implemented by the shim (see egl_shim.c). These two
+       * names let mpv's dmabuf interop select the entry points we provide. */
+      static char extensions[65536];
+      snprintf(extensions, sizeof(extensions), "%s GL_OES_EGL_image GL_EXT_EGL_image_storage",
+               (const char *)s);
+      s = (const GLubyte *)extensions;
+    }
     *result = (int64_t)(uintptr_t)s;
     return 1;
   }
@@ -2138,6 +2420,8 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       break;
     default:
       glGetIntegerv((GLenum)i[0], out);
+      if ((GLenum)i[0] == GL_NUM_EXTENSIONS)
+        *out += 2; /* the two EGL-image names appended by glGetStringi */
       break;
     }
     break;
@@ -2574,6 +2858,29 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
                     (GLsizei)a[5], fmt, (GLenum)a[7], (const void *)(uintptr_t)a[8]);
     break;
   }
+  case GL_OP_COMPRESSEDTEXSUBIMAGE2D: {
+    if (hw_state != 1 || !i[0])
+      return 0;
+    const int64_t *a = (const int64_t *)(uintptr_t)i[0];
+    glCompressedTexSubImage2D((GLenum)a[0], (GLint)a[1], (GLint)a[2], (GLint)a[3],
+                             (GLsizei)a[4], (GLsizei)a[5], (GLenum)a[6], (GLsizei)a[7],
+                             (const void *)(uintptr_t)a[8]);
+    break;
+  }
+  case GL_OP_COMPRESSEDTEXIMAGE2D: {
+    if (hw_state != 1 || !i[0])
+      return 0;
+    const int64_t *a = (const int64_t *)(uintptr_t)i[0];
+    if (glCompressedTexImage2D)
+      glCompressedTexImage2D((GLenum)a[0], (GLint)a[1], (GLenum)a[2], (GLsizei)a[3],
+                             (GLsizei)a[4], (GLint)a[5], (GLsizei)a[6],
+                             (const void *)(uintptr_t)a[7]);
+    break;
+  }
+  case GL_OP_GENERATEMIPMAP:
+    if (hw_state == 1 && glGenerateMipmap)
+      glGenerateMipmap((GLenum)i[0]);
+    break;
   case GL_OP_TEXPARAMETERFV:
     if (hw_state != 1 || !i[2])
       return 0;
@@ -2741,30 +3048,31 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       *result = 1;
       return 1;
     }
-    xwindow = (Window)(uintptr_t)i[0];
-    uint32_t ww = 0, hh = 0;
-    if (g_legacy_demoted) {
-      /* The app already proved it is fixed-function: never go back to core. */
-      int bounds = eom_x11_window_bounds((uint64_t)xwindow, &ww, &hh);
+    /* i[1] marks a pbuffer/surfaceless EGL surface: its handle is not an XID,
+     * so it must never reach Xlib. Render offscreen at the last window size. */
+    int offscreen = i[1] != 0;
+    if (!offscreen)
+      xwindow = (Window)(uintptr_t)i[0];
+    uint32_t ww = win_w > 0 ? (uint32_t)win_w : 640;
+    uint32_t hh = win_h > 0 ? (uint32_t)win_h : 480;
+    int bounds = 0;
+    if (!offscreen) {
+      bounds = eom_x11_window_bounds((uint64_t)xwindow, &ww, &hh);
       if (!bounds) {
         ww = win_w > 0 ? (uint32_t)win_w : 640;
         hh = win_h > 0 ? (uint32_t)win_h : 480;
       }
-      win_w = (int)ww;
-      win_h = (int)hh;
+    }
+    win_w = (int)ww;
+    win_h = (int)hh;
+    if (g_legacy_demoted) {
+      /* The app already proved it is fixed-function: never go back to core. */
       if (hw_state != 1)
         hw_init(win_w, win_h);
       *result = hw_state == 1;
       return 1;
     }
-    int bounds = eom_x11_window_bounds((uint64_t)xwindow, &ww, &hh);
-    if (!bounds) {
-      ww = win_w > 0 ? (uint32_t)win_w : 640;
-      hh = win_h > 0 ? (uint32_t)win_h : 480;
-    }
-    win_w = (int)ww;
-    win_h = (int)hh;
-    if (native_make_current(1)) {
+    if (!offscreen && native_make_current(1)) {
       *result = 1;
       return 1;
     }
@@ -2779,8 +3087,8 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
               (unsigned long)xwindow, (unsigned)mm, pr[0], mvd[0], mvd[5], mvd[12]);
     }
     if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[GL-EGL] makecurrent win=%#lx bounds=%d %dx%d ok=%lld\n",
-              (unsigned long)xwindow, bounds, win_w, win_h, (long long)*result);
+      fprintf(stderr, "[GL-EGL] makecurrent win=%#lx offscreen=%d bounds=%d %dx%d ok=%lld\n",
+              (unsigned long)xwindow, offscreen, bounds, win_w, win_h, (long long)*result);
     return 1;
   }
   case GL_OP_EGL_SWAP:
@@ -2788,9 +3096,22 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       *result = eom_glx_swap();
       return 1;
     }
+    /* The X11 drawable may have been resized without an app viewport call:
+     * present the whole (resized) drawable, as a real EGL surface would. */
+    if (g_core_mode && xwindow) {
+      uint32_t bw = 0, bh = 0;
+      if (eom_x11_window_bounds_refresh((uint64_t)xwindow, &bw, &bh) && bw && bh)
+        core_resize((int)bw, (int)bh);
+    }
     *result = hw_present();
     return 1;
+  case GL_OP_EGL_IMAGE_TEXTURE:
+    *result = (int64_t)egl_image_texture((GLenum)i[0], (uint64_t)i[1]);
+    return 1;
   default:
+    if (getenv("GLPROCDBG"))
+      fprintf(stderr, "[GL-OP-UNKNOWN] op=%u a0=%#llx a1=%#llx\n", c->op,
+              (unsigned long long)i[0], (unsigned long long)i[1]);
     return 0;
   }
   if (getenv("ELFONMAC_DEBUG")) {
@@ -2967,15 +3288,17 @@ static int ensure_xdisplay(void) {
   return xdisplay != NULL;
 }
 
-int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height) {
+static int window_bounds_query(uint64_t window, uint32_t *width,
+                               uint32_t *height, int refresh) {
   if (!ensure_xdisplay() || !window || !width || !height)
     return 0;
-  if (bounds_valid && bounds_window == window && bounds_hits++ < BOUNDS_CACHE_HITS) {
+  if (!refresh && bounds_valid && bounds_window == window &&
+      bounds_hits++ < BOUNDS_CACHE_HITS) {
     *width = bounds_width;
     *height = bounds_height;
     return 1;
   }
-  if (win_owned && (uint64_t)xwindow == window && win_w > 0 && win_h > 0) {
+  if (!refresh && win_owned && (uint64_t)xwindow == window && win_w > 0 && win_h > 0) {
     *width = (uint32_t)win_w;
     *height = (uint32_t)win_h;
     bounds_window = window;
@@ -3002,6 +3325,9 @@ int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height) {
     return 0;
   if (!w || !h || w > 4096 || h > 4096)
     return 0;
+  if (refresh && getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[BOUNDS] refresh win=%#llx -> %ux%u\n",
+            (unsigned long long)window, w, h);
   *width = w;
   *height = h;
   bounds_window = window;
@@ -3010,6 +3336,16 @@ int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height) {
   bounds_valid = 1;
   bounds_hits = 0;
   return 1;
+}
+
+int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height) {
+  return window_bounds_query(window, width, height, 0);
+}
+
+/* Resize tracking cannot use the short-lived cache or the size recorded at
+ * window creation: right after the app resized its window both are stale. */
+int eom_x11_window_bounds_refresh(uint64_t window, uint32_t *width, uint32_t *height) {
+  return window_bounds_query(window, width, height, 1);
 }
 
 static uint8_t mask_to_channel(unsigned long pixel, unsigned long mask) {
@@ -3058,6 +3394,16 @@ int eom_x11_present_rgba(uint64_t window, const uint8_t *pixels, uint32_t width,
             (unsigned long long)window, width, height);
   }
   return matches;
+}
+
+int eom_x11_present_argb32(uint64_t window, const uint8_t *pixels, uint32_t width,
+                           uint32_t height) {
+  uint32_t window_width = 0, window_height = 0;
+  if (!pixels || !eom_x11_window_bounds(window, &window_width, &window_height) ||
+      width > window_width || height > window_height || !ensure_xdisplay())
+    return 0;
+  return eom_x11_present_window_fmt(xdisplay, (Window)window, pixels, width, height, width * 4,
+                                    EOM_X11_FMT_ARGB32);
 }
 
 /* Chamada GL com argumentos em registradores (shim register-based). */

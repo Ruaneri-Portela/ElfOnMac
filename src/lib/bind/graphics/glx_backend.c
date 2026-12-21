@@ -21,6 +21,7 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/shape.h>
 #include <GL/glx.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -94,6 +95,9 @@ typedef struct {
   GLXContext ctx;
   GLXDrawable drawable; /* drawable the context is currently bound to */
   Window temp_win;    /* internal drawable used before win exists */
+  Window overlay;     /* child drawable created on the GLX connection */
+  int overlay_w, overlay_h;
+  int overlay_viewable; /* last observed map_state == IsViewable */
   int width, height;
   int core;
   int used;
@@ -115,6 +119,10 @@ static char g_last_error[192];
 static char g_renderer[128];
 static char g_version[128];
 static uint64_t g_swap_frames, g_swap_start_ns;
+/* EOM_GLX_SWAP_TRACE=1 logs every swap (geometry, map state, timing, checksum).
+ * Cached at init: the swap path must not call getenv per frame. */
+static int g_trace_swaps;
+static int g_swap_sync = 1; /* XSync after swap: swap completion before the next frame */
 /* Windows created on the GLX connection: their creator shares the GLX Xlib. */
 #define EOM_GLX_OWNED_WINDOWS 8
 static Window g_owned_windows[EOM_GLX_OWNED_WINDOWS];
@@ -226,6 +234,18 @@ static int load_x_symbol(void **out, const char *name) {
 static int open_glx_connection(void) {
   if (g_glx_dpy)
     return 1;
+  /* Sharing the application's connection is the default when both use the
+   * same Xlib image: XQuartz renders GLX output into a drawable only when the
+   * GLX context lives on that drawable's connection. Measured with a window on
+   * the app connection: separate connection -> swap displayed nothing;
+   * same connection -> swap displayed the rendered frame. Set
+   * EOM_GLX_USE_APP_DPY=0 to keep the old dedicated connection for debugging
+   * (rendering still works, presentation does not). */
+  const char *use_app = getenv("EOM_GLX_USE_APP_DPY");
+  if ((!use_app || strcmp(use_app, "0")) && g_app_dpy && same_xlib_image()) {
+    g_glx_dpy = g_app_dpy;
+    return 1;
+  }
   if (!g_xlib_lib || !x_open_display) {
     /* No separate XQuartz Xlib: only safe if the process shares one Xlib. */
     g_glx_dpy = g_app_dpy;
@@ -266,6 +286,12 @@ int eom_glx_init(Display *dpy) {
   g_glx_checked = 1;
   g_app_dpy = dpy;
   g_glx_mode = glx_mode_from_env();
+  g_trace_swaps = getenv("EOM_GLX_SWAP_TRACE") != NULL;
+  {
+    const char *sync = getenv("EOM_GLX_SWAP_SYNC");
+    if (sync && (!strcmp(sync, "0") || !strcmp(sync, "off")))
+      g_swap_sync = 0;
+  }
   if (g_glx_mode == EOM_GLX_OFF) {
     set_error("disabled by EOM_GLX_NATIVE=0");
     pthread_mutex_unlock(&g_glx_lock);
@@ -425,6 +451,14 @@ static GLXFBConfig choose_config(Display *dpy, Window win, unsigned long visual_
     target = x_visual_id_from_visual ? x_visual_id_from_visual(attr.visual)
                                      : XVisualIDFromVisual(attr.visual);
     screen = XScreenNumberOfScreen(attr.screen);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr,
+              "[EOM-GLX] win=%#lx attr %dx%d+%d+%d depth=%d class=%d map=%d visual=%#lx "
+              "cmap=%#lx border=%d override=%d backing=%d\n",
+              (unsigned long)win, attr.width, attr.height, attr.x, attr.y, attr.depth,
+              attr.class, attr.map_state, (unsigned long)target,
+              (unsigned long)attr.colormap, attr.border_width, attr.override_redirect,
+              attr.backing_store);
   } else if (visual_hint) {
     XVisualInfo tmpl = {.visualid = visual_hint};
     int found = 0;
@@ -546,6 +580,90 @@ static int bind_drawable(glx_context_slot *slot, GLXDrawable drawable) {
     return 0;
   slot->drawable = drawable;
   return 1;
+}
+
+/* The guest window belongs to the guest's own X11 connection (its real Linux
+ * libX11 talks to XQuartz over the socket), while GLX runs on the connection
+ * opened by ElfOnMac. XQuartz displays GLX output only for drawables created
+ * on the GLX connection (measured), so presentation targets an override-redirect
+ * child of the guest window, created here, sized to its client area. The child
+ * selects no events and has an empty input shape when XShape is available, so
+ * the guest keeps receiving all input. Returns 0 when the parent is not
+ * viewable or the child cannot be created. */
+static Window overlay_ensure(glx_context_slot *slot, XWindowAttributes *wa) {
+  Display *dpy = slot->dpy;
+  if (!dpy || !slot->win || !wa || !wa->visual || wa->width <= 0 || wa->height <= 0)
+    return 0;
+  if (!slot->overlay) {
+    XSetWindowAttributes swa = {0};
+    swa.colormap = wa->colormap;
+    swa.background_pixel = 0;
+    swa.border_pixel = 0;
+    swa.override_redirect = True;
+    swa.event_mask = 0;
+    slot->overlay = XCreateWindow(
+        dpy, slot->win, 0, 0, (unsigned)wa->width, (unsigned)wa->height, 0, wa->depth,
+        InputOutput, wa->visual,
+        CWColormap | CWBackPixel | CWBorderPixel | CWOverrideRedirect | CWEventMask, &swa);
+    if (!slot->overlay)
+      return 0;
+    int shape_event = 0, shape_error = 0;
+    if (XShapeQueryExtension(dpy, &shape_event, &shape_error))
+      XShapeCombineRectangles(dpy, slot->overlay, ShapeInput, 0, 0, NULL, 0, ShapeSet,
+                              Unsorted);
+    XMapWindow(dpy, slot->overlay);
+    XFlush(dpy);
+    /* The map is asynchronous: drawing/swap before the overlay is viewable
+     * can be lost, which made presentation intermittent. Wait (bounded) for
+     * IsViewable, exactly once at creation. */
+    int viewable = 0;
+    for (int attempt = 0; attempt < 500; attempt++) {
+      XWindowAttributes child;
+      if (XGetWindowAttributes(dpy, slot->overlay, &child) && child.map_state == IsViewable) {
+        viewable = 1;
+        break;
+      }
+      usleep(1000);
+      XSync(dpy, False);
+    }
+    slot->overlay_viewable = viewable;
+    slot->overlay_w = wa->width;
+    slot->overlay_h = wa->height;
+    if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GPU_REPORT") || g_trace_swaps)
+      fprintf(stderr,
+              "[EOM-GLX] overlay %#lx on guest window %#lx %dx%d parent_map=%d "
+              "viewable=%d wait_ms=%d\n",
+              (unsigned long)slot->overlay, (unsigned long)slot->win, wa->width, wa->height,
+              wa->map_state, viewable, viewable ? 0 : 500);
+  } else if (slot->overlay_w != wa->width || slot->overlay_h != wa->height) {
+    XResizeWindow(dpy, slot->overlay, (unsigned)wa->width, (unsigned)wa->height);
+    /* The resize must be processed before the next swap targets the new
+     * geometry; re-read the server's view instead of trusting the request. */
+    XSync(dpy, False);
+    XWindowAttributes child;
+    if (XGetWindowAttributes(dpy, slot->overlay, &child)) {
+      slot->overlay_w = child.width;
+      slot->overlay_h = child.height;
+      slot->overlay_viewable = child.map_state == IsViewable;
+    } else {
+      slot->overlay_w = wa->width;
+      slot->overlay_h = wa->height;
+    }
+    if (getenv("ELFONMAC_DEBUG") || g_trace_swaps)
+      fprintf(stderr, "[EOM-GLX] overlay %#lx resized to %dx%d viewable=%d\n",
+              (unsigned long)slot->overlay, slot->overlay_w, slot->overlay_h,
+              slot->overlay_viewable);
+  }
+  return slot->overlay;
+}
+
+static void overlay_destroy(glx_context_slot *slot) {
+  if (slot->overlay && slot->dpy) {
+    XDestroyWindow(slot->dpy, slot->overlay);
+    XFlush(slot->dpy);
+  }
+  slot->overlay = 0;
+  slot->overlay_w = slot->overlay_h = 0;
 }
 
 /* Internal drawable with the context's visual, used only while the guest's
@@ -714,6 +832,11 @@ int eom_glx_make_current_visual(Display *dpy, Window win, int core_request,
       pthread_mutex_unlock(&g_glx_lock);
       return 0;
     }
+  } else if (!owned) {
+    /* Guest window: present through an overlay owned by the GLX connection. */
+    Window overlay = overlay_ensure(slot, &wa);
+    if (overlay)
+      initial = overlay;
   }
   if (slot->drawable != initial && !bind_drawable(slot, initial)) {
     set_error("glXMakeCurrent failed on %s drawable %#lx",
@@ -747,23 +870,138 @@ static uint64_t monotonic_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t frame_checksum(const unsigned char *pixels, size_t bytes) {
+  uint64_t hash = UINT64_C(0xcbf29ce484222325);
+  for (size_t i = 0; i < bytes; i++) {
+    hash ^= pixels[i];
+    hash *= UINT64_C(0x100000001b3);
+  }
+  return hash;
+}
+
 int eom_glx_swap(void) {
   if (tls_slot < 0)
     return 0;
   glx_context_slot *slot = &g_slots[tls_slot];
   if (!slot->dpy || !slot->ctx)
     return 0;
-  if (slot->drawable != slot->win) {
-    XWindowAttributes wa;
-    if (!window_attributes(slot->dpy, slot->win, &wa))
-      return 0; /* guest window still not on the server: skip this frame */
-    if (!bind_drawable(slot, slot->win))
+  /* Keep the overlay (guest windows) or the window itself (owned drawables)
+   * as the presentation target, tracking parent resizes. */
+  Window target = slot->win;
+  XWindowAttributes wa;
+  if (!slot->win || !window_attributes(slot->dpy, slot->win, &wa))
+    return 0; /* guest window gone: skip this frame */
+  if (slot->overlay) {
+    target = overlay_ensure(slot, &wa);
+    if (!target)
+      return 0;
+  }
+  if (slot->drawable != target) {
+    if (!bind_drawable(slot, target))
       return 0;
     if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GPU_REPORT"))
-      fprintf(stderr, "[EOM-GLX] drawable switched to guest window %#lx\n",
-              (unsigned long)slot->win);
+      fprintf(stderr, "[EOM-GLX] drawable switched to %#lx (window %#lx)\n",
+              (unsigned long)target, (unsigned long)slot->win);
   }
-  p_swap_buffers(slot->dpy, slot->drawable);
+  typedef void (*finish_t)(void);
+  finish_t finish = (finish_t)eom_glx_resolve("glFinish");
+  uint64_t t0 = monotonic_ns();
+  if (finish)
+    finish();
+  uint64_t t1 = monotonic_ns();
+  /* Opt-in verification: the X11 backing store does not contain GLX output,
+   * so xwd/XGetImage cannot verify this path. Reads the back buffer and
+   * reports non-black/colored pixel counts plus a checksum; EOM_PRESENT_DUMP
+   * appends raw RGBA frames for offline inspection. */
+  uint64_t checksum = 0;
+  unsigned long nonblack = 0, colored = 0;
+  int verify = getenv("EOM_PRESENT_VERIFY") && (g_swap_frames % 60) == 0;
+  int vp_w = 0, vp_h = 0;
+  if (verify) {
+    typedef void (*read_pixels_t)(int, int, int, int, unsigned, unsigned, void *);
+    typedef void (*get_iv_t)(unsigned, int *);
+    read_pixels_t read_pixels = (read_pixels_t)eom_glx_resolve("glReadPixels");
+    get_iv_t get_iv = (get_iv_t)eom_glx_resolve("glGetIntegerv");
+    if (read_pixels && get_iv) {
+      int vp[4] = {0, 0, 0, 0};
+      get_iv(0x0BA2 /* GL_VIEWPORT */, vp);
+      vp_w = vp[2];
+      vp_h = vp[3];
+      unsigned char *frame = (unsigned char *)malloc((size_t)vp[2] * (size_t)vp[3] * 4u);
+      if (frame) {
+        read_pixels(0, 0, vp[2], vp[3], 0x1908 /* GL_RGBA */, 0x1401, frame);
+        for (size_t i = 0; i < (size_t)vp[2] * (size_t)vp[3]; i++) {
+          unsigned char r = frame[i * 4], g = frame[i * 4 + 1], b = frame[i * 4 + 2];
+          if (!r && !g && !b)
+            continue;
+          nonblack++;
+          unsigned char mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          unsigned char mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          if (mx - mn > 30)
+            colored++;
+        }
+        checksum = frame_checksum(frame, (size_t)vp[2] * (size_t)vp[3] * 4u);
+        fprintf(stderr,
+                "[EOM-GLX] verify frame=%llu vp=%dx%d nonblack=%lu colored=%lu "
+                "checksum=%#llx\n",
+                (unsigned long long)g_swap_frames, vp[2], vp[3], nonblack, colored,
+                (unsigned long long)checksum);
+        const char *dump = getenv("EOM_PRESENT_DUMP");
+        if (dump && *dump) {
+          FILE *fp = fopen(dump, "ab");
+          if (fp) {
+            fwrite(frame, 1, (size_t)vp[2] * (size_t)vp[3] * 4u, fp);
+            fclose(fp);
+          }
+        }
+        free(frame);
+      }
+    }
+  }
+  int swap_xerror = 0;
+  if (g_trace_swaps) {
+    g_probe_xerror = 0;
+    XErrorHandler old = x_set_error_handler ? x_set_error_handler(probe_error_handler)
+                                            : XSetErrorHandler(probe_error_handler);
+    p_swap_buffers(slot->dpy, slot->drawable);
+    if (x_sync)
+      x_sync(slot->dpy, False);
+    else
+      XSync(slot->dpy, False);
+    swap_xerror = g_probe_xerror;
+    if (x_set_error_handler)
+      x_set_error_handler(old);
+    else
+      XSetErrorHandler(old);
+  } else {
+    p_swap_buffers(slot->dpy, slot->drawable);
+  }
+  uint64_t t2 = monotonic_ns();
+  if (g_swap_sync && !g_trace_swaps) {
+    /* The swap request is asynchronous: without this the next frame can
+     * redraw the buffer being copied to the window. */
+    if (x_sync)
+      x_sync(slot->dpy, False);
+    else
+      XSync(slot->dpy, False);
+  }
+  uint64_t t3 = monotonic_ns();
+  if (g_trace_swaps) {
+    XWindowAttributes child = {0};
+    int have_child = slot->overlay && XGetWindowAttributes(slot->dpy, slot->overlay, &child);
+    fprintf(stderr,
+            "[EOM-GLX] swap frame=%llu target=%#lx drawable=%#lx overlay=%#lx "
+            "geom=%dx%d+%d+%d parent=%dx%d+%d+%d map=%d parent_map=%d finish_us=%llu "
+            "swap_us=%llu sync_us=%llu xerror=%d verify=%d vp=%dx%d nonblack=%lu "
+            "colored=%lu checksum=%#llx\n",
+            (unsigned long long)g_swap_frames, (unsigned long)target,
+            (unsigned long)slot->drawable, (unsigned long)slot->overlay,
+            have_child ? child.width : 0, have_child ? child.height : 0,
+            have_child ? child.x : 0, have_child ? child.y : 0, wa.width, wa.height,
+            wa.x, wa.y, have_child ? child.map_state : -1, wa.map_state, (t1 - t0) / 1000,
+            (t2 - t1) / 1000, (t3 - t2) / 1000, swap_xerror, verify, vp_w, vp_h, nonblack,
+            colored, (unsigned long long)checksum);
+  }
   g_swap_frames++;
   uint64_t now = monotonic_ns();
   if (!g_swap_start_ns)
@@ -823,11 +1061,23 @@ Window eom_glx_create_window(unsigned width, unsigned height) {
   if (win && x_map_window) {
     x_map_window(g_glx_dpy, win);
     /* Synchronous so the drawable is usable immediately (the first readback
-     * is otherwise racy). */
+     * is otherwise racy). quartz-wm maps the window asynchronously, so wait
+     * (bounded) for IsViewable instead of trusting the map request. */
     if (x_sync)
       x_sync(g_glx_dpy, False);
     else if (x_flush)
       x_flush(g_glx_dpy);
+    for (int attempt = 0; attempt < 500; attempt++) {
+      XWindowAttributes attr;
+      if (x_get_window_attributes && x_get_window_attributes(g_glx_dpy, win, &attr) &&
+          attr.map_state == IsViewable)
+        break;
+      usleep(1000);
+      if (x_sync)
+        x_sync(g_glx_dpy, False);
+      else
+        XSync(g_glx_dpy, False);
+    }
   }
   if (win) {
     for (int i = 0; i < EOM_GLX_OWNED_WINDOWS; i++)
@@ -862,6 +1112,7 @@ void eom_glx_shutdown(void) {
   for (int i = 0; i < EOM_GLX_MAX_CONTEXTS; i++) {
     glx_context_slot *s = &g_slots[i];
     if (s->used && s->ctx) {
+      overlay_destroy(s);
       p_destroy_context(s->dpy, s->ctx);
       memset(s, 0, sizeof(*s));
     }

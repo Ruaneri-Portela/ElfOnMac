@@ -21,6 +21,29 @@ int eom_x11_present_rgba(uint64_t window, const uint8_t *pixels, uint32_t width,
   return 0;
 }
 
+int eom_x11_present_argb32(uint64_t window, const uint8_t *pixels, uint32_t width,
+                           uint32_t height) {
+  (void)window;
+  (void)pixels;
+  (void)width;
+  (void)height;
+  return 0;
+}
+
+/* The dispatcher resolves DRM PRIME tokens through the video bridge; this
+ * unit test exercises only invalid requests, so the import never resolves. */
+int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurface,
+                                    unsigned *width, unsigned *height) {
+  (void)token;
+  (void)frame;
+  (void)iosurface;
+  (void)width;
+  (void)height;
+  return -1;
+}
+
+void eom_video_token_release(void *frame) { (void)frame; }
+
 int main(void) {
   char icd[64];
   assert(eom_vulkan_icd_library(

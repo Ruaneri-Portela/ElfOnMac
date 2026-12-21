@@ -28,7 +28,7 @@ The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy
 ## Launch interface
 
 ```text
-ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi] [--sensors]
+ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi] [--sensors]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -37,6 +37,7 @@ ElfOnMac [--root DIR] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--v
 | Option | Behaviour |
 | --- | --- |
 | `--root DIR`, `--chroot DIR` | Translate paths relative to a guest root directory |
+| `--no-root` | Forward the invoking user's uid/gid/groups to the guest instead of presenting `--root` as uid/gid 0 |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Repeatable directory mapping into an absolute guest path |
 | `--bind /absolute/path` | Map the same path in host and guest |
 | `--x11` | Verify the X11 display named by `DISPLAY` (XQuartz) and expose its socket and `XAUTHORITY` inside `--root`; aborts before the guest starts if the display is unusable |
@@ -118,10 +119,11 @@ With `--root DIR` the guest is confined to `DIR` plus the declared binds:
 - **Paths**: absolute guest paths resolve under `DIR`; binds win by longest prefix; `/Users/<user>` is translated to `/home/<user>` (and `HOME` is rewritten accordingly).
 - **/dev**: a synthetic directory under the session tmp root (`EOM_TMP_DIR`, stable across execs) exposes host devices under Linux names: `null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`, `pts/N` (mapped to `ttysNNN`), `stdin`/`stdout`/`stderr`, and `sd[a-z][N]` aliases for `/dev/disk*`. The rootfs `/dev` contents are not shown.
 - **/tmp**: the rootfs `DIR/tmp` by default; `--tmp DIR2` forces `DIR2` instead (also in non-chroot runs).
-- **Mounts**: `/proc/mounts`, `/proc/self/mounts` and `/proc/<pid>/mountinfo` list only `/dev/root /` plus the binds, never the host mount table.
+- **Mounts**: `/proc/mounts`, `/proc/self/mounts` and `/proc/<pid>/mountinfo` list only `/dev/eom /` plus the binds, never the host mount table. Bind sources are reported under `/dev/eom/<name>`, and host paths in `/proc/<pid>/maps` are rewritten to the guest view (`/dev/eom/<name>` when outside the root).
 - **Processes**: `/proc` lists processes from guest sessions using the same root directory (plus virtual pid 1), including across separate launcher instances; sessions using different roots stay hidden. `/proc/<pid>` for unrelated host processes is not materialized. This is visibility emulation, not a security boundary.
 - **Blocks**: `/proc/partitions` and `/sys/block` are derived from the mapped `/dev` (`sd*`), not from host disks.
-- **Credentials**: `/proc` status files report uid/gid 0 (root); `id`, `setuid` and friends use the virtual credential layer.
+- **Credentials**: `/proc` status files report uid/gid 0 (root); `id`, `setuid` and friends use the virtual credential layer. With `--no-root` the guest sees the invoking user (uid/gid/groups and passwd/group entries) instead, while the root remains the same.
+- **Environment**: the macOS environment is not forwarded into the guest. Only OS-neutral variables (`TERM`, `LANG`/`LC_*`, `TZ`, proxy variables) survive; `HOME`, `USER`, `LOGNAME`, `PATH`, `PWD`, `TMPDIR`, `DISPLAY`, `LD_LIBRARY_PATH` and the forwarded service variables are rebuilt from the guest view, and path lists are filtered to entries that exist inside the root.
 - **Network**: governed by `--net` (default: none inside `--root`).
 
 This emulation is a convenience layer, not a security boundary: binds and the host user's permissions still apply.

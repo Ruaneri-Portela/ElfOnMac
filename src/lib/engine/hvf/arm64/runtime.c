@@ -796,6 +796,7 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         host_argv[hn++] = (char *)self;
         host_argv[hn++] = "--backend=hvf";
         if (root && *root) { host_argv[hn++] = "--root"; host_argv[hn++] = (char *)root; }
+        if (g_guest_forward_user) host_argv[hn++] = "--no-root";
         const char *net = lfs_net_spec();
         if (net && *net) { host_argv[hn++] = "--net"; host_argv[hn++] = (char *)net; }
         host_argv[hn++] = guest_argc ? guest_argv[0] : path;
@@ -1162,6 +1163,7 @@ static void checkpoint_launch(void) {
     host_argv[n++] = (char *)self;
     host_argv[n++] = "--backend=hvf";
     if (root && *root) { host_argv[n++] = "--root"; host_argv[n++] = (char *)root; }
+    if (g_guest_forward_user) host_argv[n++] = "--no-root";
     if (net && *net) { host_argv[n++] = "--net"; host_argv[n++] = (char *)net; }
     host_argv[n++] = (char *)(name && *name ? name : "restore");
     host_argv[n] = NULL;
@@ -1791,6 +1793,7 @@ int eom_hvf_run(int argc, const char **argv)
         }
         /* Same synthetic /dev as the native engine: it lives under the
          * session tmp root and the shared path resolver maps it. */
+        eom_launcher_exec_set(eom_launcher_path());
         if (eom_tmp_init(NULL) || eom_dev_init(root)) {
             perror("hvf: init /dev");
             eom_root_session_close(); close(g->root);

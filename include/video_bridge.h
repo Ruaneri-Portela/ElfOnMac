@@ -19,6 +19,10 @@ enum eom_video_operation {
   EOM_VIDEO_DOWNLOAD_SURFACE,
   EOM_VIDEO_UNREGISTER_SURFACE,
   EOM_VIDEO_ALIAS_SURFACE,
+  /* DRM PRIME interop: input is the surface key, handle is an existing
+   * token or zero, output receives the stable host token. */
+  EOM_VIDEO_EXPORT_SURFACE,
+  EOM_VIDEO_RELEASE_TOKEN,
 };
 
 enum eom_video_profile {
@@ -51,6 +55,16 @@ typedef struct {
 /* Open returns a positive session handle, encode returns the length in bytes.
  * Close and decode return zero. All failures return a negative value. */
 #ifdef __APPLE__
+/* Resolve a token exported by EOM_VIDEO_EXPORT_SURFACE. The returned frame is
+ * retained (opaque CVPixelBufferRef) and must be passed to
+ * eom_video_token_release. */
+int eom_video_token_retain(uint64_t token, void **frame, unsigned *width, unsigned *height);
+void eom_video_token_release(void *frame);
+/* Same retain, plus the IOSurface backing the frame (borrowed for the life of
+ * the retained frame). Returns -1 when the token is unknown or has no
+ * IOSurface-backed native frame. */
+int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurface,
+                                    unsigned *width, unsigned *height);
 long eom_video_dispatch(uint64_t request);
 int eom_host_video_active(void);
 #else

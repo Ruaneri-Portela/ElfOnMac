@@ -96,6 +96,20 @@ cl_mem clCreateBuffer(cl_context context, cl_mem_flags flags, size_t size,
   return (cl_mem)(uintptr_t)invoke(EOM_CL_CREATE_BUFFER, P(context), U(flags),
                                    U(size), P(host), P(err), 0, 0, 0, 0);
 }
+cl_mem clCreateSubBuffer(cl_mem buffer, cl_mem_flags flags,
+                         cl_uint buffer_create_type,
+                         const void *buffer_create_info, cl_int *err) {
+  return (cl_mem)(uintptr_t)invoke(EOM_CL_CREATE_SUB_BUFFER, P(buffer), U(flags),
+                                   U(buffer_create_type), P(buffer_create_info),
+                                   P(err), 0, 0, 0, 0);
+}
+cl_mem clCreateImage(cl_context context, cl_mem_flags flags,
+                     const void *image_format, const void *image_desc,
+                     void *host, cl_int *err) {
+  return (cl_mem)(uintptr_t)invoke(EOM_CL_CREATE_IMAGE, P(context), U(flags),
+                                   P(image_format), P(image_desc), P(host),
+                                   P(err), 0, 0, 0);
+}
 cl_int clReleaseMemObject(cl_mem memory) {
   return (cl_int)invoke(EOM_CL_RELEASE_MEM_OBJECT, P(memory), 0, 0, 0, 0,
                         0, 0, 0, 0);

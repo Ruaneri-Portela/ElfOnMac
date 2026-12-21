@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #include "guest_paths.h"
+#include "guest_drm.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -427,6 +428,14 @@ const char *eom_bind_target(size_t i) { return i < nbind ? binds[i].target : NUL
  * componente (que os interpretaria no espaco de nomes do convidado). */
 static char g_dev_root[EOM_PATH_CAP];
 const char *eom_dev_root(void) { return g_dev_root; }
+/* Executavel do launcher, exposto ao convidado como /dev/eom. */
+static char g_launcher_exec[EOM_PATH_CAP];
+void eom_launcher_exec_set(const char *path) {
+  if (path && *path)
+    snprintf(g_launcher_exec, sizeof(g_launcher_exec), "%s", path);
+  else
+    g_launcher_exec[0] = 0;
+}
 
 /* ---- blocos visiveis no /dev sintetico (--block) ------------------ */
 #define EOM_MAX_BLOCKS 64
@@ -697,6 +706,26 @@ int eom_dev_init(const char *root) {
   for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++)
     dev_node(g_dev_root, nodes[i][0], nodes[i][1]);
   {
+    /* /dev/eom e o executavel do launcher. Sempre um symlink, nunca um
+     * hardlink: o dyld resolve @loader_path pelo nome do vnode do executavel
+     * e qualquer hardlink (este diretorio /dev, sem lib/) pode virar a base,
+     * quebrando o carregamento de @loader_path/lib/libcapstone.*. O readlink
+     * do convidado ja e remapeado para a visao do convidado em hook_readlink.
+     * Sem o caminho (testes) mantem o diretorio. */
+    char eomnode[EOM_PATH_CAP];
+    if (snprintf(eomnode, sizeof(eomnode), "%s/eom", g_dev_root) >= (int)sizeof(eomnode))
+      return -1;
+    struct stat es;
+    if (lstat(eomnode, &es) != 0) {
+      if (g_launcher_exec[0]) {
+        if (symlink(g_launcher_exec, eomnode))
+          return -1;
+      } else if (mkdir(eomnode, 0555) && errno != EEXIST) {
+        return -1;
+      }
+    }
+  }
+  {
     /* Forwarded service files are masked by the path resolver; these empty
      * directories only make the services visible in /dev listings. */
     static const char *const services[] = {"x11", "pulseaudio"};
@@ -753,6 +782,27 @@ int eom_dev_init(const char *root) {
   snprintf(sub, sizeof(sub), "%s/mqueue", g_dev_root);
   if ((mkdir(sub, 01777) && errno != EEXIST) || chmod(sub, 01777))
     return -1;
+  /* Virtual DRM nodes: /dev/dri/{card0,renderD128}. The files carry the
+   * eom_drm_descriptor header; hook_ioctl serves the DRM requests. */
+  if (eom_drm_init(g_dev_root))
+    return -1;
+  /* Also expose them without a chroot: the host /dev has no dri tree, and
+   * explicit masks keep every other host device untouched. */
+  {
+    static const char *const dri[] = {
+        "/dev/dri",
+        "/dev/dri/card0",
+        "/dev/dri/renderD128",
+        "/dev/dri/by-path",
+        "/dev/dri/by-path/platform-elfonmac-card0",
+        "/dev/dri/by-path/platform-elfonmac-render",
+    };
+    for (size_t i = 0; i < sizeof(dri) / sizeof(dri[0]); i++) {
+      char host[EOM_PATH_CAP];
+      if (snprintf(host, sizeof(host), "%s%s", g_dev_root, dri[i] + 4) < (int)sizeof(host))
+        (void)mask_add(dri[i], host);
+    }
+  }
   chmod(g_dev_root, 0555);
   return 0;
 }
@@ -848,6 +898,52 @@ int eom_path_reverse(const char *root, const char *proc, const char *host, char 
     return error(ENOENT);
   const char *rest = host + strlen(root);
   return copy(out, cap, *rest ? rest : "/");
+}
+
+/* Visao do convidado sem expor o host: rebaseia a raiz, binds, /dev e /tmp;
+ * o resto (bibliotecas do launcher, sockets do host, tmp da sessao) vira
+ * /dev/eom/<nome>. */
+int eom_path_guest_view(const char *root, const char *host, char *out, size_t cap) {
+  if (!host || host[0] != '/')
+    return error(EINVAL);
+  if (!strcmp(host, "/"))
+    return copy(out, cap, "/");
+  if (!root || !*root)
+    return copy(out, cap, host);
+  if (g_dev_root[0] && prefix(host, g_dev_root))
+    return join(out, cap, "/dev", host + strlen(g_dev_root));
+  if (g_dev_root[0] && !strncmp(host, "/dev/", 5)) {
+    /* Device node do host exposto no /dev sintetico do convidado. */
+    char node[EOM_PATH_CAP];
+    struct stat st;
+    if (snprintf(node, sizeof(node), "%s%s", g_dev_root, host + 4) < (int)sizeof(node) &&
+        lstat(node, &st) == 0)
+      return copy(out, cap, host);
+  }
+  if (g_tmp_root[0] && prefix(host, g_tmp_root))
+    return join(out, cap, "/tmp", host + strlen(g_tmp_root));
+  const binding *best = NULL;
+  for (size_t i = 0; i < nbind; i++)
+    if (prefix(host, binds[i].source) &&
+        (!best || strlen(binds[i].source) > strlen(best->source)))
+      best = &binds[i];
+  if (best)
+    return join(out, cap, best->target, host + strlen(best->source));
+  for (size_t i = 0; i < g_nmask; i++)
+    if (!strcmp(host, g_masks[i].host))
+      return copy(out, cap, g_masks[i].guest);
+  if (strcmp(root, "/")) {
+    if (prefix(host, root)) {
+      const char *rest = host + strlen(root);
+      return copy(out, cap, *rest ? rest : "/");
+    }
+  } else if (access(host, F_OK) == 0) {
+    /* chroot nativo: o que existe dentro da raiz ja e caminho do convidado. */
+    return copy(out, cap, host);
+  }
+  const char *base = strrchr(host, '/');
+  (void)base;
+  return copy(out, cap, "/dev/eom");
 }
 
 static int fd_path(int fd, char *out, size_t cap) {

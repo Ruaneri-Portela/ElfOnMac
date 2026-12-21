@@ -1,6 +1,7 @@
 /* Linux eventfd / epoll / timerfd semantics fixtures. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -223,6 +225,19 @@ static void test_timerfd(void) {
   int n = epoll_wait(efd, &out, 1, 2000);
   CHECK(n == 1 && out.data.fd == fd, "timerfd epoll wait n=%d", n);
   close(efd);
+
+  /* Darwin drops kqueues on fork. The next open can reuse the timer's fd. */
+  pid_t child = fork();
+  if (child == 0) {
+    int file = open("/dev/null", O_RDONLY);
+    if (file < 0 || (file != fd && dup2(file, fd) < 0))
+      _exit(2);
+    _exit(read(fd, &exp, sizeof(exp)) == 0 ? 0 : 1);
+  }
+  int status = 0;
+  CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 0,
+        "child read from reused timerfd: status=%d", status);
   close(fd);
 }
 

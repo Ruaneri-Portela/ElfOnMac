@@ -768,7 +768,7 @@ static long hook_syscall_dispatch(amd64_regs_t *r) {
             nr, a0, a1, a2, a3, a4, a5, (unsigned long long)r->rip);
   extern int64_t elf_gl_regcall(uint32_t,uint64_t,uint64_t,uint64_t,
                                 uint64_t,uint64_t,uint64_t);
-  if (nr >= 0x1001 && nr <= 0x1100)
+  if (nr >= 0x1001 && nr <= 0x1200)
     return elf_gl_regcall((uint32_t)(nr - 0x1000), (uint64_t)a0,
                           (uint64_t)a1, (uint64_t)a2, (uint64_t)a3,
                           (uint64_t)a4, (uint64_t)a5);

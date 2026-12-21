@@ -391,6 +391,65 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
       memcpy((void *)(uintptr_t)a[4], &host_error, sizeof(host_error));
     return native && host_error == CL_SUCCESS ? (int64_t)guest : 0;
   }
+  case EOM_CL_CREATE_SUB_BUFFER: {
+    uintptr_t parent = lookup_handle(EOM_OPENCL_HANDLE_MEMORY, a[0]);
+    if (!parent)
+      return write_error(a[4], CL_INVALID_MEM_OBJECT);
+    if ((cl_uint)a[2] != CL_BUFFER_CREATE_TYPE_REGION ||
+        !valid_range(a[3], sizeof(cl_buffer_region), 0) ||
+        validate_optional_output(a[4], sizeof(cl_int)) != CL_SUCCESS)
+      return write_error(a[4], CL_INVALID_VALUE);
+    cl_buffer_region region;
+    memcpy(&region, (const void *)(uintptr_t)a[3], sizeof(region));
+    if (region.size == 0 || region.origin + region.size < region.origin)
+      return write_error(a[4], CL_INVALID_VALUE);
+    cl_int host_error = CL_SUCCESS;
+    cl_mem native = clCreateSubBuffer((cl_mem)parent, (cl_mem_flags)a[1],
+                                      CL_BUFFER_CREATE_TYPE_REGION, &region, &host_error);
+    uintptr_t guest = 0;
+    if (native &&
+        insert_handle(EOM_OPENCL_HANDLE_MEMORY, (uintptr_t)native, &guest) != CL_SUCCESS) {
+      clReleaseMemObject(native);
+      host_error = CL_OUT_OF_HOST_MEMORY;
+    }
+    if (a[4])
+      memcpy((void *)(uintptr_t)a[4], &host_error, sizeof(host_error));
+    return native && host_error == CL_SUCCESS ? (int64_t)guest : 0;
+  }
+  case EOM_CL_CREATE_IMAGE: {
+    uintptr_t context = lookup_handle(EOM_OPENCL_HANDLE_CONTEXT, a[0]);
+    if (!context)
+      return write_error(a[5], CL_INVALID_CONTEXT);
+    if (!valid_range(a[2], sizeof(cl_image_format), 0) ||
+        !valid_range(a[3], sizeof(cl_image_desc), 0) ||
+        validate_optional_output(a[5], sizeof(cl_int)) != CL_SUCCESS ||
+        (a[4] && !valid_range(a[4], 1, 0)))
+      return write_error(a[5], CL_INVALID_VALUE);
+    cl_image_format format;
+    cl_image_desc desc;
+    memcpy(&format, (const void *)(uintptr_t)a[2], sizeof(format));
+    memcpy(&desc, (const void *)(uintptr_t)a[3], sizeof(desc));
+    /* The descriptor may embed a cl_mem (image from buffer): translate the
+     * guest handle to the host object, never pass the guest token down. */
+    if (desc.buffer) {
+      uintptr_t embedded = lookup_handle(EOM_OPENCL_HANDLE_MEMORY, (uintptr_t)desc.buffer);
+      if (!embedded)
+        return write_error(a[5], CL_INVALID_MEM_OBJECT);
+      desc.buffer = (cl_mem)embedded;
+    }
+    cl_int host_error = CL_SUCCESS;
+    cl_mem native = clCreateImage((cl_context)context, (cl_mem_flags)a[1], &format, &desc,
+                                  (void *)(uintptr_t)a[4], &host_error);
+    uintptr_t guest = 0;
+    if (native &&
+        insert_handle(EOM_OPENCL_HANDLE_MEMORY, (uintptr_t)native, &guest) != CL_SUCCESS) {
+      clReleaseMemObject(native);
+      host_error = CL_OUT_OF_HOST_MEMORY;
+    }
+    if (a[5])
+      memcpy((void *)(uintptr_t)a[5], &host_error, sizeof(host_error));
+    return native && host_error == CL_SUCCESS ? (int64_t)guest : 0;
+  }
   case EOM_CL_RELEASE_MEM_OBJECT: {
     uintptr_t native = lookup_handle(EOM_OPENCL_HANDLE_MEMORY, a[0]);
     if (!native)

@@ -4,6 +4,7 @@ set(COMMON_SOURCES
   src/lib/syscall/linux_dispatch.c
   src/lib/syscall/vectored_io.c
   src/lib/fs/virtual_fs.c
+  src/lib/fs/drm_device.c
   src/lib/proc/threading.c
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
@@ -19,6 +20,7 @@ set(COMMON_SOURCES
   src/lib/bind/graphics/video_bridge.c
   src/lib/bind/graphics/video_toolbox.c
   src/lib/bind/graphics/macos_window.m
+  src/lib/bind/graphics/gpu_interop.m
   src/lib/bind/graphics/vulkan_bridge.c
   src/lib/bind/audio/openal_bridge.c
   src/lib/core/elf/dynamic_loader.c
@@ -193,7 +195,7 @@ endif()
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
 target_include_directories(ElfOnMacCore PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
-target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenGL")
+target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenGL" "-framework IOSurface")
 target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenCL")
 target_link_libraries(ElfOnMacCore PRIVATE
   "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")

@@ -32,6 +32,8 @@
   X(glColorMask) \
   X(glColorMaterial) \
   X(glColorPointer) \
+  X(glCompressedTexImage2D) \
+  X(glCompressedTexSubImage2D) \
   X(glCopyTexSubImage2D) \
   X(glCullFace) \
   X(glDeleteFramebuffersEXT) \
@@ -62,6 +64,7 @@
   X(glGenLists) \
   X(glGenRenderbuffersEXT) \
   X(glGenTextures) \
+  X(glGenerateMipmap) \
   X(glGetDoublev) \
   X(glGetError) \
   X(glGetFloatv) \
@@ -178,6 +181,10 @@ static __typeof__(&glColorMaterial) eom_glColorMaterial;
 #define glColorMaterial (*eom_glColorMaterial)
 static __typeof__(&glColorPointer) eom_glColorPointer;
 #define glColorPointer (*eom_glColorPointer)
+static __typeof__(&glCompressedTexImage2D) eom_glCompressedTexImage2D;
+#define glCompressedTexImage2D (*eom_glCompressedTexImage2D)
+static __typeof__(&glCompressedTexSubImage2D) eom_glCompressedTexSubImage2D;
+#define glCompressedTexSubImage2D (*eom_glCompressedTexSubImage2D)
 static __typeof__(&glCopyTexSubImage2D) eom_glCopyTexSubImage2D;
 #define glCopyTexSubImage2D (*eom_glCopyTexSubImage2D)
 static __typeof__(&glCullFace) eom_glCullFace;
@@ -238,6 +245,8 @@ static __typeof__(&glGenRenderbuffersEXT) eom_glGenRenderbuffersEXT;
 #define glGenRenderbuffersEXT (*eom_glGenRenderbuffersEXT)
 static __typeof__(&glGenTextures) eom_glGenTextures;
 #define glGenTextures (*eom_glGenTextures)
+static __typeof__(&glGenerateMipmap) eom_glGenerateMipmap;
+#define glGenerateMipmap (*eom_glGenerateMipmap)
 static __typeof__(&glGetDoublev) eom_glGetDoublev;
 #define glGetDoublev (*eom_glGetDoublev)
 static __typeof__(&glGetError) eom_glGetError;

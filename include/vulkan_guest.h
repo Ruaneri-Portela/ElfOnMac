@@ -187,6 +187,29 @@ typedef struct VkImageSubresourceLayout {
 #define VK_ERROR_EXTENSION_NOT_PRESENT (-7)
 #define VK_ERROR_INCOMPATIBLE_DRIVER (-9)
 #define VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)
+#define VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003)
+#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR 1000074000
+#define VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR 1000074001
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT 0x00000001u
+/* Linux DRM PRIME fds in the guest are ElfOnMac descriptors; the DMA_BUF
+ * handle type is accepted only for descriptors produced by this process. */
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT 0x00000200u
+
+/* Linux DRM PRIME import: the fd carries an eom_drm_descriptor (guest_drm.h).
+ * The bridge resolves its opaque host token; the guest never sees a native
+ * pointer, Mach port or IOSurface id. */
+typedef struct VkImportMemoryFdInfoKHR {
+  VkStructureType sType;
+  const void *pNext;
+  uint32_t handleType;
+  int fd;
+} VkImportMemoryFdInfoKHR;
+
+typedef struct VkMemoryFdPropertiesKHR {
+  VkStructureType sType;
+  void *pNext;
+  uint32_t memoryTypeBits;
+} VkMemoryFdPropertiesKHR;
 #define VK_PHYSICAL_DEVICE_TYPE_OTHER 0
 #define VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU 1
 #define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU 2
@@ -288,5 +311,7 @@ VkResult vkGetImageSubresourceLayout(VkDevice device, void *image,
                                     VkImageSubresourceLayout *layout);
 void vkCmdUpdateBuffer(void *command_buffer, void *dst_buffer, uint64_t dst_offset,
                        uint64_t data_size, const void *data);
+VkResult vkGetMemoryFdPropertiesKHR(VkDevice device, uint32_t handle_type, int fd,
+                                   VkMemoryFdPropertiesKHR *properties);
 
 #endif

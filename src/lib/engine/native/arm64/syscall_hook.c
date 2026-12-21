@@ -845,7 +845,7 @@ void eom_syscall_ring_dump(void) {
 void *get_syscall_function(int nr) {
   g_eom_syscalls++;
   syscall_ring_record(nr);
-  if (nr >= 0x1001 && nr <= 0x1100) {
+  if (nr >= 0x1001 && nr <= 0x1200) {
     g_gl_op = (uint32_t)(nr - 0x1000);
     return (void *)arm64_gl_call;
   }

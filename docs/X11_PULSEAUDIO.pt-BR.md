@@ -210,7 +210,7 @@ convidado → caminhos do host. Os diretórios `/dev/x11` e
 open/stat/connect no nome listado resolve direto para o arquivo real do
 host. Não há symlink, hard link nem bind mount, então:
 
-- `df` e `/proc/mounts` do convidado não mostram nada além de `/dev/root`;
+- `df` e `/proc/mounts` do convidado não mostram nada além de `/dev/eom`;
 - `ls -la /dev/x11` e `/dev/pulseaudio` mostram arquivos normais (sem
   setas para caminhos do host);
 - `cd /dev/x11 && ls` também funciona.

@@ -9,6 +9,7 @@
 #include "x18_abi.h"
 #include "host_compat.h"
 #include "guest_paths.h"
+#include "guest_drm.h"
 #include "guest_vm.h"
 #include "guest_limits.h"
 #include "guest_exec.h"
@@ -277,6 +278,48 @@ static int materialize_sys_tree(const char *guest, const char *host, unsigned de
 /* Raiz de chroot do convidado (caminho real no host), vazia se nao ha. */
 const char *g_chroot_dir;
 const char *g_loader_abs;
+/* --no-root: encaminha a identidade do usuario que iniciou o launcher em vez
+ * de apresentar o chroot como uid/gid 0. */
+int g_guest_forward_user;
+
+static uint32_t forwarded_id(const char *env, uint32_t fallback) {
+  if (getuid() == 0) {
+    const char *s = getenv(env);
+    if (s && *s) {
+      char *end = NULL;
+      unsigned long v = strtoul(s, &end, 10);
+      if (end && !*end)
+        return (uint32_t)v;
+    }
+  }
+  return fallback;
+}
+
+uint32_t eom_guest_uid(void) {
+  if (g_chroot_dir && *g_chroot_dir && !g_guest_forward_user)
+    return 0;
+  uint32_t uid = (uint32_t)getuid();
+  return g_guest_forward_user ? forwarded_id("SUDO_UID", uid) : uid;
+}
+
+uint32_t eom_guest_gid(void) {
+  if (g_chroot_dir && *g_chroot_dir && !g_guest_forward_user)
+    return 0;
+  uint32_t gid = (uint32_t)getgid();
+  return g_guest_forward_user ? forwarded_id("SUDO_GID", gid) : gid;
+}
+
+/* Supplementary groups of the forwarded user (primary group included). */
+static int forwarded_groups(gid_t *out, int max) {
+  int n = -1;
+  struct passwd *pw = getpwuid((uid_t)eom_guest_uid());
+  int cap = max;
+  if (pw && getgrouplist(pw->pw_name, (int)eom_guest_gid(), (int *)out, &cap) >= 0)
+    n = cap;
+  if (n < 0)
+    n = getgroups(max, out);
+  return n;
+}
 
 /* JIT W^X state per thread, with the call site of the last enable, so a crash
  * report can show who re-protected the arena. */
@@ -920,30 +963,44 @@ static void proc_ensure_pid_dir(int pid) {
     snprintf(fp, sizeof(fp), "%s/task/%d/%s", dir, pid, files[i]);
     proc_touch(fp);
   }
-  /* exe: caminho do executavel real do processo */
+  /* exe: caminho do executavel real do processo (na visao do convidado) */
   char lp[600];
   snprintf(lp, sizeof(lp), "%s/exe", dir);
-  struct stat lst;
-  if (lstat(lp, &lst) != 0) {
+  {
     char target[1024] = {0};
     if (pid == getpid() && g_guest_elf)
       snprintf(target, sizeof(target), "%s", g_guest_elf);
     else if (proc_pidpath(pid, target, sizeof(target)) <= 0)
       snprintf(target, sizeof(target), "/");
-    symlink(target, lp);
+    else if (g_chroot_dir && *g_chroot_dir) {
+      char view[EOM_PATH_CAP];
+      if (!eom_path_guest_view(g_chroot_dir, target, view, sizeof(view)))
+        snprintf(target, sizeof(target), "%s", view);
+    }
+    proc_replace_symlink(target, lp);
   }
   /* cwd/root */
   snprintf(lp, sizeof(lp), "%s/cwd", dir);
-  if (lstat(lp, &lst) != 0) {
-    char cwd[1024];
+  if (pid == getpid()) {
+    char cwd[1024], view[EOM_PATH_CAP];
     const char *t = "/";
-    if (pid == getpid() && getcwd(cwd, sizeof(cwd)))
-      t = cwd;
-    symlink(t, lp);
+    if (getcwd(cwd, sizeof(cwd))) {
+      if (!g_chroot_dir || !*g_chroot_dir ||
+          !eom_path_guest_view(g_chroot_dir, cwd, view, sizeof(view)))
+        t = g_chroot_dir && *g_chroot_dir ? view : cwd;
+    }
+    proc_replace_symlink(t, lp);
+  } else {
+    struct stat lst;
+    if (lstat(lp, &lst) != 0)
+      symlink("/", lp);
   }
   snprintf(lp, sizeof(lp), "%s/root", dir);
-  if (lstat(lp, &lst) != 0)
-    symlink("/", lp);
+  {
+    struct stat lst;
+    if (lstat(lp, &lst) != 0)
+      symlink("/", lp);
+  }
   if (pid == getpid()) {
     /* fd/: um symlink por fd aberto do processo host (= convidado). Each link
      * is replaced atomically; stale ones (closed fd) are removed. */
@@ -953,9 +1010,14 @@ static void proc_ensure_pid_dir(int pid) {
       char target[1024];
       char fp[700];
       snprintf(fp, sizeof(fp), "%s/%d", fdpath, fd);
-      if (fcntl(fd, F_GETPATH, target) == 0)
-        proc_replace_symlink(target, fp);
-      else
+      if (fcntl(fd, F_GETPATH, target) == 0) {
+        char view[EOM_PATH_CAP];
+        const char *t = target;
+        if (g_chroot_dir && *g_chroot_dir &&
+            !eom_path_guest_view(g_chroot_dir, target, view, sizeof(view)))
+          t = view;
+        proc_replace_symlink(t, fp);
+      } else
         unlink(fp);
     }
   }
@@ -1221,6 +1283,18 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
     JITFAULT_DBG("skip pc=%#lx\n", (unsigned long)pc);
     return 0;
   }
+  if (getenv("EOM_DEBUG_ABORT")) {
+    uintptr_t moff = 0;
+    const char *mname = eom_module_name(pc, &moff);
+    fprintf(stderr,
+            "[JITFAULT] enter sig=%d pc=%#lx mod=%s+%#lx addr=%#lx esr=%#x "
+            "x0=%#llx x1=%#llx x2=%#llx\n",
+            sig, (unsigned long)pc, mname ? mname : "?", (unsigned long)moff,
+            info ? (unsigned long)(uintptr_t)info->si_addr : 0UL, esr,
+            (unsigned long long)uc->uc_mcontext->__ss.__x[0],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[1],
+            (unsigned long long)uc->uc_mcontext->__ss.__x[2]);
+  }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (g_jit_wp_depth || !pthread_jit_write_protect_supported_np()) {
     if (getenv("EOM_DEBUG_ABORT"))
@@ -1237,9 +1311,31 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
     return 0;
   }
   const unsigned rn = (ins >> 5) & 31, rt = ins & 31;
+  if ((ins & 0xffffffe0u) == 0xd50b7420u) { /* DC ZVA, Xt: zero a cache block */
+    uint64_t dczid = 0, base = 0;
+    __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+    if ((dczid & 0x10) || rt == 31)
+      return 0;
+    size_t line = (size_t)4 << (dczid & 0xf);
+    static const unsigned char zeros[1024];
+    if (line > sizeof(zeros))
+      return 0;
+    if (rt < 29)
+      base = uc->uc_mcontext->__ss.__x[rt];
+    else if (rt == 29)
+      base = uc->uc_mcontext->__ss.__fp;
+    else
+      base = uc->uc_mcontext->__ss.__lr;
+    if (!eom_vm_jit_store(pc, (uintptr_t)base, zeros, line, 0, eom_jit_protect))
+      return 0;
+    uc->uc_mcontext->__ss.__pc = pc + 4;
+    return 1;
+  }
   intptr_t offset = 0;
   size_t size, nregs = 1;
   int release = 0, vector = 0, reg_rm = -1, reg_option = 0, reg_shift = 0;
+  int writeback = 0;
+  intptr_t wb_delta = 0;
   unsigned rt2 = 0;
   if ((ins & 0x3ffffc00u) == 0x089ffc00u) { /* STLR */
     release = 1;
@@ -1252,6 +1348,39 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
     size = 1u << (ins >> 30);
     const unsigned imm = (ins >> 12) & 0x1ff;
     offset = (intptr_t)((int)(imm ^ 0x100) - 0x100); /* unscaled byte offset */
+  } else if ((ins & 0x3fe00c00u) == 0x38000400u ||
+             (ins & 0x3fe00c00u) == 0x38000c00u) {
+    /* STR (immediate) with post-index (01) or pre-index (11). */
+    const unsigned imm = (ins >> 12) & 0x1ff;
+    size = 1u << (ins >> 30);
+    wb_delta = (intptr_t)((int)(imm ^ 0x100) - 0x100);
+    writeback = 1;
+    offset = (ins & 0x3fe00c00u) == 0x38000c00u ? wb_delta : 0;
+  } else if ((ins & 0x3fc00000u) == 0x29000000u ||
+             (ins & 0x3fc00000u) == 0x29800000u ||
+             (ins & 0x3fc00000u) == 0x28800000u) {
+    /* STP (integer): signed offset, pre-index or post-index. */
+    const unsigned opc = (ins >> 30) & 3;
+    if (opc == 1 || opc == 3 || (ins & 0x00400000u))
+      return 0;
+    nregs = 2;
+    size = opc == 2 ? 8 : 4;
+    rt2 = (ins >> 10) & 31;
+    int imm7 = (int)((ins >> 15) & 0x7f);
+    if (imm7 & 0x40)
+      imm7 -= 0x80;
+    intptr_t off = (intptr_t)imm7 * (intptr_t)size;
+    if ((ins & 0x3fc00000u) == 0x28800000u) { /* post-index */
+      offset = 0;
+      writeback = 1;
+      wb_delta = off;
+    } else if ((ins & 0x3fc00000u) == 0x29800000u) { /* pre-index */
+      offset = off;
+      writeback = 1;
+      wb_delta = off;
+    } else {
+      offset = off;
+    }
   } else if ((ins & 0x3f000000u) == 0x3d000000u ||
              (ins & 0x3f000c00u) == 0x3c000000u) {
     /* STR/STUR (SIMD&FP): bits 31-30 and bit 23 select B/H/S/D/Q. */
@@ -1292,8 +1421,11 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
     reg_rm = (int)((ins >> 16) & 31);
     reg_option = (int)((ins >> 13) & 7);
     reg_shift = (int)((ins >> 12) & 1);
-  } else
+  } else {
+    JITFAULT_DBG("undecoded ins=%08x pc=%#lx addr=%#lx\n", ins, (unsigned long)pc,
+                 info ? (unsigned long)(uintptr_t)info->si_addr : 0UL);
     return 0;
+  }
   const arm_thread_state64_t *regs = &uc->uc_mcontext->__ss;
   uint64_t xr[32];
   memcpy(xr, regs->__x, 29 * sizeof(uint64_t));
@@ -1329,6 +1461,17 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
   }
   if (!eom_vm_jit_store(pc, addr, src, size * nregs, release, eom_jit_protect))
     return 0;
+  if (writeback) {
+    arm_thread_state64_t *ss = &uc->uc_mcontext->__ss;
+    if (rn == 31)
+      ss->__sp += (uint64_t)wb_delta;
+    else if (rn == 29)
+      ss->__fp += (uint64_t)wb_delta;
+    else if (rn == 30)
+      ss->__lr += (uint64_t)wb_delta;
+    else
+      ss->__x[rn] += (uint64_t)wb_delta;
+  }
   uc->uc_mcontext->__ss.__pc = pc + 4;
   return 1;
 }
@@ -1783,10 +1926,23 @@ static void cred_prepare(void) { pthread_mutex_lock(&cred_lock); }
 static void cred_release(void) { pthread_mutex_unlock(&cred_lock); }
 static void cred_init(void) {
   int rooted = g_chroot_dir && *g_chroot_dir;
-  eom_ids_init(&guest_cred.uid, rooted ? 0 : getuid(), rooted ? 0 : geteuid());
-  eom_ids_init(&guest_cred.gid, rooted ? 0 : getgid(), rooted ? 0 : getegid());
+  if (rooted && !g_guest_forward_user) {
+    eom_ids_init(&guest_cred.uid, 0, 0);
+    eom_ids_init(&guest_cred.gid, 0, 0);
+  } else if (g_guest_forward_user) {
+    uint32_t uid = eom_guest_uid(), gid = eom_guest_gid();
+    eom_ids_init(&guest_cred.uid, uid, uid);
+    eom_ids_init(&guest_cred.gid, gid, gid);
+  } else {
+    eom_ids_init(&guest_cred.uid, getuid(), geteuid());
+    eom_ids_init(&guest_cred.gid, getgid(), getegid());
+  }
   gid_t native[EOM_GROUP_MAX];
-  int n = rooted ? 0 : getgroups(EOM_GROUP_MAX, native);
+  int n = -1;
+  if (g_guest_forward_user)
+    n = forwarded_groups(native, EOM_GROUP_MAX);
+  else if (!rooted)
+    n = getgroups(EOM_GROUP_MAX, native);
   if (n >= 0) {
     guest_cred.ngroups = (size_t)n;
     for (int i = 0; i < n; i++)
@@ -2304,7 +2460,7 @@ static __thread uint64_t tls_guest_sig_blocked;
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 
 static uint32_t guest_sig_uid(void) {
-  return (g_chroot_dir && *g_chroot_dir) ? 0u : (uint32_t)getuid();
+  return eom_guest_uid();
 }
 static int rt_enqueue(int sig, int code, int32_t pid, uint32_t uid, uint64_t value) {
   if (sig < 32 || sig > 64)
@@ -2425,7 +2581,8 @@ static __thread void *g_bridge_lu_cur;
 /* Set around the handler call: a guest rt_sigreturn on x86-64 abandons the
  * handler and returns here so the edited frame is applied as usual. */
 static __thread jmp_buf *g_sigret_jmp;
-long hook_fork_safe(void) { return RET(eom_guest_fork()); }
+static pid_t fork_with_timerfd_reset(void);
+long hook_fork_safe(void) { return RET(fork_with_timerfd_reset()); }
 long hook_tkill(int tid, int sig) {
   if (sig >= 32 && sig <= 64) {
     pthread_t th;
@@ -2745,7 +2902,7 @@ static long sfd_read(int fd, void *buf, size_t n) {
         c->primed = 0;
         uint32_t signo = (uint32_t)mac_to_lin_sig(got), code = 0;
         int32_t pid = getpid();
-        uint32_t uid = (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getuid();
+        uint32_t uid = eom_guest_uid();
         unsigned char si[128];
         memset(si, 0, sizeof(si));
         memcpy(si + 0, &signo, 4);
@@ -3792,7 +3949,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       int spid = getpid();
       memcpy(g_last_siginfo + 16, &spid, 4);
     }
-    unsigned suid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
+    unsigned suid = eom_guest_uid();
     memcpy(g_last_siginfo + 20, &suid, 4);
     if (info &&
         (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP)) {
@@ -4443,12 +4600,12 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_
     g_sigslots[sig].used = 1;
     int bridge_default = 0;
 #if defined(__aarch64__) || defined(__arm64__)
-    /* Keep first chance at hardware JIT permission faults when the guest
-     * restores SIGBUS to its default action. Unhandled signals still take
-     * the normal default path in eom_sig_bridge. */
-    bridge_default = sig == 7 && !getenv("EOM_NO_BRIDGE");
+    /* Keep first chance at JIT permission faults and out-of-range BRK
+     * trampolines even when the guest resets its signal dispositions. */
+    bridge_default = (sig == 7 || sig == 5) && !getenv("EOM_NO_BRIDGE");
 #endif
-    if ((!act->handler && !bridge_default) || act->handler == (void *)1) {
+    if ((!act->handler && !bridge_default) ||
+        (act->handler == (void *)1 && !(sig == 5 && bridge_default))) {
       sa.sa_handler = (void (*)(int))act->handler;
     } else if (getenv("EOM_CRASH_KEEP_SEGV") &&
                (sig == 11 || sig == 7 || sig == 4 || sig == 5)) { /* Linux SEGV/BUS/ILL/TRAP */
@@ -5519,6 +5676,17 @@ static int elf_needs_gl(const char *guest_path) {
 long hook_execve(const char *path, const char **argv, const char **envp) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path ? path : "(null)");
+  /* /dev/eom e o executavel do launcher no convidado: um exec real dele
+   * reentra no ElfOnMac preservando o ambiente interno EOM_*. */
+  if (g_chroot_dir && *g_chroot_dir && path && !strcmp(path, "/dev/eom")) {
+    extern char **environ;
+    tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+    char *merged[EOM_EXEC_MAX_ENV + 1];
+    if (eom_exec_env(envp, (const char *const *)environ, merged, EOM_EXEC_MAX_ENV + 1))
+      return RET(-1);
+    execve(g_loader_abs, (char *const *)argv, merged);
+    return RET(-1);
+  }
   /* /proc/self/exe is a magic link: a child re-exec must receive the real
    * guest path, or the next loader resolves the link back to itself and
    * loops (ELOOP). Prefer readlink; fall back to the running executable. */
@@ -5657,6 +5825,8 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     scratch->args[k++] = "--root";
     scratch->args[k++] = (char *)g_chroot_dir;
   }
+  if (g_guest_forward_user)
+    scratch->args[k++] = "--no-root";
   for (size_t b = 0; b < eom_bind_count(); b++) {
     scratch->args[k++] = "--bind";
     scratch->args[k++] = (char *)eom_bind_spec(b);
@@ -6127,7 +6297,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, 
   int vf_pipe[2] = {-1, -1};
   if (is_vfork && pipe(vf_pipe) != 0)
     vf_pipe[0] = vf_pipe[1] = -1;
-  pid_t p = eom_guest_fork();
+  pid_t p = fork_with_timerfd_reset();
   if (p == 0) {
     if (vf_pipe[0] >= 0) {
       close(vf_pipe[0]);
@@ -7132,9 +7302,7 @@ long hook_recvmsg(int fd, void *msg, int flags) {
         lc->cmsg_len = sizeof(struct linux_cmsghdr) + 12;
         lc->cmsg_level = 1; /* Linux SOL_SOCKET */
         lc->cmsg_type = 2;  /* SCM_CREDENTIALS */
-        int uc[3] = {pid, (int)getuid(), (int)getgid()};
-        if (g_chroot_dir && *g_chroot_dir)
-          uc[1] = uc[2] = 0;
+        int uc[3] = {pid, (int)eom_guest_uid(), (int)eom_guest_gid()};
         memcpy((char *)lc + sizeof(*lc), uc, sizeof(uc));
         m->msg_controllen = used + need;
       }
@@ -7395,7 +7563,7 @@ long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
     if (elf_debug())
       fprintf(stderr, "[PEERCRED] caller=%d fd=%d peer=%d uid=%u gid=%u\n", (int)getpid(), fd,
               uc.pid, uc.uid, uc.gid);
-    if (g_chroot_dir && *g_chroot_dir) {
+    if (g_chroot_dir && *g_chroot_dir && !g_guest_forward_user) {
       if (uc.uid == (unsigned int)getuid())
         uc.uid = 0;
       if (uc.gid == (unsigned int)getgid())
@@ -7606,7 +7774,21 @@ static const char *eom_pty_slave_path(const char *path) {
 }
 
 /* /etc/passwd e /etc/group sinteticos a partir do host (getpwent/getgrent):
- * sem isto, getpwuid do convidado leia o arquivo do macOS (sem o usuario). */
+ * sem isto, getpwuid do convidado leia o arquivo do macOS (sem o usuario).
+ * Dentro de --root vale o banco do rootfs; com --no-root as entradas do
+ * usuario encaminhado vem primeiro (getpwuid/getgrgid param na primeira
+ * correspondencia), preservando o restante do rootfs. */
+static void etc_put_passwd(FILE *f, const struct passwd *pw) {
+  fprintf(f, "%s:x:%d:%d:%s:%s:%s\n", pw->pw_name, (int)pw->pw_uid, (int)pw->pw_gid,
+          pw->pw_gecos ? pw->pw_gecos : "", pw->pw_dir ? pw->pw_dir : "/",
+          pw->pw_shell ? pw->pw_shell : "");
+}
+static void etc_put_group(FILE *f, const struct group *gr) {
+  fprintf(f, "%s:x:%d:", gr->gr_name, (int)gr->gr_gid);
+  for (int i = 0; gr->gr_mem && gr->gr_mem[i]; i++)
+    fprintf(f, "%s%s", i ? "," : "", gr->gr_mem[i]);
+  fprintf(f, "\n");
+}
 static int eom_open_virtual_etc(const char *path, int flags) {
   int is_passwd = !strcmp(path, "/etc/passwd");
   int is_group = !strcmp(path, "/etc/group");
@@ -7614,26 +7796,54 @@ static int eom_open_virtual_etc(const char *path, int flags) {
     return -2;
   if ((flags & 0x3) != 0 || (flags & 0x40) || (flags & 0x200))
     return -2; /* nao-O_RDONLY/O_CREAT/O_TRUNC: nao servir virtual */
+  int rooted = g_chroot_dir && *g_chroot_dir;
+  if (rooted && !g_guest_forward_user)
+    return -2;
   FILE *tf = tmpfile();
   if (!tf)
     return -2;
-  if (is_passwd) {
+  if (rooted) {
+    if (is_passwd) {
+      struct passwd *pw = getpwuid((uid_t)eom_guest_uid());
+      if (pw) {
+        struct passwd e = *pw;
+        char home[EOM_PATH_CAP];
+        if (e.pw_dir && !strncmp(e.pw_dir, "/Users", 6) &&
+            (!e.pw_dir[6] || e.pw_dir[6] == '/')) {
+          snprintf(home, sizeof(home), "/home%s", e.pw_dir + 6);
+          e.pw_dir = home;
+        }
+        etc_put_passwd(tf, &e);
+      }
+    } else {
+      gid_t groups[EOM_GROUP_MAX];
+      int n = forwarded_groups(groups, EOM_GROUP_MAX);
+      for (int i = 0; i < n; i++) {
+        struct group *gr = getgrgid(groups[i]);
+        if (gr)
+          etc_put_group(tf, gr);
+      }
+    }
+    char mapped[EOM_PATH_CAP];
+    const char *host = map_guest_path(path, mapped, sizeof(mapped));
+    FILE *rf = host ? fopen(host, "r") : NULL;
+    if (rf) {
+      char line[1024];
+      while (fgets(line, sizeof(line), rf))
+        fputs(line, tf);
+      fclose(rf);
+    }
+  } else if (is_passwd) {
     struct passwd *pw;
     setpwent();
     while ((pw = getpwent()) != NULL)
-      fprintf(tf, "%s:x:%d:%d:%s:%s:%s\n", pw->pw_name, (int)pw->pw_uid, (int)pw->pw_gid,
-              pw->pw_gecos ? pw->pw_gecos : "", pw->pw_dir ? pw->pw_dir : "/",
-              pw->pw_shell ? pw->pw_shell : "");
+      etc_put_passwd(tf, pw);
     endpwent();
   } else {
     struct group *gr;
     setgrent();
-    while ((gr = getgrent()) != NULL) {
-      fprintf(tf, "%s:x:%d:", gr->gr_name, (int)gr->gr_gid);
-      for (int i = 0; gr->gr_mem && gr->gr_mem[i]; i++)
-        fprintf(tf, "%s%s", i ? "," : "", gr->gr_mem[i]);
-      fprintf(tf, "\n");
-    }
+    while ((gr = getgrent()) != NULL)
+      etc_put_group(tf, gr);
     endgrent();
   }
   fflush(tf);
@@ -7675,7 +7885,7 @@ long impl_openat(int dirfd, const char *path, int flags, int mode) {
     int mflags = linux_to_mac_open_flags(flags) & ~(O_WRONLY | O_RDWR);
     return RET(open("/dev/urandom", mflags, mode));
   }
-  if (path && (dirfd == -100 || path[0] == '/') && !(g_chroot_dir && g_chroot_dir[0])) {
+  if (path && (dirfd == -100 || path[0] == '/')) {
     int vfd = eom_open_virtual_etc(path, flags);
     if (vfd >= 0)
       return vfd;
@@ -7921,6 +8131,17 @@ static eom_timerfd_t g_timerfds[EOM_TIMERFD_MAX];
 static unsigned char g_timerfd_valid[EOM_TIMERFD_MAX];
 static pthread_mutex_t g_timerfd_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static pid_t fork_with_timerfd_reset(void) {
+  pid_t pid = eom_guest_fork();
+  if (pid == 0) {
+    /* Darwin does not inherit kqueues. A reused fd must reach read(2),
+     * even when the child execs in process and keeps our static tables. */
+    memset(g_timerfd_valid, 0, sizeof(g_timerfd_valid));
+    g_timerfd_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+  }
+  return pid;
+}
+
 static int timerfd_host_clock(int lin) {
   return (lin == 0 || lin == 8) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
 }
@@ -8121,7 +8342,7 @@ typedef struct {
   char host[EOM_PATH_CAP];
 } eom_iwatch_t;
 typedef struct {
-  int refs, kq, next_wd, nw;
+  int refs, kq, next_wd, nw, nonblock;
   eom_iwatch_t w[EOM_INOTIFY_WATCH];
   char q[EOM_INOTIFY_QCAP];
   size_t qlen;
@@ -8210,7 +8431,7 @@ static long inotify_read(int fd, void *buf, size_t n) {
   eom_inotify_t *c = inotify_get(fd);
   if (!c)
     return fail(9);
-  int nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
+  int nonblock = c->nonblock;
   for (;;) {
     pthread_mutex_lock(&g_inotify_lock);
     if (c->qlen) {
@@ -8267,8 +8488,8 @@ long hook_inotify_init1(int flags) {
   pthread_mutex_lock(&g_inotify_lock);
   g_inotify[kq] = c;
   pthread_mutex_unlock(&g_inotify_lock);
-  if (flags & 0x800) /* IN_NONBLOCK */
-    fcntl(kq, F_SETFL, fcntl(kq, F_GETFL) | O_NONBLOCK);
+  /* Darwin rejects F_SETFL on a kqueue fd: keep the flag virtual. */
+  c->nonblock = (flags & 0x800) != 0; /* IN_NONBLOCK */
   if (flags & 0x80000) /* IN_CLOEXEC */
     fcntl(kq, F_SETFD, FD_CLOEXEC);
   return kq;
@@ -9621,6 +9842,15 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
       return 0;
     }
   }
+  if (inotify_get(fd)) {
+    /* A kqueue fd rejects F_SETFL on Darwin: keep O_NONBLOCK virtual. */
+    if (cmd == 3) /* F_GETFL */
+      return inotify_get(fd)->nonblock ? 0x800 : 0;
+    if (cmd == 4) { /* F_SETFL */
+      inotify_get(fd)->nonblock = (arg & 0x800) != 0;
+      return 0;
+    }
+  }
   if (cmd == 1033 || cmd == 1034) /* F_ADD_SEALS / F_GET_SEALS */
     return seal_cmd(fd, cmd, arg);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -9894,6 +10124,9 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   }
   if (!ioctl_iface_allowed(req, arg))
     return fail(19); /* ENODEV */
+  /* Virtual DRM device/PRIME descriptors (type 'd'). */
+  if (((req >> 8) & 0xff) == 0x64 && eom_drm_owns_fd((int)fd))
+    return eom_drm_ioctl((int)fd, req, arg);
   switch (req) {
   case 0xffffffff80086601UL: /* FS_IOC_GETFLAGS sign-extended by AArch64. */
     if (!arg)
@@ -10132,13 +10365,18 @@ long hook_chroot(const char *path) {
       return RET(-1);
     return RET(chdir("/"));
   }
-  if (eom_bind_count())
-    return fail(16); /* do not silently remap existing binds */
   const char *p = map_guest_path(path, mapped, sizeof(mapped));
   if (!p)
     return RET(-1);
   if (!realpath(p, real))
     return fail(2); /* ENOENT */
+  /* Binds are anchored to the old root. A nested chroot inside the current
+   * root is allowed (sshd's privilege-separation chroot("/var/empty") does
+   * this); binds outside the new root simply stop resolving there. Rebasing
+   * arbitrary bind trees is not attempted. */
+  if (eom_bind_count() && (!g_chroot_dir || !*g_chroot_dir ||
+                           strncmp(real, g_chroot_dir, strlen(g_chroot_dir))))
+    return fail(16); /* do not silently remap existing binds */
   struct stat st;
   if (stat(real, &st) < 0)
     return fail(2);
@@ -10215,12 +10453,17 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
        * link for this fd directly instead of relying on the refresh. */
       char tgt[1024];
       if (fcntl((int)fd, F_GETPATH, tgt) == 0) {
+        char view[EOM_PATH_CAP];
+        const char *t = tgt;
+        if (g_chroot_dir && *g_chroot_dir &&
+            !eom_path_guest_view(g_chroot_dir, tgt, view, sizeof(view)))
+          t = view;
         char lp[EOM_PATH_CAP];
         snprintf(lp, sizeof(lp), "%s/%d/fd/%ld", g_proc_root, getpid(), fd);
         pthread_mutex_lock(&proc_link_lock);
         struct stat st;
         if (lstat(lp, &st) != 0)
-          symlink(tgt, lp);
+          symlink(t, lp);
         pthread_mutex_unlock(&proc_link_lock);
       }    }
   }
@@ -10254,7 +10497,7 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   /* The proc tree links to host paths; report the guest view instead so
    * callers can reopen the result through the VFS. */
   char guest[EOM_PATH_CAP];
-  if (eom_path_reverse(g_chroot_dir, g_proc_root, target, guest, sizeof(guest)))
+  if (eom_path_guest_view(g_chroot_dir, target, guest, sizeof(guest)))
     memcpy(guest, target, (size_t)n + 1);
   n = (ssize_t)strlen(guest);
   size_t c = (size_t)n < bufsiz ? (size_t)n : bufsiz;
@@ -10270,8 +10513,15 @@ long hook_getcwd(char *buf, size_t size) {
   char host[EOM_PATH_CAP];
   if (!getcwd(host, sizeof(host)))
     return RET(-1);
-  if (eom_path_reverse(g_chroot_dir, g_proc_root, host, buf, size))
+  if (eom_path_reverse(g_chroot_dir, g_proc_root, host, buf, size)) {
+    /* Fora da raiz do chroot: o convidado ve a raiz, nunca o caminho do host. */
+    if (g_chroot_dir && *g_chroot_dir) {
+      buf[0] = '/';
+      buf[1] = 0;
+      return 2;
+    }
     return RET(-1);
+  }
   return strlen(buf) + 1;
 }
 long hook_mkdirat(int dirfd, const char *path, int mode) {
@@ -10579,7 +10829,7 @@ long hook_waitid(int idtype, int id, void *infop, int options) {
   }
 #endif
   si->si_pid = (int)r;
-  si->si_uid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
+  si->si_uid = eom_guest_uid();
   return 0;
 }
 
@@ -11540,7 +11790,7 @@ long hook_rt_sigtimedwait(const uint64_t *set, void *info, const struct timespec
           li->si_signo = mac_to_lin_sig(sig);
           li->si_code = 0; /* SI_USER */
           li->si_pid = getpid();
-          li->si_uid = (g_chroot_dir && *g_chroot_dir) ? 0 : (unsigned)getuid();
+          li->si_uid = eom_guest_uid();
         }
         return mac_to_lin_sig(sig);
       }
@@ -11755,7 +12005,7 @@ static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   ls->st_nlink = (unsigned int)ms->st_nlink;
   ls->st_uid = ms->st_uid;
   ls->st_gid = ms->st_gid;
-  if (g_chroot_dir && *g_chroot_dir) {
+  if (g_chroot_dir && *g_chroot_dir && !g_guest_forward_user) {
     if (ms->st_uid == getuid())
       ls->st_uid = 0;
     if (ms->st_gid == getgid())
@@ -12387,6 +12637,74 @@ static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len, int prot,
   }
 }
 
+/* MAP_FIXED de uma pagina convidada de 4 KiB dentro de uma pagina de 16 KiB
+ * do host: a base pedida nao pode ser alinhada a pagina do host. Mapeia a
+ * pagina inteira de forma anonima, preserva os bytes fora do intervalo
+ * pedido e copia o intervalo do ficheiro. */
+static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, off_t off,
+                                     size_t hpage) {
+  uintptr_t a = (uintptr_t)addr;
+  uintptr_t base = a & ~(uintptr_t)(hpage - 1);
+  if (a + len < a)
+    return (void *)(long)-22;
+  uintptr_t end = (a + len + hpage - 1) & ~(uintptr_t)(hpage - 1);
+  size_t total = end - base;
+  unsigned char *save = calloc(1, total);
+  unsigned char *have = calloc(1, total);
+  if (!save || !have) {
+    free(save);
+    free(have);
+    return (void *)(long)-12;
+  }
+  for (uintptr_t p = base; p < end; p += hpage) {
+    if (p >= a && p + hpage <= a + len)
+      continue;
+    mach_vm_address_t reg = p;
+    mach_vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &reg, &sz, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &cnt, &obj);
+    if (obj != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), obj);
+    if (kr != KERN_SUCCESS || reg > p || reg + sz < p + hpage)
+      continue;
+    if (!(info.protection & VM_PROT_READ))
+      continue;
+    memcpy(save + (p - base), (void *)p, hpage);
+    have[p - base] = 1;
+  }
+  void *r = eom_vm_map((void *)base, total, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0, 0);
+  if (r == MAP_FAILED) {
+    int saved = errno;
+    free(save);
+    free(have);
+    return (void *)(long)-to_linux_errno(saved);
+  }
+  for (uintptr_t p = base; p < end; p += hpage)
+    if (have[p - base])
+      memcpy((void *)p, save + (p - base), hpage);
+  memset((void *)a, 0, len);
+  size_t done = 0;
+  while (fd >= 0 && done < len) {
+    ssize_t n = pread(fd, (char *)a + done, len - done, off + (off_t)done);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    done += (size_t)n;
+  }
+  free(save);
+  free(have);
+  if (eom_vm_protect((void *)base, total, prot)) {
+    int saved = errno;
+    return (void *)(long)-to_linux_errno(saved);
+  }
+  return addr;
+}
+
 static int io_uring_is_ring(int fd);
 static void *io_uring_mmap(int fd, void *addr, size_t len, int prot, off_t off);
 static void io_uring_close(int fd);
@@ -12423,6 +12741,28 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
   if (!(mf & (MAP_SHARED | MAP_PRIVATE)))
     mf |= MAP_PRIVATE;
 
+  /* O convidado pagina em 4 KiB, o host Darwin em 16 KiB (Apple Silicon).
+   * Um mapeamento de ficheiro cujo offset nao e multiplo da pagina do host
+   * nao pode ser passado diretamente ao mmap do Darwin (EINVAL). Mapeia a
+   * partir do offset alinhado e devolve o ponteiro deslocado. */
+  if (fd >= 0 && !linux_anon) {
+    long hpage = sysconf(_SC_PAGESIZE);
+    if (hpage > 1 && (off & (hpage - 1))) {
+      off_t aoff = off & ~(off_t)(hpage - 1);
+      size_t delta = (size_t)(off - aoff);
+      if (len > SIZE_MAX - delta)
+        return (void *)(long)-22;
+      void *aaddr = addr ? (void *)((uintptr_t)addr - delta) : NULL;
+      if (fixed && aaddr && ((uintptr_t)aaddr & (hpage - 1)))
+        return eom_mmap_fixed_unaligned(addr, len, prot, fd, off, (size_t)hpage);
+      void *r = hook_mmap2(aaddr, len + delta, prot, flags, fd, aoff);
+      long rv = (long)r;
+      if (rv < 0 && rv >= -4095)
+        return r;
+      return (char *)r + delta;
+    }
+  }
+
   /* Linux ignora o endereço sugerido quando MAP_FIXED não foi pedido. */
   if (!fixed && !noreplace)
     addr = NULL;
@@ -12436,6 +12776,13 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
       (uintptr_t)addr - (uintptr_t)guest_heap_base < guest_heap_size &&
       len <= guest_heap_size - ((uintptr_t)addr - (uintptr_t)guest_heap_base)) {
     return eom_vm_protect(addr, len, PROT_NONE) == 0 ? addr : (void *)(long)-to_linux_errno(errno);
+  }
+  if (fixed && !noreplace && linux_anon && addr) {
+    long hpage = sysconf(_SC_PAGESIZE);
+    if (getenv("EOM_DEBUG_MMAP"))
+      fprintf(stderr, "[MMAP] anon-fixed addr=%p len=%#zx hpage=%ld\n", addr, len, hpage);
+    if (hpage > 1 && ((uintptr_t)addr & (hpage - 1)))
+      return eom_mmap_fixed_unaligned(addr, len, prot, -1, 0, (size_t)hpage);
   }
   if (fixed && addr && eom_fixed_overlaps_host(addr, len)) {
     if (getenv("EOM_DEBUG_MMAP"))
@@ -12803,6 +13150,10 @@ static struct {
   int set;
 } g_guest_nofile;
 #define EOM_NOFILE_FLOOR 1024
+/* Linux caps RLIMIT_NOFILE at /proc/sys/fs/nr_open (1M by default); Darwin
+ * reports RLIM_INFINITY, which makes guests size fd tables by 2^63. */
+#define EOM_NOFILE_CAP 1048576ULL
+static uint64_t nofile_cap(uint64_t v) { return v > EOM_NOFILE_CAP ? EOM_NOFILE_CAP : v; }
 static int nofile_host_set(uint64_t cur, uint64_t max) {
   struct rlimit hard;
   if (getrlimit(RLIMIT_NOFILE, &hard))
@@ -12912,8 +13263,9 @@ long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
     if (newlim->rlim_max > current.rlim_max)
       return fail(1);
     if (resource == 7) {
-      g_guest_nofile = (typeof(g_guest_nofile)){newlim->rlim_cur, newlim->rlim_max, 1};
-      long r = RET(nofile_host_set(newlim->rlim_cur, newlim->rlim_max));
+      uint64_t c = nofile_cap(newlim->rlim_cur), m = nofile_cap(newlim->rlim_max);
+      g_guest_nofile = (typeof(g_guest_nofile)){c, m, 1};
+      long r = RET(nofile_host_set(c, m));
       if (r != 0)
         return r;
     } else {
@@ -12939,8 +13291,8 @@ long hook_prlimit64(int pid, int resource, const struct linux_rlimit *newlim,
               (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
     if (r != 0)
       return r;
-    oldlim->rlim_cur = rl.rlim_cur;
-    oldlim->rlim_max = rl.rlim_max;
+    oldlim->rlim_cur = resource == 7 ? nofile_cap(rl.rlim_cur) : rl.rlim_cur;
+    oldlim->rlim_max = resource == 7 ? nofile_cap(rl.rlim_max) : rl.rlim_max;
     if (trace_prlimit)
       fprintf(stderr, "[SLOT] oldlim written cur=%llu max=%llu\n",
               (unsigned long long)oldlim->rlim_cur, (unsigned long long)oldlim->rlim_max);
@@ -12960,8 +13312,8 @@ long hook_getrlimit(int resource, struct linux_rlimit *buf) {
   long r = RET(getrlimit(res, &rl));
   if (r != 0)
     return r;
-  buf->rlim_cur = rl.rlim_cur;
-  buf->rlim_max = rl.rlim_max;
+  buf->rlim_cur = resource == 7 ? nofile_cap(rl.rlim_cur) : rl.rlim_cur;
+  buf->rlim_max = resource == 7 ? nofile_cap(rl.rlim_max) : rl.rlim_max;
   return 0;
 }
 long hook_setrlimit(int resource, const struct linux_rlimit *buf) {
@@ -12976,8 +13328,9 @@ long hook_setrlimit(int resource, const struct linux_rlimit *buf) {
   if (buf->rlim_max > current.rlim_max)
     return fail(1);
   if (resource == 7) { /* RLIMIT_NOFILE */
-    g_guest_nofile = (typeof(g_guest_nofile)){buf->rlim_cur, buf->rlim_max, 1};
-    return RET(nofile_host_set(buf->rlim_cur, buf->rlim_max));
+    uint64_t c = nofile_cap(buf->rlim_cur), m = nofile_cap(buf->rlim_max);
+    g_guest_nofile = (typeof(g_guest_nofile)){c, m, 1};
+    return RET(nofile_host_set(c, m));
   }
   struct rlimit rl = {buf->rlim_cur, buf->rlim_max};
   return RET(setrlimit(res, &rl));
@@ -13128,8 +13481,8 @@ static int ipc_next_id(const char *dir) {
   close(fd);
   return id;
 }
-static uint32_t shm_uid(void) { return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getuid(); }
-static uint32_t shm_gid(void) { return (g_chroot_dir && *g_chroot_dir) ? 0 : (uint32_t)getgid(); }
+static uint32_t shm_uid(void) { return eom_guest_uid(); }
+static uint32_t shm_gid(void) { return eom_guest_gid(); }
 long hook_shmget(uint32_t key, size_t size, int shmflg) {
   if (!size)
     return fail(22);
@@ -14080,7 +14433,13 @@ long hook_semctl(int semid, int semnum, int cmd, long arg) {
 }
 
 /* ---- clone3: traduz struct clone_args para o clone(2) existente ---- */
-long hook_clone3(void *uargs, size_t size, unsigned long resume_pc, void *frame) {
+long hook_clone3(void *uargs, size_t size, unsigned long unused_x2, unsigned long unused_x3,
+                 unsigned long unused_x4, unsigned long unused_x5, unsigned long resume_pc,
+                 void *frame) {
+  (void)unused_x2;
+  (void)unused_x3;
+  (void)unused_x4;
+  (void)unused_x5;
   if (!uargs)
     return fail(14);
   if (size < 64)
@@ -14485,6 +14844,8 @@ static int guest_addr_access(const void *addr, size_t len, int want) {
 }
 long hook_rseq(void *area, uint32_t len, int flags, uint32_t sig) {
   (void)sig;
+  if (getenv("EOM_NO_RSEQ"))
+    return fail(38); /* diagnostic: pretend the kernel has no rseq */
   if (elf_debug())
     fprintf(stderr, "[RSEQ] call area=%p len=%u flags=%d slot=%p val=%p\n", area, len, flags,
             (void *)&g_rseq_area, g_rseq_area);
@@ -16463,9 +16824,8 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data, unsigned data_len
           reg[0] = (uint64_t)(uint32_t)getpid();
           break;
         case 15: { /* get_current_uid_gid: uid baixo, gid alto */
-          int rooted = g_chroot_dir && *g_chroot_dir;
-          uint64_t uid = rooted ? 0 : (uint32_t)getuid();
-          uint64_t gid = rooted ? 0 : (uint32_t)getgid();
+          uint64_t uid = eom_guest_uid();
+          uint64_t gid = eom_guest_gid();
           reg[0] = (gid << 32) | uid;
           break;
         }
@@ -16494,8 +16854,7 @@ static int64_t bpf_run(eom_bpf_prog_t *p, unsigned char *data, unsigned data_len
           reg[0] = 0;
           break;
         case 47: { /* get_socket_uid */
-          int rooted = g_chroot_dir && *g_chroot_dir;
-          reg[0] = rooted ? 0 : (uint32_t)getuid();
+          reg[0] = eom_guest_uid();
           break;
         }
         case 45: { /* probe_read_str(dst, size, src) */

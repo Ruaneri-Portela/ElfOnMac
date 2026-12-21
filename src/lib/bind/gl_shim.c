@@ -33,15 +33,25 @@ enum {
   DISABLECLIENTSTATE,COPYTEXSUBIMAGE2D,
   COLOR4F,COLOR3FV,COLOR4FV,VERTEX2F,VERTEX3FV,NORMAL3FV,TEXCOORD2F,
   TEXCOORD2FV,MATERIALF,LIGHTF,LIGHTMODELFV,COLORMATERIAL,GENTEXTURES,
-  BINDTEXTURE,DELETETEXTURES,TEXIMAGE2D,TEXSUBIMAGE2D,TEXPARAMETERFV,
+  BINDTEXTURE,DELETETEXTURES,TEXIMAGE2D,TEXSUBIMAGE2D,COMPRESSEDTEXSUBIMAGE2D,
+  COMPRESSEDTEXIMAGE2D,GENERATEMIPMAP,TEXPARAMETERFV,
   TEXPARAMETERIV,BLENDFUNC,DEPTHFUNC,DEPTHMASK,CULLFACE,STENCILFUNC,
   STENCILOP,STENCILMASK,COLORMASK,FINISH,READBUFFER,PUSHATTRIB,POPATTRIB,
   MULTMATRIXD,LOADMATRIXD,ORTHO,
   SCALEF,COLOR3D,COLOR3UB,COLOR4UBV,GETTEXIMAGE,TEXCOORD2I,TEXENVFV,VERTEX2D,
-  GENERIC=250,GENERIC_STUB,CREATE_CONTEXT,EGL_MAKECURRENT,EGL_SWAP,GLX_CURRENT,GLX_BIND
+  GENERIC=250,GENERIC_STUB,CREATE_CONTEXT,EGL_MAKECURRENT,EGL_SWAP,GLX_CURRENT,GLX_BIND,
+  EGL_IMAGE_TEXTURE
 };
+extern char *getenv(const char *);
+extern int dprintf(int, const char *, ...);
 typedef union { double d; u64 u; } du_t;
 #define DB(x) (((du_t){.d=(double)(x)}).u)
+/* EGL images are imported as ordinary 2D textures on Apple GL. */
+#define EOM_GL_TEXTURE_EXTERNAL_OES 0x8D65
+#define EOM_GL_TEXTURE_2D 0x0DE1
+static GLenum eom_tex_target(GLenum t) {
+  return t == EOM_GL_TEXTURE_EXTERNAL_OES ? EOM_GL_TEXTURE_2D : t;
+}
 static s64 gl_call(u32 op, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
   return mod_sys6(0x1000 + op, (s64)a, (s64)b, (s64)c, (s64)d, (s64)e, (s64)f);
 }
@@ -138,8 +148,8 @@ void glFogfv(GLenum p,const GLfloat *v){ gl_call(FOGFV,(u64)p,(u64)v,0,0,0,0); }
 void glFogi(GLenum p,GLint v){ gl_call(FOGI,(u64)p,(u64)v,0,0,0,0); }
 void glTexEnvf(GLenum t,GLenum p,GLfloat v){ gl_call(TEXENVF,(u64)t,(u64)p,DB(v),0,0,0); }
 void glTexEnvi(GLenum t,GLenum p,GLint v){ gl_call(TEXENVI,(u64)t,(u64)p,(u64)v,0,0,0); }
-void glTexParameterf(GLenum t,GLenum p,GLfloat v){ gl_call(TEXPARAMETERF,(u64)t,(u64)p,DB(v),0,0,0); }
-void glTexParameteri(GLenum t,GLenum p,GLint v){ gl_call(TEXPARAMETERI,(u64)t,(u64)p,(u64)v,0,0,0); }
+void glTexParameterf(GLenum t,GLenum p,GLfloat v){ gl_call(TEXPARAMETERF,(u64)eom_tex_target(t),(u64)p,DB(v),0,0,0); }
+void glTexParameteri(GLenum t,GLenum p,GLint v){ gl_call(TEXPARAMETERI,(u64)eom_tex_target(t),(u64)p,(u64)v,0,0,0); }
 void glPixelStorei(GLenum p,GLint v){ gl_call(PIXELSTOREI,(u64)p,(u64)v,0,0,0,0); }
 GLenum glGetError(void){ return (GLenum)gl_call(GETERROR,0,0,0,0,0,0); }
 void glGetFloatv(GLenum n,GLfloat *v){ gl_call(GETFLOATV,(u64)n,(u64)v,0,0,0,0); }
@@ -191,7 +201,15 @@ void glLightf(GLenum l,GLenum p,GLfloat v){ gl_call(LIGHTF,(u64)l,(u64)p,DB(v),0
 void glLightModelfv(GLenum p,const GLfloat *v){ gl_call(LIGHTMODELFV,(u64)p,(u64)v,0,0,0,0); }
 void glColorMaterial(GLenum f,GLenum m){ gl_call(COLORMATERIAL,(u64)f,(u64)m,0,0,0,0); }
 void glGenTextures(GLsizei n,GLuint *t){ gl_call(GENTEXTURES,(u64)n,(u64)t,0,0,0,0); }
-void glBindTexture(GLenum t,GLuint x){ gl_call(BINDTEXTURE,(u64)t,(u64)x,0,0,0,0); }
+void glBindTexture(GLenum t,GLuint x){ gl_call(BINDTEXTURE,(u64)eom_tex_target(t),(u64)x,0,0,0,0); }
+void glEGLImageTargetTexture2DOES(GLenum t,void *image){
+  if(getenv("GLPROCDBG")) dprintf(2,"[GL-SHIM] EGLImage target=%#x image=%p\n",t,image);
+  gl_call(EGL_IMAGE_TEXTURE,(u64)eom_tex_target(t),(u64)(unsigned long)image,0,0,0,0);
+}
+void glEGLImageTargetTexStorageEXT(GLenum t,void *image,const GLint *attribs){
+  (void)attribs;
+  glEGLImageTargetTexture2DOES(t,image);
+}
 void glDeleteTextures(GLsizei n,const GLuint *t){ gl_call(DELETETEXTURES,(u64)n,(u64)t,0,0,0,0); }
 void glTexImage2D(GLenum t,GLint l,GLint ifmt,GLsizei w,GLsizei h,GLint b,GLenum f,GLenum ty,const void *p){
   s64 a[9]={(s64)t,(s64)l,(s64)ifmt,(s64)w,(s64)h,(s64)b,(s64)f,(s64)ty,(s64)(u64)p};
@@ -201,8 +219,17 @@ void glTexSubImage2D(GLenum t,GLint l,GLint x,GLint y,GLsizei w,GLsizei h,GLenum
   s64 a[9]={(s64)t,(s64)l,(s64)x,(s64)y,(s64)w,(s64)h,(s64)f,(s64)ty,(s64)(u64)p};
   gl_call(TEXSUBIMAGE2D,(u64)a,0,0,0,0,0);
 }
-void glTexParameterfv(GLenum t,GLenum p,const GLfloat *v){ gl_call(TEXPARAMETERFV,(u64)t,(u64)p,(u64)v,0,0,0); }
-void glTexParameteriv(GLenum t,GLenum p,const GLint *v){ gl_call(TEXPARAMETERIV,(u64)t,(u64)p,(u64)v,0,0,0); }
+void glCompressedTexSubImage2D(GLenum t,GLint l,GLint x,GLint y,GLsizei w,GLsizei h,GLenum f,GLsizei s,const void *p){
+  s64 a[9]={(s64)t,(s64)l,(s64)x,(s64)y,(s64)w,(s64)h,(s64)f,(s64)s,(s64)(u64)p};
+  gl_call(COMPRESSEDTEXSUBIMAGE2D,(u64)a,0,0,0,0,0);
+}
+void glCompressedTexImage2D(GLenum t,GLint l,GLenum ifmt,GLsizei w,GLsizei h,GLint b,GLsizei s,const void *p){
+  s64 a[8]={(s64)t,(s64)l,(s64)ifmt,(s64)w,(s64)h,(s64)b,(s64)s,(s64)(u64)p};
+  gl_call(COMPRESSEDTEXIMAGE2D,(u64)a,0,0,0,0,0);
+}
+void glGenerateMipmap(GLenum t){ gl_call(GENERATEMIPMAP,(u64)eom_tex_target(t),0,0,0,0,0); }
+void glTexParameterfv(GLenum t,GLenum p,const GLfloat *v){ gl_call(TEXPARAMETERFV,(u64)eom_tex_target(t),(u64)p,(u64)v,0,0,0); }
+void glTexParameteriv(GLenum t,GLenum p,const GLint *v){ gl_call(TEXPARAMETERIV,(u64)eom_tex_target(t),(u64)p,(u64)v,0,0,0); }
 void glBlendFunc(GLenum s,GLenum d){ gl_call(BLENDFUNC,(u64)s,(u64)d,0,0,0,0); }
 void glDepthFunc(GLenum f){ gl_call(DEPTHFUNC,(u64)f,0,0,0,0,0); }
 void glDepthMask(GLboolean m){ gl_call(DEPTHMASK,(u64)m,0,0,0,0,0); }
@@ -328,13 +355,13 @@ XVisualInfo *glXChooseVisual(void *d,int s,int *a){
 GLXContext glXCreateContext(void *d,void *v,GLXContext sh,int dir){
   glx_trace("glXCreateContext", dir, (long)v);
   (void)d;(void)v;(void)sh;(void)dir;
-  /* Apple only exposes a legacy 2.1 context or a 3.2/4.1 core one; modern
-   * Irrlicht/GL3 apps created through this entry point need the core
-   * context to see a >= 3.2 version string. */
-  int ok = (int)gl_call(CREATE_CONTEXT,0,0,0,0,0,0);
-  if (!ok)
-    return (GLXContext)1;
-  return EOM_CORE_CONTEXT;
+  /* Legacy entry point: request the compatibility context. Apps that want
+   * 3.2/4.1 core call glXCreateContextAttribsARB. Returning the core marker
+   * here switched contexts after fixed-function apps had already recorded
+   * display lists in the core context, losing them. */
+  if (!gl_call(CREATE_CONTEXT,0,0,0,0,0,0))
+    return 0;
+  return (GLXContext)1;
 }
 GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int dir,
                                      const int *attribs){
@@ -368,7 +395,7 @@ int glXMakeCurrent(void *d,Window w,GLXContext c){
   if (x_sync_fn || load_x_sync())
     sr = x_sync_fn(d, 0);
   u32 op = c == EOM_CORE_CONTEXT ? EGL_MAKECURRENT : MAKECURRENT;
-  int r1 = (int)gl_call(op, (u64)w, eom_last_visualid, (u64)(int64_t)sr, 0, 0, 0);
+  int r1 = (int)gl_call(op, (u64)w, eom_last_visualid, (u64)(long)sr, 0, 0, 0);
   int r2 = r1 ? (int)gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0) : 0;
   glx_trace("glXMakeCurrent-r", r1, r2);
   return r1 && r2;
@@ -478,7 +505,10 @@ static const struct { const char *name; void *fn; } gl_procs[] = {
   EOM_GL_PROC(glNormal3fv), EOM_GL_PROC(glTexCoord2f), EOM_GL_PROC(glTexCoord2fv),
   EOM_GL_PROC(glMaterialf), EOM_GL_PROC(glLightf), EOM_GL_PROC(glLightModelfv),
   EOM_GL_PROC(glColorMaterial), EOM_GL_PROC(glGenTextures), EOM_GL_PROC(glBindTexture),
+  EOM_GL_PROC(glEGLImageTargetTexture2DOES), EOM_GL_PROC(glEGLImageTargetTexStorageEXT),
   EOM_GL_PROC(glDeleteTextures), EOM_GL_PROC(glTexImage2D), EOM_GL_PROC(glTexSubImage2D),
+  EOM_GL_PROC(glCompressedTexSubImage2D), EOM_GL_PROC(glCompressedTexImage2D),
+  EOM_GL_PROC(glGenerateMipmap),
   EOM_GL_PROC(glTexParameterfv), EOM_GL_PROC(glTexParameteriv), EOM_GL_PROC(glBlendFunc),
   EOM_GL_PROC(glDepthFunc), EOM_GL_PROC(glDepthMask), EOM_GL_PROC(glCullFace),
   EOM_GL_PROC(glStencilFunc), EOM_GL_PROC(glStencilOp), EOM_GL_PROC(glStencilMask),
@@ -1029,6 +1059,12 @@ GLES_VOID(glGetShaderiv, (GLuint shader, GLenum pname, GLint *params),
           (GLuint, GLenum, GLint *), (shader, pname, params))
 GLES_VOID(glGetProgramiv, (GLuint program, GLenum pname, GLint *params),
           (GLuint, GLenum, GLint *), (program, pname, params))
+GLES_VOID(glGetShaderInfoLog,
+          (GLuint shader, GLsizei buf_size, GLsizei *length, char *info_log),
+          (GLuint, GLsizei, GLsizei *, char *), (shader, buf_size, length, info_log))
+GLES_VOID(glGetProgramInfoLog,
+          (GLuint program, GLsizei buf_size, GLsizei *length, char *info_log),
+          (GLuint, GLsizei, GLsizei *, char *), (program, buf_size, length, info_log))
 GLES_VOID(glBindAttribLocation, (GLuint program, GLuint index, const char *name),
           (GLuint, GLuint, const char *), (program, index, name))
 GLES_RET(GLint, glGetAttribLocation, (GLuint program, const char *name), (GLuint, const char *),
