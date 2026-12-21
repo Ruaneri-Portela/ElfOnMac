@@ -135,6 +135,13 @@ if(APPLE)
     "-framework OpenGL" "-framework IOSurface" "-framework Metal"
     "-framework CoreFoundation")
   set_tests_properties(gpu_interop_regression PROPERTIES SKIP_RETURN_CODE 77)
+
+  # NV12 (VideoToolbox layout) -> Metal GPU conversion -> BGRA IOSurface.
+  eom_regression(va_nv12_metal va_nv12_metal_test.m)
+  target_link_libraries(va_nv12_metal_test PRIVATE
+    "-framework Metal" "-framework IOSurface" "-framework CoreVideo"
+    "-framework CoreFoundation" "-framework Foundation")
+  set_tests_properties(va_nv12_metal_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # The legacy syscall shim currently targets Linux amd64 only.
