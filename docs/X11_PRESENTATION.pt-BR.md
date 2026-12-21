@@ -182,10 +182,13 @@ Leitura dos números:
 
 ## Fases restantes do roadmap e bloqueios
 
-- Anel de staging Vulkan: não implementado. O caminho de present Xlib ainda
-  cria command pool/buffer/buffer de staging por quadro e chama
-  `vkQueueWaitIdle`; fences por slot e um anel limitado são o próximo passo.
-  As regras atuais de semáforos de acquire/present não podem mudar.
+- Anel de staging Vulkan: implementado como cache limitado por swapchain de
+  dois slots de staging (command pool/buffer, buffer visível ao host, memória
+  mapeada, fence) em `present_swapchain_xlib`, com `vkQueueWaitIdle`
+  substituído pela espera na fence do slot. As suítes de regressão Vulkan do
+  host passam. A validação de present X11 no convidado está bloqueada neste
+  ambiente: o `xcb_connect` da sonda do convidado falha antes dos testes de
+  present X11, e essa falha existe sem esta mudança.
 - Janela Vulkan Cocoa/CAMetalLayer opcional: não implementada além da
   infraestrutura de janela nativa existente.
 - Interop VA-API/VideoToolbox e compartilhamento de IOSurface entre

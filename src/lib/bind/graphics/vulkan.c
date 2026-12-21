@@ -205,6 +205,12 @@ typedef void (*eom_vk_cmd_copy_image_to_buffer_fn)(uintptr_t, uint64_t, uint32_t
 typedef VkResult (*eom_vk_queue_submit_fn)(uintptr_t, uint32_t, const eom_vk_submit_info *,
                                            uint64_t);
 typedef VkResult (*eom_vk_queue_wait_idle_fn)(uintptr_t);
+typedef VkResult (*eom_vk_create_fence_fn)(uintptr_t, const void *, const void *, uint64_t *);
+typedef VkResult (*eom_vk_wait_for_fences_fn)(uintptr_t, uint32_t, const uint64_t *, uint32_t,
+                                              uint64_t);
+typedef VkResult (*eom_vk_reset_fences_fn)(uintptr_t, uint32_t, const uint64_t *);
+typedef void (*eom_vk_destroy_fence_fn)(uintptr_t, uint64_t, const void *);
+typedef VkResult (*eom_vk_reset_command_buffer_fn)(uintptr_t, uint32_t);
 typedef void (*eom_vk_get_physical_device_memory_properties_fn)(uintptr_t,
                                                                 eom_vk_memory_properties *);
 
@@ -939,6 +945,167 @@ cleanup:
   return result;
 }
 
+/* ---- cached presentation staging ring --------------------------------
+ * The X11 present path used to create a command pool, command buffer,
+ * host-visible buffer, memory object and fence for every frame and then
+ * call vkQueueWaitIdle. The ring keeps two slots per swapchain: a slot is
+ * only reused after its fence signals, so the whole queue is never idled.
+ * Everything here runs under dispatch_lock. */
+#define VK_STAGE_SLOTS 2
+#define VK_STAGE_RINGS 8
+
+typedef struct {
+  uint64_t command_pool, command_buffer, buffer, memory, fence;
+  void *mapped;
+  int in_flight;
+} vk_stage_slot;
+
+typedef struct {
+  uintptr_t device, swapchain;
+  uint32_t width, height;
+  uint64_t buffer_size;
+  vk_stage_slot slot[VK_STAGE_SLOTS];
+  int next;
+  int used;
+} vk_stage_ring;
+
+static vk_stage_ring g_stage_rings[VK_STAGE_RINGS];
+
+/* Device entry points resolved for the current present call. */
+static struct {
+  uintptr_t device, physical;
+  eom_vk_create_command_pool_fn create_pool;
+  eom_vk_destroy_command_pool_fn destroy_pool;
+  eom_vk_allocate_command_buffers_fn allocate_commands;
+  eom_vk_reset_command_buffer_fn reset_command;
+  eom_vk_create_buffer_fn create_buffer;
+  eom_vk_destroy_buffer_fn destroy_buffer;
+  eom_vk_get_buffer_memory_requirements_fn get_requirements;
+  eom_vk_allocate_memory_fn allocate_memory;
+  eom_vk_free_memory_fn free_memory;
+  eom_vk_bind_buffer_memory_fn bind_memory;
+  eom_vk_map_memory_fn map_memory;
+  eom_vk_create_fence_fn create_fence;
+  eom_vk_wait_for_fences_fn wait_fences;
+  eom_vk_reset_fences_fn reset_fences;
+  eom_vk_destroy_fence_fn destroy_fence;
+  eom_vk_get_physical_device_memory_properties_fn get_memory_properties;
+} g_stage;
+
+static void stage_slot_destroy(vk_stage_slot *s) {
+  if (s->fence && g_stage.destroy_fence)
+    g_stage.destroy_fence(g_stage.device, s->fence, NULL);
+  if (s->buffer && g_stage.destroy_buffer)
+    g_stage.destroy_buffer(g_stage.device, s->buffer, NULL);
+  if (s->memory && g_stage.free_memory)
+    g_stage.free_memory(g_stage.device, s->memory, NULL);
+  /* The pool owns its command buffer. */
+  if (s->command_pool && g_stage.destroy_pool)
+    g_stage.destroy_pool(g_stage.device, s->command_pool, NULL);
+  memset(s, 0, sizeof(*s));
+}
+
+/* Waits every in-flight slot and releases it. swapchain == 0 matches every
+ * swapchain of the device (device destruction). */
+static void stage_rings_destroy(uintptr_t device, uintptr_t swapchain) {
+  for (int i = 0; i < VK_STAGE_RINGS; i++) {
+    vk_stage_ring *r = &g_stage_rings[i];
+    if (!r->used || r->device != device || (swapchain && r->swapchain != swapchain))
+      continue;
+    g_stage.device = device;
+    for (int k = 0; k < VK_STAGE_SLOTS; k++) {
+      vk_stage_slot *s = &r->slot[k];
+      if (s->in_flight && g_stage.wait_fences && s->fence)
+        g_stage.wait_fences(device, 1, &s->fence, 1, ~0ull);
+      stage_slot_destroy(s);
+    }
+    memset(r, 0, sizeof(*r));
+  }
+}
+
+/* Resolves the entry points needed to destroy cached rings later (swapchain
+ * or device teardown happens outside a present call). */
+static void stage_bind_teardown(uintptr_t device, vk_get_device_proc_addr_fn get_proc) {
+  if (!get_proc)
+    return;
+  g_stage.device = device;
+  g_stage.destroy_fence =
+      (eom_vk_destroy_fence_fn)get_proc((VkDevice)device, "vkDestroyFence");
+  g_stage.destroy_buffer =
+      (eom_vk_destroy_buffer_fn)get_proc((VkDevice)device, "vkDestroyBuffer");
+  g_stage.free_memory = (eom_vk_free_memory_fn)get_proc((VkDevice)device, "vkFreeMemory");
+  g_stage.destroy_pool =
+      (eom_vk_destroy_command_pool_fn)get_proc((VkDevice)device, "vkDestroyCommandPool");
+  g_stage.wait_fences =
+      (eom_vk_wait_for_fences_fn)get_proc((VkDevice)device, "vkWaitForFences");
+}
+
+static vk_stage_ring *stage_ring_get(uintptr_t device, uintptr_t swapchain, uint32_t w,
+                                    uint32_t h) {
+  vk_stage_ring *free_ring = NULL;
+  for (int i = 0; i < VK_STAGE_RINGS; i++) {
+    vk_stage_ring *r = &g_stage_rings[i];
+    if (r->used && r->device == device && r->swapchain == swapchain && r->width == w &&
+        r->height == h)
+      return r;
+    if (!r->used && !free_ring)
+      free_ring = r;
+  }
+  if (!free_ring)
+    return NULL;
+  memset(free_ring, 0, sizeof(*free_ring));
+  free_ring->device = device;
+  free_ring->swapchain = swapchain;
+  free_ring->width = w;
+  free_ring->height = h;
+  free_ring->buffer_size = (uint64_t)w * h * 4;
+  free_ring->used = 1;
+  return free_ring;
+}
+
+static int stage_slot_create(vk_stage_slot *s, uint64_t size, uint32_t queue_family) {
+  eom_vk_command_pool_info pool_info = {
+      .s_type = 39, .flags = 2, .queue_family_index = queue_family};
+  if (g_stage.create_pool(g_stage.device, &pool_info, NULL, &s->command_pool) != VK_SUCCESS)
+    return 0;
+  eom_vk_command_buffer_allocate_info command_info = {
+      .s_type = 40, .command_pool = s->command_pool, .level = 0, .command_buffer_count = 1};
+  if (g_stage.allocate_commands(g_stage.device, &command_info, &s->command_buffer) != VK_SUCCESS)
+    return 0;
+  eom_vk_buffer_create_info buffer_info = {
+      .s_type = 12, .size = size, .usage = 2, .sharing_mode = VK_SHARING_MODE_EXCLUSIVE};
+  if (g_stage.create_buffer(g_stage.device, &buffer_info, NULL, &s->buffer) != VK_SUCCESS)
+    return 0;
+  eom_vk_memory_requirements requirements = {0};
+  g_stage.get_requirements(g_stage.device, s->buffer, &requirements);
+  eom_vk_memory_properties properties = {0};
+  g_stage.get_memory_properties(g_stage.physical, &properties);
+  uint32_t memory_type = UINT32_MAX;
+  for (uint32_t i = 0; i < properties.memory_type_count && i < 32; ++i)
+    if ((requirements.memory_type_bits & (1u << i)) &&
+        (properties.memory_types[i].property_flags & 0x6) == 0x6) {
+      memory_type = i;
+      break;
+    }
+  if (memory_type == UINT32_MAX)
+    return 0;
+  eom_vk_memory_allocate_info memory_info = {
+      .s_type = 5, .allocation_size = requirements.size, .memory_type_index = memory_type};
+  if (g_stage.allocate_memory(g_stage.device, &memory_info, NULL, &s->memory) != VK_SUCCESS ||
+      g_stage.bind_memory(g_stage.device, s->buffer, s->memory, 0) != VK_SUCCESS ||
+      g_stage.map_memory(g_stage.device, s->memory, 0, size, 0, &s->mapped) != VK_SUCCESS ||
+      !s->mapped)
+    return 0;
+  struct {
+    uint32_t s_type;
+    const void *next;
+    uint32_t flags;
+  } fence_info = {.s_type = 8 /* VK_STRUCTURE_TYPE_FENCE_CREATE_INFO */, .flags = 0};
+  if (g_stage.create_fence(g_stage.device, &fence_info, NULL, &s->fence) != VK_SUCCESS)
+    return 0;
+  return 1;
+}
+
 /* Copy the acquired image into host-visible memory after the render semaphore
  * signals, then push the pixels to the guest XQuartz window. */
 static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_token,
@@ -1032,10 +1199,69 @@ static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_t
   VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
   int step = 1;
   uintptr_t command_pool = 0, command_buffer = 0;
-  uint64_t readback_buffer = 0, readback_memory = 0;
+  uint64_t readback_buffer = 0, readback_memory = 0, readback_fence = 0;
   void *mapped = NULL;
+  int from_ring = 0;
+  vk_stage_ring *ring = NULL;
+  vk_stage_slot *slot = NULL;
   const uint64_t buffer_size = (uint64_t)width * height * 4;
   const uint32_t queue_family = (uint32_t)handle_auxiliary(queue_token, EOM_VK_HANDLE_QUEUE);
+  eom_vk_create_fence_fn create_fence =
+      EOM_GET_DEVICE_PROC(eom_vk_create_fence_fn, "vkCreateFence");
+  eom_vk_wait_for_fences_fn wait_fences =
+      EOM_GET_DEVICE_PROC(eom_vk_wait_for_fences_fn, "vkWaitForFences");
+  eom_vk_reset_fences_fn reset_fences =
+      EOM_GET_DEVICE_PROC(eom_vk_reset_fences_fn, "vkResetFences");
+  eom_vk_destroy_fence_fn destroy_fence =
+      EOM_GET_DEVICE_PROC(eom_vk_destroy_fence_fn, "vkDestroyFence");
+  eom_vk_reset_command_buffer_fn reset_command =
+      EOM_GET_DEVICE_PROC(eom_vk_reset_command_buffer_fn, "vkResetCommandBuffer");
+  g_stage.device = device;
+  g_stage.physical = physical;
+  g_stage.create_pool = create_pool;
+  g_stage.destroy_pool = destroy_pool;
+  g_stage.allocate_commands = allocate_commands;
+  g_stage.reset_command = reset_command;
+  g_stage.create_buffer = create_buffer;
+  g_stage.destroy_buffer = destroy_buffer;
+  g_stage.get_requirements = get_requirements;
+  g_stage.allocate_memory = allocate_memory;
+  g_stage.free_memory = free_memory;
+  g_stage.bind_memory = bind_memory;
+  g_stage.map_memory = map_memory;
+  g_stage.create_fence = create_fence;
+  g_stage.wait_fences = wait_fences;
+  g_stage.reset_fences = reset_fences;
+  g_stage.destroy_fence = destroy_fence;
+  g_stage.get_memory_properties = get_memory_properties;
+  /* Reuse a cached staging slot when the device supports fences. */
+  if (create_fence && wait_fences && reset_fences && destroy_fence && reset_command) {
+    ring = stage_ring_get(device, swapchain, width, height);
+    if (ring) {
+      slot = &ring->slot[ring->next];
+      if (slot->in_flight) {
+        (void)wait_fences(device, 1, &slot->fence, 1, ~0ull);
+        slot->in_flight = 0;
+      }
+      if (slot->fence)
+        (void)reset_fences(device, 1, &slot->fence);
+      if (!slot->buffer && !stage_slot_create(slot, buffer_size, queue_family)) {
+        stage_slot_destroy(slot);
+        ring = NULL;
+        slot = NULL;
+      } else if (slot->buffer) {
+        (void)reset_command(slot->command_buffer, 0);
+      }
+    }
+  }
+  if (slot) {
+    from_ring = 1;
+    command_buffer = slot->command_buffer;
+    readback_buffer = slot->buffer;
+    readback_memory = slot->memory;
+    readback_fence = slot->fence;
+    mapped = slot->mapped;
+  } else {
   eom_vk_command_pool_info pool_info = {
       .s_type = 39, .flags = 2, .queue_family_index = queue_family};
   step = 2;
@@ -1072,6 +1298,7 @@ static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_t
       bind_memory(device, readback_buffer, readback_memory, 0) != VK_SUCCESS ||
       map_memory(device, readback_memory, 0, buffer_size, 0, &mapped) != VK_SUCCESS || !mapped)
     goto cleanup;
+  }
 
   eom_vk_command_buffer_begin_info begin_info = {.s_type = 42, .flags = 1};
   step = 7;
@@ -1114,8 +1341,17 @@ static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_t
                                      .command_buffer_count = 1,
                                      .command_buffers = command_buffers};
   step = 10;
-  if (queue_submit(queue, 1, &submit, 0) != VK_SUCCESS || queue_wait_idle(queue) != VK_SUCCESS)
+  if (queue_submit(queue, 1, &submit, readback_fence) != VK_SUCCESS)
     goto cleanup;
+  if (from_ring) {
+    slot->in_flight = 1;
+    ring->next = (ring->next + 1) % VK_STAGE_SLOTS;
+    /* Wait only on this submission, never on the whole queue. */
+    if (wait_fences(device, 1, &slot->fence, 1, ~0ull) != VK_SUCCESS)
+      goto cleanup;
+  } else if (queue_wait_idle(queue) != VK_SUCCESS) {
+    goto cleanup;
+  }
 
   VkSwapchainKHR native_swapchains[1] = {(VkSwapchainKHR)swapchain};
   uint32_t image_indices[1] = {image_index};
@@ -1180,13 +1416,13 @@ cleanup:
     fprintf(stderr, "[VK-PRESENT] exit step=%d result=%d\n", step, result);
   if (result != VK_SUCCESS && getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[VULKAN-PRESENT] failed result=%d\n", result);
-  if (mapped)
+  if (mapped && !from_ring)
     unmap_memory(device, readback_memory);
-  if (readback_memory)
+  if (readback_memory && !from_ring)
     free_memory(device, readback_memory, NULL);
-  if (readback_buffer)
+  if (readback_buffer && !from_ring)
     destroy_buffer(device, readback_buffer, NULL);
-  if (command_buffer)
+  if (command_buffer && !from_ring)
     free_commands(device, command_pool, 1, &command_buffer);
   if (command_pool)
     destroy_pool(device, command_pool, NULL);
@@ -1979,6 +2215,11 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       result = VK_ERROR_EXTENSION_NOT_PRESENT;
       break;
     }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance,
+                                                                "vkGetDeviceProcAddr");
+    stage_bind_teardown((uintptr_t)native_device, get_device_proc);
+    stage_rings_destroy((uintptr_t)native_device, 0);
     destroy_device((VkDevice)native_device, NULL);
     for (size_t i = 0; i < EOM_VK_HANDLE_CAPACITY; ++i)
       if (handles[i].token == (uintptr_t)a[0] || handles[i].parent == (uintptr_t)a[0])
@@ -2258,6 +2499,8 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       result = VK_ERROR_EXTENSION_NOT_PRESENT;
       break;
     }
+    stage_bind_teardown((uintptr_t)native_device, get_device_proc);
+    stage_rings_destroy((uintptr_t)native_device, (uintptr_t)native_swapchain);
     destroy_swapchain((VkDevice)native_device, (VkSwapchainKHR)native_swapchain, NULL);
     for (size_t i = 0; i < EOM_VK_HANDLE_CAPACITY; ++i)
       if (handles[i].token == (uintptr_t)a[1] ||

@@ -182,10 +182,13 @@ Reading these numbers:
 
 ## Remaining roadmap phases and blockers
 
-- Vulkan staging ring: not implemented. The Xlib present path still creates a
-  command pool/buffer/staging buffer per frame and calls `vkQueueWaitIdle`;
-  per-slot fences and a bounded staging ring are the next step. The existing
-  acquire/present semaphore rules must not change.
+- Vulkan staging ring: implemented as a bounded per-swapchain cache of two
+  staging slots (command pool/buffer, host-visible buffer, mapped memory,
+  fence) in `present_swapchain_xlib`, with `vkQueueWaitIdle` replaced by a
+  wait on the slot fence. The host Vulkan regression suites pass. Guest X11
+  present validation is blocked in this environment: the guest probe's
+  `xcb_connect` fails before the Vulkan X11 present tests run, and that
+  failure exists without this change.
 - Optional Cocoa/CAMetalLayer Vulkan window: not implemented beyond the
   existing native-window infrastructure.
 - VA-API/VideoToolbox interop and IOSurface sharing across OpenGL/Vulkan are
