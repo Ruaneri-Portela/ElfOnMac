@@ -15,6 +15,10 @@
  * compare-and-wait without the user-space condvar queue. Mixed safely with
  * the queue below because every waker signals both. */
 extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout_us);
+/* Nanosecond timeout (measured on this host); weak so older systems fall
+ * back to the condvar queue for timed waits. */
+extern int __ulock_wait2(uint32_t operation, void *addr, uint64_t value, uint64_t timeout_ns,
+                         uint64_t value2) __attribute__((weak_import));
 extern int __ulock_wake(uint32_t operation, void *addr, uint64_t flags);
 #define EOM_UL_COMPARE_AND_WAIT 1u
 #define EOM_ULF_WAKE_ALL 0x100u
@@ -26,6 +30,13 @@ static int ulock_errno(int r) {
   /* Darwin errno numbers differ from the Linux ABI the guest expects. */
   switch (e) {
   case EAGAIN: return 11;
+  /* A value mismatch (EEXIST), a raced wake (ENOENT) or a wake losing the
+   * race with the kernel bookkeeping (EPERM) are all spurious futex
+   * wakeups: the caller re-checks its condition. Linux futex never fails a
+   * wait with them. */
+  case EEXIST:
+  case ENOENT:
+  case EPERM: return 11;
   case ETIMEDOUT: return 110;
   case EINTR: return 4;
   case EFAULT: return 14;
@@ -91,6 +102,22 @@ static unsigned next_waiter_seq;
  * trylock (the outer frame is normally inside cond_wait, which releases
  * it). */
 static __thread int queue_depth;
+/* A guest thread can be cancelled (Firefox cancels media threads) while it
+ * waits inside elf_futex. Cancellation unwinds through the wait, so the
+ * queue lock and the waiter entry must be released by a cleanup handler;
+ * otherwise every later futex operation in the process deadlocks. */
+static void futex_wait_cleanup(void *arg) {
+  waiter_t *w = arg;
+  if (w) {
+    waiter_t **p = &waiters;
+    while (*p && *p != w)
+      p = &(*p)->next;
+    if (*p == w)
+      *p = w->next;
+  }
+  queue_depth = 0;
+  pthread_mutex_unlock(&queue_lock);
+}
 
 static pthread_once_t queue_once=PTHREAD_ONCE_INIT;
 static void queue_prepare(void){pthread_mutex_lock(&queue_lock);}
@@ -224,6 +251,27 @@ static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
   return n;
 }
 
+/* Ha waiters de verdade nesta palavra? O bit FUTEX_WAITERS pode ficar
+ * obsoleto: um waiter que adquire o lock o preserva enquanto houver outros. */
+int elf_futex_waiters(uint32_t *addr) {
+  elf_threading_init();
+  if (queue_depth) {
+    /* Handlers de sinal rodam no meio de um wait desta thread. */
+    if (pthread_mutex_trylock(&queue_lock))
+      return 1; /* conservador */
+  } else {
+    pthread_mutex_lock(&queue_lock);
+  }
+  int found = 0;
+  for (waiter_t *w = waiters; w; w = w->next)
+    if (w->addr == addr && !w->woken) {
+      found = 1;
+      break;
+    }
+  pthread_mutex_unlock(&queue_lock);
+  return found;
+}
+
 int elf_futex(uint32_t *uaddr, int op, uint32_t val,
               const struct timespec *timeout, uintptr_t val2, int bitset) {
   elf_threading_init();
@@ -241,16 +289,42 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
   if (base == FUTEX_WAIT || base == FUTEX_WAIT_BITSET) {
 #if defined(__APPLE__) && defined(__aarch64__)
     /* Full-mask waits have plain wait semantics and map onto the kernel's
-     * ulock, which cannot lose a wakeup. This is the default;
-     * EOM_FUTEX_LEGACY restores the queue. Bitset masks stay on the queue.
-     * Wakers signal both, so mixing is safe. */
-    if (mask == UINT32_MAX && !timeout && getenv("EOM_FUTEX_ULOCK") &&
-        !getenv("EOM_FUTEX_LEGACY")) {
+     * ulock, which cannot lose a wakeup. EOM_FUTEX_LEGACY restores the
+     * queue; timed waits also need __ulock_wait2. Bitset masks stay on the
+     * queue. Wakers signal both, so mixing is safe. */
+    if (getenv("EOM_FUTEX_DEBUG"))
+      fprintf(stderr, "[UL] cond full=%d ulock=%d wait2=%d legacy=%d timeout=%d\n",
+              mask == UINT32_MAX, getenv("EOM_FUTEX_ULOCK") != NULL, __ulock_wait2 != NULL,
+              getenv("EOM_FUTEX_LEGACY") != NULL, timeout != NULL);
+    if (mask == UINT32_MAX && getenv("EOM_FUTEX_ULOCK") &&
+        !getenv("EOM_FUTEX_LEGACY") && (!timeout || __ulock_wait2)) {
       if (atomic_load((_Atomic uint32_t *)uaddr) != val)
         return -11; /* ulock's mismatch return is not EAGAIN */
-      int r = __ulock_wait(EOM_UL_COMPARE_AND_WAIT, uaddr, val, 0);
+      int r;
+      if (!timeout) {
+        r = __ulock_wait(EOM_UL_COMPARE_AND_WAIT, uaddr, val, 0);
+      } else if (!valid_time(timeout)) {
+        return -22;
+      } else {
+        clockid_t clk = (op & FUTEX_CLOCK_REALTIME) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+        struct timespec now, dl = *timeout;
+        if (clock_gettime(clk, &now))
+          return -22;
+        if (base == FUTEX_WAIT) {
+          dl = now;
+          (void)add_time(&dl, timeout);
+        }
+        struct timespec rem = subtract_time(dl, now);
+        uint64_t ns = rem.tv_sec < 0
+                          ? 0
+                          : (uint64_t)rem.tv_sec * 1000000000u + (uint64_t)rem.tv_nsec;
+        r = __ulock_wait2(EOM_UL_COMPARE_AND_WAIT, uaddr, val, ns, 0);
+      }
       if (r == 0)
         return 0;
+      if (getenv("EOM_FUTEX_DEBUG"))
+        fprintf(stderr, "[UL] wait addr=%p val=%u raw=%d mapped=%d\n", (void *)uaddr, val, r,
+                ulock_errno(r));
       return -ulock_errno(r);
     }
 #endif
@@ -258,8 +332,13 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     struct timespec deadline, poll_deadline;
     int poll_ms = 0;
     {
+      /* Condvar waits can miss a notification or a timeout under emulation;
+       * a bounded poll turns that into a retry (spurious wakeups are legal)
+       * instead of a hang. Opt-in: it wakes every waiter periodically, which
+       * is only worth it while debugging a hang.
+       */
       const char *pm = getenv("EOM_COND_POLL_MS");
-      if (pm && base == FUTEX_WAIT_BITSET && !timeout)
+      if (pm)
         poll_ms = atoi(pm);
     }
     if (poll_ms > 0) {
@@ -275,6 +354,22 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       int r = futex_deadline(base, op, timeout, &clock, &deadline);
       if (r)
         return r;
+      if (poll_ms > 0) {
+        /* Cap the wait so a lost timeout also recovers: the caller sees a
+         * spurious wakeup and re-waits with its own deadline. */
+        struct timespec now, cap;
+        if (!clock_gettime(clock, &now)) {
+          cap = now;
+          cap.tv_sec += poll_ms / 1000;
+          cap.tv_nsec += (long)(poll_ms % 1000) * 1000000L;
+          if (cap.tv_nsec >= 1000000000L) {
+            cap.tv_sec++;
+            cap.tv_nsec -= 1000000000L;
+          }
+          if (before(&cap, &deadline))
+            deadline = cap;
+        }
+      }
     }
     if (getenv("EOM_LOCK_REPAIR") && val == 0x80000000u) {
       /* INT_MIN alone is an impossible musl lock state: a holder always
@@ -303,6 +398,8 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     pthread_mutex_lock(&queue_lock);
     queue_depth = 1;
     int r = 0;
+    /* Cancellation while queued: release the lock and the waiter entry. */
+    pthread_cleanup_push(futex_wait_cleanup, &w);
     if (atomic_load((_Atomic uint32_t *)uaddr) != val) {
       r = -11;
     } else {
@@ -315,9 +412,9 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         char tname[32] = {0};
         pthread_getname_np(pthread_self(), tname, sizeof(tname));
         fprintf(stderr,
-                "[FW] wait tid=%d mtid=%u name=%s seq=%u addr=%p val=%u mem32=%u mem64=%#llx stk=%p\n",
-                futex_tid, (unsigned)pthread_mach_thread_np(pthread_self()), tname,
-                w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
+                "[FW] wait tid=%d mtid=%u main=%d name=%s seq=%u addr=%p val=%u mem32=%u mem64=%#llx stk=%p\n",
+                futex_tid, (unsigned)pthread_mach_thread_np(pthread_self()), pthread_main_np(),
+                tname, w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
                 (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL),
                 (void *)pthread_get_stackaddr_np(pthread_self()));
       }
@@ -359,9 +456,11 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
             uintptr_t off = 0;
             const char *mod = caller_module(futex_caller, &off);
             fprintf(stderr,
-                    "[FUTEX-WD] th=%#lx addr=%p val=%u mask=%#x caller=%s+%#llx\n",
-                    (unsigned long)pthread_self(), (void *)uaddr, val, mask,
-                    mod ? mod : "?", (unsigned long long)off);
+                    "[FUTEX-WD] pid=%d th=%#lx main=%d addr=%p val=%u mask=%#x caller=%s+%#llx pc=%#lx sp=%#lx\n",
+                    (int)getpid(), (unsigned long)pthread_self(), pthread_main_np(), (void *)uaddr, val,
+                    mask,
+                    mod ? mod : "?", (unsigned long long)off,
+                    (unsigned long)futex_caller, (unsigned long)futex_guest_sp);
             /* Memory around the lock word, clamped to its own page. */
             uintptr_t pg = (uintptr_t)uaddr & ~(uintptr_t)0xfff;
             uintptr_t start = (uintptr_t)uaddr > pg + 32 ? (uintptr_t)uaddr - 32 : pg;
@@ -457,14 +556,9 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       if (getenv("EOM_FUTEX_DEBUG"))
         fprintf(stderr, "[FW] done seq=%u r=%d woken=%d intr=%d\n", w.seq, r,
                 w.woken, w.interrupted);
-      waiter_t **p = &waiters;
-      while (*p && *p != &w)
-        p = &(*p)->next;
-      if (*p == &w)
-        *p = w.next;
     }
-    queue_depth = 0;
-    pthread_mutex_unlock(&queue_lock);
+    /* Runs the cleanup: removes the waiter (if queued) and unlocks. */
+    pthread_cleanup_pop(1);
     pthread_cond_destroy(&w.cond);
     return r;
   }
@@ -543,7 +637,344 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
 #endif
     return n;
   }
+  if (base == FUTEX_WAKE_OP) {
+    /* futex(uaddr, WAKE_OP, nr_wake, nr_wake2, uaddr2, encoded):
+     * atomically apply `encoded`'s operation to *uaddr2, wake nr_wake
+     * waiters on uaddr, and - when the old *uaddr2 satisfies the encoded
+     * comparison - wake nr_wake2 waiters on uaddr2. */
+    uint32_t *uaddr2 = (uint32_t *)val2;
+    int nr_wake2 = (int)(uintptr_t)timeout; /* the 4th argument is an int here */
+    uint32_t enc = (uint32_t)bitset;
+    if (!uaddr2)
+      return -14;
+    if ((uintptr_t)uaddr2 & 3)
+      return -22;
+    int fop = (int)(enc >> 28) & 7;
+    int cmp = (int)(enc >> 24) & 15;
+    int oparg = (int)(enc << 8) >> 20; /* sign-extended 12-bit */
+    int cmparg = (int)(enc << 20) >> 20;
+    if (enc & (8U << 28)) { /* FUTEX_OP_OPARG_SHIFT: oparg is a shift */
+      if (oparg < 0 || oparg > 31)
+        return -22;
+      oparg = 1 << oparg;
+    }
+    uint32_t oldval = __atomic_load_n(uaddr2, __ATOMIC_RELAXED);
+    uint32_t newval;
+    switch (fop) {
+    case 0: newval = (uint32_t)oparg; break;              /* SET */
+    case 1: newval = oldval + (uint32_t)oparg; break;     /* ADD */
+    case 2: newval = oldval | (uint32_t)oparg; break;     /* OR */
+    case 3: newval = oldval & ~(uint32_t)oparg; break;    /* ANDN */
+    case 4: newval = oldval ^ (uint32_t)oparg; break;     /* XOR */
+    default: return -38;
+    }
+    __atomic_store_n(uaddr2, newval, __ATOMIC_RELAXED);
+    int private = op & FUTEX_PRIVATE_FLAG;
+    int nr = (int32_t)val;
+    if (nr < 0)
+      nr = INT32_MAX;
+    int n = elf_futex(uaddr, FUTEX_WAKE | private, (uint32_t)nr, NULL, 0, 0);
+    if (n < 0)
+      n = 0;
+    int cmp_ok;
+    switch (cmp) {
+    case 0: cmp_ok = oldval == (uint32_t)cmparg; break;           /* EQ */
+    case 1: cmp_ok = oldval != (uint32_t)cmparg; break;           /* NE */
+    case 2: cmp_ok = (int32_t)oldval < cmparg; break;             /* LT */
+    case 3: cmp_ok = (int32_t)oldval <= cmparg; break;            /* LE */
+    case 4: cmp_ok = (int32_t)oldval > cmparg; break;             /* GT */
+    case 5: cmp_ok = (int32_t)oldval >= cmparg; break;            /* GE */
+    default: cmp_ok = 0; break;
+    }
+    if (cmp_ok && nr_wake2 > 0) {
+      int n2 = elf_futex(uaddr2, FUTEX_WAKE | private, (uint32_t)nr_wake2, NULL, 0, 0);
+      if (n2 > 0)
+        n += n2;
+    }
+    return n;
+  }
   return -38;
+}
+
+/* ---- futex com heranca de prioridade ------------------------------ */
+/* Emulacao em espaco de usuario: a palavra guarda o tid do dono (bits 0-29),
+ * FUTEX_WAITERS e FUTEX_OWNER_DIED, e os esperas usam a fila comum. A
+ * prioridade real nao e elevada (o kernel do Darwin nao a expoe por esta
+ * ABI), mas a semantica visivel de lock/unlock/takeover e a mesma. */
+/* PI wait graph: a thread blocked in LOCK_PI is waiting on one word. The
+ * chain owner -> its waiting word -> that word's owner ... detects a cycle. */
+#define EOM_PI_WAITERS 64
+static struct {
+  int tid;
+  uint32_t *addr;
+} g_pi_waiters[EOM_PI_WAITERS];
+static pthread_mutex_t g_pi_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void pi_waiter_record(int tid, uint32_t *addr) {
+  pthread_mutex_lock(&g_pi_lock);
+  int free_slot = -1;
+  for (int i = 0; i < EOM_PI_WAITERS; i++) {
+    if (g_pi_waiters[i].tid == tid) { g_pi_waiters[i].addr = addr; free_slot = -2; break; }
+    if (free_slot < 0 && !g_pi_waiters[i].tid) free_slot = i;
+  }
+  if (free_slot >= 0) { g_pi_waiters[free_slot].tid = tid; g_pi_waiters[free_slot].addr = addr; }
+  pthread_mutex_unlock(&g_pi_lock);
+}
+static void pi_waiter_clear(int tid) {
+  pthread_mutex_lock(&g_pi_lock);
+  for (int i = 0; i < EOM_PI_WAITERS; i++)
+    if (g_pi_waiters[i].tid == tid) { g_pi_waiters[i].tid = 0; g_pi_waiters[i].addr = NULL; }
+  pthread_mutex_unlock(&g_pi_lock);
+}
+static uint32_t *pi_waiter_target(int tid) {
+  uint32_t *a = NULL;
+  pthread_mutex_lock(&g_pi_lock);
+  for (int i = 0; i < EOM_PI_WAITERS; i++)
+    if (g_pi_waiters[i].tid == tid) { a = g_pi_waiters[i].addr; break; }
+  pthread_mutex_unlock(&g_pi_lock);
+  return a;
+}
+void elf_pi_waiter_clear(int tid) { pi_waiter_clear(tid); }
+static int pi_cycle(uint32_t *uaddr, uint32_t own) {
+  uint32_t *cur = uaddr;
+  for (int depth = 0; depth < 32; depth++) {
+    uint32_t owner = __atomic_load_n(cur, __ATOMIC_ACQUIRE) & FUTEX_TID_MASK;
+    if (!owner)
+      return 0;
+    if (owner == own)
+      return 1;
+    cur = pi_waiter_target((int)owner);
+    if (!cur)
+      return 0;
+  }
+  return 0;
+}
+
+int elf_futex_pi(uint32_t *uaddr, int op, const struct timespec *timeout, int tid) {
+  int base = op & 127;
+  if (!uaddr)
+    return -14;
+  if ((uintptr_t)uaddr & 3)
+    return -22;
+  uint32_t own = (uint32_t)tid & FUTEX_TID_MASK;
+  if (!own)
+    own = 1;
+  if (base == FUTEX_UNLOCK_PI) {
+    for (;;) {
+      uint32_t cur = __atomic_load_n(uaddr, __ATOMIC_ACQUIRE);
+      if ((cur & FUTEX_TID_MASK) != own)
+        return -1; /* EPERM */
+      uint32_t nv = cur & FUTEX_WAITERS; /* release, keep waiters */
+      if (__atomic_compare_exchange_n(uaddr, &cur, nv, 0, __ATOMIC_RELEASE,
+                                      __ATOMIC_RELAXED)) {
+        if (nv & FUTEX_WAITERS &&
+            elf_futex(uaddr, FUTEX_WAKE, 1, NULL, 0, 0) == 0) {
+          /* Ninguem estava na fila: o bit ficou obsoleto. */
+          uint32_t expect = FUTEX_WAITERS;
+          (void)__atomic_compare_exchange_n(uaddr, &expect, 0, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        }
+        return 0;
+      }
+    }
+  }
+  for (;;) {
+    uint32_t cur = __atomic_load_n(uaddr, __ATOMIC_ACQUIRE);
+    if (getenv("EOM_DEBUG_THR"))
+      fprintf(stderr, "[PI] try uaddr=%p word=%#x own=%#x op=%d\n", (void *)uaddr, cur, own, base);
+    if (!(cur & FUTEX_TID_MASK) && !(cur & FUTEX_OWNER_DIED)) {
+      /* Preserve FUTEX_WAITERS while other threads are queued: clearing it
+       * would make the next unlock skip their wake. */
+      uint32_t nv = own;
+      if ((cur & FUTEX_WAITERS) && elf_futex_waiters(uaddr))
+        nv |= FUTEX_WAITERS;
+      if (__atomic_compare_exchange_n(uaddr, &cur, nv, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE))
+        return 0;
+      continue;
+    }
+    if ((cur & FUTEX_TID_MASK) == own)
+      return -35; /* EDEADLK: direct self-lock */
+    if (pi_cycle(uaddr, own))
+      return -35; /* EDEADLK: the owner chain comes back to us */
+    if (cur & FUTEX_OWNER_DIED) {
+      /* The dead owner's tid is gone: take over and report it, as the
+       * kernel does (the caller gets EOWNERDEAD either way). */
+      uint32_t nv = own | (cur & FUTEX_WAITERS);
+      if (__atomic_compare_exchange_n(uaddr, &cur, nv, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE))
+        return -130; /* EOWNERDEAD: the caller now owns it */
+      continue;
+    }
+    if (base == FUTEX_TRYLOCK_PI)
+      return -11; /* EWOULDBLOCK */
+    if (!(cur & FUTEX_WAITERS))
+      (void)__atomic_compare_exchange_n(uaddr, &cur, cur | FUTEX_WAITERS, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    /* The kernel queues a LOCK_PI waiter atomically with the lock attempt.
+     * Here the WAIT is a separate step: an unlock between setting
+     * FUTEX_WAITERS and queueing would lose its wake and park this thread
+     * forever. Bound the wait so a lost wake becomes a retry. */
+    struct timespec slice = {0, 100 * 1000 * 1000};
+    if (timeout) {
+      struct timespec now, left;
+      clock_gettime(CLOCK_REALTIME, &now); /* LOCK_PI timeouts are absolute */
+      left = subtract_time(*timeout, now);
+      if (left.tv_sec < 0 || (left.tv_sec == 0 && left.tv_nsec <= 0))
+        return -110; /* ETIMEDOUT */
+      if (before(&left, &slice))
+        slice = left;
+    }
+    pi_waiter_record((int)own, uaddr);
+    int w = elf_futex(uaddr, FUTEX_WAIT, __atomic_load_n(uaddr, __ATOMIC_RELAXED),
+                      &slice, 0, 0);
+    pi_waiter_clear((int)own);
+    if (getenv("EOM_DEBUG_THR"))
+      fprintf(stderr, "[PI] wait -> %d errno=%d\n", w, errno);
+    (void)w; /* woken, changed, interrupted or retry slice: loop and recheck */
+  }
+}
+
+int elf_futex_wait_requeue_pi(uint32_t *uaddr, uint32_t val,
+                             const struct timespec *timeout, uint32_t *uaddr2, int tid) {
+  if (!uaddr || !uaddr2)
+    return -14;
+  if (((uintptr_t)uaddr & 3) || ((uintptr_t)uaddr2 & 3) || uaddr == uaddr2)
+    return -22;
+  if (__atomic_load_n(uaddr, __ATOMIC_RELAXED) != val)
+    return -11; /* EAGAIN: the condition is no longer the expected one */
+  struct timespec deadline = {0, 0};
+  int has_deadline = 0;
+  if (timeout) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    deadline = now;
+    add_time(&deadline, timeout);
+    has_deadline = 1;
+  }
+  /* The requeuer moves this waiter to uaddr2 and the unlock there wakes it. */
+  int w = elf_futex(uaddr, FUTEX_WAIT, val, timeout, 0, 0);
+  if (w == -110)
+    return -110;
+  struct timespec abst, *tp = NULL;
+  if (has_deadline) {
+    struct timespec nowm, nowr, rem;
+    clock_gettime(CLOCK_MONOTONIC, &nowm);
+    if (!before(&nowm, &deadline))
+      return -110;
+    rem = subtract_time(deadline, nowm);
+    clock_gettime(CLOCK_REALTIME, &nowr);
+    abst = nowr;
+    add_time(&abst, &rem);
+    tp = &abst;
+  }
+  return elf_futex_pi(uaddr2, FUTEX_LOCK_PI, tp, tid);
+}
+
+int elf_futex_requeue_pi(uint32_t *uaddr, int nr_wake, int nr_requeue,
+                        uint32_t *uaddr2, uint32_t expect, int tid) {
+  if (!uaddr || !uaddr2)
+    return -14;
+  if (((uintptr_t)uaddr & 3) || ((uintptr_t)uaddr2 & 3) || uaddr == uaddr2 ||
+      nr_wake < 0 || nr_requeue < 0)
+    return -22;
+  pthread_mutex_lock(&queue_lock);
+  if (__atomic_load_n(uaddr, __ATOMIC_RELAXED) != expect) {
+    pthread_mutex_unlock(&queue_lock);
+    return -11; /* EAGAIN */
+  }
+  if ((__atomic_load_n(uaddr2, __ATOMIC_RELAXED) & FUTEX_TID_MASK) !=
+      ((uint32_t)tid & FUTEX_TID_MASK)) {
+    pthread_mutex_unlock(&queue_lock);
+    return -1; /* EPERM: the caller must own the PI lock */
+  }
+  int n = wake_locked(uaddr, nr_wake, UINT32_MAX);
+  for (waiter_t *w = waiters; w && nr_requeue; w = w->next)
+    if (!w->woken && w->addr == uaddr) {
+      w->addr = uaddr2;
+      nr_requeue--;
+      n++;
+    }
+  pthread_mutex_unlock(&queue_lock);
+  return n;
+}
+
+/* ---- lista robusta (robust futex list) ---------------------------- */
+struct eom_robust_list {
+  struct eom_robust_list *next;
+};
+struct eom_robust_list_head {
+  struct eom_robust_list list;
+  long futex_offset;
+  struct eom_robust_list *list_op_pending;
+};
+static __thread struct eom_robust_list_head *tls_robust_head;
+static __thread size_t tls_robust_len;
+static __thread int tls_robust_tid;
+
+void elf_robust_list_set(void *head, size_t len, int tid) {
+  tls_robust_head = head;
+  tls_robust_len = len;
+  tls_robust_tid = tid;
+}
+int elf_robust_list_get(void **head, size_t *len) {
+  if (!tls_robust_head)
+    return -1;
+  if (head)
+    *head = tls_robust_head;
+  if (len)
+    *len = tls_robust_len;
+  return 0;
+}
+void elf_robust_list_clear(void) {
+  tls_robust_head = NULL;
+  tls_robust_len = 0;
+  tls_robust_tid = 0;
+}
+
+/* Kernel-side owner death for one robust futex word. */
+static void robust_handle(uint32_t *uaddr) {
+  if (!uaddr)
+    return;
+  int tid = tls_robust_tid;
+  uint32_t uval = __atomic_load_n(uaddr, __ATOMIC_RELAXED);
+  if (getenv("EOM_DEBUG_THR"))
+    fprintf(stderr, "[RP] handle uaddr=%p uval=%#x tid=%d\n", (void *)uaddr, uval, tid);
+  if ((uval & FUTEX_TID_MASK) != (uint32_t)tid)
+    return; /* not ours */
+  while (!(uval & FUTEX_OWNER_DIED)) {
+    uint32_t newval = (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+    if (__atomic_compare_exchange_n(uaddr, &uval, newval, 0, __ATOMIC_SEQ_CST,
+                                   __ATOMIC_RELAXED)) {
+      if (uval & FUTEX_WAITERS)
+        elf_futex(uaddr, FUTEX_WAKE, 1, NULL, 0, 0);
+      return;
+    }
+    if ((uval & FUTEX_TID_MASK) != (uint32_t)tid)
+      return;
+  }
+}
+
+void elf_robust_list_exit(void) {
+  struct eom_robust_list_head *head = tls_robust_head;
+  if (!head)
+    return;
+  tls_robust_head = NULL;
+  tls_robust_len = 0;
+  long off = head->futex_offset;
+  if (getenv("EOM_DEBUG_THR"))
+    fprintf(stderr, "[RP] exit head=%p off=%ld pending=%p tid=%d\n", (void *)head, off,
+            (void *)head->list_op_pending, tls_robust_tid);
+  if (head->list_op_pending)
+    robust_handle((uint32_t *)((char *)head->list_op_pending + off));
+  struct eom_robust_list *e = head->list.next;
+  /* The list is guest memory: bound the walk and stop on a cycle. */
+  for (int n = 0; e && e != &head->list && n < 4096; n++) {
+    struct eom_robust_list *next = e->next;
+    robust_handle((uint32_t *)((char *)e + off));
+    e = next;
+  }
+  head->list_op_pending = NULL;
 }
 
 int elf_mutex_lock(uint32_t *m) {

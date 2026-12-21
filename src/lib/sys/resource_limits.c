@@ -23,6 +23,9 @@ typedef struct {
   pid_t guest_pids[MAX_CHILDREN + 1];
   unsigned fork_max,thread_max;
   unsigned forks,threads;
+  /* Threads vivas por processo: ao morrer um processo sem cleanup das
+   * threads, o reaper devolve esses tokens ao total. */
+  unsigned proc_threads[MAX_CHILDREN + 1];
 } session_t;
 static session_t *session;
 static int backing_fd=-1;
@@ -37,9 +40,14 @@ static int guest_pid_allowed(pid_t pid){
 }
 static void guest_pid_add(pid_t pid){
   for(size_t i=1;i<MAX_CHILDREN+1;i++){
+    pid_t v=__atomic_load_n(&session->guest_pids[i],__ATOMIC_ACQUIRE);
+    if(v==pid)return;
+    if(v)continue;
     pid_t empty=0;
     if(__atomic_compare_exchange_n(&session->guest_pids[i],&empty,pid,0,
-                                   __ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+                                   __ATOMIC_RELEASE,__ATOMIC_ACQUIRE))return;
+    if(empty==pid)return;
+    i--; /* corrida com o proprio processo: reexamine o slot */
   }
 }
 static void guest_pid_remove(pid_t pid){
@@ -82,7 +90,7 @@ int eom_session_init(void){
   if(session)return 0;
   unsigned forks,threads,cpu,nice_value;
   if(setting("EOM_MAX_FORKS",32,MAX_CHILDREN,&forks)||
-     setting("EOM_MAX_THREADS",256,1024,&threads)||
+     setting("EOM_MAX_THREADS",1024,1024,&threads)||
      setting("EOM_CPU_SECONDS",0,86400,&cpu) /* 0 = sem limite (opt-in) */||
      setting("EOM_NICE",5,19,&nice_value))return -1;
   /* Apply a per-process CPU ceiling, inherited across forks/exec. Never
@@ -127,11 +135,58 @@ int eom_session_init(void){
   backing_fd=fd;session=s;return 0;
 }
 int eom_session_fd(void){return backing_fd;}
+/* Slot deste processo na sessao (pid -> indice). Reivindica um slot livre
+ * quando o pai ainda nao registrou o pid do filho. */
+static unsigned *own_thread_slot(void){
+  if(!session){
+    fail(EPERM);
+    return NULL;
+  }
+  pid_t me=getpid();
+  /* Slot 0 e do processo raiz; nunca o reutilize para um filho (o fd e
+   * herdado por exec e inherit() valida guest_pids[0] == root_pid). */
+  if(me==__atomic_load_n(&session->guest_pids[0],__ATOMIC_ACQUIRE))
+    return &session->proc_threads[0];
+  for(;;){
+    int raced=0;
+    for(size_t i=1;i<MAX_CHILDREN+1;i++){
+      pid_t p=__atomic_load_n(&session->guest_pids[i],__ATOMIC_ACQUIRE);
+      if(p==me)return &session->proc_threads[i];
+      if(p)continue;
+      if(__atomic_compare_exchange_n(&session->guest_pids[i],&p,me,0,
+                                     __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+        return &session->proc_threads[i];
+      raced=1;
+      break;
+    }
+    if(!raced){
+      fail(EAGAIN);
+      return NULL;
+    }
+  }
+}
 int eom_thread_reserve(void){
-  return session?token(&session->threads,session->thread_max):fail(EPERM);
+  if(!session)return fail(EPERM);
+  unsigned *slot=own_thread_slot();
+  if(!slot)return -1;
+  if(token(&session->threads,session->thread_max))return -1;
+  __atomic_fetch_add(slot,1,__ATOMIC_RELAXED);
+  return 0;
 }
 void eom_thread_refund(void){
-  if(session)__atomic_fetch_sub(&session->threads,1,__ATOMIC_RELAXED);
+  if(!session)return;
+  unsigned *slot=own_thread_slot();
+  if(slot){
+    /* O thread herdado por um filho do fork pertence ao slot do pai:
+     * nao deixe o contador do filho negativo. */
+    unsigned n=__atomic_load_n(slot,__ATOMIC_RELAXED);
+    while(n){
+      if(__atomic_compare_exchange_n(slot,&n,n-1,0,__ATOMIC_RELAXED,
+                                     __ATOMIC_RELAXED))break;
+    }
+    if(!n)return;
+  }
+  __atomic_fetch_sub(&session->threads,1,__ATOMIC_RELAXED);
 }
 pid_t eom_guest_fork(void){
   if(!session)return fail(EPERM);
@@ -161,6 +216,15 @@ pid_t eom_guest_fork(void){
 }
 void eom_guest_reaped(pid_t pid){
   if(pid<=0)return;
+  /* Threads que morreram junto com o processo nao rodaram o cleanup:
+   * devolve os tokens do slot antes de liberar o pid. */
+  if(session)
+    for(size_t i=0;i<MAX_CHILDREN+1;i++)
+      if(__atomic_load_n(&session->guest_pids[i],__ATOMIC_ACQUIRE)==pid){
+        unsigned n=__atomic_exchange_n(&session->proc_threads[i],0,__ATOMIC_ACQ_REL);
+        if(n)__atomic_fetch_sub(&session->threads,n,__ATOMIC_RELAXED);
+        break;
+      }
   guest_pid_remove(pid);
   eom_root_pid_remove(pid);
   pthread_mutex_lock(&child_lock);

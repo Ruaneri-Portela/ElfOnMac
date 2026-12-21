@@ -11,8 +11,9 @@
 #include <mach/mach_vm.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <execinfo.h>
 #define MAX_REGIONS 4096
-typedef struct { uintptr_t lo,hi; int image,prot,anonymous,shared; } region;
+typedef struct { uintptr_t lo,hi; int image,prot,anonymous,shared,jit; } region;
 static region regions[MAX_REGIONS];
 /* Desktop guests reserve large address-space pools up front (Chromium's
  * allocator reserves 32 GiB PROT_NONE), so the defaults must not treat the
@@ -47,6 +48,17 @@ static void init_once(void){
   pthread_atfork(prepare_fork,after_fork,after_fork);
 }
 static int err(int e){errno=e;return -1;}
+/* Bounded wait for the registry lock from a fault context: another thread
+ * normally releases it at once, while the interrupted thread may hold it. */
+static int lock_try_spin(void) {
+  int locked = -1;
+  for (int i = 0; i < 200000 && locked; i++) {
+    locked = pthread_mutex_trylock(&lock);
+    if (locked && (i & 0xfff) == 0)
+      sched_yield();
+  }
+  return locked;
+}
 static int bounds(void *addr,size_t len,uintptr_t *lo,uintptr_t *hi){
   uintptr_t a=(uintptr_t)addr;
   if(!len || (a&(page-1)) || len>SIZE_MAX-(page-1))return err(EINVAL);
@@ -75,8 +87,47 @@ static int vmcheck(void){
   if(v<0)v=getenv("EOM_VMCHECK")!=NULL;
   return v;
 }
+/* EOM_VMCHECK: compare registered ranges against the real host mappings after
+ * every map/protect/unmap. Besides the operated range, every large region is
+ * re-checked: a mapping removed behind the registry's back is usually noticed
+ * only on the next operation, and large reservations are the ones that die.
+ * The first divergence names the range, the operation that observed it and
+ * the host backtrace of that operation. */
+static void vm_verify_locked(const char *op, uintptr_t lo, uintptr_t hi) {
+  if (!vmcheck())
+    return;
+  static int reported;
+  if (reported >= 6)
+    return;
+  for (size_t i = 0; i < count; i++) {
+    const region *r = &regions[i];
+    if (r->hi <= lo || r->lo >= hi) {
+      if (r->hi - r->lo < 0x100000)
+        continue;
+    }
+    mach_vm_address_t a = r->lo;
+    mach_vm_size_t span = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &a, &span, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &cnt, &obj);
+    if (obj != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), obj);
+    if (kr == KERN_SUCCESS && a <= r->lo)
+      continue;
+    reported++;
+    fprintf(stderr, "[VM] DIVERGE pid=%d op=%s reg=%#lx-%#lx prot=%d jit=%d host=%s %#lx+%#llx\n",
+            (int)getpid(), op, (unsigned long)r->lo, (unsigned long)r->hi, r->prot, r->jit,
+            kr == KERN_SUCCESS ? "next" : "none", (unsigned long)a, (unsigned long long)span);
+    void *bt[16];
+    int n = backtrace(bt, 16);
+    backtrace_symbols_fd(bt, n, 2);
+    break;
+  }
+}
 static void insert(region r){
-  if(vmdbg())fprintf(stderr,"[VM] insert %#lx-%#lx prot=%d\n",(unsigned long)r.lo,(unsigned long)r.hi,r.prot);
+  if(vmdbg())fprintf(stderr,"[VM] pid=%d insert %#lx-%#lx prot=%d jit=%d\n",(int)getpid(),(unsigned long)r.lo,(unsigned long)r.hi,r.prot,r.jit);
   if(vmcheck()){
     /* The table feeds every guest address translation: an overlap means two
      * live mappings claim the same pages and the guest heap can corrupt. */
@@ -93,7 +144,7 @@ static void insert(region r){
   regions[i]=r;count++;
 }
 static void split(uintptr_t pos){
-  if(vmdbg())fprintf(stderr,"[VM] split at %#lx\n",(unsigned long)pos);
+  if(vmdbg())fprintf(stderr,"[VM] pid=%d split at %#lx\n",(int)getpid(),(unsigned long)pos);
   for(size_t i=0;i<count;i++){
     region r=regions[i];
     if(r.lo<pos&&pos<r.hi){
@@ -102,7 +153,7 @@ static void split(uintptr_t pos){
   }
 }
 static void erase(uintptr_t lo,uintptr_t hi){
-  if(vmdbg())fprintf(stderr,"[VM] erase %#lx-%#lx\n",(unsigned long)lo,(unsigned long)hi);
+  if(vmdbg())fprintf(stderr,"[VM] pid=%d erase %#lx-%#lx\n",(int)getpid(),(unsigned long)lo,(unsigned long)hi);
   split(lo);split(hi);
   for(size_t i=0;i<count;){
     region r=regions[i];
@@ -115,7 +166,8 @@ static void erase(uintptr_t lo,uintptr_t hi){
 static void coalesce(void){
   for(size_t i=1;i<count;){
     region *a=&regions[i-1],*b=&regions[i];
-    if(a->hi==b->lo&&a->image==b->image&&a->prot==b->prot&&a->anonymous==b->anonymous&&a->shared==b->shared){
+    if(a->hi==b->lo&&a->image==b->image&&a->prot==b->prot&&a->anonymous==b->anonymous&&
+       a->shared==b->shared&&a->jit==b->jit){
       a->hi=b->hi;memmove(b,b+1,(count-i-1)*sizeof(region));count--;
     }else i++;
   }
@@ -138,7 +190,7 @@ int eom_vm_register_image(void *addr,size_t len){
    * representa memoria possuida pelo convidado, com as permissoes finas
    * aplicadas nos mapeamentos reais. So READ fazia rseq/ptrace-POKE
    * recusarem enderecos estaticos (.bss) validos. */
-  else insert((region){lo,hi,1 /*image*/,PROT_READ|PROT_WRITE|PROT_EXEC,0,0});
+  else insert((region){lo,hi,1 /*image*/,PROT_READ|PROT_WRITE|PROT_EXEC,0,0,0});
   pthread_mutex_unlock(&lock);return rc;
 }
 /* Deterministic bump allocator for debugging (EOM_FIXED_LAYOUT=1): mmap at
@@ -263,7 +315,8 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
               (unsigned long)lo, (unsigned long)hi, prot, flags);
   }
   if(fixed)erase(lo,hi);
-  insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),!!(flags&MAP_SHARED)});
+  insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),
+                  !!(flags&MAP_SHARED),!!(flags&MAP_JIT)});
   used+=n;coalesce();
 done:
   if(vmdbg()&&len>(1ULL<<30))
@@ -272,7 +325,9 @@ done:
   if(getenv("ELFONMAC_DEBUG")&&(fixed||noreplace||len>(1ULL<<30)))
     fprintf(stderr,"[VM-FIX] pid=%d result addr=%p len=%#zx prot=%d flags=%#x -> %p errno=%d\n",
             (int)getpid(),addr,len,prot,flags,p,p==MAP_FAILED?errno:0);
-  {int saved=errno;pthread_mutex_unlock(&lock);errno=saved;}
+  {int saved=errno;
+   if(p!=MAP_FAILED)vm_verify_locked("map",(uintptr_t)p,(uintptr_t)p+n);
+   pthread_mutex_unlock(&lock);errno=saved;}
   return p;
 }
 void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace){
@@ -294,8 +349,44 @@ int eom_vm_unmap(void *addr,size_t len){
   if(!covered(lo,hi,1,0,0))rc=err(EPERM);
   else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
   else if(!(rc=munmap(addr,hi-lo)))erase(lo,hi);
+  vm_verify_locked("unmap", lo, hi);
   int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
 }
+
+static int map_zeroed_jit(uintptr_t addr, size_t size, int prot) {
+  /* MAP_FIXED cannot create a MAP_JIT mapping. Copy a fresh demand-zero JIT
+   * mapping over the old one within this task, preserving Darwin's W^X. */
+  void *fresh = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (fresh == MAP_FAILED)
+    return -1;
+  mach_vm_address_t target = addr;
+  vm_prot_t current, maximum;
+  kern_return_t kr = mach_vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_OVERWRITE,
+                                  mach_task_self(), (mach_vm_address_t)fresh, TRUE, &current,
+                                  &maximum, VM_INHERIT_COPY);
+  munmap(fresh, size);
+  if (kr == KERN_SUCCESS)
+    return 0;
+  if (kr == KERN_NO_SPACE || kr == KERN_RESOURCE_SHORTAGE)
+    return err(ENOMEM);
+  return err(kr == KERN_PROTECTION_FAILURE ? EACCES : EINVAL);
+}
+
+static int protect_jit(uintptr_t addr, size_t size, int prot) {
+  /* Darwin can reject mprotect() on MAP_JIT. Remap the same bytes with
+   * narrower permissions; the new maximum must itself obey W^X. */
+  mach_vm_address_t target = addr;
+  vm_prot_t current = prot, maximum = prot;
+  kern_return_t kr = mach_vm_remap_new(mach_task_self(), &target, size, 0, VM_FLAGS_OVERWRITE,
+                                      mach_task_self(), addr, TRUE, &current, &maximum,
+                                      VM_INHERIT_COPY);
+  if (kr == KERN_SUCCESS)
+    return 0;
+  if (kr == KERN_NO_SPACE || kr == KERN_RESOURCE_SHORTAGE)
+    return err(ENOMEM);
+  return err(kr == KERN_PROTECTION_FAILURE ? EACCES : EINVAL);
+}
+
 int eom_vm_protect(void *addr,size_t len,int prot){
   trace_op("protect",(uintptr_t)addr,len,prot);
   pthread_once(&once,init_once);
@@ -303,6 +394,7 @@ int eom_vm_protect(void *addr,size_t len,int prot){
   uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
   if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC))return err(EINVAL);
   pthread_mutex_lock(&lock);int rc;
+  int jit_ok = 0;
   int cov = covered(lo,hi,0,0,0);
   /* Watch the latest multi-megabyte commit: later maps/unmaps/protects that
    * touch it are logged with the calling thread to find re-protections. */
@@ -320,32 +412,42 @@ int eom_vm_protect(void *addr,size_t len,int prot){
     /* macOS arm64 refuses to add PROT_EXEC to ordinary anonymous memory
      * (W^X). MAP_JIT memory can be made executable, and a PROT_NONE
      * reservation has no contents to preserve, so replace it in place. This
-     * is the pattern V8 uses to commit its CodeRange. MAP_JIT cannot be
-     * combined with MAP_FIXED, so unmap first and rely on the hint. */
-    int old_none = 1;
-    for(size_t i=0;i<count;i++)
-      if(regions[i].hi>lo&&regions[i].lo<hi&&regions[i].prot!=0){old_none=0;break;}
-    int jit_ok = 0;
-    if((prot&PROT_EXEC)&&old_none&&munmap((void *)lo,hi-lo)==0){
-      void *np=mmap((void *)lo,hi-lo,prot,MAP_PRIVATE|MAP_ANON|MAP_JIT,-1,0);
-      if(np==(void *)lo)jit_ok=1;
-      else{
-        if(np!=MAP_FAILED)munmap(np,hi-lo);
-        mmap((void *)lo,hi-lo,PROT_NONE,MAP_PRIVATE|MAP_ANON|MAP_FIXED,-1,0);
+     * is the pattern V8 uses to commit its CodeRange. */
+    if (covered(lo, hi, 1, 0, 1)) {
+      int old_none = 1, all_jit = 1;
+      for (size_t i = 0; i < count; i++) {
+        if (regions[i].hi <= lo || regions[i].lo >= hi)
+          continue;
+        old_none &= regions[i].prot == PROT_NONE && !regions[i].jit;
+        all_jit &= regions[i].jit;
+      }
+      if ((prot & PROT_EXEC) && old_none) {
+        rc = map_zeroed_jit(lo, hi - lo, prot);
+        jit_ok = rc == 0;
+      } else if (all_jit && prot != PROT_NONE &&
+                 (prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC)) {
+        rc = protect_jit(lo, hi - lo, prot);
       }
     }
-    if(jit_ok)rc=0;
-    else if(getenv("ELFONMAC_DEBUG"))
+    if(rc && getenv("ELFONMAC_DEBUG"))
       fprintf(stderr,"[VM-PROT] pid=%d FAILED addr=%#lx len=%#zx prot=%d errno=%d\n",
               (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,errno);
   }
   if(!rc){
     split(lo);split(hi);
-    for(size_t i=0;i<count;i++)if(regions[i].lo>=lo&&regions[i].hi<=hi)regions[i].prot=prot;
+    for(size_t i = 0; i < count; i++) {
+      if (regions[i].lo >= lo && regions[i].hi <= hi) {
+        regions[i].prot = prot;
+        if (jit_ok)
+          regions[i].jit = 1;
+      }
+    }
     coalesce();
   }
+  vm_verify_locked("protect", lo, hi);
   int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
 }
+
 int eom_vm_advise(void *addr,size_t len,int advice){
   trace_op("advise",(uintptr_t)addr,len,advice);
   pthread_once(&once,init_once);
@@ -359,13 +461,20 @@ int eom_vm_advise(void *addr,size_t len,int advice){
     for(size_t i=0;i<count;i++){
       region r=regions[i];uintptr_t a=r.lo>lo?r.lo:lo,b=r.hi<hi?r.hi:hi;
       if(a>=b)continue;
-      if(mmap((void *)a,b-a,r.prot,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0)==MAP_FAILED){rc=-1;break;}
+      if (r.jit)
+        rc = map_zeroed_jit(a, b - a, r.prot);
+      else if (mmap((void *)a, b - a, r.prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) ==
+               MAP_FAILED)
+        rc = -1;
+      if (rc < 0)
+        break;
     }
   }else if(advice==4)rc=err(ENOTSUP); /* file-backed discard not emulated */
   else if(advice==0||advice==1||advice==2||advice==3)
     rc=madvise(addr,hi-lo,advice==0?MADV_NORMAL:advice==1?MADV_RANDOM:advice==2?MADV_SEQUENTIAL:MADV_WILLNEED);
   else if(advice==8)rc=0; /* MADV_FREE: lazy no-op */
   else rc=err(EINVAL);
+  vm_verify_locked("advise", lo, hi);
   int saved=errno;pthread_mutex_unlock(&lock);errno=saved;return rc;
 }
 int eom_vm_sync(void *addr,size_t len,int flags){
@@ -407,6 +516,88 @@ int eom_vm_can_read(void *addr,size_t len){
   pthread_mutex_lock(&lock);int yes=covered(lo,hi,1,PROT_READ,0);
   pthread_mutex_unlock(&lock);return yes;
 }
+int eom_vm_can_write(void *addr,size_t len){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return 0;
+  pthread_mutex_lock(&lock);int yes=covered(lo,hi,1,PROT_WRITE,0);
+  pthread_mutex_unlock(&lock);return yes;
+}
+
+#if defined(__aarch64__) || defined(__arm64__)
+int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size, int release,
+                     void (*write_protect)(int)) {
+  /* A fault can interrupt VM code that already holds the lock, so never
+   * wait forever. Another thread normally releases it within microseconds:
+   * spin briefly before giving up. Hold the lock until the store completes
+   * so the target cannot be unmapped or replaced after validation. */
+  if (size != 1 && size != 2 && size != 4 && size != 8 && size != 16 && size != 32)
+    return 0;
+  int locked = lock_try_spin();
+  if (locked) {
+    if (getenv("EOM_DEBUG_ABORT"))
+      fprintf(stderr, "[JITSTORE] vm lock busy pc=%#lx addr=%#lx\n", (unsigned long)pc,
+              (unsigned long)addr);
+    return 0;
+  }
+  int done = 0;
+  const char *why = "no-region";
+  if (covered(pc, pc + sizeof(uint32_t), 0, PROT_EXEC, 0)) {
+    for (size_t i = 0; i < count; i++) {
+      const region *r = &regions[i];
+      if (!r->jit || !r->anonymous || r->image || addr < r->lo || addr >= r->hi ||
+          size > r->hi - addr ||
+          (r->prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC))
+        continue;
+      int order = release ? __ATOMIC_RELEASE : __ATOMIC_RELAXED;
+      uint64_t value = 0;
+      memcpy(&value, src, size < 8 ? size : 8);
+      write_protect(0);
+      if (size > 8 || (addr & (size - 1))) {
+        /* Byte loop: memcpy here may carry a fortify check against an
+         * unknown destination and abort inside the signal handler. */
+        volatile unsigned char *dst = (volatile unsigned char *)addr;
+        const unsigned char *from = src;
+        for (size_t k = 0; k < size; k++)
+          dst[k] = from[k];
+      } else {
+        switch (size) {
+        case 1: __atomic_store_n((uint8_t *)addr, (uint8_t)value, order); break;
+        case 2: __atomic_store_n((uint16_t *)addr, (uint16_t)value, order); break;
+        case 4: __atomic_store_n((uint32_t *)addr, (uint32_t)value, order); break;
+        case 8: __atomic_store_n((uint64_t *)addr, value, order); break;
+        }
+      }
+      write_protect(1);
+      done = 1;
+      why = "ok";
+      break;
+    }
+  } else
+    why = "pc-not-exec";
+  if (getenv("EOM_DEBUG_ABORT"))
+    fprintf(stderr, "[JITSTORE] pc=%#lx addr=%#lx size=%zu -> %s\n", (unsigned long)pc,
+            (unsigned long)addr, size, why);
+  pthread_mutex_unlock(&lock);
+  return done;
+}
+#endif
+
+/* In-process exec keeps this address space: the previous image's entries are
+ * stale once the new image is mapped and registers itself. Image entries do
+ * not count toward the byte budget, so drop them without touching `used`. */
+void eom_vm_erase_images(void) {
+  pthread_once(&once, init_once);
+  pthread_mutex_lock(&lock);
+  for (size_t i = 0; i < count;) {
+    if (regions[i].image) {
+      memmove(regions + i, regions + i + 1, (count - i - 1) * sizeof(region));
+      count--;
+    } else
+      i++;
+  }
+  coalesce();
+  pthread_mutex_unlock(&lock);
+}
 
 size_t eom_vm_bytes(void){
   pthread_mutex_lock(&lock);size_t n=used;pthread_mutex_unlock(&lock);return n;
@@ -444,10 +635,8 @@ size_t eom_vm_find_word(uint64_t needle,uintptr_t *out,size_t max,size_t budget)
 }
 
 /* Debug helper: describe the registered region containing addr. */
-int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
-  uintptr_t a=(uintptr_t)addr;int r=0;
-  pthread_once(&once,init_once);
-  pthread_mutex_lock(&lock);
+static int query_locked(uintptr_t a, uintptr_t *lo, uintptr_t *hi, int *prot, int *shared,
+                        int *anon) {
   /* Registros podem se sobrepor (arena PROT_NONE reservada + imagem
    * montada dentro dela). Prefira a maior protecao e, em empate, a regiao
    * mais especifica, em vez da primeira na ordem de endereco. */
@@ -460,15 +649,20 @@ int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *sha
       best=(int)i;bestspan=span;
     }
   }
-  if(best>=0){
-    if(lo)*lo=regions[best].lo;if(hi)*hi=regions[best].hi;
-    if(prot)*prot=regions[best].prot;if(shared)*shared=regions[best].shared;
-    if(anon)*anon=regions[best].anonymous;
-    r=1;
-  }
+  if(best<0)return 0;
+  if(lo)*lo=regions[best].lo;if(hi)*hi=regions[best].hi;
+  if(prot)*prot=regions[best].prot;if(shared)*shared=regions[best].shared;
+  if(anon)*anon=regions[best].anonymous;
+  return 1;
+}
+int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
+  pthread_once(&once,init_once);
+  pthread_mutex_lock(&lock);
+  int r=query_locked((uintptr_t)addr,lo,hi,prot,shared,anon);
   pthread_mutex_unlock(&lock);
   return r;
 }
+
 
 int eom_vm_futex_shared(const void *addr){
   uintptr_t a=(uintptr_t)addr;

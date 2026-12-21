@@ -278,11 +278,23 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
   }
 #elif defined(__aarch64__) || defined(__arm64__)
   {
+    extern int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx);
+    if (eom_guest_jit_write_fault(sig, si, uc)) {
+      arch_restore_x18_on_resume(uc);
+      return;
+    }
     uint64_t pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
     uint64_t lr = (uint64_t)uc->uc_mcontext->__ss.__lr;
     uint64_t sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
     uint64_t far = (uint64_t)uc->uc_mcontext->__es.__far;
     int64_t b = guest_bias();
+    /* Racy x18 toggle: the API traps when the thread is already in the
+     * requested state, which is harmless. Resume after the call. */
+    if (sig == SIGTRAP && eom_x18_brk_recover(pc, lr)) {
+      uc->uc_mcontext->__ss.__pc = lr;
+      arch_restore_x18_on_resume(uc);
+      return;
+    }
     /* EOM_CRASH_SCAN: several threads may fault together; park all but the
      * first so its dump and scan are not interleaved or cut short by
      * another handler's _exit. */
@@ -929,6 +941,43 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
                   (unsigned long long)woff,
                   (unsigned long long)*(volatile uint64_t *)hw_at, lmod ? lmod : "?",
                   (unsigned long long)loff, (unsigned long long)gsp);
+          /* Guest stack of the writer: walk the frame chain (x29) when it is
+           * valid, else fall back to scanning the stack. */
+          if (gsp > 0x10000) {
+            char line[1024];
+            size_t used = 0;
+            int shown = 0;
+            uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+            uintptr_t last = gsp;
+            int frames = 0;
+            for (; frames < 24 && fp >= last && fp - last < (16ULL << 20) && !(fp & 7); frames++) {
+              uintptr_t next = 0, lr = 0;
+              memcpy(&next, (void *)fp, sizeof(next));
+              memcpy(&lr, (void *)(fp + 8), sizeof(lr));
+              uintptr_t moff = 0;
+              const char *m = lr > 0x10000 ? eom_module_name(lr, &moff) : NULL;
+              used += snprintf(line + used, sizeof(line) - used, " %s+%#llx",
+                               m ? m : "?", (unsigned long long)(m ? moff : lr));
+              last = fp;
+              fp = next;
+            }
+            if (frames < 2) {
+              /* No frame pointers: scan for values that resolve. */
+              used = 0;
+              for (int k = 0; k < 256 && shown < 12; k++) {
+                uintptr_t v = 0;
+                memcpy(&v, (void *)(gsp + (uintptr_t)k * 8), sizeof(v));
+                uintptr_t moff = 0;
+                const char *m = v > 0x10000 ? eom_module_name(v, &moff) : NULL;
+                if (m) {
+                  used += snprintf(line + used, sizeof(line) - used, " %s+%#llx",
+                                   m, (unsigned long long)moff);
+                  shown++;
+                }
+              }
+            }
+            fprintf(stderr, "[HW-WATCH]   %sstack:%s\n", frames >= 2 ? "fp " : "", line);
+          }
         }
         ss_pending = 1;
         eom_hw_watch_clear();   /* arm the single step without the watchpoint */
@@ -1183,11 +1232,13 @@ static void install_crash_handler(void) {
 /* One disassembly pass for both x86-64 fixup lists. No shell interpolation
  * or shared /tmp cache: neither guest names nor other users can inject
  * patch addresses through those paths. */
-void eom_auto_instruction_lists(const char *path, uint64_t vmin,
-                                uint64_t vmax, int collect_imm) {
+static size_t objdump_scan(const char *path, uint64_t vmin, uint64_t vmax,
+                          int collect_imm, int use_range) {
+  struct timespec began;
+  clock_gettime(CLOCK_MONOTONIC, &began);
   int fds[2];
   if (pipe(fds) != 0)
-    return;
+    return 0;
   /* Make descriptors distinct from the standard streams even if the caller
    * closed stdin/stdout/stderr. */
   for (int i = 0; i < 2; i++) {
@@ -1196,7 +1247,7 @@ void eom_auto_instruction_lists(const char *path, uint64_t vmin,
       if (fd < 0) {
         close(fds[0]);
         close(fds[1]);
-        return;
+        return 0;
       }
       close(fds[i]);
       fds[i] = fd;
@@ -1207,7 +1258,7 @@ void eom_auto_instruction_lists(const char *path, uint64_t vmin,
   if (err) {
     close(fds[0]);
     close(fds[1]);
-    return;
+    return 0;
   }
   err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
   if (!err) err = posix_spawn_file_actions_addclose(&actions, fds[0]);
@@ -1215,24 +1266,46 @@ void eom_auto_instruction_lists(const char *path, uint64_t vmin,
   if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
                                                   "/dev/null", O_WRONLY, 0);
   pid_t pid = 0;
+  /* Disassemble only the requested virtual range: the parser discards
+   * everything outside it, and a whole-module pass over a large library is
+   * orders of magnitude more work. */
+  char start_opt[48], stop_opt[48];
+  snprintf(start_opt, sizeof(start_opt), "--start-address=%#llx",
+           (unsigned long long)vmin);
+  snprintf(stop_opt, sizeof(stop_opt), "--stop-address=%#llx",
+           (unsigned long long)vmax);
   /* Prefer the Linux binutils objdump; fall back to the LLVM one that
    * ships with the Xcode toolchain (same AT&T syntax the parser expects). */
-  char *const v0[] = {"x86_64-linux-objdump", "-d", "--", (char *)path, NULL};
-  char *const v1[] = {"llvm-objdump", "-d", (char *)path, NULL};
-  char *const v2[] = {"objdump", "-d", (char *)path, NULL};
-  char *const v3[] = {"xcrun", "llvm-objdump", "-d", (char *)path, NULL};
-  char *const *variants[] = {v0, v1, v2, v3};
+  char *const r0[] = {"x86_64-linux-objdump", "-d", start_opt, stop_opt, "--",
+                      (char *)path, NULL};
+  char *const r1[] = {"llvm-objdump", "-d", start_opt, stop_opt, (char *)path, NULL};
+  char *const r2[] = {"objdump", "-d", start_opt, stop_opt, (char *)path, NULL};
+  char *const r3[] = {"xcrun", "llvm-objdump", "-d", start_opt, stop_opt, (char *)path,
+                      NULL};
+  char *const n0[] = {"x86_64-linux-objdump", "-d", "--", (char *)path, NULL};
+  char *const n1[] = {"llvm-objdump", "-d", (char *)path, NULL};
+  char *const n2[] = {"objdump", "-d", (char *)path, NULL};
+  char *const n3[] = {"xcrun", "llvm-objdump", "-d", (char *)path, NULL};
+  char *const *with_range[] = {r0, r1, r2, r3};
+  char *const *without_range[] = {n0, n1, n2, n3};
+  char *const *const *variants = use_range ? with_range : without_range;
   extern char **environ;
-  for (size_t vi = 0; !err && vi < sizeof(variants) / sizeof(variants[0]); vi++)
-    if (posix_spawnp(&pid, variants[vi][0], &actions, NULL, variants[vi],
-                     environ) != 0)
+  for (size_t vi = 0; !err && vi < sizeof(variants) / sizeof(variants[0]); vi++) {
+    int spawn_err = posix_spawnp(&pid, variants[vi][0], &actions, NULL,
+                                 variants[vi], environ);
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[OBJDUMP-SPAWN] %s err=%d pid=%d\n", variants[vi][0],
+              spawn_err, (int)pid);
+    if (spawn_err)
       pid = 0;
+  }
   posix_spawn_file_actions_destroy(&actions);
   close(fds[1]);
   if (!pid) {
     close(fds[0]);
-    return;
+    return 0;
   }
+  size_t lines = 0;
   FILE *f = fdopen(fds[0], "r");
   if (f) {
     char line[1024];
@@ -1243,8 +1316,14 @@ void eom_auto_instruction_lists(const char *path, uint64_t vmin,
       char *end = NULL;
       uint64_t addr = strtoull(p, &end, 16);
       if (!end || *end != ':' || addr < vmin || addr >= vmax) continue;
+      lines++;
       if (strstr(end, "%fs:"))
         arch_add_fs_addr(addr);
+      if (strstr(end, "%gs:")) {
+        arch_add_gs_addr(addr);
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[OBJDUMP-GS] %#llx %s", (unsigned long long)addr, end);
+      }
       if (!collect_imm) continue;
       char *d = strchr(end, '$');
       if (!d || d[1] != '0' || (d[2] != 'x' && d[2] != 'X')) continue;
@@ -1258,6 +1337,25 @@ void eom_auto_instruction_lists(const char *path, uint64_t vmin,
     close(fds[0]);
   }
   while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+  if (getenv("ELFONMAC_DEBUG")) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long ms = (long)(now.tv_sec - began.tv_sec) * 1000 +
+              (long)(now.tv_nsec - began.tv_nsec) / 1000000;
+    fprintf(stderr, "[OBJDUMP] %s [%#llx,%#llx) range=%d lines=%zu %ld ms\n", path,
+            (unsigned long long)vmin, (unsigned long long)vmax, use_range, lines, ms);
+  }
+  return lines;
+}
+
+void eom_auto_instruction_lists(const char *path, uint64_t vmin,
+                                uint64_t vmax, int collect_imm) {
+  /* Apple's objdump prints nothing when the requested range overlaps no
+   * section of the file, which silently left the ISA address lists empty.
+   * The parser filters by address anyway, so retry over the whole file. */
+  if (objdump_scan(path, vmin, vmax, collect_imm, 1))
+    return;
+  (void)objdump_scan(path, vmin, vmax, collect_imm, 0);
 }
 
 /* Coloca o processo no grupo de primeiro plano do terminal: com isso o
@@ -1612,6 +1710,23 @@ uintptr_t g_guest_tp;
 uintptr_t g_guest_tp_good;
 /* auxv inicial do convidado, copiado por _run_linux_entry (arm64) */
 const uint64_t *g_guest_auxv;
+/* PT_GNU_STACK / PT_GNU_RELRO of the current executable. */
+static int g_gnu_stack_exec;
+static uint64_t g_gnu_stack_size;
+static uint64_t g_gnu_relro_lo, g_gnu_relro_hi;
+int eom_guest_stack_exec(void) { return g_gnu_stack_exec; }
+size_t eom_guest_stack_bytes(size_t fallback) {
+  uint64_t want = g_gnu_stack_size;
+  if (want <= fallback)
+    return fallback;
+  if (want > 64ULL * 1024 * 1024)
+    want = 64ULL * 1024 * 1024;
+  return (size_t)want;
+}
+/* Build storage; file scope so the stack reservation can be filled after
+ * the guest stack is mapped. */
+static uint64_t g_auxv[80];
+static unsigned char g_aux_random[16];
 const char **g_guest_envp;
 int g_guest_envc;
 /* Owned copy of the environment handed to the next guest image. environ can
@@ -2262,7 +2377,7 @@ static void print_help(const char *prog) {
 "\n"
 " Limits and supervision:\n"
 "  EOM_MAX_FORKS=N           max concurrent child processes (default 32)\n"
-"  EOM_MAX_THREADS=N         max guest threads (default 64)\n"
+"  EOM_MAX_THREADS=N         max concurrent guest threads (default 1024)\n"
 "  EOM_CPU_SECONDS=N         per-process CPU ceiling\n"
 "  EOM_WALLCLOCK_LIMIT=N     wall-clock limit in seconds\n"
 "  EOM_NICE=N                niceness applied to guest processes\n"
@@ -2606,6 +2721,8 @@ int eom_main(int argc, const char **argv) {
   if ((rooted || tmp_dir || getenv("EOM_TMP_DIR") || enable_x11 || enable_pulseaudio) &&
       eom_tmp_init(tmp_dir))
     die("init /tmp");
+  /* Publish the cross-process memory service for this guest process. */
+  eom_peer_server_start();
   if ((enable_x11 || enable_pulseaudio || enable_gpu || enable_vaapi) &&
       eom_hard_mode() == EOM_HARD_MACOS) {
     fprintf(stderr, "[-] graphics forwarding requires an emulated root, not --chroot-hard macos\n");
@@ -3102,14 +3219,35 @@ int eom_main(int argc, const char **argv) {
   if (base == MAP_FAILED)
     die("mmap load image");
   if (eom_vm_register_image(base, hi - lo)) die("register guest image");
+  /* EOM_PATCH_FDCHECK: replace the call to CrashOnFdOwnershipViolation in
+   * ScopedFDCloseTraits::Acquire with a diagnostic brk, so the registers at
+   * the check (not after the crash printer clobbered them) identify the
+   * colliding descriptor and its owner. Single-threaded at this point. */
+  if (getenv("EOM_PATCH_FDCHECK") && (uint64_t)(hi - lo) > 0x8ad0e68 + 4) {
+    uint32_t *site = (uint32_t *)((uintptr_t)base + 0x8ad0e68);
+    if (*site == 0x9400005bu) { /* bl CrashOnFdOwnershipViolation */
+      size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+      uintptr_t page = (uintptr_t)site & ~(uintptr_t)(pg - 1);
+      if (mprotect((void *)page, pg, PROT_READ | PROT_WRITE) == 0) {
+        *site = 0xd4202460u; /* brk #0x123 */
+        __builtin___clear_cache((char *)site, (char *)site + 4);
+        mprotect((void *)page, pg, PROT_READ | PROT_EXEC);
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[FDCHECK] patched %p in %s\n", (void *)site, elf_path);
+      }
+    } else if (getenv("ELFONMAC_DEBUG")) {
+      fprintf(stderr, "[FDCHECK] unexpected word %#x at %p\n", *site, (void *)site);
+    }
+  }
   int64_t bias = (int64_t)base - (int64_t)lo;
   arch_set_load_info(vmin, vmax, bias, eh.e_type == ET_DYN);
   {
     const char *nm = strrchr(elf_path, '/');
     eom_add_module((uintptr_t)base, (size_t)(hi - lo), nm ? nm + 1 : elf_path);
     if (getenv("EOM_DEBUG_EXEC"))
-      fprintf(stderr, "[LOAD] base=%#lx span=%#lx vmin=%#lx %s\n", (unsigned long)(uintptr_t)base,
-              (unsigned long)(hi - lo), (unsigned long)vmin, nm ? nm + 1 : elf_path);
+      fprintf(stderr, "[LOAD] pid=%d base=%#lx span=%#lx vmin=%#lx %s\n", (int)getpid(),
+              (unsigned long)(uintptr_t)base, (unsigned long)(hi - lo), (unsigned long)vmin,
+              nm ? nm + 1 : elf_path);
   }
 
   /* Secoes executaveis: usadas pelo JIT para nao confundir dados com code */
@@ -3176,7 +3314,13 @@ int eom_main(int argc, const char **argv) {
        * image. Never carve a near pool out of those pages. */
       arch_set_arena_floor(image_end + jit_region_external_size);
       uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
-      if (image_end <= arena_end &&
+      /* The arena is not part of the guest VM registry, so a guest MAP_FIXED
+       * can land inside it. Never release or re-protect pages the guest owns:
+       * a raw munmap here would leave the registry claiming a mapping that
+       * no longer exists. */
+      int guest_owned = eom_vm_overlaps_registered_except(
+          image_end, image_end + jit_region_external_size, 0, 0);
+      if (!guest_owned && image_end <= arena_end &&
           jit_region_external_size <= arena_end - image_end) {
         /* MAP_JIT cannot be combined with MAP_FIXED (EINVAL). The arena is
          * this loader's own PROT_NONE reservation, so release the range and
@@ -4553,7 +4697,10 @@ int eom_main(int argc, const char **argv) {
   arch_reset_isa_lists();
   {
     const char *list_path = getenv("ELFONMAC_IMM_ADDRS");
-    eom_auto_instruction_lists(elf_path, vmin, vmax,
+    /* objdump runs on the host: a guest path like /mnt/abs only opens after
+     * translation. Without this the ISA address lists stayed empty. */
+    const char *scan_path = elf_host_path[0] ? elf_host_path : elf_path;
+    eom_auto_instruction_lists(scan_path, vmin, vmax,
                                !list_path && eh.e_type == ET_EXEC);
     if (list_path) {
       FILE *f = fopen(list_path, "r");
@@ -4582,6 +4729,28 @@ int eom_main(int argc, const char **argv) {
     void *seg = (uint8_t *)base + (ph.p_vaddr - lo);
     arch_patch_segment(seg, ph.p_memsz);
   }
+  /* Stack and RELRO policy come from the program headers. GNU_STACK's
+   * p_memsz is normally 0 and only PF_X matters; RELRO is applied below
+   * after every relocation has run. */
+  g_gnu_stack_exec = 0;
+  g_gnu_stack_size = 0;
+  g_gnu_relro_lo = g_gnu_relro_hi = 0;
+  for (int i = 0; i < eh.e_phnum; i++) {
+    Elf64_Phdr ph;
+    pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
+    if (ph.p_type == PT_GNU_STACK) {
+      g_gnu_stack_exec = (ph.p_flags & PF_X) != 0;
+      g_gnu_stack_size = ph.p_memsz;
+    } else if (ph.p_type == PT_GNU_RELRO && ph.p_memsz) {
+      g_gnu_relro_lo = (uint64_t)(uintptr_t)((uint8_t *)base + (ph.p_vaddr - lo));
+      g_gnu_relro_hi = g_gnu_relro_lo + ph.p_memsz;
+    }
+  }
+  if (elfonmac_verbose && (g_gnu_stack_exec || g_gnu_stack_size || g_gnu_relro_hi))
+    fprintf(stderr, "[+] GNU_STACK exec=%d size=%llu RELRO=%#llx-%#llx\n",
+            g_gnu_stack_exec, (unsigned long long)g_gnu_stack_size,
+            (unsigned long long)g_gnu_relro_lo,
+            (unsigned long long)g_gnu_relro_hi);
   /* MAP_JIT: a protecao W^X e alternada por thread em jit_write_callback. */
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
@@ -4597,6 +4766,18 @@ int eom_main(int argc, const char **argv) {
     uint64_t e = align_up((uint64_t)seg + ph.p_memsz);
     if (mprotect((void *)s, e - s, prot) < 0)
       die("mprotect segment");
+  }
+  /* PT_GNU_RELRO: read-only after relocation. A real interpreter applies
+   * this itself once its lazy binding is done, so only the paths where
+   * ElfOnMac performed every relocation do it here. */
+  if (!has_interp && g_gnu_relro_hi > g_gnu_relro_lo) {
+    uint64_t s = align_down(g_gnu_relro_lo);
+    uint64_t e = align_up(g_gnu_relro_hi);
+    if (mprotect((void *)(uintptr_t)s, (size_t)(e - s), PROT_READ) < 0)
+      die("mprotect GNU_RELRO");
+    if (elfonmac_verbose)
+      fprintf(stderr, "[+] RELRO read-only %#llx-%#llx\n", (unsigned long long)s,
+              (unsigned long long)e);
   }
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
@@ -4700,8 +4881,8 @@ int eom_main(int argc, const char **argv) {
     setenv("LD_BIND_NOW", "1", 1);
 
   /* auxv inicial (ABI Linux AArch64) */
-  static uint64_t auxv[80];
-  static unsigned char aux_random[16];
+  uint64_t *auxv = g_auxv;
+  unsigned char *aux_random = g_aux_random;
   {
     int nax = 0;
 #define AX(t, v)                                                              \
@@ -4733,24 +4914,24 @@ int eom_main(int argc, const char **argv) {
     AX(23, 0);                       /* AT_SECURE */
     AX(25, aux_random);              /* AT_RANDOM */
     AX(31, g_guest_elf ? g_guest_elf : guest_argv[0]); /* AT_EXECFN */
-    if (has_interp) {
-      /* AT_PHDR = endereco do proprio phdr dentro da imagem; PT_PHDR
-       * da o vaddr exato (para ET_EXEC, e lo + e_phoff). */
-      uint64_t phdr_vaddr = lo + eh.e_phoff;
-      for (int i = 0; i < eh.e_phnum; i++) {
-        Elf64_Phdr ph;
-        pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
-        if (ph.p_type == PT_PHDR) {
-          phdr_vaddr = ph.p_vaddr;
-          break;
-        }
+    /* AT_PHDR = endereco do proprio phdr dentro da imagem; PT_PHDR
+     * da o vaddr exato (para ET_EXEC, e lo + e_phoff). Linux publishes
+     * these for static executables too; AT_BASE is 0 without an
+     * interpreter. */
+    uint64_t phdr_vaddr = lo + eh.e_phoff;
+    for (int i = 0; i < eh.e_phnum; i++) {
+      Elf64_Phdr ph;
+      pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
+      if (ph.p_type == PT_PHDR) {
+        phdr_vaddr = ph.p_vaddr;
+        break;
       }
-      AX(3, (uint64_t)base + (phdr_vaddr - lo)); /* AT_PHDR */
-      AX(4, eh.e_phentsize);                      /* AT_PHENT */
-      AX(5, eh.e_phnum);                          /* AT_PHNUM */
-      AX(7, interp_bias);                         /* AT_BASE */
-      AX(9, (uint64_t)base + (eh.e_entry - lo));  /* AT_ENTRY */
     }
+    AX(3, (uint64_t)base + (phdr_vaddr - lo));  /* AT_PHDR */
+    AX(4, eh.e_phentsize);                      /* AT_PHENT */
+    AX(5, eh.e_phnum);                          /* AT_PHNUM */
+    AX(7, has_interp ? interp_bias : 0);        /* AT_BASE */
+    AX(9, (uint64_t)base + (eh.e_entry - lo));  /* AT_ENTRY */
     AX(0, 0); /* AT_NULL */
 #undef AX
     if (getenv("ELFONMAC_DEBUG")) {
@@ -4782,9 +4963,16 @@ int eom_main(int argc, const char **argv) {
   /* Give the guest an independent stack; never reuse the host C stack. */
 #if defined(__aarch64__) || defined(__arm64__)
   {
-    const size_t guest_stack_size = 16ULL * 1024 * 1024;
-    void *guest_stack = mmap(NULL, guest_stack_size, PROT_READ | PROT_WRITE,
+    const size_t guest_stack_size = eom_guest_stack_bytes(16ULL * 1024 * 1024);
+    int stack_exec = eom_guest_stack_exec();
+    void *guest_stack = mmap(NULL, guest_stack_size,
+                             PROT_READ | PROT_WRITE | (stack_exec ? PROT_EXEC : 0),
                              MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (guest_stack == MAP_FAILED && stack_exec) {
+      fprintf(stderr, "[-] executable guest stack unavailable: %s\n", strerror(errno));
+      guest_stack = mmap(NULL, guest_stack_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    }
     if (guest_stack == MAP_FAILED)
       die("mmap guest stack");
     g_guest_stack_top = (uint8_t *)guest_stack + guest_stack_size;
@@ -4798,6 +4986,22 @@ int eom_main(int argc, const char **argv) {
   /* The image (and any patched svc sites) was written with plain stores;
    * publish it to the instruction stream before the first fetch. */
   sys_icache_invalidate((void *)base, (size_t)(hi - lo));
+#if defined(__aarch64__)
+  /* AT_RANDOM/AT_EXECFN must be guest addresses. _run_linux_entry reserves
+   * EOM_ENTRY_TOP_RESERVE (512) bytes at the top of the stack for them, so
+   * copy the data there and repoint the auxv entries the trampoline copies. */
+  if (g_guest_stack_top) {
+    enum { EOM_ENTRY_TOP_RESERVE = 512 };
+    uint8_t *area = (uint8_t *)g_guest_stack_top - EOM_ENTRY_TOP_RESERVE;
+    memcpy(area, aux_random, 16);
+    const char *execfn = g_guest_elf ? g_guest_elf : guest_argv[0];
+    snprintf((char *)area + 16, EOM_ENTRY_TOP_RESERVE - 16, "%s", execfn ? execfn : "");
+    for (size_t k = 0; auxv[k]; k += 2) {
+      if (auxv[k] == 25) auxv[k + 1] = (uint64_t)(uintptr_t)area;
+      if (auxv[k] == 31) auxv[k + 1] = (uint64_t)(uintptr_t)(area + 16);
+    }
+  }
+#endif
   if (getenv("EOM_DEMAND_STACK") && g_guest_stack_top)
     eom_demand_guard((uint8_t *)g_guest_stack_top - 16ULL * 1024 * 1024,
                      (size_t)(16ULL * 1024 * 1024 - 0x10000),

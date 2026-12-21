@@ -66,6 +66,11 @@ void eom_x18_signal_leave(struct eom_x18_signal_state state);
  * counter and kernel ABI state are reset to disabled. */
 void eom_x18_fork_child(void);
 
+/* Crash-handler recovery: pc faults on the x18 ABI toggle's brk (already in
+ * the requested state) with lr inside x18_set. Returns 1 when the fault can
+ * be resumed by jumping to lr. */
+int eom_x18_brk_recover(uint64_t pc, uint64_t lr);
+
 /* Diagnostics: capture the platform x18 before guest execution and read it
  * again later. A mismatch in host code means guest code clobbered it. */
 uintptr_t eom_read_x18(void);
@@ -89,6 +94,11 @@ static inline int eom_x18_rewrite_active(void) { return 0; }
 static inline void eom_x18_guest_enter(void) {}
 static inline void eom_x18_guest_leave(void) {}
 static inline void eom_x18_fork_child(void) {}
+static inline int eom_x18_brk_recover(uint64_t pc, uint64_t lr) {
+  (void)pc;
+  (void)lr;
+  return 0;
+}
 static inline uintptr_t eom_read_x18(void) { return 0; }
 static inline uintptr_t eom_read_tpidr(void) { return 0; }
 static inline void eom_x18_capture_host(void) {}

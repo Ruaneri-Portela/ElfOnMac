@@ -163,9 +163,14 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `ELFONMAC_NO_IMM=1` | Skip absolute-address fixups |
 | `ELFONMAC_IMM_ADDRS` | Extra absolute-address sites |
 | `EOM_SCAN_DATA_ALL=1` | Scan all data segments for pointer fixups |
+| **X11 presentation** | |
+| `EOM_PRESENT` | `auto` (default), `shm` or `xputimage` |
+| `EOM_PRESENT_BUFFERS` | MIT-SHM ring size, 1-3 (default 2) |
+| `EOM_PRESENT_METRICS=1` | Aggregate presentation counters on stderr |
+| `EOM_PRESENT_VERIFY=1` | Opt-in `XGetImage` pixel verification |
 | **Limits and supervision** | |
 | `EOM_MAX_FORKS` | 32 lifetime tokens; 0-256 |
-| `EOM_MAX_THREADS` | 64 lifetime tokens; 0-1024 |
+| `EOM_MAX_THREADS` | 1024 concurrent; 0-1024 |
 | `EOM_CPU_SECONDS` | Per-process CPU ceiling |
 | `EOM_WALLCLOCK_LIMIT` | Wall-clock limit in seconds |
 | `EOM_NICE` | Niceness applied to guest processes |
@@ -259,7 +264,7 @@ PulseAudio discovery variables (`PULSE_SERVER`, `PULSE_COOKIE`,
 | Fallback libc heap | 256 MiB total / 128 MiB per allocation |
 | ARM64 JIT allocation | 64 MiB cumulative |
 | `EOM_MAX_FORKS` | 32 lifetime tokens; 0–256 |
-| `EOM_MAX_THREADS` | 64 lifetime tokens; 0–1024 |
+| `EOM_MAX_THREADS` | 1024 concurrent; 0–1024 |
 | `EOM_CPU_SECONDS` | 120 CPU seconds per process; 0 retains host limit, max 86400 |
 | `EOM_NICE` | 5; 0–19, never raises existing priority |
 | `EOM_WALLCLOCK_LIMIT` | Optional per-loader-entry watchdog, 1–86400 seconds |

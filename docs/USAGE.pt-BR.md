@@ -163,9 +163,14 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `ELFONMAC_NO_IMM=1` | Pula os fixups de endereço absoluto |
 | `ELFONMAC_IMM_ADDRS` | Sites extras de endereço absoluto |
 | `EOM_SCAN_DATA_ALL=1` | Varre todos os segmentos de dados por fixups de ponteiro |
+| **Apresentação X11** | |
+| `EOM_PRESENT` | `auto` (padrão), `shm` ou `xputimage` |
+| `EOM_PRESENT_BUFFERS` | Tamanho do anel MIT-SHM, 1-3 (padrão 2) |
+| `EOM_PRESENT_METRICS=1` | Contadores agregados de apresentação em stderr |
+| `EOM_PRESENT_VERIFY=1` | Verificação de pixel via `XGetImage`, opt-in |
 | **Limites e supervisão** | |
 | `EOM_MAX_FORKS` | 32 tokens vitalícios; 0-256 |
-| `EOM_MAX_THREADS` | 64 tokens vitalícios; 0-1024 |
+| `EOM_MAX_THREADS` | 1024 concorrentes; 0-1024 |
 | `EOM_CPU_SECONDS` | Teto de CPU por processo |
 | `EOM_WALLCLOCK_LIMIT` | Limite de relógio de parede em segundos |
 | `EOM_NICE` | Niceness aplicada aos processos do convidado |
@@ -259,7 +264,7 @@ variáveis de descoberta do PulseAudio (`PULSE_SERVER`, `PULSE_COOKIE`,
 | Heap libc fallback | 256 MiB total / 128 MiB por alocação |
 | Alocação JIT ARM64 | 64 MiB cumulativos |
 | `EOM_MAX_FORKS` | 32 tokens vitalícios; 0–256 |
-| `EOM_MAX_THREADS` | 64 tokens vitalícios; 0–1024 |
+| `EOM_MAX_THREADS` | 1024 concorrentes; 0–1024 |
 | `EOM_CPU_SECONDS` | 120 segundos de CPU por processo; 0 mantém limite host, máximo 86400 |
 | `EOM_NICE` | 5; 0–19, nunca eleva prioridade existente |
 | `EOM_WALLCLOCK_LIMIT` | Watchdog opcional por entrada do loader, 1–86400 segundos |

@@ -478,9 +478,14 @@ extern void eom_unregister_guest_tid(int tid);
 void os_exit(int code) {
   if (!g_in_guest_thread)
     eom_tty_restore();
+  if (getenv("EOM_DEBUG_THR"))
+    fprintf(stderr, "[OSEXIT] tid=%d in_guest=%d\n", g_guest_tid, g_in_guest_thread);
   if (g_in_guest_thread) {
-    /* Thread exit (exit syscall, not exit_group): CLONE_CHILD_CLEARTID
-     * semantics -- clear the tid word and wake any futex waiter (join). */
+    /* Thread exit: release robust futexes owned by this thread first, like
+     * the kernel's exit_robust_list. */
+    elf_robust_list_exit();
+    /* CLONE_CHILD_CLEARTID semantics -- clear the tid word and wake any
+     * futex waiter (join). */
     if (g_clear_child_tid) {
       __atomic_store_n(g_clear_child_tid,0,__ATOMIC_RELEASE);
       hook_futex(g_clear_child_tid,FUTEX_WAKE,1,NULL,NULL,0);
@@ -495,6 +500,10 @@ void os_exit(int code) {
     }
 #endif
     pthread_exit((void *)(long)code);
+  }
+  {
+    extern void eom_x11_present_shutdown(void);
+    eom_x11_present_shutdown();
   }
   _exit(code);
 }

@@ -9,6 +9,7 @@
 #include "opengl.h"
 #include "elfonmac.h"
 #include "x11_window.h"
+#include "x11_present.h"
 #include "opencl_memory.h"
 #include "guest_paths.h"
 
@@ -92,15 +93,42 @@ static int win_w = 640, win_h = 480;
 static int win_owned;
 static GC xgc;
 static int ready;
+/* Geometria da ultima janela consultada; invalidada por ConfigureNotify e
+ * revalidada a cada poucas consultas: apps com a libX11 real consomem os
+ * eventos fora da ponte, entao um cache sem prazo nunca veria o resize. */
+static uint64_t bounds_window;
+static uint32_t bounds_width, bounds_height;
+static int bounds_valid;
+static unsigned bounds_hits;
+#define BOUNDS_CACHE_HITS 4
 
 /* Connection opened by the loader before the guest VFS is active. */
 static Display *host_display;
 void eom_gl_set_host_display(void *display) { host_display = (Display *)display; }
 
+/* EOM_PRESENT=auto|shm|xputimage e EOM_PRESENT_BUFFERS=N (2..3). */
+static void present_config_from_env(void) {
+  const char *m = getenv("EOM_PRESENT");
+  int mode = EOM_PRESENT_AUTO;
+  if (m && *m) {
+    if (!strcmp(m, "shm"))
+      mode = EOM_PRESENT_SHM;
+    else if (!strcmp(m, "xputimage"))
+      mode = EOM_PRESENT_XPUTIMAGE;
+    else if (!strcmp(m, "auto"))
+      mode = EOM_PRESENT_AUTO;
+    else
+      fprintf(stderr, "[X11-PRESENT] EOM_PRESENT desconhecido: %s (usando auto)\n", m);
+  }
+  const char *b = getenv("EOM_PRESENT_BUFFERS");
+  eom_x11_present_configure(mode, b ? atoi(b) : 2);
+}
+
 void elf_gl_init(void) {
   if (ready)
     return;
   ready = 1;
+  present_config_from_env();
   if (host_display) {
     xdisplay = host_display;
     return;
@@ -183,13 +211,9 @@ static void set_window(Window window) {
     XFreeGC(xdisplay,xgc);
     xgc=0;
   }
+  if (window != xwindow)
+    bounds_valid = 0;
   xwindow=window;
-}
-static unsigned long component(unsigned int value, unsigned long mask) {
-  if(!mask)return 0;
-  unsigned shift=0;
-  while(!(mask&1UL)){mask>>=1;shift++;}
-  return (((unsigned long)value*mask+127)/255)<<shift;
 }
 static int present(void) {
   if(!xdisplay || !xwindow || !glsw_pixels())return 0;
@@ -200,37 +224,9 @@ static int present(void) {
   if(h>attr.height)h=attr.height;
   if(w<=0 || h<=0 || !attr.visual ||
      (attr.visual->class!=TrueColor && attr.visual->class!=DirectColor))return 0;
-  XImage *img=XCreateImage(xdisplay,attr.visual,(unsigned)attr.depth,
-                          ZPixmap,0,NULL,w,h,32,0);
-  if(!img)return 0;
-  if(img->bytes_per_line<=0 ||
-     (size_t)img->bytes_per_line>SIZE_MAX/(size_t)h) {
-    XDestroyImage(img);return 0;
-  }
-  img->data=calloc((size_t)h,(size_t)img->bytes_per_line);
-  if(!img->data){XDestroyImage(img);return 0;}
-  const uint32_t *pixels=glsw_pixels();
-  for(int y=0;y<h;y++) {
-    const uint32_t *row=pixels+(size_t)y*glsw_width();
-    if(img->bits_per_pixel==32 && img->byte_order==LSBFirst &&
-       img->red_mask==0xff0000 && img->green_mask==0xff00 &&
-       img->blue_mask==0xff) {
-      memcpy(img->data+(size_t)y*img->bytes_per_line,row,(size_t)w*4);
-    } else {
-      for(int x=0;x<w;x++) {
-        uint32_t px=row[x];
-        unsigned long v=component((px>>16)&255,img->red_mask) |
-                        component((px>>8)&255,img->green_mask) |
-                        component(px&255,img->blue_mask);
-        XPutPixel(img,x,y,v);
-      }
-    }
-  }
-  if(!xgc)xgc=XCreateGC(xdisplay,xwindow,0,NULL);
-  if(xgc)XPutImage(xdisplay,xwindow,xgc,img,0,0,0,0,w,h);
-  XDestroyImage(img);
-  XFlush(xdisplay);
-  return xgc!=0;
+  return eom_x11_present_window_fmt(
+      xdisplay, xwindow, (const uint8_t *)glsw_pixels(), (uint32_t)w, (uint32_t)h,
+      (uint32_t)glsw_width() * 4, EOM_X11_FMT_ARGB32);
 }
 
 static int hw_enabled(void) { return getenv("EOM_GL_HARDWARE") != NULL; }
@@ -2510,6 +2506,7 @@ int64_t elf_x11_call(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     win_w = (int)a2;
     win_h = (int)a3;
     win_owned = 1;
+    bounds_valid = 0;
     XFlush(xdisplay);
     return (int64_t)xwindow;
   case 2: /* mapeia */
@@ -2520,13 +2517,19 @@ int64_t elf_x11_call(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     XFlush(xdisplay);
     return 1;
   case 4: /* proximo evento: copia 32 bytes para a0 */
-    if (XPending(xdisplay)) {
+    for (;;) {
+      if (!XPending(xdisplay))
+        return 0;
       XEvent ev;
       XNextEvent(xdisplay, &ev);
+      /* Completions do anel MIT-SHM sao do presenter, nao do convidado. */
+      if (eom_x11_present_event(xdisplay, &ev))
+        continue;
+      if (ev.type == ConfigureNotify || ev.type == DestroyNotify)
+        bounds_valid = 0;
       memcpy((void *)(uintptr_t)a0, &ev, sizeof(XEvent));
       return 1;
     }
-    return 0;
   case 5:
     if (xwindow)
       XDestroyWindow(xdisplay, xwindow);
@@ -2558,9 +2561,19 @@ static int ensure_xdisplay(void) {
 int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height) {
   if (!ensure_xdisplay() || !window || !width || !height)
     return 0;
+  if (bounds_valid && bounds_window == window && bounds_hits++ < BOUNDS_CACHE_HITS) {
+    *width = bounds_width;
+    *height = bounds_height;
+    return 1;
+  }
   if (win_owned && (uint64_t)xwindow == window && win_w > 0 && win_h > 0) {
     *width = (uint32_t)win_w;
     *height = (uint32_t)win_h;
+    bounds_window = window;
+    bounds_width = *width;
+    bounds_height = *height;
+    bounds_valid = 1;
+    bounds_hits = 0;
     return 1;
   }
   /* --gl with the real guest libX11: the window was created by another X
@@ -2582,15 +2595,12 @@ int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height) {
     return 0;
   *width = w;
   *height = h;
+  bounds_window = window;
+  bounds_width = w;
+  bounds_height = h;
+  bounds_valid = 1;
+  bounds_hits = 0;
   return 1;
-}
-
-static unsigned long channel_to_mask(uint8_t value, unsigned long mask) {
-  if (!mask)
-    return 0;
-  unsigned shift = (unsigned)__builtin_ctzl(mask);
-  unsigned long range = mask >> shift;
-  return (((unsigned long)value * range + 127) / 255 << shift) & mask;
 }
 
 static uint8_t mask_to_channel(unsigned long pixel, unsigned long mask) {
@@ -2613,33 +2623,11 @@ int eom_x11_present_rgba(uint64_t window, const uint8_t *pixels, uint32_t width,
     return 0;
   }
 
-  XImage *image = XCreateImage(xdisplay, DefaultVisual(xdisplay, DefaultScreen(xdisplay)),
-                               DefaultDepth(xdisplay, DefaultScreen(xdisplay)), ZPixmap, 0, NULL,
-                               width, height, 32, 0);
-  if (!image)
+  if (!eom_x11_present_window(xdisplay, (Window)window, pixels, width, height))
     return 0;
-  size_t image_size = (size_t)image->bytes_per_line * height;
-  image->data = calloc(1, image_size);
-  if (!image->data) {
-    XDestroyImage(image);
-    return 0;
-  }
-
-  for (uint32_t y = 0; y < height; ++y)
-    for (uint32_t x = 0; x < width; ++x) {
-      const uint8_t *rgba = pixels + ((size_t)y * width + x) * 4;
-      unsigned long pixel = channel_to_mask(rgba[0], image->red_mask) |
-                            channel_to_mask(rgba[1], image->green_mask) |
-                            channel_to_mask(rgba[2], image->blue_mask);
-      XPutPixel(image, (int)x, (int)y, pixel);
-    }
-
-  GC gc = XCreateGC(xdisplay, (Window)window, 0, NULL);
-  if (!gc) {
-    XDestroyImage(image);
-    return 0;
-  }
-  XPutImage(xdisplay, (Window)window, gc, image, 0, 0, 0, 0, width, height);
+  if (!getenv("EOM_PRESENT_VERIFY"))
+    return 1;
+  /* Diagnostico opt-in: nunca leia de volta um quadro em producao. */
   XSync(xdisplay, False);
   XImage *readback = XGetImage(xdisplay, (Window)window, (int)(width / 2), (int)(height / 2), 1, 1,
                                AllPlanes, ZPixmap);
@@ -2650,19 +2638,16 @@ int eom_x11_present_rgba(uint64_t window, const uint8_t *pixels, uint32_t width,
     matches = mask_to_channel(actual, readback->red_mask) == expected[0] &&
               mask_to_channel(actual, readback->green_mask) == expected[1] &&
               mask_to_channel(actual, readback->blue_mask) == expected[2];
-    if (!matches && getenv("ELFONMAC_DEBUG"))
+    if (!matches)
       fprintf(stderr, "[X11-PRESENT] mismatch win=%#llx size=%ux%u expected=(%u,%u,%u) actual=%#lx "
-                      "masks=(%#lx,%#lx,%#lx) img_depth=%d\n",
+                      "masks=(%#lx,%#lx,%#lx)\n",
               (unsigned long long)window, width, height, expected[0], expected[1], expected[2],
-              actual, readback->red_mask, readback->green_mask, readback->blue_mask,
-              image->depth);
+              actual, readback->red_mask, readback->green_mask, readback->blue_mask);
     XDestroyImage(readback);
-  } else if (getenv("ELFONMAC_DEBUG")) {
+  } else {
     fprintf(stderr, "[X11-PRESENT] XGetImage failed win=%#llx size=%ux%u\n",
             (unsigned long long)window, width, height);
   }
-  XFreeGC(xdisplay, gc);
-  XDestroyImage(image);
   return matches;
 }
 

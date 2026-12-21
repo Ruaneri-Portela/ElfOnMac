@@ -66,6 +66,23 @@ int main(int argc,char **argv){
     assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);
     eom_guest_reaped(child);
   assert(eom_guest_kill(child,0)==-1&&errno==ESRCH);
+  /* Um processo que morre com threads vivas nao roda o cleanup delas; o
+   * reaper devolve esses tokens para a sessao. */
+  eom_thread_refund();
+  eom_thread_refund();
+  pid_t leaked=eom_guest_fork();
+  assert(leaked>=0);
+  if(!leaked){
+    assert(!eom_thread_reserve());
+    assert(!eom_thread_reserve());
+    _exit(0);
+  }
+  int leaked_status;
+  assert(waitpid(leaked,&leaked_status,0)==leaked);
+  assert(WIFEXITED(leaked_status)&&WEXITSTATUS(leaked_status)==0);
+  eom_guest_reaped(leaked);
+  assert(!eom_thread_reserve());
+  eom_thread_refund();
   puts("session fork/thread budget and signal isolation passed");
   return 0;
 }

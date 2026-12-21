@@ -663,7 +663,9 @@ _run_linux_entry:
     adrp x22, _g_guest_envc@PAGE
     ldr x22, [x22, _g_guest_envc@PAGEOFF]
     add x10, x22, x19
-    add x10, x10, #(2 + 2*32 + 2)
+    // + EOM_ENTRY_TOP_RESERVE (64 words = 512 bytes): AT_RANDOM and
+    // AT_EXECFN data written by the loader at the top of the stack.
+    add x10, x10, #(2 + 2*32 + 2 + 64)
     lsl x10, x10, #3
     add x10, x10, #15
     bic x10, x10, #15

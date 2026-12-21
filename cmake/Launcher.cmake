@@ -7,6 +7,7 @@ set(COMMON_SOURCES
   src/lib/proc/threading.c
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
+  src/lib/bind/graphics/x11_present.c
   src/lib/bind/audio/openal.c
   src/lib/bind/graphics/opencl.c
   src/lib/bind/graphics/opencl_handles.c
@@ -24,6 +25,8 @@ set(COMMON_SOURCES
   src/lib/fs/dump_helper.c
   src/lib/net/netlink.c
   src/lib/net/interface_policy.c
+  src/lib/net/abstract_unix.c
+  src/lib/proc/peer_channel.c
   src/lib/sys/host_compat.c
   src/lib/fs/path_resolver.c
   src/lib/bind/libc/bridge.c
@@ -53,6 +56,8 @@ if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
   set(ARCH_SOURCES src/lib/engine/native/amd64/syscall_hook.c
                    src/lib/engine/native/amd64/emitter.c
+                   src/lib/engine/native/amd64/fs_ldt.c
+                   src/lib/engine/native/amd64/aot_cache.c
                    src/lib/engine/native/amd64/guest_image.s
                    src/lib/engine/native/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
@@ -125,6 +130,12 @@ find_library(X11_LIBRARY X11 PATHS /opt/local/lib /opt/homebrew/lib /opt/X11/lib
 if(NOT X11_LIBRARY)
   message(FATAL_ERROR "libX11 not found; install libx11 or XQuartz")
 endif()
+# XQuartz's libXext is universal; Homebrew's is arm64-only and would be
+# ignored by an x86_64 link.
+find_library(XEXT_LIBRARY Xext HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/X11/lib /usr/local/lib)
+if(NOT XEXT_LIBRARY)
+  message(FATAL_ERROR "libXext not found; install libxext or XQuartz")
+endif()
 if(X11_INCLUDE_DIR)
   target_include_directories(ElfOnMacCore PRIVATE ${X11_INCLUDE_DIR})
 endif()
@@ -165,7 +176,7 @@ target_link_libraries(ElfOnMacCore PRIVATE
   "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
 target_link_libraries(ElfOnMacCore PRIVATE "-framework IOKit" "-framework CoreFoundation")
 target_link_libraries(ElfOnMacCore PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework Metal")
-target_link_libraries(ElfOnMacCore PRIVATE ${X11_LIBRARY})
+target_link_libraries(ElfOnMacCore PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY})
 
 # Vulkan is optional and resolved dynamically at runtime.
 find_path(EOM_VULKAN_HEADERS vulkan/vulkan.h

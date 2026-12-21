@@ -8,10 +8,12 @@ Leia [Uso](USAGE.pt-BR.md) primeiro para compilar e executar um convidado. A mat
 | --- | --- |
 | Instalação, opções, ambiente e limites | [Uso](USAGE.pt-BR.md) |
 | Encaminhamento de display e áudio (X11, PulseAudio) | [X11 e PulseAudio](X11_PULSEAUDIO.pt-BR.md) |
+| Apresentação X11 (MIT-SHM, cache, medições) | [Apresentação X11](X11_PRESENTATION.pt-BR.md) |
 | Loader, JIT, adaptadores ABI e subsistemas | [Arquitetura](ARCHITECTURE.pt-BR.md) |
 | Carregamento ELF, stack inicial e ABI de syscall | [Inicialização](PROCESS_STARTUP.pt-BR.md) |
 | Famílias de syscall e subconjuntos documentados | [Cobertura de syscalls](SYSCALL_COVERAGE.pt-BR.md) |
 | Suporte, resultados históricos e roteiro | [Compatibilidade](COMPATIBILITY.pt-BR.md) |
+| Revisão de paridade com o elftrans e matriz de lacunas | [Paridade elftrans](ELFTRANS_PARITY.md) |
 | Estado e limites da vinculação OpenCL | [OpenCL](OPENCL.pt-BR.md) |
 | Notas e acompanhamentos da auditoria do runtime | [Auditoria do runtime](RUNTIME_AUDIT.pt-BR.md) |
 | Testes portáveis e integração macOS | [Testes](TESTING.pt-BR.md) |
