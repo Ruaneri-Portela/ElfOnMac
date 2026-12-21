@@ -143,6 +143,13 @@ Os dois ICDs carregam pelo mesmo loader no processo ElfOnMac e completam um clea
 | MoltenVK 1.4.2 | 1.2.357 | PASSA (`0xff00ff00`) | **sim** (rev 2) | `VK_EXT_external_memory_metal`, `VK_KHR_external_{memory,semaphore,fence}`, `VK_KHR_portability_subset` |
 | KosmicKrisp (SDK LunarG) | 1.4.370 | PASSA (`0xff00ff00`) | não | `VK_EXT_external_memory_metal`, `VK_KHR_external_{memory,semaphore_fd,fence_fd}` |
 
+Suporte de superfície medido (`VK_EXT_metal_surface`, uma `CAMetalLayer`, sem janela):
+
+| Driver | `VK_EXT_metal_surface` | Superfície criada | Caps da superfície | Formatos |
+|---|---:|---:|---|---:|
+| MoltenVK | sim | sim | 2..3 imagens, 1x1..16384x16384 | 60 |
+| KosmicKrisp | sim | sim | 3 imagens, extensão escolhida pelo app | 5 |
+
 Consequência: a importação/exportação de IOSurface usada pelo caminho de interop é exclusiva do MoltenVK hoje. O KosmicKrisp pode ser usado como renderizador Vulkan do host (é selecionado pelo loader como qualquer ICD), mas não pode ser o lado Vulkan da ponte IOSurface sem um novo adaptador baseado nas extensões de memória externa dele (não implementado aqui).
 
 Seleção de drivers (os manifestos ICD dos pacotes baixados têm `library_path` relativo que não resolve no layout extraído; use um manifesto com o caminho absoluto da dylib ou instale no diretório de busca do loader):

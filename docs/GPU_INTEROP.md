@@ -139,6 +139,13 @@ GPU clear with a verified readback:
 | MoltenVK 1.4.2 | 1.2.357 | PASS (`0xff00ff00`) | **yes** (rev 2) | `VK_EXT_external_memory_metal`, `VK_KHR_external_{memory,semaphore,fence}`, `VK_KHR_portability_subset` |
 | KosmicKrisp (LunarG SDK) | 1.4.370 | PASS (`0xff00ff00`) | no | `VK_EXT_external_memory_metal`, `VK_KHR_external_{memory,semaphore_fd,fence_fd}` |
 
+Measured surface support (`VK_EXT_metal_surface`, a `CAMetalLayer`, no window):
+
+| Driver | `VK_EXT_metal_surface` | Surface created | Surface caps | Formats |
+|---|---:|---:|---|---:|
+| MoltenVK | yes | yes | 2..3 images, 1x1..16384x16384 | 60 |
+| KosmicKrisp | yes | yes | 3 images, app-chosen extent | 5 |
+
 Consequence: the IOSurface import/export used by the GPU interop path is
 MoltenVK-only today. KosmicKrisp can be used as the host Vulkan renderer (it is
 selected through the loader like any ICD), but it cannot be the Vulkan side of
