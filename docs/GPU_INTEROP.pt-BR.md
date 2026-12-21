@@ -15,7 +15,7 @@ que o checkout realmente faz agora.
 |---|---|
 | Host | MacBook Pro, Apple M4 Pro, macOS 27.3 (26C62), arm64 |
 | Servidor X | XQuartz 2.9.0_beta1, X.Org 26.0.99, instalação oficial em `/opt/X11` |
-| Vulkan | vulkan-loader 1.4.363 (Homebrew), MoltenVK 1.4.2 (Vulkan 1.2.357 no dispositivo) |
+| Vulkan | vulkan-loader 1.4.363 (Homebrew); MoltenVK 1.4.2 (API 1.2.357 no dispositivo) e KosmicKrisp do SDK da LunarG (API 1.4.370 no dispositivo) |
 | Rootfs convidado | `assets/eom-alpine` (AArch64 musl), glxgears/glxinfo do Mesa demos |
 | Binário de teste | `build/ElfOnMac`, Release |
 
@@ -133,6 +133,26 @@ existe.
 | B5 planos NV12 no GL (`plane=0/1`) | **FALHA**: `CGLTexImageIOSurface2D` devolve `kCGLBadValue` (10008) |
 | B5 planos NV12 no Metal (texture cache) | PASSA: texturas Y/UV, conversão na GPU igual ao cinza esperado |
 | B6 attach/put MIT-SHM | PASSA dentro do processo ElfOnMac (`completion=1`); uma sondagem standalone não recebeu completions, o que o presenter tolera |
+
+### 3.2 Comparação dos drivers Vulkan
+
+Os dois ICDs carregam pelo mesmo loader no processo ElfOnMac e completam um clear na GPU com readback verificado:
+
+| Driver | API do dispositivo | Clear na GPU + readback | `VK_EXT_metal_objects` | Outras extensões de interop |
+|---|---|---:|---|---|
+| MoltenVK 1.4.2 | 1.2.357 | PASSA (`0xff00ff00`) | **sim** (rev 2) | `VK_EXT_external_memory_metal`, `VK_KHR_external_{memory,semaphore,fence}`, `VK_KHR_portability_subset` |
+| KosmicKrisp (SDK LunarG) | 1.4.370 | PASSA (`0xff00ff00`) | não | `VK_EXT_external_memory_metal`, `VK_KHR_external_{memory,semaphore_fd,fence_fd}` |
+
+Consequência: a importação/exportação de IOSurface usada pelo caminho de interop é exclusiva do MoltenVK hoje. O KosmicKrisp pode ser usado como renderizador Vulkan do host (é selecionado pelo loader como qualquer ICD), mas não pode ser o lado Vulkan da ponte IOSurface sem um novo adaptador baseado nas extensões de memória externa dele (não implementado aqui).
+
+Seleção de drivers (os manifestos ICD dos pacotes baixados têm `library_path` relativo que não resolve no layout extraído; use um manifesto com o caminho absoluto da dylib ou instale no diretório de busca do loader):
+
+```sh
+export VK_DRIVER_FILES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
+# KosmicKrisp no lugar:
+export VK_DRIVER_FILES=/caminho/para/libkosmickrisp_icd.json
+# ambos: separados por dois-pontos; o loader enumera um dispositivo por ICD
+```
 
 ### 3.2.1 XGetImage não verifica a saída do AppleGL
 
