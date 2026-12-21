@@ -332,6 +332,11 @@ static void *allocate_near_jit(uintptr_t anchor, size_t size, int *plain) {
             munmap(p, size);
           }
         }
+        /* VM_FLAGS_FIXED replaces whatever lives at the hint. Never take a
+         * range the guest VM registry owns: the deallocation below (or the
+         * JIT itself) would leave the registry pointing at nothing. */
+        if (eom_vm_overlaps_registered_except(hint, hint + size, 0, 0))
+          continue;
         mach_vm_address_t addr = hint;
         if (mach_vm_allocate(mach_task_self(), &addr, size, VM_FLAGS_FIXED) != KERN_SUCCESS) {
           mv_fail++;

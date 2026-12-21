@@ -19,6 +19,8 @@
 
 #include "elf.h"
 #include "elfonmac.h"
+#include "fs_ldt.h"
+#include "aot_cache.h"
 #include "guest_iov.h"
 #include "guest_limits.h"
 #include "guest_stack.h"
@@ -245,13 +247,37 @@ static int n_direct_patches;
 
 uint8_t *jit_base; /* visivel para o handler de crash (debug) */
 static uint8_t *jit_cur;
-/* TLS do convidado e por thread do host (clone cria uma thread nova). */
+/* TLS do convidado e por thread do host (clone cria uma thread nova).
+ * %fs e %gs tem bases independentes; o Darwin usa %gs para o TSD do
+ * pthread, por isso os acessos %gs do convidado sao reescritos para a
+ * base virtual. */
 static __thread uint64_t guest_fs_base;
+static __thread uint64_t guest_gs_base;
 
 uint64_t elfonmac_get_fsbase(void) { return guest_fs_base; }
+uint64_t elfonmac_get_gsbase(void) { return guest_gs_base; }
 static __thread uint64_t tls_hook_stack;
 
 uint64_t elfonmac_get_hook_stack(void) { return tls_hook_stack; }
+
+/* A bridged guest signal handler can run while hook_syscall_dispatch owns a
+ * frame on the hook stack; its nested trampolines need another stack or they
+ * overwrite that frame. One alternate region per thread is enough: the
+ * bridge blocks every other signal while the handler runs. */
+static __thread uint64_t *tls_hook_alt;
+uint64_t elfonmac_enter_hook_scope(void) {
+  uint64_t saved = tls_hook_stack;
+  if (!tls_hook_alt) {
+    void *p = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED)
+      return saved;
+    tls_hook_alt = (uint64_t *)((uint8_t *)p + 1024 * 1024 - 256);
+  }
+  tls_hook_stack = (uint64_t)tls_hook_alt;
+  return saved;
+}
+void elfonmac_leave_hook_scope(uint64_t saved) { tls_hook_stack = saved; }
 
 
 /* intervalo virtual original do ELF e o bias aplicado ao carregar */
@@ -461,7 +487,7 @@ int arch_machine(void) { return EM_X86_64; }
 /* ------------------------------------------------------------------ */
 typedef struct {
   amd64_regs_t regs;
-  uint64_t stack, tls;
+  uint64_t stack, tls, gs;
   int set_tls,tid;
   int *ctid;
   unsigned long flags;
@@ -476,6 +502,7 @@ static void *clone_child(void *arg) {
   pthread_mutex_lock(&start->gate);
   pthread_mutex_unlock(&start->gate);
   clone_ctx_t saved={.regs=start->regs,.stack=start->stack,.tls=start->tls,
+                     .gs=start->gs,
                      .set_tls=start->set_tls,.tid=start->tid,.ctid=start->ctid,
                      .flags=start->flags};
   pthread_mutex_destroy(&start->gate);free(start);
@@ -491,6 +518,7 @@ static void *clone_child(void *arg) {
   if((c->flags&0x01000000UL)&&c->ctid)
     __atomic_store_n(c->ctid,c->tid,__ATOMIC_RELEASE);
   guest_fs_base=c->tls;
+  guest_gs_base=c->gs;
   /* cada thread convidada tem a sua propria hook stack */
   void *hs = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -568,6 +596,7 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
   c->regs = *r;
   c->stack = (uint64_t)stack;
   c->set_tls = (flags & 0x80000) != 0; /* CLONE_SETTLS */
+  c->gs = guest_gs_base; /* the GS base is per thread and inherited */
   c->tls=c->set_tls?guest_to_host((uint64_t)tls):guest_fs_base;
   c->flags=(unsigned long)flags;
   c->ctid=(int *)(uintptr_t)guest_to_host((uint64_t)ctid);
@@ -958,19 +987,33 @@ case 204: return hook_sched_getaffinity((int)a0, (size_t)a1, (void *)(uintptr_t)
     }
     return 1; /* numero de CPUs */
   case 56: return do_clone(r,a0,a1,a2,a3,a4);            /* clone */
-  case 202: return hook_futex((void *)a0,(int)a1,(int)a2,(void *)a3,(void *)a4,(int)a5);
+  case 202:
+    /* No JIT save frame on x86-64: hand the futex watchdog this frame's
+     * guest PC and SP directly. */
+    if (getenv("EOM_FUTEX_WATCHDOG") || getenv("EOM_FUTEX_DEBUG"))
+      elf_futex_set_caller(r->rip, r->rsp, g_guest_tid);
+    return hook_futex((void *)a0,(int)a1,(int)a2,(void *)a3,(void *)a4,(int)a5);
   case 218: return hook_set_tid_address((void *)(uintptr_t)guest_to_host((uint64_t)a0));
   case 273: return hook_set_robust_list((void *)a0, (size_t)a1);
   case 274: return hook_get_robust_list((int)a0, (void **)a1,
                                          (size_t *)a2);
-  case 158: /* ARCH_SET_FS */
-    if (a0 == 0x1002) {
+  case 158: /* arch_prctl */
+    if (a0 == 0x1002) { /* ARCH_SET_FS */
       guest_fs_base = guest_to_host((uint64_t)a1);
       return 0;
     }
-    if(a0==0x1003){
+    if (a0 == 0x1001) { /* ARCH_SET_GS: virtual, the host %gs is the TSD */
+      guest_gs_base = guest_to_host((uint64_t)a1);
+      return 0;
+    }
+    if(a0==0x1003){ /* ARCH_GET_FS */
       if(!a1)return -14;
       *(uint64_t *)(uintptr_t)guest_to_host((uint64_t)a1)=guest_fs_base;
+      return 0;
+    }
+    if(a0==0x1004){ /* ARCH_GET_GS */
+      if(!a1)return -14;
+      *(uint64_t *)(uintptr_t)guest_to_host((uint64_t)a1)=guest_gs_base;
       return 0;
     }
     return -22;
@@ -1320,7 +1363,8 @@ typedef struct {
   int reg;
   int op; /* 0=mov, 1=add, 2=sub, 3=and, 4=or, 5=xor, 6=cmp, 7=test */
   uint64_t addr;
-  int64_t disp; /* deslocamento %fs:disp */
+  int64_t disp;  /* deslocamento %fs/%gs:disp */
+  int seg;       /* TLS: 0 = %fs, 1 = %gs */
 } imm_patch_t;
 
 static int reg_index(csh h, x86_reg r) {
@@ -1351,12 +1395,18 @@ typedef struct {
   int reg, base, index, scale, store, immediate;
   int64_t disp;
   uint64_t imm;
+  int seg; /* 0 = %fs, 1 = %gs */
 } fs_access_t;
+
+/* The TLS segment of a memory operand: -1, 0 (%fs) or 1 (%gs). */
+static int seg_of(unsigned reg) {
+  return reg == X86_REG_FS ? 0 : reg == X86_REG_GS ? 1 : -1;
+}
 static const unsigned fs_reg_slot[16] = {0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
 
 static uintptr_t fs_address(const amd64_regs_t *r, const fs_access_t *a) {
   const uint64_t *regs = (const uint64_t *)r;
-  uintptr_t address = guest_fs_base + a->disp;
+  uintptr_t address = (a->seg ? guest_gs_base : guest_fs_base) + a->disp;
   if (a->base >= 0) address += regs[fs_reg_slot[a->base]];
   if (a->index >= 0) address += regs[fs_reg_slot[a->index]] * a->scale;
   return address;
@@ -1441,7 +1491,8 @@ static fs_access_t *describe_fs(csh h, const cs_insn *ins) {
   int store = x->operands[0].type == X86_OP_MEM;
   const cs_x86_op *m = &x->operands[store ? 0 : 1];
   const cs_x86_op *v = &x->operands[store ? 1 : 0];
-  if (m->type != X86_OP_MEM || m->mem.segment != X86_REG_FS ||
+  int seg = m->type == X86_OP_MEM ? seg_of(m->mem.segment) : -1;
+  if (m->type != X86_OP_MEM || seg < 0 ||
       !m->size || m->size > 8 || ins->size < 2 ||
       (v->type != X86_OP_REG && v->type != X86_OP_IMM) ||
       (ins->id == X86_INS_XCHG && (v->type != X86_OP_REG || !store)))
@@ -1455,7 +1506,7 @@ static fs_access_t *describe_fs(csh h, const cs_insn *ins) {
   if (!a) die("FS descriptor");
   *a = (fs_access_t){ins->id, m->size, v->size, reg, base, index,
                      m->mem.scale, store, v->type == X86_OP_IMM, m->mem.disp,
-                     (uint64_t)v->imm};
+                     (uint64_t)v->imm, seg};
   return a;
 }
 
@@ -1479,7 +1530,8 @@ static int collect_fs_sse(csh h, const cs_insn *in, size_t foff,
   int store = x->operands[0].type == X86_OP_MEM;
   const cs_x86_op *m = &x->operands[store ? 0 : 1];
   const cs_x86_op *v = &x->operands[store ? 1 : 0];
-  if (m->type != X86_OP_MEM || m->mem.segment != X86_REG_FS || v->type != X86_OP_REG)
+  int seg = m->type == X86_OP_MEM ? seg_of(m->mem.segment) : -1;
+  if (m->type != X86_OP_MEM || seg < 0 || v->type != X86_OP_REG)
     return 0;
   int xr = (int)v->reg - (int)X86_REG_XMM0;
   unsigned width = m->size;
@@ -1495,7 +1547,8 @@ static int collect_fs_sse(csh h, const cs_insn *in, size_t foff,
     die("FS SSE descriptor");
   *access = (fs_access_t){.width = width, .reg = xr, .base = base, .index = index,
                           .scale = m->mem.scale, .store = store,
-                          .disp = m->mem.disp + (base == 4 ? FS_SSE_STACK_SPACE : 0)};
+                          .disp = m->mem.disp + (base == 4 ? FS_SSE_STACK_SPACE : 0),
+                          .seg = seg};
   fsout[*nfs] = (imm_patch_t){.off = foff, .len = in->size, .op = store ? 11 : 10,
                              .addr = (uintptr_t)access};
   (*nfs)++;
@@ -1668,7 +1721,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           size_t foff = (size_t)(ip - seg);
           if (fr < 0 || fr == 4 || sins->size < 5 ||
               fx->operands[0].size != 8 || fx->operands[1].size != 8 ||
-              fx->operands[1].mem.segment != X86_REG_FS ||
+              seg_of(fx->operands[1].mem.segment) < 0 ||
               fx->operands[1].mem.base != X86_REG_INVALID ||
               fx->operands[1].mem.index != X86_REG_INVALID)
             continue;
@@ -1682,6 +1735,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           fsout[*nfs].reg = fr;
           fsout[*nfs].op = fsop;
           fsout[*nfs].disp = fx->operands[1].mem.disp;
+          fsout[*nfs].seg = seg_of(fx->operands[1].mem.segment);
           (*nfs)++;
         }
         cs_free(sins, 1);
@@ -1838,23 +1892,29 @@ static void *emit_imm_mem_helper(uint64_t addr, int base, int64_t disp,
   return start;
 }
 
-/* Helper para `mov %fs:0x0,%reg': le o TLS guardado pelo arch_prctl. */
-static uint64_t read_guest_fs(amd64_regs_t *r,uint64_t displacement){
+/* Helper para `mov %fs:0x0,%reg' / `%gs:0x0': le o TLS guardado pelo
+ * arch_prctl. */
+static uint64_t read_guest_seg(amd64_regs_t *r, uint64_t packed) {
   (void)r;
-  if (getenv("ELFONMAC_DEBUG") && !guest_fs_base)
-    fprintf(stderr, "[FS-READ] base=0 disp=%#llx\n",
+  int seg = (int)(packed >> 63);
+  uint64_t displacement = packed & ~(UINT64_C(1) << 63);
+  uint64_t base = seg ? guest_gs_base : guest_fs_base;
+  if (getenv("ELFONMAC_DEBUG") && !base)
+    fprintf(stderr, "[FS-READ] seg=%d base=0 disp=%#llx\n", seg,
             (unsigned long long)displacement);
   uint64_t value;
-  memcpy(&value,(void *)(uintptr_t)(guest_fs_base+displacement),sizeof(value));
+  memcpy(&value,(void *)(uintptr_t)(base+displacement),sizeof(value));
   return value;
 }
-static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret){
+static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret,int seg){
   static const unsigned slot[16]={0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
   if(reg<0||reg>=16||reg==4)die("unsupported FS destination");
   uint8_t *start=jit_cur;
   size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
-                        (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)read_guest_fs,
-                        (uint64_t)disp,slot[reg],ret,NULL,0,NULL);
+                        (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)read_guest_seg,
+                        ((uint64_t)disp & ~(UINT64_C(1) << 63)) |
+                            ((uint64_t)(seg ? 1 : 0) << 63),
+                        slot[reg],ret,NULL,0,NULL);
   if(!n)die("FS trampoline capacity");
   jit_cur+=n;return start;
 }
@@ -1865,8 +1925,9 @@ static uint64_t apply_guest_fs_arith(amd64_regs_t *r, uint64_t ctx) {
   unsigned s = (unsigned)((ctx >> 32) & 0xf);
   int op = (int)((ctx >> 40) & 7);
   uint64_t disp = (uint32_t)ctx;
+  int seg = (int)((ctx >> 44) & 1);
   uint64_t v;
-  memcpy(&v, (void *)(uintptr_t)(guest_fs_base + disp), sizeof(v));
+  memcpy(&v, (void *)(uintptr_t)((seg ? guest_gs_base : guest_fs_base) + disp), sizeof(v));
   uint64_t *d = (uint64_t *)r + s;
   uint64_t a = *d, res = a, fl = r->rflags;
   switch (op) {
@@ -1916,11 +1977,11 @@ static void emit_fs_sse_spill(uint8_t **pp, unsigned xr, int load, unsigned widt
   *pp = p;
 }
 
-static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret){
+static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret,int seg){
   static const unsigned slot[16]={0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
   if(reg<0||reg>=16||reg==4)die("unsupported FS destination");
   uint64_t ctx=(uint64_t)(uint32_t)disp|((uint64_t)slot[reg]<<32)|
-               ((uint64_t)(op&7)<<40);
+               ((uint64_t)(op&7)<<40)|((uint64_t)(seg?1:0)<<44);
   uint8_t *start=jit_cur;
   size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
                         (uintptr_t)elfonmac_get_hook_stack,
@@ -1952,23 +2013,24 @@ static void consider_insn(csh h, cs_insn *in, uint8_t *seg,
   }
   cs_x86 *x = &in->detail->x86;
 
-  /* `mov %fs:0x0,%reg': TLS do convidado (ARCH_SET_FS) */
-  int has_fs = 0;
+  /* `mov %fs:0x0,%reg' / `%gs:0x0': TLS do convidado (arch_prctl) */
+  int has_seg = 0;
   for (int k = 0; k < in->size && k < 8; k++)
-    if (in->bytes[k] == 0x64) { has_fs = 1; break; }
-  if (op == 0 && has_fs && in->size >= 9 && x->op_count == 2 &&
+    if (in->bytes[k] == 0x64 || in->bytes[k] == 0x65) { has_seg = 1; break; }
+  if (op == 0 && has_seg && in->size >= 9 && x->op_count == 2 &&
       x->operands[0].type == X86_OP_REG &&
       x->operands[1].type == X86_OP_MEM && nfs && fsout &&
       *nfs < fsmax) {
     int r = reg_index(h, x->operands[0].reg);
     if (r >= 0 && r!=4 && x->operands[0].size==8 &&
-        x->operands[1].size==8 && x->operands[1].mem.segment==X86_REG_FS &&
+        x->operands[1].size==8 && seg_of(x->operands[1].mem.segment)>=0 &&
         x->operands[1].mem.base==X86_REG_INVALID &&
         x->operands[1].mem.index==X86_REG_INVALID) {
       fsout[*nfs].off = (size_t)(in->address - (uint64_t)seg);
       fsout[*nfs].len = in->size;
       fsout[*nfs].reg = r;
       fsout[*nfs].disp = x->operands[1].mem.disp;
+      fsout[*nfs].seg = seg_of(x->operands[1].mem.segment);
       (*nfs)++;
     }
     return;
@@ -2104,6 +2166,221 @@ static int in_exec_range(uint64_t start, uint64_t end) {
   return 0;
 }
 
+/* ---- persistent AOT metadata -------------------------------------
+ * The discovery passes below are the expensive part of loading a large
+ * module. Their complete output (syscall sites, %fs/%gs descriptors,
+ * prefix candidates, branch targets and immediate patches) is serialized
+ * into the cache keyed by the SHA-256 of the segment bytes, and every
+ * entry is validated against those bytes before use. */
+#define AOT_META_SCHEMA 1u
+
+struct aot_w {
+  uint8_t *p;
+  size_t len, cap;
+  int bad;
+};
+static void aot_w_put(struct aot_w *w, const void *p, size_t n) {
+  if (!w->bad && w->len + n > w->cap) {
+    size_t cap = w->cap ? w->cap : 4096;
+    while (cap < w->len + n)
+      cap *= 2;
+    uint8_t *q = realloc(w->p, cap);
+    if (!q)
+      w->bad = 1;
+    else {
+      w->p = q;
+      w->cap = cap;
+    }
+  }
+  if (w->bad)
+    return;
+  memcpy(w->p + w->len, p, n);
+  w->len += n;
+}
+static void aot_w_u32(struct aot_w *w, uint32_t v) { aot_w_put(w, &v, 4); }
+static void aot_w_u64(struct aot_w *w, uint64_t v) { aot_w_put(w, &v, 8); }
+
+struct aot_r {
+  const uint8_t *p;
+  size_t len, off;
+  int bad;
+};
+static void aot_r_get(struct aot_r *r, void *out, size_t n) {
+  if (r->bad || n > r->len - r->off) {
+    r->bad = 1;
+    return;
+  }
+  memcpy(out, r->p + r->off, n);
+  r->off += n;
+}
+static uint32_t aot_r_u32(struct aot_r *r) { uint32_t v = 0; aot_r_get(r, &v, 4); return v; }
+static uint64_t aot_r_u64(struct aot_r *r) { uint64_t v = 0; aot_r_get(r, &v, 8); return v; }
+static int64_t aot_r_i64(struct aot_r *r) { int64_t v = 0; aot_r_get(r, &v, 8); return v; }
+
+/* Discovery depends on these switches, not only on the bytes. */
+static uint32_t aot_config_word(void) {
+  uint32_t f = 0;
+  if (getenv("ELFONMAC_NO_IMM"))
+    f |= 1;
+  if (getenv("ELFONMAC_DIRECT_PATCH"))
+    f |= 2;
+  const char *tm = getenv("ELFONMAC_SYSCALL_TRAP");
+  if (tm && !strcmp(tm, "int3"))
+    f |= 4;
+  if (tm && !strcmp(tm, "ud2"))
+    f |= 8;
+  return f;
+}
+
+static void aot_meta_save(uint8_t *seg, size_t size, const uint64_t *sites, size_t nsites,
+                         const imm_patch_t *imms, size_t nimms,
+                         const imm_patch_t *fsimms, size_t nfs) {
+  if (!eom_aot_enabled())
+    return;
+  uint8_t digest[EOM_AOT_DIGEST_LEN];
+  eom_sha256(seg, size, digest);
+  struct aot_w w = {0};
+  aot_w_u32(&w, AOT_META_SCHEMA);
+  aot_w_u32(&w, aot_config_word());
+  aot_w_u32(&w, (uint32_t)nsites);
+  aot_w_u32(&w, (uint32_t)nimms);
+  aot_w_u32(&w, (uint32_t)nfs);
+  aot_w_u32(&w, (uint32_t)n_branch_targets);
+  aot_w_u32(&w, (uint32_t)n_syscall_prefixes);
+  aot_w_u32(&w, (uint32_t)(branch_targets_full ? 1 : 0));
+  for (size_t i = 0; i < nsites; i++) {
+    uint64_t off = sites[i] - (uint64_t)(uintptr_t)seg;
+    aot_w_u64(&w, off);
+  }
+  for (size_t i = 0; i < n_syscall_prefixes; i++) {
+    uint64_t off = syscall_prefixes[i] - (uint64_t)(uintptr_t)seg;
+    aot_w_u64(&w, off);
+  }
+  for (int i = 0; i < n_branch_targets; i++) {
+    uint64_t off = branch_targets[i] - (uint64_t)(uintptr_t)seg;
+    aot_w_u64(&w, off);
+  }
+  for (size_t i = 0; i < nfs; i++) {
+    const imm_patch_t *m = &fsimms[i];
+    aot_w_u32(&w, (uint32_t)m->off);
+    aot_w_u32(&w, (uint32_t)m->len);
+    aot_w_u32(&w, (uint32_t)m->reg);
+    aot_w_u32(&w, (uint32_t)m->op);
+    aot_w_u64(&w, (uint64_t)m->disp);
+    aot_w_u32(&w, (uint32_t)m->seg);
+    aot_w_u32(&w, (m->op == 9 || m->op == 10 || m->op == 11) ? 1 : 0);
+    if (m->op == 9 || m->op == 10 || m->op == 11)
+      aot_w_put(&w, (const void *)(uintptr_t)m->addr, sizeof(fs_access_t));
+  }
+  for (size_t i = 0; i < nimms; i++) {
+    const imm_patch_t *m = &imms[i];
+    aot_w_u32(&w, (uint32_t)m->off);
+    aot_w_u32(&w, (uint32_t)m->len);
+    aot_w_u32(&w, (uint32_t)m->reg);
+    aot_w_u32(&w, (uint32_t)m->op);
+    aot_w_u64(&w, (uint64_t)m->disp);
+    aot_w_u32(&w, (uint32_t)m->seg);
+    aot_w_u64(&w, m->op == 8 ? m->addr - (uint64_t)img_bias : 0);
+  }
+  if (!w.bad)
+    eom_aot_store(digest, (uint32_t)arch_machine(), w.p, w.len);
+  free(w.p);
+}
+
+/* 1 when the full discovery output was restored from the cache. */
+static int aot_meta_restore(uint8_t *seg, size_t size, uint64_t *sites,
+                           size_t *nsites, imm_patch_t *imms, size_t *nimms,
+                           imm_patch_t *fsimms, size_t *nfs) {
+  if (!eom_aot_enabled())
+    return 0;
+  uint8_t digest[EOM_AOT_DIGEST_LEN];
+  eom_sha256(seg, size, digest);
+  void *blob = NULL;
+  size_t len = 0;
+  if (eom_aot_load(digest, (uint32_t)arch_machine(), &blob, &len))
+    return 0;
+  struct aot_r r = {blob, len, 0, 0};
+  uint32_t schema = aot_r_u32(&r), config = aot_r_u32(&r);
+  uint32_t ns = aot_r_u32(&r), ni = aot_r_u32(&r), nf = aot_r_u32(&r);
+  uint32_t nb = aot_r_u32(&r), np = aot_r_u32(&r), bf = aot_r_u32(&r);
+  int ok = !r.bad && schema == AOT_META_SCHEMA && config == aot_config_word() &&
+           ns <= 16384 && ni <= 16384 && nf <= 262144 && np <= 16384 &&
+           nb <= (uint32_t)MAX_BRANCH_TARGETS;
+  if (ok)
+    for (uint32_t i = 0; i < ns; i++) {
+      uint64_t off = aot_r_u64(&r);
+      if (r.bad || off + 2 > size || seg[off] != 0x0f || seg[off + 1] != 0x05) {
+        ok = 0;
+        break;
+      }
+      sites[i] = (uint64_t)(uintptr_t)(seg + off);
+    }
+  if (ok)
+    for (uint32_t i = 0; i < np; i++) {
+      uint64_t off = aot_r_u64(&r);
+      if (r.bad || off >= size) { ok = 0; break; }
+      syscall_prefixes[i] = (uint64_t)(uintptr_t)(seg + off);
+    }
+  if (ok)
+    for (uint32_t i = 0; i < nb; i++) {
+      uint64_t off = aot_r_u64(&r);
+      if (r.bad || off >= size) { ok = 0; break; }
+      branch_targets[i] = (uint64_t)(uintptr_t)(seg + off);
+    }
+  size_t loaded_fs = 0;
+  if (ok)
+    for (uint32_t i = 0; i < nf; i++) {
+      uint32_t off = aot_r_u32(&r), plen = aot_r_u32(&r), reg = aot_r_u32(&r);
+      uint32_t op = aot_r_u32(&r);
+      int64_t disp = aot_r_i64(&r);
+      uint32_t pseg = aot_r_u32(&r), has_desc = aot_r_u32(&r);
+      if (r.bad || (uint64_t)off + plen > size || has_desc > 1) { ok = 0; break; }
+      fsimms[i] = (imm_patch_t){.off = off, .len = plen, .reg = (int)reg, .op = (int)op,
+                               .disp = disp, .seg = (int)pseg, .addr = 0};
+      if (has_desc) {
+        fs_access_t *d = calloc(1, sizeof(*d));
+        if (!d) { ok = 0; break; }
+        aot_r_get(&r, d, sizeof(*d));
+        fsimms[i].addr = (uintptr_t)d;
+      }
+      loaded_fs = i + 1;
+    }
+  if (ok)
+    for (uint32_t i = 0; i < ni; i++) {
+      uint32_t off = aot_r_u32(&r), plen = aot_r_u32(&r), reg = aot_r_u32(&r);
+      uint32_t op = aot_r_u32(&r);
+      int64_t disp = aot_r_i64(&r);
+      uint32_t pseg = aot_r_u32(&r), vaddr = 0;
+      uint64_t av = aot_r_u64(&r);
+      vaddr = (uint32_t)av;
+      if (r.bad || (uint64_t)off + plen > size) { ok = 0; break; }
+      imms[i] = (imm_patch_t){.off = off, .len = plen, .reg = (int)reg, .op = (int)op,
+                             .disp = disp, .seg = (int)pseg,
+                             .addr = op == 8 ? (uint64_t)vaddr + (uint64_t)img_bias : 0};
+    }
+  if (!ok) { /* release descriptors from a rejected entry */
+    for (size_t i = 0; i < loaded_fs; i++)
+      if (fsimms[i].addr && (fsimms[i].op == 9 || fsimms[i].op == 10 || fsimms[i].op == 11))
+        free((void *)(uintptr_t)fsimms[i].addr);
+    *nsites = 0;
+    *nimms = 0;
+    *nfs = 0;
+    free(blob);
+    return 0;
+  }
+  *nsites = ns;
+  *nimms = ni;
+  *nfs = nf;
+  n_branch_targets = (int)nb;
+  n_syscall_prefixes = np;
+  branch_targets_full = bf ? 1 : 0;
+  free(blob);
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[AOT] hit seg=%p sites=%u fs=%u imms=%u branches=%u\n",
+            (void *)seg, ns, nf, ni, nb);
+  return 1;
+}
+
 void arch_patch_segment(void *seg, size_t size) {
   init_jit();
   if (!hook_stack_top) {
@@ -2122,11 +2399,7 @@ void arch_patch_segment(void *seg, size_t size) {
 
   /* Capstone: lista de imediatos absolutos antes de qualquer patch */
   static imm_patch_t imms[16384], fsimms[262144];
-  size_t nfs = 0;
-  size_t nimms = collect_imm_patches(seg, size, imms, 16384, NULL, 0, NULL);
-  if (getenv("ELFONMAC_NO_IMM"))
-    nimms = 0;
-
+  size_t nfs = 0, nimms = 0;
   static uint64_t sites[16384];
   n_branch_targets = 0;
   branch_targets_full = 0;
@@ -2135,8 +2408,15 @@ void arch_patch_segment(void *seg, size_t size) {
   const char *trap_mode = getenv("ELFONMAC_SYSCALL_TRAP");
   int direct_enabled = !ud2_enabled && (!direct_mode || strcmp(direct_mode, "0")) &&
                        (!trap_mode || strcmp(trap_mode, "int3"));
-  size_t nsites =
-      collect_code_info(seg, size, sites, 16384, fsimms, 262144, &nfs);
+  size_t nsites = 0;
+  int aot_hit = aot_meta_restore(seg, size, sites, &nsites, imms, &nimms, fsimms, &nfs);
+  if (!aot_hit) {
+    nimms = collect_imm_patches(seg, size, imms, 16384, NULL, 0, NULL);
+    if (getenv("ELFONMAC_NO_IMM"))
+      nimms = 0;
+    nsites = collect_code_info(seg, size, sites, 16384, fsimms, 262144, &nfs);
+    aot_meta_save(seg, size, sites, nsites, imms, nimms, fsimms, nfs);
+  }
   if (nfs == 262144)
     fprintf(stderr, "[JIT] FS patch list full; some %%fs sites left unpatched\n");
   size_t hooks_here = 0, traps_here = 0, prefix_hooks = 0;
@@ -2335,8 +2615,8 @@ void arch_patch_segment(void *seg, size_t size) {
       site[1] = ud2_enabled ? 0x0b : 0x90;
       continue;
     }
-    void *h = m->op ? emit_fs_arith_helper(m->reg, m->disp, m->op, ret)
-                   : emit_fs_helper(m->reg, m->disp, ret);
+    void *h = m->op ? emit_fs_arith_helper(m->reg, m->disp, m->op, ret, m->seg)
+                   : emit_fs_helper(m->reg, m->disp, ret, m->seg);
     int64_t delta=(int64_t)h-((int64_t)site+5);
     if(delta<INT32_MIN||delta>INT32_MAX)die("x86 FS helper out of range");
     int32_t rel=(int32_t)delta;
@@ -2361,6 +2641,11 @@ __attribute__((naked, noreturn)) static void enter_linux(uint64_t entry,
 void arch_enter(void *entry, int argc, const char **argv) {
   guest_argv_global = argv;
   guest_argc_global = argc;
+  if (getenv("ELFONMAC_VERBOSE")) {
+    int ldt = eom_ldt_probe();
+    fprintf(stderr, "[+] LDT/native FS: %s\n",
+            ldt > 0 ? "supported" : ldt == 0 ? "denied" : "not applicable");
+  }
   /*
    * Os slots de dados do trampoline ficam na mesma pagina do codigo,
    * portanto a regiao precisa ser RWX (binario sem hardened runtime).
@@ -2379,9 +2664,14 @@ void arch_enter(void *entry, int argc, const char **argv) {
         at_base = g_guest_auxv[i + 1];
         break;
       }
-  size_t stack_size=8ULL*1024*1024;
+  size_t stack_size=eom_guest_stack_bytes(8ULL*1024*1024);
   size_t guard=(size_t)sysconf(_SC_PAGESIZE);
-  void *mem=mmap(NULL,stack_size+guard,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+  int stack_exec=eom_guest_stack_exec();
+  void *mem=mmap(NULL,stack_size+guard,PROT_READ|PROT_WRITE|(stack_exec?PROT_EXEC:0),MAP_PRIVATE|MAP_ANON,-1,0);
+  if(mem==MAP_FAILED&&stack_exec){
+    fprintf(stderr,"[-] executable guest stack unavailable: %s\n",strerror(errno));
+    mem=mmap(NULL,stack_size+guard,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+  }
   if(mem==MAP_FAILED)die("mmap guest stack");
   if(mprotect(mem,guard,PROT_NONE))die("protect guest stack guard");
   uint64_t aux[]={
@@ -2429,6 +2719,8 @@ void arch_enter(void *entry, int argc, const char **argv) {
 }
 
 void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
+  struct timespec began;
+  clock_gettime(CLOCK_MONOTONIC, &began);
   uint64_t svmin = img_vmin, svmax = img_vmax;
   int64_t sbias = img_bias;
   int nrange = n_exec_ranges;
@@ -2443,6 +2735,14 @@ void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
   img_vmin = svmin; img_vmax = svmax; img_bias = sbias;
   n_exec_ranges = nrange;
   memcpy(exec_ranges, saved, (size_t)nrange * sizeof(exec_ranges[0]));
+  if (getenv("ELFONMAC_DEBUG")) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long ms = (long)(now.tv_sec - began.tv_sec) * 1000 +
+              (long)(now.tv_nsec - began.tv_nsec) / 1000000;
+    fprintf(stderr, "[PATCH] base=%p vaddr=%#llx size=%#zx %ld ms\n", base,
+            (unsigned long long)vaddr_lo, size, ms);
+  }
 }
 
 /* Sem estado JIT por imagem a resetar nesta metade. */

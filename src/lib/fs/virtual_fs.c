@@ -1371,7 +1371,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     }
     const char *names;
     if (!strcmp(p, "/proc/self"))
-      names = "cmdline\nenviron\nstatus\nstat\nmaps\nexe\nfd\nio\n";
+      names = "cmdline\nenviron\nstatus\nstat\nmaps\nexe\nauxv\nfd\nio\n";
     else if (!strcmp(p, "/sys"))
       names = "devices\nkernel\nclass\ndev\nbus\nfirmware\nblock\n";
     else if (!strcmp(p, "/sys/bus"))
@@ -1589,6 +1589,22 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       k += l;
     }
     *len = k;
+    return 0;
+  }
+  if (!strcmp(p, "/proc/self/auxv")) {
+    /* The same pairs the guest stack carries, as 64-bit native-endian
+     * values terminated by an AT_NULL pair, like the Linux kernel. */
+    extern const uint64_t *g_guest_auxv;
+    size_t pairs = 0;
+    while (g_guest_auxv && g_guest_auxv[2 * pairs])
+      pairs++;
+    pairs++; /* AT_NULL */
+    *out = calloc(1, pairs * 2 * sizeof(uint64_t));
+    if (!*out)
+      return -1;
+    if (g_guest_auxv)
+      memcpy(*out, g_guest_auxv, (pairs - 1) * 2 * sizeof(uint64_t));
+    *len = pairs * 2 * sizeof(uint64_t);
     return 0;
   }
   if (!strcmp(p, "/proc/cmdline")) {

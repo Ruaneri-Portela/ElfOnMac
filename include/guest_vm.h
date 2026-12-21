@@ -12,6 +12,7 @@
 int eom_vm_init(size_t budget, size_t single);
 void *eom_vm_map_code_image(size_t len);
 int eom_vm_register_image(void *addr, size_t len);
+void eom_vm_erase_images(void);
 void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,
                  int noreplace);
 int eom_vm_unmap(void *addr,size_t len);
@@ -20,6 +21,11 @@ int eom_vm_advise(void *addr,size_t len,int advice);
 int eom_vm_sync(void *addr,size_t len,int flags);
 int eom_vm_mincore(void *addr,size_t len,unsigned char *vec);
 int eom_vm_can_read(void *addr,size_t len);
+int eom_vm_can_write(void *addr,size_t len);
+#if defined(__aarch64__) || defined(__arm64__)
+int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size, int release,
+                     void (*write_protect)(int));
+#endif
 int eom_vm_overlaps_registered_except(uintptr_t lo,uintptr_t hi,uintptr_t ex_lo,uintptr_t ex_hi);
 size_t eom_vm_bytes(void);
 int eom_vm_futex_shared(const void *addr);

@@ -54,6 +54,14 @@ are translated even when host mountpoint ancestors are absent. Binds are
 direct, read/write host access via path translation; they are not kernel
 mounts or isolation. Use a dedicated scratch directory, not sensitive host data.
 
+On the native backend, reopening `/proc/self/fd/N` with a different access
+mode can return `EOPNOTSUPP`. For shared memory that needs separate writable
+and read-only descriptors, open both modes on a temporary file before unlinking it.
+On Apple Silicon, `MADV_DONTNEED` on private anonymous JIT pages preserves
+the mapping's address and Darwin's per-thread write/execute protection.
+Those pages can also switch between writable and executable permissions
+without losing their contents.
+
 Run `python3 tests/virtual_fs_guest_smoke.py build/ElfOnMac assets/busybox.elf`
 and `python3 tests/bind_no_root_smoke.py build/ElfOnMac assets/busybox.elf`
 to test translated virtual filesystems and bind paths without a guest root.
@@ -75,7 +83,9 @@ with `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. The host MoltenVK
 library must match the launcher's architecture, including x86_64 under
 Rosetta. Use `ELFONMAC_VULKAN_LIBRARY` to select a specific dylib.
 On x86_64 under Rosetta, `--vf=format=rgb24 --gpu-dumb-mode=yes` reduces
-the number of shaders mpv compiles at startup.
+the number of shaders mpv compiles at startup. For software GLES via the
+guest's Mesa, `LP_NUM_THREADS=0 GALLIVM_PERF=nopt` makes llvmpipe
+single-threaded and avoids an intermittent worker-thread deadlock.
 
 The bundled EGL shim uses macOS desktop OpenGL. For an OpenGL ES context,
 use the guest's Mesa llvmpipe with `--x11` and omit `--gpu`. On arm64,

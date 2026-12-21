@@ -1,0 +1,490 @@
+# elftrans parity review
+
+This document records how ElfOnMac compares with PureDarwin's `elftrans`
+as a Linux ABI reference, what was improved, and what remains. It is a
+working record, not a claim of full Linux compatibility.
+
+## Baseline
+
+| Item | Value |
+|---|---|
+| Target repository | ElfOnMac, branch `main`, commit `4f34393` |
+| Working tree at session start | dirty (user WIP in `README*.md`, `include/elfonmac.h`, `include/x18_abi.h`, `src/lib/bind/graphics/opengl.c`, `src/lib/core/loader.c`, `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/arm64/x18_abi.c`, `src/lib/proc/threading.c`, `src/lib/sys/virtual_memory.c`, `src/lib/syscall/linux_dispatch.c`, `tests/guest_vm_test.c`) |
+| Host | macOS 27.3 (26C62), Apple Silicon (arm64) |
+| Compiler | Apple clang 21.0.0 (`clang-2100.5.3.3`) |
+| Guest architectures tested | Linux AArch64 natively; Linux x86-64 under Rosetta |
+| Guest rootfs | Alpine 3.25.0 (`assets/eom-alpine`, `assets/eom-alpine-x64`) |
+| Reference | PureDarwin `main` at `b22221f923484df3b9846618f70d6215970234fd` (confirmed with the GitHub API; the earlier snapshot in the brief is still the current revision) |
+| Reference license | Every inspected `elftrans` file declares `SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause`, copyright The PureDarwin Project |
+
+No elftrans code was copied. The reference was read for semantics and the
+changes below were written independently against the Linux ABI (man pages,
+UAPI headers). ElfOnMac remains MIT.
+
+## Status matrix
+
+Status values: **implemented + tested**, **implemented but unverified**,
+**partial**, **missing**, **not applicable**, **blocked**. A stub or a
+successful no-op does not count as implemented.
+
+NAT = same-ISA native engine (AArch64 on Apple Silicon, x86-64 on Intel),
+ROS = x86-64 guest under Rosetta on Apple Silicon, HVF = ARM64
+Hypervisor.framework backend. Most rows are shared code, so NAT arm64 and
+NAT amd64 agree unless stated.
+
+| Capability | elftrans reference | ElfOnMac source | NAT arm64 | NAT amd64 | ROS | HVF | Action |
+|---|---|---|---|---|---|---|---|
+| PT_INTERP: real guest ld.so from rootfs | `elftrans.c` | `src/lib/core/loader.c:3281-3566` | implemented + tested (manual) | implemented but unverified | implemented but unverified | shared loader | Audit done; no CI coverage |
+| Initial auxv (AT_PHDR/BASE/ENTRY/RANDOM/EXECFN) | `elftrans.c` | `loader.c` auxv block, `stack.c:15-53`, ARM64 top reserve in `trampoline.s` | implemented + tested | implemented but unverified | implemented + tested | implemented via `stack.c` | Tested with `tests/auxv_guest.c` |
+| Custom linker / libc fallback | `stage_glibc.py` | `src/lib/bind/libc/linker.c`, `core/elf/dynamic_loader.c` | implemented + tested | implemented + tested | implemented + tested | shared | Keep as opt-in fallback |
+| PT_LOAD offsets, BSS, bounds | `elftrans.c` | `loader.c:3162-3174`, `3453-3462`, `4621-4631` | implemented + tested | implemented + tested | implemented + tested | shared | `p_align` congruence not checked |
+| PT_GNU_RELRO | `elftrans.c` | `loader.c` (RELRO after relocation) | implemented + tested (non-interp) | implemented but unverified | implemented but unverified | shared loader | Interpreter path delegates to ld.so |
+| PT_GNU_STACK | `elftrans.c` | `loader.c` `eom_guest_stack_*`, amd64 `syscall_hook.c` | partial (size honored; PF_X blocked) | partial | partial | partial | macOS denies RWX anonymous memory |
+| `dlopen`/`dlsym`/`dlclose` | `elftrans.c` | `bind/libc/bridge.c:3493-3578`, `linker.c:704-723` | partial (dlclose never unloads) | partial | partial | shared | Test with real ld.so |
+| AMD64 `ARCH_SET_FS`/`GET_FS` | `syscalls.c:2381` | `engine/native/amd64/syscall_hook.c:971-980` | not applicable | implemented + tested (manual) | implemented + tested (manual) | not applicable | Reject TLS base 0 |
+| AMD64 `ARCH_SET_GS`/`GET_GS` | `syscalls.c` | `syscall_hook.c` arch_prctl `0x1001/0x1004`, per-thread `guest_gs_base`, `%gs:` patching in the JIT | not applicable | implemented but unverified | implemented + tested | not applicable | Real GS keeps the pthread TSD |
+| AMD64 LDT/native FS path | `syscalls.c:791-820` (`i386_set_ldt`) | `include/fs_ldt.h`, `amd64/fs_ldt.c`, logged by `amd64/syscall_hook.c` | not applicable | probe only (blocked: no Intel host) | probe denies (Rosetta aborts) | not applicable | Integration not justified |
+| AMD64 FS instruction coverage | `syscalls.c` | `syscall_hook.c:1362-1368`, `1846-1854`, `1960-1979` | not applicable | partial | partial | not applicable | 32-bit FS forms, negative displacement |
+| TLS base above 4 GiB | `build-macos.sh` | 64-bit `guest_fs_base` | not applicable | implemented | implemented | not applicable | Add regression |
+| ARM64 TPIDR_EL0 guest TLS | `syscalls.c` | `arm64/syscall_hook.c:1667-1736`, `trampoline.s` | implemented + tested | not applicable | not applicable | implemented (separate semantics) | Heuristic TP recovery remains |
+| ARM64 x18 ABI | `build-macos.sh` | `arm64/x18_abi.c`, `x18_rewrite.c` | implemented + tested | not applicable | not applicable | implemented | Custom-ABI DSOs not revalidated |
+| Signal delivery bridge | `signals.c` | `linux_dispatch.c` `eom_sig_bridge` | implemented but unverified | implemented but unverified | implemented but unverified | guest handlers not dispatched | Add native test |
+| Linux signal frame (siginfo/ucontext/fpstate) | `signals.c` | `linux_dispatch.c` frame builders | implemented + tested (fpstate) | partial | implemented + tested (fpstate) | partial | Nesting/masks remain |
+| `rt_sigprocmask` (64-bit set) | `signals.c` | `linux_dispatch.c` hook plus a per-thread 64-bit shadow for signals 32-64 | implemented + tested | implemented but unverified | implemented + tested | shared | SIGCHLD force-unblocked by default |
+| `rt_sigreturn` | `signals.c` | `linux_dispatch.c` `hook_rt_sigreturn` returns 0 | partial (bridge restores context, syscall is a no-op) | partial | partial | partial | Restore when guest runs it |
+| SA_SIGINFO / ONSTACK / NODEFER / RESETHAND / RESTART | `signals.c` | `linux_dispatch.c:2503-2518`, handler call | partial | partial | partial | partial | NODEFER nesting, RESTART/EINTR |
+| Real-time signals 32-64 | `signals.c` | RT queue in `linux_dispatch.c` (`rt_enqueue/rt_take/rt_pending_mask`), consumed by signalfd and sigtimedwait | implemented + tested (queue/consumers) | implemented but unverified | implemented + tested (queue/consumers) | shared | Async handler delivery missing |
+| FP/SIMD in signal frames | `signals.c` | arm64 q-reg save + FPCR/FPSR; x86 `uc_mcontext.fpregs` (fxsave image) filled and applied | implemented + tested | implemented + tested | implemented + tested | partial (HVF) | ARM64 fpsimd_context missing |
+| Futex WAIT/WAKE/BITSET/REQUEUE | `syscalls.c` | `src/lib/proc/threading.c:227-546` | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Add guest-level test |
+| Futex WAKE_OP | `syscalls.c` | `src/lib/proc/threading.c` (WAKE_OP branch) | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Guest-level wiring unverified |
+| PI futexes / owner death | `syscalls.c` | `elf_futex_pi`, `elf_futex_wait_requeue_pi`, `elf_futex_requeue_pi` (`threading.c`), routed by `hook_futex` | implemented + tested | implemented but unverified | implemented + tested | shared | No real priority boost; no deadlock chain |
+| Private vs shared futex | `syscalls.c` | `shared_futex.c:17-60`, `linux_dispatch.c:2105-2116` | partial | partial | partial | shared | Shared requeue/masks |
+| Robust futex list | `syscalls.c` | `hook_set/get_robust_list`, `elf_robust_list_exit` (`threading.c`), called from `os_exit`/`exit_group` | implemented + tested | implemented but unverified | implemented + tested | ignored (separate address space) | Deadlock-chain detection still missing |
+| clone / clone3 | `syscalls.c` | `linux_dispatch.c:5358-5524`, `12945-12960` | implemented but unverified | implemented but unverified | implemented but unverified | checkpoint fork | `set_tid` ignored |
+| CLONE_CHILD_CLEARTID | `syscalls.c` | `host_dispatch.c:478-497` | partial | partial | partial | shared | Cover thread kill/cancel |
+| eventfd | `events.c` | `linux_dispatch.c` eventfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | fork sharing still per process |
+| epoll | `events.c` | `linux_dispatch.c` epoll hooks | implemented + tested | implemented but unverified | implemented + tested | shared | EPOLLEXCLUSIVE ignored |
+| timerfd | `events.c` | `linux_dispatch.c` timerfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | TFD_TIMER_CANCEL_ON_SET ignored |
+| signalfd | `events.c` | `linux_dispatch.c` signalfd hooks | implemented + tested (1-31) | implemented but unverified | implemented + tested (1-31) | shared | Real-time signals 32-64 still missing |
+| procfs `/proc/self` and `/proc/<pid>` | `procfs.c` | `src/lib/fs/virtual_fs.c:1373-2282` | partial | partial | partial | shared | `/proc/self/auxv` added; fdinfo and task lists remain |
+| `/proc/<pid>/maps` | `procfs.c` | `virtual_fs.c:495-549` | implemented but unverified | implemented but unverified | implemented but unverified | shared | Peer pid is empty |
+| `/proc/self/auxv` | `procfs.c` | `virtual_fs.c` (auxv handler) | implemented + tested | implemented but unverified | implemented + tested | shared | Guest fixture `tests/procfs_guest.c` |
+| process_vm_readv/writev | `procpeer.c` | `linux_dispatch.c` `process_vm_copy` | partial (self and thread peers, validated) | partial | partial | shared | Cross-process needs the authorized peer protocol |
+| AF_UNIX pathname | `net.c` | `linux_dispatch.c` socket hooks | implemented but unverified | implemented but unverified | implemented but unverified | shared | Now covered by the guest fixture |
+| AF_UNIX abstract namespace | `net.c:28-53` | `src/lib/net/abstract_unix.c`, `linux_dispatch.c` | implemented + tested | implemented but unverified | implemented + tested | shared | Session-scoped mapping (this change) |
+| SCM_RIGHTS | `net.c` | `linux_dispatch.c` cmsg translation | implemented + tested | implemented but unverified | implemented + tested | shared | Covered by the guest fixture |
+| netlink / network policy | `net.c` | `src/lib/net/netlink.c`, `interface_policy.c` | implemented + tested | implemented + tested | implemented + tested | shared | Preserve policy |
+| Persistent AOT metadata/cache | `elfaot.c`, `elfaot_format.h`, `macho.c` | `include/aot_cache.h`, `amd64/aot_cache.c`, serialization in `amd64/syscall_hook.c`, `x18_rewrite.c:378-440` (arm64 patch-list cache) | partial (x86 engine only) | partial (x86 engine only) | implemented + tested (opt-in) | missing | Opt-in via `EOM_AOT_CACHE=1` |
+| Capstone-confirmed patch planning | `elfaot.c` | `amd64/emitter.c`, `arm64` rewriter | implemented | implemented | implemented | n/a | Already stronger than byte patterns |
+| HVF backend | `build-macos.sh` | `src/lib/engine/hvf/arm64/*` | n/a | n/a | n/a | experimental | Guest signals not dispatched |
+
+## What changed in this review
+
+### FUTEX_WAKE_OP (P0.4)
+
+`src/lib/proc/threading.c` now implements `FUTEX_WAKE_OP` instead of
+returning `ENOSYS`: the encoded operation (SET/ADD/OR/ANDN/XOR, with the
+optional shift form of the argument) is applied to `uaddr2`, the waiters
+on `uaddr` are woken, and the waiters on `uaddr2` are woken only when the
+old value satisfies the encoded comparison (signed, as in the kernel).
+`include/threading.h` gained `FUTEX_WAKE_OP` and `FUTEX_PRIVATE_FLAG`.
+`tests/threading_test.c` covers the operation result, the conditional
+second wake (both branches), the invalid shift (`EINVAL`) and an unknown
+operation (`ENOSYS`).
+
+### Guest addresses for `AT_RANDOM` and `AT_EXECFN` on ARM64 (P0.1)
+
+The ARM64 entry path copied auxv pairs verbatim, so `AT_RANDOM` pointed at
+a host static array and `AT_EXECFN` at a host string; a guest that reads
+them faults. `_run_linux_entry` (`src/lib/engine/native/arm64/trampoline.s`)
+now reserves 512 bytes at the top of the initial stack and
+`src/lib/core/loader.c` writes the 16 random bytes and the execfn string
+there, repointing the auxv entries. The AMD64 path already did this in
+`eom_stack_build_at()` (`src/lib/core/stack.c:41-49`).
+`tests/auxv_guest.c` dereferences both pointers and checks `AT_PAGESZ`.
+
+### LDT/native-FS capability probe (P0.2)
+
+`eom_ldt_probe()` (`include/fs_ldt.h`, `src/lib/engine/native/amd64/fs_ldt.c`)
+installs a 32-bit data descriptor with base `0x12345000` through
+`i386_set_ldt(LDT_AUTO_ALLOC)`, reads it back with `i386_get_ldt`, and
+releases it. It is cached, returns `-1` on ARM64 (not applicable) and is
+logged at startup with `ELFONMAC_VERBOSE=1`.
+
+The probe found that **Rosetta aborts the process** on `i386_set_ldt`
+(`rosetta error: i386_set_ldt(kLdtAutoAlloc) not supported`) instead of
+returning an error, so it first checks `sysctl.proc_translated` and reports
+"denied" without making the call. An LDT/native-FS path could therefore only
+be considered on a native Intel host, which is unavailable here, and is not
+integrated. `ARCH_SET_GS/GET_GS` have per-thread bookkeeping and the AMD64
+JIT rewrites `%gs:` accesses to the virtual base (the real GS keeps the
+pthread TSD); `tests/gs_tls_guest.c` verifies the value survives a signal
+handler on ARM64 and x86-64.
+
+`tests/ldt_probe_test.c` (CTest) asserts the range and stability of the
+result.
+
+### Persistent AOT metadata cache component (P1.2)
+
+`include/aot_cache.h` and `src/lib/engine/native/amd64/aot_cache.c` add the
+persistent cache primitives:
+
+- Content key: SHA-256 of the whole ELF file (`eom_sha256_fd`, FIPS
+  180-4, verified against the `"abc"` test vector), plus the ISA and
+  `EOM_AOT_SCHEMA` (1).
+- File format: magic, schema, ISA, entry count, digest, 64-bit entries and
+  an FNV-1a trailer checksum. Location is
+  `$EOM_AOT_CACHE_DIR` or `~/Library/Caches/ElfOnMac/aot`.
+- Atomic publish: `mkstemp` in the target directory, write + `fsync`,
+  `rename`.
+- Validation: `eom_aot_validate()` keeps only entries whose runtime
+  address still starts with the expected opcode inside the loaded
+  executable range, so a stale entry can never patch different bytes.
+- `EOM_AOT_CACHE=0` disables it.
+
+`tests/aot_cache_test.c` (CTest) covers the digest vector, the
+store/load roundtrip, wrong digest and ISA, corrupt magic/schema/payload,
+truncation, opcode validation and the disable switch.
+
+The JIT consumes it: `arch_patch_segment()` (`amd64/syscall_hook.c`)
+serializes the complete discovery output - syscall sites, `syscall_prefixes`,
+branch targets, `%fs`/`%gs` immediate patches (with their access
+descriptors) and immediate patches - keyed by the SHA-256 of the segment
+bytes, the ISA and a metadata schema, plus a config word so
+`ELFONMAC_NO_IMM`/direct/trap modes never share an entry. On load every
+entry is bounds-checked and each syscall site must still hold `0f 05`;
+any mismatch falls back to normal discovery. The cache is opt-in
+(`EOM_AOT_CACHE=1`) until the regression/benchmark gates in the brief are
+satisfied, and `EOM_AOT_CACHE_DIR` overrides the directory.
+
+Evidence on a busybox x86-64 guest, second run with a warm cache:
+
+```
+[AOT] hit seg=0x454b000 sites=508 fs=91 imms=0 branches=45518
+[AOT] hit seg=0x401000 sites=0 fs=0 imms=0 branches=83
+```
+
+and the same guest output with the cache off, cold and warm:
+
+```
+$ python3 tests/guest_fixture.py --targets x64 --fixture tests/aot_guest.c --env EOM_AOT_CACHE=0
+aot guest: ok size=9
+$ ... --env EOM_AOT_CACHE=1 --env EOM_AOT_CACHE_DIR=<dir>       # cold
+aot guest: ok size=9
+$ ... --env EOM_AOT_CACHE=1 --env EOM_AOT_CACHE_DIR=<dir>       # warm
+aot guest: ok size=9
+```
+
+On ARM64 the cache is not part of that engine; both settings print
+`aot guest: ok size=9`.
+
+### 64-bit sigset semantics in rt_sigprocmask (P0.3)
+
+The hook mapped only signals 1-31 onto the Darwin mask and dropped 32-64, so
+a `SIG_BLOCK` of a real-time signal was invisible to the next query. A
+per-thread `uint64_t` shadow now keeps the real-time part: BLOCK/UNBLOCK/
+SETMASK update it, the returned `old` set and query results include it,
+and SIGKILL/SIGSTOP/SIGTRAP are removed as the kernel does. The host mask
+remains authoritative for 1-31.
+
+`tests/sigset64_guest.c` covers blocking and querying RT signals, mixing
+them with SIGUSR1, SETMASK replacement, and the `old` set of a changing
+call on both architectures.
+
+### Real-time signals 32-64 (P0.3)
+
+Darwin has no real-time signals, so they are queued in the process:
+`kill`, `tgkill`, `tkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` append
+`{sig, code, pid, uid, sigval}` entries (lowest number first, FIFO within a
+number, 128 entries). `signalfd` and `rt_sigtimedwait`/`sigwaitinfo`
+consume them and report the Linux `siginfo_t` fields (`si_signo`,
+`si_code`, `si_pid`, `si_uid`, `si_value` at offset 24) and the
+`signalfd_siginfo` metadata (`ssi_int`/`ssi_ptr`); `rt_sigpending`
+includes the queued bits. RT signals targeted at another process are
+refused with EPERM, and asynchronous delivery to a guest handler is not
+implemented (there is no reserved host signal for it) - documented, not
+silently dropped.
+
+`tests/rt_signal_guest.c` covers sigqueue and kill queueing, pending
+reporting, ordering (40 before two 41s, FIFO within 41), the sigval and
+sender pid in `sigtimedwait`, `EAGAIN` on an empty queue, signalfd
+readiness and metadata, and the cross-process refusal.
+
+### signalfd delivery fixture (P1.1)
+
+`tests/signalfd_guest.c` blocks a signal, checks the descriptor is not ready
+before it is sent, raises it, polls and reads the `signalfd_siginfo`
+(signo and pid), verifies it is no longer pending, checks that a blocked
+signal outside the mask does not wake the descriptor, and updates the mask
+through `signalfd(fd, ...)`. Both architectures pass. Real-time signals
+(32-64) are still not queueable, so the fixture only covers 1-31.
+
+### Hook-stack reentrancy for bridged handlers (AMD64)
+
+A guest signal handler can run while `hook_syscall_dispatch` owns a frame on
+the thread's 1 MiB hook stack. Any nested trampoline (a syscall or a TLS
+access in the handler) reused the same top and overwrote that frame; the
+macOS crash report showed the epilogue canary check of
+`hook_syscall_dispatch` failing at `rbp-0x10`. `elfonmac_enter_hook_scope()`
+now gives the handler a separate 1 MiB hook stack for the duration of the
+call (`linux_dispatch.c` around the handler invocation). The bridge blocks
+every other signal while the handler runs, so one alternate region per
+thread is enough.
+
+### process_vm_readv/writev validation and thread peers (P1.3)
+
+`process_vm_copy()` now accepts a pid that is the calling process or any
+thread of it (the address space is shared), rejects negative pids,
+`flags != 0` (`EINVAL`), iovec counts over 1024 and unreadable iovec
+arrays (`EFAULT`). Each segment is checked against the real address space
+through `mach_vm_region` before the copy (the VM registry does not know
+the initial stack), so a bad local or remote pointer returns `EFAULT`
+instead of faulting, and a partly copied request returns the byte count.
+An unrelated pid is still refused with `EPERM`: reading another guest
+process would need the authorized peer channel described in the brief,
+which is not implemented.
+
+`tests/process_vm_guest.c` covers self read/write, multiple iovecs,
+`EINVAL` flags, both `EFAULT` sides, a peer thread tid, empty and oversized
+iovec counts and the unrelated-pid refusal.
+
+### PI futexes: LOCK_PI / UNLOCK_PI / TRYLOCK_PI (P0.4)
+
+`elf_futex_pi()` in `src/lib/proc/threading.c` implements the Linux word
+layout (owner TID, `FUTEX_WAITERS`, `FUTEX_OWNER_DIED`) on top of the
+existing waiter queue: uncontended acquire, `EDEADLK` for a direct
+self-lock, `EWOULDBLOCK` for `TRYLOCK_PI`, absolute `CLOCK_REALTIME`
+timeouts, owner-only `UNLOCK_PI` with handoff to one waiter, and takeover
+of an owner-died word returning `EOWNERDEAD` (also reached through the
+robust-list walk). `hook_futex` routes the three operations there.
+
+`FUTEX_WAIT_REQUEUE_PI` waits on the condvar address and then takes the PI
+lock once `FUTEX_CMP_REQUEUE_PI` has moved it there; `CMP_REQUEUE_PI`
+checks the expected condvar value, requires the caller to own the PI lock,
+wakes the requested waiters and requeues the rest onto the PI lock.
+
+Limitations: no real priority inheritance is applied (Darwin does not
+expose it through this ABI), deadlock detection only covers a direct
+self-lock, and only waiters in the same process are woken.
+
+Tests: `tests/threading_test.c` covers handoff, trylock, `EDEADLK` and
+timeout; `tests/pi_futex_guest.c` covers the unlock handoff and the
+owner-death takeover; `tests/pi_requeue_guest.c` covers the
+condvar-style wait/requeue path on both architectures.
+
+### Robust futex list (P0.4)
+
+`set_robust_list` now records the per-thread list (`futex_offset`,
+`list_op_pending`, bounded walk) and `get_robust_list` returns it for the
+calling thread. On thread exit (`os_exit`) and `exit_group`, each owned
+futex word is atomically marked `FUTEX_OWNER_DIED` (keeping
+`FUTEX_WAITERS`) and one waiter is woken. HVF guests have a separate
+address space, so the pointer is accepted but not walked there, and other
+threads terminated by `exit_group` are not walked.
+
+`tests/robust_futex_guest.c` uses the raw ABI (set_robust_list + futex)
+rather than a libc robust mutex: a thread owns a futex, registers the
+list and exits without unlocking while another thread waits; the waiter
+must observe `FUTEX_OWNER_DIED`. The guest musl did not call
+`set_robust_list` for a `PTHREAD_MUTEX_ROBUST` mutex in this scenario, so
+the libc-level EOWNERDEAD path is not what the fixture validates.
+
+### Event descriptor fixtures (P1.1)
+
+`tests/events_guest.c` exercises eventfd (counter, `EFD_SEMAPHORE`,
+overflow `EAGAIN`, poll readiness, short-read `EINVAL`), epoll (LT vs ET,
+`EPOLLONESHOT` plus rearm, `EPOLLOUT`, timeout, user data, and
+`ADD/MOD/DEL` errors) and timerfd (one-shot, periodic accumulation,
+disarm, `TFD_TIMER_ABSTIME` and timerfd inside epoll). It found three
+implementation bugs, now fixed in `src/lib/syscall/linux_dispatch.c`:
+
+- `epoll_ctl(EPOLL_CTL_DEL)` always succeeded; it now returns `ENOENT`
+  when neither the registration list nor a kqueue filter delete matched.
+- a duplicate `EPOLL_CTL_ADD` silently updated the kqueue filter; a bounded
+  `(epfd, fd)` registration list now reports `EEXIST`, and `MOD` reports
+  `ENOENT` for an unregistered fd. The list follows `close`/`dup`; it is a
+  hint because kqueue cannot answer these queries itself.
+- a one-shot timerfd reported kqueue's timer data (2) instead of Linux's
+  single expiration; the expiration count now comes from the periodic
+  bookkeeping only.
+
+### ARM64 fpsimd_context in the signal frame (P0.3)
+
+`eom_fill_linux_ucontext()` on ARM64 now writes an `fpsimd_context`
+record (`FPSIMD_MAGIC`, size 528, `fpsr`, `fpcr`, `vregs[32]`) plus a
+terminator into the ucontext reserved area, taking the NEON state from the
+Darwin ucontext (the live q registers may already be clobbered by bridge
+C code). After the handler, the record is copied back into both the
+Darwin ucontext - so the host sigreturn restores a handler's edits - and
+the bridge's saved register block for the direct-resume path.
+
+`tests/fp_signal_guest.c` gained the matching ARM64 phase (SIGALRM while
+the guest spins in one asm block with a known `q0`): the handler verifies
+`vregs[0]`, rewrites it, and the interrupted code must observe the new
+value. It passes alongside the x86 `fpregs` phase.
+
+### x86 FP state in the Linux signal frame (P0.3)
+
+`eom_fill_linux_ucontext()` on x86-64 now writes the Darwin float state
+into a 512-byte fxsave-layout image inside the Linux ucontext and points
+`uc_mcontext.fpregs` at it (x87 control/status/tag, MXCSR and mask,
+st0-7, xmm0-15). `eom_apply_linux_ucontext()` copies the image back into
+the host float state, so a handler's edits are restored by the host
+sigreturn, matching Linux. `tests/fp_signal_guest.c` gained an
+asynchronous (SIGALRM while the guest spins) phase: the handler checks
+`fpregs` is non-NULL, reads the interrupted `xmm0` and rewrites it; the
+interrupted code must observe the rewritten value. Both architectures
+pass (the ARM64 part still checks q0 and FPCR/FPSR; an ARM64
+`fpsimd_context` in the reserved area is not implemented).
+
+### FP/SIMD preservation across a guest signal handler (P0.3)
+
+The audit expected the x86-64 bridge to lose XMM/x87 state because it does not
+save them itself. A fixture that loads `xmm0` and `st0`, raises SIGUSR1 with a
+raw `kill` syscall, and has the handler zero `xmm0`-`xmm15` and push onto the
+x87 stack shows the interrupted values come back intact on x86-64: the host
+kernel's `sigreturn` restores the full FP frame, and the bridge resumes through
+it. On ARM64 the bridge saves/restores `q0`-`q31` because it can resume the
+guest directly, and `fpcr`/`fpsr` are restored from the Linux ucontext; the
+fixture also checks those. No redundant `fxrstor` was added.
+
+`tests/fp_signal_guest.c` is the regression fixture (it also asserts the
+handler actually ran, so a missing delivery cannot pass silently).
+
+### `PT_GNU_RELRO`, `PT_GNU_STACK` and `AT_PHDR` for static guests (P0.1/P0.2)
+
+- `src/lib/core/loader.c` now reads `PT_GNU_STACK` and `PT_GNU_RELRO`.
+  `PT_GNU_RELRO` is made read-only after relocation on the paths where
+  ElfOnMac performed every relocation (`!has_interp`); a real guest
+  interpreter applies its own RELRO after lazy binding.
+- `PT_GNU_STACK`'s requested size is honored up to 64 MiB
+  (`eom_guest_stack_bytes()`) and an executable stack is attempted
+  (`eom_guest_stack_exec()`) on both the ARM64 and AMD64 stack mappings.
+  macOS 27 denies RWX anonymous mappings (`mmap(... PROT_EXEC)` fails with
+  EACCES; `MAP_JIT` would share the thread's W^X toggle with the JIT and
+  break stack writes), so an executable stack is reported as blocked and
+  the stack stays `rw-`.
+- `AT_PHDR`, `AT_PHENT`, `AT_PHNUM` and `AT_ENTRY` are now published for
+  static executables too, as Linux does (`AT_BASE` stays 0 without an
+  interpreter). This is what lets a guest inspect its own program headers.
+- `tests/stack_relro_guest.c` reads its own phdrs and checks the stack
+  mapping permission against `PF_X` and that the RELRO range is not
+  writable. With `ELFONMAC_LIBC_STUB=1` (no interpreter) the loader's own
+  RELRO path is exercised: `[+] RELRO read-only 0x...` and PASS.
+
+### `/proc/self/auxv` (P1.3)
+
+`src/lib/fs/virtual_fs.c` exposes the auxv pairs the guest stack carries
+as 64-bit native-endian values terminated by `AT_NULL`, matching the Linux
+kernel format. `tests/procfs_guest.c` cross-checks `AT_PAGESZ`,
+`AT_PHENT`, `AT_PHNUM` and `AT_ENTRY` against `getauxval()` and also
+checks `/proc/self/maps` and `/proc/self/status`.
+
+
+### Abstract AF_UNIX sockets (P1.4)
+
+Linux abstract names (`sun_path[0] == 0`) failed on Darwin with ENOENT
+because there is no filesystem object behind them. They are now mapped to
+socket files in a per-session directory under `/tmp`, keyed by a hash of
+the session temp root, with reverse translation for
+`getsockname`/`getpeername`/`accept`/`recvfrom`/`recvmsg`:
+
+- `include/abstract_unix.h`, `src/lib/net/abstract_unix.c` - name mapping
+  (hex when it fits in `sun_path`, otherwise a hash plus a sidecar file
+  holding the raw name, so binary names with embedded NULs round-trip),
+  ownership tracking so `close()` removes the file while `dup()` aliases
+  keep it alive.
+- `src/lib/syscall/linux_dispatch.c` - `map_unix_sockaddr_ex()` for
+  bind/connect/sendto/sendmsg, reverse mapping in
+  `mac_to_lin_sockaddr()`, exact length preservation for abstract names,
+  `ENOENT` -> `ECONNREFUSED` on connect, guest-path reversal for pathname
+  sockets, and owner bookkeeping in close/dup/dup2/dup3/fcntl.
+- Tests: `tests/abstract_unix_test.c` (host unit test, CTest) and
+  `tests/abstract_unix_guest.c` (guest fixture: stream, EADDRINUSE,
+  rebind after close, SCM_RIGHTS, datagram sender address, 80-byte binary
+  name, cross-process connect from a forked child, pathname sockets).
+
+Evidence (2026-12-21):
+
+```
+$ ctest --test-dir build -R abstract_unix --output-on-failure
+abstract_unix_regression  Passed
+
+$ ./build/ElfOnMac --root assets/eom-alpine --bind <scratch>:/mnt /mnt/abs
+PASS: 0 failure(s)            # ARM64
+
+$ arch -x86_64 ./build-x64/ElfOnMac --root assets/eom-alpine-x64 --bind <scratch>:/mnt /mnt/abs
+PASS: 0 failure(s)            # x86-64 under Rosetta
+
+$ python3 tests/guest_fixture.py --fixture tests/procfs_guest.c
+PASS: 0 failure(s)            # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/auxv_guest.c
+PASS: 0 failure(s)            # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/fp_signal_guest.c
+PASS: 0 failure(s)            # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/events_guest.c
+PASS: 0 failure(s)            # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/robust_futex_guest.c
+PASS: waiter saw FUTEX_OWNER_DIED after the owner exited   # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/pi_futex_guest.c
+PASS: phase death=0 waiter result '1'
+PASS: phase death=1 waiter result 'D'                      # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/pi_requeue_guest.c
+requeue returned 1, waiter P
+PASS                                                      # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/process_vm_guest.c
+PASS: 0 failure(s)                                         # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/gs_tls_guest.c
+PASS: 0 failure(s)                                         # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/signalfd_guest.c
+PASS: 0 failure(s)                                         # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/rt_signal_guest.c
+PASS: 0 failure(s)                                         # ARM64 and x86-64
+
+$ python3 tests/guest_fixture.py --fixture tests/sigset64_guest.c
+PASS: 0 failure(s)                                         # ARM64 and x86-64
+```
+
+Limitations: abstract names longer than the hash form can express are
+keyed by a 64-bit FNV-1a hash (a collision would alias two names; the
+sidecar disambiguates only the recorded name); ownership is per process,
+so after `fork` the child does not unlink the parent's socket file; a
+stale file left by a crash is removed by the next successful bind probe
+only when a connect reports ECONNREFUSED. Eventfd descriptor passing over
+these sockets is covered by the SCM_RIGHTS fixture (a pipe descriptor);
+eventfd sharing across processes is still limited by the per-process
+eventfd tables.
+
+## Remaining limitations and next steps
+
+Ordered by expected value, from the audits above:
+
+1. An executable stack (`PT_GNU_STACK` with `PF_X`) is blocked by macOS's
+   RWX policy; the loader falls back to a non-executable stack.
+2. `PT_GNU_RELRO` is not applied when a guest interpreter is present
+   (ld.so owns it) and has no dedicated test for ET_EXEC guests.
+3. The x86 and ARM64 signal frames now carry FP/SIMD state and apply
+   handler edits; guest `rt_sigreturn` is still a no-op, and
+   SA_NODEFER nesting and SA_RESTART/EINTR semantics are partial.
+4. Futex PI modes and robust-list owner death are missing (WAKE_OP is now implemented).
+5. Real-time signal delivery is not implemented.
+6. The persistent AOT cache component exists and is unit tested, but is
+   not yet consumed by the JIT; the existing JIT discovery is
+   Capstone-confirmed and should be kept.
+   Real-time signals are queued and consumable, but not delivered to guest
+   handlers asynchronously.
+7. The LDT probe is in place but integration is blocked on a native Intel host; `%gs` is virtualized only for the instruction forms the JIT recognizes, and there is no real priority inheritance for PI futexes.
+
+AMD64 native (Intel Mac) validation was not possible on this host; the
+AMD64 column above reflects shared code plus Rosetta runs and is marked
+blocked where execution evidence would be required.

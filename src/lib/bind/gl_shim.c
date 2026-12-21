@@ -242,6 +242,9 @@ typedef int (*x_match_visual_t)(void *, int, int, int, XVisualInfo *);
 static x_match_visual_t x_match_visual;
 static void *x11_handle;
 static XVisualInfo fallback_vi;
+/* Visual selected through this shim; the host uses it when the window has
+ * not reached the server yet. */
+static unsigned long eom_last_visualid;
 static x_match_visual_t load_x_match_visual(void) {
   if (!x_match_visual) {
     if (!x11_handle)
@@ -253,6 +256,20 @@ static x_match_visual_t load_x_match_visual(void) {
 }
 typedef void *(*x_open_display_t)(const char *);
 static x_open_display_t x_open_display;
+/* Flushes the guest Xlib queue before the host GLX context is made current:
+ * the window creation may still be buffered in the guest connection, and the
+ * host GLX connection (a separate X connection) would see BadDrawable. */
+typedef int (*x_sync_t)(void *, int);
+static x_sync_t x_sync_fn;
+static x_sync_t load_x_sync(void) {
+  if (!x_sync_fn) {
+    if (!x11_handle)
+      x11_handle = dlopen("libX11.so.6", 1);
+    if (x11_handle)
+      x_sync_fn = (x_sync_t)dlsym(x11_handle, "XSync");
+  }
+  return x_sync_fn;
+}
 static x_open_display_t load_x_open_display(void) {
   if (!x_open_display) {
     if (!x11_handle)
@@ -293,6 +310,7 @@ XVisualInfo *glXChooseVisual(void *d,int s,int *a){
     /* Real libX11 callers XFree() the visual, so it must come from malloc. */
     XVisualInfo *vi = (XVisualInfo *)malloc(sizeof(*vi));
     if (vi) *vi = matched;
+    eom_last_visualid = matched.visualid;
     return vi;
   }
   /* ElfOnMac x11 shim: XFree is a no-op and window visuals are ignored. */
@@ -300,6 +318,7 @@ XVisualInfo *glXChooseVisual(void *d,int s,int *a){
   fallback_vi.screen = s;
   fallback_vi.depth = 24;
   fallback_vi.c_class = 4;
+  eom_last_visualid = 0x22;
   return &fallback_vi;
 }
 /* Core-profile contexts are tagged so glXMakeCurrent can pick the right
@@ -343,8 +362,13 @@ int glXMakeCurrent(void *d,Window w,GLXContext c){
     return !w && gl_call(GLX_BIND, 0, 0, 0, 0, 0, 0);
   if (!d || !w)
     return 0;
+  /* The guest's Xlib connection owns the window; flush it so the host GLX
+   * connection (opened by ElfOnMac) finds the drawable on the server. */
+  int sr = -1;
+  if (x_sync_fn || load_x_sync())
+    sr = x_sync_fn(d, 0);
   u32 op = c == EOM_CORE_CONTEXT ? EGL_MAKECURRENT : MAKECURRENT;
-  int r1 = (int)gl_call(op, (u64)w, 0, 0, 0, 0, 0);
+  int r1 = (int)gl_call(op, (u64)w, eom_last_visualid, (u64)(int64_t)sr, 0, 0, 0);
   int r2 = r1 ? (int)gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0) : 0;
   glx_trace("glXMakeCurrent-r", r1, r2);
   return r1 && r2;
@@ -362,7 +386,7 @@ int glXMakeContextCurrent(void *display, Window draw, Window read, GLXContext co
   return draw == read && glXMakeCurrent(display, draw, context);
 }
 void *glXGetCurrentDisplay(void){return (void *)gl_call(GLX_CURRENT, 0, 0, 0, 0, 0, 0);}
-int glXSwapBuffers(void *d,Window w){(void)d;(void)w;return (int)gl_call(SWAPBUFFERS,0,0,0,0,0,0);}
+int glXSwapBuffers(void *d,Window w){return (int)gl_call(SWAPBUFFERS,(u64)d,(u64)w,0,0,0,0);}
 /* GLX sync entry points: ANGLE's GLX display resolves them with dlsym and
  * fails eglInitialize when they are missing. X calls in this shim are
  * synchronous, so glXWaitX has nothing to wait for; glXWaitGL maps to FINISH. */
@@ -884,6 +908,8 @@ EGLBoolean eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLCon
   (void)d; (void)read; (void)draw;
   if (!ctx)
     return 1;
+  if (g_egl_xdisplay && (x_sync_fn || load_x_sync()))
+    x_sync_fn(g_egl_xdisplay, 0);
   return (EGLBoolean)gl_call(EGL_MAKECURRENT, (u64)g_egl_window, 0, 0, 0, 0, 0);
 }
 EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface s) {

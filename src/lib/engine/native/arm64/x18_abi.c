@@ -75,6 +75,16 @@ static void x18_set(int enable) {
   if (getenv("EOM_X18_TRACE"))
     fprintf(stderr, "[X18DBG] pid=%d want=%d now=%d tp=%#lx depth=%u\n", (int)getpid(), enable,
             (int)os_custom_x18_abi_enabled(), (unsigned long)eom_read_tpidr(), x18_depth);
+  /* EOM_X18_DIRECT_TP: the mode is the high bit of TPIDR_EL0; flip it without
+   * entering the kernel, which removes the racy brk of the public API. */
+  if (getenv("EOM_X18_DIRECT_TP")) {
+    uintptr_t tp = eom_read_tpidr();
+    uintptr_t mode = (uintptr_t)1 << 48;
+    uintptr_t want = enable ? tp | mode : tp & ~mode;
+    if (want != tp)
+      __asm__ volatile("msr tpidr_el0, %0" ::"r"(want) : "memory");
+    return;
+  }
   if (os_custom_x18_abi_enabled() != (enable != 0))
     os_set_custom_x18_abi_enabled(enable != 0);
 #else
@@ -306,6 +316,28 @@ void eom_x18_fork_child(void) {
     os_set_custom_x18_abi_enabled(false);
 }
 
+/* os_set_custom_x18_abi_enabled() aborts with brk when the thread is already
+ * in the requested state. A signal delivered between x18_set's check and the
+ * call can flip the state, so treat that trap as success: the state the
+ * caller wanted already holds and execution resumes after the call. */
+int eom_x18_brk_recover(uint64_t pc, uint64_t lr) {
+#ifdef EOM_X18_ABI_API
+  uint32_t ins = 0;
+  if (!pc || !custom_api())
+    return 0;
+  memcpy(&ins, (const void *)(uintptr_t)pc, sizeof(ins));
+  if (ins != 0xd4200020u) /* brk #1 */
+    return 0;
+  uintptr_t base = (uintptr_t)&x18_set;
+  uintptr_t off = (uintptr_t)lr - base;
+  return off < 0x140 ? 1 : 0;
+#else
+  (void)pc;
+  (void)lr;
+  return 0;
+#endif
+}
+
 #else
 
 int eom_x18_configure(const char *choice) {
@@ -329,5 +361,6 @@ void eom_x18_guest_leave(void) {}
 struct eom_x18_signal_state eom_x18_signal_enter(void) { return (struct eom_x18_signal_state){0}; }
 void eom_x18_signal_leave(struct eom_x18_signal_state state) { (void)state; }
 void eom_x18_fork_child(void) {}
+int eom_x18_brk_recover(uint64_t pc, uint64_t lr) { (void)pc; (void)lr; return 0; }
 
 #endif

@@ -3,9 +3,58 @@
 #include "guest_vm.h"
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#if defined(__aarch64__) || defined(__arm64__)
+#include <libkern/OSCacheControl.h>
+
+static void test_jit_discard(size_t page) {
+  int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+  unsigned char *jit = eom_vm_map(NULL, 2 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON,
+                                  -1, 0, 0);
+  assert(jit != MAP_FAILED);
+  assert(!eom_vm_protect(jit, 2 * page, prot));
+  pthread_jit_write_protect_np(0);
+  jit[0] = 42;
+  jit[page - 1] = 43;
+  jit[page] = 44;
+  pthread_jit_write_protect_np(1);
+
+  pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    assert(!eom_vm_advise(jit, page, 4));
+    assert(jit[0] == 0 && jit[page - 1] == 0 && jit[page] == 44);
+    pthread_jit_write_protect_np(0);
+    jit[0] = 45;
+    pthread_jit_write_protect_np(1);
+    assert(jit[0] == 45);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(jit[0] == 42 && jit[page - 1] == 43);
+
+  /* A Linux JIT can switch a slice of its code range to RW and then RX. */
+  assert(!eom_vm_protect(jit, page, PROT_READ | PROT_WRITE));
+  assert(jit[0] == 42 && jit[page - 1] == 43);
+  uint32_t *code = (uint32_t *)jit;
+  code[0] = 0x52800540; /* mov w0, #42 */
+  code[1] = 0xd65f03c0; /* ret */
+  sys_icache_invalidate(code, 2 * sizeof(*code));
+  assert(!eom_vm_protect(jit, page, PROT_READ | PROT_EXEC));
+  int (*entry)(void) = (int (*)(void))jit;
+  assert(entry() == 42 && jit[page - 1] == 43 && jit[page] == 44);
+  assert(!eom_vm_unmap(jit, 2 * page));
+}
+#endif
+
 int main(void){
   size_t p=(size_t)sysconf(_SC_PAGESIZE);
   assert(!eom_vm_init(8*p,4*p));
@@ -31,6 +80,10 @@ int main(void){
   assert(b!=MAP_FAILED&&c!=MAP_FAILED);
   assert(eom_vm_map(NULL,p,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==ENOMEM);
   assert(!eom_vm_unmap(b,4*p)&&!eom_vm_unmap(c,4*p));
+#if defined(__aarch64__) || defined(__arm64__)
+  if (pthread_jit_write_protect_supported_np())
+    test_jit_discard(p);
+#endif
   assert(!eom_vm_register_image(host,p));
   assert(eom_vm_unmap(host,p)==-1&&errno==EPERM);
   assert(eom_vm_map(host,p,PROT_NONE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==EPERM);

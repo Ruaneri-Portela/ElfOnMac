@@ -332,6 +332,25 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
     }
     uintptr_t offset = 0, lr_offset = 0;
     const char *module = pc ? eom_module_name((uintptr_t)pc, &offset) : NULL;
+    char modbuf[96] = {0};
+    if (!module && pc) {
+      /* The module table can miss a JIT/shared mapping: report the host
+       * region so the [MOD] base lines of the same pid identify it. */
+      mach_vm_address_t a = pc;
+      mach_vm_size_t span = 0;
+      vm_region_basic_info_data_64_t ri;
+      mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t obj = MACH_PORT_NULL;
+      if (mach_vm_region(mach_task_self(), &a, &span, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&ri, &cnt, &obj) == KERN_SUCCESS &&
+          a <= pc) {
+        snprintf(modbuf, sizeof(modbuf), "region %#lx+%#llx prot=%#x",
+                 (unsigned long)a, (unsigned long long)span, (unsigned)ri.protection);
+        module = modbuf;
+      }
+      if (obj != MACH_PORT_NULL)
+        mach_port_deallocate(mach_task_self(), obj);
+    }
     const char *caller = lr ? eom_module_name((uintptr_t)lr, &lr_offset) : NULL;
     fprintf(stderr,
             "[DEMAND] id=%u exc=%d code=%llu/%#llx pc=%#llx (%s+%#llx) "

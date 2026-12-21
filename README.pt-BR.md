@@ -56,6 +56,15 @@ montagem não existem no host. Binds dão acesso direto de leitura e escrita
 ao host por tradução de caminhos; não são montagens do kernel nem isolamento.
 Use uma pasta temporária dedicada, sem dados sensíveis.
 
+No backend nativo, reabrir `/proc/self/fd/N` com outro modo de acesso pode
+retornar `EOPNOTSUPP`. Se a memória compartilhada precisar de descritores
+separados para escrita e somente leitura, abra o arquivo temporário nos
+dois modos antes de removê-lo.
+Em Apple Silicon, `MADV_DONTNEED` em páginas JIT anônimas e privadas preserva
+o endereço do mapeamento e a proteção de escrita/execução por thread do Darwin.
+Essas páginas também podem alternar entre escrita e execução sem perder
+seu conteúdo.
+
 Execute `python3 tests/virtual_fs_guest_smoke.py build/ElfOnMac assets/busybox.elf`
 e `python3 tests/bind_no_root_smoke.py build/ElfOnMac assets/busybox.elf`
 para testar filesystem virtual traduzido e binds sem raiz convidada.
@@ -78,7 +87,10 @@ com `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. A biblioteca MoltenVK
 do host precisa ser compatível com a arquitetura do launcher, inclusive
 x86_64 sob Rosetta. Use `ELFONMAC_VULKAN_LIBRARY` para selecionar uma dylib.
 No x86_64 sob Rosetta, `--vf=format=rgb24 --gpu-dumb-mode=yes` reduz a
-quantidade de shaders que o mpv compila na inicialização.
+quantidade de shaders que o mpv compila na inicialização. Para GLES por
+software usando o Mesa do convidado, `LP_NUM_THREADS=0 GALLIVM_PERF=nopt`
+deixa o llvmpipe single-threaded e evita um deadlock intermitente das
+threads worker.
 
 O shim EGL incluído usa OpenGL desktop do macOS. Para criar um contexto
 OpenGL ES, use o Mesa llvmpipe do convidado com `--x11` e sem `--gpu`.

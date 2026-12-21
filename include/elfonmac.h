@@ -73,7 +73,9 @@ void arch_set_auxv(uint64_t phdr, uint64_t phent, uint64_t phnum,
                    uint64_t entry);
 void arch_get_guest_args(const char ***argv, int *argc);
 uint64_t elfonmac_get_fsbase(void); /* TLS do convidado (por thread) */
-uint64_t elfonmac_get_hook_stack(void); /* stack de hook por thread */
+uint64_t elfonmac_get_hook_stack(void);
+uint64_t elfonmac_enter_hook_scope(void);
+void elfonmac_leave_hook_scope(uint64_t saved); /* stack de hook por thread */
 
 /* Registo de modulos carregados: usado pelo crash handler para dar
  * nome+offset a enderecos do host no meio do convidado. */
@@ -376,6 +378,7 @@ void *eom_cur_frame(void);
 void eom_jit_protect(int enable);
 int eom_jit_protect_state(uintptr_t *caller);
 int eom_jit_protect_history(uintptr_t *out, int max);
+void eom_jit_reset_after_fork(void);
 void *hook_brk_g(void *addr);
 int eom_hw_watch_extra(uintptr_t addr);
 void arch_reset_jit_region(void);
@@ -639,6 +642,7 @@ void *eom_cur_frame(void);
 void eom_jit_protect(int enable);
 int eom_jit_protect_state(uintptr_t *caller);
 int eom_jit_protect_history(uintptr_t *out, int max);
+void eom_jit_reset_after_fork(void);
 uint64_t eom_guest_tp_fallback(void);
 extern __thread uintptr_t g_thread_guest_tp_good;
 
@@ -651,6 +655,12 @@ long hook_munmap_g(void *addr, size_t len);
 #endif
 
 #endif /* ELF_ON_MAC_H */
+
+/* PT_GNU_STACK / PT_GNU_RELRO of the guest executable. The stack accessors
+ * report what the guest asked for: an executable stack (rare) or a stack
+ * larger than the launcher default. */
+int eom_guest_stack_exec(void);
+size_t eom_guest_stack_bytes(size_t fallback);
 
 /* Patch de syscalls em modulo compartilhado carregado. */
 void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size);

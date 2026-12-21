@@ -8,10 +8,12 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | --- | --- |
 | Installation, launch options, environment and limits | [Usage](USAGE.md) |
 | Display and audio forwarding (X11, PulseAudio) | [X11 and PulseAudio](X11_PULSEAUDIO.md) |
+| X11 presentation (MIT-SHM, caching, measurements) | [X11 presentation](X11_PRESENTATION.md) |
 | Loader, JIT, ABI adapters and subsystem boundaries | [Architecture](ARCHITECTURE.md) |
 | ELF loading, initial stack and syscall ABI | [Process startup](PROCESS_STARTUP.md) |
 | Syscall families and documented subsets | [Syscall coverage](SYSCALL_COVERAGE.md) |
 | Current support, historical results and roadmap | [Compatibility](COMPATIBILITY.md) |
+| elftrans parity review and gap matrix | [elftrans parity](ELFTRANS_PARITY.md) |
 | OpenCL binding status and limits | [OpenCL](OPENCL.md) |
 | Runtime audit notes and follow-ups | [Runtime audit](RUNTIME_AUDIT.md) |
 | Portable unit tests and macOS integration | [Testing](TESTING.md) |

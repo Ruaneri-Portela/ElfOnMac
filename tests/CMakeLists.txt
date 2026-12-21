@@ -45,6 +45,9 @@ eom_regression(lfs_cursor lfs_cursor_test.c)
 eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/fs/path_resolver.c)
 eom_regression(network_policy network_policy_test.c
   ${EOM_ROOT}/src/lib/net/interface_policy.c)
+eom_regression(abstract_unix abstract_unix_test.c ${EOM_ROOT}/src/lib/net/abstract_unix.c)
+eom_regression(ldt_probe ldt_probe_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/fs_ldt.c)
+eom_regression(aot_cache aot_cache_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/aot_cache.c)
 eom_regression(host_compat host_compat_test.c ${EOM_ROOT}/src/lib/sys/host_compat.c)
 eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
 eom_regression(dynload dynload_test.c dynload_tls_stub.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
@@ -108,6 +111,30 @@ eom_regression(hvf_trap hvf_trap_test.c)
 eom_regression(gl_software gl_software_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
 if(NOT APPLE)
   target_link_libraries(gl_software_test PRIVATE m)
+endif()
+
+# Native GLX backend against the stock XQuartz server. Skips (77) when no
+# display is available; CI without XQuartz therefore stays green.
+if(APPLE AND X11_LIBRARY)
+  eom_regression(glx_native glx_native_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/glx_backend.c
+    ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c
+    ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c)
+  target_include_directories(glx_native_test PRIVATE ${X11_INCLUDE_DIR}
+    ${EOM_ROOT}/src/lib/bind/graphics ${CMAKE_BINARY_DIR}/hostinclude)
+  target_link_libraries(glx_native_test PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY}
+    "-framework OpenGL" "-framework IOSurface" "-framework CoreFoundation")
+  set_tests_properties(glx_native_regression PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# IOSurface <-> GL <-> Metal interoperability. Headless: needs CGL and a GPU,
+# not an X server. Skips (77) where the frameworks are unavailable.
+if(APPLE)
+  eom_regression(gpu_interop gpu_interop_test.m)
+  target_link_libraries(gpu_interop_test PRIVATE
+    "-framework OpenGL" "-framework IOSurface" "-framework Metal"
+    "-framework CoreFoundation")
+  set_tests_properties(gpu_interop_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # The legacy syscall shim currently targets Linux amd64 only.
