@@ -51,6 +51,11 @@ int eom_glx_swap(void);
 /* 1 when the calling thread has a native GLX context current. */
 int eom_glx_is_current(void);
 
+/* Number of GLX swaps issued since process start. The regression pairs it
+ * with the WindowServer capture to separate "the client swapped" from "the
+ * server displayed it". */
+uint64_t eom_glx_swap_count(void);
+
 /* Resolves a GL or GLX entry point from the GLX library. Returns NULL when
  * the library is not loaded or the name is unknown. */
 void *eom_glx_resolve(const char *name);

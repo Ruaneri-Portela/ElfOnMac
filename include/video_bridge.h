@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define EOM_VIDEO_SYSCALL 0x6002
-#define EOM_VIDEO_ABI 4
+#define EOM_VIDEO_ABI 5
 #define EOM_VIDEO_MAX_BYTES (128u * 1024 * 1024)
 
 enum eom_video_operation {
@@ -23,6 +23,11 @@ enum eom_video_operation {
    * token or zero, output receives the stable host token. */
   EOM_VIDEO_EXPORT_SURFACE,
   EOM_VIDEO_RELEASE_TOKEN,
+  /* vaPutSurface: present the surface into an X11 drawable. The rectangles
+   * are the VA-API source/destination rectangles; cliprects/flags are not
+   * forwarded. The drawable is a server XID, valid on the host connection
+   * too because guest and host talk to the same XQuartz server. */
+  EOM_VIDEO_PRESENT_SURFACE,
 };
 
 enum eom_video_profile {
@@ -50,6 +55,11 @@ typedef struct {
    * return pictures out of submission order, and each output carries this
    * value back so the bridge can route it to the right surface. */
   int64_t pts;
+  /* EOM_VIDEO_PRESENT_SURFACE: target X11 window and source/destination
+   * rectangles (destination is relative to the window, top-left origin). */
+  uint64_t drawable;
+  int32_t src_x, src_y, dst_x, dst_y;
+  uint32_t src_w, src_h, dst_w, dst_h;
 } eom_video_request;
 
 /* Open returns a positive session handle, encode returns the length in bytes.
@@ -65,6 +75,12 @@ void eom_video_token_release(void *frame);
  * IOSurface-backed native frame. */
 int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurface,
                                     unsigned *width, unsigned *height);
+/* Registers a caller-owned frame under a fresh opaque token (the Vulkan bridge
+ * re-exports an imported memory). The registry keeps its own reference; the
+ * token stays resolvable until eom_video_token_unregister. Returns 0 when the
+ * frame is invalid or the table is full. */
+uint64_t eom_video_token_register(void *frame, unsigned width, unsigned height);
+void eom_video_token_unregister(uint64_t token);
 long eom_video_dispatch(uint64_t request);
 int eom_host_video_active(void);
 #else

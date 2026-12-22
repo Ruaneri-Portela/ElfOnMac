@@ -41,20 +41,75 @@ static CVPixelBufferRef g_bgra_frame;
 static CVPixelBufferRef g_nv12_frame;
 static int g_retained;
 static int g_released;
+/* Tokens minted by eom_video_token_register (Vulkan re-export). */
+#define MAX_MINTED_TOKENS 8
+static struct {
+  uint64_t token;
+  CVPixelBufferRef frame;
+  unsigned width, height;
+} g_minted[MAX_MINTED_TOKENS];
+static uint64_t g_next_minted = 0x454f4d0000002001ull;
+
+static int minted_find(uint64_t token, CVPixelBufferRef *frame, unsigned *width,
+                       unsigned *height) {
+  for (int i = 0; token && i < MAX_MINTED_TOKENS; i++)
+    if (g_minted[i].token == token) {
+      if (frame)
+        *frame = g_minted[i].frame;
+      if (width)
+        *width = g_minted[i].width;
+      if (height)
+        *height = g_minted[i].height;
+      return 0;
+    }
+  return -1;
+}
+
+uint64_t eom_video_token_register(void *frame, unsigned width, unsigned height) {
+  if (!frame)
+    return 0;
+  for (int i = 0; i < MAX_MINTED_TOKENS; i++)
+    if (!g_minted[i].token) {
+      g_minted[i].token = g_next_minted++;
+      g_minted[i].frame = CVPixelBufferRetain((CVPixelBufferRef)frame);
+      g_minted[i].width = width;
+      g_minted[i].height = height;
+      g_retained++;
+      return g_minted[i].token;
+    }
+  return 0;
+}
+
+void eom_video_token_unregister(uint64_t token) {
+  for (int i = 0; token && i < MAX_MINTED_TOKENS; i++)
+    if (g_minted[i].token == token) {
+      CVPixelBufferRelease(g_minted[i].frame);
+      g_minted[i].token = 0;
+      g_minted[i].frame = NULL;
+      g_minted[i].width = g_minted[i].height = 0;
+      g_retained--;
+      g_released++;
+      return;
+    }
+}
 
 int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurface,
                                     unsigned *width, unsigned *height) {
   CVPixelBufferRef pb = token == TOKEN_BGRA   ? g_bgra_frame
                         : token == TOKEN_NV12 ? g_nv12_frame
                                              : NULL;
+  unsigned w = pb ? (unsigned)CVPixelBufferGetWidth(pb) : 0;
+  unsigned h = pb ? (unsigned)CVPixelBufferGetHeight(pb) : 0;
+  if (!pb && minted_find(token, &pb, &w, &h))
+    return -1;
   if (!pb || !frame || !iosurface)
     return -1;
   *frame = CVPixelBufferRetain(pb);
   *iosurface = CVPixelBufferGetIOSurface(pb);
   if (width)
-    *width = (unsigned)CVPixelBufferGetWidth(pb);
+    *width = w;
   if (height)
-    *height = (unsigned)CVPixelBufferGetHeight(pb);
+    *height = h;
   g_retained++;
   return 0;
 }
@@ -131,6 +186,14 @@ extern VkResult vkMapMemory(VkDevice device, void *memory, uint64_t offset, uint
 extern void vkUnmapMemory(VkDevice device, void *memory);
 extern void vkCmdCopyImageToBuffer(void *command_buffer, void *src_image, unsigned layout,
                                   void *dst_buffer, unsigned region_count, const void *regions);
+extern void vkCmdCopyBufferToImage(void *command_buffer, void *src_buffer, void *dst_image,
+                                  unsigned layout, unsigned region_count, const void *regions);
+extern void vkCmdCopyImage(void *command_buffer, void *src, unsigned src_layout, void *dst,
+                          unsigned dst_layout, unsigned region_count, const void *regions);
+extern void vkCmdBlitImage(void *command_buffer, void *src, unsigned src_layout, void *dst,
+                          unsigned dst_layout, unsigned region_count, const void *regions,
+                          unsigned filter);
+
 extern void vkInvalidateMappedMemoryRanges(void *device, unsigned count, const void *ranges);
 extern VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice device, const char *layer,
                                                      uint32_t *count, void *properties);
@@ -138,6 +201,8 @@ extern VkResult vkGetImageDrmFormatModifierPropertiesEXT(VkDevice device, uint64
                                                          void *properties);
 extern void vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice device, uint32_t format,
                                                  void *properties);
+extern void vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice device, const void *info,
+                                                         void *properties);
 extern VkResult vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice device,
                                                           const void *info, void *properties);
 extern VkResult vkCreateImageView(VkDevice device, const void *info, const void *allocator,
@@ -338,6 +403,7 @@ typedef union {
 #define IMAGE_USAGE_TRANSFER_SRC 0x1u
 #define IMAGE_USAGE_TRANSFER_DST 0x2u
 #define BUFFER_USAGE_TRANSFER_DST 0x2u
+#define BUFFER_USAGE_TRANSFER_SRC 0x1u
 #define IMAGE_TILING_OPTIMAL 0u
 #define IMAGE_TILING_DRM_FORMAT_MODIFIER 1000158000u
 #define HANDLE_TYPE_DMA_BUF 0x200u
@@ -354,6 +420,7 @@ typedef union {
 #define IMAGE_LAYOUT_UNDEFINED 0u
 #define IMAGE_LAYOUT_GENERAL 1u
 #define IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL 6u
+#define IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 7u
 #define ASPECT_COLOR 0x1u
 #define ASPECT_PLANE_0 0x20u
 #define ASPECT_PLANE_1 0x40u
@@ -632,6 +699,8 @@ static void fill_nv12_frame(void) {
   CVPixelBufferUnlockBaseAddress(g_nv12_frame, 0);
 }
 
+static int texture_copy_supported(Context *ctx);
+
 /* Copies the imported VkImage back through Vulkan and compares it with the
  * source plane of the CVPixelBuffer. `aspect` is the guest image aspect and
  * `buffer_bytes` overrides the destination size (0 = width*height*bpp). */
@@ -725,6 +794,175 @@ static int readback_image(Context *ctx, void *image, unsigned width, unsigned he
                           unsigned bytes_per_pixel, uint8_t *output, size_t capacity) {
   return readback_image_ex(ctx, image, width, height, bytes_per_pixel, ASPECT_COLOR, 0, output,
                            capacity);
+}
+
+/* Uploads `bytes` bytes from `data` through a transfer-src buffer into `image`
+ * with one VkBufferImageCopy region of the given aspect. */
+static int upload_image_ex(Context *ctx, void *image, unsigned width, unsigned height,
+                           uint32_t aspect, const uint8_t *data, size_t bytes) {
+  uint64_t buffer = 0;
+  BufferCreateInfo info = {.sType = S_TYPE_BUFFER_CREATE_INFO,
+                           .size = bytes,
+                           .usage = BUFFER_USAGE_TRANSFER_SRC};
+  if (vkCreateBuffer(ctx->device, &info, NULL, &buffer) != VK_SUCCESS || !buffer)
+    return -1;
+  MemoryRequirements requirements = {0};
+  vkGetBufferMemoryRequirements(ctx->device, (void *)(uintptr_t)buffer, &requirements);
+  uint32_t type = host_visible_type(ctx, requirements.memoryTypeBits);
+  MemoryAllocateInfo allocate = {.sType = S_TYPE_MEMORY_ALLOCATE_INFO,
+                                 .allocationSize = requirements.size,
+                                 .memoryTypeIndex = type};
+  void *memory = NULL;
+  void *mapped = NULL;
+  int result = -1;
+  if (type == UINT32_MAX ||
+      vkAllocateMemory(ctx->device, &allocate, NULL, &memory) != VK_SUCCESS ||
+      vkBindBufferMemory(ctx->device, (void *)(uintptr_t)buffer, memory, 0) != VK_SUCCESS ||
+      vkMapMemory(ctx->device, memory, 0, UINT64_MAX, 0, &mapped) != VK_SUCCESS)
+    goto done;
+  memcpy(mapped, data, bytes);
+  vkUnmapMemory(ctx->device, memory);
+  mapped = NULL;
+  {
+    uint64_t pool = 0, cb = 0;
+    CommandPoolInfo pool_info = {.sType = S_TYPE_COMMAND_POOL_CREATE_INFO,
+                                 .queueFamilyIndex = ctx->family};
+    if (vkCreateCommandPool(ctx->device, &pool_info, NULL, &pool) != VK_SUCCESS)
+      goto done;
+    CommandBufferAllocateInfo cb_info = {.sType = S_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                         .commandPool = pool, .level = 0, .count = 1};
+    if (vkAllocateCommandBuffers(ctx->device, &cb_info, &cb) != VK_SUCCESS)
+      goto done_pool;
+    CommandBufferBeginInfo begin_info = {.sType = S_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 1};
+    if (vkBeginCommandBuffer((void *)(uintptr_t)cb, &begin_info) != VK_SUCCESS)
+      goto done_pool;
+    ImageMemoryBarrier barrier = {.sType = S_TYPE_IMAGE_MEMORY_BARRIER,
+                                  .dstAccessMask = 0x100, /* TRANSFER_WRITE */
+                                  .oldLayout = IMAGE_LAYOUT_UNDEFINED,
+                                  .newLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  .srcQueueFamily = UINT32_MAX,
+                                  .dstQueueFamily = UINT32_MAX,
+                                  .image = (uint64_t)(uintptr_t)image,
+                                  .range = {aspect, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier((void *)(uintptr_t)cb, 0x10000, 0x1000, 0, 0, NULL, 0, NULL, 1, &barrier);
+    BufferImageCopy region = {.aspectMask = aspect,
+                              .layerCount = 1,
+                              .imageExtent = {width, height, 1}};
+    vkCmdCopyBufferToImage((void *)(uintptr_t)cb, (void *)(uintptr_t)buffer, image,
+                          IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    if (vkEndCommandBuffer((void *)(uintptr_t)cb) != VK_SUCCESS)
+      goto done_pool;
+    const uintptr_t command = (uintptr_t)cb;
+    SubmitInfo submit = {.sType = S_TYPE_SUBMIT_INFO,
+                         .commandCount = 1,
+                         .commandBuffers = &command};
+    if (vkQueueSubmit((void *)ctx->queue, 1, &submit, NULL) == VK_SUCCESS &&
+        vkQueueWaitIdle(ctx->queue) == VK_SUCCESS)
+      result = 0;
+  done_pool:
+    if (pool)
+      vkDestroyCommandPool(ctx->device, (void *)(uintptr_t)pool, NULL);
+  }
+done:
+  if (mapped)
+    vkUnmapMemory(ctx->device, memory);
+  if (buffer)
+    vkDestroyBuffer(ctx->device, (void *)(uintptr_t)buffer, NULL);
+  if (memory)
+    vkFreeMemory(ctx->device, memory, NULL);
+  return result;
+}
+
+/* Copies `aspect` from src (in TRANSFER_DST layout, e.g. just uploaded) to dst
+ * (UNDEFINED) through vkCmdCopyImage with one region. */
+static int copy_image_ex(Context *ctx, void *src, void *dst, unsigned width, unsigned height,
+                         uint32_t aspect) {
+  uint64_t pool = 0, cb = 0;
+  CommandPoolInfo pool_info = {.sType = S_TYPE_COMMAND_POOL_CREATE_INFO,
+                               .queueFamilyIndex = ctx->family};
+  if (vkCreateCommandPool(ctx->device, &pool_info, NULL, &pool) != VK_SUCCESS)
+    return -1;
+  CommandBufferAllocateInfo cb_info = {.sType = S_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                       .commandPool = pool, .level = 0, .count = 1};
+  int result = -1;
+  if (vkAllocateCommandBuffers(ctx->device, &cb_info, &cb) != VK_SUCCESS)
+    goto done;
+  CommandBufferBeginInfo begin_info = {.sType = S_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 1};
+  if (vkBeginCommandBuffer((void *)(uintptr_t)cb, &begin_info) != VK_SUCCESS)
+    goto done;
+  ImageMemoryBarrier barriers[2] = {
+      {.sType = S_TYPE_IMAGE_MEMORY_BARRIER,
+       .srcAccessMask = 0x100,
+       .dstAccessMask = 0x80,
+       .oldLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+       .newLayout = IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+       .srcQueueFamily = UINT32_MAX,
+       .dstQueueFamily = UINT32_MAX,
+       .image = (uint64_t)(uintptr_t)src,
+       .range = {aspect, 0, 1, 0, 1}},
+      {.sType = S_TYPE_IMAGE_MEMORY_BARRIER,
+       .dstAccessMask = 0x100,
+       .oldLayout = IMAGE_LAYOUT_UNDEFINED,
+       .newLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+       .srcQueueFamily = UINT32_MAX,
+       .dstQueueFamily = UINT32_MAX,
+       .image = (uint64_t)(uintptr_t)dst,
+       .range = {aspect, 0, 1, 0, 1}}};
+  vkCmdPipelineBarrier((void *)(uintptr_t)cb, 0x10000, 0x1000, 0, 0, NULL, 0, NULL, 2, barriers);
+  uint8_t region[68] = {0};
+  uint32_t w = width, h = height;
+  memcpy(region, &aspect, 4);
+  memcpy(region + 28, &aspect, 4);
+  memcpy(region + 56, &w, 4);
+  memcpy(region + 60, &h, 4);
+  uint32_t d = 1;
+  memcpy(region + 64, &d, 4);
+  vkCmdCopyImage((void *)(uintptr_t)cb, src, IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                 IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region);
+  if (vkEndCommandBuffer((void *)(uintptr_t)cb) != VK_SUCCESS)
+    goto done;
+  const uintptr_t command = (uintptr_t)cb;
+  SubmitInfo submit = {.sType = S_TYPE_SUBMIT_INFO,
+                       .commandCount = 1,
+                       .commandBuffers = &command};
+  if (vkQueueSubmit((void *)ctx->queue, 1, &submit, NULL) == VK_SUCCESS &&
+      vkQueueWaitIdle(ctx->queue) == VK_SUCCESS)
+    result = 0;
+done:
+  if (pool)
+    vkDestroyCommandPool(ctx->device, (void *)(uintptr_t)pool, NULL);
+  return result;
+}
+
+/* Records a COLOR blit between two virtual NV12 images through the bridge
+ * dispatcher (the shim's vkCmdBlitImage is void, so the VkResult is only
+ * observable here). Multi-planar formats require a sampler YCbCr conversion,
+ * which vkCmdBlitImage forbids (VUID-vkCmdBlitImage-srcImage-06421 and
+ * -dstImage-06422), so the bridge must reject it before touching the host. */
+static VkResult blit_virtual_nv12(Context *ctx, void *src, void *dst) {
+  uint64_t pool = 0, cb = 0;
+  CommandPoolInfo pool_info = {.sType = S_TYPE_COMMAND_POOL_CREATE_INFO,
+                               .queueFamilyIndex = ctx->family};
+  if (vkCreateCommandPool(ctx->device, &pool_info, NULL, &pool) != VK_SUCCESS)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  CommandBufferAllocateInfo cb_info = {.sType = S_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                       .commandPool = pool, .level = 0, .count = 1};
+  VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+  if (vkAllocateCommandBuffers(ctx->device, &cb_info, &cb) == VK_SUCCESS) {
+    CommandBufferBeginInfo begin_info = {.sType = S_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 1};
+    if (vkBeginCommandBuffer((void *)(uintptr_t)cb, &begin_info) == VK_SUCCESS) {
+      uint8_t region[80] = {0};
+      uint64_t args[8] = {(uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)src, 0,
+                         (uint64_t)(uintptr_t)dst, 0, 1, (uint64_t)(uintptr_t)region, 0};
+      eom_vulkan_request request = {
+          .operation = EOM_VK_CMD_BLIT_IMAGE,
+          .argument = {(uintptr_t)args, 0, 0, 0, 0, 0}};
+      result = (VkResult)eom_vulkan_dispatch((uintptr_t)&request);
+      vkEndCommandBuffer((void *)(uintptr_t)cb);
+    }
+  }
+  vkDestroyCommandPool(ctx->device, (void *)(uintptr_t)pool, NULL);
+  return result;
 }
 
 static void test_nv12_plane_import(Context *ctx, unsigned plane, uint32_t format,
@@ -935,8 +1173,9 @@ static void test_drm_plane_import(Context *ctx, unsigned plane, uint32_t format,
 }
 
 /* One guest VkImage of VK_FORMAT_G8_B8R8_2PLANE_420_UNORM backed by the two
- * host plane images. The bridge translates the bind, plane views, barriers
- * and copies; a combined multi-planar view stays unsupported. */
+ * host plane images. The bridge translates the bind, plane views, barriers,
+ * buffer-to-image and plane-aware image-to-plane copies and the per-plane
+ * subresource layout; a combined multi-planar view stays unsupported. */
 static void test_virtual_nv12(Context *ctx) {
   struct eom_drm_descriptor descriptor = nv12_descriptor(0, TOKEN_NV12);
   int fd = make_descriptor(&descriptor, NULL, 0);
@@ -986,6 +1225,8 @@ static void test_virtual_nv12(Context *ctx) {
   view.range.aspectMask = ASPECT_COLOR;
   VkResult combined = vkCreateImageView(ctx->device, &view, NULL, &view_bad);
   check("NV12 combined view rejected", combined == -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */);
+  check("NV12 virtual blit rejected",
+        blit_virtual_nv12(ctx, image, image) == -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */);
 
   uint8_t pixels[WIDTH * HEIGHT * 3 / 2] = {0};
   CVPixelBufferLockBaseAddress(g_nv12_frame, 0);
@@ -1025,6 +1266,90 @@ static void test_virtual_nv12(Context *ctx) {
   }
   check("NV12 COLOR copy packs Y then UV", packed_ok);
   CVPixelBufferUnlockBaseAddress(g_nv12_frame, 0);
+
+  /* Subresource layouts: per-plane NV12 layout, COLOR aliases plane 0. */
+  VkImageSubresourceLayout plane_layout = {0};
+  VkImageSubresource subresource = {ASPECT_PLANE_0, 0, 0};
+  check("NV12 virtual plane 0 layout",
+        vkGetImageSubresourceLayout(ctx->device, image, &subresource, &plane_layout) == VK_SUCCESS &&
+            plane_layout.offset == 0 && plane_layout.rowPitch == WIDTH &&
+            plane_layout.size == WIDTH * HEIGHT);
+  subresource.aspectMask = ASPECT_PLANE_1;
+  check("NV12 virtual plane 1 layout",
+        vkGetImageSubresourceLayout(ctx->device, image, &subresource, &plane_layout) == VK_SUCCESS &&
+            plane_layout.offset == WIDTH * HEIGHT && plane_layout.rowPitch == WIDTH &&
+            plane_layout.size == WIDTH * HEIGHT / 2);
+  subresource.aspectMask = ASPECT_COLOR;
+  check("NV12 virtual COLOR layout aliases plane 0",
+        vkGetImageSubresourceLayout(ctx->device, image, &subresource, &plane_layout) == VK_SUCCESS &&
+            plane_layout.offset == 0 && plane_layout.rowPitch == WIDTH);
+
+  /* Buffer-to-image (COLOR region splits into Y and UV) followed by a
+   * plane-aware virtual-to-virtual image copy. */
+  uint8_t pattern[WIDTH * HEIGHT * 3 / 2];
+  for (unsigned i = 0; i < WIDTH * HEIGHT; i++)
+    pattern[i] = (uint8_t)(i * 7 + 3);
+  for (unsigned i = WIDTH * HEIGHT; i < sizeof(pattern); i++)
+    pattern[i] = (uint8_t)(i * 11 + 5);
+  check("NV12 virtual buffer-to-image upload",
+        upload_image_ex(ctx, image, WIDTH, HEIGHT, ASPECT_COLOR, pattern, sizeof(pattern)) == 0);
+  void *image2 = NULL;
+  void *memory2 = NULL;
+  int fd2 = -1;
+  int copy_ok = 0;
+  {
+    struct eom_drm_descriptor descriptor2 = nv12_descriptor(0, TOKEN_NV12);
+    fd2 = make_descriptor(&descriptor2, NULL, 0);
+    VkMemoryFdPropertiesKHR properties2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+    copy_ok = fd2 >= 0 &&
+              vkGetMemoryFdPropertiesKHR(ctx->device,
+                                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, fd2,
+                                        &properties2) == VK_SUCCESS &&
+              create_image(ctx, FORMAT_NV12,
+                           IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_TRANSFER_DST, WIDTH, HEIGHT,
+                           &image2) == VK_SUCCESS &&
+              image2 &&
+              import_image_memory(ctx, (uint64_t)(uintptr_t)image2, image2, fd2,
+                                  properties2.memoryTypeBits, &memory2) == VK_SUCCESS &&
+              memory2 && vkBindImageMemory(ctx->device, image2, memory2, 0) == VK_SUCCESS;
+  }
+  int can_copy = texture_copy_supported(ctx);
+  check("NV12 virtual second image bound", copy_ok);
+  check("NV12 virtual image-to-image COLOR copy",
+        copy_ok && copy_image_ex(ctx, image, image2, WIDTH, HEIGHT, ASPECT_COLOR) == 0);
+  int upload_y = 0, upload_uv = 0, copied_y = 0, copied_uv = 0;
+  memset(pixels, 0, sizeof(pixels));
+  if (readback_image_ex(ctx, image, WIDTH, HEIGHT, 1, ASPECT_PLANE_0, 0, pixels,
+                        WIDTH * HEIGHT) == 0)
+    upload_y = !memcmp(pixels, pattern, WIDTH * HEIGHT);
+  memset(pixels, 0, sizeof(pixels));
+  if (readback_image_ex(ctx, image, WIDTH / 2, HEIGHT / 2, 2, ASPECT_PLANE_1, 0, pixels,
+                        sizeof(pixels)) == 0)
+    upload_uv = !memcmp(pixels, pattern + WIDTH * HEIGHT, WIDTH * HEIGHT / 2);
+  check("NV12 virtual uploaded Y plane matches", upload_y);
+  check("NV12 virtual uploaded UV plane matches", upload_uv);
+  if (copy_ok) {
+    memset(pixels, 0, sizeof(pixels));
+    if (readback_image_ex(ctx, image2, WIDTH, HEIGHT, 1, ASPECT_PLANE_0, 0, pixels,
+                          WIDTH * HEIGHT) == 0)
+      copied_y = !memcmp(pixels, pattern, WIDTH * HEIGHT);
+    memset(pixels, 0, sizeof(pixels));
+    if (readback_image_ex(ctx, image2, WIDTH / 2, HEIGHT / 2, 2, ASPECT_PLANE_1, 0, pixels,
+                          sizeof(pixels)) == 0)
+      copied_uv = !memcmp(pixels, pattern + WIDTH * HEIGHT, WIDTH * HEIGHT / 2);
+  }
+  if (can_copy) {
+    check("NV12 virtual copied Y plane matches", copied_y);
+    check("NV12 virtual copied UV plane matches", copied_uv);
+  } else {
+    printf("[VK-IMPORT] NV12 virtual copy readback            SKIP: host texture copies\n");
+  }
+  if (memory2)
+    vkFreeMemory(ctx->device, memory2, NULL);
+  if (image2)
+    vkDestroyImage(ctx->device, image2, NULL);
+  if (fd2 >= 0)
+    close(fd2);
   if (view0)
     vkDestroyImageView(ctx->device, (void *)(uintptr_t)view0, NULL);
   if (view1)
@@ -1095,6 +1420,20 @@ static void test_virtual_nv12_drm(Context *ctx) {
   check("NV12 DRM virtual memory imported", result == VK_SUCCESS && memory);
   check("NV12 DRM virtual bind succeeds",
         memory && vkBindImageMemory(ctx->device, image, memory, 0) == VK_SUCCESS);
+  {
+    /* Explicit DRM plane layouts are reported back per plane. */
+    VkImageSubresourceLayout plane_layout = {0};
+    VkImageSubresource subresource = {ASPECT_PLANE_0, 0, 0};
+    check("NV12 DRM virtual plane 0 layout",
+          vkGetImageSubresourceLayout(ctx->device, image, &subresource, &plane_layout) ==
+                  VK_SUCCESS &&
+              plane_layout.offset == 0 && plane_layout.rowPitch == WIDTH);
+    subresource.aspectMask = ASPECT_PLANE_1;
+    check("NV12 DRM virtual plane 1 layout",
+          vkGetImageSubresourceLayout(ctx->device, image, &subresource, &plane_layout) ==
+                  VK_SUCCESS &&
+              plane_layout.offset == WIDTH * HEIGHT && plane_layout.rowPitch == WIDTH);
+  }
   uint8_t pixels[WIDTH * HEIGHT] = {0};
   CVPixelBufferLockBaseAddress(g_nv12_frame, 0);
   int y_ok = 0, uv_ok = 0;
@@ -1120,6 +1459,224 @@ static void test_virtual_nv12_drm(Context *ctx) {
   if (memory)
     vkFreeMemory(ctx->device, memory, NULL);
   check("NV12 DRM virtual token released on vkFreeMemory", g_retained == before);
+  vkDestroyImage(ctx->device, image, NULL);
+  close(fd);
+}
+
+/* Some ICD/harness combinations silently drop texture-to-texture copies
+ * (buffer<->image copies work). Probe once so the virtual-image copy checks
+ * can be skipped instead of failing for a host limitation. */
+static int texture_copy_supported(Context *ctx) {
+  static int cached = -1;
+  if (cached >= 0)
+    return cached;
+  cached = 0;
+  void *a = NULL, *b = NULL;
+  ImageCreateInfo info = {.sType = S_TYPE_IMAGE_CREATE_INFO,
+                          .imageType = 1,
+                          .format = FORMAT_R8_UNORM,
+                          .width = WIDTH,
+                          .height = HEIGHT,
+                          .depth = 1,
+                          .mipLevels = 1,
+                          .arrayLayers = 1,
+                          .samples = 1,
+                          .tiling = IMAGE_TILING_OPTIMAL,
+                          .usage = IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_TRANSFER_DST,
+                          .sharingMode = 0,
+                          .initialLayout = IMAGE_LAYOUT_UNDEFINED};
+  if (vkCreateImage(ctx->device, &info, NULL, &a) != VK_SUCCESS || !a)
+    return cached;
+  if (vkCreateImage(ctx->device, &info, NULL, &b) != VK_SUCCESS || !b)
+    goto done;
+  void *ma = NULL, *mb = NULL;
+  MemoryRequirements ra = {0}, rb = {0};
+  vkGetImageMemoryRequirements(ctx->device, a, &ra);
+  vkGetImageMemoryRequirements(ctx->device, b, &rb);
+  MemoryAllocateInfo ai = {.sType = S_TYPE_MEMORY_ALLOCATE_INFO,
+                           .allocationSize = ra.size,
+                           .memoryTypeIndex = host_visible_type(ctx, ra.memoryTypeBits)};
+  if (vkAllocateMemory(ctx->device, &ai, NULL, &ma) != VK_SUCCESS ||
+      vkBindImageMemory(ctx->device, a, ma, 0) != VK_SUCCESS)
+    goto done_memory;
+  ai.allocationSize = rb.size;
+  ai.memoryTypeIndex = host_visible_type(ctx, rb.memoryTypeBits);
+  if (vkAllocateMemory(ctx->device, &ai, NULL, &mb) != VK_SUCCESS ||
+      vkBindImageMemory(ctx->device, b, mb, 0) != VK_SUCCESS)
+    goto done_memory;
+  uint8_t data[WIDTH * HEIGHT];
+  for (unsigned i = 0; i < sizeof(data); i++)
+    data[i] = (uint8_t)(i * 13 + 1);
+  uint8_t out[WIDTH * HEIGHT] = {0};
+  if (upload_image_ex(ctx, a, WIDTH, HEIGHT, ASPECT_COLOR, data, sizeof(data)) == 0 &&
+      copy_image_ex(ctx, a, b, WIDTH, HEIGHT, ASPECT_COLOR) == 0 &&
+      readback_image_ex(ctx, b, WIDTH, HEIGHT, 1, ASPECT_COLOR, 0, out, sizeof(out)) == 0 &&
+      !memcmp(out, data, sizeof(data)))
+    cached = 1;
+done_memory:
+  if (ma)
+    vkFreeMemory(ctx->device, ma, NULL);
+  if (mb)
+    vkFreeMemory(ctx->device, mb, NULL);
+done:
+  if (a)
+    vkDestroyImage(ctx->device, a, NULL);
+  if (b)
+    vkDestroyImage(ctx->device, b, NULL);
+  return cached;
+}
+
+/* External-memory export: a memory imported from an ElfOnMac descriptor is
+ * handed back as a fresh descriptor whose opaque token is owned by the
+ * VkDeviceMemory. Import/export round-trips, foreign handle types and plain
+ * memories are rejected, and destroying the memory unregisters the token. */
+static void test_export_roundtrip(Context *ctx) {
+  struct eom_drm_descriptor descriptor = nv12_descriptor(0, TOKEN_BGRA);
+  descriptor.fourcc = EOM_DRM_FORMAT_BGRA;
+  descriptor.num_planes = 1;
+  descriptor.planes[1] = (struct eom_drm_plane){0};
+  int fd = make_descriptor(&descriptor, NULL, 0);
+  check("export: BGRA descriptor fd created", fd >= 0);
+  if (fd < 0)
+    return;
+  VkMemoryFdPropertiesKHR properties = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+  check("export: source fd properties",
+        vkGetMemoryFdPropertiesKHR(ctx->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, fd,
+                                  &properties) == VK_SUCCESS &&
+            properties.memoryTypeBits);
+  void *image = NULL;
+  check("export: source image created",
+        create_image(ctx, FORMAT_BGRA8_UNORM, IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_TRANSFER_DST,
+                     WIDTH, HEIGHT, &image) == VK_SUCCESS &&
+            image);
+  void *memory = NULL;
+  if (image)
+    check("export: source memory imported",
+          import_image_memory(ctx, (uint64_t)(uintptr_t)image, image, fd,
+                              properties.memoryTypeBits, &memory) == VK_SUCCESS &&
+              memory);
+  if (!memory) {
+    if (image)
+      vkDestroyImage(ctx->device, image, NULL);
+    close(fd);
+    return;
+  }
+
+  int export_fd = -1;
+  VkMemoryGetFdInfoKHR get = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                              .memory = (uint64_t)(uintptr_t)memory,
+                              .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+  check("export: vkGetMemoryFdKHR(OPAQUE_FD)",
+        vkGetMemoryFdKHR(ctx->device, &get, &export_fd) == VK_SUCCESS && export_fd >= 0);
+  struct eom_drm_descriptor exported;
+  memset(&exported, 0, sizeof(exported));
+  int read_ok = export_fd >= 0 &&
+                pread(export_fd, &exported, sizeof(exported), 0) == (ssize_t)sizeof(exported) &&
+                eom_drm_descriptor_valid(&exported);
+  check("export: fd carries a valid eom_drm_descriptor", read_ok);
+  check("export: descriptor is a surface of this process",
+        read_ok && exported.kind == EOM_DRM_KIND_SURFACE &&
+            exported.pid == (uint32_t)getpid() && exported.width == WIDTH &&
+            exported.height == HEIGHT && exported.num_objects == 1 &&
+            exported.num_planes >= 1);
+  check("export: descriptor token is a fresh opaque token",
+        read_ok && exported.objects[0] && exported.objects[0] != TOKEN_BGRA);
+  void *frame = NULL, *surface = NULL;
+  check("export: descriptor token resolves",
+        read_ok && eom_video_token_retain_iosurface(exported.objects[0], &frame, &surface,
+                                                   NULL, NULL) == 0);
+  if (frame)
+    eom_video_token_release(frame);
+
+  int export_fd2 = -1;
+  check("export: second export succeeds",
+        vkGetMemoryFdKHR(ctx->device, &get, &export_fd2) == VK_SUCCESS &&
+            export_fd2 >= 0 && export_fd2 != export_fd);
+  close(export_fd);
+  export_fd = -1;
+  struct eom_drm_descriptor second;
+  memset(&second, 0, sizeof(second));
+  check("export: second fd survives closing the first",
+        export_fd2 >= 0 &&
+            pread(export_fd2, &second, sizeof(second), 0) == (ssize_t)sizeof(second) &&
+            eom_drm_descriptor_valid(&second) &&
+            second.objects[0] == exported.objects[0]);
+  int dup_fd = export_fd2 >= 0 ? dup(export_fd2) : -1;
+  struct eom_drm_descriptor duped;
+  memset(&duped, 0, sizeof(duped));
+  check("export: dup shares the descriptor",
+        dup_fd >= 0 && pread(dup_fd, &duped, sizeof(duped), 0) == (ssize_t)sizeof(duped) &&
+            eom_drm_descriptor_valid(&duped) &&
+            duped.objects[0] == exported.objects[0]);
+  if (dup_fd >= 0)
+    close(dup_fd);
+
+  VkMemoryFdPropertiesKHR forwarded = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+  void *image2 = NULL, *memory2 = NULL;
+  int roundtrip =
+      export_fd2 >= 0 &&
+      vkGetMemoryFdPropertiesKHR(ctx->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                                export_fd2, &forwarded) == VK_SUCCESS &&
+      forwarded.memoryTypeBits &&
+      create_image(ctx, FORMAT_BGRA8_UNORM,
+                   IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_TRANSFER_DST, WIDTH, HEIGHT,
+                   &image2) == VK_SUCCESS &&
+      image2 &&
+      import_image_memory(ctx, (uint64_t)(uintptr_t)image2, image2, export_fd2,
+                          forwarded.memoryTypeBits, &memory2) == VK_SUCCESS &&
+      memory2 && vkBindImageMemory(ctx->device, image2, memory2, 0) == VK_SUCCESS;
+  check("export: exported fd re-imports and binds", roundtrip);
+  if (memory2) {
+    export_fd2 = -1; /* consumed by the import */
+    vkFreeMemory(ctx->device, memory2, NULL);
+  }
+  if (image2)
+    vkDestroyImage(ctx->device, image2, NULL);
+
+  get.handleType = 0x2; /* VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT */
+  int bad_fd = 1234;
+  check("export: unsupported handle type rejected",
+        vkGetMemoryFdKHR(ctx->device, &get, &bad_fd) == VK_ERROR_INVALID_EXTERNAL_HANDLE &&
+            bad_fd == -1);
+  get.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  int dma_fd = -1;
+  check("export: DMA_BUF handle type accepted",
+        vkGetMemoryFdKHR(ctx->device, &get, &dma_fd) == VK_SUCCESS && dma_fd >= 0);
+
+  void *plain = NULL;
+  MemoryAllocateInfo plain_info = {.sType = S_TYPE_MEMORY_ALLOCATE_INFO,
+                                   .allocationSize = 4096,
+                                   .memoryTypeIndex = host_visible_type(ctx, 0xffffffffu)};
+  VkMemoryGetFdInfoKHR plain_get = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                                   .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+  int plain_fd = 1234;
+  int plain_ok = vkAllocateMemory(ctx->device, &plain_info, NULL, &plain) == VK_SUCCESS &&
+                 plain;
+  if (plain_ok)
+    plain_get.memory = (uint64_t)(uintptr_t)plain;
+  check("export: non-imported memory rejected",
+        plain_ok &&
+            vkGetMemoryFdKHR(ctx->device, &plain_get, &plain_fd) ==
+                VK_ERROR_INVALID_EXTERNAL_HANDLE &&
+            plain_fd == -1);
+  if (plain)
+    vkFreeMemory(ctx->device, plain, NULL);
+
+  vkFreeMemory(ctx->device, memory, NULL);
+  void *stale_frame = NULL, *stale_surface = NULL;
+  check("export: token unregistered with VkDeviceMemory",
+        read_ok && eom_video_token_retain_iosurface(exported.objects[0], &stale_frame,
+                                                   &stale_surface, NULL, NULL) != 0 &&
+            !stale_frame);
+  VkMemoryFdPropertiesKHR stale = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+  check("export: remaining fd no longer validates",
+        dma_fd >= 0 &&
+            vkGetMemoryFdPropertiesKHR(ctx->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                      dma_fd, &stale) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+  if (dma_fd >= 0)
+    close(dma_fd);
+  if (export_fd2 >= 0)
+    close(export_fd2);
   vkDestroyImage(ctx->device, image, NULL);
   close(fd);
 }
@@ -1211,11 +1768,17 @@ static void test_advertised_extensions(Context *ctx) {
     char name[256];
     uint32_t version;
   } extensions[64];
+  /* The debug extra-extension hook must not bypass the filter: this host
+   * enumerates present_wait/present_id (MoltenVK), and naming them here must
+   * still not advertise them (the shim has no entry points for them). */
+  setenv("EOM_VULKAN_EXTRA_EXTENSIONS", "VK_KHR_present_wait,VK_KHR_present_id", 1);
   uint32_t count = 64;
   VkResult result =
       vkEnumerateDeviceExtensionProperties(ctx->physical, NULL, &count, extensions);
+  unsetenv("EOM_VULKAN_EXTRA_EXTENSIONS");
   int swapchain = 0, image_format_list = 0, external_memory = 0, external_memory_fd = 0;
-  int dma_buf = 0, drm_modifier = 0, unexpected = 0;
+  int dma_buf = 0, drm_modifier = 0, vertex_divisor = 0, unexpected = 0;
+  int shared_present = 0, present_wait = 0, present_id = 0;
   for (uint32_t i = 0; result == VK_SUCCESS && i < count; i++) {
     const char *name = extensions[i].name;
     if (!strcmp(name, "VK_KHR_swapchain"))
@@ -1230,14 +1793,53 @@ static void test_advertised_extensions(Context *ctx) {
       dma_buf = 1;
     else if (!strcmp(name, "VK_EXT_image_drm_format_modifier"))
       drm_modifier = 1;
+    else if (!strcmp(name, "VK_EXT_vertex_attribute_divisor"))
+      vertex_divisor = 1;
+    else if (!strcmp(name, "VK_KHR_shared_presentable_image"))
+      shared_present = 1;
+    else if (!strcmp(name, "VK_KHR_present_wait"))
+      present_wait = 1;
+    else if (!strcmp(name, "VK_KHR_present_id"))
+      present_id = 1;
     else if (strstr(name, "external_memory") || strstr(name, "drm_format_modifier") ||
              strstr(name, "dma_buf"))
       unexpected = 1;
   }
+  /* The bridge advertises WSI plus the virtualized DRM descriptor import set;
+   * vertex attribute divisor comes from the host ICD when available. */
   check("device extensions are the implemented WSI + DRM set",
-        result == VK_SUCCESS && count == 6 && swapchain && image_format_list &&
-            external_memory && external_memory_fd && dma_buf && drm_modifier);
+        result == VK_SUCCESS && count == (uint32_t)(6 + vertex_divisor) && swapchain &&
+            image_format_list && external_memory && external_memory_fd && dma_buf &&
+            drm_modifier);
   check("no unimplemented external-memory extension advertised", !unexpected);
+  check("no shared-present/present-wait extension advertised",
+        !shared_present && !present_wait && !present_id);
+  /* External buffer handles are not bridged: the descriptor import is
+   * image-only, so the query reports no importable/exportable handle types
+   * even for OPAQUE_FD/DMA_BUF. VkPhysicalDeviceExternalBufferInfo is 32
+   * bytes and VkExternalBufferProperties holds three VkFlags after its
+   * 16-byte header. */
+  struct {
+    uint32_t sType, pad;
+    const void *pNext;
+    uint32_t flags, usage, handleType, pad2;
+  } buffer_info = {.sType = 1000096000u};
+  struct {
+    uint32_t sType, pad;
+    const void *pNext;
+    uint32_t features, export_from, compatible, pad2;
+  } buffer_props;
+  int buffer_ok = 1;
+  for (unsigned h = 0; h < 2; ++h) {
+    buffer_info.handleType =
+        h ? HANDLE_TYPE_DMA_BUF : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    memset(&buffer_props, 0xff, sizeof(buffer_props));
+    buffer_props.sType = 1000096001u;
+    vkGetPhysicalDeviceExternalBufferProperties(ctx->physical, &buffer_info, &buffer_props);
+    buffer_ok = buffer_ok && !buffer_props.features && !buffer_props.export_from &&
+                !buffer_props.compatible;
+  }
+  check("no external buffer handle types reported", buffer_ok);
 }
 
 /* The queries libplacebo performs before it accepts PL_HANDLE_DMA_BUF. */
@@ -1392,6 +1994,7 @@ int main(void) {
   test_drm_plane_import(&ctx, 1, FORMAT_R8G8_UNORM, WIDTH / 2, HEIGHT / 2);
   test_drm_format_queries(&ctx);
   test_rejections(&ctx);
+  test_export_roundtrip(&ctx);
   test_advertised_extensions(&ctx);
 
   vkDestroyDevice(ctx.device, NULL);

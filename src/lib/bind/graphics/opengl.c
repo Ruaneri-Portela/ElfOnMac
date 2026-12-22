@@ -113,6 +113,9 @@ static GLuint core_vao;
 static GLint g_vp_size, g_tc_size; static GLenum g_vp_type, g_tc_type;
 static GLsizei g_vp_stride, g_tc_stride, g_c_stride; static const void *g_vp_ptr, *g_tc_ptr, *g_c_ptr; static GLint g_c_size; static GLenum g_c_type;
 static double g_ortho[6]; static int g_viewport[4];
+static GLenum g_dbg_unit = GL_TEXTURE0;
+static GLuint g_dbg_vao, g_dbg_vbo, g_dbg_prog;
+static GLuint g_dbg_tex[8], g_dbg_arr[8];
 static int hw_w, hw_h;
 static unsigned char hw_expected[3] = {255, 255, 255};
 static int hw_expected_valid;
@@ -141,6 +144,11 @@ static Status x11_window_attributes_quiet(Display *dpy, Window window,
   return ok && !g_x11_quiet_error;
 }
 static int win_w = 640, win_h = 480;
+/* Defined with the core FBO helpers below; used by the present path earlier. */
+static int core_resize(int width, int height);
+static int core_resolve(void);
+static int core_bridge_samples(void);
+static GLuint core_bridge_fbo(void);
 /* 1 when xwindow was created by elf_x11_call (shim X11); 0 for a window
  * owned by the guest's real libX11, whose size must be queried. */
 static int win_owned;
@@ -161,7 +169,7 @@ void eom_gl_set_host_display(void *display) { host_display = (Display *)display;
 
 /* Resolves a GL entry point from the active backend. While a native GLX
  * context is current the XQuartz libGL owns dispatch; otherwise the process
- * default (OpenGL.framework) is used. */
+ * default is used. */
 static void *eom_gl_symbol(const char *name) {
   if (eom_glx_is_current()) {
     void *fn = eom_glx_resolve(name);
@@ -435,6 +443,10 @@ static int hw_init(int width, int height) {
 }
 
 static void *resolve_gl_proc(const char *name);
+static int core_resize(int width, int height);
+static void tex_debug_draw(const char *what, unsigned long a0, unsigned long a1);
+static void tex_debug_upload3(int sub, const uint64_t *blk);
+static void sanitize_texture_units(void);
 int eom_x11_window_bounds(uint64_t window, uint32_t *width, uint32_t *height);
 
 /* Reads the CGL framebuffer, checks the center pixel against the last guest
@@ -676,6 +688,19 @@ static int pbo_slot_present(hw_pbo_slot *s, int wait_ms) {
   return present_ok;
 }
 
+/* A swap must not change the app's framebuffer bindings, but the resolve and
+ * readback rebind FBOs: put the app's READ/DRAW bindings back on the way out. */
+static void restore_fbo_bindings(GLint read_fb, GLint draw_fb) {
+  if (!g_core_mode)
+    return;
+  void (*bind_fb)(GLenum, GLuint) =
+      (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+  if (bind_fb) {
+    bind_fb(GL_READ_FRAMEBUFFER, (GLuint)read_fb);
+    bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fb);
+  }
+}
+
 static int64_t hw_present(void) {
   if (hw_state != 1 || !xdisplay || !xwindow) {
     if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GL_CALLS"))
@@ -693,13 +718,40 @@ static int64_t hw_present(void) {
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
     glGetIntegerv(GL_VIEWPORT, vp);
     fprintf(stderr,
-            "[GL-PRESENT] bound=%d hw_fbo=%u hw=%dx%d vp=%d,%d %dx%d err=%d\n",
-            (int)fb, (unsigned)hw_fbo, hw_w, hw_h, (int)vp[0], (int)vp[1],
-            (int)vp[2], (int)vp[3], (int)glGetError());
+            "[GL-PRESENT] win=%#lx bound=%d hw_fbo=%u hw=%dx%d vp=%d,%d %dx%d err=%d\n",
+            (unsigned long)xwindow, (int)fb, (unsigned)hw_fbo, hw_w, hw_h, (int)vp[0],
+            (int)vp[1], (int)vp[2], (int)vp[3], (int)glGetError());
   }
   int pw = hw_w, ph = hw_h;
   uint32_t win_w = 0, win_h = 0;
-  if (xwindow && eom_x11_window_bounds((uint64_t)xwindow, &win_w, &win_h)) {
+  if (xwindow && eom_x11_window_bounds_refresh((uint64_t)xwindow, &win_w, &win_h)) {
+    if ((int)win_w > pw || (int)win_h > ph) {
+      /* The drawable grew after the bridge FBO was sized. Resize it and
+       * skip this clipped frame; the app redraws continuously. */
+      GLint vp[4] = {0, 0, 0, 0}, bound = 0;
+      glGetIntegerv(GL_VIEWPORT, vp);
+      if (g_core_mode)
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
+      else
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &bound);
+      GLuint old_bridge = hw_fbo;
+      int ok = g_core_mode ? core_resize((int)win_w, (int)win_h)
+                           : hw_init((int)win_w, (int)win_h);
+      if (ok) {
+        glViewport(vp[0], vp[1], vp[2], vp[3]);
+        if (bound && (GLuint)bound != old_bridge) {
+          if (g_core_mode) {
+            void (*bind_fb)(GLenum, GLuint) =
+                (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+            if (bind_fb)
+              bind_fb(GL_FRAMEBUFFER, (GLuint)bound);
+          } else {
+            glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)bound);
+          }
+        }
+        return 0;
+      }
+    }
     if ((int)win_w > 0 && (int)win_w < pw)
       pw = (int)win_w;
     if ((int)win_h > 0 && (int)win_h < ph)
@@ -707,14 +759,24 @@ static int64_t hw_present(void) {
   }
   if (pw <= 0 || ph <= 0)
     return 0;
+  GLint saved_read_fb = 0, saved_draw_fb = 0;
+  if (g_core_mode) {
+    glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &saved_read_fb);
+    glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &saved_draw_fb);
+  }
+  /* A multisampled default framebuffer cannot be read directly: resolve it
+   * into the single-sampled presentation texture first. */
+  GLuint present_fbo = hw_fbo;
+  if (g_core_mode && core_bridge_samples() > 0 && core_resolve())
+    present_fbo = core_bridge_fbo();
   /* Apps may have left their own framebuffer bound: present the bridge FBO. */
-  if (hw_fbo && g_core_mode) {
+  if (present_fbo && g_core_mode) {
     void (*bind_fb)(GLenum, GLuint) =
         (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
     if (bind_fb)
-      bind_fb(GL_FRAMEBUFFER, hw_fbo);
-  } else if (hw_fbo) {
-    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, hw_fbo);
+      bind_fb(GL_FRAMEBUFFER, present_fbo);
+  } else if (present_fbo) {
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, present_fbo);
   }
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
 
@@ -750,16 +812,20 @@ static int64_t hw_present(void) {
     /* Fast case: the GPU already finished, present without added latency. */
     if (pbo_fence_ready(s, 0) && pbo_slot_present(s, 0)) {
       g_pbo_pending = -1;
+      restore_fbo_bindings(saved_read_fb, saved_draw_fb);
       return 1;
     }
     g_pbo_pending = cur;
+    restore_fbo_bindings(saved_read_fb, saved_draw_fb);
     return 1;
   }
 
   /* Compatibility path (no PBO/fence support): one blocking readback. */
   unsigned char *rgba = malloc((size_t)pw * ph * 4);
-  if (!rgba)
+  if (!rgba) {
+    restore_fbo_bindings(saved_read_fb, saved_draw_fb);
     return 0;
+  }
   glFinish();
   glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
   int color_ok = hw_color_check(rgba, pw, ph);
@@ -768,6 +834,7 @@ static int64_t hw_present(void) {
       xdisplay, (Window)xwindow, rgba, (uint32_t)pw, (uint32_t)ph, (uint32_t)pw * 4,
       EOM_X11_FMT_RGBA_BOTTOMUP);
   free(rgba);
+  restore_fbo_bindings(saved_read_fb, saved_draw_fb);
   return color_ok && present_ok;
 }
 
@@ -803,13 +870,11 @@ static void *resolve_gl_proc(const char *name) {
       lookup = arb_core[k].to;
       break;
     }
-  /* A native GLX context is dispatched by the XQuartz libGL: resolving from
-   * the framework there would operate on a different context. */
-  void *fn = eom_glx_is_current() ? eom_glx_resolve(lookup) : NULL;
-  if (!fn)
-    fn = dlsym(RTLD_DEFAULT, lookup);
+  /* Native GLX dispatch belongs to XQuartz libGL; otherwise prefer the host
+   * OpenGL framework over whatever RTLD_DEFAULT happens to find first. */
+  void *fn = eom_gl_symbol(lookup);
   if (!fn && lookup != name)
-    fn = eom_glx_is_current() ? eom_glx_resolve(name) : dlsym(RTLD_DEFAULT, name);
+    fn = eom_gl_symbol(name);
   if (g_gl_proc_cached < (int)(sizeof(g_gl_proc_cache) / sizeof(g_gl_proc_cache[0]))) {
     snprintf(g_gl_proc_cache[g_gl_proc_cached].name,
              sizeof(g_gl_proc_cache[0].name), "%s", name);
@@ -1360,8 +1425,14 @@ done:
  * core context and a core FBO used as the presented default framebuffer. */
 static CGLContextObj core_ctx;
 static int core_state; /* 0 untried, 1 ready, -1 unavailable */
+/* core_fbo is the single-sampled presentation FBO (color_fbo texture + depth
+ * renderbuffer). When the EGL config is multisampled, core_msaa_fbo holds the
+ * app's default framebuffer instead and is resolved into core_fbo before a
+ * present or a default-framebuffer readback. */
 static GLuint core_fbo, core_color, core_depth;
+static GLuint core_msaa_fbo, core_msaa_color, core_msaa_depth;
 static int core_w, core_h;
+static int core_samples; /* samples of the FBO currently bound as hw_fbo */
 static int core_viewport_set;
 
 static int core_create_context(void) {
@@ -1404,13 +1475,27 @@ static int core_create_context(void) {
   return 1;
 }
 
-/* (Re)creates the core FBO at width x height. The guest EGL config advertises
+/* (Re)creates the core FBOs at width x height. The guest EGL config advertises
  * a 24-bit depth buffer, so the FBO must have one: without it GL_DEPTH_TEST
- * silently always passes and 3D ES2 scenes draw in submission order. */
-static int core_fbo_ensure(int width, int height) {
+ * silently always passes and 3D ES2 scenes draw in submission order.
+ * samples > 0 additionally allocates a multisampled draw FBO (RGBA8/24-bit
+ * depth renderbuffers) that the app's default framebuffer maps to; it is
+ * resolved (blit) into the single-sampled texture FBO before presentation.
+ * The sample count is clamped to the host's GL_MAX_SAMPLES. */
+static int core_fbo_ensure(int width, int height, int samples) {
   if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
     return 0;
-  if (core_fbo && core_w == width && core_h == height)
+  if (samples < 0)
+    samples = 0;
+  if (samples > 0) {
+    GLint max_samples = 0;
+    glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max_samples);
+    if (max_samples < 2)
+      samples = 0;
+    else if (samples > max_samples)
+      samples = max_samples >= 4 ? 4 : 2;
+  }
+  if (core_fbo && core_w == width && core_h == height && core_samples == samples)
     return 1;
   typedef void (*gen_t)(GLsizei, GLuint *);
   typedef void (*bind_t)(GLenum, GLuint);
@@ -1420,6 +1505,7 @@ static int core_fbo_ensure(int width, int height) {
   typedef void (*fbtex_t)(GLenum, GLenum, GLenum, GLuint, GLint);
   typedef void (*fbrb_t)(GLenum, GLenum, GLenum, GLuint);
   typedef void (*rbstore_t)(GLenum, GLenum, GLsizei, GLsizei);
+  typedef void (*rbms_t)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
   typedef GLenum (*check_t)(GLenum);
   gen_t gen_fb = (gen_t)resolve_gl_proc("glGenFramebuffers");
   bind_t bind_fb = (bind_t)resolve_gl_proc("glBindFramebuffer");
@@ -1431,18 +1517,19 @@ static int core_fbo_ensure(int width, int height) {
   gen_t gen_rb = (gen_t)resolve_gl_proc("glGenRenderbuffers");
   bind_t bind_rb = (bind_t)resolve_gl_proc("glBindRenderbuffer");
   rbstore_t rbstore = (rbstore_t)resolve_gl_proc("glRenderbufferStorage");
+  rbms_t rbms = (rbms_t)resolve_gl_proc("glRenderbufferStorageMultisample");
   fbrb_t fbrb = (fbrb_t)resolve_gl_proc("glFramebufferRenderbuffer");
   check_t check = (check_t)resolve_gl_proc("glCheckFramebufferStatus");
   if (!gen_fb || !bind_fb || !gen_tex || !bind_tex || !tex2d || !texpar ||
       !fbtex || !check)
     return 0;
+  void (*del_fb)(GLsizei, const GLuint *) =
+      (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteFramebuffers");
+  void (*del_tex)(GLsizei, const GLuint *) =
+      (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteTextures");
+  void (*del_rb)(GLsizei, const GLuint *) =
+      (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteRenderbuffers");
   if (core_fbo) {
-    void (*del_fb)(GLsizei, const GLuint *) =
-        (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteFramebuffers");
-    void (*del_tex)(GLsizei, const GLuint *) =
-        (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteTextures");
-    void (*del_rb)(GLsizei, const GLuint *) =
-        (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteRenderbuffers");
     if (del_fb)
       del_fb(1, &core_fbo);
     if (del_tex)
@@ -1470,6 +1557,45 @@ static int core_fbo_ensure(int width, int height) {
     fprintf(stderr, "[GL-EGL] incomplete FBO\n");
     return 0;
   }
+  if (core_msaa_fbo) {
+    if (del_fb)
+      del_fb(1, &core_msaa_fbo);
+    if (del_rb && core_msaa_color)
+      del_rb(1, &core_msaa_color);
+    if (del_rb && core_msaa_depth)
+      del_rb(1, &core_msaa_depth);
+    core_msaa_fbo = core_msaa_color = core_msaa_depth = 0;
+  }
+  if (samples > 0) {
+    if (!gen_rb || !bind_rb || !rbms || !fbrb) {
+      samples = 0;
+    } else {
+      gen_fb(1, &core_msaa_fbo);
+      bind_fb(GL_FRAMEBUFFER, core_msaa_fbo);
+      gen_rb(1, &core_msaa_color);
+      bind_rb(GL_RENDERBUFFER, core_msaa_color);
+      rbms(GL_RENDERBUFFER, samples, GL_RGBA8, width, height);
+      fbrb(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, core_msaa_color);
+      gen_rb(1, &core_msaa_depth);
+      bind_rb(GL_RENDERBUFFER, core_msaa_depth);
+      rbms(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, width, height);
+      fbrb(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER, core_msaa_depth);
+      if (check(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        if (getenv("ELFONMAC_DEBUG"))
+          fprintf(stderr, "[GL-EGL] incomplete %dx MSAA FBO, falling back\n", samples);
+        samples = 0;
+      }
+    }
+    if (samples == 0 && core_msaa_fbo) {
+      if (del_fb)
+        del_fb(1, &core_msaa_fbo);
+      if (del_rb)
+        del_rb(1, &core_msaa_color);
+      if (del_rb)
+        del_rb(1, &core_msaa_depth);
+      core_msaa_fbo = core_msaa_color = core_msaa_depth = 0;
+    }
+  }
   if (getenv("ELFONMAC_DEBUG")) {
     GLint depth_type = 0, tex_w = 0, tex_h = 0;
     glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT_EXT,
@@ -1478,21 +1604,69 @@ static int core_fbo_ensure(int width, int height) {
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tex_w);
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &tex_h);
     fprintf(stderr, "[GL-EGL] fbo=%u color=%u depth=%u %dx%d tex=%dx%d "
-            "depth_attach=%d err=%d\n",
+            "depth_attach=%d samples=%d msaa=%u err=%d\n",
             core_fbo, core_color, core_depth, width, height, (int)tex_w,
-            (int)tex_h, (int)depth_type, (int)glGetError());
+            (int)tex_h, (int)depth_type, samples, core_msaa_fbo,
+            (int)glGetError());
   }
+  core_samples = samples;
   core_w = width;
   core_h = height;
   return 1;
 }
 
-static int core_make_current(int width, int height) {
+/* Resolves the multisampled default framebuffer into the single-sampled
+ * presentation texture. Leaves core_fbo bound. */
+static int core_resolve(void) {
+  if (core_samples <= 0 || !core_msaa_fbo)
+    return 0;
+  typedef void (*bind_t)(GLenum, GLuint);
+  typedef void (*blit_t)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint,
+                         GLbitfield, GLenum);
+  bind_t bind_fb = (bind_t)resolve_gl_proc("glBindFramebuffer");
+  blit_t blit = (blit_t)resolve_gl_proc("glBlitFramebuffer");
+  if (!bind_fb || !blit)
+    return 0;
+  bind_fb(GL_READ_FRAMEBUFFER, core_msaa_fbo);
+  bind_fb(GL_DRAW_FRAMEBUFFER, core_fbo);
+  blit(0, 0, core_w, core_h, 0, 0, core_w, core_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  bind_fb(GL_FRAMEBUFFER, core_fbo);
+  return 1;
+}
+
+static int core_bridge_samples(void) { return core_samples; }
+static GLuint core_bridge_fbo(void) { return core_fbo; }
+
+/* Reads from the multisampled bridge default framebuffer: resolves it first,
+ * like reading a real default framebuffer. App-owned FBOs (multisampled or
+ * not) are left alone, so the host still rejects illegal app readbacks.
+ * Returns 1 when the pixels were read. */
+static int core_read_default_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
+                                    GLenum format, GLenum type, void *pixels) {
+  if (!g_core_mode || core_samples <= 0)
+    return 0;
+  GLint read_fb = 0, draw_fb = 0;
+  glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &read_fb);
+  glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &draw_fb);
+  if ((GLuint)read_fb != core_msaa_fbo || !core_resolve())
+    return 0;
+  glReadPixels(x, y, w, h, format, type, pixels);
+  void (*bind_fb)(GLenum, GLuint) =
+      (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+  if (bind_fb) {
+    bind_fb(GL_READ_FRAMEBUFFER, (GLuint)read_fb);
+    bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fb);
+  }
+  return 1;
+}
+
+static int core_make_current(int width, int height, int samples) {
   if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
     return 0;
   if (!core_create_context())
     return 0;
   CGLSetCurrentContext(core_ctx);
+  gl_dispatch_aliases_refresh();
   g_core_mode = 1;
   if (!core_vao) {
     void (*gen_va)(GLsizei, GLuint *) =
@@ -1503,20 +1677,20 @@ static int core_make_current(int width, int height) {
       bind_va(core_vao);
     }
   }
-  if (!core_fbo_ensure(width, height))
+  if (!core_fbo_ensure(width, height, samples))
     return 0;
   void (*bind_fb)(GLenum, GLuint) =
       (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
   if (!bind_fb)
     return 0;
-  bind_fb(GL_FRAMEBUFFER, core_fbo);
+  hw_fbo = core_samples > 0 ? core_msaa_fbo : core_fbo;
+  bind_fb(GL_FRAMEBUFFER, hw_fbo);
   /* Default viewport of a fresh drawable; later resizes keep the app's
    * glViewport state untouched. */
   if (!core_viewport_set) {
     glViewport(0, 0, width, height);
     core_viewport_set = 1;
   }
-  hw_fbo = core_fbo;
   hw_w = width;
   hw_h = height;
   hw_state = 1;
@@ -1532,13 +1706,13 @@ static int core_resize(int width, int height) {
     hw_h = height;
     return 1;
   }
-  if (!core_fbo_ensure(width, height))
+  if (!core_fbo_ensure(width, height, core_samples))
     return 0;
   void (*bind_fb)(GLenum, GLuint) =
       (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+  hw_fbo = core_samples > 0 ? core_msaa_fbo : core_fbo;
   if (bind_fb)
-    bind_fb(GL_FRAMEBUFFER, core_fbo);
-  hw_fbo = core_fbo;
+    bind_fb(GL_FRAMEBUFFER, hw_fbo);
   hw_w = width;
   hw_h = height;
   return 1;
@@ -1638,8 +1812,10 @@ static void leave_core_mode(uint32_t op) {
   /* hw_fbo aliases core_fbo while the core context is current; the legacy
    * context has its own names. */
   hw_fbo = hw_color = hw_depth = 0;
-  if (gl_ctx)
+  if (gl_ctx) {
     CGLSetCurrentContext(gl_ctx);
+    gl_dispatch_aliases_refresh();
+  }
   hw_init(win_w > 0 ? win_w : 640, win_h > 0 ? win_h : 480);
 }
 
@@ -1649,6 +1825,7 @@ static void leave_core_mode(uint32_t op) {
  * client pointer and upload it to a scratch VBO just before the draw. */
 typedef struct {
   int active;
+  int integer;
   GLint size;
   GLenum type;
   GLboolean normalized;
@@ -1659,6 +1836,29 @@ typedef struct {
 static eom_client_attr_t g_client_attr[16];
 static GLuint g_array_buffer_binding, g_element_buffer_binding;
 static GLuint g_index_vbo;
+/* Core-profile buffer bindings live in the current VAO. Track the guest VAO
+ * (0 is remapped to the bridge VAO before forwarding) and its array buffer. */
+static GLuint g_cur_vao;
+static struct { GLuint vao, ab; } g_vao_ab[64];
+static GLuint vao_ab_get(GLuint vao) {
+  for (int i = 0; i < 64 && g_vao_ab[i].vao; i++)
+    if (g_vao_ab[i].vao == vao)
+      return g_vao_ab[i].ab;
+  return 0;
+}
+static void vao_ab_set(GLuint vao, GLuint ab) {
+  for (int i = 0; i < 64; i++) {
+    if (g_vao_ab[i].vao == vao) {
+      g_vao_ab[i].ab = ab;
+      return;
+    }
+    if (!g_vao_ab[i].vao) {
+      g_vao_ab[i].vao = vao;
+      g_vao_ab[i].ab = ab;
+      return;
+    }
+  }
+}
 
 static size_t gl_attr_type_size(GLenum type) {
   switch (type) {
@@ -1691,6 +1891,9 @@ static int prepare_client_arrays(int indexed, GLint first, GLsizei count, GLenum
   void (*ptr_fn)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) =
       (void (*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))
           resolve_gl_proc("glVertexAttribPointer");
+  void (*iptr_fn)(GLuint, GLint, GLenum, GLsizei, const void *) =
+      (void (*)(GLuint, GLint, GLenum, GLsizei, const void *))
+          resolve_gl_proc("glVertexAttribIPointer");
   void (*bind_fn)(GLenum, GLuint) = (void (*)(GLenum, GLuint))resolve_gl_proc("glBindBuffer");
   void (*data_fn)(GLenum, GLsizeiptr, const void *, GLenum) =
       (void (*)(GLenum, GLsizeiptr, const void *, GLenum))resolve_gl_proc("glBufferData");
@@ -1725,7 +1928,10 @@ static int prepare_client_arrays(int indexed, GLint first, GLsizei count, GLenum
     }
     bind_fn(GL_ARRAY_BUFFER, attr->vbo);
     data_fn(GL_ARRAY_BUFFER, (GLsizeiptr)span, attr->ptr, GL_STREAM_DRAW);
-    ptr_fn((GLuint)a, attr->size, attr->type, attr->normalized, attr->stride, 0);
+    if (attr->integer && iptr_fn)
+      iptr_fn((GLuint)a, attr->size, attr->type, attr->stride, 0);
+    else
+      ptr_fn((GLuint)a, attr->size, attr->type, attr->normalized, attr->stride, 0);
     converted = 1;
   }
   return converted;
@@ -1781,29 +1987,118 @@ static int64_t gl_generic_call(uint64_t *blk) {
   }
   /* Same idea for VAOs: the app's 0 means "no VAO", which is invalid in a
    * core profile, so keep the bridge's default VAO bound instead. */
-  if (core_vao && blk[1] == 0 && !strcmp(name, "glBindVertexArray"))
-    blk[1] = core_vao;
-  /* Track buffer bindings and emulate client-side vertex arrays. */
-  if (!strcmp(name, "glBindBuffer")) {
-    if (blk[1] == 0x8892)
-      g_array_buffer_binding = (GLuint)blk[2];
-    else if (blk[1] == 0x8893)
-      g_element_buffer_binding = (GLuint)blk[2];
+  if (!strcmp(name, "glBindVertexArray") || !strcmp(name, "glBindVertexArrayARB") ||
+      !strcmp(name, "glBindVertexArrayOES") || !strcmp(name, "glBindVertexArrayAPPLE")) {
+    g_cur_vao = (GLuint)blk[0];
+    g_array_buffer_binding = vao_ab_get(g_cur_vao);
+    if (core_vao && blk[0] == 0)
+      blk[0] = core_vao;
   }
-  if (!strcmp(name, "glVertexAttribPointer")) {
+  /* Track buffer bindings and emulate client-side vertex arrays. The ARB
+   * entry points are what Irrlicht/SDL actually use. */
+  if (!strcmp(name, "glBindBuffer") || !strcmp(name, "glBindBufferARB")) {
+    if (blk[0] == 0x8892) {
+      g_array_buffer_binding = (GLuint)blk[1];
+      vao_ab_set(g_cur_vao, g_array_buffer_binding);
+    } else if (blk[0] == 0x8893)
+      g_element_buffer_binding = (GLuint)blk[1];
+  }
+  if (!strcmp(name, "glVertexAttribPointer") || !strcmp(name, "glVertexAttribIPointer")) {
+    int is_int = !strcmp(name, "glVertexAttribIPointer");
     unsigned idx = (unsigned)blk[0];
+    if (is_int && getenv("EOM_TEX_DEBUG")) {
+      static int dbg_n;
+      if (dbg_n < 3) {
+        GLint bsz = 0;
+        int glx = eom_glx_is_current();
+        void *(*res)(const char *) = glx ? eom_glx_resolve : resolve_gl_proc;
+        void (*gbp)(GLenum, GLenum, GLint *) = res("glGetBufferParameteriv");
+        void (*gbs)(GLenum, GLintptr, GLsizeiptr, void *) = res("glGetBufferSubData");
+        fprintf(stderr,
+                "[VERTDBG] call=%d vbo=%u idx=%u ptr=%#llx stride=%u glx=%d ctx=%p "
+                "gl_ctx=%p gbp=%p gbs=%p\n",
+                dbg_n, g_array_buffer_binding, idx, (unsigned long long)blk[4],
+                (unsigned)blk[3], glx, (void *)CGLGetCurrentContext(), (void *)gl_ctx,
+                (void *)gbp, (void *)gbs);
+        {
+          Dl_info di;
+          const char *s1 = dladdr((void *)gbp, &di) && di.dli_fname ? di.dli_fname : "?";
+          char src1[256];
+          snprintf(src1, sizeof(src1), "%s", s1);
+          const char *s2 = dladdr((void *)eom_glGetIntegerv, &di) && di.dli_fname
+                              ? di.dli_fname
+                              : "?";
+          fprintf(stderr, "[VERTDBG] src gbp=%s getiv=%s\n", src1, s2);
+        }
+        {
+          const unsigned char *(*gs)(unsigned) = res("glGetString");
+          fprintf(stderr, "[VERTDBG] version=%s renderer=%s\n",
+                  gs ? (const char *)gs(0x1F02) : "?",
+                  gs ? (const char *)gs(0x1F01) : "?");
+        }
+        if (gbp && gbs) {
+          while (glGetError() != GL_NO_ERROR) { }
+          GLint ab = 0;
+          glGetIntegerv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &ab);
+          GLenum qerr = glGetError();
+          gbp(0x8892, 0x8760 /* GL_BUFFER_SIZE */, &bsz);
+          fprintf(stderr,
+                  "[VERTDBG] tracked=%u actual_binding=%d size=%d qerr=%#x berr=%#x\n",
+                  vao_ab_get(g_cur_vao), (int)ab, (int)bsz, (unsigned)qerr,
+                  (unsigned)glGetError());
+          void *(*gmap)(GLenum, GLenum) = res("glMapBuffer");
+          GLboolean (*gunmap)(GLenum) = res("glUnmapBuffer");
+          if (gmap && gunmap) {
+            void *mp = gmap(0x8892, 0x88B8 /* GL_READ_ONLY */);
+            fprintf(stderr, "[VERTDBG] map=%p err=%#x\n", mp, (unsigned)glGetError());
+            if (mp) {
+              for (int vi = 0; vi < 4; vi++) {
+                unsigned char *v = (unsigned char *)mp + (size_t)vi * 40;
+                float *pos = (float *)v, *nrm = (float *)(v + 0xc), *tc = (float *)(v + 0x1c);
+                unsigned short layer = *(unsigned short *)(v + 0x24);
+                fprintf(stderr,
+                        "[VERT] %d pos=%g,%g,%g nrm=%g,%g,%g col=%u,%u,%u,%u tc=%g,%g "
+                        "layer=%u\n",
+                        vi, pos[0], pos[1], pos[2], nrm[0], nrm[1], nrm[2], v[0x18],
+                        v[0x19], v[0x1a], v[0x1b], tc[0], tc[1], layer);
+              }
+              gunmap(0x8892);
+            }
+          }
+          if (bsz > 0 && bsz <= (1 << 20)) {
+            unsigned char *vb = malloc((size_t)bsz);
+            if (vb) {
+              gbs(0x8892, 0, bsz, vb);
+              for (int vi = 0; vi < 4 && (vi + 1) * 40 <= bsz; vi++) {
+                unsigned char *v = vb + (size_t)vi * 40;
+                float *pos = (float *)v, *nrm = (float *)(v + 0xc), *tc = (float *)(v + 0x1c);
+                unsigned short layer = *(unsigned short *)(v + 0x24);
+                fprintf(stderr,
+                        "[VERT] %d pos=%g,%g,%g nrm=%g,%g,%g col=%u,%u,%u,%u tc=%g,%g "
+                        "layer=%u\n",
+                        vi, pos[0], pos[1], pos[2], nrm[0], nrm[1], nrm[2], v[0x18],
+                        v[0x19], v[0x1a], v[0x1b], tc[0], tc[1], layer);
+              }
+              free(vb);
+            }
+          }
+        }
+        dbg_n++;
+      }
+    }
     if (idx < 16) {
-      const void *ptr = (const void *)(uintptr_t)blk[5];
+      const void *ptr = (const void *)(uintptr_t)blk[is_int ? 4 : 5];
       /* Small values are offsets into a bound VBO, not client memory. The
        * binding tracking can miss calls made through other shim entries, so
        * also require a plausible user-space pointer. */
       if (!g_array_buffer_binding && ptr && (uintptr_t)ptr >= 0x10000) {
         eom_client_attr_t *attr = &g_client_attr[idx];
         attr->active = 1;
+        attr->integer = is_int;
         attr->size = (GLint)blk[1];
         attr->type = (GLenum)blk[2];
-        attr->normalized = (GLboolean)blk[3];
-        attr->stride = (GLsizei)blk[4];
+        attr->normalized = is_int ? GL_FALSE : (GLboolean)blk[3];
+        attr->stride = (GLsizei)blk[is_int ? 3 : 4];
         attr->ptr = ptr;
         return 0; /* deferred: a client pointer is invalid without a buffer */
       }
@@ -1830,10 +2125,20 @@ static int64_t gl_generic_call(uint64_t *blk) {
     unsigned attachment = (unsigned)blk[1], pname = (unsigned)blk[2];
     int *out = (int *)(uintptr_t)blk[3];
     if (out && attachment >= 0x400 && attachment <= 0x405) {
+      GLuint object = hw_color;
+      GLenum type = 0x1702; /* GL_TEXTURE */
+      if (g_core_mode) {
+        if (core_samples > 0) {
+          type = 0x8D41; /* GL_RENDERBUFFER */
+          object = core_msaa_color;
+        } else {
+          object = core_color;
+        }
+      }
       if (pname == 0x8cd0) /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE */
-        *out = 0x1702;    /* GL_TEXTURE */
+        *out = (int)type;
       else if (pname == 0x8cd1) /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME */
-        *out = (int)hw_color;
+        *out = (int)object;
       else
         *out = 0;
       return 0;
@@ -1844,7 +2149,7 @@ static int64_t gl_generic_call(uint64_t *blk) {
     GLint *out = (GLint *)(uintptr_t)blk[1];
     eom_gl_invoke(fn, blk);
     if (out)
-      *out += 2;
+      *out += 3;
     return (int64_t)blk[0];
   }
   if (fn && !strcmp(name, "glGetStringi") && (GLenum)blk[0] == GL_EXTENSIONS) {
@@ -1852,10 +2157,59 @@ static int64_t gl_generic_call(uint64_t *blk) {
     glGetIntegerv(GL_NUM_EXTENSIONS, &count);
     GLuint index = (GLuint)blk[1];
     if (index >= (GLuint)count) {
-      static const char *extra[] = {"GL_OES_EGL_image", "GL_EXT_EGL_image_storage"};
+      static const char *extra[] = {"GL_OES_EGL_image", "GL_EXT_EGL_image_storage",
+                                    "GL_ARB_texture_rg", "GL_ARB_texture_non_power_of_two"};
       unsigned k = index - (GLuint)count;
-      blk[0] = (uint64_t)(uintptr_t)(k < 2 ? extra[k] : "");
+      blk[0] = (uint64_t)(uintptr_t)(k < 4 ? extra[k] : "");
       return (int64_t)blk[0];
+    }
+  }
+  if (!strcmp(name, "glActiveTexture")) {
+    g_dbg_unit = (GLenum)blk[0];
+    if (getenv("EOM_TEX_DEBUG"))
+      fprintf(stderr, "[TEXUNIT] th=%p unit=%#x\n", (void *)pthread_self(),
+              (unsigned)blk[0]);
+  }
+  if (getenv("EOM_TEX_DEBUG") && g_dbg_unit != GL_TEXTURE0 &&
+      strcmp(name, "glActiveTexture")) {
+    static int on;
+    if (on++ < 80)
+      fprintf(stderr, "[TEXOP] unit=%#x %s a0=%#llx a1=%#llx\n", (unsigned)g_dbg_unit,
+              name, (unsigned long long)blk[0], (unsigned long long)blk[1]);
+  }
+  if (getenv("EOM_TEX_DEBUG")) {
+    if (!strcmp(name, "glBindVertexArray")) {
+      g_dbg_vao = (GLuint)blk[0];
+      fprintf(stderr, "[VAO] bind %u\n", g_dbg_vao);
+    } else if (!strcmp(name, "glBindBuffer") && blk[0] == 0x8892) {
+      g_dbg_vbo = (GLuint)blk[1];
+      fprintf(stderr, "[VBO] array %u\n", g_dbg_vbo);
+    } else if (!strncmp(name, "glVertexAttribPointer", 21) ||
+               !strncmp(name, "glVertexAttribIPointer", 22)) {
+      int is_int = name[14] == 'I';
+      static int vn;
+      if (vn++ < 300)
+        fprintf(stderr, "[VAP] idx=%llu size=%llu type=%#llx stride=%llu ptr=%#llx vbo=%u int=%d\n",
+                (unsigned long long)blk[0], (unsigned long long)blk[1],
+                (unsigned long long)blk[2], (unsigned long long)blk[is_int ? 3 : 4],
+                (unsigned long long)blk[is_int ? 4 : 5], g_dbg_vbo, is_int);
+    } else if (!strncmp(name, "glEnableVertexAttribArray", 25) ||
+               !strncmp(name, "glDisableVertexAttribArray", 26)) {
+      static int vn2;
+      if (vn2++ < 100)
+        fprintf(stderr, "[VAP] %s %llu\n", name, (unsigned long long)blk[0]);
+    }
+  }
+  if (!strncmp(name, "glDraw", 5)) {
+    sanitize_texture_units();
+    if (getenv("EOM_TEX_DEBUG")) {
+      static int dn;
+      if (dn++ < 2000)
+        fprintf(stderr,
+                "[DRAW3] %s a0=%#llx a1=%#llx a2=%#llx a3=%#llx vao=%u vbo=%u prog=%u tex0=%u\n",
+                name, (unsigned long long)blk[0], (unsigned long long)blk[1],
+                (unsigned long long)blk[2], (unsigned long long)blk[3], g_dbg_vao,
+                g_dbg_vbo, g_dbg_prog, g_dbg_tex[0]);
     }
   }
   if (!fn) {
@@ -1864,8 +2218,104 @@ static int64_t gl_generic_call(uint64_t *blk) {
     return 0;
   }
 
+  /* The bridge default framebuffer can be multisampled: a direct readback
+   * from it resolves first, like reading a real default framebuffer (an
+   * app-owned MSAA FBO is still left to the host to reject). */
+  if (!strcmp(name, "glReadPixels") &&
+      core_read_default_pixels((GLint)blk[0], (GLint)blk[1], (GLsizei)blk[2],
+                               (GLsizei)blk[3], (GLenum)blk[4], (GLenum)blk[5],
+                               (void *)(uintptr_t)blk[6]))
+    return 0;
+
   if (shader_call(name, fn, blk))
     return (int64_t)blk[0];
+
+  if (!strcmp(name, "glTexImage3D") || !strcmp(name, "glTexSubImage3D")) {
+    /* The host entry point expects (format | type << 32) in x8 and pixels in
+     * x9; callers that resolve it directly pass format, type and pixels in
+     * three slots. x9 is a small enum in the latter case and a pointer in
+     * the former, which is more reliable than the possibly dirty x8. */
+    if (!strcmp(name, "glTexSubImage3D") && blk[19] <= 0xffffffffu) {
+      uint64_t fmt = blk[18] & 0xffffffffu, type = blk[19] & 0xffffffffu;
+      blk[18] = fmt | (type << 32);
+      blk[19] = blk[20];
+    }
+    if (getenv("EOM_ARR_DEBUG")) {
+      GLint fbo = 0, vao = 0, cprog = 0, abuf = 0, upbo = 0, unit = 0, abind = 0;
+      glGetIntegerv(0x8CA6 /* DRAW_FRAMEBUFFER_BINDING */, &fbo);
+      glGetIntegerv(0x85B5 /* VERTEX_ARRAY_BINDING */, &vao);
+      glGetIntegerv(0x8CA9 /* CURRENT_PROGRAM */, &cprog);
+      glGetIntegerv(0x8894 /* ARRAY_BUFFER_BINDING */, &abuf);
+      glGetIntegerv(0x88EF /* PIXEL_UNPACK_BUFFER_BINDING */, &upbo);
+      glGetIntegerv(0x84E0 /* ACTIVE_TEXTURE */, &unit);
+      glGetIntegerv(0x8C1D /* TEXTURE_BINDING_2D_ARRAY */, &abind);
+      fprintf(stderr,
+              "[TEX3STATE] fbo=%d vao=%d prog=%d abuf=%d upbo=%d unit=%#x abind=%d "
+              "err=%#x\n",
+              (int)fbo, (int)vao, (int)cprog, (int)abuf, (int)upbo, (unsigned)unit,
+              (int)abind, (unsigned)glGetError());
+      Dl_info di;
+      const char *fsrc = dladdr((void *)fn, &di) && di.dli_fname ? di.dli_fname : "?";
+      fprintf(stderr,
+              "[TEX3ARGS] %s ctx=%p gl_ctx=%p th=%p fn=%p src=%s "
+              "x0..7=%#llx,%#llx,%#llx,%#llx,%#llx,%#llx,%#llx,%#llx "
+              "stack=%#llx,%#llx,%#llx\n",
+              name, (void *)CGLGetCurrentContext(), (void *)gl_ctx, (void *)pthread_self(),
+              (void *)fn, fsrc,
+              (unsigned long long)blk[0], (unsigned long long)blk[1],
+              (unsigned long long)blk[2], (unsigned long long)blk[3],
+              (unsigned long long)blk[4], (unsigned long long)blk[5],
+              (unsigned long long)blk[6], (unsigned long long)blk[7],
+              (unsigned long long)blk[18], (unsigned long long)blk[19],
+              (unsigned long long)blk[20]);
+    }
+    tex_debug_upload3(!strcmp(name, "glTexSubImage3D"), blk);
+  }
+  if (getenv("EOM_TEX_DEBUG") && !strcmp(name, "glLinkProgram")) {
+    GLuint id = (GLuint)blk[0];
+    eom_gl_invoke(fn, blk);
+    GLint ok = -1;
+    void (*gp)(GLuint, GLenum, GLint *) = resolve_gl_proc("glGetProgramiv");
+    if (gp)
+      gp(id, 0x8B82 /* GL_LINK_STATUS */, &ok);
+    fprintf(stderr, "[LINK] id=%u ok=%d err=%#x\n", id, (int)ok, glGetError());
+    void (*ga)(GLuint, GLuint, GLsizei, GLsizei *, GLint *, GLenum *, GLchar *) =
+        resolve_gl_proc("glGetActiveUniform");
+    GLint (*gul)(GLuint, const GLchar *) = resolve_gl_proc("glGetUniformLocation");
+    void (*gu)(GLuint, GLint, GLint *) = resolve_gl_proc("glGetUniformiv");
+    void (*up)(GLuint) = resolve_gl_proc("glUseProgram");
+    if (ok && ga && gul && gu && up) {
+      GLint nun = 0;
+      gp(id, 0x8B86 /* ACTIVE_UNIFORMS */, &nun);
+      up(id);
+      for (GLint k = 0; k < nun; k++) {
+        char nm[128] = {0};
+        GLint sz = 0;
+        GLenum ty = 0;
+        GLsizei ln = 0;
+        ga(id, (GLuint)k, sizeof(nm), &ln, &sz, &ty, nm);
+        if (ty == 0x8B5E || ty == 0x8B5F || ty == 0x8B60 || ty == 0x8DC1 || ty == 0x8DC4 ||
+            ty == 0x9100) {
+          GLint loc = gul(id, nm), unit = -1;
+          if (loc >= 0)
+            gu(id, loc, &unit);
+          fprintf(stderr, "[UNI] prog=%u %s type=%#x unit=%d\n", id, nm, ty, unit);
+        }
+      }
+      up(0);
+    }
+    return (int64_t)blk[0];
+  }
+  if (getenv("EOM_TEX_DEBUG") && !strcmp(name, "glUseProgram")) {
+    uint64_t id = blk[0];
+    g_dbg_prog = (GLuint)id;
+    eom_gl_invoke(fn, blk);
+    GLint cur = -1;
+    glGetIntegerv(0x8CA9 /* GL_CURRENT_PROGRAM */, &cur);
+    fprintf(stderr, "[USEPROG] id=%#llx err=%#x current=%d\n", (unsigned long long)id,
+            glGetError(), (int)cur);
+    return (int64_t)blk[0];
+  }
 
   if (getenv("EOM_GL_CALLS"))
     fprintf(stderr, "[GL-CALL] %s(%#llx, %#llx, %#llx, %#llx)\n", name,
@@ -1915,8 +2365,14 @@ static void *make_stub(const char *name, void *trampoline) {
 
 
 /* Binds one plane of an eom_egl_image (EGL DMA-BUF import) to a GL texture.
- * Y goes to GL_R8, interleaved UV to GL_RG8, so the application's own YUV
- * shader keeps working. */
+ * NV12 Y goes to GL_R8 and interleaved UV to GL_RG8; P010 uses the 16-bit
+ * GL_R16/GL_RG16 forms, so the application's YUV shader keeps working. */
+#ifndef GL_R16
+#define GL_R16 0x822A
+#endif
+#ifndef GL_RG16
+#define GL_RG16 0x822C
+#endif
 static GLuint egl_image_texture(GLenum target, uint64_t address) {
   const struct eom_egl_image *img = (const void *)(uintptr_t)address;
   if (getenv("EOM_GPU_PROBE")) {
@@ -1993,10 +2449,18 @@ static GLuint egl_image_texture(GLenum target, uint64_t address) {
             plane, pw, ph, (unsigned)target, texture, stride,
             (unsigned long long)img->token);
   glBindTexture(target, texture);
+  /* An EGL image texture is complete by definition. The plain 2D texture the
+   * bridge uploads into is not: the default mipmap min filter makes it
+   * incomplete and samplers read zeros (VLC's VA-API converter hit this). */
+  glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   int gpu_imported = 0;
+  int wide = img->fourcc == EOM_DRM_FORMAT_R16 || img->fourcc == EOM_DRM_FORMAT_GR32;
   /* GPU upload is the default; EOM_GPU_IMPORT=0 forces the CPU path. */
   const char *gpu_import = getenv("EOM_GPU_IMPORT");
-  if (frame && plane < 2 && target == GL_TEXTURE_2D &&
+  if (!wide && frame && plane < 2 && target == GL_TEXTURE_2D &&
       (!gpu_import || strcmp(gpu_import, "0"))) {
     IOSurfaceRef surface = eom_gpu_nv12_plane_surface(plane, pw, ph);
     int upload = surface ? eom_gpu_nv12_plane_upload(frame, plane, surface, pw, ph, target,
@@ -2010,10 +2474,18 @@ static GLuint egl_image_texture(GLenum target, uint64_t address) {
   }
   if (!gpu_imported) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, plane ? (GLint)(stride / 2) : (GLint)stride);
-    while (glGetError() != GL_NO_ERROR) { }
-    glTexImage2D(target, 0, plane ? GL_RG8 : GL_R8, (GLsizei)pw, (GLsizei)ph, 0,
-                 plane ? GL_RG : GL_RED, GL_UNSIGNED_BYTE, data);
+    if (wide) {
+      int two = img->fourcc == EOM_DRM_FORMAT_GR32;
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / (two ? 4 : 2)));
+      while (glGetError() != GL_NO_ERROR) { }
+      glTexImage2D(target, 0, two ? GL_RG16 : GL_R16, (GLsizei)pw, (GLsizei)ph, 0,
+                   two ? GL_RG : GL_RED, GL_UNSIGNED_SHORT, data);
+    } else {
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, plane ? (GLint)(stride / 2) : (GLint)stride);
+      while (glGetError() != GL_NO_ERROR) { }
+      glTexImage2D(target, 0, plane ? GL_RG8 : GL_R8, (GLsizei)pw, (GLsizei)ph, 0,
+                   plane ? GL_RG : GL_RED, GL_UNSIGNED_BYTE, data);
+    }
   } else if (getenv("EOM_GPU_VERIFY") && data) {
     /* Diagnostic: the GPU-uploaded texture must hold the same plane bytes the
      * CPU upload would have produced. */
@@ -2129,6 +2601,306 @@ static void core_tex_formats(GLint *internal, GLenum *format, int has_internal) 
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, a);
 }
 
+/* EOM_TEX_DEBUG: dump the source rows and the uploaded texture region of a
+ * 2D upload as PPM, so a stride/format mismatch is visible pixel by pixel. */
+static size_t tex_debug_bpp(GLenum fmt) {
+  switch (fmt) {
+  case GL_RED: return 1;
+  case GL_RG: return 2;
+  case GL_RGB: return 3;
+  case GL_RGBA:
+  case 0x80E1 /* GL_BGRA */: return 4;
+  default: return 0;
+  }
+}
+
+static void tex_debug_dump_ppm(const char *path, const unsigned char *px, int w, int h,
+                              size_t stride, size_t bpp, int bgra) {
+  FILE *f = fopen(path, "wb");
+  if (!f)
+    return;
+  fprintf(f, "P6\n%d %d\n255\n", w, h);
+  for (int y = 0; y < h; y++) {
+    const unsigned char *row = px + (size_t)y * stride;
+    for (int x = 0; x < w; x++) {
+      const unsigned char *p = row + (size_t)x * bpp;
+      unsigned char rgb[3];
+      if (bpp <= 2) {
+        rgb[0] = rgb[1] = rgb[2] = p[0];
+      } else {
+        rgb[0] = p[bgra ? 2 : 0];
+        rgb[1] = p[1];
+        rgb[2] = p[bgra ? 0 : 2];
+      }
+      fwrite(rgb, 1, 3, f);
+    }
+  }
+  fclose(f);
+}
+
+static void tex_debug_upload(int sub, const int64_t *a) {
+  if (!getenv("EOM_TEX_DEBUG"))
+    return;
+  static int n;
+  if ((GLenum)a[0] != GL_TEXTURE_2D)
+    return;
+  GLint level = (GLint)a[1];
+  GLint x = sub ? (GLint)a[2] : 0, y = sub ? (GLint)a[3] : 0;
+  GLsizei w = (GLsizei)a[sub ? 4 : 3], h = (GLsizei)a[sub ? 5 : 4];
+  GLenum fmt = (GLenum)a[6], type = (GLenum)a[7];
+  const void *pixels = (const void *)(uintptr_t)a[8];
+  GLint rowlen = 0, align = 4, skip_rows = 0, skip_pixels = 0;
+  glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowlen);
+  glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+  glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+  glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+  size_t bpp = tex_debug_bpp(fmt);
+  size_t stride = (size_t)(rowlen ? rowlen : w) * (bpp ? bpp : 4);
+  GLint bound = 0, tw = 0, th = 0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+  if (bound == 3)
+    fprintf(stderr, "[TEX3] th=%p %s level=%d xy=%d,%d %dx%d fmt=%#x type=%#x\n",
+            (void *)pthread_self(), sub ? "sub" : "image", (int)level, x, y, w, h,
+            (unsigned)fmt, (unsigned)type);
+  if (n >= 16)
+    return;
+  if (bound) {
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &tw);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_HEIGHT, &th);
+  }
+  fprintf(stderr,
+          "[TEXUP] th=%p #%d %s tex=%d %dx%d level=%d xy=%d,%d %dx%d fmt=%#x type=%#x ptr=%p "
+          "rowlen=%d align=%d skip=%d,%d stride=%zu\n",
+          (void *)pthread_self(), n, sub ? "sub" : "image", bound, tw, th, level, x, y, w, h,
+          (unsigned)fmt, (unsigned)type, pixels, (int)rowlen, (int)align, (int)skip_rows,
+          (int)skip_pixels, stride);
+  if (!pixels || !bpp || type != GL_UNSIGNED_BYTE || w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+    n++;
+    return;
+  }
+  char path[64];
+  const unsigned char *src = (const unsigned char *)pixels +
+                             (size_t)skip_rows * stride + (size_t)skip_pixels * bpp;
+  snprintf(path, sizeof(path), "/tmp/eom_tex_%02d_src.ppm", n);
+  tex_debug_dump_ppm(path, src, w, h, stride, bpp, fmt == 0x80E1);
+  if (bound && tw > 0 && th > 0 && x + w <= tw && y + h <= th) {
+    unsigned char *full = malloc((size_t)tw * (size_t)th * 4);
+    if (full) {
+      GLint pack_row = 0, pack_align = 4;
+      glGetIntegerv(GL_PACK_ROW_LENGTH, &pack_row);
+      glGetIntegerv(GL_PACK_ALIGNMENT, &pack_align);
+      glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+      glPixelStorei(GL_PACK_ALIGNMENT, 1);
+      glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, full);
+      glPixelStorei(GL_PACK_ROW_LENGTH, pack_row);
+      glPixelStorei(GL_PACK_ALIGNMENT, pack_align);
+      unsigned char *crop = malloc((size_t)w * (size_t)h * 4);
+      if (crop) {
+        for (int yy = 0; yy < h; yy++)
+          memcpy(crop + (size_t)yy * (size_t)w * 4,
+                 full + ((size_t)(y + yy) * (size_t)tw + (size_t)x) * 4, (size_t)w * 4);
+        snprintf(path, sizeof(path), "/tmp/eom_tex_%02d_dst.ppm", n);
+        tex_debug_dump_ppm(path, crop, w, h, (size_t)w * 4, 4, 0);
+        free(crop);
+      }
+      free(full);
+    }
+  }
+  n++;
+}
+
+/* EOM_TEX_DEBUG: dump sampler uniforms and per-unit bindings at draw time.
+ * An incomplete texture on a used sampler is what Apple's driver reports as
+ * "unloadable". */
+static void tex_debug_upload3(int sub, const uint64_t *blk) {
+  if (!getenv("EOM_TEX_DEBUG") && !getenv("EOM_ARR_DEBUG"))
+    return;
+  static int n;
+  if (n >= 20 || blk[0] != 0x8C1A /* GL_TEXTURE_2D_ARRAY */)
+    return;
+  extern int eom_vm_can_read(void *, size_t);
+  GLint bound = 0;
+  glGetIntegerv(0x8C1D /* GL_TEXTURE_BINDING_2D_ARRAY */, &bound);
+  GLint level = (GLint)blk[1];
+  GLint x = 0, y = 0, z = 0, w, h, d;
+  GLenum fmt, type;
+  const void *ptr;
+  if (sub) {
+    x = (GLint)blk[2];
+    y = (GLint)blk[3];
+    z = (GLint)blk[4];
+    w = (GLint)blk[5];
+    h = (GLint)blk[6];
+    d = (GLint)blk[7];
+    fmt = (GLenum)blk[8];
+    type = (GLenum)blk[9];
+    ptr = (const void *)(uintptr_t)blk[10];
+  } else {
+    w = (GLint)blk[3];
+    h = (GLint)blk[4];
+    d = (GLint)blk[5];
+    fmt = (GLenum)blk[7];
+    type = (GLenum)blk[8];
+    ptr = (const void *)(uintptr_t)blk[9];
+  }
+  size_t bpp = tex_debug_bpp(fmt);
+  if (!bpp)
+    bpp = 4;
+  size_t bytes = (size_t)w * (size_t)h * (size_t)d * bpp;
+  if (bytes > (64u << 20))
+    bytes = 64u << 20;
+  unsigned long sum = 0;
+  int nz = 0, mx = 0;
+  if (ptr && bytes && eom_vm_can_read((void *)ptr, bytes)) {
+    const unsigned char *p = ptr;
+    for (size_t k = 0; k < bytes; k++) {
+      sum += p[k];
+      if (p[k])
+        nz++;
+      if (p[k] > mx)
+        mx = p[k];
+    }
+  }
+  fprintf(stderr,
+          "[TEX3UP] sub=%d tex=%d level=%d xy=%d,%d,%d %dx%dx%d fmt=%#x type=%#x ptr=%p "
+          "sum=%lu nz=%d max=%d\n",
+          sub, bound, (int)level, x, y, z, w, h, d, (unsigned)fmt, (unsigned)type, ptr,
+          sum, nz, mx);
+  if (ptr && w > 0 && h > 0 && w <= 1024 && h <= 1024 && type == 0x1401 &&
+      (fmt == 0x80E1 || fmt == 0x1908) &&
+      eom_vm_can_read((void *)ptr, (size_t)w * h * bpp)) {
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/eom_arr3_%02d_src.ppm", n);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+      fprintf(f, "P6\n%d %d\n255\n", w, h);
+      const unsigned char *p = ptr;
+      for (int row = 0; row < h; row++)
+        for (int col = 0; col < w; col++) {
+          const unsigned char *q = p + ((size_t)row * w + col) * bpp;
+          unsigned char rgb[3] = {q[fmt == 0x80E1 ? 2 : 0], q[1], q[fmt == 0x80E1 ? 0 : 2]};
+          fwrite(rgb, 1, 3, f);
+        }
+      fclose(f);
+    }
+  }
+  n++;
+}
+
+static void tex_debug_draw(const char *what, unsigned long a0, unsigned long a1) {
+  if (!getenv("EOM_TEX_DEBUG"))
+    return;
+  GLint prog = 0;
+  glGetIntegerv(0x8CA9 /* GL_CURRENT_PROGRAM */, &prog);
+  static int n;
+  static GLint last_prog;
+  if (n >= 20000)
+    return;
+  n++;
+  GLint prev = GL_TEXTURE0;
+  glGetIntegerv(GL_ACTIVE_TEXTURE, &prev);
+  if (prog != last_prog) {
+    last_prog = prog;
+    GLint nun = 0;
+    glGetProgramiv(prog, 0x8B86 /* GL_ACTIVE_UNIFORMS */, &nun);
+    fprintf(stderr, "[TEXDBG] program=%u uniforms=%d\n", prog, nun);
+    for (GLint k = 0; k < nun; k++) {
+      char name[128] = {0};
+      GLint size = 0;
+      GLenum type = 0;
+      GLsizei len = 0;
+      glGetActiveUniform(prog, (GLuint)k, sizeof(name), &len, &size, &type, name);
+      /* sampler2D/3D/Cube/2DArray/2DArrayShadow/CubeArray */
+      if (type == 0x8B5E || type == 0x8B5F || type == 0x8B60 || type == 0x8DC1 ||
+          type == 0x8DC4 || type == 0x9100) {
+        GLint loc = glGetUniformLocation(prog, name), unit = -1;
+        if (loc >= 0)
+          glGetUniformiv(prog, loc, &unit);
+        fprintf(stderr, "[TEXDBG]   sampler %s type=%#x unit=%d\n", name, type, unit);
+      }
+    }
+  }
+  fprintf(stderr, "[TEXDBG] th=%p %s a0=%#lx a1=%#lx prog=%u glx=%d", (void *)pthread_self(),
+          what, a0, a1, prog, eom_glx_is_current());
+  GLint u2[8], ua[8], uw[8], uh[8], umn[8], uws[8], uwt[8], uif[8];
+  int bad = 0;
+  for (int u = 0; u < 8; u++) {
+    glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+    u2[u] = ua[u] = uw[u] = uh[u] = umn[u] = uws[u] = uwt[u] = uif[u] = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &u2[u]);
+    glGetIntegerv(0x8C1D /* GL_TEXTURE_BINDING_2D_ARRAY */, &ua[u]);
+    if (u2[u]) {
+      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &uw[u]);
+      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &uh[u]);
+      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &uif[u]);
+      glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &umn[u]);
+      glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &uws[u]);
+      glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &uwt[u]);
+      GLint w1 = 0;
+      glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, GL_TEXTURE_WIDTH, &w1);
+      int mip = umn[u] >= 0x2700 && umn[u] <= 0x2703;
+      if (!uw[u] || !uh[u] || (mip && !w1))
+        bad = 1;
+    }
+  }
+  glActiveTexture((GLenum)prev);
+  if (!bad)
+    return;
+  fprintf(stderr, "[TEXBAD] th=%p %s a0=%#lx a1=%#lx prog=%u glx=%d", (void *)pthread_self(),
+          what, a0, a1, prog, eom_glx_is_current());
+  for (int u = 0; u < 8; u++)
+    fprintf(stderr, " u%d=%u/%dx%d/mn%x/wr%x,%x/if%x/arr%d", u, u2[u], uw[u], uh[u], umn[u],
+            uws[u], uwt[u], uif[u], ua[u]);
+  fprintf(stderr, "\n");
+}
+
+/* Keep every bound sampler unit on a complete texture: a mipmap min filter
+ * without mipmaps (or the default texture with such a filter) makes Apple's
+ * driver substitute the zero texture. */
+static void sanitize_texture_units(void) {
+  static GLuint dummy;
+  if (getenv("EOM_TEX_NO_DUMMY"))
+    return;
+  GLint prev = GL_TEXTURE0;
+  int changed = 0;
+  for (int u = 0; u < 8; u++) {
+    /* Tracked bindings: no host queries on the per-draw path. */
+    if (g_dbg_tex[u] || g_dbg_arr[u])
+      continue;
+    if (!changed)
+      glGetIntegerv(GL_ACTIVE_TEXTURE, &prev);
+    glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+    if (!dummy) {
+      unsigned char px[4] = {255, 255, 255, 255};
+      glGenTextures(1, &dummy);
+      glBindTexture(GL_TEXTURE_2D, dummy);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    } else {
+      glBindTexture(GL_TEXTURE_2D, dummy);
+    }
+    changed = 1;
+  }
+  if (changed)
+    glActiveTexture((GLenum)prev);
+}
+
+/* An app that asks for mipmap filtering on a texture without mipmaps leaves
+ * it "unloadable" on the host driver, which then samples zero (black). */
+static GLint clamp_mipmap_filter(GLenum target, GLint val) {
+  if (val == GL_NEAREST_MIPMAP_NEAREST || val == GL_LINEAR_MIPMAP_NEAREST ||
+      val == GL_NEAREST_MIPMAP_LINEAR || val == GL_LINEAR_MIPMAP_LINEAR) {
+    GLint lvl1 = 0;
+    glGetTexLevelParameteriv(target, 1, GL_TEXTURE_WIDTH, &lvl1);
+    if (!lvl1)
+      return GL_LINEAR;
+  }
+  return val;
+}
+
 static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   double *d = c->d;
   int64_t *i = c->i;
@@ -2155,7 +2927,8 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
           bw && bh && ((int)bw != core_w || (int)bh != core_h)) {
         GLint bound = 0;
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
-        if (core_resize((int)bw, (int)bh) && bound && (GLuint)bound != core_fbo) {
+        GLuint old_bridge = hw_fbo;
+        if (core_resize((int)bw, (int)bh) && bound && (GLuint)bound != old_bridge) {
           void (*bind_fb)(GLenum, GLuint) =
               (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
           if (bind_fb)
@@ -2376,7 +3149,11 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_GETSTRING: {
     if (hw_state != 1)
       return 0;
-    const GLubyte *s = glGetString((GLenum)i[0]);
+    /* A core profile rejects glGetString(GL_EXTENSIONS) with GL_INVALID_ENUM;
+     * the list is rebuilt from glGetStringi below instead. */
+    const GLubyte *s = ((GLenum)i[0] == GL_EXTENSIONS && g_core_mode)
+                           ? (const GLubyte *)""
+                           : glGetString((GLenum)i[0]);
 #if defined(__x86_64__)
     /* The generic entry-point bridge is ARM64-only here: advertising the
      * compat context's extension list makes legacy apps fetch entry points
@@ -2391,8 +3168,30 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       /* EGL images are implemented by the shim (see egl_shim.c). These two
        * names let mpv's dmabuf interop select the entry points we provide. */
       static char extensions[65536];
-      snprintf(extensions, sizeof(extensions), "%s GL_OES_EGL_image GL_EXT_EGL_image_storage",
-               (const char *)s);
+      size_t used = 0;
+      if (s[0])
+        used = (size_t)snprintf(extensions, sizeof(extensions), "%s", (const char *)s);
+      else {
+        /* A core profile has no legacy GL_EXTENSIONS string: rebuild it from
+         * glGetStringi so legacy consumers (VLC) still see capabilities such
+         * as GL_ARB_texture_rg and pick matching texture formats. */
+        GLint count = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+        const GLubyte *(*get_string_i)(GLenum, GLuint) =
+            (const GLubyte *(*)(GLenum, GLuint))resolve_gl_proc("glGetStringi");
+        for (GLint k = 0; get_string_i && k < count && used + 64 < sizeof(extensions); k++) {
+          const GLubyte *name = get_string_i(GL_EXTENSIONS, (GLuint)k);
+          if (!name)
+            continue;
+          int written = snprintf(extensions + used, sizeof(extensions) - used, "%s%s",
+                                 used ? " " : "", (const char *)name);
+          if (written > 0)
+            used += (size_t)written;
+        }
+      }
+      snprintf(extensions + used, sizeof(extensions) - used,
+               " GL_OES_EGL_image GL_EXT_EGL_image_storage GL_ARB_texture_rg"
+               " GL_ARB_texture_non_power_of_two");
       s = (const GLubyte *)extensions;
     }
     *result = (int64_t)(uintptr_t)s;
@@ -2421,17 +3220,23 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     default:
       glGetIntegerv((GLenum)i[0], out);
       if ((GLenum)i[0] == GL_NUM_EXTENSIONS)
-        *out += 2; /* the two EGL-image names appended by glGetStringi */
+        *out += 4; /* EGL-image names, GL_ARB_texture_rg and NPOT appended by glGetStringi */
       break;
     }
     break;
   }
-  case GL_OP_SWAPBUFFERS:
+  case GL_OP_SWAPBUFFERS: {
+    Window target = (Window)(uintptr_t)i[1];
+    static Window last_target;
+    if (getenv("ELFONMAC_DEBUG") && target != last_target) {
+      fprintf(stderr, "[GL-SWAP] target=%#lx xwindow=%#lx glx=%d\n", (unsigned long)target,
+              (unsigned long)xwindow, eom_glx_is_current());
+      last_target = target;
+    }
     if (eom_glx_is_current()) {
       /* i[1] is the guest's drawable: follow it when it is not the window
        * that was made current (multi-window apps). i[0] is the guest
        * Display*, which is not a host Xlib pointer and is never used. */
-      Window target = (Window)(uintptr_t)i[1];
       if (target && target != xwindow) {
         xwindow = target;
         native_make_current(g_core_mode);
@@ -2439,8 +3244,11 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       *result = eom_glx_swap();
       return 1;
     }
+    if (target && target != xwindow)
+      xwindow = target;
     *result = hw_present();
     return 1;
+  }
   case GL_OP_GETFLOATV:
     if (hw_state != 1 || !i[1])
       return 0;
@@ -2530,16 +3338,30 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_TEXPARAMETERF:
     if (hw_state != 1)
       return 0;
-    glTexParameterf((GLenum)i[0], (GLenum)i[1], (GLfloat)d[2]);
+    if ((GLenum)i[1] == GL_TEXTURE_MIN_FILTER)
+      glTexParameterf((GLenum)i[0], (GLenum)i[1],
+                      (GLfloat)clamp_mipmap_filter((GLenum)i[0], (GLint)d[2]));
+    else
+      glTexParameterf((GLenum)i[0], (GLenum)i[1], (GLfloat)d[2]);
     break;
-  case GL_OP_TEXPARAMETERI:
+  case GL_OP_TEXPARAMETERI: {
     if (hw_state != 1)
       return 0;
-    glTexParameteri((GLenum)i[0], (GLenum)i[1], (GLint)i[2]);
+    if (getenv("EOM_TEX_DEBUG") && g_dbg_unit != GL_TEXTURE0)
+      fprintf(stderr, "[TEXOP] unit=%#x texparameteri target=%#x pname=%#x val=%#x\n",
+              (unsigned)g_dbg_unit, (unsigned)i[0], (unsigned)i[1], (unsigned)i[2]);
+    GLenum pname = (GLenum)i[1];
+    GLint val = (GLint)i[2];
+    if (pname == GL_TEXTURE_MIN_FILTER)
+      val = clamp_mipmap_filter((GLenum)i[0], val);
+    glTexParameteri((GLenum)i[0], pname, val);
     break;
+  }
   case GL_OP_PIXELSTOREI:
     if (hw_state != 1)
       return 0;
+    if (getenv("EOM_TEX_DEBUG"))
+      fprintf(stderr, "[PIXSTORE] pname=%#x value=%d\n", (unsigned)i[0], (int)i[1]);
     glPixelStorei((GLenum)i[0], (GLint)i[1]);
     break;
   case GL_OP_LINEWIDTH:
@@ -2571,6 +3393,10 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     if (hw_state != 1 || !i[0])
       return 0;
     const int64_t *a = (const int64_t *)(uintptr_t)i[0];
+    if (core_read_default_pixels((GLint)a[0], (GLint)a[1], (GLsizei)a[2],
+                                 (GLsizei)a[3], (GLenum)a[4], (GLenum)a[5],
+                                 (void *)(uintptr_t)a[6]))
+      break;
     glReadPixels((GLint)a[0], (GLint)a[1], (GLsizei)a[2], (GLsizei)a[3], (GLenum)a[4],
                  (GLenum)a[5], (void *)(uintptr_t)a[6]);
     break;
@@ -2586,6 +3412,19 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_DRAWARRAYS:
     if (hw_state != 1)
       return 0;
+    sanitize_texture_units();
+    if (getenv("EOM_TEX_DEBUG")) {
+      static int dn;
+      if (dn++ < 2000)
+        fprintf(stderr,
+                "[DRAWS] arrays a0=%#llx a1=%#llx a2=%#llx prog=%u "
+                "t0=%u a0=%u t1=%u a1=%u t2=%u a2=%u t3=%u a3=%u\n",
+                (unsigned long long)i[0], (unsigned long long)i[1],
+                (unsigned long long)i[2], g_dbg_prog, g_dbg_tex[0], g_dbg_arr[0],
+                g_dbg_tex[1], g_dbg_arr[1], g_dbg_tex[2], g_dbg_arr[2], g_dbg_tex[3],
+                g_dbg_arr[3]);
+    }
+    tex_debug_draw("arrays", (unsigned long)i[0], (unsigned long)i[2]);
     int converted = prepare_client_arrays(0, (GLint)i[1], (GLsizei)i[2], 0, NULL);
     glDrawArrays((GLenum)i[0], (GLint)i[1], (GLsizei)i[2]);
     if (converted)
@@ -2713,6 +3552,154 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_DRAWELEMENTS: {
     if (hw_state != 1)
       return 0;
+    sanitize_texture_units();
+    if (getenv("EOM_TEX_DEBUG") || getenv("EOM_ARR_DEBUG")) {
+      static int dn;
+      if (getenv("EOM_TEX_DEBUG") && dn++ < 2000)
+        fprintf(stderr,
+                "[DRAWS] elements a0=%#llx a1=%#llx a2=%#llx prog=%u "
+                "t0=%u a0=%u t1=%u a1=%u t2=%u a2=%u t3=%u a3=%u\n",
+                (unsigned long long)i[0], (unsigned long long)i[1],
+                (unsigned long long)i[2], g_dbg_prog, g_dbg_tex[0], g_dbg_arr[0],
+                g_dbg_tex[1], g_dbg_arr[1], g_dbg_tex[2], g_dbg_arr[2], g_dbg_tex[3],
+                g_dbg_arr[3]);
+      static int unidumped;
+      if (!unidumped && i[1] > 0x100 && g_dbg_arr[0]) {
+        unidumped = 1;
+        void (*gp)(GLuint, GLenum, GLint *) = resolve_gl_proc("glGetProgramiv");
+        void (*ga)(GLuint, GLuint, GLsizei, GLsizei *, GLint *, GLenum *, GLchar *) =
+            resolve_gl_proc("glGetActiveUniform");
+        GLint (*gul)(GLuint, const GLchar *) = resolve_gl_proc("glGetUniformLocation");
+        void (*gu)(GLuint, GLint, GLint *) = resolve_gl_proc("glGetUniformiv");
+        GLint nun = 0;
+        if (gp && ga && gul && gu) {
+          gp(g_dbg_prog, 0x8B86, &nun);
+          for (GLint k = 0; k < nun; k++) {
+            char nm[128] = {0};
+            GLint sz = 0;
+            GLenum ty = 0;
+            GLsizei ln = 0;
+            ga(g_dbg_prog, (GLuint)k, sizeof(nm), &ln, &sz, &ty, nm);
+            if (ty == 0x8B5E || ty == 0x8B5F || ty == 0x8B60 || ty == 0x8DC1 ||
+                ty == 0x8DC4 || ty == 0x9100) {
+              GLint loc = gul(g_dbg_prog, nm), unit = -1;
+              if (loc >= 0)
+                gu(g_dbg_prog, loc, &unit);
+              fprintf(stderr, "[UDRAW] prog=%u %s type=%#x unit=%d\n", g_dbg_prog, nm, ty,
+                      unit);
+            }
+          }
+        }
+        if (ga && gul && gu) {
+          GLfloat (*gfv)(GLuint, GLint, GLfloat *) = resolve_gl_proc("glGetUniformfv");
+          int shown = 0;
+          void (*gp2)(GLuint, GLenum, GLint *) = resolve_gl_proc("glGetProgramiv");
+          GLint nun2 = 0;
+          if (gp2)
+            gp2(g_dbg_prog, 0x8B86, &nun2);
+          for (GLint k = 0; k < nun2 && shown < 80; k++) {
+            char nm[128] = {0};
+            GLint sz = 0;
+            GLenum ty = 0;
+            GLsizei ln = 0;
+            ga(g_dbg_prog, (GLuint)k, sizeof(nm), &ln, &sz, &ty, nm);
+            GLint loc = gul(g_dbg_prog, nm);
+            if (loc < 0)
+              continue;
+            shown++;
+            if (gfv && (ty == 0x1406 || ty == 0x8B50 || ty == 0x8B51 || ty == 0x8B52)) {
+              GLfloat v[4] = {0, 0, 0, 0};
+              gfv(g_dbg_prog, loc, v);
+              fprintf(stderr, "[UVAL] %s = %g %g %g %g\n", nm, v[0], v[1], v[2], v[3]);
+            } else if (ty != 0x8B5C && ty != 0x8B5D && ty != 0x8B5B && ty != 0x8B5A) {
+              GLint v[4] = {0, 0, 0, 0};
+              gu(g_dbg_prog, loc, v);
+              fprintf(stderr, "[UVAL] %s = %d %d %d %d\n", nm, v[0], v[1], v[2], v[3]);
+            }
+          }
+        }
+        {
+          GLint vbo = 0, bsz = 0;
+          glGetIntegerv(0x8892 /* GL_ARRAY_BUFFER_BINDING */, &vbo);
+          void (*gbp)(GLenum, GLenum, GLint *) = resolve_gl_proc("glGetBufferParameteriv");
+          void (*gbs)(GLenum, GLintptr, GLsizeiptr, void *) =
+              resolve_gl_proc("glGetBufferSubData");
+          if (vbo && gbp && gbs) {
+            gbp(0x8892, 0x8760 /* GL_BUFFER_SIZE */, &bsz);
+            if (bsz > 0 && bsz <= (1 << 20)) {
+              unsigned char *vb = malloc((size_t)bsz);
+              if (vb) {
+                gbs(0x8892, 0, bsz, vb);
+                for (int vi = 0; vi < 4 && (vi + 1) * 40 <= bsz; vi++) {
+                  unsigned char *v = vb + (size_t)vi * 40;
+                  float *pos = (float *)v, *nrm = (float *)(v + 0xc), *tc = (float *)(v + 0x1c);
+                  unsigned short layer = *(unsigned short *)(v + 0x24);
+                  fprintf(stderr,
+                          "[VERT] %d pos=%g,%g,%g nrm=%g,%g,%g col=%u,%u,%u,%u tc=%g,%g "
+                          "layer=%u\n",
+                          vi, pos[0], pos[1], pos[2], nrm[0], nrm[1], nrm[2], v[0x18],
+                          v[0x19], v[0x1a], v[0x1b], tc[0], tc[1], layer);
+                }
+                free(vb);
+              }
+            }
+          }
+        }
+        GLint hb[2] = {0, 0};
+        for (int u = 0; u < 2; u++) {
+          glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+          glGetIntegerv(GL_TEXTURE_BINDING_2D, &hb[u]);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        fprintf(stderr, "[UDRAW] host 2d bindings unit0=%d unit1=%d\n", hb[0], hb[1]);
+        GLint arr = 0, aw = 0, ah = 0, ad = 0, amn = 0;
+        glGetIntegerv(0x8C1D /* TEXTURE_BINDING_2D_ARRAY */, &arr);
+        if (arr) {
+          glGetTexLevelParameteriv(0x8C1A /* TEXTURE_2D_ARRAY */, 0, GL_TEXTURE_WIDTH, &aw);
+          glGetTexLevelParameteriv(0x8C1A, 0, GL_TEXTURE_HEIGHT, &ah);
+          glGetTexLevelParameteriv(0x8C1A, 0, GL_TEXTURE_DEPTH, &ad);
+          glGetTexParameteriv(0x8C1A, GL_TEXTURE_MIN_FILTER, &amn);
+        }
+        fprintf(stderr, "[UDRAW] host array=%d %dx%dx%d min=%#x\n", arr, aw, ah, ad, amn);
+        if (arr && aw > 0 && ah > 0 && ad > 0 &&
+            (size_t)aw * (size_t)ah * (size_t)ad * 4 <= (1u << 20)) {
+          unsigned char *px = malloc((size_t)aw * (size_t)ah * (size_t)ad * 4);
+          if (px) {
+            glGetTexImage(0x8C1A, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            for (int l = 0; l < ad && l < 4; l++) {
+              unsigned long sr = 0, sg = 0, sb = 0;
+              int nz = 0;
+              size_t n = (size_t)aw * (size_t)ah;
+              for (size_t q = 0; q < n; q++) {
+                unsigned char *o = px + ((size_t)l * n + q) * 4;
+                sr += o[0];
+                sg += o[1];
+                sb += o[2];
+                if (o[0] || o[1] || o[2])
+                  nz++;
+              }
+              {
+                char path[64];
+                snprintf(path, sizeof(path), "/tmp/eom_arr_%d.ppm", l);
+                FILE *pf = fopen(path, "wb");
+                if (pf) {
+                  fprintf(pf, "P6\n%d %d\n255\n", (int)aw, (int)ah);
+                  for (size_t q = 0; q < n; q++) {
+                    unsigned char *o = px + ((size_t)l * n + q) * 4;
+                    fwrite(o, 1, 3, pf);
+                  }
+                  fclose(pf);
+                }
+              }
+              fprintf(stderr, "[UDRAW] array layer %d avg=%lu,%lu,%lu nonblack=%d/%zu\n", l,
+                      sr / n, sg / n, sb / n, nz, n);
+            }
+            free(px);
+          }
+        }
+      }
+    }
+    tex_debug_draw("elements", (unsigned long)i[0], (unsigned long)i[1]);
     const void *indices = (const void *)(uintptr_t)i[3];
     int converted = prepare_client_arrays(1, 0, (GLsizei)i[1], (GLenum)i[2], indices);
     int uploaded = upload_client_indices((GLenum)i[2], (GLsizei)i[1], indices);
@@ -2826,6 +3813,22 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_BINDTEXTURE:
     if (hw_state != 1)
       return 0;
+    {
+      int u = (int)g_dbg_unit - (int)GL_TEXTURE0;
+      if (u >= 0 && u < 8) {
+        if ((GLenum)i[0] == GL_TEXTURE_2D)
+          g_dbg_tex[u] = (GLuint)i[1];
+        else if ((GLenum)i[0] == 0x8C1A /* 2D array */)
+          g_dbg_arr[u] = (GLuint)i[1];
+      }
+    }
+    if (getenv("EOM_TEX_DEBUG")) {
+      static int bn;
+      if (bn++ < 200)
+        fprintf(stderr, "[TEXBIND] th=%p unit=%#x target=%#x tex=%u\n",
+                (void *)pthread_self(), (unsigned)g_dbg_unit, (unsigned)i[0],
+                (unsigned)i[1]);
+    }
     glBindTexture((GLenum)i[0], (GLuint)i[1]);
     break;
   case GL_OP_DELETETEXTURES:
@@ -2845,6 +3848,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
               (unsigned)a[2], (unsigned)ifmt, (unsigned)a[6], (unsigned)fmt);
     glTexImage2D((GLenum)a[0], (GLint)a[1], ifmt, (GLsizei)a[3], (GLsizei)a[4],
                  (GLint)a[5], fmt, (GLenum)a[7], (const void *)(uintptr_t)a[8]);
+    tex_debug_upload(0, a);
     break;
   }
   case GL_OP_TEXSUBIMAGE2D: {
@@ -2856,6 +3860,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     core_tex_formats(&ifmt, &fmt, 0);
     glTexSubImage2D((GLenum)a[0], (GLint)a[1], (GLint)a[2], (GLint)a[3], (GLsizei)a[4],
                     (GLsizei)a[5], fmt, (GLenum)a[7], (const void *)(uintptr_t)a[8]);
+    tex_debug_upload(1, a);
     break;
   }
   case GL_OP_COMPRESSEDTEXSUBIMAGE2D: {
@@ -2886,11 +3891,16 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       return 0;
     glTexParameterfv((GLenum)i[0], (GLenum)i[1], (const GLfloat *)(uintptr_t)i[2]);
     break;
-  case GL_OP_TEXPARAMETERIV:
+  case GL_OP_TEXPARAMETERIV: {
     if (hw_state != 1 || !i[2])
       return 0;
-    glTexParameteriv((GLenum)i[0], (GLenum)i[1], (const GLint *)(uintptr_t)i[2]);
+    GLenum pname = (GLenum)i[1];
+    GLint val = *(const GLint *)(uintptr_t)i[2];
+    if (pname == GL_TEXTURE_MIN_FILTER)
+      val = clamp_mipmap_filter((GLenum)i[0], val);
+    glTexParameteriv((GLenum)i[0], pname, &val);
     break;
+  }
   case GL_OP_BLENDFUNC:
     if (hw_state != 1)
       return 0;
@@ -3076,7 +4086,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       *result = 1;
       return 1;
     }
-    *result = core_make_current(win_w, win_h);
+    *result = core_make_current(win_w, win_h, (int)i[2]);
     if (getenv("EOM_GL_CALLS")) {
       GLint mm = 0;
       GLdouble pr[16] = {0}, mvd[16] = {0};
@@ -3086,7 +4096,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       fprintf(stderr, "[GL-MC] win=%#lx mode=%#x proj0=%g mv0=%g mv5=%g mv12=%g\n",
               (unsigned long)xwindow, (unsigned)mm, pr[0], mvd[0], mvd[5], mvd[12]);
     }
-    if (getenv("ELFONMAC_DEBUG"))
+    if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GL_CALLS"))
       fprintf(stderr, "[GL-EGL] makecurrent win=%#lx offscreen=%d bounds=%d %dx%d ok=%lld\n",
               (unsigned long)xwindow, offscreen, bounds, win_w, win_h, (long long)*result);
     return 1;
@@ -3398,12 +4408,23 @@ int eom_x11_present_rgba(uint64_t window, const uint8_t *pixels, uint32_t width,
 
 int eom_x11_present_argb32(uint64_t window, const uint8_t *pixels, uint32_t width,
                            uint32_t height) {
+  return eom_x11_present_argb32_at(window, pixels, width, height, 0, 0);
+}
+
+int eom_x11_present_argb32_at(uint64_t window, const uint8_t *pixels, uint32_t width,
+                             uint32_t height, int dx, int dy) {
   uint32_t window_width = 0, window_height = 0;
-  if (!pixels || !eom_x11_window_bounds(window, &window_width, &window_height) ||
-      width > window_width || height > window_height || !ensure_xdisplay())
+  if (!pixels || dx < 0 || dy < 0 || !eom_x11_window_bounds(window, &window_width, &window_height) ||
+      width > window_width || height > window_height || !ensure_xdisplay()) {
+    if (getenv("ELFONMAC_DEBUG") || getenv("EOM_X11_PRESENT_DEBUG"))
+      fprintf(stderr, "[X11-PRESENT] argb32 early win=%#llx req=%ux%u have=%ux%u pixels=%p "
+                      "xdisplay=%p\n",
+              (unsigned long long)window, width, height, window_width, window_height,
+              (const void *)pixels, (void *)xdisplay);
     return 0;
-  return eom_x11_present_window_fmt(xdisplay, (Window)window, pixels, width, height, width * 4,
-                                    EOM_X11_FMT_ARGB32);
+  }
+  return eom_x11_present_window_fmt_at(xdisplay, (Window)window, pixels, width, height, width * 4,
+                                      EOM_X11_FMT_ARGB32, dx, dy);
 }
 
 /* Chamada GL com argumentos em registradores (shim register-based). */

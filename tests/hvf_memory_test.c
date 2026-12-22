@@ -78,7 +78,13 @@ int main(void)
     assert(m->ram[f] == 'a' && m->icache_dirty);
     assert(hvf_access(m, f, 1, HVF_PAGE_X));
     assert(!hvf_access(m, f, 1, HVF_PAGE_W));
-    assert(hvf_mprotect(m, f, 4096, 7) == -22);
+    /* Wine-style W^X emulation: W+X is accepted but the page is mapped with
+     * one side at a time; faults flip it. */
+    assert(hvf_mprotect(m, f, 4096, 7) == 0);
+    assert(hvf_wx_flip(m, f, 0) == 0);
+    assert(hvf_wx_flip(m, f, 1) == 1);
+    assert(hvf_wx_flip(m, f, 1) == 0);
+    assert(hvf_wx_flip(m, f, 0) == 1);
     assert(hvf_mmap_file(m, f, 8192, 7, 0x12, fd, 0) == -22);
     assert(hvf_access(m, f, 1, HVF_PAGE_X));
     assert(hvf_munmap(m, f, 4096) == 0);

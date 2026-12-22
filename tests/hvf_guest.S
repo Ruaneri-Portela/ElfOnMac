@@ -146,9 +146,10 @@ _start:
     svc #0
     cmn x0, #14
     b.ne fail
-    mov x8, #220 // clone is not supported by the single-vCPU runner
+    // Invalid legacy clone args (bogus exit signal and unaligned stack).
+    mov x8, #220
     svc #0
-    cmn x0, #38
+    cmn x0, #22
     b.ne fail
     mov w0, w21
     mov x1, #0

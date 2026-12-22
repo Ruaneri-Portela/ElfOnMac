@@ -32,6 +32,7 @@ struct eom_peer_vm_req {
 };
 /* Status word the server sends first: 0 or a negative Linux errno. */
 #define EOM_PEER_VM_OK 0
+#define EOM_PEER_VM_EPERM (-1)
 #define EOM_PEER_VM_EFAULT (-14)
 #define EOM_PEER_VM_EINVAL (-22)
 

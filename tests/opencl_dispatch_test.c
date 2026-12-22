@@ -37,6 +37,12 @@ int main(void) {
          CL_INVALID_CONTEXT);
   assert(dispatch(EOM_CL_GET_KERNEL_WORK_GROUP_INFO, 1, 1, 0, 0) == CL_INVALID_KERNEL);
   assert(dispatch(EOM_CL_GET_EXTENSION_FUNCTION_ADDRESS, 0, 0, 0, 0) == CL_INVALID_VALUE);
+  assert(dispatch(EOM_CL_RELEASE_EVENT, 1, 0, 0, 0) == CL_INVALID_EVENT);
+  assert(dispatch(EOM_CL_RETAIN_EVENT, 1, 0, 0, 0) == CL_INVALID_EVENT);
+  assert(dispatch(EOM_CL_GET_EVENT_INFO, 1, 0, 0, 0) == CL_INVALID_EVENT);
+  assert(dispatch(EOM_CL_GET_EVENT_PROFILING_INFO, 1, 0, 0, 0) == CL_INVALID_EVENT);
+  assert(dispatch(EOM_CL_SET_USER_EVENT_STATUS, 1, 0, 0, 0) == CL_INVALID_EVENT);
+  assert(dispatch(EOM_CL_WAIT_FOR_EVENTS, 0, 0, 0, 0) == CL_INVALID_VALUE);
 
   uintptr_t platform_token =
       eom_opencl_handle_insert(EOM_OPENCL_HANDLE_PLATFORM, UINT64_C(0x12345678));

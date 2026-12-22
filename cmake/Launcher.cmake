@@ -34,6 +34,7 @@ set(COMMON_SOURCES
   src/lib/proc/peer_channel.c
 
   src/lib/sys/host_compat.c
+  src/lib/sys/pointer_lock.c
   src/lib/fs/path_resolver.c
   src/lib/bind/libc/bridge.c
   src/lib/bind/libc/startup.S

@@ -30,6 +30,15 @@ versions in sync.
       virtual-credential layer (they already failed before `--no-root`).
 - [ ] HVF `getgroups` is still unsupported.
 
+## Firefox
+
+- [x] Environment set by the guest survives exec into child processes.
+- [x] Fork child no longer touches shared registry locks before returning.
+- [ ] Headless startup still spins after the content process launches
+      (`about:blank` never finishes); the fork-server exec-info handshake
+      fails intermittently.
+- [ ] Guest VA-API test cannot open the render node (`renderDeviceFD`).
+
 ## Documentation
 
 - [x] `USAGE`, `TESTING` and `X11_PULSEAUDIO` updated in EN/PT-BR.

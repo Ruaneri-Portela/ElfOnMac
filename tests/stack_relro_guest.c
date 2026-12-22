@@ -5,6 +5,7 @@
 #include <elf.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <unistd.h>
@@ -21,7 +22,10 @@ static int failures;
     }                                                                                              \
   } while (0)
 
-/* Permissions of the /proc/self/maps range containing addr. */
+/* Permissions of the /proc/self/maps range containing addr. Parsed with
+ * strtoul instead of sscanf: the optional libc stub does not implement
+ * variadic functions on x86-64, and this check is about mappings, not
+ * about the stub's printf family. */
 static int mapping_perms(uintptr_t addr, char perms[5]) {
   FILE *f = fopen("/proc/self/maps", "r");
   if (!f)
@@ -29,10 +33,16 @@ static int mapping_perms(uintptr_t addr, char perms[5]) {
   char line[512];
   int found = -1;
   while (fgets(line, sizeof(line), f)) {
-    unsigned long lo = 0, hi = 0;
-    char p[5] = {0};
-    if (sscanf(line, "%lx-%lx %4s", &lo, &hi, p) == 3 && addr >= lo && addr < hi) {
-      memcpy(perms, p, 5);
+    char *end = NULL;
+    unsigned long lo = strtoul(line, &end, 16);
+    if (!end || *end != '-')
+      continue;
+    unsigned long hi = strtoul(end + 1, &end, 16);
+    if (!end || *end != ' ')
+      continue;
+    if (addr >= lo && addr < hi) {
+      memcpy(perms, end + 1, 4);
+      perms[4] = 0;
       found = 0;
       break;
     }

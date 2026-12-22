@@ -23,6 +23,8 @@ set(EOM_ROOT "${PROJECT_SOURCE_DIR}")
 set(EOM_CORE "${EOM_ROOT}/src/lib/core")
 
 eom_regression(threading threading_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
+eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
+set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
 eom_regression(libc_stat_abi libc_stat_abi_test.c)
 eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/bind/libc/allocator.c)
@@ -85,7 +87,8 @@ if(APPLE)
     ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
     ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
+    ${EOM_ROOT}/src/lib/fs/drm_device.c)
   target_link_libraries(vulkan_dispatch_test PRIVATE
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
     "-framework OpenGL" "-framework CoreVideo" "-framework IOSurface"
@@ -97,7 +100,8 @@ if(APPLE)
     ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
     ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
+    ${EOM_ROOT}/src/lib/fs/drm_device.c)
   target_compile_definitions(vulkan_import_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
   target_link_libraries(vulkan_import_test PRIVATE
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
@@ -113,7 +117,8 @@ if(APPLE)
     ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
     ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
+    ${EOM_ROOT}/src/lib/fs/drm_device.c)
   target_compile_definitions(vulkan_present_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
   target_link_libraries(vulkan_present_test PRIVATE
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
@@ -125,6 +130,12 @@ if(APPLE)
   # the valid swapchain images scaled into the resized window.
   add_test(NAME vulkan_resize_regression COMMAND vulkan_present_test)
   set_tests_properties(vulkan_resize_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+  # Native Cocoa/Metal presentation (D4): visible NSWindow + CAMetalLayer, a
+  # real swapchain, a GPU-cleared frame presented, then a window resize that
+  # must invalidate the old swapchain. Skips (77) without ICD/Metal.
+  add_test(NAME vulkan_native_present_regression COMMAND vulkan_present_test)
+  set_tests_properties(vulkan_native_present_regression PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "EOM_VK_NATIVE_TEST=1")
   eom_regression(opencl_memory opencl_memory_test.c
     ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
   eom_regression(opencl_dispatch opencl_dispatch_test.c
@@ -262,6 +273,19 @@ if(EXISTS "${CMAKE_BINARY_DIR}/modules/va/elfonmac_drv_video.so" AND
     --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/va_buffer_handle_guest.py)
   set_tests_properties(va_buffer_handle_regression PROPERTIES TIMEOUT 60)
+  add_test(NAME va_surface_formats_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine" --vaapi
+    --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/va_surface_formats_guest.py)
+  set_tests_properties(va_surface_formats_regression PROPERTIES TIMEOUT 60)
+  # Legacy vaPutSurface presentation into a real X11 window, verified with
+  # XGetImage (exits 77 without a display).
+  add_test(NAME va_put_surface_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine"
+    --x11 --vaapi --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/va_put_surface_guest.py)
+  set_tests_properties(va_put_surface_regression PROPERTIES
+    TIMEOUT 60 SKIP_RETURN_CODE 77)
 endif()
 
 # EGL DMA-BUF import + glEGLImageTargetTexture2DOES through the guest GL shims.
@@ -273,6 +297,26 @@ if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
     --x11 --gpu --vaapi --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/egl_dmabuf_import_guest.py)
   set_tests_properties(egl_dmabuf_import_regression PROPERTIES
+    TIMEOUT 60 SKIP_RETURN_CODE 77)
+endif()
+
+# EGL pbuffer make-current: the pbuffer sentinel must never be queried as an
+# X11 window (VLC's OpenGL probe aborted with BadWindow before the fix).
+if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/assets/eom-alpine/usr/bin/python3")
+  add_test(NAME egl_pbuffer_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine"
+    --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/egl_pbuffer_guest.py)
+  set_tests_properties(egl_pbuffer_regression PROPERTIES
+    TIMEOUT 60 SKIP_RETURN_CODE 77)
+  # NPOT advertisement + GL_UNPACK_ROW_LENGTH forwarding, checked at pixel
+  # level for RGBA (subpictures) and GL_RED (video planes).
+  add_test(NAME gl_rowlen_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine"
+    --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/gl_rowlen_guest.py)
+  set_tests_properties(gl_rowlen_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77)
 endif()
 
@@ -322,6 +366,40 @@ if(APPLE AND EOM_ZIG AND EOM_FFMPEG_ABI_OK AND EOM_GUEST_TARGET AND EOM_GUEST_RO
     /mnt/eom-bin/vulkan_prime_guest.elf /mnt/eom-tests/media/h264_64x64.h264)
   set_tests_properties(vulkan_prime_guest_regression PROPERTIES
     FIXTURES_REQUIRED vulkan_prime_guest TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
+
+# pthread_cancel must interrupt the waits a library hits while tearing down
+# threads (condvar, semaphore, pipe read). The guest arms alarm(20), so a lost
+# wake turns into a failed test instead of a hung one.
+if(EOM_ZIG AND EOM_GUEST_TARGET)
+  set(EOM_CANCEL_GUEST "${CMAKE_CURRENT_BINARY_DIR}/cancel_guest.elf")
+  add_custom_command(
+    OUTPUT "${EOM_CANCEL_GUEST}"
+    COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -O1 -pthread
+            -o "${EOM_CANCEL_GUEST}" "${CMAKE_CURRENT_SOURCE_DIR}/cancel_guest.c"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cancel_guest.c"
+    COMMENT "Building the guest pthread_cancel probe"
+    VERBATIM)
+  add_custom_target(cancel_guest_elf DEPENDS "${EOM_CANCEL_GUEST}")
+  add_test(NAME cancel_guest_build
+    COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target cancel_guest_elf)
+  set_tests_properties(cancel_guest_build PROPERTIES
+    FIXTURES_SETUP cancel_guest TIMEOUT 300)
+  add_test(NAME cancel_guest_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> "${EOM_CANCEL_GUEST}")
+  set_tests_properties(cancel_guest_regression PROPERTIES
+    FIXTURES_REQUIRED cancel_guest TIMEOUT 90)
+endif()
+
+# VLC 3.0 shutdown: after EOF the player must exit on its own. The decoder
+# parks with a pending cancellation, so the cancel signal must interrupt its
+# futex wait (docs/GPU_INTEROP.md 8.12). Skips (77) without the rootfs.
+if(APPLE AND TARGET ElfOnMac AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+  add_test(NAME vlc_shutdown_regression COMMAND
+    /usr/bin/python3 "${CMAKE_CURRENT_SOURCE_DIR}/vlc_shutdown_guest.py"
+    $<TARGET_FILE:ElfOnMac>)
+  set_tests_properties(vlc_shutdown_regression PROPERTIES
+    TIMEOUT 60 SKIP_RETURN_CODE 77)
 endif()
 
 # Guest OpenCL kernel execution: clBuildProgram + NDRange + buffer
@@ -423,7 +501,55 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
       --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles_resize_probe.elf)
     set_tests_properties(gles_resize_regression PROPERTIES
       FIXTURES_REQUIRED gles_resize TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+    # MSAA window present: the 4x bridge FBO is resolved before hw_present and
+    # the window content is checked with XGetImage (77 without a display).
+    set(EOM_GLES_MSAA_ELF "${EOM_GLES_GUEST_DIR}/gles_msaa_present_probe.elf")
+    add_custom_command(
+      OUTPUT "${EOM_GLES_MSAA_ELF}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${EOM_GLES_GUEST_DIR}"
+      COMMAND ${EOM_ZIG} cc ${EOM_GLES_COMMON} -o "${EOM_GLES_MSAA_ELF}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/gles_msaa_present_probe.c"
+              -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libX11.so.6 -l:libc.so
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles_msaa_present_probe.c"
+              "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+      COMMENT "Building the guest EGL/GLES3 MSAA present probe"
+      VERBATIM)
+    add_custom_target(gles_msaa_present_guest DEPENDS "${EOM_GLES_MSAA_ELF}")
+    add_test(NAME gles_msaa_present_build COMMAND
+      ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target gles_msaa_present_guest)
+    set_tests_properties(gles_msaa_present_build PROPERTIES
+      FIXTURES_SETUP gles_msaa_present TIMEOUT 300)
+    add_test(NAME gles_msaa_present_regression COMMAND
+      $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --x11 --gpu
+      --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles_msaa_present_probe.elf)
+    set_tests_properties(gles_msaa_present_regression PROPERTIES
+      FIXTURES_REQUIRED gles_msaa_present TIMEOUT 60 SKIP_RETURN_CODE 77)
   endif()
+
+  # ES3: EGL config/context bits plus VAO, sampler objects, glTexStorage2D and
+  # ES3 shaders on an EGL pbuffer (no X display needed).
+  set(EOM_GLES3_ELF "${EOM_GLES_GUEST_DIR}/gles3_probe.elf")
+  add_custom_command(
+    OUTPUT "${EOM_GLES3_ELF}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${EOM_GLES_GUEST_DIR}"
+    COMMAND ${EOM_ZIG} cc ${EOM_GLES_COMMON} -o "${EOM_GLES3_ELF}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/gles3_probe.c"
+            -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libc.so
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles3_probe.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+    COMMENT "Building the guest EGL/GLES3 probe"
+    VERBATIM)
+  add_custom_target(gles3_guest DEPENDS "${EOM_GLES3_ELF}")
+  add_test(NAME gles3_build COMMAND
+    ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target gles3_guest)
+  set_tests_properties(gles3_build PROPERTIES
+    FIXTURES_SETUP gles3 TIMEOUT 300)
+  add_test(NAME gles3_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu
+    --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles3_probe.elf)
+  set_tests_properties(gles3_regression PROPERTIES
+    FIXTURES_REQUIRED gles3 TIMEOUT 60)
 endif()
 
 # Real OpenAL device/capability smoke through the guest shim (the script

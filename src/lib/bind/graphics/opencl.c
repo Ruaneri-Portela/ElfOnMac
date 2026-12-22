@@ -10,6 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Older Apple OpenCL headers do not declare this channel order. */
+#ifndef CL_ABGR
+#define CL_ABGR 0x10C3
+#endif
+
 #define EOM_OPENCL_MAX_ITEMS 4096U
 #define EOM_OPENCL_MAX_TEXT (16U * 1024U * 1024U)
 
@@ -132,8 +137,121 @@ static cl_int validate_optional_output(uint64_t address, size_t size) {
   return !address || valid_range(address, size, 1) ? CL_SUCCESS : CL_INVALID_VALUE;
 }
 
-static int events_unsupported(uint64_t wait_count, uint64_t wait_list, uint64_t event_out) {
-  return wait_count || wait_list || event_out;
+static pthread_mutex_t eom_opencl_dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Translates a guest wait list into host events. The host retains the events
+ * it needs while the command is queued, so the array is only valid for the
+ * duration of the enqueue call. `list_error` is returned for an unreadable
+ * list and `handle_error` for a token that is not a live event. */
+static cl_int translate_events(cl_uint count, uint64_t guest_address, cl_event **native,
+                               cl_int list_error, cl_int handle_error) {
+  *native = NULL;
+  if (!count)
+    return CL_SUCCESS;
+  if (!guest_address || count > EOM_OPENCL_MAX_ITEMS ||
+      !valid_range(guest_address, (size_t)count * sizeof(uint64_t), 0))
+    return list_error;
+  cl_event *items = calloc(count, sizeof(*items));
+  if (!items)
+    return CL_OUT_OF_HOST_MEMORY;
+  const uint64_t *guest = (const uint64_t *)(uintptr_t)guest_address;
+  for (cl_uint i = 0; i < count; ++i) {
+    uintptr_t handle = lookup_handle(EOM_OPENCL_HANDLE_EVENT, guest[i]);
+    if (!handle) {
+      free(items);
+      return handle_error;
+    }
+    items[i] = (cl_event)handle;
+  }
+  *native = items;
+  return CL_SUCCESS;
+}
+
+/* Drops the dispatch lock while a blocking command completes. The command
+ * event (and the command itself) keep the queue and memory objects alive, so
+ * another guest thread can still submit the commands this one waits for. */
+static cl_int wait_for_command(cl_event command) {
+  pthread_mutex_unlock(&eom_opencl_dispatch_lock);
+  cl_int error = clWaitForEvents(1, &command);
+  pthread_mutex_lock(&eom_opencl_dispatch_lock);
+  return error;
+}
+
+/* Consumes the host reference of `event` into the guest handle table, or
+ * releases it when the guest did not ask for an event. */
+static cl_int publish_event(cl_event event, uint64_t guest_address) {
+  if (!event)
+    return CL_SUCCESS;
+  if (!guest_address) {
+    clReleaseEvent(event);
+    return CL_SUCCESS;
+  }
+  uintptr_t token = eom_opencl_handle_insert(EOM_OPENCL_HANDLE_EVENT, (uintptr_t)event);
+  if (!token) {
+    clReleaseEvent(event);
+    return CL_OUT_OF_RESOURCES;
+  }
+  memcpy((void *)(uintptr_t)guest_address, &token, sizeof(token));
+  return CL_SUCCESS;
+}
+
+static cl_int finish_enqueue(cl_int error, cl_event command, uint64_t guest_event) {
+  if (error != CL_SUCCESS) {
+    if (command)
+      clReleaseEvent(command);
+    return error;
+  }
+  return publish_event(command, guest_event);
+}
+
+/* clGetEventInfo parameters that return a host object pointer are translated
+ * back to the guest token; host pointers never cross the bridge. */
+static cl_int translate_event_object(cl_event event, cl_event_info param, size_t size,
+                                     uint64_t value_address, uint64_t actual_address,
+                                     eom_opencl_handle_type type) {
+  if (!value_address)
+    return clGetEventInfo(event, param, size, NULL, (size_t *)(uintptr_t)actual_address);
+  if (size < sizeof(uintptr_t))
+    return CL_INVALID_VALUE;
+  uintptr_t native_object = 0;
+  size_t actual = 0;
+  cl_int error =
+      clGetEventInfo(event, param, sizeof(native_object), &native_object, &actual);
+  if (error != CL_SUCCESS)
+    return error;
+  uintptr_t guest_object = native_object ? eom_opencl_handle_find(type, native_object) : 0;
+  memcpy((void *)(uintptr_t)value_address, &guest_object, sizeof(guest_object));
+  if (actual_address) {
+    actual = sizeof(guest_object);
+    memcpy((void *)(uintptr_t)actual_address, &actual, sizeof(actual));
+  }
+  return CL_SUCCESS;
+}
+
+/* Bytes per image element, from the format the host driver reports for the
+ * image. 0 when the format is unknown. */
+static size_t image_element_size(cl_mem memory) {
+  cl_image_format format;
+  if (clGetImageInfo(memory, CL_IMAGE_FORMAT, sizeof(format), &format, NULL) != CL_SUCCESS)
+    return 0;
+  size_t channels;
+  switch (format.image_channel_order) {
+  case CL_R: case CL_A: case CL_INTENSITY: case CL_LUMINANCE: case CL_Rx: channels = 1; break;
+  case CL_RG: case CL_RA: channels = 2; break;
+  case CL_RGB: channels = 3; break;
+  case CL_RGBA: case CL_ARGB: case CL_BGRA: case CL_RGBx: channels = 4; break;
+  default: return 0;
+  }
+  size_t bytes;
+  switch (format.image_channel_data_type) {
+  case CL_UNORM_INT8: case CL_SNORM_INT8:
+  case CL_SIGNED_INT8: case CL_UNSIGNED_INT8: bytes = 1; break;
+  case CL_UNORM_INT16: case CL_SNORM_INT16: case CL_HALF_FLOAT:
+  case CL_SIGNED_INT16: case CL_UNSIGNED_INT16: bytes = 2; break;
+  case CL_SIGNED_INT32: case CL_UNSIGNED_INT32: case CL_FLOAT: bytes = 4; break;
+  default: return 0;
+  }
+  return channels * bytes;
 }
 
 static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
@@ -450,6 +568,72 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
       memcpy((void *)(uintptr_t)a[5], &host_error, sizeof(host_error));
     return native && host_error == CL_SUCCESS ? (int64_t)guest : 0;
   }
+  case EOM_CL_ENQUEUE_READ_IMAGE:
+  case EOM_CL_ENQUEUE_WRITE_IMAGE: {
+    uintptr_t queue = lookup_handle(EOM_OPENCL_HANDLE_QUEUE, a[0]);
+    uintptr_t memory = lookup_handle(EOM_OPENCL_HANDLE_MEMORY, a[1]);
+    if (!queue)
+      return CL_INVALID_COMMAND_QUEUE;
+    if (!memory)
+      return CL_INVALID_MEM_OBJECT;
+    if (!a[2] || !a[3] || !a[6] || a[7] > CL_TRUE ||
+        validate_optional_output(a[10], sizeof(uint64_t)) != CL_SUCCESS ||
+        !valid_range(a[2], 3 * sizeof(size_t), 0) ||
+        !valid_range(a[3], 3 * sizeof(size_t), 0))
+      return CL_INVALID_VALUE;
+    size_t origin[3], region[3];
+    memcpy(origin, (const void *)(uintptr_t)a[2], sizeof(origin));
+    memcpy(region, (const void *)(uintptr_t)a[3], sizeof(region));
+    size_t element = image_element_size((cl_mem)memory);
+    if (!element || !region[0] || !region[1] || !region[2] ||
+        region[0] > SIZE_MAX / element)
+      return CL_INVALID_VALUE;
+    size_t row_bytes = region[0] * element;
+    size_t row = a[4] ? (size_t)a[4] : row_bytes;
+    if (row < row_bytes || region[1] > SIZE_MAX / row)
+      return CL_INVALID_VALUE;
+    size_t slice = a[5] ? (size_t)a[5] : row * region[1];
+    if (slice < row * region[1] ||
+        (region[2] > 1 && slice > (SIZE_MAX - row * (region[1] - 1)) / (region[2] - 1)))
+      return CL_INVALID_VALUE;
+    size_t bytes = slice * (region[2] - 1) + row * (region[1] - 1) + row_bytes;
+    if (!valid_range(a[6], bytes, request.operation == EOM_CL_ENQUEUE_READ_IMAGE))
+      return CL_INVALID_VALUE;
+    cl_event *waits = NULL;
+    cl_int error = translate_events((cl_uint)a[8], a[9], &waits, CL_INVALID_EVENT_WAIT_LIST,
+                                    CL_INVALID_EVENT_WAIT_LIST);
+    if (error != CL_SUCCESS)
+      return error;
+    cl_event command = NULL;
+    cl_bool blocking = (cl_bool)a[7];
+    int reading = request.operation == EOM_CL_ENQUEUE_READ_IMAGE;
+    if (blocking && a[8]) {
+      if (reading)
+        error = clEnqueueReadImage((cl_command_queue)queue, (cl_mem)memory, CL_FALSE,
+                                   origin, region, (size_t)a[4], (size_t)a[5],
+                                   (void *)(uintptr_t)a[6], (cl_uint)a[8], waits,
+                                   &command);
+      else
+        error = clEnqueueWriteImage((cl_command_queue)queue, (cl_mem)memory, CL_FALSE,
+                                    origin, region, (size_t)a[4], (size_t)a[5],
+                                    (const void *)(uintptr_t)a[6], (cl_uint)a[8], waits,
+                                    &command);
+      if (error == CL_SUCCESS)
+        error = wait_for_command(command);
+    } else if (reading) {
+      error = clEnqueueReadImage((cl_command_queue)queue, (cl_mem)memory, blocking, origin,
+                                 region, (size_t)a[4], (size_t)a[5],
+                                 (void *)(uintptr_t)a[6], (cl_uint)a[8], waits,
+                                 a[10] ? &command : NULL);
+    } else {
+      error = clEnqueueWriteImage((cl_command_queue)queue, (cl_mem)memory, blocking, origin,
+                                  region, (size_t)a[4], (size_t)a[5],
+                                  (const void *)(uintptr_t)a[6], (cl_uint)a[8], waits,
+                                  a[10] ? &command : NULL);
+    }
+    free(waits);
+    return finish_enqueue(error, command, a[10]);
+  }
   case EOM_CL_RELEASE_MEM_OBJECT: {
     uintptr_t native = lookup_handle(EOM_OPENCL_HANDLE_MEMORY, a[0]);
     if (!native)
@@ -467,15 +651,44 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
       return CL_INVALID_COMMAND_QUEUE;
     if (!memory)
       return CL_INVALID_MEM_OBJECT;
-    if (!a[2] || a[4] > SIZE_MAX ||
+    if (a[2] > CL_TRUE || a[4] > SIZE_MAX ||
         !valid_range(a[5], (size_t)a[4], request.operation == EOM_CL_ENQUEUE_READ_BUFFER) ||
-        events_unsupported(a[6], a[7], a[8]))
+        validate_optional_output(a[8], sizeof(uint64_t)) != CL_SUCCESS)
       return CL_INVALID_VALUE;
-    if (request.operation == EOM_CL_ENQUEUE_WRITE_BUFFER)
-      return clEnqueueWriteBuffer((cl_command_queue)queue, (cl_mem)memory, CL_TRUE, (size_t)a[3],
-                                  (size_t)a[4], (const void *)(uintptr_t)a[5], 0, NULL, NULL);
-    return clEnqueueReadBuffer((cl_command_queue)queue, (cl_mem)memory, CL_TRUE, (size_t)a[3],
-                               (size_t)a[4], (void *)(uintptr_t)a[5], 0, NULL, NULL);
+    cl_event *waits = NULL;
+    cl_int error = translate_events((cl_uint)a[6], a[7], &waits, CL_INVALID_EVENT_WAIT_LIST,
+                                    CL_INVALID_EVENT_WAIT_LIST);
+    if (error != CL_SUCCESS)
+      return error;
+    cl_event command = NULL;
+    cl_bool blocking = (cl_bool)a[2];
+    if (blocking && a[6]) {
+      /* Enqueue without blocking, then wait with the dispatch lock dropped:
+       * a blocking read whose wait list depends on another guest thread must
+       * not deadlock that thread against the dispatch lock. */
+      if (request.operation == EOM_CL_ENQUEUE_WRITE_BUFFER)
+        error = clEnqueueWriteBuffer((cl_command_queue)queue, (cl_mem)memory, CL_FALSE,
+                                     (size_t)a[3], (size_t)a[4],
+                                     (const void *)(uintptr_t)a[5], (cl_uint)a[6], waits,
+                                     &command);
+      else
+        error = clEnqueueReadBuffer((cl_command_queue)queue, (cl_mem)memory, CL_FALSE,
+                                    (size_t)a[3], (size_t)a[4], (void *)(uintptr_t)a[5],
+                                    (cl_uint)a[6], waits, &command);
+      if (error == CL_SUCCESS)
+        error = wait_for_command(command);
+    } else if (request.operation == EOM_CL_ENQUEUE_WRITE_BUFFER) {
+      error = clEnqueueWriteBuffer((cl_command_queue)queue, (cl_mem)memory, blocking,
+                                   (size_t)a[3], (size_t)a[4],
+                                   (const void *)(uintptr_t)a[5], (cl_uint)a[6], waits,
+                                   a[8] ? &command : NULL);
+    } else {
+      error = clEnqueueReadBuffer((cl_command_queue)queue, (cl_mem)memory, blocking,
+                                  (size_t)a[3], (size_t)a[4], (void *)(uintptr_t)a[5],
+                                  (cl_uint)a[6], waits, a[8] ? &command : NULL);
+    }
+    free(waits);
+    return finish_enqueue(error, command, a[8]);
   }
   case EOM_CL_CREATE_PROGRAM_WITH_SOURCE: {
     uintptr_t context = lookup_handle(EOM_OPENCL_HANDLE_CONTEXT, a[0]);
@@ -675,7 +888,8 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
     if (a[2] > 3)
       return CL_INVALID_WORK_DIMENSION;
     cl_uint dimensions = (cl_uint)a[2];
-    if (!dimensions || dimensions > 3 || events_unsupported(a[6], a[7], a[8]) ||
+    if (!dimensions || dimensions > 3 ||
+        validate_optional_output(a[8], sizeof(uint64_t)) != CL_SUCCESS ||
         !valid_range(a[4], dimensions * sizeof(size_t), 0) ||
         (a[3] && !valid_range(a[3], dimensions * sizeof(size_t), 0)) ||
         (a[5] && !valid_range(a[5], dimensions * sizeof(size_t), 0)))
@@ -686,12 +900,30 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
       memcpy(offset, (const void *)(uintptr_t)a[3], dimensions * sizeof(size_t));
     if (a[5])
       memcpy(local, (const void *)(uintptr_t)a[5], dimensions * sizeof(size_t));
-    return clEnqueueNDRangeKernel((cl_command_queue)queue, (cl_kernel)kernel, dimensions,
-                                  a[3] ? offset : NULL, global, a[5] ? local : NULL, 0, NULL, NULL);
+    cl_event *waits = NULL;
+    cl_int error = translate_events((cl_uint)a[6], a[7], &waits, CL_INVALID_EVENT_WAIT_LIST,
+                                    CL_INVALID_EVENT_WAIT_LIST);
+    if (error != CL_SUCCESS)
+      return error;
+    cl_event command = NULL;
+    error = clEnqueueNDRangeKernel((cl_command_queue)queue, (cl_kernel)kernel, dimensions,
+                                   a[3] ? offset : NULL, global, a[5] ? local : NULL,
+                                   (cl_uint)a[6], waits, a[8] ? &command : NULL);
+    free(waits);
+    return finish_enqueue(error, command, a[8]);
   }
   case EOM_CL_FINISH: {
     uintptr_t queue = lookup_handle(EOM_OPENCL_HANDLE_QUEUE, a[0]);
-    return queue ? clFinish((cl_command_queue)queue) : CL_INVALID_COMMAND_QUEUE;
+    if (!queue)
+      return CL_INVALID_COMMAND_QUEUE;
+    /* Keep the queue alive while the lock is dropped: clFinish may wait for
+     * commands another guest thread still has to submit. */
+    clRetainCommandQueue((cl_command_queue)queue);
+    pthread_mutex_unlock(&eom_opencl_dispatch_lock);
+    cl_int error = clFinish((cl_command_queue)queue);
+    pthread_mutex_lock(&eom_opencl_dispatch_lock);
+    clReleaseCommandQueue((cl_command_queue)queue);
+    return error;
   }
   case EOM_CL_GET_EXTENSION_FUNCTION_ADDRESS: {
     size_t length = 0;
@@ -701,6 +933,112 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
      * the guest needs are exported by the shim itself. */
     return 0;
   }
+  case EOM_CL_RETAIN_EVENT: {
+    uintptr_t native = eom_opencl_handle_retain(EOM_OPENCL_HANDLE_EVENT, a[0]);
+    if (!native)
+      return CL_INVALID_EVENT;
+    cl_int error = clRetainEvent((cl_event)native);
+    if (error != CL_SUCCESS) {
+      uintptr_t ignored = 0;
+      eom_opencl_handle_release(EOM_OPENCL_HANDLE_EVENT, a[0], &ignored);
+    }
+    return error;
+  }
+  case EOM_CL_RELEASE_EVENT: {
+    uintptr_t native = 0;
+    if (eom_opencl_handle_release(EOM_OPENCL_HANDLE_EVENT, a[0], &native) < 0)
+      return CL_INVALID_EVENT;
+    return clReleaseEvent((cl_event)native);
+  }
+  case EOM_CL_WAIT_FOR_EVENTS: {
+    cl_uint count = (cl_uint)a[0];
+    if (!count || !a[1])
+      return CL_INVALID_VALUE;
+    cl_event *events = NULL;
+    cl_int error = translate_events(count, a[1], &events, CL_INVALID_VALUE, CL_INVALID_EVENT);
+    if (error != CL_SUCCESS)
+      return error;
+    /* Retain while the lock is dropped so a concurrent release cannot
+     * destroy the host events under clWaitForEvents. */
+    for (cl_uint i = 0; i < count; ++i)
+      clRetainEvent(events[i]);
+    pthread_mutex_unlock(&eom_opencl_dispatch_lock);
+    error = clWaitForEvents(count, events);
+    pthread_mutex_lock(&eom_opencl_dispatch_lock);
+    for (cl_uint i = 0; i < count; ++i)
+      clReleaseEvent(events[i]);
+    free(events);
+    return error;
+  }
+  case EOM_CL_GET_EVENT_INFO: {
+    uintptr_t event = lookup_handle(EOM_OPENCL_HANDLE_EVENT, a[0]);
+    if (!event)
+      return CL_INVALID_EVENT;
+    if (validate_optional_output(a[3], (size_t)a[2]) != CL_SUCCESS ||
+        validate_optional_output(a[4], sizeof(size_t)) != CL_SUCCESS)
+      return CL_INVALID_VALUE;
+    cl_event_info param = (cl_event_info)a[1];
+    if (param == CL_EVENT_COMMAND_QUEUE || param == CL_EVENT_CONTEXT)
+      return translate_event_object(
+          (cl_event)event, param, (size_t)a[2], a[3], a[4],
+          param == CL_EVENT_COMMAND_QUEUE ? EOM_OPENCL_HANDLE_QUEUE
+                                         : EOM_OPENCL_HANDLE_CONTEXT);
+    if (param == CL_EVENT_REFERENCE_COUNT) {
+      if (!a[3])
+        return clGetEventInfo((cl_event)event, param, (size_t)a[2], NULL,
+                              (size_t *)(uintptr_t)a[4]);
+      if (a[2] < sizeof(cl_uint))
+        return CL_INVALID_VALUE;
+      /* The guest-visible count is the handle table count: the host event
+       * additionally holds references from queued commands. */
+      cl_uint references =
+          (cl_uint)eom_opencl_handle_refcount(EOM_OPENCL_HANDLE_EVENT, a[0]);
+      memcpy((void *)(uintptr_t)a[3], &references, sizeof(references));
+      if (a[4]) {
+        size_t actual = sizeof(references);
+        memcpy((void *)(uintptr_t)a[4], &actual, sizeof(actual));
+      }
+      return CL_SUCCESS;
+    }
+    return clGetEventInfo((cl_event)event, param, (size_t)a[2],
+                          (void *)(uintptr_t)a[3], (size_t *)(uintptr_t)a[4]);
+  }
+  case EOM_CL_GET_EVENT_PROFILING_INFO: {
+    uintptr_t event = lookup_handle(EOM_OPENCL_HANDLE_EVENT, a[0]);
+    if (!event)
+      return CL_INVALID_EVENT;
+    if (validate_optional_output(a[3], (size_t)a[2]) != CL_SUCCESS ||
+        validate_optional_output(a[4], sizeof(size_t)) != CL_SUCCESS)
+      return CL_INVALID_VALUE;
+    return clGetEventProfilingInfo((cl_event)event, (cl_profiling_info)a[1],
+                                   (size_t)a[2], (void *)(uintptr_t)a[3],
+                                   (size_t *)(uintptr_t)a[4]);
+  }
+  case EOM_CL_CREATE_USER_EVENT: {
+    uintptr_t context = lookup_handle(EOM_OPENCL_HANDLE_CONTEXT, a[0]);
+    if (!context)
+      return write_error(a[1], CL_INVALID_CONTEXT);
+    if (validate_optional_output(a[1], sizeof(cl_int)) != CL_SUCCESS)
+      return CL_INVALID_VALUE;
+    cl_int host_error = CL_SUCCESS;
+    cl_event native = clCreateUserEvent((cl_context)context, &host_error);
+    uintptr_t guest = 0;
+    if (native)
+      guest = eom_opencl_handle_insert(EOM_OPENCL_HANDLE_EVENT, (uintptr_t)native);
+    if (native && !guest) {
+      clReleaseEvent(native);
+      host_error = CL_OUT_OF_HOST_MEMORY;
+    }
+    if (a[1])
+      memcpy((void *)(uintptr_t)a[1], &host_error, sizeof(host_error));
+    return native && host_error == CL_SUCCESS ? (int64_t)guest : 0;
+  }
+  case EOM_CL_SET_USER_EVENT_STATUS: {
+    uintptr_t native = lookup_handle(EOM_OPENCL_HANDLE_EVENT, a[0]);
+    if (!native)
+      return CL_INVALID_EVENT;
+    return clSetUserEventStatus((cl_event)native, (cl_int)a[1]);
+  }
   default:
     return CL_INVALID_OPERATION;
   }
@@ -708,9 +1046,8 @@ static int64_t eom_opencl_dispatch_unlocked(uint64_t request_address) {
 
 /* Handle lookup and native OpenCL use form one lifetime-critical operation.
  * Callbacks are not supported, so bridge entry can be serialized without
- * re-entrant dispatch. */
-static pthread_mutex_t eom_opencl_dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
-
+ * re-entrant dispatch. clWaitForEvents and blocking enqueues with wait lists
+ * drop the lock while they wait (wait_for_command). */
 int64_t eom_opencl_dispatch(uint64_t request_address) {
   pthread_mutex_lock(&eom_opencl_dispatch_lock);
   int64_t result = eom_opencl_dispatch_unlocked(request_address);

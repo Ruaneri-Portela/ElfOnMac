@@ -23,6 +23,8 @@
 #include "vaapi_jpeg.h"
 #include "vaapi_vp9.h"
 #include "video_bridge.h"
+#include "x11_present.h"
+#include <X11/Xutil.h>
 
 static int shim_debug(void) { return getenv("EOM_VAAPI_SHIM_DEBUG") != NULL; }
 static int g_prime_live;
@@ -57,6 +59,7 @@ struct object {
     } config;
     struct {
       unsigned width, height;
+      unsigned format; /* VA_RT_FORMAT_YUV420 (NV12) or VA_RT_FORMAT_YUV420_10 (P010) */
       uint8_t *pixels;
       unsigned native_registered, derived_buffers;
       int export_fd; /* DRM PRIME descriptor, -1 when not exported */
@@ -143,6 +146,9 @@ static struct object *allocate(VADriverContextP ctx, enum object_kind kind) {
 }
 
 static long surface_request(struct object *surface, unsigned operation) {
+  /* The VideoToolbox bridge only produces 8-bit NV12 frames. */
+  if (surface->format != VA_RT_FORMAT_YUV420)
+    return -1;
   eom_video_request req = {
       .operation = operation, .width = surface->width, .height = surface->height,
       .output = (uintptr_t)surface->pixels,
@@ -156,8 +162,8 @@ static int surface_cpu(struct object *surface) {
 }
 
 static void surface_register(struct object *surface) {
-  if (!surface->native_registered && !surface->derived_buffers &&
-      !getenv("EOM_VAAPI_DISABLE_ZERO_COPY"))
+  if (surface->format == VA_RT_FORMAT_YUV420 && !surface->native_registered &&
+      !surface->derived_buffers && !getenv("EOM_VAAPI_DISABLE_ZERO_COPY"))
     surface->native_registered =
         surface_request(surface, EOM_VIDEO_REGISTER_SURFACE) == 0;
 }
@@ -353,21 +359,39 @@ static size_t frame_size(unsigned width, unsigned height) {
   return (size_t)width * height * 3 / 2;
 }
 
+/* P010 keeps 16-bit samples in the same two-plane layout as NV12: twice the
+ * bytes, double pitch, and the chroma plane at twice the Y-plane offset. */
+static int format_p010(unsigned format) { return format == VA_RT_FORMAT_YUV420_10; }
+static size_t surface_size(unsigned format, unsigned width, unsigned height) {
+  size_t nv12 = frame_size(width, height);
+  if (!nv12)
+    return 0;
+  return format_p010(format) ? nv12 * 2 : nv12;
+}
+static unsigned surface_pitch(unsigned format, unsigned width) {
+  return format_p010(format) ? width * 2 : width;
+}
+static unsigned surface_offset(unsigned format, unsigned width, unsigned height) {
+  return format_p010(format) ? width * height * 2 : width * height;
+}
+
 static VAStatus create_surfaces2(VADriverContextP ctx, unsigned format, unsigned width,
                                  unsigned height, VASurfaceID *ids, unsigned count,
                                  VASurfaceAttrib *list, unsigned attributes) {
-  if (format != VA_RT_FORMAT_YUV420)
+  SHIM_DBG("create surfaces format=%#x %ux%u count=%u attrs=%u\n", format, width, height, count,
+           attributes);
+  if (format != VA_RT_FORMAT_YUV420 && format != VA_RT_FORMAT_YUV420_10)
     return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
-  size_t size = frame_size(width, height);
+  size_t size = surface_size(format, width, height);
   if (!size)
     return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
-  SHIM_DBG("create surfaces %ux%u count=%u attrs=%u\n", width, height, count, attributes);
+  unsigned expected = format_p010(format) ? VA_FOURCC_P010 : VA_FOURCC_NV12;
   for (unsigned i = 0; i < attributes; i++) {
     if (!(list[i].flags & VA_SURFACE_ATTRIB_SETTABLE))
       continue;
     int value = list[i].value.value.i;
     if (list[i].value.type != VAGenericValueTypeInteger ||
-        !((list[i].type == VASurfaceAttribPixelFormat && value == VA_FOURCC_NV12) ||
+        !((list[i].type == VASurfaceAttribPixelFormat && (unsigned)value == expected) ||
           (list[i].type == VASurfaceAttribMemoryType && value == VA_SURFACE_ATTRIB_MEM_TYPE_VA)))
       return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
   }
@@ -382,6 +406,7 @@ static VAStatus create_surfaces2(VADriverContextP ctx, unsigned format, unsigned
     }
     obj->width = width;
     obj->height = height;
+    obj->format = format;
     ids[i] = obj->id;
   }
   return VA_STATUS_SUCCESS;
@@ -652,6 +677,9 @@ static VAStatus process_nv12(struct object *source, const VARectangle *region,
                               struct object *target) {
   if (!source)
     return VA_STATUS_ERROR_INVALID_SURFACE;
+  /* The video processor handles 8-bit NV12 only; P010 has no scalar path. */
+  if (source->format != VA_RT_FORMAT_YUV420 || target->format != VA_RT_FORMAT_YUV420)
+    return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
   /* A full-size identity operation can share the retained native frame.
    * Writes to either VA surface subsequently materialize it independently. */
   if (source->native_registered && !target->derived_buffers && !region->x && !region->y &&
@@ -895,6 +923,13 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
   }
   if (obj->context.entrypoint == VAEntrypointVLD)
     surface_register(surface);
+  /* Decoders and encoders in this shim produce 8-bit NV12 only. A P010
+   * surface must never be filled with NV12 bytes: that would silently
+   * misinterpret the layout. VLC allocates a P010 pool for 10-bit streams and
+   * falls back to software once hardware setup fails, so the pool itself is
+   * valid while decoding into it is not. */
+  if (surface->format != VA_RT_FORMAT_YUV420)
+    return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
   if (obj->context.decoder)
     return vaapi_h264_end(obj->context.decoder, surface->width, surface->height, obj->context.width,
                           obj->context.height, surface->pixels);
@@ -979,9 +1014,14 @@ static VAStatus surface_status(VADriverContextP ctx, VASurfaceID id, VASurfaceSt
 
 static const VAImageFormat nv12 = {
     .fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
+static const VAImageFormat p010 = {
+    .fourcc = VA_FOURCC_P010, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 24};
 
 static VAStatus image_formats(VADriverContextP ctx, VAImageFormat *list, int *count) {
   (void)ctx;
+  /* Only NV12 is advertised: the decoders produce 8-bit frames. P010 images
+   * are still served by vaDeriveImage for P010 surfaces (VLC's GL converter
+   * validates its 10-bit pool that way). */
   *list = nv12;
   *count = 1;
   return VA_STATUS_SUCCESS;
@@ -1032,21 +1072,32 @@ static VAStatus transfer_image(VADriverContextP ctx, struct object *surface, VAI
   if (!buffer)
     return VA_STATUS_ERROR_INVALID_BUFFER;
   const VAImage *image = &obj->image;
+  int image_ten = image->format.fourcc == VA_FOURCC_P010;
+  if (image_ten != format_p010(surface->format))
+    return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+  unsigned bps = image_ten ? 2 : 1; /* bytes per 8-bit-equivalent sample */
   if (!frame_size(width, height) || width > surface->width || height > surface->height ||
       width > image->width || height > image->height)
     return VA_STATUS_ERROR_INVALID_PARAMETER;
   if (surface_cpu(surface))
     return VA_STATUS_ERROR_OPERATION_FAILED;
+  unsigned src_pitch = surface_pitch(surface->format, surface->width);
+  unsigned src_offset = surface_offset(surface->format, surface->width, surface->height);
   for (unsigned plane = 0; plane < 2; plane++) {
+    size_t rows = height >> plane;
+    size_t row_bytes = (size_t)width * bps;
+    if (row_bytes > image->pitches[plane] ||
+        (size_t)image->offsets[plane] + rows * image->pitches[plane] > buffer->buffer.size)
+      return VA_STATUS_ERROR_INVALID_PARAMETER;
     uint8_t *img = (uint8_t *)buffer->buffer.bytes + image->offsets[plane];
-    uint8_t *pix = surface->pixels + (plane ? (size_t)surface->width * surface->height : 0);
-    for (unsigned row = 0; row < (height >> plane); row++) {
+    uint8_t *pix = surface->pixels + (plane ? src_offset : 0);
+    for (size_t row = 0; row < rows; row++) {
       if (upload)
-        memcpy(pix, img, width);
+        memcpy(pix, img, row_bytes);
       else
-        memcpy(img, pix, width);
+        memcpy(img, pix, row_bytes);
       img += image->pitches[plane];
-      pix += surface->width;
+      pix += src_pitch;
     }
   }
   return VA_STATUS_SUCCESS;
@@ -1073,7 +1124,63 @@ static VAStatus put_image(VADriverContextP ctx, VASurfaceID surface, VAImageID i
   return transfer_image(ctx, obj, id, width, height, 1);
 }
 
-/* CPU NV12 view: materialize a native frame on demand, then alias the guest
+/* Legacy presentation: draw the surface into an X11 drawable through the
+ * host presenter. Only 8-bit NV12 surfaces are converted; cliprects and
+ * deinterlacing flags are accepted and ignored (the X server clips drawing). */
+static VAStatus put_surface(VADriverContextP ctx, VASurfaceID surface, void *drawable,
+                            short srcx, short srcy, unsigned short srcw,
+                            unsigned short srch, short destx, short desty,
+                            unsigned short destw, unsigned short desth,
+                            VARectangle *cliprects, unsigned int number_cliprects,
+                            unsigned int flags) {
+  (void)cliprects;
+  (void)number_cliprects;
+  (void)flags;
+  if (!ctx || !drawable)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  if (ctx->display_type != VA_DISPLAY_X11)
+    return VA_STATUS_ERROR_UNIMPLEMENTED;
+  struct object *obj = find(ctx, surface, SURFACE);
+  if (!obj)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  if (format_p010(obj->format))
+    return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+  unsigned width = obj->width, height = obj->height;
+  if (!srcw)
+    srcw = (unsigned short)width;
+  if (!srch)
+    srch = (unsigned short)height;
+  if (!destw || !desth)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  if (srcx < 0 || srcy < 0 || destx < 0 || desty < 0 || !srcw || !srch ||
+      (unsigned)srcx + srcw > width || (unsigned)srcy + srch > height)
+    return VA_STATUS_ERROR_INVALID_PARAMETER;
+  /* O host so enxerga a superficie pelo registro (endereco/tamanho/dimensoes);
+   * sem frame nativo ele le os proprios pixels do convidado. */
+  surface_register(obj);
+  size_t size = surface_size(obj->format, width, height);
+  if (!size)
+    return VA_STATUS_ERROR_INVALID_SURFACE;
+  eom_video_request req = {
+      .operation = EOM_VIDEO_PRESENT_SURFACE,
+      .output = (uint64_t)(uintptr_t)obj->pixels,
+      .output_size = size,
+      .width = width,
+      .height = height,
+      .drawable = (uint64_t)(uintptr_t)drawable,
+      .src_x = srcx,
+      .src_y = srcy,
+      .dst_x = destx,
+      .dst_y = desty,
+      .src_w = srcw,
+      .src_h = srch,
+      .dst_w = destw,
+      .dst_h = desth,
+  };
+  return vaapi_video_request(&req) ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
+}
+
+/* CPU view: materialize a native frame on demand, then alias the guest
  * pixels without a second copy. The surface must outlive its derived image. */
 static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage *out) {
   struct object *obj = find(ctx, surface, SURFACE);
@@ -1082,7 +1189,7 @@ static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage 
   if (!out)
     return VA_STATUS_ERROR_INVALID_PARAMETER;
   unsigned width = obj->width, height = obj->height;
-  size_t bytes = frame_size(width, height);
+  size_t bytes = surface_size(obj->format, width, height);
   if (!bytes)
     return VA_STATUS_ERROR_ALLOCATION_FAILED;
   struct object *img = allocate(ctx, IMAGE);
@@ -1110,20 +1217,21 @@ static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage 
   buf->buffer.owns_bytes = 0;
   buf->buffer.bytes = obj->pixels;
   buf->buffer.segment.buf = obj->pixels;
+  unsigned pitch = surface_pitch(obj->format, width);
   VAImage image = {.image_id = img->id,
-                   .format = nv12,
+                   .format = format_p010(obj->format) ? p010 : nv12,
                    .buf = buf->id,
                    .width = width,
                    .height = height,
                    .data_size = (unsigned)bytes,
                    .num_planes = 2,
-                   .pitches = {width, width},
-                   .offsets = {0, width * height}};
+                   .pitches = {pitch, pitch},
+                   .offsets = {0, surface_offset(obj->format, width, height)}};
   img->image = image;
   *out = image;
   if (shim_debug())
-    fprintf(stderr, "[VAAPI] derive_image surface=%u image=%u buf=%u %ux%u\n", surface,
-            image.image_id, image.buf, width, height);
+    fprintf(stderr, "[VAAPI] derive_image surface=%u image=%u buf=%u %ux%u fourcc=%#x\n", surface,
+            image.image_id, image.buf, width, height, image.format.fourcc);
   return VA_STATUS_SUCCESS;
 }
 
@@ -1153,10 +1261,41 @@ static int create_prime_fd(const struct eom_drm_descriptor *desc, const void *pa
   return -1;
 }
 
+/* Fills the virtual DRM descriptor shared by surface export, image export and
+ * EGL import. P010 and NV12 use the same two-plane shape with different
+ * sample sizes, so only the pitches, offsets and sizes change. */
+static void fill_descriptor(struct eom_drm_descriptor *d, unsigned format, unsigned width,
+                            unsigned height, unsigned surface, int native, uint64_t token) {
+  unsigned pitch = surface_pitch(format, width);
+  int ten = format_p010(format);
+  *d = (struct eom_drm_descriptor){
+      .magic = EOM_DRM_MAGIC,
+      .abi = EOM_DRM_ABI,
+      .kind = EOM_DRM_KIND_SURFACE,
+      .pid = (uint32_t)getpid(),
+      .surface = surface,
+      .fourcc = ten ? EOM_DRM_FORMAT_P010 : EOM_DRM_FORMAT_NV12,
+      .width = width,
+      .height = height,
+      .num_objects = 1,
+      .num_planes = 2,
+      .flags = native ? 0 : EOM_DRM_FLAG_CPU_PIXELS,
+      .objects = {native ? token : 0},
+      .planes = {{.object = 0,
+                  .offset = 0,
+                  .pitch = pitch,
+                  .size = ten ? (uint64_t)width * height * 2 : (uint64_t)width * height},
+                 {.object = 0,
+                  .offset = surface_offset(format, width, height),
+                  .pitch = pitch,
+                  .size = ten ? (uint64_t)width * height : (uint64_t)width * height / 2}},
+  };
+}
+
 /* Exports a surface as an ElfOnMac DRM PRIME descriptor. This is the
  * in-process interop contract (EGL/DMA-BUF import understands it); it is not
  * a claim of Linux DMA-BUF compatibility outside ElfOnMac. Native frames carry
- * an opaque host token; CPU-only surfaces carry the NV12 payload. */
+ * an opaque host token; CPU-only surfaces carry the plane payload. */
 static VAStatus export_surface(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type,
                                uint32_t flags, void *descriptor) {
   if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 &&
@@ -1178,41 +1317,22 @@ static VAStatus export_surface(VADriverContextP ctx, VASurfaceID id, uint32_t me
       .operation = EOM_VIDEO_EXPORT_SURFACE,
       .handle = token,
       .input = (uintptr_t)surface->pixels,
-      .input_size = (uint64_t)surface->width * surface->height * 3 / 2,
+      .input_size = surface_size(surface->format, surface->width, surface->height),
       .width = surface->width,
       .height = surface->height,
       .output = (uintptr_t)&token,
       .output_size = sizeof(token)};
-  int native = vaapi_video_request(&req) == 0 && token;
+  int native = surface->format == VA_RT_FORMAT_YUV420 &&
+               vaapi_video_request(&req) == 0 && token;
   if (native) {
     surface->export_token = token;
   } else if (surface->native_registered &&
              surface_request(surface, EOM_VIDEO_DOWNLOAD_SURFACE) != 0) {
     return VA_STATUS_ERROR_OPERATION_FAILED;
   }
-  struct eom_drm_descriptor d = {
-      .magic = EOM_DRM_MAGIC,
-      .abi = EOM_DRM_ABI,
-      .kind = EOM_DRM_KIND_SURFACE,
-      .pid = (uint32_t)getpid(),
-      .surface = id,
-      .fourcc = EOM_DRM_FORMAT_NV12,
-      .width = surface->width,
-      .height = surface->height,
-      .num_objects = 1,
-      .num_planes = 2,
-      .flags = native ? 0 : EOM_DRM_FLAG_CPU_PIXELS,
-      .objects = {native ? token : 0},
-      .planes = {{.object = 0,
-                  .offset = 0,
-                  .pitch = surface->width,
-                  .size = (uint64_t)surface->width * surface->height},
-                 {.object = 0,
-                  .offset = surface->width * surface->height,
-                  .pitch = surface->width,
-                  .size = (uint64_t)surface->width * surface->height / 2}},
-  };
-  size_t payload = native ? 0 : (size_t)surface->width * surface->height * 3 / 2;
+  struct eom_drm_descriptor d;
+  fill_descriptor(&d, surface->format, surface->width, surface->height, id, native, token);
+  size_t payload = native ? 0 : surface_size(surface->format, surface->width, surface->height);
   if (surface->export_fd < 0) {
     surface->export_fd = create_prime_fd(&d, surface->pixels, payload);
     if (surface->export_fd < 0) {
@@ -1236,35 +1356,44 @@ static VAStatus export_surface(VADriverContextP ctx, VASurfaceID id, uint32_t me
     return VA_STATUS_ERROR_ALLOCATION_FAILED;
   VADRMPRIMESurfaceDescriptor *out = descriptor;
   memset(out, 0, sizeof(*out));
-  out->fourcc = VA_FOURCC_NV12;
+  out->fourcc = format_p010(surface->format) ? VA_FOURCC_P010 : VA_FOURCC_NV12;
   out->width = surface->width;
   out->height = surface->height;
   out->num_objects = 1;
   out->objects[0].fd = fd;
-  out->objects[0].size = surface->width * surface->height * 3 / 2;
+  out->objects[0].size = surface_size(surface->format, surface->width, surface->height);
   out->objects[0].drm_format_modifier = 0;
-  if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) {
+  unsigned pitch = surface_pitch(surface->format, surface->width);
+  unsigned offset = surface_offset(surface->format, surface->width, surface->height);
+  /* Without VA_EXPORT_SURFACE_COMPOSED_LAYERS, export one single-plane layer
+   * per plane (the spec allows the driver to choose when neither flag is set,
+   * and consumers such as VLC pass flags = 0 and expect per-plane layers). */
+  if ((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) ||
+      !(flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS)) {
     out->num_layers = 2;
-    out->layers[0].drm_format = EOM_DRM_FORMAT_R8;
+    out->layers[0].drm_format =
+        format_p010(surface->format) ? EOM_DRM_FORMAT_R16 : EOM_DRM_FORMAT_R8;
     out->layers[0].num_planes = 1;
     out->layers[0].object_index[0] = 0;
     out->layers[0].offset[0] = 0;
-    out->layers[0].pitch[0] = surface->width;
-    out->layers[1].drm_format = EOM_DRM_FORMAT_GR88;
+    out->layers[0].pitch[0] = pitch;
+    out->layers[1].drm_format =
+        format_p010(surface->format) ? EOM_DRM_FORMAT_GR32 : EOM_DRM_FORMAT_GR88;
     out->layers[1].num_planes = 1;
     out->layers[1].object_index[0] = 0;
-    out->layers[1].offset[0] = surface->width * surface->height;
-    out->layers[1].pitch[0] = surface->width;
+    out->layers[1].offset[0] = offset;
+    out->layers[1].pitch[0] = pitch;
   } else {
     out->num_layers = 1;
-    out->layers[0].drm_format = EOM_DRM_FORMAT_NV12;
+    out->layers[0].drm_format =
+        format_p010(surface->format) ? EOM_DRM_FORMAT_P010 : EOM_DRM_FORMAT_NV12;
     out->layers[0].num_planes = 2;
     out->layers[0].object_index[0] = 0;
     out->layers[0].object_index[1] = 0;
     out->layers[0].offset[0] = 0;
-    out->layers[0].offset[1] = surface->width * surface->height;
-    out->layers[0].pitch[0] = surface->width;
-    out->layers[0].pitch[1] = surface->width;
+    out->layers[0].offset[1] = offset;
+    out->layers[0].pitch[0] = pitch;
+    out->layers[0].pitch[1] = pitch;
   }
   return VA_STATUS_SUCCESS;
 }
@@ -1311,7 +1440,7 @@ static int surface_native_token(struct object *surface, uint64_t *token) {
 }
 
 /* Descriptor for an image backing store. A derived image follows its parent
- * surface; a standalone VAImage owns its NV12 bytes. */
+ * surface; a standalone VAImage owns its plane bytes. */
 static VAStatus image_prime_descriptor(VADriverContextP ctx, struct object *buffer,
                                        struct eom_drm_descriptor *d,
                                        const uint8_t **payload, size_t *payload_size) {
@@ -1319,21 +1448,25 @@ static VAStatus image_prime_descriptor(VADriverContextP ctx, struct object *buff
   const struct object *image = find_image_buffer(ctx, buffer->id);
   unsigned width, height;
   const uint8_t *pixels;
+  unsigned format = VA_RT_FORMAT_YUV420;
   if (buffer->buffer.derived_surface) {
     surface = find(ctx, buffer->buffer.derived_surface, SURFACE);
     if (!surface)
       return VA_STATUS_ERROR_INVALID_SURFACE;
     width = surface->width;
     height = surface->height;
+    format = surface->format;
     pixels = surface->pixels;
   } else if (image) {
     width = image->image.width;
     height = image->image.height;
+    if (image->image.format.fourcc == VA_FOURCC_P010)
+      format = VA_RT_FORMAT_YUV420_10;
     pixels = buffer->buffer.bytes;
   } else {
     return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
   }
-  size_t size = frame_size(width, height);
+  size_t size = surface_size(format, width, height);
   if (!size || !pixels)
     return VA_STATUS_ERROR_ALLOCATION_FAILED;
   uint64_t token = 0;
@@ -1344,28 +1477,7 @@ static VAStatus image_prime_descriptor(VADriverContextP ctx, struct object *buff
       return VA_STATUS_ERROR_OPERATION_FAILED;
     native = result;
   }
-  *d = (struct eom_drm_descriptor){
-      .magic = EOM_DRM_MAGIC,
-      .abi = EOM_DRM_ABI,
-      .kind = EOM_DRM_KIND_SURFACE,
-      .pid = (uint32_t)getpid(),
-      .surface = surface ? surface->id : 0,
-      .fourcc = EOM_DRM_FORMAT_NV12,
-      .width = width,
-      .height = height,
-      .num_objects = 1,
-      .num_planes = 2,
-      .flags = native ? 0 : EOM_DRM_FLAG_CPU_PIXELS,
-      .objects = {native ? token : 0},
-      .planes = {{.object = 0,
-                  .offset = 0,
-                  .pitch = width,
-                  .size = (uint64_t)width * height},
-                 {.object = 0,
-                  .offset = width * height,
-                  .pitch = width,
-                  .size = (uint64_t)width * height / 2}},
-  };
+  fill_descriptor(d, format, width, height, surface ? surface->id : 0, native, token);
   *payload = pixels;
   *payload_size = native ? 0 : size;
   return VA_STATUS_SUCCESS;
@@ -1600,6 +1712,7 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
       .vaSetImagePalette = set_palette,
       .vaGetImage = get_image,
       .vaPutImage = put_image,
+      .vaPutSurface = put_surface,
       .vaExportSurfaceHandle = export_surface,
       .vaAcquireBufferHandle = acquire_buffer,
       .vaReleaseBufferHandle = release_buffer_handle,

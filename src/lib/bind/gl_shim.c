@@ -210,6 +210,53 @@ void glEGLImageTargetTexStorageEXT(GLenum t,void *image,const GLint *attribs){
   (void)attribs;
   glEGLImageTargetTexture2DOES(t,image);
 }
+/* GL_OES_EGL_image: attach the EGLImage to the bound renderbuffer. There is no
+ * desktop-GL renderbuffer import, so the image is imported as a texture and
+ * swapped in for the renderbuffer on the framebuffer attachment it backs. */
+u64 glFramebufferTexture2D(u64,u64,u64,u64,u64,u64,u64,u64);
+u64 glGetFramebufferAttachmentParameteriv(u64,u64,u64,u64,u64,u64,u64,u64);
+#define EOM_GL_RENDERBUFFER_BINDING 0x8CA7
+#define EOM_GL_FRAMEBUFFER 0x8D40
+#define EOM_GL_RENDERBUFFER 0x8D41
+#define EOM_GL_FB_ATT_OBJECT_TYPE 0x8CD0
+#define EOM_GL_FB_ATT_OBJECT_NAME 0x8CD1
+#define EOM_GL_COLOR_ATTACHMENT0 0x8CE0
+#define EOM_GL_DEPTH_ATTACHMENT 0x8D00
+#define EOM_GL_STENCIL_ATTACHMENT 0x8D20
+#define EOM_GL_TEXTURE_2D 0x0DE1
+static GLenum eom_renderbuffer_attachment(GLint rb) {
+  GLenum attachments[10];
+  for (int i = 0; i < 8; ++i) attachments[i] = EOM_GL_COLOR_ATTACHMENT0 + i;
+  attachments[8] = EOM_GL_DEPTH_ATTACHMENT;
+  attachments[9] = EOM_GL_STENCIL_ATTACHMENT;
+  for (int i = 0; i < 10; ++i) {
+    u64 type = 0, name = 0;
+    glGetFramebufferAttachmentParameteriv((u64)EOM_GL_FRAMEBUFFER, (u64)attachments[i],
+                                         (u64)EOM_GL_FB_ATT_OBJECT_TYPE,
+                                         (u64)(unsigned long)&type, 0, 0, 0, 0);
+    if ((GLint)type != EOM_GL_RENDERBUFFER) continue;
+    glGetFramebufferAttachmentParameteriv((u64)EOM_GL_FRAMEBUFFER, (u64)attachments[i],
+                                         (u64)EOM_GL_FB_ATT_OBJECT_NAME,
+                                         (u64)(unsigned long)&name, 0, 0, 0, 0);
+    if ((GLint)name == rb) return attachments[i];
+  }
+  return 0;
+}
+void glEGLImageTargetRenderbufferStorageOES(GLenum target,void *image){
+  if(getenv("GLPROCDBG")) dprintf(2,"[GL-SHIM] EGLImage renderbuffer target=%#x image=%p\n",target,image);
+  GLint rb = 0;
+  glGetIntegerv(EOM_GL_RENDERBUFFER_BINDING,&rb);
+  if(!rb) return;
+  GLenum attachment = eom_renderbuffer_attachment(rb);
+  if(!attachment) return;
+  GLuint tex = 0;
+  glGenTextures(1,&tex);
+  if(!tex) return;
+  glBindTexture(EOM_GL_TEXTURE_2D,tex);
+  glEGLImageTargetTexture2DOES(EOM_GL_TEXTURE_2D,image);
+  glFramebufferTexture2D((u64)EOM_GL_FRAMEBUFFER, (u64)attachment, (u64)EOM_GL_TEXTURE_2D, (u64)tex,
+                         0, 0, 0, 0);
+}
 void glDeleteTextures(GLsizei n,const GLuint *t){ gl_call(DELETETEXTURES,(u64)n,(u64)t,0,0,0,0); }
 void glTexImage2D(GLenum t,GLint l,GLint ifmt,GLsizei w,GLsizei h,GLint b,GLenum f,GLenum ty,const void *p){
   s64 a[9]={(s64)t,(s64)l,(s64)ifmt,(s64)w,(s64)h,(s64)b,(s64)f,(s64)ty,(s64)(u64)p};
@@ -366,6 +413,9 @@ GLXContext glXCreateContext(void *d,void *v,GLXContext sh,int dir){
 GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int dir,
                                      const int *attribs){
   (void)d;(void)c;(void)sh;(void)dir;
+  if (getenv("ELFONMAC_DEBUG"))
+    for (const int *a = attribs; a && a[0]; a += 2)
+      dprintf(2, "[GLXCTX] %#x=%d\n", a[0], a[1]);
   int major = 0, profile = 0;
   for (const int *a = attribs; a && a[0]; a += 2) {
     if (a[0] == 0x2091) major = a[1];        /* GLX_CONTEXT_MAJOR_VERSION_ARB */
@@ -506,6 +556,7 @@ static const struct { const char *name; void *fn; } gl_procs[] = {
   EOM_GL_PROC(glMaterialf), EOM_GL_PROC(glLightf), EOM_GL_PROC(glLightModelfv),
   EOM_GL_PROC(glColorMaterial), EOM_GL_PROC(glGenTextures), EOM_GL_PROC(glBindTexture),
   EOM_GL_PROC(glEGLImageTargetTexture2DOES), EOM_GL_PROC(glEGLImageTargetTexStorageEXT),
+  EOM_GL_PROC(glEGLImageTargetRenderbufferStorageOES),
   EOM_GL_PROC(glDeleteTextures), EOM_GL_PROC(glTexImage2D), EOM_GL_PROC(glTexSubImage2D),
   EOM_GL_PROC(glCompressedTexSubImage2D), EOM_GL_PROC(glCompressedTexImage2D),
   EOM_GL_PROC(glGenerateMipmap),
@@ -1091,3 +1142,161 @@ GLES_VOID(glUniform3fv, (GLint location, GLsizei count, const GLfloat *value),
 GLES_VOID(glUniformMatrix3fv,
           (GLint location, GLsizei count, GLboolean transpose, const GLfloat *value),
           (GLint, GLsizei, GLboolean, const GLfloat *), (location, count, transpose, value))
+
+/* ES3 entry points not covered above. Integer and pointer arguments are
+ * forwarded verbatim; the 9/10/11 argument forms exist because arguments
+ * past the eighth travel on the stack and must keep the caller's layout. */
+#define GLES_FWD8(name)                                                                     \
+  u64 name(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7) {                \
+    void *fn = generic_stub(#name);                                                          \
+    return fn ? ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64))fn)(a0, a1, a2, a3, a4, a5, \
+                                                                    a6, a7)                 \
+              : 0;                                                                          \
+  }
+#define GLES_FWD(name) GLES_FWD8(name)
+#define GLES_FWD9(name)                                                                     \
+  u64 name(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8) {         \
+    void *fn = generic_stub(#name);                                                          \
+    return fn ? ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(                    \
+                    a0, a1, a2, a3, a4, a5, a6, a7, a8)                                     \
+              : 0;                                                                          \
+  }
+#define GLES_FWD10(name)                                                                    \
+  u64 name(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8,          \
+           u64 a9) {                                                                        \
+    void *fn = generic_stub(#name);                                                          \
+    return fn ? ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(              \
+                    a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)                                 \
+              : 0;                                                                          \
+  }
+#define GLES_FWD11(name)                                                                    \
+  u64 name(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8,          \
+           u64 a9, u64 a10) {                                                               \
+    void *fn = generic_stub(#name);                                                          \
+    return fn ? ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(         \
+                    a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)                            \
+              : 0;                                                                          \
+  }
+
+GLES_FWD(glBeginQuery) GLES_FWD(glBeginTransformFeedback) GLES_FWD(glBindBufferBase)
+GLES_FWD(glBindBufferRange) GLES_FWD(glBindFramebuffer) GLES_FWD(glBindRenderbuffer)
+GLES_FWD(glBindSampler) GLES_FWD(glBindTransformFeedback) GLES_FWD(glBlendEquation)
+GLES_FWD(glBlendEquationSeparate) GLES_FWD(glBlendFuncSeparate)
+GLES_FWD(glBufferSubData) GLES_FWD(glCheckFramebufferStatus) GLES_FWD(glClearBufferfv)
+GLES_FWD(glClearBufferiv) GLES_FWD(glClearBufferuiv) GLES_FWD(glClientWaitSync)
+GLES_FWD9(glCompressedTexImage3D) GLES_FWD(glCopyBufferSubData)
+GLES_FWD(glCopyTexImage2D) GLES_FWD9(glCopyTexSubImage3D) GLES_FWD(glDeleteFramebuffers)
+GLES_FWD(glDeleteQueries) GLES_FWD(glDeleteRenderbuffers) GLES_FWD(glDeleteSamplers)
+GLES_FWD(glDeleteSync) GLES_FWD(glDeleteTransformFeedbacks) GLES_FWD(glDeleteVertexArrays)
+GLES_FWD(glDetachShader) GLES_FWD(glDrawArraysInstanced) GLES_FWD(glDrawBuffers)
+GLES_FWD(glDrawElementsInstanced) GLES_FWD(glDrawRangeElements) GLES_FWD(glEndQuery)
+GLES_FWD(glEndTransformFeedback) GLES_FWD(glFenceSync) GLES_FWD(glFlushMappedBufferRange)
+GLES_FWD(glFramebufferRenderbuffer) GLES_FWD(glFramebufferTexture2D) GLES_FWD(glFramebufferTextureLayer)
+GLES_FWD(glGenFramebuffers) GLES_FWD(glGenQueries) GLES_FWD(glGenRenderbuffers)
+GLES_FWD(glGenSamplers) GLES_FWD(glGenTransformFeedbacks) GLES_FWD(glGetActiveAttrib)
+GLES_FWD(glGetActiveUniform) GLES_FWD(glGetActiveUniformBlockiv) GLES_FWD(glGetActiveUniformBlockName)
+GLES_FWD(glGetActiveUniformsiv) GLES_FWD(glGetAttachedShaders) GLES_FWD(glGetBooleanv)
+GLES_FWD(glGetBufferParameteri64v) GLES_FWD(glGetBufferParameteriv) GLES_FWD(glGetBufferPointerv)
+GLES_FWD(glGetFragDataLocation) GLES_FWD(glGetFramebufferAttachmentParameteriv) GLES_FWD(glGetInteger64i_v)
+GLES_FWD(glGetInteger64v) GLES_FWD(glGetIntegeri_v) GLES_FWD(glGetInternalformativ)
+GLES_FWD(glGetProgramBinary) GLES_FWD(glGetQueryiv) GLES_FWD(glGetQueryObjectuiv)
+GLES_FWD(glGetRenderbufferParameteriv) GLES_FWD(glGetSamplerParameterfv) GLES_FWD(glGetSamplerParameteriv)
+GLES_FWD(glGetShaderPrecisionFormat) GLES_FWD(glGetShaderSource) GLES_FWD(glGetStringi)
+GLES_FWD(glGetSynciv) GLES_FWD(glGetTexParameterfv) GLES_FWD(glGetTexParameteriv)
+GLES_FWD(glGetTransformFeedbackVarying) GLES_FWD(glGetUniformBlockIndex) GLES_FWD(glGetUniformfv)
+GLES_FWD(glGetUniformIndices) GLES_FWD(glGetUniformiv) GLES_FWD(glGetUniformuiv)
+GLES_FWD(glGetVertexAttribfv) GLES_FWD(glGetVertexAttribIiv) GLES_FWD(glGetVertexAttribIuiv)
+GLES_FWD(glGetVertexAttribiv) GLES_FWD(glGetVertexAttribPointerv) GLES_FWD(glInvalidateFramebuffer)
+GLES_FWD(glInvalidateSubFramebuffer) GLES_FWD(glIsBuffer) GLES_FWD(glIsEnabled)
+GLES_FWD(glIsFramebuffer) GLES_FWD(glIsProgram) GLES_FWD(glIsQuery)
+GLES_FWD(glIsRenderbuffer) GLES_FWD(glIsSampler) GLES_FWD(glIsShader)
+GLES_FWD(glIsSync) GLES_FWD(glIsTexture) GLES_FWD(glIsTransformFeedback)
+GLES_FWD(glIsVertexArray) GLES_FWD(glMapBufferRange) GLES_FWD(glPauseTransformFeedback)
+GLES_FWD(glProgramBinary) GLES_FWD(glProgramParameteri) GLES_FWD(glReleaseShaderCompiler)
+GLES_FWD(glRenderbufferStorage) GLES_FWD(glRenderbufferStorageMultisample) GLES_FWD(glResumeTransformFeedback)
+GLES_FWD(glSamplerParameterfv) GLES_FWD(glSamplerParameteri) GLES_FWD(glSamplerParameteriv)
+GLES_FWD(glShaderBinary) GLES_FWD(glStencilFuncSeparate) GLES_FWD(glStencilMaskSeparate)
+GLES_FWD(glStencilOpSeparate) GLES_FWD10(glTexImage3D) GLES_FWD(glTexStorage2D)
+GLES_FWD(glTexStorage3D) GLES_FWD(glTransformFeedbackVaryings)
+GLES_FWD(glUniform1iv) GLES_FWD(glUniform1ui) GLES_FWD(glUniform1uiv)
+GLES_FWD(glUniform2i) GLES_FWD(glUniform2iv) GLES_FWD(glUniform2ui)
+GLES_FWD(glUniform2uiv) GLES_FWD(glUniform3i) GLES_FWD(glUniform3iv)
+GLES_FWD(glUniform3ui) GLES_FWD(glUniform3uiv) GLES_FWD(glUniform4i)
+GLES_FWD(glUniform4iv) GLES_FWD(glUniform4ui) GLES_FWD(glUniform4uiv)
+GLES_FWD(glUniformBlockBinding) GLES_FWD(glUniformMatrix2fv) GLES_FWD(glUniformMatrix2x3fv)
+GLES_FWD(glUniformMatrix2x4fv) GLES_FWD(glUniformMatrix3x2fv) GLES_FWD(glUniformMatrix3x4fv)
+GLES_FWD(glUniformMatrix4x2fv) GLES_FWD(glUniformMatrix4x3fv) GLES_FWD(glUnmapBuffer)
+GLES_FWD(glValidateProgram) GLES_FWD(glVertexAttrib1fv) GLES_FWD(glVertexAttrib2fv)
+GLES_FWD(glVertexAttrib3fv) GLES_FWD(glVertexAttrib4fv) GLES_FWD(glVertexAttribDivisor)
+GLES_FWD(glVertexAttribI4i) GLES_FWD(glVertexAttribI4iv) GLES_FWD(glVertexAttribI4ui)
+GLES_FWD(glVertexAttribI4uiv) GLES_FWD(glVertexAttribIPointer) GLES_FWD(glWaitSync)
+
+/* Scalar float arguments cannot share the integer forwarding macros. */
+GLES_VOID(glBlendColor, (GLfloat r, GLfloat g, GLfloat b, GLfloat a),
+          (GLfloat, GLfloat, GLfloat, GLfloat), (r, g, b, a))
+GLES_VOID(glClearBufferfi, (GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil),
+          (GLenum, GLint, GLfloat, GLint), (buffer, drawbuffer, depth, stencil))
+void glClearDepthf(GLfloat d) { glClearDepth((GLdouble)d); }
+void glDepthRangef(GLfloat n, GLfloat f) {
+  void *fn = generic_stub("glDepthRange");
+  if (fn)
+    ((void (*)(GLdouble, GLdouble))fn)((GLdouble)n, (GLdouble)f);
+}
+GLES_VOID(glSampleCoverage, (GLfloat value, GLboolean invert),
+          (GLfloat, GLboolean), (value, invert))
+GLES_VOID(glSamplerParameterf, (GLuint sampler, GLenum pname, GLfloat param),
+          (GLuint, GLenum, GLfloat), (sampler, pname, param))
+GLES_VOID(glUniform1f, (GLint location, GLfloat v0), (GLint, GLfloat), (location, v0))
+GLES_VOID(glUniform2f, (GLint location, GLfloat v0, GLfloat v1),
+          (GLint, GLfloat, GLfloat), (location, v0, v1))
+GLES_VOID(glUniform3f, (GLint location, GLfloat v0, GLfloat v1, GLfloat v2),
+          (GLint, GLfloat, GLfloat, GLfloat), (location, v0, v1, v2))
+GLES_VOID(glUniform4f, (GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3),
+          (GLint, GLfloat, GLfloat, GLfloat, GLfloat), (location, v0, v1, v2, v3))
+GLES_VOID(glVertexAttrib1f, (GLuint index, GLfloat x), (GLuint, GLfloat), (index, x))
+GLES_VOID(glVertexAttrib2f, (GLuint index, GLfloat x, GLfloat y),
+          (GLuint, GLfloat, GLfloat), (index, x, y))
+GLES_VOID(glVertexAttrib3f, (GLuint index, GLfloat x, GLfloat y, GLfloat z),
+          (GLuint, GLfloat, GLfloat, GLfloat), (index, x, y, z))
+GLES_VOID(glVertexAttrib4f, (GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w),
+          (GLuint, GLfloat, GLfloat, GLfloat, GLfloat), (index, x, y, z, w))
+
+/* Stack arguments of 32-bit parameters: the guest toolchain (zig, aarch64
+ * musl) gives each stack argument an 8-byte slot, while the Darwin host packs
+ * two 32-bit arguments into one slot. The u64 forwarding macros cannot express
+ * that, so these three multi-argument outliers forward through the universal
+ * trampoline with the two 32-bit stack arguments pre-packed into one 64-bit
+ * slot: the host then reads them at the offsets its own ABI uses. */
+void glBlitFramebuffer(GLint src_x0, GLint src_y0, GLint src_x1, GLint src_y1,
+                      GLint dst_x0, GLint dst_y0, GLint dst_x1, GLint dst_y1,
+                      GLbitfield mask, GLenum filter) {
+  void *fn = generic_stub("glBlitFramebuffer");
+  if (!fn)
+    return;
+  u64 packed = (u64)mask | ((u64)filter << 32);
+  ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
+      (u64)src_x0, (u64)src_y0, (u64)src_x1, (u64)src_y1, (u64)dst_x0, (u64)dst_y0,
+      (u64)dst_x1, (u64)dst_y1, packed);
+}
+void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                     GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+                     const void *pixels) {
+  void *fn = generic_stub("glTexSubImage3D");
+  if (!fn)
+    return;
+  u64 packed = (u64)format | ((u64)type << 32);
+  ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
+      (u64)target, (u64)level, (u64)xoffset, (u64)yoffset, (u64)zoffset, (u64)width,
+      (u64)height, (u64)depth, packed, (u64)(unsigned long)pixels);
+}
+void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                              GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
+                              GLenum format, GLsizei image_size, const void *data) {
+  void *fn = generic_stub("glCompressedTexSubImage3D");
+  if (!fn)
+    return;
+  u64 packed = (u64)format | ((u64)image_size << 32);
+  ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
+      (u64)target, (u64)level, (u64)xoffset, (u64)yoffset, (u64)zoffset, (u64)width,
+      (u64)height, (u64)depth, packed, (u64)(unsigned long)data);
+}

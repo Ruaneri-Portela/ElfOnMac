@@ -262,9 +262,10 @@ uint64_t elfonmac_get_hook_stack(void) { return tls_hook_stack; }
 
 /* A bridged guest signal handler can run while hook_syscall_dispatch owns a
  * frame on the hook stack; its nested trampolines need another stack or they
- * overwrite that frame. One alternate region per thread is enough: the
- * bridge blocks every other signal while the handler runs. */
+ * overwrite that frame. A SA_NODEFER handler can nest, so each scope gets a
+ * slice of the thread's 1 MiB alternate region. */
 static __thread uint64_t *tls_hook_alt;
+static __thread int tls_hook_scope_depth;
 uint64_t elfonmac_enter_hook_scope(void) {
   uint64_t saved = tls_hook_stack;
   if (!tls_hook_alt) {
@@ -274,10 +275,17 @@ uint64_t elfonmac_enter_hook_scope(void) {
       return saved;
     tls_hook_alt = (uint64_t *)((uint8_t *)p + 1024 * 1024 - 256);
   }
-  tls_hook_stack = (uint64_t)tls_hook_alt;
+  int depth = tls_hook_scope_depth++;
+  if (depth > 7)
+    depth = 7;
+  tls_hook_stack = (uint64_t)tls_hook_alt - (uint64_t)depth * (128 * 1024);
   return saved;
 }
-void elfonmac_leave_hook_scope(uint64_t saved) { tls_hook_stack = saved; }
+void elfonmac_leave_hook_scope(uint64_t saved) {
+  if (tls_hook_scope_depth > 0)
+    tls_hook_scope_depth--;
+  tls_hook_stack = saved;
+}
 
 
 /* intervalo virtual original do ELF e o bias aplicado ao carregar */
@@ -628,15 +636,23 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
 static long do_clone3(amd64_regs_t *r, uint64_t uargs, uint64_t size) {
   if (!uargs) return -14; /* EFAULT */
   if (size < 64) return -22; /* EINVAL */
+  if (size > 4096) return -7; /* E2BIG */
+  const void *src = (const void *)(uintptr_t)guest_to_host(uargs);
+  if (!eom_proc_vm_addr_ok((uintptr_t)src, (size_t)size, 0)) return -14;
   struct {
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal;
     uint64_t stack, stack_size, tls, set_tid, set_tid_size, cgroup;
   } ca;
   memset(&ca, 0, sizeof(ca));
-  const void *src = (const void *)(uintptr_t)guest_to_host(uargs);
   memcpy(&ca, src, size < sizeof(ca) ? (size_t)size : sizeof(ca));
+  for (size_t i = sizeof(ca); i < size; i++)
+    if (((const unsigned char *)src)[i]) return -22;
   if (ca.flags & EOM_CLONE_NEWTIME)
     return -38;
+  if (ca.set_tid_size) {
+    if (!ca.set_tid) return -22;
+    return -1; /* EPERM: choosing the child pid is not supported */
+  }
   long flags = (long)(ca.flags | (ca.exit_signal & 0xff));
   long stack = ca.stack ? (long)(ca.stack + ca.stack_size) : 0;
   long ret = do_clone(r, flags, stack, (long)ca.parent_tid,

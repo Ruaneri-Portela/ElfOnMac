@@ -48,6 +48,10 @@ int main(void){
   char *env[8];assert(!eom_exec_env(g,h,env,8));
   assert(!strcmp(env[0],g[0])&&!strcmp(env[1],g[1])&&!strcmp(env[2],h[2])&&!strcmp(env[3],h[3])&&!env[4]);
   assert(eom_exec_env(g,h,env,4)==-1&&errno==E2BIG);
+  const char *hg[]={"PATH=/host","VALUE=host","EOM_GUEST_ENV=1","EOM_SESSION_FD=64",NULL};
+  assert(!eom_exec_env(g,hg,env,8));
+  assert(!strcmp(env[0],g[0])&&!strcmp(env[1],g[1])&&
+         !strcmp(env[2],hg[2])&&!strcmp(env[3],hg[3])&&!env[4]);
   unlink(elf);unlink(script);unlink(nested);unlink(bad);rmdir(tmp);
   puts("guest exec plan and environment passed");
 }

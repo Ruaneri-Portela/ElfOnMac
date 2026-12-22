@@ -110,7 +110,15 @@ enum eom_vulkan_operation {
   /* DRM PRIME import: a[0]=device, a[1]=fd, a[2]=VkMemoryFdPropertiesKHR out */
   EOM_VK_GET_MEMORY_FD_PROPERTIES,
   /* DRM format modifier query: a[0]=device, a[1]=image, a[2]=properties out */
-  EOM_VK_GET_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES
+  EOM_VK_GET_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES,
+  /* Descriptor set layout support: a[0]=device, a[1]=create info, a[2]=support out */
+  EOM_VK_GET_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+  /* Dynamic rendering: a[0]=command buffer, a[1]=VkRenderingInfo (begin only) */
+  EOM_VK_CMD_BEGIN_RENDERING,
+  EOM_VK_CMD_END_RENDERING,
+  /* External memory export: a[0]=device, a[1]=VkMemoryGetFdInfoKHR, a[2]=fd out.
+   * Only memories imported from an ElfOnMac DRM descriptor can be exported. */
+  EOM_VK_GET_MEMORY_FD
 };
 
 typedef struct {

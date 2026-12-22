@@ -72,6 +72,58 @@ static void test_eventfd(void) {
   errno = 0;
   CHECK(read(fd, &r, 4) == -1 && errno == EINVAL, "short eventfd read: errno %d",
         errno);
+  CHECK(read(fd, &r, sizeof(r)) == 8 && r == 7, "drain eventfd before dup test");
+
+  /* dup() shares the file description: one counter, not a copy. */
+  int dfd = dup(fd);
+  CHECK(dfd >= 0, "dup eventfd: %s", strerror(errno));
+  if (dfd >= 0) {
+    uint64_t dv = 9;
+    CHECK(write(dfd, &dv, sizeof(dv)) == 8, "write through dup");
+    CHECK(read(fd, &r, sizeof(r)) == 8 && r == 9, "counter shared by dup %llu",
+          (unsigned long long)r);
+    close(dfd);
+  }
+
+  /* fork() inherits the same file description: writes in the child are
+   * visible in the parent and vice versa. */
+  int sync[2] = {-1, -1};
+  CHECK(pipe(sync) == 0, "fork sync pipe");
+  int ff = eventfd(0, 0);
+  CHECK(ff >= 0, "fork eventfd: %s", strerror(errno));
+  if (ff >= 0 && sync[0] >= 0) {
+    pid_t child = fork();
+    if (child == 0) {
+      uint64_t v = 5, got = 0;
+      char b = 'x';
+      if (write(ff, &v, sizeof(v)) != 8)
+        _exit(2);
+      if (write(sync[1], &b, 1) != 1)
+        _exit(3);
+      /* Wait until the parent has consumed 5 and written 3. */
+      if (read(sync[0], &b, 1) != 1)
+        _exit(4);
+      if (read(ff, &got, sizeof(got)) != 8 || got != 3)
+        _exit(5);
+      _exit(0);
+    }
+    char b;
+    uint64_t v = 0;
+    CHECK(child > 0 && read(sync[0], &b, 1) == 1, "fork sync");
+    CHECK(read(ff, &v, sizeof(v)) == 8 && v == 5, "parent sees child write %llu",
+          (unsigned long long)v);
+    v = 3;
+    CHECK(write(ff, &v, sizeof(v)) == 8, "parent write");
+    b = 'y';
+    CHECK(write(sync[1], &b, 1) == 1, "fork sync back");
+    close(sync[1]);
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "child sees parent write: status=%d", status);
+    close(sync[0]);
+    close(ff);
+  }
   close(sf);
   close(fd);
 }
@@ -153,6 +205,22 @@ static void test_epoll(void) {
   n = epoll_wait(efd, out, 4, 1000);
   CHECK(n == 1 && (out[0].events & EPOLLOUT) && out[0].data.u64 == 0x55,
         "EPOLLOUT n=%d events=%#x", n, n > 0 ? out[0].events : 0);
+
+  /* async-io arms a poller source with EPOLLONESHOT only (no data
+   * filter) and arms it with MOD afterwards; Linux remembers the fd. */
+  int efd2 = epoll_create1(0);
+  CHECK(efd2 >= 0, "epoll_create1 empty-interest: %s", strerror(errno));
+  ev.events = EPOLLONESHOT;
+  ev.data.u64 = 0x77;
+  CHECK(epoll_ctl(efd2, EPOLL_CTL_ADD, p[0], &ev) == 0, "ADD ONESHOT-only: %s",
+        strerror(errno));
+  ev.events = EPOLLIN | EPOLLONESHOT;
+  CHECK(epoll_ctl(efd2, EPOLL_CTL_MOD, p[0], &ev) == 0,
+        "MOD after ONESHOT-only ADD: %s", strerror(errno));
+  CHECK(epoll_ctl(efd2, EPOLL_CTL_DEL, p[0], NULL) == 0,
+        "DEL after ONESHOT-only ADD: %s", strerror(errno));
+  close(efd2);
+
   close(p[0]);
   close(p[1]);
   close(efd);
@@ -163,6 +231,34 @@ static void test_timerfd(void) {
   CHECK(fd >= 0, "timerfd_create: %s", strerror(errno));
   if (fd < 0)
     return;
+  struct itimerspec bad;
+  memset(&bad, 0, sizeof(bad));
+  bad.it_value.tv_nsec = 1;
+  errno = 0;
+  CHECK(timerfd_settime(fd, 0x4000, &bad, NULL) == -1 && errno == EINVAL,
+        "unknown timerfd flag: errno %d", errno);
+  errno = 0;
+  CHECK(timerfd_settime(fd, TFD_TIMER_CANCEL_ON_SET, &bad, NULL) == -1 &&
+            errno == EINVAL,
+        "CANCEL_ON_SET without ABSTIME: errno %d", errno);
+  errno = 0;
+  CHECK(timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &bad,
+                        NULL) == -1 &&
+            errno == EINVAL,
+        "CANCEL_ON_SET on a monotonic timer: errno %d", errno);
+  bad.it_value.tv_nsec = 1000000000L;
+  errno = 0;
+  CHECK(timerfd_settime(fd, 0, &bad, NULL) == -1 && errno == EINVAL,
+        "invalid it_value nsec: errno %d", errno);
+  int rt = timerfd_create(CLOCK_REALTIME, 0);
+  CHECK(rt >= 0, "realtime timerfd_create: %s", strerror(errno));
+  if (rt >= 0) {
+    bad.it_value.tv_nsec = 1000000;
+    CHECK(timerfd_settime(rt, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &bad,
+                          NULL) == 0,
+          "realtime CANCEL_ON_SET: %s", strerror(errno));
+    close(rt);
+  }
   struct itimerspec its;
   memset(&its, 0, sizeof(its));
   its.it_value.tv_nsec = 50 * 1000 * 1000; /* 50 ms, one-shot */
@@ -242,6 +338,7 @@ static void test_timerfd(void) {
 }
 
 int main(void) {
+  alarm(60);
   test_eventfd();
   test_epoll();
   test_timerfd();

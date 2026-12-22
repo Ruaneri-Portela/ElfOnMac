@@ -719,7 +719,32 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
         case 8: __atomic_store_n((uint64_t *)addr, value, order); break;
         }
       }
+      if (getenv("EOM_DEBUG_ABORT")) {
+        uint64_t pre_a = 0, pre_b = 0;
+        memcpy(&pre_a, (const void *)addr, 8);
+        if (size >= 16)
+          memcpy(&pre_b, (const void *)(addr + 8), 8);
+        fprintf(stderr,
+                "[JITSTORE] region=%#lx-%#lx prot=%#x jit=%d anon=%d img=%d pre=%#llx %#llx\n",
+                (unsigned long)r->lo, (unsigned long)r->hi, r->prot, r->jit, r->anonymous,
+                r->image, (unsigned long long)pre_a, (unsigned long long)pre_b);
+      }
       write_protect(1);
+      if (getenv("EOM_DEBUG_ABORT")) {
+        size_t diff = 0;
+        for (size_t k = 0; k < size; k++)
+          if (((const unsigned char *)addr)[k] != ((const unsigned char *)src)[k])
+            diff++;
+        uint64_t back = 0, back_b = 0, want = 0;
+        memcpy(&back, (const void *)addr, size < 8 ? size : 8);
+        if (size >= 16)
+          memcpy(&back_b, (const void *)(addr + 8), 8);
+        memcpy(&want, src, size < 8 ? size : 8);
+        fprintf(stderr,
+                "[JITSTORE] verify addr=%#lx want=%#llx now=%#llx b=%#llx size=%zu diffbytes=%zu\n",
+                (unsigned long)addr, (unsigned long long)want,
+                (unsigned long long)back, (unsigned long long)back_b, size, diff);
+      }
       done = 1;
       why = "ok";
       break;

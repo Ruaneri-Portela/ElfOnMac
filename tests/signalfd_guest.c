@@ -72,6 +72,23 @@ int main(void) {
   CHECK(read(sfd, &si, sizeof(si)) == (ssize_t)sizeof(si) && si.ssi_signo == SIGUSR2,
         "read SIGUSR2");
 
+  /* Real-time signals travel through the queued RT path, not the Darwin
+   * pending mask, and carry their sigval in ssi_int. */
+  sigemptyset(&mask);
+  sigaddset(&mask, 40);
+  CHECK(sigprocmask(SIG_BLOCK, &mask, NULL) == 0, "block RT 40: %s",
+        strerror(errno));
+  CHECK(signalfd(sfd, &mask, SFD_NONBLOCK) == sfd, "signalfd RT mask update");
+  union sigval val;
+  val.sival_int = 0x1234;
+  CHECK(sigqueue(getpid(), 40, val) == 0, "sigqueue RT 40: %s", strerror(errno));
+  p.revents = 0;
+  CHECK(poll(&p, 1, 2000) == 1 && (p.revents & POLLIN), "RT signalfd readiness");
+  memset(&si, 0, sizeof(si));
+  CHECK(read(sfd, &si, sizeof(si)) == (ssize_t)sizeof(si), "read RT signalfd");
+  CHECK(si.ssi_signo == 40, "RT ssi_signo=%u", si.ssi_signo);
+  CHECK(si.ssi_int == 0x1234, "RT ssi_int=%d", si.ssi_int);
+
   close(sfd);
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
   return failures ? 1 : 0;

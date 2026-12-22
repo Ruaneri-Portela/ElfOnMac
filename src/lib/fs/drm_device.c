@@ -166,6 +166,8 @@ static int write_device_node(const char *path) {
     close(fd);
     return -1;
   }
+  /* Guests may run as an ordinary user (--no-root): O_RDWR must work. */
+  (void)fchmod(fd, 0666);
   close(fd);
   return 0;
 }

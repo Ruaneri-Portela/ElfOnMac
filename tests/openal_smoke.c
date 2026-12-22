@@ -25,6 +25,12 @@ typedef int ALCint;
 #define AL_VERSION 0xB002
 #define AL_VENDOR 0xB001
 #define AL_RENDERER 0xB003
+#define AL_EXTENSIONS 0xB004
+#define ALC_EXTENSIONS 0x1006
+#define ALC_ATTRIBUTES_SIZE 0x1002
+#define ALC_FREQUENCY 0x1007
+#define ALC_MONO_SOURCES 0x1010
+#define ALC_STEREO_SOURCES 0x1011
 #define AL_NO_ERROR 0
 #define AL_BUFFER 0x1009
 #define AL_GAIN 0x100A
@@ -86,8 +92,14 @@ int main(void) {
   const char *version = alGetString(AL_VERSION);
   printf("AL_VERSION=%s\n", safe(version));
   CHECK(version != NULL && strstr(version, "1.1") != NULL, "alGetString(AL_VERSION)");
-  printf("AL_VENDOR=%s\n", safe(alGetString(AL_VENDOR)));
+  const char *vendor = alGetString(AL_VENDOR);
+  printf("AL_VENDOR=%s\n", safe(vendor));
+  CHECK(vendor != NULL && strstr(vendor, "Apple") != NULL, "AL vendor is Apple's");
   printf("AL_RENDERER=%s\n", safe(alGetString(AL_RENDERER)));
+  const char *al_ext = alGetString(AL_EXTENSIONS);
+  printf("AL_EXTENSIONS=%s\n", safe(al_ext));
+  CHECK(al_ext != NULL && strstr(al_ext, "AL_EXT_OFFSET") != NULL,
+        "AL extension list is Apple's set");
   printf("ALC_DEFAULT_DEVICE=%s\n", safe(alcGetString(NULL, 0x1005)));
   CHECK(alGetError() == AL_NO_ERROR, "alGetError after context");
 
@@ -96,6 +108,22 @@ int main(void) {
   alcGetIntegerv(dev, 0x1001, 1, &alc_minor); /* ALC_MINOR_VERSION */
   printf("alc version=%d.%d\n", alc_major, alc_minor);
   CHECK(alc_major == 1 && alc_minor == 1, "alcGetIntegerv(ALC_MAJOR/MINOR_VERSION)");
+  const char *alc_ext = alcGetString(dev, ALC_EXTENSIONS);
+  printf("ALC_EXTENSIONS=%s\n", safe(alc_ext));
+  CHECK(alc_ext != NULL && strstr(alc_ext, "ALC_EXT_CAPTURE") != NULL,
+        "ALC extension list is Apple's set");
+  /* Apple's OpenAL 1.1 reports zero device attributes and leaves the
+   * ALC_FREQUENCY / source-count buffers untouched. openal-info prints its
+   * own fallbacks (0 Hz, 0xFEFEFEFE); they are not ElfOnMac capabilities. */
+  ALCint attributes = -1, frequency = -1, mono = -1, stereo = -1;
+  alcGetIntegerv(dev, ALC_ATTRIBUTES_SIZE, 1, &attributes);
+  alcGetIntegerv(dev, ALC_FREQUENCY, 1, &frequency);
+  alcGetIntegerv(dev, ALC_MONO_SOURCES, 1, &mono);
+  alcGetIntegerv(dev, ALC_STEREO_SOURCES, 1, &stereo);
+  printf("device attributes=%d frequency=%d mono sources=%d stereo sources=%d\n",
+         attributes, frequency, mono, stereo);
+  CHECK(attributes == 0 && frequency == -1 && mono == -1 && stereo == -1,
+        "Apple OpenAL reports no device attributes (buffers untouched)");
 
   ALfloat position[3] = {-1.0f, -1.0f, -1.0f};
   alGetListenerfv(AL_POSITION, position);

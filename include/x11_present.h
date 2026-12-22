@@ -33,6 +33,11 @@ int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *pixels,
                               uint32_t width, uint32_t height, uint32_t stride,
                               int format);
 
+/* Same, drawing the frame at (dx,dy) inside the window (clipped to it). */
+int eom_x11_present_window_fmt_at(Display *dpy, Window win, const uint8_t *pixels,
+                                 uint32_t width, uint32_t height, uint32_t stride,
+                                 int format, int dx, int dy);
+
 /* Consome um ShmCompletion do nosso anel. Devolve 1 quando o evento era
  * nosso (nao deve ser entregue ao convidado). */
 int eom_x11_present_event(Display *dpy, XEvent *ev);

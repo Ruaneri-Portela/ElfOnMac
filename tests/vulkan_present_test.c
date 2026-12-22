@@ -22,11 +22,13 @@
 #include "vulkan_guest.h"
 #include "vulkan_bridge.h"
 #include "gpu_interop.h"
+#include "macos_window.h"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define WIDTH 64u
 #define HEIGHT 64u
@@ -81,6 +83,15 @@ int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurf
 
 void eom_video_token_release(void *frame) { (void)frame; }
 
+uint64_t eom_video_token_register(void *frame, unsigned width, unsigned height) {
+  (void)frame;
+  (void)width;
+  (void)height;
+  return 0;
+}
+
+void eom_video_token_unregister(uint64_t token) { (void)token; }
+
 /* ---------- guest shim -> host dispatcher ---------- */
 VkResult eom_vk_test_transport(eom_vulkan_request *request) {
   return (VkResult)eom_vulkan_dispatch((uintptr_t)request);
@@ -114,10 +125,61 @@ typedef struct {
   const PresentTimeGOOGLE *pTimes;
 } PresentTimesInfoGOOGLE;
 _Static_assert(sizeof(PresentTimesInfoGOOGLE) == 32, "VkPresentTimesInfoGOOGLE ABI");
-#define S_TYPE_PRESENT_TIMES_INFO_GOOGLE 1000201004u
+#define S_TYPE_PRESENT_TIMES_INFO_GOOGLE 1000092000u
+
+typedef struct {
+  uint32_t sType;
+  const void *pNext;
+  uint32_t swapchainCount;
+  uint32_t pad;
+  const uint64_t *pPresentIds;
+} PresentIdKHR;
+_Static_assert(sizeof(PresentIdKHR) == 32, "VkPresentIdKHR ABI");
+#define S_TYPE_PRESENT_ID_KHR 1000294000u
+
+typedef struct {
+  uint32_t sType;
+  const void *pNext;
+  uint32_t swapchainCount;
+  uint32_t pad;
+  const uint32_t *pPresentModes;
+} SwapchainPresentModeInfoKHR;
+_Static_assert(sizeof(SwapchainPresentModeInfoKHR) == 32, "VkSwapchainPresentModeInfoKHR ABI");
+#define S_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR 1000275003u
+
+typedef struct {
+  uint32_t sType;
+  const void *pNext;
+  uint32_t swapchainCount;
+  uint32_t pad;
+  const uint64_t *pFences;
+} SwapchainPresentFenceInfoKHR;
+_Static_assert(sizeof(SwapchainPresentFenceInfoKHR) == 32, "VkSwapchainPresentFenceInfoKHR ABI");
+#define S_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR 1000275001u
+
+/* Feature structs of the never-advertised present extensions. */
+typedef struct {
+  uint32_t sType;
+  const void *pNext;
+  VkBool32 presentWait;
+} PresentWaitFeaturesKHR;
+_Static_assert(sizeof(PresentWaitFeaturesKHR) == 24, "VkPhysicalDevicePresentWaitFeaturesKHR ABI");
+#define S_TYPE_PRESENT_WAIT_FEATURES_KHR 1000248000u
+
+typedef struct {
+  uint32_t sType;
+  const void *pNext;
+  VkBool32 presentId;
+} PresentIdFeaturesKHR;
+_Static_assert(sizeof(PresentIdFeaturesKHR) == 24, "VkPhysicalDevicePresentIdFeaturesKHR ABI");
+#define S_TYPE_PRESENT_ID_FEATURES_KHR 1000294001u
+#define S_TYPE_PRESENT_ID_2_FEATURES_KHR 1000479002u
+#define S_TYPE_PRESENT_WAIT_2_FEATURES_KHR 1000480001u
 
 extern VkResult vkQueueSubmit(void *queue, unsigned submit_count, const void *submits,
                              void *fence);
+extern void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice device, void *features);
+extern void (*vkGetDeviceProcAddr(VkDevice device, const char *name))(void);
 
 /* ---------- harness ---------- */
 static int failures;
@@ -232,8 +294,8 @@ static int swapchain_images(Context *ctx, VkSwapchainKHR swapchain, uint64_t *im
 }
 
 /* ---------- scenarios ---------- */
-#define VK_PRESENT_MODE_SHARED_DEMAND_REFRESH 1000111001u
-#define VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH 1000111002u
+#define VK_PRESENT_MODE_SHARED_DEMAND_REFRESH 1000111000u
+#define VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH 1000111001u
 
 /* Shared-presentable-image modes need vkGetSwapchainStatusKHR and a shared
  * presentation engine; the bridge must neither advertise nor accept them. */
@@ -353,8 +415,36 @@ static void test_multiple_wait_semaphores(Context *ctx, VkSwapchainKHR swapchain
       vkDestroySemaphore(ctx->device, semaphores[i], NULL);
 }
 
-/* A well-formed VkPresentTimesInfoGOOGLE hint is accepted (and ignored: the
- * extension is not advertised), an unreadable chain is rejected. */
+/* Acquire one image, signal a render semaphore and present it with pnext.
+ * Returns the vkQueuePresentKHR result; the semaphores are always released. */
+static VkResult present_roundtrip(Context *ctx, const void *pnext) {
+  uint64_t acquire_sem = 0, render_sem = 0;
+  uint32_t index = UINT32_MAX;
+  VkResult result = make_semaphore(ctx, &acquire_sem);
+  if (result == VK_SUCCESS)
+    result = make_semaphore(ctx, &render_sem);
+  if (result == VK_SUCCESS)
+    result = acquire(ctx, ctx->swapchain, acquire_sem, UINT64_MAX, &index);
+  if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
+    result = submit_signals(ctx, &acquire_sem, 1, &render_sem, 1);
+  if (result == VK_SUCCESS) {
+    result = present(ctx, &ctx->swapchain, &index, 1, &render_sem, 1, NULL, pnext);
+    /* A rejected hint does no native work, so the image is still acquired:
+     * present it without waits to return it to the swapchain. */
+    if (result != VK_SUCCESS)
+      (void)present(ctx, &ctx->swapchain, &index, 1, NULL, 0, NULL, NULL);
+  }
+  if (acquire_sem)
+    vkDestroySemaphore(ctx->device, acquire_sem, NULL);
+  if (render_sem)
+    vkDestroySemaphore(ctx->device, render_sem, NULL);
+  return result;
+}
+
+/* A well-formed present hint chain (VkPresentTimesInfoGOOGLE ->
+ * VkPresentIdKHR) is accepted and ignored: neither extension is advertised,
+ * so the bridge validates the arrays and never forwards them. An unreadable
+ * chain is rejected. */
 static void test_pnext_hints(Context *ctx) {
   uint64_t acquire_sem = 0, render_sem = 0;
   uint32_t index = UINT32_MAX;
@@ -366,7 +456,12 @@ static void test_pnext_hints(Context *ctx) {
   if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
     result = submit_signals(ctx, &acquire_sem, 1, &render_sem, 1);
   PresentTimeGOOGLE times[] = {{.presentID = 7, .desiredPresentTime = 0}};
+  uint64_t present_ids[] = {7};
+  PresentIdKHR id_info = {.sType = S_TYPE_PRESENT_ID_KHR,
+                          .swapchainCount = 1,
+                          .pPresentIds = present_ids};
   PresentTimesInfoGOOGLE times_info = {.sType = S_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+                                       .pNext = &id_info,
                                        .swapchainCount = 1,
                                        .pTimes = times};
   VkResult per_swapchain = VK_ERROR_INITIALIZATION_FAILED;
@@ -393,6 +488,78 @@ static void test_pnext_hints(Context *ctx) {
     vkDestroySemaphore(ctx->device, acquire_sem, NULL);
   if (render_sem)
     vkDestroySemaphore(ctx->device, render_sem, NULL);
+}
+
+/* Every present hint the bridge models is matched by its real Vulkan sType:
+ * a well-formed chain of all four is accepted and ignored, and an unreadable
+ * nested array in any of them is rejected. */
+static void test_present_hint_types(Context *ctx) {
+  PresentTimeGOOGLE times[] = {{.presentID = 9, .desiredPresentTime = 0}};
+  uint64_t ids[] = {9};
+  uint32_t modes[] = {VK_PRESENT_MODE_FIFO_KHR};
+  uint64_t fences[] = {UINT64_C(0x1234)};
+  SwapchainPresentFenceInfoKHR fence_info = {.sType = S_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
+                                             .swapchainCount = 1,
+                                             .pFences = fences};
+  SwapchainPresentModeInfoKHR mode_info = {.sType = S_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR,
+                                           .pNext = &fence_info,
+                                           .swapchainCount = 1,
+                                           .pPresentModes = modes};
+  PresentIdKHR id_info = {.sType = S_TYPE_PRESENT_ID_KHR,
+                          .pNext = &mode_info,
+                          .swapchainCount = 1,
+                          .pPresentIds = ids};
+  PresentTimesInfoGOOGLE times_info = {.sType = S_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+                                       .pNext = &id_info,
+                                       .swapchainCount = 1,
+                                       .pTimes = times};
+  check("all four present hint types accepted", present_roundtrip(ctx, &times_info) == VK_SUCCESS);
+
+  const void *bad = (const void *)8;
+  struct {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t swapchainCount;
+    uint32_t pad;
+    const void *items;
+  } cases[] = {
+      {S_TYPE_PRESENT_TIMES_INFO_GOOGLE, NULL, 1, 0, bad},
+      {S_TYPE_PRESENT_ID_KHR, NULL, 1, 0, bad},
+      {S_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR, NULL, 1, 0, bad},
+      {S_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, NULL, 1, 0, bad},
+  };
+  int rejected = 1;
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    rejected &= present_roundtrip(ctx, &cases[i]) == VK_ERROR_INITIALIZATION_FAILED;
+  check("unreadable nested present hint arrays rejected", rejected);
+}
+
+/* The shared-presentable-image and present wait/id extensions are never
+ * advertised: their host features stay false and their entry points are not
+ * exported, so a guest cannot mistake a no-op for a completed present. */
+static void test_present_wait_unavailable(Context *ctx) {
+  PresentWaitFeaturesKHR wait = {.sType = S_TYPE_PRESENT_WAIT_FEATURES_KHR, .presentWait = 1};
+  PresentIdFeaturesKHR id = {.sType = S_TYPE_PRESENT_ID_FEATURES_KHR, .presentId = 1};
+  PresentWaitFeaturesKHR wait2 = {.sType = S_TYPE_PRESENT_WAIT_2_FEATURES_KHR, .presentWait = 1};
+  PresentIdFeaturesKHR id2 = {.sType = S_TYPE_PRESENT_ID_2_FEATURES_KHR, .presentId = 1};
+  wait.pNext = &id;
+  id.pNext = &wait2;
+  wait2.pNext = &id2;
+  struct {
+    uint32_t sType;
+    uint32_t pad;
+    void *pNext;
+    uint8_t core_features[220];
+  } features;
+  memset(&features, 0, sizeof(features));
+  features.sType = 1000059000u; /* VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 */
+  features.pNext = &wait;
+  vkGetPhysicalDeviceFeatures2(ctx->physical, &features);
+  check("present wait/id features not exposed",
+        !wait.presentWait && !id.presentId && !wait2.presentWait && !id2.presentId);
+  check("present wait/status entry points not exported",
+        !vkGetDeviceProcAddr(ctx->device, "vkWaitForPresentKHR") &&
+            !vkGetDeviceProcAddr(ctx->device, "vkGetSwapchainStatusKHR"));
 }
 
 /* Acquire every image (unique, in-range indices) and return them, then
@@ -555,6 +722,235 @@ static void test_resize_out_of_date(Context *ctx, VkSwapchainKHR swapchain2) {
     vkDestroySemaphore(ctx->device, render_sem2, NULL);
 }
 
+/* ---------- native Cocoa/Metal presentation (D4) ---------- */
+typedef struct {
+  uint32_t sType, pad;
+  const void *pNext;
+  uint32_t flags, queueFamilyIndex;
+} NativeCommandPoolInfo;
+typedef struct {
+  uint32_t sType, pad;
+  const void *pNext;
+  uint64_t commandPool;
+  uint32_t level, count;
+} NativeCommandBufferAllocateInfo;
+typedef struct {
+  uint32_t sType, pad;
+  const void *pNext;
+  uint32_t flags, pad2;
+} NativeCommandBufferBeginInfo;
+typedef struct {
+  uint32_t aspectMask, baseMipLevel, levelCount, baseArrayLayer, layerCount;
+} NativeImageSubresourceRange;
+typedef union {
+  float float32[4];
+  int32_t int32[4];
+  uint32_t uint32[4];
+} NativeClearColorValue;
+typedef struct {
+  uint32_t sType, pad;
+  const void *pNext;
+  uint32_t srcAccessMask, dstAccessMask;
+  uint32_t oldLayout, newLayout;
+  uint32_t srcQueueFamily, dstQueueFamily;
+  uint64_t image;
+  NativeImageSubresourceRange range;
+  uint32_t pad2;
+} NativeImageMemoryBarrier;
+
+#define S_TYPE_SUBMIT_INFO 4u
+#define S_TYPE_COMMAND_POOL_CREATE_INFO 39u
+#define S_TYPE_COMMAND_BUFFER_ALLOCATE_INFO 40u
+#define S_TYPE_COMMAND_BUFFER_BEGIN_INFO 42u
+#define S_TYPE_IMAGE_MEMORY_BARRIER 45u
+#define IMAGE_LAYOUT_UNDEFINED 0u
+#define IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 7u
+#define IMAGE_LAYOUT_PRESENT_SRC_KHR 1000001002u
+#define ASPECT_COLOR 0x1u
+#define ACCESS_TRANSFER_WRITE 0x1000u
+#define STAGE_TRANSFER 0x1000u
+#define STAGE_ALL_COMMANDS 0x10000u
+#define VK_ERROR_OUT_OF_DATE (-1000001004)
+
+extern VkResult vkCreateCommandPool(VkDevice device, const void *info, const void *allocator,
+                                   void *pool);
+extern VkResult vkAllocateCommandBuffers(VkDevice device, const void *info, void *buffers);
+extern void vkDestroyCommandPool(VkDevice device, void *pool, const void *allocator);
+extern VkResult vkBeginCommandBuffer(void *buffer, const void *info);
+extern VkResult vkEndCommandBuffer(void *buffer);
+extern void vkCmdPipelineBarrier(void *buffer, unsigned src_stage, unsigned dst_stage,
+                                unsigned flags, unsigned memory_count,
+                                const void *memory_barriers, unsigned buffer_count,
+                                const void *buffer_barriers, unsigned image_count,
+                                const void *image_barriers);
+extern void vkCmdClearColorImage(void *buffer, void *image, unsigned layout, const void *color,
+                                unsigned range_count, const void *ranges);
+extern VkResult vkQueueWaitIdle(VkQueue queue);
+
+static void native_hold(int ms) {
+  while (ms > 0) {
+    eom_macos_window_pump();
+    struct timespec ts = {0, 50 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    ms -= 50;
+  }
+}
+
+/* Acquires a swapchain image, clears it to magenta on the GPU and presents it. */
+static int native_present_frame(Context *ctx, VkSwapchainKHR swapchain) {
+  uint64_t semaphore = 0;
+  if (make_semaphore(ctx, &semaphore) != VK_SUCCESS)
+    return 0;
+  uint64_t images[16] = {0};
+  uint32_t count = 0, index = 0;
+  VkResult result = acquire(ctx, swapchain, semaphore, UINT64_MAX, &index);
+  int ok = 0;
+  if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) &&
+      swapchain_images(ctx, swapchain, images, &count) && index < count) {
+    uint64_t pool = 0, cb = 0;
+    NativeCommandPoolInfo pool_info = {.sType = S_TYPE_COMMAND_POOL_CREATE_INFO,
+                                       .queueFamilyIndex = ctx->family};
+    if (vkCreateCommandPool(ctx->device, &pool_info, NULL, &pool) == VK_SUCCESS) {
+      NativeCommandBufferAllocateInfo cb_info = {.sType = S_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                                 .commandPool = pool, .level = 0, .count = 1};
+      if (vkAllocateCommandBuffers(ctx->device, &cb_info, &cb) == VK_SUCCESS) {
+        NativeCommandBufferBeginInfo begin = {.sType = S_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                              .flags = 1};
+        if (vkBeginCommandBuffer((void *)(uintptr_t)cb, &begin) == VK_SUCCESS) {
+          NativeImageMemoryBarrier barrier = {.sType = S_TYPE_IMAGE_MEMORY_BARRIER,
+                                              .dstAccessMask = ACCESS_TRANSFER_WRITE,
+                                              .oldLayout = IMAGE_LAYOUT_UNDEFINED,
+                                              .newLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                              .srcQueueFamily = UINT32_MAX,
+                                              .dstQueueFamily = UINT32_MAX,
+                                              .image = images[index],
+                                              .range = {ASPECT_COLOR, 0, 1, 0, 1}};
+          vkCmdPipelineBarrier((void *)(uintptr_t)cb, STAGE_ALL_COMMANDS, STAGE_TRANSFER, 0, 0,
+                               NULL, 0, NULL, 1, &barrier);
+          NativeClearColorValue color = {{1.0f, 0.0f, 1.0f, 1.0f}};
+          NativeImageSubresourceRange range = {ASPECT_COLOR, 0, 1, 0, 1};
+          vkCmdClearColorImage((void *)(uintptr_t)cb, (void *)(uintptr_t)images[index],
+                               IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+          barrier.srcAccessMask = ACCESS_TRANSFER_WRITE;
+          barrier.dstAccessMask = 0;
+          barrier.oldLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          barrier.newLayout = IMAGE_LAYOUT_PRESENT_SRC_KHR;
+          vkCmdPipelineBarrier((void *)(uintptr_t)cb, STAGE_TRANSFER, STAGE_ALL_COMMANDS, 0, 0,
+                               NULL, 0, NULL, 1, &barrier);
+          if (vkEndCommandBuffer((void *)(uintptr_t)cb) == VK_SUCCESS) {
+            const uintptr_t command = cb;
+            uint32_t stage = STAGE_TRANSFER;
+            SubmitInfo submit = {.sType = S_TYPE_SUBMIT_INFO,
+                                 .waitCount = 1,
+                                 .waitSemaphores = &semaphore,
+                                 .waitStages = &stage,
+                                 .commandCount = 1,
+                                 .commandBuffers = &command};
+            if (vkQueueSubmit(ctx->queue, 1, &submit, NULL) == VK_SUCCESS &&
+                vkQueueWaitIdle(ctx->queue) == VK_SUCCESS) {
+              uint32_t presented_index = index;
+              VkSwapchainKHR sc = swapchain;
+              ok = present(ctx, &sc, &presented_index, 1, NULL, 0, NULL, NULL) == VK_SUCCESS;
+            }
+          }
+        }
+      }
+    }
+    if (pool)
+      vkDestroyCommandPool(ctx->device, (void *)(uintptr_t)pool, NULL);
+  }
+  vkDestroySemaphore(ctx->device, semaphore, NULL);
+  return ok;
+}
+
+/* End-to-end native Cocoa presentation: a visible window, a real swapchain,
+ * GPU-cleared frames, and a window resize that must invalidate the old
+ * swapchain. Run with EOM_VK_NATIVE_TEST=1. Returns 1 when no window server
+ * is available (the caller turns that into a CTest skip). */
+static int test_native_cocoa(Context *ctx) {
+  VkMetalSurfaceCreateInfoEXT info = {.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
+  VkSurfaceKHR surface = 0;
+  VkResult result = vkCreateMetalSurfaceEXT(ctx->instance, &info, NULL, &surface);
+  if (result != VK_SUCCESS || !surface) {
+    printf("[VK-NATIVE] SKIP: native window unavailable (%d)\n", result);
+    return 1;
+  }
+  check("native metal surface created", 1);
+  uint64_t window = eom_macos_window_number();
+  check("native Cocoa window exists", window != 0);
+  VkSurfaceCapabilitiesKHR caps;
+  memset(&caps, 0, sizeof(caps));
+  result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx->physical, surface, &caps);
+  check("native surface capabilities", result == VK_SUCCESS && caps.currentExtent.width > 0);
+  VkBool32 supported = 0;
+  (void)vkGetPhysicalDeviceSurfaceSupportKHR(ctx->physical, ctx->family, surface, &supported);
+  check("native surface presents on the graphics queue", supported == 1);
+  printf("[VK-NATIVE] window=%llu extent=%ux%u images=%u..%u\n",
+         (unsigned long long)window, (unsigned)caps.currentExtent.width,
+         (unsigned)caps.currentExtent.height, (unsigned)caps.minImageCount,
+         (unsigned)caps.maxImageCount);
+  fflush(stdout);
+  if (result != VK_SUCCESS || !caps.currentExtent.width || !caps.currentExtent.height) {
+    vkDestroySurfaceKHR(ctx->instance, surface, NULL);
+    return 0;
+  }
+  uint32_t width = caps.currentExtent.width, height = caps.currentExtent.height;
+  VkSwapchainKHR swapchain = 0;
+  result = create_swapchain(ctx, surface, width, height, VK_PRESENT_MODE_FIFO_KHR, 0, &swapchain);
+  check("native swapchain created", result == VK_SUCCESS && swapchain);
+  if (result != VK_SUCCESS || !swapchain) {
+    vkDestroySurfaceKHR(ctx->instance, surface, NULL);
+    return 0;
+  }
+  uint64_t images[16] = {0};
+  uint32_t count = 0;
+  check("native swapchain images", swapchain_images(ctx, swapchain, images, &count));
+  check("native frame cleared and presented", native_present_frame(ctx, swapchain));
+  const char *hold = getenv("EOM_VK_NATIVE_HOLD_MS");
+  native_hold(hold ? atoi(hold) : 300);
+
+  /* Resize the Cocoa window: the layer drawable and the surface extent must
+   * follow, and the old swapchain must report OUT_OF_DATE/SUBOPTIMAL. An odd
+   * size is used so the drawable changes at any backing scale. */
+  uint32_t nw = 321, nh = 241;
+  check("native window resized", eom_macos_window_resize(nw, nh));
+  VkSurfaceCapabilitiesKHR caps2;
+  memset(&caps2, 0, sizeof(caps2));
+  result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx->physical, surface, &caps2);
+  uint32_t drawable_w = 0, drawable_h = 0;
+  eom_macos_window_drawable_size(&drawable_w, &drawable_h);
+  printf("[VK-NATIVE] after resize drawable=%ux%u surface=%ux%u\n", drawable_w, drawable_h,
+         (unsigned)caps2.currentExtent.width, (unsigned)caps2.currentExtent.height);
+  fflush(stdout);
+  check("surface extent follows the resize",
+        result == VK_SUCCESS && drawable_w && drawable_h &&
+            (drawable_w != width || drawable_h != height) &&
+            caps2.currentExtent.width == drawable_w &&
+            caps2.currentExtent.height == drawable_h);
+  uint64_t probe = 0;
+  if (make_semaphore(ctx, &probe) == VK_SUCCESS) {
+    uint32_t index = 0;
+    VkResult acquired = acquire(ctx, swapchain, probe, 0, &index);
+    printf("[VK-NATIVE] acquire after resize=%d\n", acquired);
+    /* MoltenVK reports SUBOPTIMAL here (measured); OUT_OF_DATE is the other
+     * legal answer and both require the app to recreate the swapchain. */
+    check("acquire reports OUT_OF_DATE/SUBOPTIMAL after resize",
+          acquired == VK_ERROR_OUT_OF_DATE || acquired == VK_SUBOPTIMAL_KHR);
+    vkDestroySemaphore(ctx->device, probe, NULL);
+  }
+  VkSwapchainKHR replacement = 0;
+  result = create_swapchain(ctx, surface, drawable_w, drawable_h, VK_PRESENT_MODE_FIFO_KHR,
+                            swapchain, &replacement);
+  check("swapchain recreated at the new extent", result == VK_SUCCESS && replacement);
+  if (replacement) {
+    check("native frame presented after resize", native_present_frame(ctx, replacement));
+    vkDestroySwapchainKHR(ctx->device, replacement, NULL);
+  }
+  vkDestroySwapchainKHR(ctx->device, swapchain, NULL);
+  vkDestroySurfaceKHR(ctx->instance, surface, NULL);
+  return 0;
+}
+
 int main(void) {
   if (!eom_gpu_metal_available()) {
     printf("[VK-PRESENT] SKIP: no Metal device\n");
@@ -562,14 +958,18 @@ int main(void) {
   }
   Context ctx;
   memset(&ctx, 0, sizeof(ctx));
+  int native_test = getenv("EOM_VK_NATIVE_TEST") != NULL;
   VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                            .apiVersion = (1u << 22) | (2u << 12)};
-  const char *instance_extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME,
+  const char *instance_extensions[3] = {VK_KHR_SURFACE_EXTENSION_NAME,
                                       VK_KHR_XLIB_SURFACE_EXTENSION_NAME};
+  uint32_t instance_extension_count = 2;
+  if (native_test)
+    instance_extensions[instance_extension_count++] = VK_EXT_METAL_SURFACE_EXTENSION_NAME;
   VkInstanceCreateInfo instance_info = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .pApplicationInfo = &app,
-      .enabledExtensionCount = 2,
+      .enabledExtensionCount = instance_extension_count,
       .ppEnabledExtensionNames = instance_extensions};
   VkResult result = vkCreateInstance(&instance_info, NULL, &ctx.instance);
   if (result != VK_SUCCESS) {
@@ -610,11 +1010,14 @@ int main(void) {
                                         .queueFamilyIndex = ctx.family,
                                         .queueCount = 1,
                                         .pQueuePriorities = &priority};
-  const char *device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+  /* present_wait/present_id are requested on purpose: the bridge must drop
+   * them (they are never advertised), so device creation still succeeds. */
+  const char *device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, "VK_KHR_present_wait",
+                                     "VK_KHR_present_id"};
   VkDeviceCreateInfo device_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                     .queueCreateInfoCount = 1,
                                     .pQueueCreateInfos = &queue_info,
-                                    .enabledExtensionCount = 1,
+                                    .enabledExtensionCount = 3,
                                     .ppEnabledExtensionNames = device_extensions};
   result = vkCreateDevice(ctx.physical, &device_info, NULL, &ctx.device);
   if (result != VK_SUCCESS) {
@@ -663,8 +1066,11 @@ int main(void) {
   if (swapchain2)
     test_multiple_wait_semaphores(&ctx, swapchain2);
   test_pnext_hints(&ctx);
+  test_present_hint_types(&ctx);
+  test_present_wait_unavailable(&ctx);
   test_acquire_indices(&ctx);
   test_resize_out_of_date(&ctx, swapchain2);
+  int native_skipped = native_test ? test_native_cocoa(&ctx) : 0;
 
   /* Destroy with pending presentation work: no vkDeviceWaitIdle first. */
   if (swapchain2)
@@ -677,5 +1083,7 @@ int main(void) {
   check("swapchains and device destroyed without vkDeviceWaitIdle", 1);
   printf("[VK-PRESENT] %s (%d failure%s)\n", failures ? "FAIL" : "PASS", failures,
          failures == 1 ? "" : "s");
-  return failures ? 1 : 0;
+  if (failures)
+    return 1;
+  return native_skipped ? 77 : 0;
 }

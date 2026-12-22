@@ -35,13 +35,25 @@ enum eom_opencl_operation {
    * the library version by these symbols (clCreateSubBuffer = 1.1,
    * clCreateImage = 1.2). */
   EOM_CL_CREATE_SUB_BUFFER,
-  EOM_CL_CREATE_IMAGE
+  EOM_CL_CREATE_IMAGE,
+  EOM_CL_ENQUEUE_READ_IMAGE,
+  EOM_CL_ENQUEUE_WRITE_IMAGE,
+  /* Events are opaque guest tokens for host cl_event objects. */
+  EOM_CL_RETAIN_EVENT,
+  EOM_CL_RELEASE_EVENT,
+  EOM_CL_WAIT_FOR_EVENTS,
+  EOM_CL_GET_EVENT_INFO,
+  EOM_CL_GET_EVENT_PROFILING_INFO,
+  EOM_CL_CREATE_USER_EVENT,
+  EOM_CL_SET_USER_EVENT_STATUS
 };
+
+#define EOM_OPENCL_REQUEST_ARGUMENTS 12
 
 typedef struct {
   uint32_t operation;
   uint32_t reserved;
-  uint64_t argument[10];
+  uint64_t argument[EOM_OPENCL_REQUEST_ARGUMENTS];
 } eom_opencl_request;
 
 int64_t eom_opencl_dispatch(uint64_t request_address);

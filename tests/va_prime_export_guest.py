@@ -119,6 +119,21 @@ def main():
     os.close(dup_fd)
     os.close(export_fd)
 
+    # VLC exports with flags = 0 and expects one layer per plane; the spec
+    # lets the driver choose when neither SEPARATE nor COMPOSED is requested.
+    desc0 = Descriptor()
+    status = va.vaExportSurfaceHandle(display, surface.value,
+                                      VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, 0,
+                                      ctypes.byref(desc0))
+    check("vaExportSurfaceHandle(flags=0)", status == 0)
+    if status == 0:
+        check("flags=0 gives per-plane layers", desc0.num_objects == 1 and
+              desc0.num_layers == 2 and desc0.layers[0].num_planes == 1 and
+              desc0.layers[1].num_planes == 1 and
+              desc0.layers[0].drm_format == 0x20203852 and
+              desc0.layers[1].drm_format == 0x38385247)
+        os.close(desc0.objects[0].fd)
+
     va.vaDestroySurfaces.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
                                      ctypes.c_int]
     check("vaDestroySurfaces", va.vaDestroySurfaces(display, ctypes.byref(surface), 1) == 0)

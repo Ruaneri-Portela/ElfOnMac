@@ -32,12 +32,15 @@ enum eom_drm_kind {
 #define EOM_DRM_FOURCC(a, b, c, d)                                                          \
   ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 #define EOM_DRM_FORMAT_NV12 EOM_DRM_FOURCC('N', 'V', '1', '2')
+#define EOM_DRM_FORMAT_P010 EOM_DRM_FOURCC('P', '0', '1', '0')
 #define EOM_DRM_FORMAT_R8 EOM_DRM_FOURCC('R', '8', ' ', ' ')
 #define EOM_DRM_FORMAT_GR88 EOM_DRM_FOURCC('G', 'R', '8', '8')
+#define EOM_DRM_FORMAT_R16 EOM_DRM_FOURCC('R', '1', '6', ' ')
+#define EOM_DRM_FORMAT_GR32 EOM_DRM_FOURCC('G', 'R', '3', '2')
 #define EOM_DRM_FORMAT_BGRA EOM_DRM_FOURCC('B', 'G', 'R', 'A')
 
 /* flags */
-#define EOM_DRM_FLAG_CPU_PIXELS 1u /* NV12 payload follows the descriptor header */
+#define EOM_DRM_FLAG_CPU_PIXELS 1u /* plane payload follows the descriptor header */
 
 struct eom_drm_plane {
   uint32_t object; /* index into objects[] */

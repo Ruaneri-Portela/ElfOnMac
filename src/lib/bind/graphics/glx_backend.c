@@ -98,6 +98,7 @@ typedef struct {
   Window overlay;     /* child drawable created on the GLX connection */
   int overlay_w, overlay_h;
   int overlay_viewable; /* last observed map_state == IsViewable */
+  int parent_viewable;  /* last observed map_state of the application window */
   int width, height;
   int core;
   int used;
@@ -168,6 +169,8 @@ static Colormap (*x_create_colormap)(Display *, Window, Visual *, int);
 static Window (*x_root_window)(Display *);
 static int (*x_flush)(Display *);
 static int (*x_default_depth)(Display *, int);
+static int (*x_translate_coordinates)(Display *, Window, Window, int, int, int *, int *,
+                                     Window *);
 
 static const char *glx_mode_name(int mode) {
   return mode == EOM_GLX_OFF ? "off" : mode == EOM_GLX_ON ? "on" : "auto";
@@ -381,6 +384,7 @@ int eom_glx_init(Display *dpy) {
     load_x_symbol((void **)&x_root_window, "XDefaultRootWindow");
     load_x_symbol((void **)&x_flush, "XFlush");
     load_x_symbol((void **)&x_default_depth, "XDefaultDepth");
+    load_x_symbol((void **)&x_translate_coordinates, "XTranslateCoordinates");
   }
   if (!open_glx_connection()) {
     pthread_mutex_unlock(&g_glx_lock);
@@ -404,6 +408,15 @@ int eom_glx_init(Display *dpy) {
   }
   g_glx_ready = 1;
   eom_gpu_caps_note_x11(1);
+  if (g_trace_swaps) {
+    XWindowAttributes root_attr = {0};
+    Window root = x_root_window ? x_root_window(g_glx_dpy) : 0;
+    if (root && x_get_window_attributes &&
+        x_get_window_attributes(g_glx_dpy, root, &root_attr))
+      fprintf(stderr, "[EOM-GLX] X root %#lx %dx%d screen=%d\n", (unsigned long)root,
+              root_attr.width, root_attr.height,
+              x_default_screen ? x_default_screen(g_glx_dpy) : 0);
+  }
   if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GPU_REPORT"))
     fprintf(stderr, "[EOM-GLX] libGL=%s GLX %d.%d mode=%s extensions=%s\n", loaded_path, major,
             minor, glx_mode_name(g_glx_mode),
@@ -654,6 +667,38 @@ static Window overlay_ensure(glx_context_slot *slot, XWindowAttributes *wa) {
               (unsigned long)slot->overlay, slot->overlay_w, slot->overlay_h,
               slot->overlay_viewable);
   }
+  /* The server can unmap the child behind the backend's back (parent
+   * withdrawn and re-mapped, window-manager transition). Swapping into an
+   * unmapped drawable is silently lost, so re-validate when the parent
+   * becomes viewable again instead of trusting the state recorded at
+   * creation. The check runs on that transition only: a per-swap round trip
+   * would tax every frame. */
+  int parent_viewable = wa->map_state == IsViewable;
+  if (slot->overlay && parent_viewable && !slot->parent_viewable) {
+    XWindowAttributes child;
+    int have_child = XGetWindowAttributes(dpy, slot->overlay, &child) != 0;
+    if (have_child && child.map_state != IsViewable) {
+      XMapWindow(dpy, slot->overlay);
+      XFlush(dpy);
+      int viewable = 0;
+      for (int attempt = 0; attempt < 500; attempt++) {
+        if (XGetWindowAttributes(dpy, slot->overlay, &child) &&
+            child.map_state == IsViewable) {
+          viewable = 1;
+          break;
+        }
+        usleep(1000);
+        XSync(dpy, False);
+      }
+      slot->overlay_viewable = viewable;
+      if (getenv("ELFONMAC_DEBUG") || g_trace_swaps)
+        fprintf(stderr, "[EOM-GLX] overlay %#lx re-mapped viewable=%d wait_ms=%d\n",
+                (unsigned long)slot->overlay, viewable, viewable ? 0 : 500);
+    } else if (have_child) {
+      slot->overlay_viewable = child.map_state == IsViewable;
+    }
+  }
+  slot->parent_viewable = parent_viewable;
   return slot->overlay;
 }
 
@@ -905,6 +950,7 @@ int eom_glx_swap(void) {
   }
   typedef void (*finish_t)(void);
   finish_t finish = (finish_t)eom_glx_resolve("glFinish");
+  uint64_t frame_index = __atomic_load_n(&g_swap_frames, __ATOMIC_RELAXED);
   uint64_t t0 = monotonic_ns();
   if (finish)
     finish();
@@ -915,7 +961,7 @@ int eom_glx_swap(void) {
    * appends raw RGBA frames for offline inspection. */
   uint64_t checksum = 0;
   unsigned long nonblack = 0, colored = 0;
-  int verify = getenv("EOM_PRESENT_VERIFY") && (g_swap_frames % 60) == 0;
+  int verify = getenv("EOM_PRESENT_VERIFY") && (frame_index % 60) == 0;
   int vp_w = 0, vp_h = 0;
   if (verify) {
     typedef void (*read_pixels_t)(int, int, int, int, unsigned, unsigned, void *);
@@ -944,7 +990,7 @@ int eom_glx_swap(void) {
         fprintf(stderr,
                 "[EOM-GLX] verify frame=%llu vp=%dx%d nonblack=%lu colored=%lu "
                 "checksum=%#llx\n",
-                (unsigned long long)g_swap_frames, vp[2], vp[3], nonblack, colored,
+                (unsigned long long)frame_index, vp[2], vp[3], nonblack, colored,
                 (unsigned long long)checksum);
         const char *dump = getenv("EOM_PRESENT_DUMP");
         if (dump && *dump) {
@@ -989,32 +1035,57 @@ int eom_glx_swap(void) {
   if (g_trace_swaps) {
     XWindowAttributes child = {0};
     int have_child = slot->overlay && XGetWindowAttributes(slot->dpy, slot->overlay, &child);
+    /* Absolute X coordinates: proves the overlay lives in the same
+     * coordinate space as the guest window, independent of the macOS
+     * display the XQuartz window was placed on. */
+    int parent_rx = 0, parent_ry = 0, overlay_rx = 0, overlay_ry = 0;
+    Window child_win = 0;
+    Window root_win = x_root_window ? x_root_window(slot->dpy) : 0;
+    if (x_translate_coordinates && root_win) {
+      x_translate_coordinates(slot->dpy, slot->win, root_win, 0, 0, &parent_rx, &parent_ry,
+                              &child_win);
+      if (slot->overlay)
+        x_translate_coordinates(slot->dpy, slot->overlay, root_win, 0, 0, &overlay_rx,
+                                &overlay_ry, &child_win);
+    }
+    XWindowAttributes root_attr = {0};
+    if (root_win)
+      XGetWindowAttributes(slot->dpy, root_win, &root_attr);
     fprintf(stderr,
             "[EOM-GLX] swap frame=%llu target=%#lx drawable=%#lx overlay=%#lx "
-            "geom=%dx%d+%d+%d parent=%dx%d+%d+%d map=%d parent_map=%d finish_us=%llu "
-            "swap_us=%llu sync_us=%llu xerror=%d verify=%d vp=%dx%d nonblack=%lu "
-            "colored=%lu checksum=%#llx\n",
-            (unsigned long long)g_swap_frames, (unsigned long)target,
+            "geom=%dx%d+%d+%d parent=%dx%d+%d+%d map=%d parent_map=%d "
+            "root=%dx%d screen=%d parent_root=%d,%d overlay_root=%d,%d "
+            "finish_us=%llu swap_us=%llu sync_us=%llu xerror=%d verify=%d vp=%dx%d "
+            "nonblack=%lu colored=%lu checksum=%#llx\n",
+            (unsigned long long)frame_index, (unsigned long)target,
             (unsigned long)slot->drawable, (unsigned long)slot->overlay,
             have_child ? child.width : 0, have_child ? child.height : 0,
             have_child ? child.x : 0, have_child ? child.y : 0, wa.width, wa.height,
-            wa.x, wa.y, have_child ? child.map_state : -1, wa.map_state, (t1 - t0) / 1000,
-            (t2 - t1) / 1000, (t3 - t2) / 1000, swap_xerror, verify, vp_w, vp_h, nonblack,
-            colored, (unsigned long long)checksum);
+            wa.x, wa.y, have_child ? child.map_state : -1, wa.map_state,
+            root_attr.width, root_attr.height,
+            x_default_screen ? x_default_screen(slot->dpy) : 0, parent_rx, parent_ry,
+            overlay_rx, overlay_ry, (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000,
+            swap_xerror, verify, vp_w, vp_h, nonblack, colored,
+            (unsigned long long)checksum);
   }
-  g_swap_frames++;
+  __atomic_add_fetch(&g_swap_frames, 1, __ATOMIC_RELAXED);
   uint64_t now = monotonic_ns();
   if (!g_swap_start_ns)
     g_swap_start_ns = now;
-  if (getenv("EOM_PRESENT_METRICS") && g_swap_frames % 300 == 0) {
+  if (getenv("EOM_PRESENT_METRICS") && (frame_index + 1) % 300 == 0) {
     double secs = (double)(now - g_swap_start_ns) / 1e9;
     fprintf(stderr, "[EOM-GLX] frames=%llu fps=%.1f readback=0 x11_pixel_bytes=0\n",
-            (unsigned long long)g_swap_frames, secs > 0 ? (double)g_swap_frames / secs : 0.0);
+            (unsigned long long)(frame_index + 1),
+            secs > 0 ? (double)(frame_index + 1) / secs : 0.0);
   }
   return 1;
 }
 
 int eom_glx_is_current(void) { return tls_slot >= 0; }
+
+uint64_t eom_glx_swap_count(void) {
+  return __atomic_load_n(&g_swap_frames, __ATOMIC_RELAXED);
+}
 
 void *eom_glx_resolve(const char *name) {
   if (!g_glx_lib || !name)

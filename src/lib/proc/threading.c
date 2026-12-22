@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <dlfcn.h>
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -22,6 +23,11 @@ extern int __ulock_wait2(uint32_t operation, void *addr, uint64_t value, uint64_
 extern int __ulock_wake(uint32_t operation, void *addr, uint64_t flags);
 #define EOM_UL_COMPARE_AND_WAIT 1u
 #define EOM_ULF_WAKE_ALL 0x100u
+/* The waiter list sleeps on a per-waiter ulock word: a wake is a value
+ * stored in memory that the kernel checks atomically with the sleep, so a
+ * signal handler (which can run between the last flag check and the sleep)
+ * cannot lose the interrupt. The condvar below stays for other hosts. */
+#define EOM_WAITER_ULOCK 1
 /* ulock returns 0, a positive errno or -1 with errno set depending on the
  * libsyscall build; normalize all of them. */
 static int ulock_errno(int r) {
@@ -47,15 +53,25 @@ static int ulock_errno(int r) {
 }
 #endif
 
+static double eom_dbg_t(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
 typedef struct waiter {
   uint64_t magic_head;
   uint32_t *addr;
   uint32_t mask;
   uintptr_t tid_hint;
+  int guest_tid; /* Linux tid of the waiting thread */
   int woken;
   int interrupted;
+  uint64_t sleep_start; /* monotonic ns when the host wait begins (diagnostic) */
+  uint64_t intr_at;     /* monotonic ns of the interrupt wake (diagnostic) */
   unsigned seq;
   pthread_cond_t cond;
+  uint32_t wake; /* ulock wake word (EOM_WAITER_ULOCK) */
   struct waiter *next;
   uint64_t magic_tail;
 } waiter_t;
@@ -72,19 +88,87 @@ static int waiter_ok(const waiter_t *w) {
 /* Innermost futex wait of this thread: a signal handler running nested on
  * the same thread marks it interrupted, like a Linux futex returns EINTR. */
 static __thread waiter_t *current_waiter;
-static __thread uintptr_t futex_caller, futex_guest_sp;
+/* A guest signal handler ran while no futex wait was queued yet (the syscall
+ * hook was still setting up). On Linux that signal would have redirected the
+ * cp-asm to __cp_cancel; here the interrupted hook has no waiter to mark, so
+ * remember the interrupt for the wait that is about to be queued. */
+static __thread int futex_interrupt_pending;
+static __thread uintptr_t futex_caller, futex_guest_sp, futex_guest_fp;
 static __thread int futex_tid;
 void elf_futex_set_caller(uintptr_t pc, uintptr_t sp, int tid) {
   futex_caller = pc;
   futex_guest_sp = sp;
   futex_tid = tid;
 }
+void elf_futex_set_frame(uintptr_t fp) { futex_guest_fp = fp; }
+void elf_futex_set_tid(int tid) { futex_tid = tid; }
 /* Resolve the module name at runtime: the standalone threading unit test
  * does not link the loader. */
 static const char *caller_module(uintptr_t pc, uintptr_t *off) {
   typedef const char *(*modname_fn)(uintptr_t, uintptr_t *);
   modname_fn fn = (modname_fn)dlsym(RTLD_DEFAULT, "eom_module_name");
   return fn && pc ? fn(pc, off) : NULL;
+}
+
+/* Walk the guest x29 chain looking for module+offset `want` (diagnostic). */
+static int bt_has(const char *want) {
+  if (futex_guest_sp <= 0x10000 || futex_guest_fp < futex_guest_sp ||
+      futex_guest_fp >= futex_guest_sp + (1ULL << 23))
+    return 0;
+  uintptr_t fp = futex_guest_fp;
+  for (int d = 0; d < 16 && fp >= futex_guest_sp && fp < futex_guest_sp + (1ULL << 23); d++) {
+    uintptr_t prev = *(volatile uintptr_t *)fp;
+    uintptr_t ret = *(volatile uintptr_t *)(fp + 8);
+    uintptr_t mo = 0;
+    const char *m = ret > 0x10000 ? caller_module(ret - 4, &mo) : NULL;
+    if (m) {
+      char buf[256];
+      snprintf(buf, sizeof buf, "%s+0x%llx", m, (unsigned long long)mo);
+      if (!strcmp(buf, want))
+        return 1;
+    }
+    if (prev <= fp)
+      break;
+    fp = prev;
+  }
+  return 0;
+}
+
+/* Guest backtrace of the waiting thread: the x29 chain when the saved frame
+ * gives a plausible one, otherwise a scan of the guest stack. */
+static void print_guest_bt(const char *tag, int max) {
+  if (futex_guest_sp > 0x10000 && futex_guest_fp >= futex_guest_sp &&
+      futex_guest_fp < futex_guest_sp + (1ULL << 23)) {
+    fprintf(stderr, "%s fp:", tag);
+    uintptr_t fp = futex_guest_fp;
+    for (int d = 0; d < 16 && fp >= futex_guest_sp && fp < futex_guest_sp + (1ULL << 23); d++) {
+      uintptr_t prev = *(volatile uintptr_t *)fp;
+      uintptr_t ret = *(volatile uintptr_t *)(fp + 8);
+      uintptr_t mo = 0;
+      const char *m = ret > 0x10000 ? caller_module(ret - 4, &mo) : NULL;
+      if (m)
+        fprintf(stderr, " %s+%#llx", m, (unsigned long long)mo);
+      if (prev <= fp)
+        break;
+      fp = prev;
+    }
+    fprintf(stderr, "\n");
+    return;
+  }
+  if (futex_guest_sp <= 0x10000)
+    return;
+  fprintf(stderr, "%s stack:", tag);
+  int hits = 0;
+  for (int k = 0; k < 1024 && hits < max; k++) {
+    uintptr_t v = *(volatile uintptr_t *)(futex_guest_sp + (uintptr_t)k * 8);
+    uintptr_t mo = 0;
+    const char *m = v > 0x10000 ? caller_module(v, &mo) : NULL;
+    if (m) {
+      fprintf(stderr, " %s+%#llx", m, (unsigned long long)mo);
+      hits++;
+    }
+  }
+  fprintf(stderr, "\n");
 }
 
 /* A single queue lock also makes cross-address requeue atomic. The condition
@@ -102,12 +186,20 @@ static unsigned next_waiter_seq;
  * trylock (the outer frame is normally inside cond_wait, which releases
  * it). */
 static __thread int queue_depth;
+/* Physical ownership of queue_lock: 0 while the thread sleeps on its wake
+ * word (the lock is released for the sleep), 1 otherwise. The cleanup
+ * handler consults it because a guest thread exit can unwind the wait. */
+static __thread int queue_physical;
 /* A guest thread can be cancelled (Firefox cancels media threads) while it
  * waits inside elf_futex. Cancellation unwinds through the wait, so the
  * queue lock and the waiter entry must be released by a cleanup handler;
  * otherwise every later futex operation in the process deadlocks. */
 static void futex_wait_cleanup(void *arg) {
   waiter_t *w = arg;
+  /* On the ulock path the lock is released while sleeping, so it may or may
+   * not be held when a guest thread exit unwinds this frame. */
+  if (!queue_physical)
+    pthread_mutex_lock(&queue_lock);
   if (w) {
     waiter_t **p = &waiters;
     while (*p && *p != w)
@@ -116,6 +208,7 @@ static void futex_wait_cleanup(void *arg) {
       *p = w->next;
   }
   queue_depth = 0;
+  queue_physical = 0;
   pthread_mutex_unlock(&queue_lock);
 }
 
@@ -180,6 +273,7 @@ static int futex_deadline(int base, int op, const struct timespec *timeout,
   return 0;
 }
 
+#ifndef EOM_WAITER_ULOCK
 static int wait_on_deadline(waiter_t *w, clockid_t clock,
                             const struct timespec *deadline) {
   if (!deadline)
@@ -206,28 +300,118 @@ static int wait_on_deadline(waiter_t *w, clockid_t clock,
   return pthread_cond_timedwait(&w->cond, &queue_lock, deadline);
 #endif
 }
+#endif /* !EOM_WAITER_ULOCK */
+
+/* Wake one waiter. The wake word is stored before the kernel wake: a sleep
+ * that races with it observes the value and returns instead of parking. */
+static void waiter_signal(waiter_t *w) {
+#if defined(EOM_WAITER_ULOCK)
+  __atomic_store_n(&w->wake, 1u, __ATOMIC_RELEASE);
+  __ulock_wake(EOM_UL_COMPARE_AND_WAIT, &w->wake, 0);
+#else
+  pthread_cond_signal(&w->cond);
+#endif
+}
+
+static int sleep_on(waiter_t *w, clockid_t clock, const struct timespec *deadline) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  w->sleep_start = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+#ifdef EOM_WAITER_ULOCK
+  uint64_t ns = 0;
+  if (deadline) {
+    if (clock_gettime(clock, &now) != 0) {
+      w->sleep_start = 0;
+      return EINVAL;
+    }
+    if (!before(&now, deadline)) {
+      w->sleep_start = 0;
+      return ETIMEDOUT;
+    }
+    struct timespec rem = subtract_time(*deadline, now);
+    ns = (uint64_t)rem.tv_sec * 1000000000ull + (uint64_t)rem.tv_nsec;
+    if (!ns)
+      ns = 1;
+  }
+  /* The guest-visible lock is released for the sleep; a wake stores the wake
+   * word first, so the kernel either sees it before sleeping or delivers it. */
+  queue_physical = 0;
+  pthread_mutex_unlock(&queue_lock);
+  int r;
+  if (__ulock_wait2) {
+    r = __ulock_wait2(EOM_UL_COMPARE_AND_WAIT, &w->wake, 0, ns, 0);
+  } else {
+    uint64_t us = deadline ? (ns + 999) / 1000 : 0;
+    if (us > UINT32_MAX)
+      us = UINT32_MAX;
+    r = __ulock_wait(EOM_UL_COMPARE_AND_WAIT, &w->wake, 0, (uint32_t)us);
+  }
+  pthread_mutex_lock(&queue_lock);
+  queue_physical = 1;
+  w->sleep_start = 0;
+  if (r == 0)
+    return 0;
+  switch (ulock_errno(r)) {
+  case 110:
+    return ETIMEDOUT;
+  case 4:
+    return EINTR;
+  case 11:
+    return 0; /* value changed: the wake is already recorded */
+  default:
+    return EINVAL;
+  }
+#else
+  int r = wait_on_deadline(w, clock, deadline);
+  w->sleep_start = 0;
+  return r;
+#endif
+}
 
 void eom_futex_interrupt(void) {
-  /* Runs on the waiter's own thread, nested in its signal handler, so the
-   * interrupted code cannot run concurrently with us: the flag needs no
-   * lock. Only the condvar signal needs queue_lock, and if it is held we
-   * interrupted elf_futex itself - its loop re-checks the flag before
-   * sleeping. */
+  /* Runs on the waiter's own thread, nested in a signal handler: everything
+   * here must be async-signal-safe. No getenv/stdio (libsystem's getenv
+   * takes a lock the interrupted code may hold), no queue_lock (the
+   * interrupted code may hold it). The waiter's wake word is private to
+   * this wait and still alive here (the handler interrupts the wait
+   * itself); its store is checked atomically with the sleep, so the wake
+   * cannot be lost even if it lands before the waiter sleeps. */
   waiter_t *w = current_waiter;
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[INT] interrupt waiter=%p\n", (void *)w);
-  if (!w || !waiter_ok(w))
+  if (!w || w->magic_head != WAITER_MAGIC || w->magic_tail != WAITER_MAGIC) {
+    /* Signal handler ran before the futex wait queued itself: the wait is
+     * about to start and would otherwise sleep through the cancellation. */
+    futex_interrupt_pending = 1;
     return;
-  w->interrupted = 1;
-  int tl = pthread_mutex_trylock(&queue_lock);
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[INT] waiter=%p trylock=%d\n", (void *)w, tl);
-  if (tl == 0) {
-    int sr = pthread_cond_signal(&w->cond);
-    pthread_mutex_unlock(&queue_lock);
-    if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[INT] signal=%d\n", sr);
   }
+  struct timespec inow;
+  clock_gettime(CLOCK_MONOTONIC, &inow);
+  w->intr_at = (uint64_t)inow.tv_sec * 1000000000ull + (uint64_t)inow.tv_nsec;
+  __atomic_store_n(&w->interrupted, 1, __ATOMIC_RELEASE);
+  waiter_signal(w);
+}
+
+int eom_futex_cancel_tid(int tid) {
+  /* Called from the thread that sends musl's cancellation signal to another
+   * thread. On Linux the target's futex returns EINTR on that delivery; here
+   * the SIGEMT carrier can be masked (musl blocks SIGCANCEL after the first
+   * delivery), so the wait is interrupted directly. Returns the number of
+   * waiters marked. */
+  elf_threading_init();
+  int n = 0;
+  pthread_mutex_lock(&queue_lock);
+  for (waiter_t *w = waiters; w; w = w->next) {
+    if (!w->woken && !w->interrupted && w->guest_tid == tid) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      w->intr_at = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+      __atomic_store_n(&w->interrupted, 1, __ATOMIC_RELEASE);
+      waiter_signal(w);
+      n++;
+      break; /* the innermost wait of that thread */
+    }
+  }
+  pthread_mutex_unlock(&queue_lock);
+  return n;
 }
 
 static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
@@ -240,11 +424,11 @@ static int wake_locked(uint32_t *addr, int count, uint32_t mask) {
       fprintf(stderr, "[WF]   waiter %p addr=%p mask=%#x woken=%d\n",
               (void *)w, (void *)w->addr, w->mask, w->woken);
     if (!w->woken && w->addr == addr && (w->mask & mask)) {
-      w->woken = 1;
+      __atomic_store_n(&w->woken, 1, __ATOMIC_RELEASE);
       if (getenv("EOM_FUTEX_DEBUG"))
         fprintf(stderr, "[FW] wake addr=%p -> seq=%u th=%p\n", (void *)addr,
                 w->seq, (void *)w->tid_hint);
-      pthread_cond_signal(&w->cond);
+      waiter_signal(w);
       n++;
     }
   }
@@ -340,6 +524,11 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       const char *pm = getenv("EOM_COND_POLL_MS");
       if (pm)
         poll_ms = atoi(pm);
+      /* Diagnostic bisect: poll only the waits whose guest backtrace
+       * contains this module+offset. */
+      const char *pc = getenv("EOM_COND_POLL_CALLER");
+      if (pc && *pc && !bt_has(pc))
+        poll_ms = 0;
     }
     if (poll_ms > 0) {
       clock_gettime(CLOCK_MONOTONIC, &poll_deadline);
@@ -386,7 +575,8 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       return -11;
     }
     waiter_t w = { .magic_head = WAITER_MAGIC, .addr = uaddr,
-                   .mask = mask, .magic_tail = WAITER_MAGIC };
+                   .mask = mask, .guest_tid = futex_tid,
+                   .magic_tail = WAITER_MAGIC };
     if (pthread_cond_init(&w.cond, NULL))
       return -12;
     if (queue_depth) {
@@ -397,6 +587,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     }
     pthread_mutex_lock(&queue_lock);
     queue_depth = 1;
+    queue_physical = 1;
     int r = 0;
     /* Cancellation while queued: release the lock and the waiter entry. */
     pthread_cleanup_push(futex_wait_cleanup, &w);
@@ -408,14 +599,27 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
       w.seq = ++next_waiter_seq;
       w.tid_hint = (uintptr_t)pthread_self();
       current_waiter = &w;
+      if (futex_interrupt_pending) {
+        /* A handler ran between the guest's cancel check and this queue
+         * insertion; report the wait as interrupted instead of parking. */
+        futex_interrupt_pending = 0;
+        __atomic_store_n(&w.interrupted, 1, __ATOMIC_RELEASE);
+        if (getenv("EOM_FUTEX_DEBUG"))
+          fprintf(stderr, "[FW] pending interrupt consumed seq=%u addr=%p\n", w.seq,
+                  (void *)uaddr);
+      }
       if (getenv("EOM_FUTEX_DEBUG")) {
         char tname[32] = {0};
         pthread_getname_np(pthread_self(), tname, sizeof(tname));
+        sigset_t hmask;
+        pthread_sigmask(SIG_SETMASK, NULL, &hmask);
         fprintf(stderr,
-                "[FW] wait tid=%d mtid=%u main=%d name=%s seq=%u addr=%p val=%u mem32=%u mem64=%#llx stk=%p\n",
-                futex_tid, (unsigned)pthread_mach_thread_np(pthread_self()), pthread_main_np(),
-                tname, w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
+                "[FW t=%.3f] wait tid=%d mtid=%u main=%d name=%s seq=%u addr=%p val=%u mem32=%u mem64=%#llx hostmask=%#x to_ms=%lld stk=%p\n",
+                eom_dbg_t(), futex_tid, (unsigned)pthread_mach_thread_np(pthread_self()),
+                pthread_main_np(), tname, w.seq, (void *)uaddr, val, *(volatile uint32_t *)uaddr,
                 (unsigned long long)*(volatile uint64_t *)((uintptr_t)uaddr & ~7ULL),
+                (unsigned)*(unsigned int *)&hmask,
+                ({ long long _tm = -1; if (timeout) { struct timespec _n; clock_gettime(clock, &_n); _tm = (long long)(deadline.tv_sec - _n.tv_sec) * 1000 + (deadline.tv_nsec - _n.tv_nsec) / 1000000; } _tm; }),
                 (void *)pthread_get_stackaddr_np(pthread_self()));
       }
       int rechecked = 0;
@@ -431,8 +635,13 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
           wd_armed = 1;
         }
       }
-      while (!w.woken) {
-        if (w.interrupted) {
+      while (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&w.interrupted, __ATOMIC_ACQUIRE)) {
+          if (getenv("EOM_FUTEX_DEBUG"))
+            fprintf(stderr,
+                    "[FW t=%.3f] interrupted tid=%d seq=%u addr=%p sleep_start=%llu intr_at=%llu\n",
+                    eom_dbg_t(), futex_tid, w.seq, (void *)uaddr,
+                    (unsigned long long)w.sleep_start, (unsigned long long)w.intr_at);
           r = -4; /* EINTR */
           break;
         }
@@ -447,18 +656,21 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
           }
         }
         if (getenv("EOM_FUTEX_DEBUG"))
-          fprintf(stderr, "[WF] sleep tid=%d th=%#lx addr=%p val=%u mask=%#x\n", futex_tid,
-                  (unsigned long)pthread_self(), (void *)uaddr, val, mask);
+          fprintf(stderr, "[WF t=%.3f] sleep tid=%d th=%#lx addr=%p val=%u mask=%#x\n", eom_dbg_t(),
+                  futex_tid, (unsigned long)pthread_self(), (void *)uaddr, val, mask);
         int err;
         if (wd_armed && !wd_reported) {
-          err = wait_on_deadline(&w, CLOCK_MONOTONIC, &wd_deadline);
+          err = sleep_on(&w, CLOCK_MONOTONIC, &wd_deadline);
           if (!w.woken && err == ETIMEDOUT) {
             uintptr_t off = 0;
             const char *mod = caller_module(futex_caller, &off);
             fprintf(stderr,
-                    "[FUTEX-WD] pid=%d th=%#lx main=%d addr=%p val=%u mask=%#x caller=%s+%#llx pc=%#lx sp=%#lx\n",
-                    (int)getpid(), (unsigned long)pthread_self(), pthread_main_np(), (void *)uaddr, val,
-                    mask,
+                    "[FUTEX-WD] pid=%d tid=%d th=%#lx main=%d addr=%p val=%u mask=%#x seq=%u woken=%d intr=%d intr_since_sleep_ms=%lld caller=%s+%#llx pc=%#lx sp=%#lx\n",
+                    (int)getpid(), futex_tid, (unsigned long)pthread_self(), pthread_main_np(), (void *)uaddr,
+                    val, mask, w.seq, w.woken, w.interrupted,
+                    w.sleep_start && w.intr_at
+                        ? (long long)((w.intr_at - w.sleep_start) / 1000000)
+                        : -1LL,
                     mod ? mod : "?", (unsigned long long)off,
                     (unsigned long)futex_caller, (unsigned long)futex_guest_sp);
             /* Memory around the lock word, clamped to its own page. */
@@ -477,6 +689,14 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
             uintptr_t tp = stp ? stp(NULL) : 0;
             fprintf(stderr, "[FUTEX-WD]   tp=%#lx delta=%#lx", (unsigned long)tp,
                     (unsigned long)(tp ? (uintptr_t)uaddr - tp : 0));
+            if (tp > 0x10000) {
+              /* musl __pthread layout (TLS_ABOVE_TP, aarch64): tid at 0x20,
+               * detach_state 0x28, cancel 0x2c, canceldisable 0x30. */
+              const volatile int *pi = (const volatile int *)tp;
+              const volatile unsigned char *pb = (const volatile unsigned char *)tp;
+              fprintf(stderr, " tid=%d detach=%d cancel=%d cdisable=%d casync=%d", pi[8],
+                      pi[10], pi[11], pb[0x30], pb[0x31]);
+            }
             for (uintptr_t a = start; a + 8 <= end; a += 8) {
               uint64_t q = *(volatile uint64_t *)a;
               for (int half = 0; half < 2; half++) {
@@ -489,21 +709,16 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
               }
             }
             fprintf(stderr, "\n");
-            /* Guest return addresses on the waiting thread's stack. */
-            if (futex_guest_sp > 0x10000) {
-              fprintf(stderr, "[FUTEX-WD]   guest stack:");
-              int hits = 0;
-              for (int k = 0; k < 1024 && hits < 14; k++) {
-                uintptr_t v = *(volatile uintptr_t *)(futex_guest_sp + (uintptr_t)k * 8);
-                uintptr_t moff = 0;
-                const char *m = v > 0x10000 ? caller_module(v, &moff) : NULL;
-                if (m) {
-                  fprintf(stderr, " %s+%#llx", m, (unsigned long long)moff);
-                  hits++;
-                }
-              }
-              fprintf(stderr, "\n");
+            {
+              /* If this is a join wait, addr is &t->detach_state: decode the
+               * target thread (musl __pthread, TLS_ABOVE_TP aarch64). */
+              const volatile int *t = (const volatile int *)((uintptr_t)uaddr - 0x28);
+              const volatile unsigned char *tb = (const volatile unsigned char *)t;
+              fprintf(stderr, "[FUTEX-WD]   at-0x28: tid=%d detach=%d cancel=%d cdisable=%d\n",
+                      t[8], t[10], t[11], tb[0x30]);
             }
+            /* Guest call chain of the waiting thread. */
+            print_guest_bt("[FUTEX-WD]   guest", 14);
 #if defined(__aarch64__) || defined(__arm64__)
             /* On-demand hardware watchpoint: the next writer of this lock
              * word (any thread) is caught with pc/module by the SIGTRAP
@@ -530,12 +745,22 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
             wd_reported = 1;
           }
         } else {
-          err = wait_on_deadline(
-              &w, clock, timeout ? &deadline : poll_ms > 0 ? &poll_deadline : NULL);
+          err = sleep_on(&w, clock,
+                         timeout ? &deadline : poll_ms > 0 ? &poll_deadline : NULL);
         }
         if (!w.woken && err == ETIMEDOUT && poll_ms > 0) {
           /* Condvar waits are idempotent loops: report a spurious wakeup so
            * a lost notification cannot block the guest forever. */
+          if (getenv("EOM_POLL_DEBUG")) {
+            uintptr_t off = 0;
+            const char *mod = caller_module(futex_caller, &off);
+            fprintf(stderr,
+                    "[POLLDBG] tid=%d th=%#lx addr=%p val=%u now=%u to=%d caller=%s+%#llx\n",
+                    futex_tid, (unsigned long)pthread_self(), (void *)uaddr, val,
+                    *(volatile uint32_t *)uaddr, timeout != NULL, mod ? mod : "?",
+                    (unsigned long long)off);
+            print_guest_bt("[POLLDBG]  guest", 8);
+          }
           r = 0;
           break;
         }
@@ -543,19 +768,20 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
           fprintf(stderr, "[WF] wait th=%#lx addr=%p val=%u mask=%#x err=%d\n",
                   (unsigned long)pthread_self(), (void *)uaddr, val, mask, err);
         waiter_ok(&w);
-        if (w.interrupted && !w.woken) {
+        if (__atomic_load_n(&w.interrupted, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) {
           r = -4; /* EINTR: a signal handler ran during the wait */
           break;
         }
-        if (!w.woken && err) {
+        if (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) && err && err != EINTR) {
           r = err == ETIMEDOUT ? -110 : -22;
           break;
         }
       }
       current_waiter = NULL;
       if (getenv("EOM_FUTEX_DEBUG"))
-        fprintf(stderr, "[FW] done seq=%u r=%d woken=%d intr=%d\n", w.seq, r,
-                w.woken, w.interrupted);
+        fprintf(stderr, "[FW t=%.3f] done seq=%u r=%d woken=%d intr=%d\n", eom_dbg_t(), w.seq,
+                r, w.woken, w.interrupted);
     }
     /* Runs the cleanup: removes the waiter (if queued) and unlocks. */
     pthread_cleanup_pop(1);

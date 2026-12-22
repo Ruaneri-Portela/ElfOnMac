@@ -32,6 +32,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <mach/mach_port.h>
 #include <mach/mach_init.h>
 #include <mach/thread_act.h>
+#include <mach/thread_info.h>
 #include <mach/task.h>
 #include <libkern/OSCacheControl.h>
 #include "mach_demand.h"
@@ -47,6 +48,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <sys/wait.h>
 #include <spawn.h>
 #include <errno.h>
+#include <unistd.h>
 #include <X11/Xlib.h>
 #include <OpenGL/OpenGL.h>
 #include "x11_window.h"
@@ -1762,16 +1764,20 @@ static int guest_env_keep(const char *name) {
       "EDITOR", "VISUAL", "LP_NUM_THREADS",
       "http_proxy", "https_proxy", "ftp_proxy", "no_proxy", "all_proxy",
       "HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY",
+      "LD_PRELOAD",
       NULL};
   for (int i = 0; keep[i]; i++)
     if (!strcmp(name, keep[i]))
       return 1;
   if (!strncmp(name, "LC_", 3))
     return 1;
+  /* ElfOnMac service markers must survive exec. */
+  if (!strncmp(name, "EOM_", 4))
+    return 1;
   /* Graphics debugging knobs (Mesa/Zink/GLX) requested by the user. */
   if (!strncmp(name, "MESA_", 5) || !strncmp(name, "GALLIUM_", 8) ||
       !strncmp(name, "ZINK_", 5) || !strncmp(name, "LIBGL_", 6) ||
-      !strncmp(name, "EGL_", 4))
+      !strncmp(name, "EGL_", 4) || !strncmp(name, "SDL_", 4))
     return 1;
   return 0;
 }
@@ -1917,6 +1923,25 @@ static const char **chroot_env_snapshot(int *count, int x11, int pulse,
   const char **snap = env_snapshot((const char *const *)items, n);
   for (int i = 0; i < n; i++)
     free(items[i]);
+  *count = n;
+  return snap;
+}
+
+/* Reentrada de exec num chroot: environ ja e o ambiente do convidado (o
+ * adaptador de exec acrescentou so os controles EOM_* internos). Preserva o
+ * que o proprio convidado definiu, sem reintroduzir variaveis do macOS. */
+static const char **guest_env_reentry(int *count) {
+  extern char **environ;
+  const char *keep[4096];
+  int n = 0;
+  for (int i = 0; environ && environ[i] && n < 4095; i++) {
+    const char *e = environ[i];
+    if (!strncmp(e, "EOM_", 4) || !strncmp(e, "ELFONMAC_", 9) ||
+        !strncmp(e, "DYLD_", 5))
+      continue;
+    keep[n++] = e;
+  }
+  const char **snap = env_snapshot(keep, n);
   *count = n;
   return snap;
 }
@@ -2280,6 +2305,62 @@ static void *eom_progress_thread(void *arg) {
 /* Diagnostic: after @arg seconds dump the registers of every host thread
  * (the guest runs natively, so its state is a normal thread state). Useful
  * for spinning guests where a debugger's batch commands cannot read regs. */
+static void spin_region(const char *tag, uintptr_t addr) {
+  mach_vm_address_t ra = addr;
+  mach_vm_size_t rs = 0;
+  vm_region_basic_info_data_64_t ri;
+  mach_port_t ro = MACH_PORT_NULL;
+  mach_msg_type_number_t ric = VM_REGION_BASIC_INFO_COUNT_64;
+  kern_return_t rk = mach_vm_region(mach_task_self(), &ra, &rs,
+                                   VM_REGION_BASIC_INFO_64,
+                                   (vm_region_info_t)&ri, &ric, &ro);
+  if (ro != MACH_PORT_NULL)
+    mach_port_deallocate(mach_task_self(), ro);
+  if (rk != KERN_SUCCESS) {
+    fprintf(stderr, "[SPIN]   %s=%#llx region error=%d\n", tag,
+            (unsigned long long)addr, (int)rk);
+    return;
+  }
+  char path[PATH_MAX] = "";
+  proc_regionfilename(getpid(), (uint64_t)addr, path, sizeof(path));
+  struct proc_regioninfo pri;
+  int have_pri = proc_pidinfo(getpid(), PROC_PIDREGIONINFO, addr, &pri,
+                              sizeof(pri)) == sizeof(pri);
+  fprintf(stderr, "[SPIN]   %s=%#llx region=%#llx+%#llx prot=%d path=%s", tag,
+          (unsigned long long)addr, (unsigned long long)ra,
+          (unsigned long long)rs, (int)ri.protection, path);
+  if (have_pri)
+    fprintf(stderr, " fileoff=%#llx pri_addr=%#llx pri_size=%#llx",
+            (unsigned long long)pri.pri_offset,
+            (unsigned long long)pri.pri_address,
+            (unsigned long long)pri.pri_size);
+  fprintf(stderr, "\n");
+}
+
+static void spin_scan_stack(uint64_t sp, uint64_t fp) {
+  size_t len = 0x4000;
+  if (fp > sp && fp - sp < 0x200000)
+    len = (size_t)(fp - sp) + 0x2000;
+  uint64_t *words = calloc(1, len);
+  if (!words)
+    return;
+  mach_vm_size_t got = 0;
+  if (mach_vm_read_overwrite(mach_task_self(), sp, len,
+                             (mach_vm_address_t)(uintptr_t)words,
+                             &got) != KERN_SUCCESS) {
+    free(words);
+    return;
+  }
+  for (size_t i = 0; i < got / sizeof(uint64_t); i++) {
+    uintptr_t off = 0;
+    const char *mn = eom_module_name((uintptr_t)words[i], &off);
+    if (mn)
+      fprintf(stderr, "[SPIN]   stack[%zu] %#llx %s+%#llx\n", i,
+              (unsigned long long)words[i], mn, (unsigned long long)off);
+  }
+  free(words);
+}
+
 static void *eom_spin_dump_thread(void *arg) {
 #if defined(__aarch64__) || defined(__arm64__)
   pthread_setname_np("eom-spin");
@@ -2287,6 +2368,7 @@ static void *eom_spin_dump_thread(void *arg) {
   struct timespec remaining = {.tv_sec = secs, .tv_nsec = 0};
   while (nanosleep(&remaining, &remaining) < 0 && errno == EINTR) {}
   /* Three samples: unchanged pcs across them mean no progress. */
+  static uint64_t prev_cpu[4096];
   for (int round = 0; round < 3; round++) {
     thread_act_array_t ths = NULL;
     mach_msg_type_number_t nth = 0;
@@ -2298,6 +2380,20 @@ static void *eom_spin_dump_thread(void *arg) {
       mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
       kern_return_t kr =
           thread_get_state(ths[i], ARM_THREAD_STATE64, (thread_state_t)&st, &cnt);
+      thread_basic_info_data_t bi;
+      mach_msg_type_number_t bic = THREAD_BASIC_INFO_COUNT;
+      uint64_t cpu = 0;
+      if (thread_info(ths[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &bic) ==
+          KERN_SUCCESS)
+        cpu = (uint64_t)bi.user_time.seconds * 1000000 +
+              bi.user_time.microseconds +
+              (uint64_t)bi.system_time.seconds * 1000000 +
+              bi.system_time.microseconds;
+      uint64_t dcpu = (round && i < 4096 && cpu >= prev_cpu[i])
+                          ? cpu - prev_cpu[i]
+                          : 0;
+      if (i < 4096)
+        prev_cpu[i] = cpu;
       if (kr != KERN_SUCCESS) {
         fprintf(stderr, "[SPIN] thread %u state error=%d cnt=%u\n", i, (int)kr,
                 (unsigned)cnt);
@@ -2305,17 +2401,31 @@ static void *eom_spin_dump_thread(void *arg) {
         uintptr_t off = 0;
         const char *mn = eom_module_name((uintptr_t)st.__pc, &off);
         fprintf(stderr,
-                "[SPIN] thread %u pc=%#llx %s+%#llx sp=%#llx x0=%#llx x1=%#llx "
+                "[SPIN] thread %u cpu=%llu dcpu=%llu pc=%#llx %s+%#llx sp=%#llx x0=%#llx x1=%#llx "
                 "x28=%#llx\n",
-                i, (unsigned long long)st.__pc, mn ? mn : "?",
+                i, (unsigned long long)cpu, (unsigned long long)dcpu,
+                (unsigned long long)st.__pc, mn ? mn : "?",
                 (unsigned long long)off, (unsigned long long)st.__sp,
                 (unsigned long long)st.__x[0], (unsigned long long)st.__x[1],
                 (unsigned long long)st.__x[28]);
+        if (!mn)
+          spin_region("pc", (uintptr_t)st.__pc);
+        if (dcpu > 100000)
+          spin_scan_stack(st.__sp, st.__fp);
+        if (dcpu > 100000) {
+          fprintf(stderr, "[SPIN]   regs");
+          for (int r = 2; r < 28; r++)
+            fprintf(stderr, " x%d=%#llx", r,
+                    (unsigned long long)st.__x[r]);
+          fprintf(stderr, " fp=%#llx\n", (unsigned long long)st.__fp);
+        }
         off = 0;
         mn = eom_module_name((uintptr_t)st.__lr, &off);
         fprintf(stderr, "[SPIN]   lr=%#llx %s+%#llx\n",
                 (unsigned long long)st.__lr, mn ? mn : "?",
                 (unsigned long long)off);
+        if (!mn)
+          spin_region("lr", (uintptr_t)st.__lr);
         uint64_t fp = st.__fp;
         for (int depth = 0; depth < 10 && fp; depth++) {
           uint64_t pair[2] = {0, 0};
@@ -4709,10 +4819,15 @@ int eom_main(int argc, const char **argv) {
     if (g_chroot_dir && *g_chroot_dir) {
       /* Ambiente do Linux dentro do chroot: nada do macOS atravessa. Os
        * servicos encaminhados sobrevivem ao exec pelos marcadores EOM_*. */
-      g_guest_envp = chroot_env_snapshot(
-          &g_guest_envc, enable_x11 || getenv("EOM_X11"),
-          enable_pulseaudio || getenv("EOM_PULSE_HOST_SOCKET"),
-          enable_vaapi || getenv("EOM_VAAPI"), enable_gpu || getenv("EOM_GL"));
+      if (getenv("EOM_GUEST_ENV")) {
+        g_guest_envp = guest_env_reentry(&g_guest_envc);
+      } else {
+        g_guest_envp = chroot_env_snapshot(
+            &g_guest_envc, enable_x11 || getenv("EOM_X11"),
+            enable_pulseaudio || getenv("EOM_PULSE_HOST_SOCKET"),
+            enable_vaapi || getenv("EOM_VAAPI"), enable_gpu || getenv("EOM_GL"));
+        setenv("EOM_GUEST_ENV", "1", 1);
+      }
     } else {
       int ne = 0;
       while (environ && environ[ne]) ne++;
@@ -4994,9 +5109,19 @@ int eom_main(int argc, const char **argv) {
   /* PT_GNU_RELRO is applied by the guest runtime itself (the dynamic
    * interpreter, or a static program's libc startup) after its final
    * relocations. Doing it here breaks static glibc binaries and ld.so:
-   * both still write to their GOT during self-relocation. The PT_LOAD
-   * protections above already leave RELRO pages writable only when the
-   * containing segment is writable. */
+   * both still write to their GOT during self-relocation. The exception is
+   * the built-in libc stub: it performed every relocation already and no
+   * guest startup remains, so RELRO must be enforced by the loader (after
+   * the PT_LOAD permissions above, which would otherwise restore it). */
+  if (use_libc_stub && g_gnu_relro_hi > g_gnu_relro_lo) {
+    long hp = sysconf(_SC_PAGESIZE);
+    uintptr_t pg = (uintptr_t)(hp > 0 ? hp : 4096);
+    uintptr_t ps = (uintptr_t)g_gnu_relro_lo & ~(pg - 1);
+    uintptr_t pe = ((uintptr_t)g_gnu_relro_hi + pg - 1) & ~(pg - 1);
+    if (mprotect((void *)ps, pe - ps, PROT_READ) < 0)
+      fprintf(stderr, "[-] libc stub: RELRO mprotect %p-%p: %s\n", (void *)ps,
+              (void *)pe, strerror(errno));
+  }
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
   if (is_script) {

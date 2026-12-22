@@ -61,6 +61,29 @@ int main(void) {
   assert(memory && memory != context && memory != native_memory);
   assert(eom_opencl_handle_lookup(EOM_OPENCL_HANDLE_MEMORY, memory) == native_memory);
 
+  uintptr_t native_event = UINT64_C(0xabcdef00);
+  uintptr_t event = eom_opencl_handle_insert(EOM_OPENCL_HANDLE_EVENT, native_event);
+  assert(event && event != native_event);
+  assert(eom_opencl_handle_lookup(EOM_OPENCL_HANDLE_EVENT, event) == native_event);
+  assert(eom_opencl_handle_refcount(EOM_OPENCL_HANDLE_EVENT, event) == 1);
+  assert(eom_opencl_handle_retain(EOM_OPENCL_HANDLE_EVENT, event) == native_event);
+  assert(eom_opencl_handle_refcount(EOM_OPENCL_HANDLE_EVENT, event) == 2);
+  uintptr_t released = 0;
+  assert(eom_opencl_handle_release(EOM_OPENCL_HANDLE_EVENT, event, &released) == 1);
+  assert(released == native_event);
+  assert(eom_opencl_handle_refcount(EOM_OPENCL_HANDLE_EVENT, event) == 1);
+  assert(eom_opencl_handle_release(EOM_OPENCL_HANDLE_EVENT, event, &released) == 0);
+  assert(released == native_event);
+  assert(eom_opencl_handle_release(EOM_OPENCL_HANDLE_EVENT, event, &released) == -1);
+  assert(eom_opencl_handle_lookup(EOM_OPENCL_HANDLE_EVENT, event) == 0);
+
+  uintptr_t native_queue = UINT64_C(0x55aa55aa);
+  uintptr_t queue = eom_opencl_handle_insert(EOM_OPENCL_HANDLE_QUEUE, native_queue);
+  assert(queue);
+  assert(eom_opencl_handle_find(EOM_OPENCL_HANDLE_QUEUE, native_queue) == queue);
+  assert(eom_opencl_handle_find(EOM_OPENCL_HANDLE_CONTEXT, native_queue) == 0);
+  assert(eom_opencl_handle_remove(EOM_OPENCL_HANDLE_QUEUE, queue, NULL));
+
   pthread_t threads[THREAD_COUNT];
   worker_args args[THREAD_COUNT];
   atomic_int failed = 0;

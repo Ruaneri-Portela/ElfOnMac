@@ -67,7 +67,18 @@ static int load_elf(struct guest *g, const char *path)
     struct hvf_image image;
     int loaded;
     if (g->root >= 0) {
-        long fd = hook_openat(-100, path, 0x80000 | 0x800, 0);
+        long fd;
+        /* EOM_HVF_EXEC may already carry the host-mapped path (root
+         * included): opening it through the chroot-aware hook would prefix
+         * the root a second time. */
+        const char *root = getenv("EOM_HVF_ROOT");
+        size_t rl = root ? strlen(root) : 0;
+        while (rl > 1 && root[rl - 1] == '/')
+            rl--;
+        if (rl && !strncmp(path, root, rl) && path[rl] == '/')
+            fd = open(path, O_RDONLY | O_CLOEXEC);
+        else
+            fd = hook_openat(-100, path, 0x80000 | 0x800, 0);
         if (fd < 0) {
             fprintf(stderr, "hvf: cannot open guest ELF %s\n", path);
             return -1;
@@ -108,7 +119,8 @@ static int load_elf(struct guest *g, const char *path)
     return 0;
 }
 
-static int build_stack(struct guest *g, int argc, const char **argv)
+static int build_stack(struct guest *g, int argc, const char **argv,
+                       const char **envp, int envc)
 {
     uint64_t aux[] = {6, PAGE, 9, g->entry, 3, g->phdr, 4, sizeof(Elf64_Phdr),
                       5, g->phnum, 7, g->interp_base, 17, 100,
@@ -117,7 +129,7 @@ static int build_stack(struct guest *g, int argc, const char **argv)
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     if (eom_stack_build_at(g->memory.ram + STACK_BASE, STACK_SIZE,
-                           STACK_BASE, argc, argv, NULL, 0, aux,
+                           STACK_BASE, argc, argv, envp, (size_t)envc, aux,
                            sizeof(aux) / sizeof(aux[0]) / 2,
                            random, argv[0], &g->sp)) return -1;
     for (uint64_t p = STACK_BASE / PAGE; p < RAM / PAGE; p++)
@@ -585,7 +597,16 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
                             : hook_faccessat2(dir, path, (int)a2, (int)a3);
         if (nr == 78) {
             p = hvf_span(m, a2, a3, HVF_PAGE_W);
-            return p ? hook_readlinkat(dir, path, p, (size_t)a3) : -14;
+            if (!p) return -14;
+            /* The JVM's launcher derives java.home from /proc/self/exe; the
+             * materialized proc tree does not expose it under HVF. */
+            if (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/thread-self/exe")) {
+                size_t n = strlen(g->execfn);
+                if (n > a3) n = a3;
+                memcpy(p, g->execfn, n);
+                return (long)n;
+            }
+            return hook_readlinkat(dir, path, p, (size_t)a3);
         }
         p = hvf_span(m, a2, 128, HVF_PAGE_W);
         return p ? hook_newfstatat(dir, path, p, (int)a3) : -14;
@@ -1047,7 +1068,20 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         if (a2 & ~3ULL) return -22;
         p = hvf_span(m, a0, a1, HVF_PAGE_W);
         return p ? hook_getrandom(p, (size_t)a1, (unsigned)a2) : -14;
-    default: return -38;
+    case 233: { /* madvise: the shadow is host memory, just drop contents */
+        uint64_t len = (a1 + HVF_PAGE - 1) & ~(HVF_PAGE - 1);
+        if ((a0 & (HVF_PAGE - 1)) || a0 < HVF_USER_BASE || len > RAM - a0) return -22;
+        if ((int)a2 == 4 /* MADV_DONTNEED */ || (int)a2 == 8 /* MADV_FREE */)
+            for (uint64_t p = a0; p < a0 + len; p += HVF_PAGE)
+                if (g->memory.flags[p / HVF_PAGE] & HVF_PAGE_DYNAMIC)
+                    memset(g->memory.ram + p, 0, HVF_PAGE);
+        return 0;
+    }
+    case 283: return hook_membarrier((int)a0, (unsigned)a1, (int)a2); /* membarrier */
+    default:
+        if (getenv("ELFONMAC_DEBUG"))
+            fprintf(stderr, "[HVF] unhandled syscall nr=%llu\n", (unsigned long long)nr);
+        return -38;
     }
 }
 
@@ -1334,6 +1368,19 @@ static int signal_pending(void) {
 
 static int signal_action_set(int sig, uint64_t handler, uint64_t restorer,
                              uint64_t mask, uint64_t flags) {
+    /* Fault signals are delivered by the HVF runtime for stage-2 faults: keep
+     * the guest action but leave the host's crash handler installed. */
+    if (sig == 11 || sig == 7) {
+        if (getenv("ELFONMAC_DEBUG"))
+            fprintf(stderr, "[HVF-SIG] guest sig=%d handler=%#llx flags=%#llx restorer=%#llx\n",
+                    sig, (unsigned long long)handler, (unsigned long long)flags,
+                    (unsigned long long)restorer);
+        g_sigaction[sig].handler = handler;
+        g_sigaction[sig].flags = flags;
+        g_sigaction[sig].restorer = restorer;
+        g_sigaction[sig].mask = mask;
+        return 0;
+    }
     int host = eom_signal_to_host(sig);
     if (host <= 0) return -22;
     struct sigaction sa;
@@ -1387,12 +1434,10 @@ static int64_t signal_action(struct guest *g, int sig, uint64_t act_ptr,
 
 /* Monta o frame na stack do convidado e desvia para o handler. Funciona
  * tanto num exit CANCELED em EL0 quanto no topo do loop (estado EL1, com o
- * contexto interrompido em ELR_EL1/SPSR_EL1). */
-static int signal_deliver(struct guest *g, hv_vcpu_t vcpu) {
-    int sig = -1;
-    for (int i = 1; i < HVF_SIG_MAX; i++)
-        if (g_sig_pending[i]) { sig = i; break; }
-    if (sig < 0) return 0;
+ * contexto interrompido em ELR_EL1/SPSR_EL1). fault/fault_code preenchem o
+ * siginfo de um fault sincrono (si_addr) em vez do layout SI_USER. */
+static int signal_deliver_one(struct guest *g, hv_vcpu_t vcpu, int sig,
+                              uint64_t fault, int fault_code) {
     uint64_t handler = g_sigaction[sig].handler;
     uint64_t restorer = g_sigaction[sig].restorer;
     if (handler <= 1 || !restorer) {
@@ -1426,16 +1471,20 @@ static int signal_deliver(struct guest *g, hv_vcpu_t vcpu) {
     frame.saved_mask = old_mask;
     /* siginfo_t/sigcontext completos para handlers SA_SIGINFO. */
     {
-        int32_t signo = sig, err = 0, code = 0;
-        int32_t sender_pid = getpid(), sender_uid = (int32_t)getuid();
+        int32_t signo = sig, err = 0, code = fault_code;
         memcpy(frame.siginfo + 0, &signo, 4);
         memcpy(frame.siginfo + 4, &err, 4);
         memcpy(frame.siginfo + 8, &code, 4);
-        memcpy(frame.siginfo + 16, &sender_pid, 4);
-        memcpy(frame.siginfo + 20, &sender_uid, 4);
+        if (fault_code) {
+            memcpy(frame.siginfo + 16, &fault, 8); /* _sigfault.si_addr */
+        } else {
+            int32_t sender_pid = getpid(), sender_uid = (int32_t)getuid();
+            memcpy(frame.siginfo + 16, &sender_pid, 4);
+            memcpy(frame.siginfo + 20, &sender_uid, 4);
+        }
         memcpy(frame.ucontext + HVF_UC_SIGMASK, &old_mask, 8);
-        uint64_t fault = 0;
-        memcpy(frame.ucontext + HVF_UC_MCONTEXT, &fault, 8);
+        uint64_t fault_ctx = fault;
+        memcpy(frame.ucontext + HVF_UC_MCONTEXT, &fault_ctx, 8);
         for (int i = 0; i <= 30; i++)
             memcpy(frame.ucontext + HVF_UC_MCONTEXT + HVF_MC_REGS + (size_t)i * 8,
                    &frame.x[i], 8);
@@ -1467,6 +1516,14 @@ static int signal_deliver(struct guest *g, hv_vcpu_t vcpu) {
     hv_vcpu_set_reg(vcpu, HV_REG_CPSR, frame.pstate);
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame_addr);
     return 1;
+}
+
+static int signal_deliver(struct guest *g, hv_vcpu_t vcpu) {
+    int sig = -1;
+    for (int i = 1; i < HVF_SIG_MAX; i++)
+        if (g_sig_pending[i]) { sig = i; break; }
+    if (sig < 0) return 0;
+    return signal_deliver_one(g, vcpu, sig, 0, 0);
 }
 
 /* rt_sigreturn: restaura o frame; devolve o x0 salvo para o loop gravar. */
@@ -1549,9 +1606,84 @@ static int hvf_run_loop(struct guest *g, hv_vcpu_t vcpu,
         CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr));
         if (!booted || !hvf_trap_is_syscall(syndrome, pc, SYNC, esr, spsr, elr) ||
             !hvf_access(&g->memory, elr - 4, 4, HVF_PAGE_X)) {
-            fprintf(stderr, "hvf: unsupported guest exception ESR=0x%llx HVC=%u SPSR=0x%llx ELR=0x%llx\n",
+            uint64_t farv = 0, sp0v = 0, tp0v = 0;
+            hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, &farv);
+            hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, &tp0v);
+            unsigned ec = (unsigned)((esr >> 26) & 63);
+            if (ec == 0x24 || ec == 0x20) { /* data/instruction abort from EL0 */
+                /* Wine-style W^X: a page that wants both W and X is mapped
+                 * with one side; switch it and retry the instruction. */
+                uint64_t target = ec == 0x24 ? farv : elr;
+                if (hvf_wx_flip(&g->memory, target, ec == 0x20)) {
+                    REG(PC, SYNC + (g->memory.icache_dirty ? 0x20
+                                    : g->memory.dirty ? 8 : 4));
+                    g->memory.dirty = g->memory.icache_dirty = 0;
+                    continue;
+                }
+                unsigned fsc = (unsigned)(esr & 0x3f);
+                /* Permission fault -> SEGV_ACCERR, translation -> SEGV_MAPERR. */
+                int code = (fsc & 0x3c) == 0x0c ? 2 : 1;
+                if (signal_deliver_one(g, vcpu, 11, farv, code))
+                    continue;
+            }
+            hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &sp0v);
+            {
+                uint64_t ret = 0;
+                if (sp0v + 16 <= RAM)
+                    memcpy(&ret, g->memory.ram + sp0v + 8, 8);
+                fprintf(stderr, "hvf: caller ret=%#llx\n", (unsigned long long)ret);
+                if (ret >= 4096 && ret < RAM) {
+                    fprintf(stderr, "hvf: code from %#llx:", (unsigned long long)(ret - 4096));
+                    for (uint64_t at = ret - 4096; at < ret + 8 && at < RAM; at += 4) {
+                        uint32_t word = 0;
+                        memcpy(&word, g->memory.ram + at, 4);
+                        fprintf(stderr, " %08x", word);
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+            uint32_t fault_insn = 0;
+            uint64_t fault_regs[6] = {0, 0, 0, 0, 0, 0};
+            if (elr < RAM)
+                memcpy(&fault_insn, g->memory.ram + elr, 4);
+            for (int ri = 0; ri < 6; ri++)
+                hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + ri), &fault_regs[ri]);
+            if (elr >= 32 && elr < RAM) {
+                uint64_t lo = elr > 1024 ? elr - 1024 : 0;
+                fprintf(stderr, "hvf: code from %#llx:", (unsigned long long)lo);
+                for (uint64_t at = lo; at < elr + 16 && at < RAM; at += 4) {
+                    uint32_t word = 0;
+                    memcpy(&word, g->memory.ram + at, 4);
+                    fprintf(stderr, " %08x", word);
+                }
+                fprintf(stderr, "\n");
+            }
+            if (fault_regs[0] >= HVF_USER_BASE && fault_regs[0] + 0x80 <= RAM) {
+                fprintf(stderr, "hvf: object at x0=%#llx:",
+                        (unsigned long long)fault_regs[0]);
+                for (int q = 0; q < 16; q++) {
+                    uint64_t v = 0;
+                    memcpy(&v, g->memory.ram + fault_regs[0] + (uint64_t)q * 8, 8);
+                    fprintf(stderr, " %016llx", (unsigned long long)v);
+                }
+                fprintf(stderr, "\n");
+            }
+            fprintf(stderr,
+                    "hvf: fault insn=%08x x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx\n",
+                    fault_insn, (unsigned long long)fault_regs[0],
+                    (unsigned long long)fault_regs[1], (unsigned long long)fault_regs[2],
+                    (unsigned long long)fault_regs[3], (unsigned long long)fault_regs[4],
+                    (unsigned long long)fault_regs[5]);
+            fprintf(stderr,
+                    "hvf: unsupported guest exception ESR=0x%llx HVC=%u SPSR=0x%llx ELR=0x%llx "
+                    "FAR=0x%llx SP=0x%llx TPIDR_EL0=0x%llx page_flags=0x%x pte=0x%llx\n",
                     (unsigned long long)esr, hvc, (unsigned long long)spsr,
-                    (unsigned long long)elr);
+                    (unsigned long long)elr, (unsigned long long)farv,
+                    (unsigned long long)sp0v, (unsigned long long)tp0v,
+                    elr < RAM ? g->memory.flags[elr / HVF_PAGE] : 0,
+                    elr < RAM
+                        ? (unsigned long long)((uint64_t *)(g->memory.ram + HVF_L3))[elr / HVF_PAGE]
+                        : 0ULL);
             break;
         }
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X8, &nr));
@@ -1596,8 +1728,14 @@ static int hvf_run_loop(struct guest *g, hv_vcpu_t vcpu,
             break;
         case 139: result = signal_return(g, vcpu); break; /* rt_sigreturn */
         case 220: { /* clone: fork simples ou thread (CLONE_VM|CLONE_THREAD) */
+            /* Mesmas checagens de argumentos legados do Linux: sinal de saida
+             * valido e stack do filho alinhada em 16 bytes. */
+            if ((a0 & 0xff) > 64 || (a1 & 15)) {
+                result = -22;
+                break;
+            }
             if (a0 & 0x10000) { /* CLONE_THREAD */
-                if (!(a0 & 0x100) || !a1) {
+                if (!(a0 & 0x100) || !(a0 & 0x800) || !a1) {
                     result = -22;
                     break;
                 }
@@ -1842,8 +1980,22 @@ int eom_hvf_run(int argc, const char **argv)
             snprintf(g->execfn, sizeof(g->execfn), "%s",
                      elf_override ? elf_override : argv[0]);
         }
-        if (load_elf(g, elf_override ? elf_override : argv[0]) ||
-            build_stack(g, argc, argv))
+        /* The guest runs with the launcher environment (minus the HVF
+         * bookkeeping), like the native backend; without it LD_LIBRARY_PATH
+         * and friends never reach the guest's own dynamic loader. */
+        extern char **environ;
+        int host_envc = 0;
+        while (environ && environ[host_envc]) host_envc++;
+        const char **guest_envp = calloc((size_t)host_envc + 1, sizeof(*guest_envp));
+        int guest_envc = 0;
+        if (!guest_envp) goto cleanup;
+        for (int i = 0; i < host_envc; i++)
+            if (strncmp(environ[i], "EOM_HVF_", 8))
+                guest_envp[guest_envc++] = environ[i];
+        int stack_rc = load_elf(g, elf_override ? elf_override : argv[0]) ||
+                       build_stack(g, argc, argv, guest_envp, guest_envc);
+        free(guest_envp);
+        if (stack_rc)
             goto cleanup;
     }
     /* Mesmo CWD do nativo: o convidado enxerga "/" como a raiz do chroot. */

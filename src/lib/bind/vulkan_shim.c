@@ -155,15 +155,31 @@ VkResult vkGetMemoryFdPropertiesKHR(VkDevice device, uint32_t handle_type, int f
   return vulkan_call(&request);
 }
 
-/* Export is not implemented: the bridge imports descriptors, it never hands
- * one back. A real function pointer that fails is safer than the generic
- * no-op stub (which would report success with an uninitialized fd). */
-VkResult vkGetMemoryFdKHR(VkDevice device, const void *info, int *fd) {
-  (void)device;
-  (void)info;
+/* Export counterpart: re-exports the descriptor transport of an imported
+ * memory. The bridge mints a token owned by the VkDeviceMemory and returns a
+ * fresh unlinked descriptor file; the caller owns that fd (dup/close are the
+ * host's ordinary file descriptor semantics). */
+VkResult vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *info, int *fd) {
   if (fd)
     *fd = -1;
-  return VK_ERROR_EXTENSION_NOT_PRESENT;
+  if (!info || !fd)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  struct {
+    uint32_t s_type;
+    uint32_t pad;
+    const void *next;
+    uint64_t memory;
+    uint32_t handle_type;
+    uint32_t pad2;
+  } get;
+  copy_bytes(&get, info, sizeof(get));
+  if (get.s_type != VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR || !get.memory ||
+      !importable_handle_type(get.handle_type))
+    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+  eom_vulkan_request request = {.operation = EOM_VK_GET_MEMORY_FD,
+                                .argument = {(uintptr_t)device, (uintptr_t)info, (uintptr_t)fd, 0,
+                                             0, 0}};
+  return vulkan_call(&request);
 }
 
 static VkResult validate_memory_import(const void *alloc_info) {
@@ -611,6 +627,8 @@ void vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice device, const v
                                                  void *properties);
 void vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice device, const void *info,
                                                      void *properties);
+void vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice device, const void *info,
+                                                 void *properties);
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice device, void *properties);
 void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice device, uint32_t format, void *properties);
 void vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice device, uint32_t format, void *properties);
@@ -633,6 +651,7 @@ VkResult vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice device,
 VkResult vkAllocateCommandBuffers(VkDevice device, const void *alloc_info, void *buffers);
 VkResult vkCreateDescriptorSetLayout(VkDevice device, const void *create_info,
                                     const void *allocator, void *layout);
+void vkGetDescriptorSetLayoutSupport(VkDevice device, const void *create_info, void *support);
 VkResult vkCreateDescriptorPool(VkDevice device, const void *create_info,
                                const void *allocator, void *pool);
 VkResult vkAllocateDescriptorSets(VkDevice device, const void *alloc_info, void *sets);
@@ -646,12 +665,18 @@ VkResult vkBindBufferMemory(VkDevice device, void *buffer, void *memory, uint64_
 VkResult vkBindImageMemory(VkDevice device, void *image, void *memory, uint64_t offset);
 void vkCmdBeginRenderPass(void *buffer, const void *begin_info, unsigned contents);
 void vkCmdEndRenderPass(void *buffer);
+void vkCmdBeginRenderPass2(void *buffer, const void *begin_info, const void *subpass_info);
+void vkCmdEndRenderPass2(void *buffer, const void *subpass_info);
+void vkCmdBeginRendering(void *buffer, const void *rendering_info);
+void vkCmdEndRendering(void *buffer);
 void vkCmdBindDescriptorSets(void *buffer, unsigned bind_point, void *layout, unsigned first,
                             unsigned count, const void *sets, unsigned dynamic_count,
                             const void *dynamic_offsets);
 void vkCmdBindPipeline(void *buffer, unsigned bind_point, void *pipeline);
 void vkCmdBindVertexBuffers(void *buffer, unsigned first, unsigned count, const void *buffers,
                             const void *offsets);
+void vkCmdBindVertexBuffers2(void *buffer, unsigned first, unsigned count, const void *buffers,
+                            const void *offsets, const void *sizes, const void *strides);
 static void destroy_object(VkDevice device, void *object, const void *allocator, unsigned kind) {
   eom_vulkan_request request = {.operation = EOM_VK_DESTROY_OBJECT,
                                 .argument = {(uintptr_t)device, (uintptr_t)object,
@@ -695,6 +720,196 @@ void vkUpdateDescriptorSets(VkDevice device, unsigned write_count, const void *w
                                              (uintptr_t)writes, (uintptr_t)copy_count,
                                              (uintptr_t)copies, 0}};
   (void)vulkan_call(&request);
+}
+
+/* Descriptor update templates are emulated here: Zink always creates them,
+ * and vkUpdateDescriptorSets already translates every descriptor type they
+ * carry. Only DESCRIPTOR_SET templates are modeled; push descriptors are not
+ * advertised by this shim. */
+#define EOM_VK_TEMPLATE_TAG UINT64_C(0xd000000000000000)
+#define EOM_VK_TEMPLATE_INDEX_MASK UINT64_C(0xff)
+#define EOM_VK_MAX_TEMPLATES 64
+#define EOM_VK_MAX_TEMPLATE_ENTRIES 16
+#define EOM_VK_MAX_TEMPLATE_DESCRIPTORS 64
+
+typedef struct {
+  unsigned binding, array_element, count, type;
+  unsigned long offset, stride;
+} eom_vk_template_entry;
+
+typedef struct {
+  int used;
+  unsigned entry_count;
+  eom_vk_template_entry entries[EOM_VK_MAX_TEMPLATE_ENTRIES];
+} eom_vk_template;
+
+static eom_vk_template template_slots[EOM_VK_MAX_TEMPLATES];
+
+static void format_hex(char *out, unsigned long long value);
+static void put_line(const char *a, const char *b, const char *c);
+
+static void tmpl_trace(const char *label, unsigned long long value) {
+  if (!getenv || !getenv("EOM_VULKAN_TRACE"))
+    return;
+  char hex[24];
+  format_hex(hex, value);
+  put_line(label, hex, "");
+}
+
+VkResult vkCreateDescriptorUpdateTemplate(VkDevice device, const void *create_info,
+                                         const void *allocator, uint64_t *out_template) {
+  (void)device;
+  (void)allocator;
+  if (!create_info || !out_template)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  const unsigned char *info = create_info;
+  unsigned count = 0, template_type = 0;
+  const void *entries = 0;
+  copy_bytes(&count, info + 20, 4);
+  copy_bytes(&entries, info + 24, 8);
+  copy_bytes(&template_type, info + 32, 4);
+  tmpl_trace("[VK-TMPL] count=", count);
+  tmpl_trace("[VK-TMPL] type=", template_type);
+  tmpl_trace("[VK-TMPL] entries=", (unsigned long long)(uintptr_t)entries);
+  /* VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET = 0 */
+  if (template_type != 0 || !count || count > EOM_VK_MAX_TEMPLATE_ENTRIES || !entries) {
+    tmpl_trace("[VK-TMPL] reject template=", template_type);
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  int slot = -1;
+  for (int i = 0; i < EOM_VK_MAX_TEMPLATES; ++i)
+    if (!template_slots[i].used) {
+      slot = i;
+      break;
+    }
+  if (slot < 0)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  template_slots[slot].used = 1;
+  template_slots[slot].entry_count = count;
+  for (unsigned i = 0; i < count; ++i) {
+    const unsigned char *e = (const unsigned char *)entries + (unsigned long)i * 32;
+    eom_vk_template_entry *dst = &template_slots[slot].entries[i];
+    copy_bytes(&dst->binding, e + 0, 4);
+    copy_bytes(&dst->array_element, e + 4, 4);
+    copy_bytes(&dst->count, e + 8, 4);
+    copy_bytes(&dst->type, e + 12, 4);
+    copy_bytes(&dst->offset, e + 16, 8);
+    copy_bytes(&dst->stride, e + 24, 8);
+    tmpl_trace("[VK-TMPL] binding=", dst->binding);
+    tmpl_trace("[VK-TMPL] type=", dst->type);
+    tmpl_trace("[VK-TMPL] count=", dst->count);
+    tmpl_trace("[VK-TMPL] offset=", dst->offset);
+    tmpl_trace("[VK-TMPL] stride=", dst->stride);
+    if (!dst->count || dst->count > EOM_VK_MAX_TEMPLATE_DESCRIPTORS) {
+      template_slots[slot].used = 0;
+      return VK_ERROR_INITIALIZATION_FAILED;
+    }
+  }
+  *out_template = EOM_VK_TEMPLATE_TAG | (uint64_t)(slot + 1);
+  return VK_SUCCESS;
+}
+
+typedef struct {
+  uint32_t s_type;
+  uint32_t pad;
+  const void *next;
+  uint64_t set;
+  uint32_t binding;
+  uint32_t array_element;
+  uint32_t descriptor_count;
+  uint32_t descriptor_type;
+  const void *image_info;
+  const void *buffer_info;
+  const void *texel_buffer_views;
+} eom_vk_write_descriptor_set;
+
+typedef union {
+  struct {
+    uint64_t sampler;
+    uint64_t image_view;
+    uint32_t image_layout;
+    uint32_t pad;
+  } image;
+  struct {
+    uint64_t buffer;
+    uint64_t offset;
+    uint64_t range;
+  } buffer;
+  uint64_t view;
+} eom_vk_descriptor_payload;
+
+static eom_vk_descriptor_payload template_payload[EOM_VK_MAX_TEMPLATE_ENTRIES]
+                                                [EOM_VK_MAX_TEMPLATE_DESCRIPTORS];
+static eom_vk_write_descriptor_set template_writes[EOM_VK_MAX_TEMPLATE_ENTRIES];
+
+void vkUpdateDescriptorSetWithTemplate(VkDevice device, uint64_t set, uint64_t templ,
+                                      const void *data) {
+  unsigned index = (unsigned)(templ & EOM_VK_TEMPLATE_INDEX_MASK);
+  if ((templ & ~EOM_VK_TEMPLATE_INDEX_MASK) != EOM_VK_TEMPLATE_TAG || !index ||
+      index > EOM_VK_MAX_TEMPLATES || !data)
+    return;
+  eom_vk_template *slot = &template_slots[index - 1];
+  if (!slot->used)
+    return;
+  tmpl_trace("[VK-TMPL] update index=", index);
+  tmpl_trace("[VK-TMPL]   set=", set);
+  for (unsigned i = 0; i < slot->entry_count; ++i) {
+    const eom_vk_template_entry *entry = &slot->entries[i];
+    eom_vk_write_descriptor_set *write = &template_writes[i];
+    write->s_type = 35; /* VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET */
+    write->pad = 0;
+    write->next = 0;
+    write->set = set;
+    write->binding = entry->binding;
+    write->array_element = entry->array_element;
+    write->descriptor_count = entry->count;
+    write->descriptor_type = entry->type;
+    write->image_info = 0;
+    write->buffer_info = 0;
+    write->texel_buffer_views = 0;
+    for (unsigned j = 0; j < entry->count; ++j) {
+      const unsigned char *src =
+          (const unsigned char *)data + entry->offset + (unsigned long)j * entry->stride;
+      eom_vk_descriptor_payload *payload = &template_payload[i][j];
+      if (entry->type <= 3 || entry->type == 10) {
+        copy_bytes(&payload->image, src, 24);
+        write->image_info = template_payload[i];
+      } else if (entry->type >= 6 && entry->type <= 9) {
+        copy_bytes(&payload->buffer, src, 24);
+        write->buffer_info = template_payload[i];
+      } else {
+        copy_bytes(&payload->view, src, 8);
+        write->texel_buffer_views = template_payload[i];
+      }
+    }
+  }
+  vkUpdateDescriptorSets(device, slot->entry_count, template_writes, 0, 0);
+}
+
+void vkDestroyDescriptorUpdateTemplate(VkDevice device, uint64_t templ,
+                                       const void *allocator) {
+  (void)device;
+  (void)allocator;
+  unsigned index = (unsigned)(templ & EOM_VK_TEMPLATE_INDEX_MASK);
+  if ((templ & ~EOM_VK_TEMPLATE_INDEX_MASK) == EOM_VK_TEMPLATE_TAG && index &&
+      index <= EOM_VK_MAX_TEMPLATES)
+    template_slots[index - 1].used = 0;
+}
+
+/* Zink resolves the KHR aliases, so expose them with the same bodies. */
+VkResult vkCreateDescriptorUpdateTemplateKHR(VkDevice device, const void *create_info,
+                                             const void *allocator, uint64_t *out_template) {
+  return vkCreateDescriptorUpdateTemplate(device, create_info, allocator, out_template);
+}
+
+void vkUpdateDescriptorSetWithTemplateKHR(VkDevice device, uint64_t set, uint64_t templ,
+                                          const void *data) {
+  vkUpdateDescriptorSetWithTemplate(device, set, templ, data);
+}
+
+void vkDestroyDescriptorUpdateTemplateKHR(VkDevice device, uint64_t templ,
+                                          const void *allocator) {
+  vkDestroyDescriptorUpdateTemplate(device, templ, allocator);
 }
 
 VkResult vkResetFences(VkDevice device, unsigned count, const void *fences) {
@@ -850,6 +1065,205 @@ VkResult vkCreateRenderPass(VkDevice device, const void *create_info, const void
                                 .argument = {(uintptr_t)device, (uintptr_t)create_info,
                                              (uintptr_t)allocator, (uintptr_t)render_pass, 0, 0}};
   return vulkan_call(&request);
+}
+
+/* VkRenderPassCreateInfo2 and friends are not in the guest header subset; these
+ * local layouts mirror the Vulkan LP64 ABI so RenderPass2 can be expressed with
+ * the VkRenderPassCreateInfo entry point the bridge implements. */
+typedef struct {
+  unsigned attachment, layout;
+} eom_vk_attachment_ref;
+
+typedef struct {
+  unsigned flags, format, samples, load_op, store_op, stencil_load_op, stencil_store_op,
+      initial_layout, final_layout;
+} eom_vk_attachment_desc;
+
+typedef struct {
+  unsigned s_type;
+  const void *next;
+  unsigned flags, format, samples, load_op, store_op, stencil_load_op, stencil_store_op,
+      initial_layout, final_layout;
+} eom_vk_attachment_desc2;
+
+typedef struct {
+  unsigned s_type;
+  const void *next;
+  unsigned attachment, layout, aspect_mask, pad;
+} eom_vk_attachment_ref2;
+
+typedef struct {
+  unsigned s_type;
+  const void *next;
+  unsigned flags, pipeline_bind_point, view_mask, input_count;
+  const eom_vk_attachment_ref2 *inputs;
+  unsigned color_count, pad;
+  const eom_vk_attachment_ref2 *colors;
+  const eom_vk_attachment_ref2 *resolves;
+  const eom_vk_attachment_ref2 *depth;
+  unsigned preserve_count, pad2;
+  const unsigned *preserves;
+} eom_vk_subpass_desc2;
+
+typedef struct {
+  unsigned s_type;
+  unsigned pad0;
+  const void *next;
+  unsigned flags, attachment_count;
+  const void *attachments;
+  unsigned subpass_count, pad1;
+  const void *subpasses;
+  unsigned dependency_count, pad2;
+  const void *dependencies;
+  unsigned correlated_count, pad3;
+  const unsigned *correlated;
+} eom_vk_render_pass_create_info2;
+
+typedef struct {
+  unsigned flags, pipeline_bind_point, input_count;
+  const eom_vk_attachment_ref *inputs;
+  unsigned color_count, pad;
+  const eom_vk_attachment_ref *colors;
+  const eom_vk_attachment_ref *resolves;
+  const eom_vk_attachment_ref *depth;
+  unsigned preserve_count, pad2;
+  const unsigned *preserves;
+} eom_vk_subpass_desc;
+
+typedef struct {
+  unsigned src_subpass, dst_subpass, src_stage, dst_stage, src_access, dst_access, flags;
+} eom_vk_subpass_dep;
+
+typedef struct {
+  unsigned s_type;
+  const void *next;
+  unsigned flags, attachment_count;
+  eom_vk_attachment_desc *attachments;
+  unsigned subpass_count, pad;
+  eom_vk_subpass_desc *subpasses;
+  unsigned dependency_count, pad2;
+  eom_vk_subpass_dep *dependencies;
+} eom_vk_render_pass_create_info;
+
+#define EOM_VK_RP2_MAX_ATTACHMENTS 16
+#define EOM_VK_RP2_MAX_REFS 8
+#define EOM_VK_RP2_MAX_SUBPASSES 8
+#define EOM_VK_RP2_MAX_DEPENDENCIES 8
+
+VkResult vkCreateRenderPass2(VkDevice device, const void *create_info, const void *allocator,
+                            void *render_pass) {
+  const eom_vk_render_pass_create_info2 *info = create_info;
+  if (!info || !render_pass || info->attachment_count > EOM_VK_RP2_MAX_ATTACHMENTS ||
+      info->subpass_count > EOM_VK_RP2_MAX_SUBPASSES ||
+      info->dependency_count > EOM_VK_RP2_MAX_DEPENDENCIES)
+    return -3; /* VK_ERROR_INITIALIZATION_FAILED */
+  eom_vk_attachment_desc attachments[EOM_VK_RP2_MAX_ATTACHMENTS];
+  eom_vk_subpass_desc subpasses[EOM_VK_RP2_MAX_SUBPASSES];
+  eom_vk_subpass_dep dependencies[EOM_VK_RP2_MAX_DEPENDENCIES];
+  eom_vk_attachment_ref refs[EOM_VK_RP2_MAX_SUBPASSES][4][EOM_VK_RP2_MAX_REFS];
+  const eom_vk_attachment_desc2 *src_attachments = info->attachments;
+  const eom_vk_subpass_desc2 *src_subpasses = info->subpasses;
+  const void *src_dependencies = info->dependencies;
+  for (unsigned i = 0; i < info->attachment_count; ++i) {
+    attachments[i].flags = src_attachments[i].flags;
+    attachments[i].format = src_attachments[i].format;
+    attachments[i].samples = src_attachments[i].samples;
+    attachments[i].load_op = src_attachments[i].load_op;
+    attachments[i].store_op = src_attachments[i].store_op;
+    attachments[i].stencil_load_op = src_attachments[i].stencil_load_op;
+    attachments[i].stencil_store_op = src_attachments[i].stencil_store_op;
+    attachments[i].initial_layout = src_attachments[i].initial_layout;
+    attachments[i].final_layout = src_attachments[i].final_layout;
+  }
+  for (unsigned s = 0; s < info->subpass_count; ++s) {
+    const eom_vk_subpass_desc2 *src = &src_subpasses[s];
+    eom_vk_subpass_desc *dst = &subpasses[s];
+    dst->flags = src->flags;
+    dst->pipeline_bind_point = src->pipeline_bind_point;
+    dst->inputs = NULL;
+    dst->colors = NULL;
+    dst->resolves = NULL;
+    dst->depth = NULL;
+    dst->preserves = src->preserves;
+    dst->preserve_count = src->preserve_count;
+    struct {
+      unsigned count;
+      const eom_vk_attachment_ref2 *from;
+      eom_vk_attachment_ref *to;
+    } maps[3] = {
+        {src->input_count, src->inputs, refs[s][0]},
+        {src->color_count, src->colors, refs[s][1]},
+        {src->resolves ? src->color_count : 0, src->resolves, refs[s][2]},
+    };
+    for (unsigned m = 0; m < 3; ++m) {
+      if (maps[m].count > EOM_VK_RP2_MAX_REFS)
+        return -3;
+      for (unsigned r = 0; r < maps[m].count; ++r) {
+        maps[m].to[r].attachment = maps[m].from[r].attachment;
+        maps[m].to[r].layout = maps[m].from[r].layout;
+      }
+      if (m == 0) {
+        dst->input_count = maps[m].count;
+        dst->inputs = maps[m].to;
+      } else if (m == 1) {
+        dst->color_count = maps[m].count;
+        dst->colors = maps[m].to;
+      } else if (maps[m].from) {
+        dst->resolves = maps[m].to;
+      }
+    }
+    if (src->depth) {
+      refs[s][3][0].attachment = src->depth->attachment;
+      refs[s][3][0].layout = src->depth->layout;
+      dst->depth = refs[s][3];
+    }
+  }
+  for (unsigned d = 0; d < info->dependency_count; ++d) {
+    const unsigned *dep = (const unsigned *)src_dependencies + d * 12;
+    /* VkSubpassDependency2: sType,pad,pNext,srcSubpass,dstSubpass,srcStage,
+     * dstStage,srcAccess,dstAccess,flags,viewOffset (two uint64 for the
+     * sType/pNext header slots). */
+    dependencies[d].src_subpass = dep[4];
+    dependencies[d].dst_subpass = dep[5];
+    dependencies[d].src_stage = dep[6];
+    dependencies[d].dst_stage = dep[7];
+    dependencies[d].src_access = dep[8];
+    dependencies[d].dst_access = dep[9];
+    dependencies[d].flags = dep[10];
+  }
+  eom_vk_render_pass_create_info v1 = {
+      .s_type = 38, /* VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO */
+      .attachment_count = info->attachment_count,
+      .attachments = attachments,
+      .subpass_count = info->subpass_count,
+      .subpasses = subpasses,
+      .dependency_count = info->dependency_count,
+      .dependencies = dependencies,
+  };
+  return vkCreateRenderPass(device, &v1, allocator, render_pass);
+}
+
+void vkCmdBeginRenderPass2(void *buffer, const void *begin_info, const void *subpass_info) {
+  const unsigned *contents = subpass_info;
+  vkCmdBeginRenderPass(buffer, begin_info, contents ? contents[2] : 0);
+}
+
+void vkCmdEndRenderPass2(void *buffer, const void *subpass_info) {
+  (void)subpass_info;
+  vkCmdEndRenderPass(buffer);
+}
+
+void vkCmdBeginRendering(void *buffer, const void *rendering_info) {
+  eom_vulkan_request request = {.operation = EOM_VK_CMD_BEGIN_RENDERING,
+                                .argument = {(uintptr_t)buffer, (uintptr_t)rendering_info, 0, 0,
+                                             0, 0}};
+  (void)vulkan_call(&request);
+}
+
+void vkCmdEndRendering(void *buffer) {
+  eom_vulkan_request request = {.operation = EOM_VK_CMD_END_RENDERING,
+                                .argument = {(uintptr_t)buffer, 0, 0, 0, 0, 0}};
+  (void)vulkan_call(&request);
 }
 
 VkResult vkCreateFramebuffer(VkDevice device, const void *create_info, const void *allocator,
@@ -1049,8 +1463,96 @@ void vkCmdClearColorImage(void *buffer, void *image, unsigned layout, const void
 }
 /* Universal ABI-safe fallback: ignore every argument and report success
  * (x0/rax = 0). Used only for entry points the bridge does not implement. */
-static int64_t eom_vk_noop(void) { return 0; }
+typedef struct {
+  const char *fname;
+  void *fbase;
+  const char *sname;
+  void *saddr;
+} eom_dl_info;
+extern int dladdr(const void *, eom_dl_info *);
+extern long write(int, const void *, unsigned long);
 
+static void format_hex(char *out, unsigned long long value) {
+  static const char digits[] = "0123456789abcdef";
+  char tmp[16];
+  int n = 0;
+  do {
+    tmp[n++] = digits[value & 15];
+    value >>= 4;
+  } while (value);
+  int i = 0;
+  out[i++] = '0';
+  out[i++] = 'x';
+  while (n)
+    out[i++] = tmp[--n];
+  out[i] = 0;
+}
+
+static void put_line(const char *a, const char *b, const char *c) {
+  char line[512];
+  unsigned n = 0;
+  const char *parts[3] = {a, b, c};
+  for (unsigned p = 0; p < 3; ++p)
+    for (unsigned i = 0; parts[p][i] && n < sizeof(line); ++i)
+      line[n++] = parts[p][i];
+  line[n++] = '\n';
+  write(2, line, n);
+}
+
+int64_t eom_vk_noop_c(const uintptr_t *args);
+#if defined(__aarch64__)
+#if defined(__APPLE__)
+#define EOM_VK_NOOP_C "_eom_vk_noop_c"
+#else
+#define EOM_VK_NOOP_C "eom_vk_noop_c"
+#endif
+__attribute__((naked)) static int64_t eom_vk_noop(void) {
+  __asm__ volatile("sub sp, sp, #80\n\t"
+                   "stp x1, x2, [sp, #0]\n\t"
+                   "stp x3, x4, [sp, #16]\n\t"
+                   "stp x5, x6, [sp, #32]\n\t"
+                   "str x7, [sp, #48]\n\t"
+                   "str x30, [sp, #56]\n\t"
+                   "str x0, [sp, #64]\n\t"
+                   "mov x0, sp\n\t"
+                   "bl " EOM_VK_NOOP_C "\n\t"
+                   "ldr x30, [sp, #56]\n\t"
+                   "add sp, sp, #80\n\t"
+                   "ret");
+}
+#else
+static int64_t eom_vk_noop(void) {
+  uintptr_t args[9] = {0};
+  args[8] = (uintptr_t)__builtin_return_address(0);
+  return eom_vk_noop_c(args);
+}
+#endif
+
+__attribute__((used)) int64_t eom_vk_noop_c(const uintptr_t *args) {
+  uintptr_t lr = args[7];
+  if (getenv && getenv("EOM_VK_STUB_LR")) {
+    eom_dl_info info = {0};
+    char raw[24], off[24];
+    format_hex(raw, (unsigned long long)lr);
+    if (dladdr((const void *)lr, &info) && info.fbase) {
+      format_hex(off, (unsigned long long)(lr - (uintptr_t)info.fbase));
+      put_line("[VK-STUB-LR] ", info.fname ? info.fname : "?", " +");
+      put_line("            off=", off, raw);
+    } else {
+      put_line("[VK-STUB-LR] raw=", raw, " (no module)");
+    }
+    {
+      static const char names[] = "01234567";
+      for (unsigned i = 0; i < 8; ++i) {
+        char hex[24];
+        format_hex(hex, (unsigned long long)(i < 7 ? args[i] : args[8]));
+        put_line("            x", (char[]){names[i], 0}, "=");
+        put_line("              ", hex, "");
+      }
+    }
+  }
+  return 0;
+}
 static void *eom_vk_proc(const char *name) {
   static const struct {
     const char *name;
@@ -1100,6 +1602,7 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkGetPhysicalDeviceFeatures2),
       EOM_VK_PROC(vkGetPhysicalDeviceExternalFenceProperties),
       EOM_VK_PROC(vkGetPhysicalDeviceExternalSemaphoreProperties),
+      EOM_VK_PROC(vkGetPhysicalDeviceExternalBufferProperties),
       EOM_VK_PROC(vkGetPhysicalDeviceMemoryProperties),
       EOM_VK_PROC(vkGetPhysicalDeviceFormatProperties),
       EOM_VK_PROC(vkGetPhysicalDeviceFormatProperties2),
@@ -1118,13 +1621,17 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkGetPhysicalDeviceFormatProperties2KHR),
       EOM_VK_PROC(vkGetPhysicalDeviceImageFormatProperties2KHR),
       EOM_VK_PROC(vkAllocateCommandBuffers), EOM_VK_PROC(vkCreateDescriptorSetLayout),
+      EOM_VK_PROC(vkGetDescriptorSetLayoutSupport),
       EOM_VK_PROC(vkCreateDescriptorPool), EOM_VK_PROC(vkAllocateDescriptorSets),
       EOM_VK_PROC(vkAllocateMemory), EOM_VK_PROC(vkBeginCommandBuffer),
       EOM_VK_PROC(vkEndCommandBuffer), EOM_VK_PROC(vkCreateBuffer),
       EOM_VK_PROC(vkBindBufferMemory), EOM_VK_PROC(vkBindImageMemory),
       EOM_VK_PROC(vkCmdBeginRenderPass), EOM_VK_PROC(vkCmdEndRenderPass),
+      EOM_VK_PROC(vkCmdBeginRenderPass2), EOM_VK_PROC(vkCmdEndRenderPass2),
+      EOM_VK_PROC(vkCmdBeginRendering), EOM_VK_PROC(vkCmdEndRendering),
       EOM_VK_PROC(vkCmdBindDescriptorSets), EOM_VK_PROC(vkCmdBindPipeline),
-      EOM_VK_PROC(vkCmdBindVertexBuffers), EOM_VK_PROC(vkCmdClearColorImage),
+      EOM_VK_PROC(vkCmdBindVertexBuffers), EOM_VK_PROC(vkCmdBindVertexBuffers2),
+      EOM_VK_PROC(vkCmdClearColorImage),
       EOM_VK_PROC(vkCmdCopyBufferToImage), EOM_VK_PROC(vkCmdCopyImageToBuffer),
       EOM_VK_PROC(vkCmdDraw), EOM_VK_PROC(vkCmdPipelineBarrier),
       EOM_VK_PROC(vkCmdDrawIndexed), EOM_VK_PROC(vkCmdBindIndexBuffer),
@@ -1136,6 +1643,7 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkCmdSetViewport), EOM_VK_PROC(vkCreateCommandPool),
       EOM_VK_PROC(vkCreateFence), EOM_VK_PROC(vkCreateFramebuffer),
       EOM_VK_PROC(vkCreateShaderModule), EOM_VK_PROC(vkCreateRenderPass),
+      EOM_VK_PROC(vkCreateRenderPass2),
       EOM_VK_PROC(vkCreatePipelineLayout), EOM_VK_PROC(vkCreateGraphicsPipelines),
       EOM_VK_PROC(vkCreateImage), EOM_VK_PROC(vkCreateImageView),
       EOM_VK_PROC(vkCreateSampler), EOM_VK_PROC(vkDestroyBuffer),
@@ -1153,6 +1661,12 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkQueueSubmit), EOM_VK_PROC(vkResetCommandBuffer),
       EOM_VK_PROC(vkResetCommandPool), EOM_VK_PROC(vkResetDescriptorPool),
       EOM_VK_PROC(vkResetFences), EOM_VK_PROC(vkUpdateDescriptorSets),
+      EOM_VK_PROC(vkCreateDescriptorUpdateTemplate),
+      EOM_VK_PROC(vkUpdateDescriptorSetWithTemplate),
+      EOM_VK_PROC(vkDestroyDescriptorUpdateTemplate),
+      EOM_VK_PROC(vkCreateDescriptorUpdateTemplateKHR),
+      EOM_VK_PROC(vkUpdateDescriptorSetWithTemplateKHR),
+      EOM_VK_PROC(vkDestroyDescriptorUpdateTemplateKHR),
       EOM_VK_PROC(vkWaitForFences),
 #undef EOM_VK_PROC
   };
@@ -1165,6 +1679,11 @@ static void *eom_vk_proc(const char *name) {
     if (*a == *b)
       return procs[i].fn;
   }
+  /* Never advertised by the bridge (no shared presentation engine and no
+   * present timing). Resolve them to NULL instead of the generic no-op, which
+   * would return VK_SUCCESS and look like a completed present. */
+  if (name_eq(name, "vkWaitForPresentKHR") || name_eq(name, "vkGetSwapchainStatusKHR"))
+    return NULL;
   log_call("[VK-STUB] ", name);
   return (void *)eom_vk_noop;
 }
@@ -1395,6 +1914,15 @@ VkResult vkCreateDescriptorSetLayout(VkDevice device, const void *create_info,
   return vulkan_call(&request);
 }
 
+void vkGetDescriptorSetLayoutSupport(VkDevice device, const void *create_info, void *support) {
+  /* Until the bridge forwards this query, report the layout as supported:
+   * the layouts Zink requests are plain descriptor sets the host accepts. */
+  (void)device;
+  (void)create_info;
+  if (support)
+    *(VkBool32 *)((unsigned char *)support + 16) = 1;
+}
+
 VkResult vkCreateDescriptorPool(VkDevice device, const void *create_info,
                                const void *allocator, void *pool) {
   eom_vulkan_request request = {.operation = EOM_VK_CREATE_DESCRIPTOR_POOL,
@@ -1452,6 +1980,16 @@ void vkCmdBindVertexBuffers(void *buffer, unsigned first, unsigned count, const 
       .argument = {(uintptr_t)buffer, (uintptr_t)first, (uintptr_t)count, (uintptr_t)buffers,
                    (uintptr_t)offsets, 0}};
   (void)vulkan_call(&request);
+}
+
+/* Core 1.3 / VK_EXT_extended_dynamic_state variant used by Zink. Strides and
+ * sizes are only consumed when their dynamic-state extensions are exposed,
+ * which the shim does not advertise; the buffer list is the same as above. */
+void vkCmdBindVertexBuffers2(void *buffer, unsigned first, unsigned count, const void *buffers,
+                            const void *offsets, const void *sizes, const void *strides) {
+  (void)sizes;
+  (void)strides;
+  vkCmdBindVertexBuffers(buffer, first, count, buffers, offsets);
 }
 
 void vkCmdBindDescriptorSets(void *buffer, unsigned bind_point, void *layout, unsigned first,
@@ -1525,8 +2063,10 @@ void vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice device, void *properties) 
   vkGetPhysicalDeviceFeatures2(device, properties);
 }
 
-/* Neither import nor export of external synchronization handles is bridged.
- * Both query types have three VkFlags fields after the sType/pNext header. */
+/* Neither import nor export of external synchronization or buffer handles is
+ * bridged (the DRM descriptor import is image-only). All three query types
+ * have three VkFlags fields after the sType/pNext header
+ * (VkExternalMemoryProperties for buffers). */
 void vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice device, const void *info,
                                                  void *properties) {
   (void)device;
@@ -1540,6 +2080,14 @@ void vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice device, con
   (void)device;
   (void)info;
   trace_call("vkGetPhysicalDeviceExternalSemaphoreProperties");
+  memset((char *)properties + 16, 0, 3 * sizeof(VkFlags));
+}
+
+void vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice device, const void *info,
+                                                 void *properties) {
+  (void)device;
+  (void)info;
+  trace_call("vkGetPhysicalDeviceExternalBufferProperties");
   memset((char *)properties + 16, 0, 3 * sizeof(VkFlags));
 }
 

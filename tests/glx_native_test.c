@@ -57,9 +57,10 @@ typedef unsigned int GLbitfield;
 
 /* XQuartz maps the top-left of the macOS display union to X11 (0,0), so the
  * main display is offset inside the X root whenever another display sits to
- * its left or above it. On a secondary 1x display WindowServer/XQuartz drops
- * swapped GLX frames intermittently (docs/GPU_INTEROP.md 8.3); place the test
- * window on the main display so the capture check is deterministic. */
+ * its left or above it. The capture check asserts presentation only on the
+ * main display; EOM_GLX_TEST_X/Y can place the window elsewhere, where the
+ * measured result is reported and the test exits 77
+ * (docs/GPU_INTEROP.md 8.3). */
 static void main_display_origin(int *x, int *y) {
   CGDirectDisplayID ids[16];
   uint32_t count = 0;
@@ -97,47 +98,230 @@ static unsigned long center_pixel(void) {
  * XGetImage cannot see GLX output (docs/GPU_INTEROP.md 3.2.1), and a GL
  * readback only proves what was rendered, not what reached the window. The
  * only honest proof of a presented swap is a WindowServer capture.
- * CGWindowListCreateImage is obsoleted in the macOS 15 SDK, so the supported
- * `screencapture` tool does the capture and the PNG is decoded with ImageIO.
- * The frame is solid magenta: count matching pixels in every XQuartz window
- * (window capture, non-intrusive), falling back to the full screen. */
+ * CGWindowListCreateImage is obsoleted in the macOS 15 SDK and, resolved at
+ * runtime and called here, blocks in the ScreenCaptureKit proxy and returns a
+ * window image without the GLX content (measured on macOS 27: 2+ min per
+ * capture, magenta=0 while the same window captures 49152 magenta pixels
+ * through `screencapture`). The Apple-signed `screencapture` tool is therefore
+ * the capture path; the PNG is decoded with ImageIO. The frame is solid
+ * magenta: count matching pixels in every XQuartz window and report the
+ * display, main-display flag and backing scale of each one. */
 #define CAPTURE_MIN_MAGENTA 500
+#define CAPTURE_MAX_ATTEMPTS 4
 
-static int run_capture(int window_id, const char *path) {
-  pid_t pid = fork();
-  if (pid < 0)
-    return 0;
-  if (pid == 0) {
-    if (window_id > 0) {
-      char id[32];
-      snprintf(id, sizeof(id), "%d", window_id);
-      execlp("screencapture", "screencapture", "-x", "-o", "-l", id, path, (char *)NULL);
-    } else {
-      execlp("screencapture", "screencapture", "-x", path, (char *)NULL);
-    }
-    _exit(127);
-  }
-  int status = 0;
-  if (waitpid(pid, &status, 0) < 0)
-    return 0;
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+typedef struct {
+  int wid;
+  CGRect bounds;
+  CGDirectDisplayID display;
+  int on_main;
+  double scale;
+} xq_window_info;
+
+typedef struct {
+  int attempts;
+  int captured;
+  size_t magenta;
+  size_t nonblack;
+  int target_found;
+  CGRect target_bounds;
+  CGDirectDisplayID target_display;
+  int target_on_main;
+  double target_scale;
+} capture_measurement;
+
+static double display_scale(CGDirectDisplayID id) {
+  CGRect bounds = CGDisplayBounds(id);
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
+  double scale = 1.0;
+  if (mode && bounds.size.width > 0)
+    scale = (double)CGDisplayModeGetPixelWidth(mode) / bounds.size.width;
+  if (mode)
+    CGDisplayModeRelease(mode);
+  return scale;
 }
 
-static size_t count_magenta(const char *path, size_t *nonblack_out) {
-  *nonblack_out = 0;
-  CFURLRef url = CFURLCreateFromFileSystemRepresentation(
-      NULL, (const UInt8 *)path, strlen(path), false);
-  if (!url)
+static int display_for_rect(CGRect rect, CGDirectDisplayID *id_out, double *scale_out) {
+  CGDirectDisplayID ids[16];
+  uint32_t count = 0;
+  if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess || !count)
     return 0;
+  CGDirectDisplayID best = 0;
+  CGFloat best_area = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    CGRect inter = CGRectIntersection(CGDisplayBounds(ids[i]), rect);
+    if (CGRectIsNull(inter) || CGRectIsEmpty(inter))
+      continue;
+    CGFloat area = inter.size.width * inter.size.height;
+    if (area > best_area) {
+      best_area = area;
+      best = ids[i];
+    }
+  }
+  if (!best)
+    return 0;
+  *id_out = best;
+  if (scale_out)
+    *scale_out = display_scale(best);
+  return 1;
+}
+
+/* The X root spans the union of the displays below the macOS menu bar
+ * (measured: root 2792x949 for a 2792x982 union with a 33-point menu bar).
+ * Converts an X root coordinate into the WindowServer's global
+ * top-left-origin space so the window's display can be identified. */
+static CGPoint x_to_screen_point(Display *dpy, int x, int y) {
+  CGDirectDisplayID ids[16];
+  uint32_t count = 0;
+  CGRect all = CGRectZero;
+  if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess || !count)
+    return CGPointMake(x, y);
+  all = CGDisplayBounds(ids[0]);
+  for (uint32_t i = 1; i < count; i++)
+    all = CGRectUnion(all, CGDisplayBounds(ids[i]));
+  int root_h = DisplayHeight(dpy, DefaultScreen(dpy));
+  return CGPointMake(all.origin.x + x, all.origin.y + (all.size.height - root_h) + y);
+}
+
+static int xq_windows(xq_window_info *wins, int capacity) {
+  CFArrayRef list =
+      CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+  if (!list)
+    return 0;
+  int count = 0;
+  for (CFIndex i = 0; i < CFArrayGetCount(list) && count < capacity; i++) {
+    CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+    CFStringRef owner = (CFStringRef)CFDictionaryGetValue(d, kCGWindowOwnerName);
+    char name[128] = "";
+    if (!owner || !CFStringGetCString(owner, name, sizeof(name), kCFStringEncodingUTF8))
+      continue;
+    if (strcmp(name, "XQuartz") != 0)
+      continue;
+    CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(d, kCGWindowNumber);
+    CFDictionaryRef bounds = (CFDictionaryRef)CFDictionaryGetValue(d, kCGWindowBounds);
+    int wid = 0;
+    if (!num || !CFNumberGetValue(num, kCFNumberIntType, &wid) || !bounds)
+      continue;
+    xq_window_info *w = &wins[count];
+    memset(w, 0, sizeof(*w));
+    w->wid = wid;
+    if (!CGRectMakeWithDictionaryRepresentation(bounds, &w->bounds))
+      continue;
+    if (display_for_rect(w->bounds, &w->display, &w->scale))
+      w->on_main = w->display == CGMainDisplayID();
+    count++;
+  }
+  CFRelease(list);
+  return count;
+}
+
+/* WindowServer capture helper. After AppleGL initializes, a forked child of
+ * the GL process runs `screencapture` but receives an all-black image, while
+ * the same capture from an unrelated process shows the window (measured:
+ * full screen nonblack 5,937,261 before GLX init, 0 after). The helper is
+ * forked before any GLX/GL call and captures on request over a pipe. */
+static pid_t g_capture_helper = -1;
+static int g_capture_to = -1;
+static int g_capture_from = -1;
+
+static void capture_helper_start(void) {
+  int to[2] = {-1, -1}, from[2] = {-1, -1};
+  if (g_capture_helper > 0)
+    return;
+  if (pipe(to) || pipe(from)) {
+    for (int i = 0; i < 2; i++) {
+      if (to[i] >= 0)
+        close(to[i]);
+      if (from[i] >= 0)
+        close(from[i]);
+    }
+    return;
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(to[0]);
+    close(to[1]);
+    close(from[0]);
+    close(from[1]);
+    return;
+  }
+  if (pid == 0) {
+    close(to[1]);
+    close(from[0]);
+    for (;;) {
+      int wid = 0, len = 0;
+      if (read(to[0], &wid, sizeof(wid)) != sizeof(wid))
+        _exit(0);
+      if (read(to[0], &len, sizeof(len)) != sizeof(len) || len <= 0 || len > 400)
+        _exit(0);
+      char path[401];
+      if (read(to[0], path, (size_t)len) != (ssize_t)len)
+        _exit(0);
+      path[len] = 0;
+      pid_t child = fork();
+      int status = -1;
+      if (child == 0) {
+        char id[32];
+        snprintf(id, sizeof(id), "%d", wid);
+        if (wid > 0)
+          execlp("screencapture", "screencapture", "-x", "-o", "-l", id, path,
+                 (char *)NULL);
+        else
+          execlp("screencapture", "screencapture", "-x", path, (char *)NULL);
+        _exit(127);
+      }
+      if (child > 0 && waitpid(child, &status, 0) == child)
+        status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+      else
+        status = -1;
+      if (write(from[1], &status, sizeof(status)) != sizeof(status))
+        _exit(0);
+    }
+  }
+  close(to[0]);
+  close(from[1]);
+  g_capture_helper = pid;
+  g_capture_to = to[1];
+  g_capture_from = from[0];
+}
+
+static int run_capture(int window_id, const char *path) {
+  if (g_capture_helper <= 0 || g_capture_to < 0)
+    return 0;
+  int len = (int)strlen(path);
+  int status = -1;
+  if (len <= 0 || len > 400)
+    return 0;
+  if (write(g_capture_to, &window_id, sizeof(window_id)) != sizeof(window_id) ||
+      write(g_capture_to, &len, sizeof(len)) != sizeof(len) ||
+      write(g_capture_to, path, (size_t)len) != len ||
+      read(g_capture_from, &status, sizeof(status)) != sizeof(status))
+    return 0;
+  return status == 0;
+}
+
+static CGImageRef capture_window_image(int wid, const char *tmp_path) {
+  if (!run_capture(wid, tmp_path))
+    return NULL;
+  CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+      NULL, (const UInt8 *)tmp_path, strlen(tmp_path), false);
+  if (!url)
+    return NULL;
   CGImageSourceRef src = CGImageSourceCreateWithURL(url, NULL);
   CFRelease(url);
   if (!src)
-    return 0;
+    return NULL;
   CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
   CFRelease(src);
+  return img;
+}
+
+static size_t count_magenta_image(CGImageRef img, size_t *nonblack_out) {
+  *nonblack_out = 0;
   if (!img)
     return 0;
   size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+  if (!w || !h)
+    return 0;
   size_t stride = w * 4, magenta = 0, nonblack = 0;
   uint8_t *buf = (uint8_t *)calloc(1, stride * h);
   if (buf) {
@@ -158,55 +342,49 @@ static size_t count_magenta(const char *path, size_t *nonblack_out) {
     }
     free(buf);
   }
-  CGImageRelease(img);
   *nonblack_out = nonblack;
   return magenta;
 }
 
-static int xquartz_windows(int *ids, int capacity) {
-  CFArrayRef list =
-      CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
-  if (!list)
-    return 0;
-  int count = 0;
-  for (CFIndex i = 0; i < CFArrayGetCount(list) && count < capacity; i++) {
-    CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
-    CFStringRef owner = (CFStringRef)CFDictionaryGetValue(d, kCGWindowOwnerName);
-    char name[128] = "";
-    if (!owner || !CFStringGetCString(owner, name, sizeof(name), kCFStringEncodingUTF8))
-      continue;
-    if (strcmp(name, "XQuartz") != 0)
-      continue;
-    CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(d, kCGWindowNumber);
-    int wid = 0;
-    if (num && CFNumberGetValue(num, kCFNumberIntType, &wid))
-      ids[count++] = wid;
-  }
-  CFRelease(list);
-  return count;
-}
-
-static size_t capture_total_magenta(const char *path, int *captured, size_t *nonblack) {
-  int ids[16];
-  int count = xquartz_windows(ids, 16);
-  size_t total = 0;
-  *captured = 0;
-  *nonblack = 0;
+static void measure_capture(capture_measurement *m, const char *tmp_path, CGPoint target) {
+  memset(m, 0, sizeof(*m));
+  xq_window_info wins[16];
+  int count = xq_windows(wins, 16);
+  int trace = getenv("EOM_GLX_CAPTURE_TRACE") != NULL;
   for (int i = 0; i < count; i++) {
-    if (run_capture(ids[i], path)) {
-      size_t window_nonblack = 0;
-      *captured += 1;
-      total += count_magenta(path, &window_nonblack);
-      *nonblack += window_nonblack;
+    CGImageRef img = capture_window_image(wins[i].wid, tmp_path);
+    unlink(tmp_path);
+    if (!img)
+      continue;
+    size_t nonblack = 0;
+    size_t magenta = count_magenta_image(img, &nonblack);
+    CGImageRelease(img);
+    m->captured++;
+    m->magenta += magenta;
+    m->nonblack += nonblack;
+    if (trace)
+      fprintf(stderr,
+              "[GLX-NATIVE] capture win=%d bounds=%.0f,%.0f %.0fx%.0f display=%u "
+              "main=%d scale=%.2f magenta=%zu nonblack=%zu\n",
+              wins[i].wid, wins[i].bounds.origin.x, wins[i].bounds.origin.y,
+              wins[i].bounds.size.width, wins[i].bounds.size.height,
+              (unsigned)wins[i].display, wins[i].on_main, wins[i].scale, magenta,
+              nonblack);
+    if (!m->target_found && CGRectContainsPoint(wins[i].bounds, target)) {
+      m->target_found = 1;
+      m->target_bounds = wins[i].bounds;
+      m->target_display = wins[i].display;
+      m->target_on_main = wins[i].on_main;
+      m->target_scale = wins[i].scale;
     }
-    unlink(path);
   }
-  return total;
 }
 
-/* Draws magenta for a few frames and asserts it appears in a capture.
- * Returns 0 pass, 1 fail, 77 cannot assert. */
-static int check_swap_displayed(Display *dpy) {
+/* Draws magenta for a few frames and measures it in a WindowServer capture.
+ * Returns 0 pass, 1 fail, 77 cannot assert (no display/capture, or the window
+ * is not on the main display: the measurement is reported, not asserted
+ * there - docs/GPU_INTEROP.md 8.3). */
+static int check_swap_displayed(Display *dpy, int wx, int wy) {
   void (*clear_color)(GLclampf, GLclampf, GLclampf, GLclampf) =
       (void (*)(GLclampf, GLclampf, GLclampf, GLclampf))eom_glx_resolve("glClearColor");
   void (*clear)(GLbitfield) = (void (*)(GLbitfield))eom_glx_resolve("glClear");
@@ -219,48 +397,85 @@ static int check_swap_displayed(Display *dpy) {
   if (fd < 0)
     return 77;
   close(fd);
-  int captured = 0;
-  size_t nonblack = 0;
-  size_t before = capture_total_magenta(path, &captured, &nonblack);
-  if (!captured) {
+  xq_window_info wins[16];
+  if (!xq_windows(wins, 16)) {
     unlink(path);
     printf("[GLX-NATIVE] SKIP: no XQuartz window to capture\n");
     return 77;
   }
-  if (!nonblack) {
-    /* A capture permission failure yields an all-black image. The window
-     * frame (title bar) is never black, so this is not a presentation
-     * result and cannot be asserted. */
-    unlink(path);
-    printf("[GLX-NATIVE] SKIP: WindowServer capture is blank (no screen "
-           "recording permission?)\n");
-    return 77;
-  }
+  CGPoint target = x_to_screen_point(dpy, wx, wy);
+  CGDirectDisplayID point_display = 0;
+  double point_scale = 1.0;
+  int point_known =
+      display_for_rect(CGRectMake(target.x, target.y, 1, 1), &point_display, &point_scale);
+  int on_main = point_known && point_display == CGMainDisplayID();
+  capture_measurement before;
+  measure_capture(&before, path, target);
+  /* The window may still be unpainted here, so a blank before capture is not
+   * a permission result; only the after capture below is asserted. */
+  uint64_t swaps_before = eom_glx_swap_count();
   for (int i = 0; i < 30; i++) {
     clear_color(1.0f, 0.0f, 1.0f, 1.0f);
     clear(GL_COLOR_BUFFER_BIT);
     if (!eom_glx_swap()) {
       printf("[GLX-NATIVE] FAIL: swap failed during display check\n");
+      unlink(path);
       return 1;
     }
     XEvent ev;
     while (XPending(dpy))
       XNextEvent(dpy, &ev);
   }
-  size_t after = capture_total_magenta(path, &captured, &nonblack);
+  uint64_t swaps = eom_glx_swap_count() - swaps_before;
+  capture_measurement after;
+  int attempts = 0;
+  do {
+    attempts++;
+    struct timespec ts = {0, 100 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    measure_capture(&after, path, target);
+  } while ((after.magenta < CAPTURE_MIN_MAGENTA || after.magenta <= before.magenta) &&
+           attempts < CAPTURE_MAX_ATTEMPTS);
+  after.attempts = attempts;
   unlink(path);
-  if (!captured) {
+  if (!after.captured) {
     printf("[GLX-NATIVE] SKIP: WindowServer capture unavailable\n");
     return 77;
   }
-  size_t gained = after > before ? after - before : 0;
-  printf("[GLX-NATIVE] windowserver capture magenta=%zu->%zu gained=%zu (min %d)\n", before,
-         after, gained, CAPTURE_MIN_MAGENTA);
-  return gained >= CAPTURE_MIN_MAGENTA ? 0 : 1;
+  if (!after.nonblack) {
+    /* A capture permission failure yields an all-black image. The window
+     * frame (title bar) is never black, so this is not a presentation
+     * result and cannot be asserted. */
+    printf("[GLX-NATIVE] SKIP: WindowServer capture is blank (no screen "
+           "recording permission?)\n");
+    return 77;
+  }
+  size_t gained = after.magenta > before.magenta ? after.magenta - before.magenta : 0;
+  printf("[GLX-NATIVE] client swaps=%llu capture attempts=%d windows=%d "
+         "magenta=%zu->%zu gained=%zu nonblack=%zu min=%d\n",
+         (unsigned long long)swaps, after.attempts, after.captured, before.magenta,
+         after.magenta, gained, after.nonblack, CAPTURE_MIN_MAGENTA);
+  printf("[GLX-NATIVE] target=%.0f,%.0f point_display=%u main=%d scale=%.2f "
+         "window=%s window_display=%u window_main=%d window_scale=%.2f\n",
+         target.x, target.y, (unsigned)point_display, on_main, point_scale,
+         after.target_found ? "found" : "not-found", (unsigned)after.target_display,
+         after.target_on_main, after.target_scale);
+  if (!on_main || (after.target_found && !after.target_on_main)) {
+    printf("[GLX-NATIVE] secondary display: presentation measured, not asserted "
+           "(skip 77)\n");
+    return 77;
+  }
+  if (gained < CAPTURE_MIN_MAGENTA) {
+    printf("[GLX-NATIVE] FAIL: swapped frame not displayed within %d capture "
+           "attempts\n", CAPTURE_MAX_ATTEMPTS);
+    return 1;
+  }
+  return 0;
 }
 
 int main(void) {
   setbuf(stdout, NULL);
+  capture_helper_start();
   int capture_skip = 0;
   eom_gpu_caps_init();
   Display *dpy = XOpenDisplay(NULL);
@@ -280,6 +495,7 @@ int main(void) {
    * pixels. The window creation has to reach the server first: the GLX
    * connection cannot see a request still buffered by the app connection. */
   Window foreign;
+  int wx = 0, wy = 0;
   {
     typedef XVisualInfo *(*choose_vis_t)(Display *, int, int *);
     choose_vis_t cv = (choose_vis_t)eom_glx_resolve("glXChooseVisual");
@@ -297,12 +513,23 @@ int main(void) {
     swa.border_pixel = 0;
     swa.background_pixel = 0;
     swa.event_mask = ExposureMask | StructureNotifyMask;
-    int wx = 0, wy = 0;
-    main_display_origin(&wx, &wy);
-    printf("[GLX-NATIVE] window position=%d,%d (main display)\n", wx, wy);
+    int wx0 = 0, wy0 = 0;
+    main_display_origin(&wx0, &wy0);
+    wx = wx0;
+    wy = wy0;
+    printf("[GLX-NATIVE] requested window position=%d,%d\n", wx, wy);
     foreign = XCreateWindow(dpy, DefaultRootWindow(dpy), wx, wy, W, H, 0, vi->depth,
                             InputOutput, vi->visual,
                             CWBackPixel | CWBorderPixel | CWEventMask | CWColormap, &swa);
+    XStoreName(dpy, foreign, "ElfOnMac GLX capture test");
+    /* quartz-wm ignores the XCreateWindow position unless the window asks for
+     * it (measured: without the hint the macOS window is always placed at the
+     * main display's top-left, so EOM_GLX_TEST_X/Y had no effect). */
+    XSizeHints hints = {0};
+    hints.flags = USPosition | PPosition;
+    hints.x = wx;
+    hints.y = wy;
+    XSetWMNormalHints(dpy, foreign, &hints);
   }
   XMapWindow(dpy, foreign);
   XSync(dpy, False);
@@ -380,7 +607,7 @@ int main(void) {
       return 1;
     }
     /* The swap reaches the window only if the WindowServer shows it. */
-    int display_check = check_swap_displayed(dpy);
+    int display_check = check_swap_displayed(dpy, wx, wy);
     if (display_check == 1) {
       printf("FAIL: swapped frame did not reach the window\n");
       return 1;
@@ -532,7 +759,7 @@ int main(void) {
     eom_glx_release_current();
     eom_glx_destroy_window(win);
     eom_glx_shutdown();
-    return 0;
+    return capture_skip ? 77 : 0;
   }
   clear_color(0.0f, 0.0f, 1.0f, 1.0f);
   clear(GL_COLOR_BUFFER_BIT);

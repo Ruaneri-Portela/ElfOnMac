@@ -14,6 +14,11 @@ static int reserved(const char *s){
 int eom_exec_env(const char *const *guest,const char *const *host,
                  char **out,size_t cap){
   if(!out||!cap)return fail(EINVAL);
+  /* Uma reentrada ja esta no ambiente do convidado: o host so contribui com
+   * os controles internos reservados, nunca com o ambiente do macOS. */
+  int guest_mode=0;
+  for(size_t i=0;host&&host[i];i++)
+    if(!strncmp(host[i],"EOM_GUEST_ENV=",14)){guest_mode=1;break;}
   size_t n=0;
   for(size_t i=0;guest&&guest[i];i++){
     if(i>=EOM_EXEC_MAX_ENV)return fail(E2BIG);
@@ -23,6 +28,7 @@ int eom_exec_env(const char *const *guest,const char *const *host,
   }
   for(size_t i=0;host&&host[i];i++){
     if(i>=EOM_EXEC_MAX_ENV)return fail(E2BIG);
+    if(guest_mode&&!reserved(host[i]))continue;
     if(!reserved(host[i])||!strncmp(host[i],"EOM_CRED_STATE=",15))continue;
     if(n>=cap-1)return fail(E2BIG);
     out[n++]=(char *)host[i];

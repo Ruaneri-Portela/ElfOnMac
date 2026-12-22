@@ -31,8 +31,13 @@
 void elf_threading_init(void);
 /* Marca a espera de futex da thread como interrompida por sinal (EINTR). */
 void eom_futex_interrupt(void);
+int eom_futex_cancel_tid(int tid);
 /* Guest PC and SP of the futex call site, for the watchdog diagnostics. */
 void elf_futex_set_caller(uintptr_t pc, uintptr_t sp, int tid);
+/* Linux tid of the calling thread, recorded for the cancellation handoff. */
+void elf_futex_set_tid(int tid);
+/* Guest frame pointer of the futex call site (ARM64), for backtraces. */
+void elf_futex_set_frame(uintptr_t fp);
 /* Linux futex ABI: WAIT timeout is relative, WAIT_BITSET absolute.
  * For REQUEUE, timeout carries the integer requeue count and val2 the
  * destination address. Wake/requeue return affected waiter counts. */

@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 /* A browser compositor can keep hundreds of descriptor sets and images live. */
-#define EOM_VK_HANDLE_CAPACITY 4096
+#define EOM_VK_HANDLE_CAPACITY 131072
 #define EOM_VK_MAX_DEVICES 128
 #define EOM_VK_MAX_NAME 4096
 #define EOM_VK_MAX_SURFACE_ITEMS 128
@@ -37,14 +37,19 @@
 #define EOM_VK_METAL_SURFACE_S_TYPE UINT32_C(1000217000)
 #define EOM_VK_VARIABLE_POINTERS_FEATURES_S_TYPE UINT32_C(1000120000)
 #define EOM_VK_IMAGE_FORMAT_LIST_S_TYPE UINT32_C(1000147000)
-#define EOM_VK_PRESENT_TIMES_INFO_GOOGLE_S_TYPE UINT32_C(1000201004)
-#define EOM_VK_PRESENT_ID_KHR_S_TYPE UINT32_C(1000248000)
-#define EOM_VK_SWAPCHAIN_PRESENT_MODE_INFO_EXT_S_TYPE UINT32_C(1000276003)
-#define EOM_VK_SWAPCHAIN_PRESENT_FENCE_INFO_EXT_S_TYPE UINT32_C(1000276004)
-#define EOM_VK_PRESENT_MODE_SHARED_DEMAND_REFRESH UINT32_C(1000111001)
-#define EOM_VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH UINT32_C(1000111002)
+#define EOM_VK_PRESENT_TIMES_INFO_GOOGLE_S_TYPE UINT32_C(1000092000)
+#define EOM_VK_PRESENT_ID_KHR_S_TYPE UINT32_C(1000294000)
+#define EOM_VK_SWAPCHAIN_PRESENT_MODE_INFO_EXT_S_TYPE UINT32_C(1000275003)
+#define EOM_VK_SWAPCHAIN_PRESENT_FENCE_INFO_EXT_S_TYPE UINT32_C(1000275001)
+#define EOM_VK_PRESENT_MODE_SHARED_DEMAND_REFRESH UINT32_C(1000111000)
+#define EOM_VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH UINT32_C(1000111001)
+#define EOM_VK_PRESENT_WAIT_FEATURES_S_TYPE UINT32_C(1000248000)
+#define EOM_VK_PRESENT_ID_FEATURES_S_TYPE UINT32_C(1000294001)
+#define EOM_VK_PRESENT_ID_2_FEATURES_S_TYPE UINT32_C(1000479002)
+#define EOM_VK_PRESENT_WAIT_2_FEATURES_S_TYPE UINT32_C(1000480001)
 #define EOM_VK_MAX_PRESENT_SWAPCHAINS 4
 #define EOM_VK_MAX_PRESENT_WAITS 8
+#define EOM_VK_MAX_QUEUE_INFOS 8
 #define EOM_VK_DEVICE_QUEUE_S_TYPE UINT32_C(2)
 #define EOM_VK_DEVICE_CREATE_S_TYPE UINT32_C(3)
 #define EOM_VK_SWAPCHAIN_CREATE_S_TYPE UINT32_C(1000001000)
@@ -53,6 +58,7 @@
 #define EOM_VK_TEST_CLEAR_B 0.67f
 #define EOM_VK_ERROR_FORMAT_NOT_SUPPORTED (-11)
 #define EOM_VK_ERROR_OUT_OF_POOL_MEMORY (-1000069000)
+#define EOM_VK_ERROR_TOO_MANY_OBJECTS (-10)
 #define EOM_VK_ERROR_OUT_OF_DATE_KHR (-1000001004)
 #define EOM_VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003)
 #define EOM_VK_FORMAT_R8_UNORM UINT32_C(9)
@@ -68,6 +74,7 @@
 #define EOM_VK_NV12_PLANE_ALIGN UINT64_C(65536)
 #define EOM_VK_IMPORT_MEMORY_FD_INFO_S_TYPE UINT32_C(1000074000)
 #define EOM_VK_MEMORY_FD_PROPERTIES_S_TYPE UINT32_C(1000074001)
+#define EOM_VK_MEMORY_GET_FD_INFO_S_TYPE UINT32_C(1000074002)
 #define EOM_VK_EXTERNAL_MEMORY_IMAGE_CREATE_S_TYPE UINT32_C(1000072001)
 #define EOM_VK_MEMORY_DEDICATED_ALLOCATE_S_TYPE UINT32_C(1000127001)
 #define EOM_VK_IMPORT_METAL_IOSURFACE_S_TYPE UINT32_C(1000311009)
@@ -416,6 +423,7 @@ typedef struct {
   uintptr_t parent;
   uintptr_t auxiliary;
   uint64_t x11_window;
+  uint64_t metadata;
   uint32_t width;
   uint32_t height;
   uint32_t format;
@@ -738,8 +746,24 @@ static uintptr_t handle_insert(uintptr_t native, unsigned type, uintptr_t parent
       return handles[i].token;
     else if (!handles[i].token && slot == EOM_VK_HANDLE_CAPACITY)
       slot = i;
-  if (slot == EOM_VK_HANDLE_CAPACITY)
+  if (slot == EOM_VK_HANDLE_CAPACITY) {
+    if (getenv("EOM_VULKAN_TRACE")) {
+      unsigned counts[24] = {0};
+      unsigned total = 0;
+      for (size_t i = 0; i < EOM_VK_HANDLE_CAPACITY; ++i)
+        if (handles[i].token) {
+          total++;
+          if (handles[i].type < 24)
+            counts[handles[i].type]++;
+        }
+      fprintf(stderr, "[VULKAN] handle table full total=%u", total);
+      for (unsigned t = 0; t < 24; ++t)
+        if (counts[t])
+          fprintf(stderr, " t%u=%u", t, counts[t]);
+      fprintf(stderr, "\n");
+    }
     return 0;
+  }
   uintptr_t token = (uintptr_t)(EOM_VK_TOKEN_TAG | (next_token++ << 8) | type);
   handles[slot] = (eom_vk_handle){.token = token, .native = native, .parent = parent, .type = type};
   return token;
@@ -811,6 +835,21 @@ static uintptr_t handle_auxiliary(uintptr_t token, unsigned type) {
   return 0;
 }
 
+static void handle_set_metadata(uintptr_t token, unsigned type, uint64_t metadata) {
+  for (size_t i = 0; i < EOM_VK_HANDLE_CAPACITY; ++i)
+    if (handles[i].token == token && handles[i].type == type) {
+      handles[i].metadata = metadata;
+      return;
+    }
+}
+
+static uint64_t handle_metadata(uintptr_t token, unsigned type) {
+  for (size_t i = 0; i < EOM_VK_HANDLE_CAPACITY; ++i)
+    if (handles[i].token == token && handles[i].type == type)
+      return handles[i].metadata;
+  return 0;
+}
+
 /* ---- DRM PRIME import bookkeeping ------------------------------------
  * The guest only ever holds opaque VkDeviceMemory/VkImage tokens. This table
  * keeps the retained CVPixelBuffer (native frames) alive until the guest
@@ -838,6 +877,10 @@ typedef struct {
    * pair guards against closing a recycled descriptor number. */
   int import_fd;
   uint64_t import_dev, import_ino;
+  /* Token minted when this memory is exported back to the guest. It is a
+   * fresh registry entry (not the imported one) so its validity is tied to
+   * this VkDeviceMemory: import_release unregisters it. */
+  uint64_t export_token;
 } eom_vk_import_record;
 static eom_vk_import_record import_records[EOM_VK_MAX_IMPORTS];
 
@@ -943,6 +986,8 @@ static void import_release(uint64_t memory_token) {
       close(record->import_fd);
     }
   }
+  if (record->export_token)
+    eom_video_token_unregister(record->export_token);
   *record = (eom_vk_import_record){0};
   record->import_fd = -1;
 }
@@ -1090,6 +1135,25 @@ static void nv12_plane_extent(uint32_t width, uint32_t height, unsigned plane,
   *plane_height = plane ? (height + 1) / 2 : height;
 }
 
+/* Halve the offsets and extent of a serialized VkImageCopy for the UV plane.
+ * VkImageCopy is 68 bytes: srcOffset x/y at 16/20, dstOffset x/y at 44/48,
+ * extent width/height at 56/60. */
+static void nv12_halve_region(uint8_t *region) {
+  int32_t v;
+  for (size_t off = 16; off <= 48; off += 4) {
+    memcpy(&v, region + off, 4);
+    v /= 2;
+    memcpy(region + off, &v, 4);
+  }
+  uint32_t u;
+  memcpy(&u, region + 56, 4);
+  u = (u + 1) / 2;
+  memcpy(region + 56, &u, 4);
+  memcpy(&u, region + 60, 4);
+  u = (u + 1) / 2;
+  memcpy(region + 60, &u, 4);
+}
+
 /* Selects the host plane for a guest aspect mask / image format. Returns the
  * plane index, -1 for a COLOR operation that applies to both planes, and -2
  * when the combination cannot be represented by the two single-plane host
@@ -1112,11 +1176,18 @@ static int nv12_plane_for(uint32_t aspect, uint32_t format) {
 
 static int copy_image_format_list(const void *source, eom_vk_image_format_list *list,
                                   uint32_t formats[32]) {
+  /* pNext chain entries are shorter than the format list in general: read the
+   * sType first and only copy the full struct when it is the list we model. */
+  uint32_t s_type;
+  if (!eom_opencl_guest_range((uintptr_t)source, sizeof(s_type), 0))
+    return 0;
+  memcpy(&s_type, source, sizeof(s_type));
+  if (s_type != EOM_VK_IMAGE_FORMAT_LIST_S_TYPE)
+    return 0;
   if (!eom_opencl_guest_range((uintptr_t)source, sizeof(*list), 0))
     return 0;
   memcpy(list, source, sizeof(*list));
-  if (list->s_type != EOM_VK_IMAGE_FORMAT_LIST_S_TYPE || list->p_next ||
-      list->view_format_count > 32 ||
+  if (list->p_next || list->view_format_count > 32 ||
       !eom_opencl_guest_range((uintptr_t)list->view_formats,
                               list->view_format_count * sizeof(*formats), 0))
     return 0;
@@ -1124,6 +1195,16 @@ static int copy_image_format_list(const void *source, eom_vk_image_format_list *
     memcpy(formats, list->view_formats, list->view_format_count * sizeof(*formats));
   list->view_formats = list->view_format_count ? formats : NULL;
   return 1;
+}
+
+/* Extensions the bridge must never advertise: the guest shim exposes neither
+ * vkGetSwapchainStatusKHR nor vkWaitForPresentKHR, the presentation engine
+ * cannot keep an image shared, and present timing is not tracked. They stay
+ * filtered even when EOM_VULKAN_EXTRA_EXTENSIONS names them. */
+static int extension_unimplemented(const char *name) {
+  return !strcmp(name, "VK_KHR_shared_presentable_image") ||
+         !strcmp(name, "VK_KHR_present_wait") || !strcmp(name, "VK_KHR_present_id") ||
+         !strcmp(name, "VK_KHR_present_wait2") || !strcmp(name, "VK_KHR_present_id2");
 }
 
 /* Header shared by the VkPresentInfoKHR pNext hints the bridge recognizes.
@@ -2108,6 +2189,157 @@ static VkResult present_consume_waits(uintptr_t device, uintptr_t queue,
   return result;
 }
 
+/* ---- dynamic rendering emulation ------------------------------------
+ * Zink records vkCmdBeginRendering/vkCmdEndRendering. The bridge recreates
+ * the equivalent render pass/framebuffer from the attachment info and
+ * forwards a classic begin/end render pass to the host driver. */
+typedef struct {
+  uint32_t s_type;
+  uint32_t pad;
+  const void *p_next;
+  uint32_t flags;
+  int32_t area_x;
+  int32_t area_y;
+  uint32_t area_width;
+  uint32_t area_height;
+  uint32_t layer_count;
+  uint32_t view_mask;
+  uint32_t color_count;
+  const void *color_attachments;
+  const void *depth_attachment;
+  const void *stencil_attachment;
+} eom_vk_rendering_info;
+_Static_assert(sizeof(eom_vk_rendering_info) == 72, "VkRenderingInfo ABI");
+
+typedef struct {
+  uint32_t s_type;
+  uint32_t pad;
+  const void *p_next;
+  uint64_t image_view;
+  uint32_t image_layout;
+  uint32_t resolve_mode;
+  uint64_t resolve_image_view;
+  uint32_t resolve_image_layout;
+  uint32_t load_op;
+  uint32_t store_op;
+  uint32_t clear_value[4];
+} eom_vk_rendering_attachment;
+_Static_assert(sizeof(eom_vk_rendering_attachment) == 72, "VkRenderingAttachmentInfo ABI");
+
+typedef struct {
+  uint32_t attachment;
+  uint32_t layout;
+} eom_vk_dyn_attachment_reference;
+
+typedef struct {
+  uint32_t flags;
+  uint32_t format;
+  uint32_t samples;
+  uint32_t load_op;
+  uint32_t store_op;
+  uint32_t stencil_load_op;
+  uint32_t stencil_store_op;
+  uint32_t initial_layout;
+  uint32_t final_layout;
+} eom_vk_dyn_attachment;
+
+typedef struct {
+  uint32_t flags;
+  uint32_t pipeline_bind_point;
+  uint32_t input_count;
+  uint32_t pad0;
+  const eom_vk_dyn_attachment_reference *inputs;
+  uint32_t color_count;
+  uint32_t pad1;
+  const eom_vk_dyn_attachment_reference *colors;
+  const eom_vk_dyn_attachment_reference *resolves;
+  const eom_vk_dyn_attachment_reference *depth_stencil;
+  uint32_t preserve_count;
+  uint32_t pad2;
+  const uint32_t *preserves;
+} eom_vk_dyn_subpass;
+
+typedef struct {
+  uint32_t s_type;
+  uint32_t pad;
+  const void *p_next;
+  uint32_t flags;
+  uint32_t attachment_count;
+  const eom_vk_dyn_attachment *attachments;
+  uint32_t subpass_count;
+  uint32_t pad2;
+  const eom_vk_dyn_subpass *subpasses;
+  uint32_t dependency_count;
+  uint32_t pad3;
+  const void *dependencies;
+} eom_vk_dyn_render_pass_create_info;
+_Static_assert(sizeof(eom_vk_dyn_render_pass_create_info) == 64,
+               "VkRenderPassCreateInfo ABI");
+
+typedef struct {
+  uint32_t s_type;
+  uint32_t pad;
+  const void *p_next;
+  uint32_t flags;
+  uint32_t pad2;
+  uint64_t render_pass;
+  uint32_t attachment_count;
+  uint32_t pad3;
+  const uint64_t *attachments;
+  uint32_t width;
+  uint32_t height;
+  uint32_t layers;
+} eom_vk_dyn_framebuffer_create_info;
+_Static_assert(sizeof(eom_vk_dyn_framebuffer_create_info) == 64,
+               "VkFramebufferCreateInfo ABI");
+
+typedef struct {
+  uint32_t s_type;
+  uint32_t pad;
+  const void *p_next;
+  uint64_t render_pass;
+  uint64_t framebuffer;
+  int32_t area_x;
+  int32_t area_y;
+  uint32_t area_width;
+  uint32_t area_height;
+  uint32_t clear_count;
+  uint32_t pad2;
+  const void *clear_values;
+} eom_vk_dyn_render_pass_begin_info;
+_Static_assert(sizeof(eom_vk_dyn_render_pass_begin_info) == 64, "VkRenderPassBeginInfo ABI");
+
+typedef struct {
+  uint64_t device;
+  uint64_t pass_key;
+  uint64_t fb_key;
+  uint64_t render_pass;
+  uint64_t framebuffer;
+} eom_vk_dynamic_pass;
+#define EOM_VK_DYNAMIC_PASS_CAPACITY 128
+static eom_vk_dynamic_pass dynamic_passes[EOM_VK_DYNAMIC_PASS_CAPACITY];
+static unsigned dynamic_pass_count;
+
+static uint64_t dyn_hash(uint64_t h, uint64_t value) {
+  for (unsigned i = 0; i < 8; ++i) {
+    h ^= (value >> (i * 8)) & 0xffu;
+    h *= UINT64_C(1099511628211);
+  }
+  return h;
+}
+
+static uint32_t dyn_load_op(uint32_t op) { return op <= 2 ? op : 2; }
+static uint32_t dyn_store_op(uint32_t op) { return op <= 1 ? op : 1; }
+
+static eom_vk_dynamic_pass *dyn_pass_find(uint64_t device, uint64_t pass_key,
+                                          uint64_t fb_key) {
+  for (unsigned i = 0; i < dynamic_pass_count; ++i)
+    if (dynamic_passes[i].device == device && dynamic_passes[i].pass_key == pass_key &&
+        dynamic_passes[i].fb_key == fb_key)
+      return &dynamic_passes[i];
+  return NULL;
+}
+
 int64_t eom_vulkan_dispatch(uint64_t request_address) {
   if (!eom_opencl_guest_range((uintptr_t)request_address, sizeof(eom_vulkan_request), 0))
     return VK_ERROR_INITIALIZATION_FAILED;
@@ -2408,8 +2640,14 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     const char *extra = getenv("EOM_VULKAN_EXTRA_EXTENSIONS");
     for (uint32_t i = 0; i < count && total < 32; ++i) {
       const char *name = native[i].name;
-      if (!strcmp(name, "VK_KHR_swapchain") || !strcmp(name, "VK_KHR_image_format_list")) {
+      if (!strcmp(name, "VK_KHR_swapchain") || !strcmp(name, "VK_KHR_image_format_list") ||
+          !strcmp(name, "VK_EXT_vertex_attribute_divisor")) {
         supported[total++] = native[i];
+        continue;
+      }
+      if (extension_unimplemented(name)) {
+        if (getenv("EOM_VULKAN_TRACE"))
+          fprintf(stderr, "[VULKAN] not advertising unimplemented %s\n", name);
         continue;
       }
       for (const char *p = extra; p && *p;) {
@@ -2942,14 +3180,18 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       }
     }
     if (guest_info.sType != EOM_VK_DEVICE_CREATE_S_TYPE || guest_info.flags ||
-        guest_info.queueCreateInfoCount != 1 || !guest_info.pQueueCreateInfos ||
+        !guest_info.queueCreateInfoCount ||
+        guest_info.queueCreateInfoCount > EOM_VK_MAX_QUEUE_INFOS ||
+        !guest_info.pQueueCreateInfos ||
         guest_info.enabledLayerCount || guest_info.enabledExtensionCount > 16 ||
         (guest_info.enabledExtensionCount &&
          (!guest_info.ppEnabledExtensionNames ||
           !eom_opencl_guest_range((uintptr_t)guest_info.ppEnabledExtensionNames,
                                   guest_info.enabledExtensionCount * sizeof(char *), 0))) ||
         !eom_opencl_guest_range((uintptr_t)guest_info.pQueueCreateInfos,
-                                sizeof(VkDeviceQueueCreateInfo), 0)) {
+                                (uint64_t)guest_info.queueCreateInfoCount *
+                                    sizeof(VkDeviceQueueCreateInfo),
+                                0)) {
       result = VK_ERROR_INITIALIZATION_FAILED;
       break;
     }
@@ -2969,15 +3211,21 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       memcpy(features, guest_info.pEnabledFeatures, sizeof(features));
       guest_info.pEnabledFeatures = features;
     }
-    VkDeviceQueueCreateInfo queue_info;
-    memcpy(&queue_info, guest_info.pQueueCreateInfos, sizeof(queue_info));
-    if (queue_info.sType != EOM_VK_DEVICE_QUEUE_S_TYPE || queue_info.pNext || queue_info.flags ||
-        !queue_info.queueCount || queue_info.queueCount > 16 || !queue_info.pQueuePriorities ||
-        !eom_opencl_guest_range((uintptr_t)queue_info.pQueuePriorities,
-                                queue_info.queueCount * sizeof(float), 0)) {
-      result = VK_ERROR_INITIALIZATION_FAILED;
-      break;
+    VkDeviceQueueCreateInfo queue_infos[EOM_VK_MAX_QUEUE_INFOS];
+    memcpy(queue_infos, guest_info.pQueueCreateInfos,
+           (size_t)guest_info.queueCreateInfoCount * sizeof(queue_infos[0]));
+    for (uint32_t q = 0; q < guest_info.queueCreateInfoCount; ++q) {
+      VkDeviceQueueCreateInfo *qi = &queue_infos[q];
+      if (qi->sType != EOM_VK_DEVICE_QUEUE_S_TYPE || qi->pNext || qi->flags ||
+          !qi->queueCount || qi->queueCount > 16 || !qi->pQueuePriorities ||
+          !eom_opencl_guest_range((uintptr_t)qi->pQueuePriorities,
+                                  qi->queueCount * sizeof(float), 0)) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
     }
+    if (result == VK_ERROR_INITIALIZATION_FAILED)
+      break;
     const char *extension_names[16];
     const char *const *guest_extensions = guest_info.ppEnabledExtensionNames;
     for (uint32_t i = 0; i < guest_info.enabledExtensionCount; ++i) {
@@ -3001,6 +3249,21 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
      * extensions the host ICD does not implement are dropped here: the guest
      * shim implements their entry points itself (external memory import). */
     uint32_t extension_count = guest_info.enabledExtensionCount;
+    /* Shared-presentable-image and present-wait extensions are dropped even
+     * when the guest asks for them: the bridge has no entry points for them
+     * and cannot back their semantics. */
+    {
+      uint32_t kept = 0;
+      for (uint32_t i = 0; i < extension_count; ++i) {
+        if (extension_unimplemented(extension_names[i])) {
+          if (getenv("EOM_VULKAN_TRACE"))
+            fprintf(stderr, "[VULKAN] dropping unimplemented %s\n", extension_names[i]);
+          continue;
+        }
+        extension_names[kept++] = extension_names[i];
+      }
+      extension_count = kept;
+    }
     if (extension_count < 16) {
       typedef VkResult (*enumerate_ext_fn)(uintptr_t, const char *, uint32_t *,
                                            eom_vk_extension_properties *);
@@ -3064,7 +3327,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
         extension_count = kept;
       }
     }
-    guest_info.pQueueCreateInfos = &queue_info;
+    guest_info.pQueueCreateInfos = queue_infos;
     guest_info.ppEnabledLayerNames = NULL;
     guest_info.ppEnabledExtensionNames =
         extension_count ? extension_names : NULL;
@@ -3103,6 +3366,29 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     vk_get_device_proc_addr_fn get_device_proc =
         (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance,
                                                                 "vkGetDeviceProcAddr");
+    {
+      typedef void (*destroy_obj_fn)(void *, void *, const void *);
+      destroy_obj_fn destroy_fb =
+          get_device_proc
+              ? (destroy_obj_fn)get_device_proc((VkDevice)native_device, "vkDestroyFramebuffer")
+              : NULL;
+      destroy_obj_fn destroy_pass =
+          get_device_proc
+              ? (destroy_obj_fn)get_device_proc((VkDevice)native_device, "vkDestroyRenderPass")
+              : NULL;
+      unsigned keep = 0;
+      for (unsigned i = 0; i < dynamic_pass_count; ++i) {
+        if (dynamic_passes[i].device == native_device) {
+          if (destroy_fb)
+            destroy_fb((void *)native_device, (void *)dynamic_passes[i].framebuffer, NULL);
+          if (destroy_pass)
+            destroy_pass((void *)native_device, (void *)dynamic_passes[i].render_pass, NULL);
+        } else {
+          dynamic_passes[keep++] = dynamic_passes[i];
+        }
+      }
+      dynamic_pass_count = keep;
+    }
     stage_bind_teardown((uintptr_t)native_device, get_device_proc);
     stage_rings_destroy((uintptr_t)native_device, 0);
     destroy_device((VkDevice)native_device, NULL);
@@ -3720,18 +4006,6 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       result = VK_ERROR_INITIALIZATION_FAILED;
       break;
     }
-    {
-      eom_vk_image_state *dst_state = image_state_find(a[2]);
-      if (dst_state && dst_state->virtual_nv12) {
-        if (getenv("EOM_VULKAN_TRACE"))
-          fprintf(stderr,
-                  "[VULKAN] NV12 virtual buffer-to-image copy is not implemented "
-                  "(regions=%u)\n",
-                  (uint32_t)a[4]);
-        result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
-        break;
-      }
-    }
     vk_get_device_proc_addr_fn get_device_proc =
         (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
     typedef void (*copy_fn)(void *, void *, void *, uint32_t, uint32_t, const void *);
@@ -3740,6 +4014,77 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
                                                    "vkCmdCopyBufferToImage") : NULL;
     if (!copy) {
       result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    eom_vk_image_state *dst_state = image_state_find(a[2]);
+    if (dst_state && dst_state->virtual_nv12) {
+      uint32_t region_count = (uint32_t)a[4];
+      const uint64_t *regions = (const uint64_t *)(uintptr_t)a[5];
+      if (region_count > 16 ||
+          (region_count &&
+           (!regions || !eom_opencl_guest_range((uintptr_t)regions,
+                                                (uint64_t)region_count * 56, 0)))) {
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
+      int bad = 0;
+      for (uint32_t k = 0; k < region_count && !bad; k++) {
+        const uint64_t *r = regions + (size_t)k * 7;
+        uint32_t aspect = (uint32_t)r[2];
+        int planes[2];
+        unsigned plane_count = 0;
+        if (aspect & EOM_VK_IMAGE_ASPECT_COLOR) {
+          planes[plane_count++] = 0;
+          planes[plane_count++] = 1;
+        } else if (aspect & EOM_VK_IMAGE_ASPECT_PLANE_0) {
+          planes[plane_count++] = 0;
+        } else if (aspect & EOM_VK_IMAGE_ASPECT_PLANE_1) {
+          planes[plane_count++] = 1;
+        }
+        if (!plane_count) {
+          bad = 1;
+          break;
+        }
+        for (unsigned p = 0; p < plane_count; p++) {
+          uint64_t region[7];
+          memcpy(region, r, sizeof(region));
+          uint32_t plane_aspect = EOM_VK_IMAGE_ASPECT_COLOR;
+          memcpy((char *)region + 16, &plane_aspect, 4);
+          if (plane_count == 2 && planes[p] == 1) {
+            /* COLOR copy of a multi-planar image: the UV plane follows the
+             * Y plane in the buffer (as in the image->buffer path), and its
+             * image offset/extent are in UV texels. */
+            uint32_t w = (uint32_t)(r[5] >> 32);
+            uint32_t h = (uint32_t)r[6];
+            uint32_t x = (uint32_t)r[4];
+            uint32_t y = (uint32_t)(r[4] >> 32);
+            uint32_t row_length = (uint32_t)r[1];
+            uint32_t image_height = (uint32_t)(r[1] >> 32);
+            uint64_t y_bytes = (uint64_t)(row_length ? row_length : w) *
+                               (image_height ? image_height : h);
+            uint64_t offset = r[0] + y_bytes;
+            memcpy((char *)region, &offset, 8);
+            uint32_t px = x / 2, py = y / 2;
+            uint64_t word = px | ((uint64_t)py << 32);
+            memcpy((char *)region + 32, &word, 8);
+            uint32_t pw = (w + 1) / 2;
+            word = (r[5] & 0xffffffffull) | ((uint64_t)pw << 32);
+            memcpy((char *)region + 40, &word, 8);
+            uint32_t ph = (h + 1) / 2;
+            word = ph | (r[6] & 0xffffffff00000000ull);
+            memcpy((char *)region + 48, &word, 8);
+          }
+          copy((void *)native_cb, (void *)native_buffer,
+               (void *)dst_state->plane_native[planes[p]], (uint32_t)a[3], 1, region);
+        }
+      }
+      if (bad) {
+        if (getenv("EOM_VULKAN_TRACE"))
+          fprintf(stderr, "[VULKAN] NV12 virtual buffer-to-image copy unsupported aspect\n");
+        result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+        break;
+      }
+      result = VK_SUCCESS;
       break;
     }
     copy((void *)native_cb, (void *)native_buffer, (void *)native_image, (uint32_t)a[3],
@@ -3802,8 +4147,10 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
           if (type == 0 || type == 1)
             dst[0] = (uint64_t)handle_lookup(src[0], EOM_VK_HANDLE_SAMPLER);
           dst[1] = (uint64_t)handle_lookup(src[1], EOM_VK_HANDLE_IMAGE_VIEW);
-          if ((type == 0 && !dst[0]) || (type >= 1 && type <= 3 && !dst[1]) ||
-              (type == 10 && !dst[1]))
+          /* A null sampler/view is legal with the nullDescriptor feature
+           * (VK_EXT_robustness2), which Zink uses for unused bindings. */
+          if ((type == 0 && !dst[0] && src[0]) ||
+              ((type >= 1 && type <= 3) || type == 10) && !dst[1] && src[1])
             bad = 1;
           if (getenv("ELFONMAC_DEBUG"))
             fprintf(stderr,
@@ -3823,7 +4170,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
           uint64_t *dst = buf_pool[buf_used++];
           memcpy(dst, src, 24);
           dst[0] = (uint64_t)handle_lookup(src[0], EOM_VK_HANDLE_BUFFER);
-          if (!dst[0])
+          if (!dst[0] && src[0])
             bad = 1;
           if (getenv("ELFONMAC_DEBUG"))
             fprintf(stderr,
@@ -3844,7 +4191,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
         for (uint32_t j = 0; j < count; j++) {
           texel_pool[texel_used] =
               (uint64_t)handle_lookup(views[j], EOM_VK_HANDLE_BUFFER_VIEW);
-          if (!texel_pool[texel_used])
+          if (!texel_pool[texel_used] && views[j])
             bad = 1;
           texel_used++;
         }
@@ -3963,6 +4310,80 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     result = VK_SUCCESS;
     break;
   }
+  case EOM_VK_GET_MEMORY_FD: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    const uint64_t *info = (const uint64_t *)(uintptr_t)a[1];
+    int *out = (int *)(uintptr_t)a[2];
+    if (!native_device || !instance || !info || !out ||
+        !eom_opencl_guest_range((uintptr_t)info, 32, 0) ||
+        !eom_opencl_guest_range((uintptr_t)out, sizeof(int), 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    uint32_t handle_type = (uint32_t)info[3];
+    if ((uint32_t)info[0] != EOM_VK_MEMORY_GET_FD_INFO_S_TYPE ||
+        (handle_type != 1 /* OPAQUE_FD */ && handle_type != EOM_VK_HANDLE_TYPE_DMA_BUF)) {
+      result = EOM_VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      break;
+    }
+    uint64_t memory_token = info[2];
+    if (!handle_lookup_child(memory_token, EOM_VK_HANDLE_DEVICE_MEMORY, (uintptr_t)a[0])) {
+      result = EOM_VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      break;
+    }
+    eom_vk_import_record *record = import_find(memory_token);
+    /* Only memories backed by an imported native frame can be re-exported:
+     * the fd contract is a resolvable opaque token, and CPU-payload imports
+     * have none. */
+    if (!record || !record->frame || !record->width || !record->height) {
+      result = EOM_VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      break;
+    }
+    if (!record->export_token)
+      record->export_token = eom_video_token_register((void *)(uintptr_t)record->frame,
+                                                     record->width, record->height);
+    if (!record->export_token) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      break;
+    }
+    struct eom_drm_descriptor descriptor = {
+        .magic = EOM_DRM_MAGIC,
+        .abi = EOM_DRM_ABI,
+        .kind = EOM_DRM_KIND_SURFACE,
+        .pid = (uint32_t)getpid(),
+        .fourcc = record->fourcc,
+        .width = record->width,
+        .height = record->height,
+        .num_objects = 1,
+        .num_planes = record->plane_pitch[1] ? 2u : 1u,
+        .objects = {record->export_token},
+    };
+    uint32_t pitch0 =
+        record->plane_pitch[0] ? (uint32_t)record->plane_pitch[0] : record->width;
+    descriptor.planes[0].object = 0;
+    descriptor.planes[0].offset = 0;
+    descriptor.planes[0].pitch = pitch0;
+    descriptor.planes[0].size = (uint64_t)pitch0 * record->height;
+    if (descriptor.num_planes > 1) {
+      uint64_t offset =
+          record->plane_offset[1] ? record->plane_offset[1] : descriptor.planes[0].size;
+      descriptor.planes[1].object = 0;
+      descriptor.planes[1].offset = (uint32_t)offset;
+      descriptor.planes[1].pitch = (uint32_t)record->plane_pitch[1];
+      descriptor.planes[1].size =
+          (uint64_t)record->plane_pitch[1] * (record->height / 2);
+    }
+    int fd = eom_drm_descriptor_create(&descriptor);
+    if (fd < 0) {
+      result = EOM_VK_ERROR_TOO_MANY_OBJECTS;
+      break;
+    }
+    *out = fd;
+    result = VK_SUCCESS;
+    break;
+  }
   case EOM_VK_GET_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES: {
     uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
     uintptr_t native_image = handle_lookup(a[1], EOM_VK_HANDLE_IMAGE);
@@ -4032,9 +4453,12 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       result = VK_ERROR_EXTENSION_NOT_PRESENT;
       break;
     }
-    /* The bridge does not advertise swapchain maintenance or forward its
-     * present fences. Do not let the host expose the feature through pNext. */
-    uintptr_t maintenance = 0;
+    /* The bridge does not advertise swapchain maintenance, shared-presentable
+     * images or present wait/id. Do not let the host expose their features
+     * through pNext: an application would enable a feature whose extension is
+     * dropped at device creation. */
+    uintptr_t blocked_features[8] = {0};
+    size_t blocked_count = 0;
     result = VK_SUCCESS;
     for (const void *next = out->p_next; next;) {
       struct {
@@ -4042,20 +4466,30 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
         const void *next;
       } header;
       memcpy(&header, next, sizeof(header));
-      if (header.type == 1000275000 /* PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR */) {
-        maintenance = (uintptr_t)next + sizeof(header);
-        if (!eom_opencl_guest_range(maintenance, sizeof(VkBool32), 1))
+      uint32_t blocked =
+          header.type == 1000275000 /* PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR */ ||
+          header.type == EOM_VK_PRESENT_WAIT_FEATURES_S_TYPE ||
+          header.type == EOM_VK_PRESENT_ID_FEATURES_S_TYPE ||
+          header.type == EOM_VK_PRESENT_ID_2_FEATURES_S_TYPE ||
+          header.type == EOM_VK_PRESENT_WAIT_2_FEATURES_S_TYPE;
+      if (blocked) {
+        uintptr_t field = (uintptr_t)next + sizeof(header);
+        if (!eom_opencl_guest_range(field, sizeof(VkBool32), 1)) {
           result = VK_ERROR_INITIALIZATION_FAILED;
-        break;
+          break;
+        }
+        if (blocked_count < sizeof(blocked_features) / sizeof(blocked_features[0]))
+          blocked_features[blocked_count++] = field;
       }
       next = header.next;
     }
     if (result != VK_SUCCESS)
       break;
     get_features2((VkPhysicalDevice)native_physical, out);
-    if (maintenance) {
+    {
       const VkBool32 disabled = 0;
-      memcpy((void *)maintenance, &disabled, sizeof(disabled));
+      for (size_t i = 0; i < blocked_count; ++i)
+        memcpy((void *)blocked_features[i], &disabled, sizeof(disabled));
     }
     break;
   }
@@ -4383,13 +4817,12 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     break;
   }
   case EOM_VK_RESET_COMMAND_POOL: {
-    uintptr_t native_pool = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_POOL);
-    uintptr_t native_device = handle_lookup(handle_parent(a[0], EOM_VK_HANDLE_COMMAND_POOL),
-                                            EOM_VK_HANDLE_LOGICAL_DEVICE);
-    uintptr_t device_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_pool = handle_lookup(a[1], EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t device_token = handle_parent(a[1], EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
     uintptr_t instance = handle_lookup(handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE),
                                        EOM_VK_HANDLE_INSTANCE);
-    if (!native_pool || !native_device || !instance) {
+    if (!native_pool || !native_device || !instance || device_token != a[0]) {
       result = VK_ERROR_INITIALIZATION_FAILED;
       break;
     }
@@ -4400,7 +4833,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
                               ? (reset_pool_fn)get_device_proc((VkDevice)native_device,
                                                               "vkResetCommandPool")
                               : NULL;
-    result = reset ? (int32_t)reset((void *)native_device, (void *)native_pool, (uint32_t)a[1])
+    result = reset ? (int32_t)reset((void *)native_device, (void *)native_pool, (uint32_t)a[2])
                    : VK_ERROR_EXTENSION_NOT_PRESENT;
     break;
   }
@@ -4648,6 +5081,9 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     uintptr_t native_object =
         handle_lookup(guest_object, is_image ? EOM_VK_HANDLE_IMAGE : EOM_VK_HANDLE_BUFFER);
     if (!native_object) {
+      if (getenv("EOM_VULKAN_TRACE"))
+        fprintf(stderr, "[VULKAN] IMR2 lookup failed token=%#llx image=%d\n",
+                (unsigned long long)guest_object, is_image);
       result = VK_ERROR_INITIALIZATION_FAILED;
       break;
     }
@@ -4743,11 +5179,50 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     {
       eom_vk_image_state *layout_state = image_state_find(a[1]);
       if (layout_state && layout_state->virtual_nv12) {
-        /* The guest memory is a DRM descriptor while the host images are
-         * IOSurface-backed: there is no single truthful linear layout. */
-        if (getenv("EOM_VULKAN_TRACE"))
-          fprintf(stderr, "[VULKAN] NV12 virtual image subresource layout unsupported\n");
-        result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+        /* The guest memory is one NV12 buffer while the host images are two
+         * IOSurfaces, so report the NV12 plane layout the translation uses:
+         * the descriptor's per-plane offset/pitch when the image was imported
+         * with explicit DRM layouts, otherwise tightly packed planes. */
+        VkImageSubresource sub;
+        memcpy(&sub, (const void *)(uintptr_t)a[2], sizeof(sub));
+        int plane;
+        if (sub.aspectMask & EOM_VK_IMAGE_ASPECT_COLOR)
+          plane = 0;
+        else if (sub.aspectMask & EOM_VK_IMAGE_ASPECT_PLANE_0)
+          plane = 0;
+        else if (sub.aspectMask & EOM_VK_IMAGE_ASPECT_PLANE_1)
+          plane = 1;
+        else
+          plane = -1;
+        if (plane < 0 || sub.mipLevel || sub.arrayLayer) {
+          if (getenv("EOM_VULKAN_TRACE"))
+            fprintf(stderr,
+                    "[VULKAN] NV12 virtual subresource layout unsupported aspect=%#x "
+                    "mip=%u layer=%u\n",
+                    sub.aspectMask, sub.mipLevel, sub.arrayLayer);
+          result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+          break;
+        }
+        uint32_t pw, ph;
+        nv12_plane_extent(layout_state->info.extent.width,
+                          layout_state->info.extent.height, (unsigned)plane, &pw, &ph);
+        uint64_t pitch = layout_state->layout_pitch[plane];
+        uint64_t offset = layout_state->layout_offset[plane];
+        if (!pitch) {
+          /* Tight NV12: Y rows at width, UV rows at width bytes (2 per UV
+           * texel), UV after the Y plane. Matches the COLOR copy packing. */
+          pitch = (uint64_t)pw * (plane ? 2 : 1);
+          offset = plane ? (uint64_t)layout_state->info.extent.width *
+                               layout_state->info.extent.height
+                         : 0;
+        }
+        VkImageSubresourceLayout out_layout;
+        memset(&out_layout, 0, sizeof(out_layout));
+        out_layout.offset = offset;
+        out_layout.size = pitch * ph;
+        out_layout.rowPitch = pitch;
+        memcpy((void *)(uintptr_t)a[3], &out_layout, sizeof(out_layout));
+        result = VK_SUCCESS;
         break;
       }
     }
@@ -4938,6 +5413,9 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       break;
     }
     destroy((void *)native_device, (void *)native_buffer, (const void *)(uintptr_t)a[2]);
+    for (size_t i = 0; i < EOM_VK_HANDLE_CAPACITY; ++i)
+      if (handles[i].token == a[1] || handles[i].parent == a[1])
+        handles[i] = (eom_vk_handle){0};
     result = VK_SUCCESS;
     break;
   }
@@ -4991,18 +5469,18 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       break;
     }
     eom_vk_image_state *view_state = image_state_find(guest_image);
+    const uint32_t view_format = (uint32_t)(info[4] >> 32);
     if (view_state && view_state->virtual_nv12) {
       /* A virtual NV12 image has no combined host view: the guest must ask
        * for one plane (plane aspect or the matching plane format). */
-      uint32_t view_format = (uint32_t)(info[4] >> 32);
       uint32_t aspect = (uint32_t)info[7];
       int plane = nv12_plane_for(aspect, view_format);
       uint32_t plane_format = plane ? EOM_VK_FORMAT_R8G8_UNORM : EOM_VK_FORMAT_R8_UNORM;
       if (plane < 0 || view_format != plane_format) {
         if (getenv("EOM_VULKAN_TRACE"))
           fprintf(stderr,
-                  "[VULKAN] NV12 image view rejected: format=%u aspect=%#x "
-                  "(combined view not supported)\n",
+                  "[VULKAN] NV12 image view rejected: format=%u aspect=%#x (combined "
+                  "multi-plane view needs one host image with sampler YCbCr conversion)\n",
                   view_format, aspect);
         result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
         break;
@@ -5027,8 +5505,11 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     void *native = NULL;
     result = (int32_t)create((void *)native_device, info, (const void *)(uintptr_t)a[2], &native);
     info[3] = saved;
-    if (result == VK_SUCCESS && native)
+    if (result == VK_SUCCESS && native) {
       *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_IMAGE_VIEW, (uintptr_t)a[0]);
+      if (*out)
+        handle_set_metadata(*out, EOM_VK_HANDLE_IMAGE_VIEW, (uint64_t)view_format);
+    }
     break;
   }
   case EOM_VK_CREATE_IMAGE: {
@@ -5241,7 +5722,23 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       result = (int32_t)create((void *)native_device, &image, NULL, &native);
     }
     if (result == VK_SUCCESS && native) {
-      *out = handle_insert((uintptr_t)native, EOM_VK_HANDLE_IMAGE, (uintptr_t)a[0]);
+      uintptr_t token = handle_insert((uintptr_t)native, EOM_VK_HANDLE_IMAGE, (uintptr_t)a[0]);
+      if (!token) {
+        /* Registry exhausted: never return a null image with VK_SUCCESS. */
+        typedef void (*destroy_img_fn)(void *, void *, const void *);
+        destroy_img_fn destroy_img =
+            get_device_proc
+                ? (destroy_img_fn)get_device_proc((VkDevice)native_device, "vkDestroyImage")
+                : NULL;
+        if (destroy_img) {
+          destroy_img((void *)native_device, (void *)native, NULL);
+          if (virtual_nv12)
+            destroy_img((void *)native_device, (void *)plane_native[1], NULL);
+        }
+        result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        break;
+      }
+      *out = token;
       eom_vk_image_state *state = image_state_alloc((uintptr_t)a[0], *out);
       if (state) {
         state->info = image;
@@ -5381,6 +5878,35 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     int bad = 0;
     for (uint32_t k = 0; k < count && !bad; k++) {
       memcpy(local[k], infos + (size_t)k * 18, 144);
+      if (getenv("EOM_VULKAN_TRACE")) {
+        const void *next = (const void *)(uintptr_t)local[k][1];
+        for (int depth = 0; next && depth < 8; ++depth) {
+          struct {
+            uint32_t type;
+            uint32_t pad;
+            const void *next;
+          } header;
+          memcpy(&header, next, sizeof(header));
+          fprintf(stderr, "[VULKAN] pipeline[%u] pNext type=%u\n", k, header.type);
+          if (header.type == 1000044002) {
+            const uint8_t *rp = (const uint8_t *)next;
+            uint32_t view_mask = 0, color_count = 0, depth_format = 0, stencil_format = 0;
+            uint64_t color_formats = 0;
+            memcpy(&view_mask, rp + 16, 4);
+            memcpy(&color_count, rp + 20, 4);
+            memcpy(&color_formats, rp + 24, 8);
+            memcpy(&depth_format, rp + 32, 4);
+            memcpy(&stencil_format, rp + 36, 4);
+            const uint32_t *formats = (const uint32_t *)(uintptr_t)color_formats;
+            fprintf(stderr,
+                    "[VULKAN] pipeline[%u] rendering viewMask=%u colors=%u first=%u depth=%u "
+                    "stencil=%u\n",
+                    k, view_mask, color_count, formats && color_count ? formats[0] : 0,
+                    depth_format, stencil_format);
+          }
+          next = header.next;
+        }
+      }
       local[k][13] = (uint64_t)handle_lookup(local[k][13], EOM_VK_HANDLE_PIPELINE_LAYOUT);
       local[k][14] = (uint64_t)handle_lookup(local[k][14], EOM_VK_HANDLE_RENDER_PASS);
       local[k][16] = (uint64_t)handle_lookup(local[k][16], EOM_VK_HANDLE_PIPELINE);
@@ -5953,20 +6479,6 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       result = VK_ERROR_INITIALIZATION_FAILED;
       break;
     }
-    {
-      eom_vk_image_state *src_state = image_state_find(args[1]);
-      eom_vk_image_state *dst_state = image_state_find(args[3]);
-      if ((src_state && src_state->virtual_nv12) || (dst_state && dst_state->virtual_nv12)) {
-        if (getenv("EOM_VULKAN_TRACE"))
-          fprintf(stderr,
-                  "[VULKAN] NV12 virtual image-to-image copy is not implemented "
-                  "(src=%d dst=%d regions=%u)\n",
-                  src_state && src_state->virtual_nv12, dst_state && dst_state->virtual_nv12,
-                  count);
-        result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
-        break;
-      }
-    }
     vk_get_device_proc_addr_fn get_device_proc =
         (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
     typedef void (*copy_image_fn)(void *, void *, uint32_t, void *, uint32_t, uint32_t,
@@ -5978,6 +6490,91 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     if (!copy) {
       result = VK_ERROR_EXTENSION_NOT_PRESENT;
       break;
+    }
+    {
+      eom_vk_image_state *src_state = image_state_find(args[1]);
+      eom_vk_image_state *dst_state = image_state_find(args[3]);
+      int src_v = src_state && src_state->virtual_nv12;
+      int dst_v = dst_state && dst_state->virtual_nv12;
+      if (src_v || dst_v) {
+        int bad = 0;
+        for (uint32_t k = 0; k < count && !bad; k++) {
+          uint8_t region[68];
+          memcpy(region, (const void *)((uintptr_t)args[6] + (size_t)k * 68), sizeof(region));
+          uint32_t src_aspect, dst_aspect;
+          memcpy(&src_aspect, region, 4);
+          memcpy(&dst_aspect, region + 28, 4);
+          int sp = src_v ? nv12_plane_for(src_aspect, EOM_VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) : -3;
+          int dp = dst_v ? nv12_plane_for(dst_aspect, EOM_VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) : -3;
+          if (sp == -2 || dp == -2) {
+            bad = 1;
+            break;
+          }
+          if (src_v && dst_v) {
+            if (sp == -1 && dp == -1) {
+              if (getenv("EOM_VULKAN_TRACE"))
+                fprintf(stderr, "[VULKAN] NV12 virtual COLOR copy region=%u\n", k);
+              /* Combined COLOR copy: Y as-is, UV with halved offsets and
+               * extent. */
+              uint8_t second[68];
+              memcpy(second, region, sizeof(second));
+              uint32_t color = EOM_VK_IMAGE_ASPECT_COLOR;
+              memcpy(region, &color, 4);
+              memcpy(region + 28, &color, 4);
+              copy((void *)native_cb, (void *)src_state->plane_native[0], (uint32_t)args[2],
+                   (void *)dst_state->plane_native[0], (uint32_t)args[4], 1, region);
+              nv12_halve_region(second);
+              memcpy(second, &color, 4);
+              memcpy(second + 28, &color, 4);
+              copy((void *)native_cb, (void *)src_state->plane_native[1], (uint32_t)args[2],
+                   (void *)dst_state->plane_native[1], (uint32_t)args[4], 1, second);
+            } else if (sp >= 0 && sp == dp) {
+              uint32_t color = EOM_VK_IMAGE_ASPECT_COLOR;
+              memcpy(region, &color, 4);
+              memcpy(region + 28, &color, 4);
+              copy((void *)native_cb, (void *)src_state->plane_native[sp], (uint32_t)args[2],
+                   (void *)dst_state->plane_native[dp], (uint32_t)args[4], 1, region);
+            } else {
+              bad = 1;
+            }
+          } else if (src_v) {
+            uint32_t f = dst_state->info.format;
+            if (sp < 0 || (sp == 0 && f != EOM_VK_FORMAT_R8_UNORM) ||
+                (sp == 1 && f != EOM_VK_FORMAT_R8G8_UNORM)) {
+              bad = 1;
+              break;
+            }
+            uint32_t color = EOM_VK_IMAGE_ASPECT_COLOR;
+            memcpy(region, &color, 4);
+            memcpy(region + 28, &color, 4);
+            copy((void *)native_cb, (void *)src_state->plane_native[sp], (uint32_t)args[2],
+                 (void *)native_dst, (uint32_t)args[4], 1, region);
+          } else {
+            uint32_t f = src_state->info.format;
+            if (dp < 0 || (dp == 0 && f != EOM_VK_FORMAT_R8_UNORM) ||
+                (dp == 1 && f != EOM_VK_FORMAT_R8G8_UNORM)) {
+              bad = 1;
+              break;
+            }
+            uint32_t color = EOM_VK_IMAGE_ASPECT_COLOR;
+            memcpy(region, &color, 4);
+            memcpy(region + 28, &color, 4);
+            copy((void *)native_cb, (void *)native_src, (uint32_t)args[2],
+                 (void *)dst_state->plane_native[dp], (uint32_t)args[4], 1, region);
+          }
+        }
+        if (bad) {
+          if (getenv("EOM_VULKAN_TRACE"))
+            fprintf(stderr,
+                    "[VULKAN] NV12 virtual image-to-image copy unsupported "
+                    "(src=%d dst=%d regions=%u)\n",
+                    src_v, dst_v, count);
+          result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+          break;
+        }
+        result = VK_SUCCESS;
+        break;
+      }
     }
     copy((void *)native_cb, (void *)native_src, (uint32_t)args[2], (void *)native_dst,
          (uint32_t)args[4], count, (const void *)(uintptr_t)args[6]);
@@ -6011,7 +6608,9 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       if ((src_state && src_state->virtual_nv12) || (dst_state && dst_state->virtual_nv12)) {
         if (getenv("EOM_VULKAN_TRACE"))
           fprintf(stderr,
-                  "[VULKAN] NV12 virtual blit is not implemented (src=%d dst=%d regions=%u)\n",
+                  "[VULKAN] NV12 virtual blit rejected: multi-planar formats require a "
+                  "sampler YCbCr conversion, forbidden for blits "
+                  "(VUID-vkCmdBlitImage-srcImage-06421/dstImage-06422) src=%d dst=%d regions=%u\n",
                   src_state && src_state->virtual_nv12, dst_state && dst_state->virtual_nv12,
                   count);
         result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -6431,6 +7030,245 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     }
     bind_sets((void *)native_cb, (uint32_t)args[1], (void *)native_layout, (uint32_t)args[3],
               count, native_sets, (uint32_t)args[6], (const void *)(uintptr_t)args[7]);
+    result = VK_SUCCESS;
+    break;
+  }
+  case EOM_VK_CMD_BEGIN_RENDERING:
+  case EOM_VK_CMD_END_RENDERING: {
+    uintptr_t native_cb = handle_lookup(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t pool_token = handle_parent(a[0], EOM_VK_HANDLE_COMMAND_BUFFER);
+    uintptr_t device_token = handle_parent(pool_token, EOM_VK_HANDLE_COMMAND_POOL);
+    uintptr_t native_device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(handle_parent(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE),
+                                       EOM_VK_HANDLE_INSTANCE);
+    int begin = request.operation == EOM_VK_CMD_BEGIN_RENDERING;
+    if (!native_cb || !native_device || !instance ||
+        (begin && (!a[1] || !eom_opencl_guest_range((uintptr_t)a[1],
+                                                    sizeof(eom_vk_rendering_info), 0)))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*end_pass_fn)(void *);
+    end_pass_fn end_pass =
+        get_device_proc
+            ? (end_pass_fn)get_device_proc((VkDevice)native_device, "vkCmdEndRenderPass")
+            : NULL;
+    if (!begin) {
+      if (!end_pass) {
+        result = VK_ERROR_EXTENSION_NOT_PRESENT;
+        break;
+      }
+      end_pass((void *)native_cb);
+      result = VK_SUCCESS;
+      break;
+    }
+    typedef void (*begin_pass_fn)(void *, const void *, uint32_t);
+    typedef int32_t (*create_pass_fn)(void *, const void *, const void *, void *);
+    typedef int32_t (*create_fb_fn)(void *, const void *, const void *, void *);
+    begin_pass_fn begin_pass =
+        get_device_proc
+            ? (begin_pass_fn)get_device_proc((VkDevice)native_device, "vkCmdBeginRenderPass")
+            : NULL;
+    create_pass_fn create_pass =
+        get_device_proc
+            ? (create_pass_fn)get_device_proc((VkDevice)native_device, "vkCreateRenderPass")
+            : NULL;
+    create_fb_fn create_fb =
+        get_device_proc
+            ? (create_fb_fn)get_device_proc((VkDevice)native_device, "vkCreateFramebuffer")
+            : NULL;
+    if (!begin_pass || !create_pass || !create_fb) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    eom_vk_rendering_info ri;
+    memcpy(&ri, (const void *)(uintptr_t)a[1], sizeof(ri));
+    if (getenv("EOM_VULKAN_TRACE"))
+      fprintf(stderr,
+              "[VULKAN] dyn begin color=%u depth=%d area=%ux%u+%d+%d layer=%u flags=%u\n",
+              ri.color_count, ri.depth_attachment != 0, ri.area_width, ri.area_height,
+              ri.area_x, ri.area_y, ri.layer_count, ri.flags);
+    if (ri.s_type != 1000044000 || ri.color_count > 8) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    if (ri.color_count &&
+        (!ri.color_attachments ||
+         !eom_opencl_guest_range((uintptr_t)ri.color_attachments,
+                                 (uint64_t)ri.color_count * sizeof(eom_vk_rendering_attachment),
+                                 0))) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    if (ri.depth_attachment &&
+        !eom_opencl_guest_range((uintptr_t)ri.depth_attachment,
+                                sizeof(eom_vk_rendering_attachment), 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    if (ri.stencil_attachment &&
+        !eom_opencl_guest_range((uintptr_t)ri.stencil_attachment,
+                                sizeof(eom_vk_rendering_attachment), 0)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    eom_vk_dyn_attachment attachments[10];
+    eom_vk_dyn_attachment_reference color_refs[8];
+    eom_vk_dyn_attachment_reference depth_ref;
+    uint64_t views[10];
+    uint32_t dyn_clears[10][4];
+    uint32_t attachment_count = 0;
+    int has_depth = 0;
+    int bad = 0;
+    uint64_t pass_key = UINT64_C(1469598103934665603);
+    uint64_t fb_key = UINT64_C(1469598103934665603);
+    pass_key = dyn_hash(pass_key, ri.color_count);
+    for (uint32_t i = 0; i < ri.color_count; ++i) {
+      eom_vk_rendering_attachment att;
+      memcpy(&att, (const uint8_t *)(uintptr_t)ri.color_attachments + i * sizeof(att),
+             sizeof(att));
+      uintptr_t native_view = handle_lookup(att.image_view, EOM_VK_HANDLE_IMAGE_VIEW);
+      uint32_t format =
+          (uint32_t)handle_metadata(att.image_view, EOM_VK_HANDLE_IMAGE_VIEW);
+      if (!native_view || !format) {
+        bad = 1;
+        break;
+      }
+      eom_vk_dyn_attachment *da = &attachments[attachment_count];
+      da->format = format;
+      da->samples = 1;
+      da->load_op = dyn_load_op(att.load_op);
+      da->store_op = dyn_store_op(att.store_op);
+      da->stencil_load_op = 2;
+      da->stencil_store_op = 1;
+      da->initial_layout = att.image_layout;
+      da->final_layout = att.image_layout;
+      color_refs[i].attachment = attachment_count;
+      color_refs[i].layout = att.image_layout;
+      views[attachment_count] = native_view;
+      memcpy(dyn_clears[attachment_count], att.clear_value, 16);
+      if (getenv("EOM_VULKAN_TRACE"))
+        fprintf(stderr,
+                "[VULKAN] dyn color[%u] view=%#llx fmt=%u load=%u store=%u layout=%u\n", i,
+                (unsigned long long)att.image_view, format, da->load_op, da->store_op,
+                att.image_layout);
+      pass_key = dyn_hash(pass_key, ((uint64_t)format << 32) | da->load_op);
+      pass_key = dyn_hash(pass_key, ((uint64_t)da->store_op << 32) | att.image_layout);
+      fb_key = dyn_hash(fb_key, att.image_view);
+      attachment_count++;
+    }
+    if (!bad && ri.depth_attachment) {
+      eom_vk_rendering_attachment att;
+      memcpy(&att, (const void *)(uintptr_t)ri.depth_attachment, sizeof(att));
+      uintptr_t native_view = handle_lookup(att.image_view, EOM_VK_HANDLE_IMAGE_VIEW);
+      uint32_t format =
+          (uint32_t)handle_metadata(att.image_view, EOM_VK_HANDLE_IMAGE_VIEW);
+      if (!native_view || !format) {
+        bad = 1;
+      } else {
+        eom_vk_dyn_attachment *da = &attachments[attachment_count];
+        da->format = format;
+        da->samples = 1;
+        da->load_op = dyn_load_op(att.load_op);
+        da->store_op = dyn_store_op(att.store_op);
+        da->stencil_load_op = 2;
+        da->stencil_store_op = 1;
+        if (ri.stencil_attachment) {
+          eom_vk_rendering_attachment stencil;
+          memcpy(&stencil, (const void *)(uintptr_t)ri.stencil_attachment, sizeof(stencil));
+          if (stencil.image_view == att.image_view) {
+            da->stencil_load_op = dyn_load_op(stencil.load_op);
+            da->stencil_store_op = dyn_store_op(stencil.store_op);
+          }
+        }
+        da->initial_layout = att.image_layout;
+        da->final_layout = att.image_layout;
+        depth_ref.attachment = attachment_count;
+        depth_ref.layout = att.image_layout;
+        views[attachment_count] = native_view;
+        memcpy(dyn_clears[attachment_count], att.clear_value, 16);
+        pass_key = dyn_hash(pass_key, ((uint64_t)format << 32) | da->load_op);
+        pass_key = dyn_hash(pass_key, ((uint64_t)da->store_op << 32) | att.image_layout);
+        fb_key = dyn_hash(fb_key, att.image_view);
+        has_depth = 1;
+        attachment_count++;
+        if (getenv("EOM_VULKAN_TRACE"))
+          fprintf(stderr,
+                  "[VULKAN] dyn depth view=%#llx fmt=%u load=%u store=%u layout=%u stencil=%u/%u\n",
+                  (unsigned long long)att.image_view, format, da->load_op, da->store_op,
+                  att.image_layout, da->stencil_load_op, da->stencil_store_op);
+      }
+    }
+    if (bad || !attachment_count) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    eom_vk_dyn_subpass subpass;
+    memset(&subpass, 0, sizeof(subpass));
+    subpass.pipeline_bind_point = 0; /* VK_PIPELINE_BIND_POINT_GRAPHICS */
+    subpass.color_count = ri.color_count;
+    subpass.colors = color_refs;
+    subpass.depth_stencil = has_depth ? &depth_ref : NULL;
+    eom_vk_dyn_render_pass_create_info pass_info;
+    memset(&pass_info, 0, sizeof(pass_info));
+    pass_info.s_type = 38; /* VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO */
+    pass_info.attachment_count = attachment_count;
+    pass_info.attachments = attachments;
+    pass_info.subpass_count = 1;
+    pass_info.subpasses = &subpass;
+    eom_vk_dynamic_pass *entry = dyn_pass_find(native_device, pass_key, fb_key);
+    if (!entry) {
+      if (dynamic_pass_count >= EOM_VK_DYNAMIC_PASS_CAPACITY) {
+        result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        break;
+      }
+      uint64_t native_pass = 0;
+      result = (int32_t)create_pass((void *)native_device, &pass_info, NULL, &native_pass);
+      if (result != VK_SUCCESS)
+        break;
+      eom_vk_dyn_framebuffer_create_info fb;
+      memset(&fb, 0, sizeof(fb));
+      fb.s_type = 37; /* VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO */
+      fb.render_pass = native_pass;
+      fb.attachment_count = attachment_count;
+      fb.attachments = views;
+      fb.width = ri.area_x + ri.area_width;
+      fb.height = ri.area_y + ri.area_height;
+      fb.layers = ri.layer_count ? ri.layer_count : 1;
+      uint64_t native_fb = 0;
+      result = (int32_t)create_fb((void *)native_device, &fb, NULL, &native_fb);
+      if (result != VK_SUCCESS) {
+        typedef void (*destroy_pass_fn)(void *, void *, const void *);
+        destroy_pass_fn destroy_pass =
+            get_device_proc
+                ? (destroy_pass_fn)get_device_proc((VkDevice)native_device,
+                                                   "vkDestroyRenderPass")
+                : NULL;
+        if (destroy_pass)
+          destroy_pass((void *)native_device, (void *)native_pass, NULL);
+        break;
+      }
+      entry = &dynamic_passes[dynamic_pass_count++];
+      entry->device = native_device;
+      entry->pass_key = pass_key;
+      entry->fb_key = fb_key;
+      entry->render_pass = native_pass;
+      entry->framebuffer = native_fb;
+    }
+    eom_vk_dyn_render_pass_begin_info begin_info;
+    memset(&begin_info, 0, sizeof(begin_info));
+    begin_info.s_type = 43; /* VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO */
+    begin_info.render_pass = entry->render_pass;
+    begin_info.framebuffer = entry->framebuffer;
+    begin_info.area_x = ri.area_x;
+    begin_info.area_y = ri.area_y;
+    begin_info.area_width = ri.area_width;
+    begin_info.area_height = ri.area_height;
+    begin_info.clear_count = attachment_count;
+    begin_info.clear_values = dyn_clears;
+    begin_pass((void *)native_cb, &begin_info, (ri.flags & 1) ? 0 : 1);
     result = VK_SUCCESS;
     break;
   }
@@ -7014,7 +7852,15 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
           break;
         uint64_t hdr[2];
         memcpy(hdr, (const void *)src, sizeof(hdr));
-        size_t copy = eom_opencl_guest_range(src, 64, 0) ? 64 : 16;
+        /* Never read past the struct we model: nodes the bridge handles have
+         * a fixed size, only unknown extension nodes get the 64-byte arena
+         * copy. */
+        size_t want = 64;
+        if ((uint32_t)hdr[0] == EOM_VK_IMPORT_MEMORY_FD_INFO_S_TYPE)
+          want = sizeof(eom_vk_import_memory_fd_info);
+        else if ((uint32_t)hdr[0] == EOM_VK_MEMORY_DEDICATED_ALLOCATE_S_TYPE)
+          want = 32;
+        size_t copy = eom_opencl_guest_range(src, want, 0) ? want : 16;
         memcpy(chain[k], (const void *)src, copy);
         if ((uint32_t)hdr[0] == EOM_VK_IMPORT_MEMORY_FD_INFO_S_TYPE) {
           src = (uintptr_t)hdr[1];
@@ -7174,15 +8020,21 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     uint32_t count = (uint32_t)(info[3] & 0xffffffffu);
     uintptr_t native_pool = handle_lookup(info[2], EOM_VK_HANDLE_DESCRIPTOR_POOL);
     const uint64_t *layouts = (const uint64_t *)(uintptr_t)info[4];
-    if (!native_pool || !count || count > 16 || !layouts ||
+    if (!native_pool || !count || count > 256 || !layouts ||
         !eom_opencl_guest_range((uintptr_t)layouts, (uint64_t)count * 8, 0) ||
         !eom_opencl_guest_range((uintptr_t)out, (uint64_t)count * 8, 1)) {
+      if (getenv("EOM_VULKAN_TRACE"))
+        fprintf(stderr,
+                "[VULKAN] alloc reject pool=%d count=%u layouts=%p layouts_ok=%d out_ok=%d\n",
+                native_pool != 0, count, (const void *)layouts,
+                layouts && eom_opencl_guest_range((uintptr_t)layouts, (uint64_t)count * 8, 0),
+                eom_opencl_guest_range((uintptr_t)out, (uint64_t)count * 8, 1));
       result = VK_ERROR_INITIALIZATION_FAILED;
       break;
     }
     /* VkDescriptorSetAllocateInfo: pSetLayouts is a pointer to an array of
      * handles, not the array itself. */
-    uint64_t native_layouts[16] = {0};
+    uint64_t native_layouts[256] = {0};
     struct {
       uint32_t sType, pad;
       uint64_t pNext, pool;
@@ -7216,7 +8068,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
           fprintf(stderr, " t%u:%u", record->types[b], record->counts[b]);
         fprintf(stderr, "\n");
       }
-    uintptr_t native_sets[16];
+    uintptr_t native_sets[256];
     memset(native_sets, 0, sizeof(native_sets));
     result = (int32_t)alloc_sets((void *)native_device, &ai, native_sets);
     int missing_set = result != VK_SUCCESS;
@@ -7229,6 +8081,12 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
               count, (unsigned long long)ai.pool, (unsigned long long)native_layouts[0],
               (int)result, (void *)native_sets[0], missing_set);
     if (missing_set) {
+      if (count != 1) {
+        /* The single-set backup pool cannot satisfy a multi-set allocation. */
+        if (result == VK_SUCCESS)
+          result = VK_ERROR_INITIALIZATION_FAILED;
+        break;
+      }
       eom_vk_pool_backup *backup = pool_backup_find(info[2]);
       uintptr_t alt[16] = {0};
       int32_t alt_result = EOM_VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -7289,6 +8147,33 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
           fprintf(stderr, "[VULKAN] alloc set[%u]=%#llx native=%p\n", k,
                   (unsigned long long)out[k], (void *)native_sets[k]);
       }
+    break;
+  }
+  case EOM_VK_GET_DESCRIPTOR_SET_LAYOUT_SUPPORT: {
+    uintptr_t native_device = handle_lookup(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance_token = handle_parent(a[0], EOM_VK_HANDLE_LOGICAL_DEVICE);
+    uintptr_t instance = handle_lookup(instance_token, EOM_VK_HANDLE_INSTANCE);
+    if (!native_device || !instance || !a[1] || !a[2] ||
+        !eom_opencl_guest_range((uintptr_t)a[1], 40, 0) ||
+        !eom_opencl_guest_range((uintptr_t)a[2], 24, 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_get_device_proc_addr_fn get_device_proc =
+        (vk_get_device_proc_addr_fn)host_get_instance_proc_addr(instance, "vkGetDeviceProcAddr");
+    typedef void (*support_fn)(void *, const void *, void *);
+    support_fn get_support =
+        get_device_proc
+            ? (support_fn)get_device_proc((VkDevice)native_device,
+                                         "vkGetDescriptorSetLayoutSupport")
+            : NULL;
+    if (!get_support) {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+      break;
+    }
+    get_support((void *)native_device, (const void *)(uintptr_t)a[1],
+                (void *)(uintptr_t)a[2]);
+    result = VK_SUCCESS;
     break;
   }
   case EOM_VK_CREATE_DESCRIPTOR_SET_LAYOUT:

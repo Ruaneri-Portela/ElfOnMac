@@ -1,6 +1,7 @@
 #include "video_bridge.h"
 #include "opencl_memory.h"
 #include "video_toolbox.h"
+#include "x11_window.h"
 #include "x18_abi.h"
 #include <CoreVideo/CVPixelBufferIOSurface.h>
 
@@ -172,6 +173,40 @@ void eom_video_token_release(void *frame) {
     CVPixelBufferRelease((CVPixelBufferRef)frame);
 }
 
+uint64_t eom_video_token_register(void *frame, unsigned width, unsigned height) {
+  if (!frame)
+    return 0;
+  uint64_t token = 0;
+  pthread_mutex_lock(&token_lock);
+  for (int i = 0; i < EOM_VIDEO_MAX_TOKENS; i++)
+    if (!exported_tokens[i].token) {
+      exported_tokens[i].token = next_token++;
+      exported_tokens[i].frame = CVPixelBufferRetain((CVPixelBufferRef)frame);
+      exported_tokens[i].width = width;
+      exported_tokens[i].height = height;
+      token = exported_tokens[i].token;
+      break;
+    }
+  pthread_mutex_unlock(&token_lock);
+  return token;
+}
+
+void eom_video_token_unregister(uint64_t token) {
+  if (!token)
+    return;
+  pthread_mutex_lock(&token_lock);
+  for (int i = 0; i < EOM_VIDEO_MAX_TOKENS; i++)
+    if (exported_tokens[i].token == token) {
+      if (exported_tokens[i].frame)
+        CVPixelBufferRelease(exported_tokens[i].frame);
+      exported_tokens[i].token = 0;
+      exported_tokens[i].frame = NULL;
+      exported_tokens[i].width = exported_tokens[i].height = 0;
+      break;
+    }
+  pthread_mutex_unlock(&token_lock);
+}
+
 int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurface,
                                     unsigned *width, unsigned *height) {
   if (!frame || !iosurface)
@@ -251,11 +286,108 @@ static int deliver_frame(eom_video_session *session, struct native_surface *surf
   return rc;
 }
 
+/* vaPutSurface compatibility path: NV12 -> BGRA (BT.601/709, limited range)
+ * with nearest-neighbour scaling, presented through the shared X11 pixel
+ * transport. It is a CPU conversion by design: a legacy API gets correct
+ * pixels without claiming a GPU interop path. */
+static uint8_t *present_pixels;
+static size_t present_capacity;
+
+static inline uint8_t clamp_u8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+
+static void nv12_to_bgra(const uint8_t *y_base, size_t y_pitch, const uint8_t *uv_base,
+                        size_t uv_pitch, const eom_video_request *req, uint32_t *dst,
+                        int bt709) {
+  unsigned dx0 = (unsigned)req->src_x, dy0 = (unsigned)req->src_y;
+  for (uint32_t y = 0; y < req->dst_h; y++) {
+    unsigned sy = dy0 + (unsigned)((uint64_t)y * req->src_h / req->dst_h);
+    const uint8_t *yrow = y_base + (size_t)sy * y_pitch;
+    const uint8_t *uvrow = uv_base + (size_t)(sy / 2) * uv_pitch;
+    for (uint32_t x = 0; x < req->dst_w; x++) {
+      unsigned sx = dx0 + (unsigned)((uint64_t)x * req->src_w / req->dst_w);
+      int c = (int)yrow[sx] - 16;
+      int d = (int)uvrow[(sx / 2) * 2] - 128;
+      int e = (int)uvrow[(sx / 2) * 2 + 1] - 128;
+      if (c < 0)
+        c = 0;
+      int r, g, b;
+      if (bt709) {
+        r = (298 * c + 459 * e + 128) >> 8;
+        g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+        b = (298 * c + 541 * d + 128) >> 8;
+      } else {
+        r = (298 * c + 409 * e + 128) >> 8;
+        g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+        b = (298 * c + 516 * d + 128) >> 8;
+      }
+      dst[y * req->dst_w + x] =
+          (uint32_t)clamp_u8(b) | ((uint32_t)clamp_u8(g) << 8) | ((uint32_t)clamp_u8(r) << 16) |
+          0xff000000u;
+    }
+  }
+}
+
+static long present_surface(const eom_video_request *req) {
+  struct native_surface *surface = find_surface(req->output);
+  if (!surface || surface->size != req->output_size || !req->drawable || !req->src_w ||
+      !req->src_h || !req->dst_w || !req->dst_h)
+    return -1;
+  unsigned sw = surface->width, sh = surface->height;
+  if (req->src_x < 0 || req->src_y < 0 || (unsigned)req->src_x >= sw ||
+      (unsigned)req->src_y >= sh || req->src_w > sw - (unsigned)req->src_x ||
+      req->src_h > sh - (unsigned)req->src_y || req->dst_x < 0 || req->dst_y < 0 ||
+      req->dst_w > 16384 || req->dst_h > 16384)
+    return -1;
+  size_t bytes = (size_t)req->dst_w * req->dst_h * 4;
+  if (!bytes || bytes > ((size_t)1 << 30))
+    return -1;
+  if (bytes > present_capacity) {
+    uint8_t *grown = realloc(present_pixels, bytes);
+    if (!grown)
+      return -1;
+    present_pixels = grown;
+    present_capacity = bytes;
+  }
+  const uint8_t *y_base, *uv_base;
+  size_t y_pitch, uv_pitch;
+  CVPixelBufferRef frame = surface->frame;
+  int locked = 0, bt709 = 0;
+  if (frame) {
+    if (CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly))
+      return -1;
+    locked = 1;
+    y_base = CVPixelBufferGetBaseAddressOfPlane(frame, 0);
+    uv_base = CVPixelBufferGetBaseAddressOfPlane(frame, 1);
+    y_pitch = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
+    uv_pitch = CVPixelBufferGetBytesPerRowOfPlane(frame, 1);
+    CFTypeRef matrix = CVBufferGetAttachment(frame, kCVImageBufferYCbCrMatrixKey, NULL);
+    if (matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2))
+      bt709 = 1;
+  } else {
+    y_base = (const uint8_t *)(uintptr_t)surface->address;
+    uv_base = y_base + (size_t)sw * sh;
+    y_pitch = uv_pitch = sw;
+  }
+  long result = -1;
+  if (y_base && uv_base) {
+    nv12_to_bgra(y_base, y_pitch, uv_base, uv_pitch, req, (uint32_t *)present_pixels, bt709);
+    result = eom_x11_present_argb32_at(req->drawable, present_pixels, req->dst_w, req->dst_h,
+                                       req->dst_x, req->dst_y)
+                 ? 0
+                 : -1;
+  }
+  if (locked)
+    CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+  return result;
+}
+
 static long surface_request(const eom_video_request *req) {
   if (req->operation == EOM_VIDEO_EXPORT_SURFACE)
     return export_surface(req);
   if (req->operation == EOM_VIDEO_RELEASE_TOKEN)
     return release_token(req->handle);
+  if (req->operation == EOM_VIDEO_PRESENT_SURFACE)
+    return present_surface(req);
   if (!req->output)
     return -1;
   struct native_surface *surface = find_surface(req->output);
@@ -506,7 +638,7 @@ long eom_video_dispatch(uint64_t address) {
   eom_video_request req;
   memcpy(&req, (const void *)(uintptr_t)address, sizeof(req));
   if (req.abi != EOM_VIDEO_ABI || req.operation < EOM_VIDEO_OPEN_ENCODER ||
-      req.operation > EOM_VIDEO_RELEASE_TOKEN)
+      req.operation > EOM_VIDEO_PRESENT_SURFACE)
     return -1;
   pid_t pid = getpid();
   pid_t expected = 0;

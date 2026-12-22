@@ -44,6 +44,15 @@ int eom_video_token_retain_iosurface(uint64_t token, void **frame, void **iosurf
 
 void eom_video_token_release(void *frame) { (void)frame; }
 
+uint64_t eom_video_token_register(void *frame, unsigned width, unsigned height) {
+  (void)frame;
+  (void)width;
+  (void)height;
+  return 0;
+}
+
+void eom_video_token_unregister(uint64_t token) { (void)token; }
+
 int main(void) {
   char icd[64];
   assert(eom_vulkan_icd_library(

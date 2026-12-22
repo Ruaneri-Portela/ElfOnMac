@@ -59,9 +59,29 @@ static void set_page(struct hvf_memory *m, uint64_t a, unsigned f)
         __builtin___clear_cache((char *)m->ram + a, (char *)m->ram + a + PAGE);
         m->icache_dirty = 1;
     }
-    m->flags[a / PAGE] = (unsigned char)f;
-    entries[a / PAGE] = hvf_user_descriptor(a, f);
+    /* Wine-style W^X emulation: a page that wants both is mapped with one
+     * side at a time; hvf_wx_flip() switches it on write/execute faults. */
+    unsigned effective = f;
+    if (f & HVF_PAGE_WX)
+        effective = (f & HVF_PAGE_WX_EXEC) ? (f & ~HVF_PAGE_W) : (f & ~HVF_PAGE_X);
+    m->flags[a / PAGE] = (unsigned short)f;
+    entries[a / PAGE] = hvf_user_descriptor(a, effective);
     m->dirty = 1;
+}
+
+/* Flip a W+X page between its writable and executable alias. Returns 1 when
+ * the page was switched (the caller must retry the faulting instruction). */
+int64_t hvf_wx_flip(struct hvf_memory *m, uint64_t addr, int want_exec)
+{
+    if (addr >= LIMIT) return 0;
+    uint64_t p = addr & ~(PAGE - 1);
+    unsigned f = m->flags[p / PAGE];
+    if (!(f & HVF_PAGE_WX)) return 0;
+    int is_exec = (f & HVF_PAGE_WX_EXEC) != 0;
+    if (!!want_exec == is_exec) return 0;
+    unsigned nf = want_exec ? (f | HVF_PAGE_WX_EXEC) : (f & ~HVF_PAGE_WX_EXEC);
+    set_page(m, p, nf);
+    return 1;
 }
 
 void hvf_memory_init(struct hvf_memory *m, uint64_t image_end)
@@ -84,13 +104,19 @@ static int page_range(uint64_t a, uint64_t len, uint64_t lo, uint64_t hi,
     return 1;
 }
 
-/* Linux prot flags; keep W^X even when the guest requests RWX. */
-static int guest_prot(uint64_t prot)
+/* Linux prot flags; W^X is emulated: a W+X request is stored in the flags
+ * (both W and X) and mapped as one side at a time (see hvf_wx_flip). */
+static int encode_prot(uint64_t prot)
 {
-    if (prot > 7 || (prot & 6) == 6) return -1;
     return (prot & 1 ? HVF_PAGE_R : 0) |
            (prot & 2 ? HVF_PAGE_R | HVF_PAGE_W : 0) |
            (prot & 4 ? HVF_PAGE_R | HVF_PAGE_X : 0);
+}
+
+static int guest_prot(uint64_t prot)
+{
+    if (prot > 7 || (prot & 6) == 6) return -1;
+    return encode_prot(prot);
 }
 
 #define MAP_FIXED_L 0x10ULL
@@ -188,7 +214,11 @@ int64_t hvf_mmap_file(struct hvf_memory *m, uint64_t hint, uint64_t len,
 int64_t hvf_mprotect(struct hvf_memory *m, uint64_t a, uint64_t len,
                      uint64_t prot)
 {
-    int f = guest_prot(prot);
+    /* W+X is emulated like Wine does on ARM64 macOS: keep the intent in the
+     * flags, map one side (RW initially) and flip on faults. */
+    int f = prot > 7 ? -1 : encode_prot(prot);
+    if (f > 0 && (f & (HVF_PAGE_W | HVF_PAGE_X)) == (HVF_PAGE_W | HVF_PAGE_X))
+        f |= HVF_PAGE_WX; /* both wanted: start on the writable side */
     uint64_t end;
     if (f < 0 || (a & (PAGE - 1))) return -22;
     if (!len) return 0;

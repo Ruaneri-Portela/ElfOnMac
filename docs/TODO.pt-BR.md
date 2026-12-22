@@ -33,6 +33,17 @@ pendências acionáveis. Mantenha as duas versões de idioma em sincronia.
       `--no-root`).
 - [ ] `getgroups` ainda não é suportado no HVF.
 
+## Firefox
+
+- [x] O ambiente definido pelo convidado sobrevive ao exec nos processos
+      filhos.
+- [x] O filho do fork não toca mais nos locks do registro compartilhado antes
+      de retornar.
+- [ ] A inicialização headless ainda gira depois do lançamento do processo de
+      conteúdo (`about:blank` nunca termina); o handshake de exec-info do
+      fork server falha de forma intermitente.
+- [ ] O teste VA-API do convidado não abre o render node (`renderDeviceFD`).
+
 ## Documentação
 
 - [x] `USAGE`, `TESTING` e `X11_PULSEAUDIO` atualizados em EN/PT-BR.

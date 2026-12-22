@@ -8,18 +8,28 @@ working record, not a claim of full Linux compatibility.
 
 | Item | Value |
 |---|---|
-| Target repository | ElfOnMac, branch `main`, commit `4f34393` |
-| Working tree at session start | dirty (user WIP in `README*.md`, `include/elfonmac.h`, `include/x18_abi.h`, `src/lib/bind/graphics/opengl.c`, `src/lib/core/loader.c`, `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/arm64/x18_abi.c`, `src/lib/proc/threading.c`, `src/lib/sys/virtual_memory.c`, `src/lib/syscall/linux_dispatch.c`, `tests/guest_vm_test.c`) |
+| Target repository | ElfOnMac, branch `main`, commit `a6f06c3` |
+| Working tree at session start | dirty: 52 modified files and 10 untracked files of user WIP (~7.6k insertions; `git status --porcelain`). The WIP was preserved; this review only edited the files listed below. |
 | Host | macOS 27.3 (26C62), Apple Silicon (arm64) |
 | Compiler | Apple clang 21.0.0 (`clang-2100.5.3.3`) |
 | Guest architectures tested | Linux AArch64 natively; Linux x86-64 under Rosetta |
-| Guest rootfs | Alpine 3.25.0 (`assets/eom-alpine`, `assets/eom-alpine-x64`) |
-| Reference | PureDarwin `main` at `b22221f923484df3b9846618f70d6215970234fd` (confirmed with the GitHub API; the earlier snapshot in the brief is still the current revision) |
+| Guest rootfs | Alpine 3.25.1 arm64 (`assets/eom-alpine`), Alpine 3.25.0 x86-64 (`assets/eom-alpine-x64`) |
+| Reference | PureDarwin `src/Tools/elftrans`; GitHub API on 2026-12-22 reports tip `625c27b81722b2f266d574a6f624c2b115493751` (2026-12-21). The earlier snapshot `b22221f923484df3b9846618f70d6215970234fd` was the one read for semantics; `main` has moved since. |
 | Reference license | Every inspected `elftrans` file declares `SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause`, copyright The PureDarwin Project |
 
 No elftrans code was copied. The reference was read for semantics and the
 changes below were written independently against the Linux ABI (man pages,
 UAPI headers). ElfOnMac remains MIT.
+
+Baseline commands on this host:
+
+```
+cmake --build build -j8                 # arm64 launcher: OK
+ctest --test-dir build                  # 77 tests: 76 passed, 1 skipped, 0 failed
+cmake --build build-x64 -j8             # full x64 tree: FAILS linking
+                                       #   tests/gpu_vulkan_interop_test (pre-existing WIP)
+cmake --build build-x64 -j8 --target ElfOnMac   # x64 launcher: OK
+```
 
 ## Status matrix
 
@@ -60,16 +70,16 @@ NAT amd64 agree unless stated.
 | PI futexes / owner death | `syscalls.c` | `elf_futex_pi` (wait graph + cycle detection), `elf_futex_wait_requeue_pi`, `elf_futex_requeue_pi` (`threading.c`), routed by `hook_futex` | implemented + tested | implemented but unverified | implemented + tested | shared | No real priority boost |
 | Private vs shared futex | `syscalls.c` | `shared_futex.c:17-60`, `linux_dispatch.c:2105-2116` | partial | partial | partial | shared | Shared requeue/masks |
 | Robust futex list | `syscalls.c` | `hook_set/get_robust_list`, `elf_robust_list_exit` (`threading.c`), called from `os_exit`/`exit_group` | implemented + tested | implemented but unverified | implemented + tested | ignored (separate address space) | Deadlock-chain detection still missing |
-| clone / clone3 | `syscalls.c` | `linux_dispatch.c:5358-5524`, `12945-12960` | implemented but unverified | implemented but unverified | implemented but unverified | checkpoint fork | `set_tid` ignored |
+| clone / clone3 | `syscalls.c` | `linux_dispatch.c` `hook_clone3`, `amd64/syscall_hook.c` `do_clone3` | implemented + tested (arg validation) | implemented + tested (arg validation) | implemented + tested (arg validation) | checkpoint fork | `set_tid` now refused with EPERM instead of ignored |
 | CLONE_CHILD_CLEARTID | `syscalls.c` | `host_dispatch.c:478-497` | partial | partial | partial | shared | Cover thread kill/cancel |
-| eventfd | `events.c` | `linux_dispatch.c` eventfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | fork sharing still per process |
+| eventfd | `events.c` | `linux_dispatch.c` eventfd hooks, shared state | implemented + tested | implemented but unverified | implemented + tested | shared | dup/fork share the counter; SCM_RIGHTS still not recognized |
 | epoll | `events.c` | `linux_dispatch.c` epoll hooks | implemented + tested | implemented but unverified | implemented + tested | shared | EPOLLEXCLUSIVE ignored |
-| timerfd | `events.c` | `linux_dispatch.c` timerfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | TFD_TIMER_CANCEL_ON_SET ignored |
-| signalfd | `events.c` | `linux_dispatch.c` signalfd hooks | implemented + tested (1-31) | implemented but unverified | implemented + tested (1-31) | shared | Real-time signals 32-64 still missing |
+| timerfd | `events.c` | `linux_dispatch.c` timerfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | flags/timespec validated; actual clock-step cancellation not implemented |
+| signalfd | `events.c` | `linux_dispatch.c` signalfd hooks | implemented + tested (1-31 and RT 40) | implemented but unverified | implemented + tested (1-31 and RT 40) | shared | RT queue is bounded to 128 entries |
 | procfs `/proc/self` and `/proc/<pid>` | `procfs.c` | `src/lib/fs/virtual_fs.c:1373-2282` | partial | partial | partial | shared | `/proc/self/auxv` added; fdinfo and task lists remain |
-| `/proc/<pid>/maps` | `procfs.c` | `virtual_fs.c:495-549` | implemented but unverified | implemented but unverified | implemented but unverified | shared | Peer pid is empty |
+| `/proc/<pid>/maps` | `procfs.c` | `virtual_fs.c` `proc_maps_string` | implemented + tested (self ranges) | implemented + tested (self ranges) | implemented + tested (self ranges) | shared | Peer pid is empty; stack and image ranges verified by `stack_relro_guest` |
 | `/proc/self/auxv` | `procfs.c` | `virtual_fs.c` (auxv handler) | implemented + tested | implemented but unverified | implemented + tested | shared | Guest fixture `tests/procfs_guest.c` |
-| process_vm_readv/writev | `procpeer.c` | `linux_dispatch.c` (`process_vm_copy`, peer server/client), `src/lib/proc/peer_channel.c` | implemented + tested | implemented but unverified | implemented + tested | shared (client only) | Same-session peers via the authorized channel |
+| process_vm_readv/writev | `procpeer.c` | `linux_dispatch.c` (`process_vm_copy`, peer server/client), `src/lib/proc/peer_channel.c` | implemented + tested | implemented but unverified | implemented + tested | shared (client only) | Same-session peers via the authorized channel; unrelated pid is EPERM, missing pid ESRCH |
 | AF_UNIX pathname | `net.c` | `linux_dispatch.c` socket hooks | implemented but unverified | implemented but unverified | implemented but unverified | shared | Now covered by the guest fixture |
 | AF_UNIX abstract namespace | `net.c:28-53` | `src/lib/net/abstract_unix.c`, `linux_dispatch.c` | implemented + tested | implemented but unverified | implemented + tested | shared | Session-scoped mapping (this change) |
 | SCM_RIGHTS | `net.c` | `linux_dispatch.c` cmsg translation | implemented + tested | implemented but unverified | implemented + tested | shared | Covered by the guest fixture |
@@ -346,7 +356,7 @@ the libc-level EOWNERDEAD path is not what the fixture validates.
 overflow `EAGAIN`, poll readiness, short-read `EINVAL`), epoll (LT vs ET,
 `EPOLLONESHOT` plus rearm, `EPOLLOUT`, timeout, user data, and
 `ADD/MOD/DEL` errors) and timerfd (one-shot, periodic accumulation,
-disarm, `TFD_TIMER_ABSTIME` and timerfd inside epoll). It found three
+disarm, `TFD_TIMER_ABSTIME` and timerfd inside epoll). It found four
 implementation bugs, now fixed in `src/lib/syscall/linux_dispatch.c`:
 
 - `epoll_ctl(EPOLL_CTL_DEL)` always succeeded; it now returns `ENOENT`
@@ -355,6 +365,10 @@ implementation bugs, now fixed in `src/lib/syscall/linux_dispatch.c`:
   `(epfd, fd)` registration list now reports `EEXIST`, and `MOD` reports
   `ENOENT` for an unregistered fd. The list follows `close`/`dup`; it is a
   hint because kqueue cannot answer these queries itself.
+- an `ADD` with no data filter (for example `EPOLLONESHOT` alone, the way
+  async-io arms a poller source before `MOD`) was not recorded, so the
+  following `MOD` failed with `ENOENT`; the registration is now kept even
+  when no kqueue filter is installed.
 - a one-shot timerfd reported kqueue's timer data (2) instead of Linux's
   single expiration; the expiration count now comes from the periodic
   bookkeeping only.
@@ -582,25 +596,126 @@ these sockets is covered by the SCM_RIGHTS fixture (a pipe descriptor);
 eventfd sharing across processes is still limited by the per-process
 eventfd tables.
 
+## Verification pass (2026-12-22)
+
+Every documented guest fixture was re-run on both engines at the baseline
+above (`python3 tests/guest_fixture.py --fixture <file>`): auxv, procfs,
+fp_signal, events, robust_futex, pi_futex, pi_requeue, gs_tls, signalfd,
+rt_signal, sigset64, rt_async, rt_sigreturn, sigframe, abstract_unix,
+stack_relro, aot and process_vm_peer passed on AArch64 and on x86-64 under
+Rosetta. `process_vm_guest` failed at the start of the pass; it passes after
+the fix below. The AOT fixture was run with `EOM_AOT_CACHE=0`, cold and warm
+`=1`; the RELRO fixture with `ELFONMAC_LIBC_STUB=1`.
+
+### process_vm error semantics (P1.3)
+
+The peer-channel code returned `ESRCH` for every pid without a published
+socket and left an unauthorized caller with a truncated reply (`EPROTO`).
+Linux distinguishes a pid that does not exist (`ESRCH`) from one that exists
+but may not be inspected (`EPERM`). `process_vm_peer()` now probes the pid and
+returns `EPERM` when it exists, and the peer server writes an `EPERM` status
+word before closing an unauthorized connection (`include/peer_channel.h`,
+`EOM_PEER_VM_EPERM`). `tests/process_vm_guest.c` and
+`tests/process_vm_peer_guest.c` pass on both engines, the latter reporting
+`unrelated peer denied (errno=1)`.
+
+### eventfd file-description sharing (P1.1)
+
+eventfd state was stored per descriptor index and copied on `dup()`, so
+duplicates and forked children had independent counters, flags and
+readiness tokens. The counter, reference count, `O_NONBLOCK` flag and
+semaphore mode now live in a `MAP_SHARED` pool
+(`eom_eventfd_state` in `linux_dispatch.c`); descriptors and forked
+processes reference the same state, and the last close releases it. Writes
+leave a readiness token, readers drain stale tokens instead of spinning, and
+semaphore reads keep the remaining count discoverable.
+`tests/events_guest.c` now checks that a write through a `dup()` is read from
+the original descriptor and that a forked child and parent see each other's
+writes; both architectures pass. `SCM_RIGHTS` transfer of an eventfd is
+still not recognized by the receiver (it sees a plain pipe).
+
+### clone3 argument validation (P0.4)
+
+Both clone3 implementations (shared `hook_clone3` for AArch64, `do_clone3`
+in `amd64/syscall_hook.c`) now bound the argument size (64..4096), verify the
+argument block is readable, require a zeroed extension tail, and refuse
+`set_tid` instead of silently creating a child with a different tid:
+`EINVAL` when `set_tid_size` is set without `set_tid`, `EPERM` otherwise.
+`tests/clone3_guest.c` covers size 0/63/4097, a bad pointer, a non-zero tail
+and both `set_tid` errors on both architectures.
+
+### timerfd flag and timespec validation (P1.1)
+
+`timerfd_settime` ignored its flags entirely. It now returns `EINVAL` for
+unknown flags, for `TFD_TIMER_CANCEL_ON_SET` without `TFD_TIMER_ABSTIME` or
+on a non-realtime timer, and for out-of-range `itimerspec` fields.
+`tests/events_guest.c` checks each case plus acceptance of
+`ABSTIME|CANCEL_ON_SET` on a `CLOCK_REALTIME` timer. Actual cancellation on a
+clock step is still not implemented because the guest cannot set the host
+clock; this stays documented rather than claimed.
+
+### signalfd realtime coverage (P1.1/P0.3)
+
+`tests/signalfd_guest.c` now also queues real-time signal 40 with
+`sigqueue`, checks poll readiness and reads the `signalfd_siginfo` signo and
+`ssi_int` payload. It passes on both engines, so the RT queue path is no
+longer only covered by `rt_signal_guest`.
+
+### RELRO in the libc-stub path (P0.1)
+
+The loader deliberately leaves `PT_GNU_RELRO` to the guest runtime, but the
+built-in libc stub has no guest runtime after `eom_libc_relocate()`. When the
+stub is in use, the loader now enforces RELRO after the `PT_LOAD` permission
+loop (`src/lib/core/loader.c`); interpreter and static-glibc paths are
+untouched. `tests/stack_relro_guest.c` now parses `/proc/self/maps` with
+`strtoul` instead of `sscanf` (the stub's variadic ABI on x86-64 is not
+implemented, which hid the result), and passes on both engines with
+`ELFONMAC_LIBC_STUB=1`: stack and image ranges are found and the RELRO range
+is not writable.
+
+### AMD64 `%fs` TLS access forms (P0.2)
+
+New `tests/fs_tls_guest.c`: it points `ARCH_SET_FS` at a controlled block and
+checks `%fs:0`, `%fs:+8`, `%fs:-8`, a register-based operand, a 32-bit
+destination read and a negative-displacement write, then restores the old
+FS base. It passes on x86-64 under Rosetta and reports success (nothing to
+test) on AArch64.
+
 ## Remaining limitations and next steps
 
 Ordered by expected value, from the audits above:
 
 1. An executable stack (`PT_GNU_STACK` with `PF_X`) is blocked by macOS's
    RWX policy; the loader falls back to a non-executable stack.
-2. `PT_GNU_RELRO` is not applied when a guest interpreter is present
-   (ld.so owns it) and has no dedicated test for ET_EXEC guests.
-3. The x86 and ARM64 signal frames now carry FP/SIMD state and apply
-   handler edits; guest `rt_sigreturn` is still a no-op, and
-   SA_NODEFER nesting and SA_RESTART/EINTR semantics are partial.
-4. Futex PI modes and robust-list owner death are missing (WAKE_OP is now implemented).
-5. Real-time signal delivery is not implemented.
-6. The persistent AOT cache component exists and is unit tested, but is
-   not yet consumed by the JIT; the existing JIT discovery is
-   Capstone-confirmed and should be kept.
-   Real-time signals are queued and consumable, but not delivered to guest
-   handlers asynchronously.
-7. The LDT probe is in place but integration is blocked on a native Intel host; `%gs` is virtualized only for the instruction forms the JIT recognizes, and there is no real priority inheritance for PI futexes.
+2. `PT_GNU_RELRO` is applied by ElfOnMac only when the libc stub is active.
+   With a guest interpreter or static glibc, ld.so/libc owns it (the loader
+   must not do it earlier). ET_EXEC coverage is now the RELRO fixture.
+3. The signal frames carry FP/SIMD state and apply handler edits, and
+   guest `rt_sigreturn` works, but `SA_NODEFER` nesting and true
+   `SA_RESTART`/remaining-time semantics are still partial. HVF guests do
+   not dispatch guest signal handlers.
+4. Shared (process-shared) futexes cover the basic operations; requeue and
+   bitset variants across real processes still need coverage. PI futexes
+   have no real priority inheritance.
+5. The optional libc stub is AArch64-only for variadic calls: on x86-64
+   `eom_cur_frame()` is NULL and the `guest_va_*` decoders assume the
+   AAPCS64 va_list, so `printf`/`sscanf`-style functions misbehave when
+   `ELFONMAC_LIBC_STUB=1` is forced on an x86-64 guest. Keep it opt-in on
+   that engine; implementing the SysV x86-64 va_list and frame layout is
+   the next step.
+6. eventfd descriptors transferred with `SCM_RIGHTS` are not re-identified
+   as eventfds by the receiver. epoll accepts `EPOLLEXCLUSIVE` but ignores
+   exclusivity (spurious wakeups are Linux-legal). timerfd validates
+   `CANCEL_ON_SET` but cannot cancel on a clock step.
+7. `clone3` refuses `set_tid`; pid selection is unavailable. `/proc/<pid>`
+   only exposes the current process, fdinfo and task lists are still
+   missing, and peer maps are empty.
+8. The LDT probe is in place but integration is blocked on a native Intel
+   host; `%gs` is virtualized only for the instruction forms the JIT
+   recognizes.
+9. The persistent AOT cache is opt-in (`EOM_AOT_CACHE=1`) until larger guests
+   are measured. The latest benchmark on BusyBox showed about 20% less
+   startup time, which is not enough evidence to change the default.
 
 AMD64 native (Intel Mac) validation was not possible on this host; the
 AMD64 column above reflects shared code plus Rosetta runs and is marked

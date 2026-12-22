@@ -10,6 +10,7 @@
 #include "guest_drm.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <unistd.h>
 
 typedef void *EGLDisplay;
@@ -46,7 +47,10 @@ typedef void *EGLImageKHR;
 #define EGL_WINDOW_BIT 0x0004
 #define EGL_RENDERABLE_TYPE 0x3040
 #define EGL_OPENGL_ES2_BIT 0x0004
+#define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #define EGL_OPENGL_BIT 0x0008
+#define EGL_CONTEXT_CLIENT_VERSION 0x3098
+#define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
 #define EGL_CONFIG_ID 0x3028
 #define EGL_NATIVE_VISUAL_ID 0x302E
 #define EGL_BUFFER_SIZE 0x3020
@@ -76,8 +80,9 @@ static s64 gl_call(u32 op, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 extern char *getenv(const char *);
 extern long write(int, const void *, unsigned long);
 static void trace(const char *fn, long a, long b) {
-  /* GLPROCDBG as well: EOM_* is filtered from guest exec environments. */
-  if (!getenv("EOM_EGL_TRACE") && !getenv("GLPROCDBG"))
+  /* GLPROCDBG as well: EOM_* is filtered from guest exec environments.
+   * EGL_TRACE uses the forwarded EGL_ prefix. */
+  if (!getenv("EOM_EGL_TRACE") && !getenv("GLPROCDBG") && !getenv("EGL_TRACE"))
     return;
   char buf[96];
   unsigned n = 0;
@@ -99,7 +104,7 @@ static void trace(const char *fn, long a, long b) {
 }
 
 static void trace_str(const char *fn, const char *s) {
-  if (!getenv("EOM_EGL_TRACE") && !getenv("GLPROCDBG"))
+  if (!getenv("EOM_EGL_TRACE") && !getenv("GLPROCDBG") && !getenv("EGL_TRACE"))
     return;
   char buf[160];
   unsigned n = 0;
@@ -140,10 +145,79 @@ static EGLDisplay current_display;
 static EGLSurface current_draw, current_read;
 static EGLContext current_context;
 static EGLSurface window_surface;
-/* Pbuffer surfaces are not X11 windows: the host must not treat their
- * sentinel handle as an XID. */
-static EGLSurface pbuffer_surface;
+/* Pbuffer surfaces carry bit 63 so they can never collide with an XID (or a
+ * stale surface handle) and the host never mistakes them for a window. */
+static unsigned pbuffer_count;
+static int surface_is_pbuffer(EGLSurface surface) {
+  return ((unsigned long)surface & (1ul << 63)) != 0;
+}
 static unsigned surface_width = 320, surface_height = 240;
+
+/* Advertised configs. The single-sampled config sorts first so apps that do
+ * not ask for multisampling keep the old behavior; the 2x/4x ones are backed
+ * by the bridge's multisampled FBO (resolved into the presentation texture on
+ * swap/present). The opaque EGLConfig handle is the id. */
+typedef struct {
+  EGLint id;
+  EGLint samples;
+  EGLint sample_buffers;
+} eom_egl_config;
+static const eom_egl_config egl_configs[] = {
+    {1, 0, 0},
+    {2, 2, 1},
+    {3, 4, 1},
+};
+#define EGL_CONFIG_COUNT ((EGLint)(sizeof(egl_configs) / sizeof(egl_configs[0])))
+static const eom_egl_config *config_from_handle(EGLConfig cfg) {
+  unsigned long id = (unsigned long)cfg;
+  for (EGLint k = 0; k < EGL_CONFIG_COUNT; k++)
+    if ((unsigned long)egl_configs[k].id == id)
+      return &egl_configs[k];
+  return 0;
+}
+/* Config of each live surface, so eglMakeCurrent can tell the host how many
+ * samples the bridge FBO needs and eglQuerySurface can answer for it. */
+#define EOM_EGL_MAX_SURFACES 32
+static struct {
+  EGLSurface handle;
+  EGLint samples;
+  EGLint config_id;
+} surface_configs[EOM_EGL_MAX_SURFACES];
+static unsigned surface_config_next;
+static void surface_config_set(EGLSurface surf, const eom_egl_config *cfg) {
+  if (!surf || !cfg)
+    return;
+  for (int k = 0; k < EOM_EGL_MAX_SURFACES; k++)
+    if (surface_configs[k].handle == surf) {
+      surface_configs[k].samples = cfg->samples;
+      surface_configs[k].config_id = cfg->id;
+      return;
+    }
+  surface_configs[surface_config_next].handle = surf;
+  surface_configs[surface_config_next].samples = cfg->samples;
+  surface_configs[surface_config_next].config_id = cfg->id;
+  surface_config_next = (surface_config_next + 1) % EOM_EGL_MAX_SURFACES;
+}
+static int surface_config_get(EGLSurface surf, EGLint *samples, EGLint *config_id) {
+  for (int k = 0; k < EOM_EGL_MAX_SURFACES; k++)
+    if (surface_configs[k].handle == surf) {
+      if (samples)
+        *samples = surface_configs[k].samples;
+      if (config_id)
+        *config_id = surface_configs[k].config_id;
+      return 1;
+    }
+  if (samples)
+    *samples = 0;
+  if (config_id)
+    *config_id = 0;
+  return 0;
+}
+static void surface_config_forget(EGLSurface surf) {
+  for (int k = 0; k < EOM_EGL_MAX_SURFACES; k++)
+    if (surface_configs[k].handle == surf)
+      surface_configs[k].handle = 0;
+}
 
 /* libGL may not be loaded yet: weak so libEGL can load alone. */
 extern void *glXGetProcAddressARB(const char *name) __attribute__((weak));
@@ -211,9 +285,13 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
   case EGL_VENDOR: return "ElfOnMac";
   case EGL_VERSION: return "1.5 ElfOnMac";
   case EGL_EXTENSIONS:
+    trace_str("extensions", "EGL_KHR_create_context EGL_KHR_surfaceless_context "
+              "EGL_EXT_platform_base EGL_KHR_image_base EGL_EXT_image_dma_buf_import");
+    /* EGL_EXT_platform_x11 is a display extension, not a client one: apps that
+     * see it in the client string (VLC) pass a pointer to the XID instead of
+     * the XID itself to eglCreatePlatformWindowSurfaceEXT. */
     return "EGL_KHR_create_context EGL_KHR_surfaceless_context "
-           "EGL_EXT_platform_base EGL_EXT_platform_x11 "
-           "EGL_KHR_image_base EGL_EXT_image_dma_buf_import";
+           "EGL_EXT_platform_base EGL_KHR_image_base EGL_EXT_image_dma_buf_import";
   case EGL_CLIENT_APIS: return "OpenGL_ES OpenGL";
   default: return "";
   }
@@ -227,16 +305,103 @@ EGLBoolean eglBindAPI(EGLenum api) {
   return 1;
 }
 EGLenum eglQueryAPI(void) { return bound_api; }
+/* Does a config satisfy every attribute the app asked for? Sizes and sample
+ * counts are minimums (EGL 1.5 §3.4.1), bitmasks must be subsets and
+ * EGL_CONFIG_ID/EGL_LEVEL/EGL_CONFIG_CAVEAT are exact; unknown attributes are
+ * ignored, as before. */
+static int config_matches(const eom_egl_config *cfg, const EGLint *attrib) {
+  for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) {
+    EGLint v = a[1];
+    switch (a[0]) {
+    case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE:
+    case EGL_ALPHA_SIZE:
+      if (8 < v) return 0;
+      break;
+    case EGL_BUFFER_SIZE:
+      if (32 < v) return 0;
+      break;
+    case EGL_DEPTH_SIZE:
+      if (24 < v) return 0;
+      break;
+    case EGL_STENCIL_SIZE:
+      if (8 < v) return 0;
+      break;
+    case EGL_SAMPLES:
+      if (cfg->samples < v) return 0;
+      break;
+    case EGL_SAMPLE_BUFFERS:
+      if (cfg->sample_buffers < v) return 0;
+      break;
+    case EGL_SURFACE_TYPE:
+      if ((v & (EGL_WINDOW_BIT | EGL_PBUFFER_BIT)) != v) return 0;
+      break;
+    case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT:
+      if ((v & (EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT_KHR | EGL_OPENGL_BIT)) != v)
+        return 0;
+      break;
+    case EGL_CONFIG_ID:
+      if (cfg->id != v) return 0;
+      break;
+    case EGL_CONFIG_CAVEAT: case EGL_TRANSPARENT_TYPE:
+      if (v != EGL_NONE) return 0;
+      break;
+    case EGL_LEVEL:
+      if (v != 0) return 0;
+      break;
+    case EGL_NATIVE_VISUAL_ID:
+      if (v && v != native_visual_id()) return 0;
+      break;
+    case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA:
+      if (v && cfg->samples) return 0;
+      break;
+    default:
+      break;
+    }
+  }
+  return 1;
+}
+
+/* EGL 1.5 sort precedence after EGL_CONFIG_CAVEAT (all our configs are
+ * NONE) and EGL_BUFFER_SIZE (equal): fewer sample buffers, then more samples,
+ * then the smaller config id. */
+static int config_better(const eom_egl_config *a, const eom_egl_config *b) {
+  if (a->sample_buffers != b->sample_buffers)
+    return a->sample_buffers < b->sample_buffers;
+  if (a->samples != b->samples)
+    return a->samples > b->samples;
+  return a->id < b->id;
+}
+
 EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrib, EGLConfig *configs,
                            EGLint size, EGLint *num) {
   trace("eglChooseConfig", (long)(dpy), (long)(num ? *num : -1));
-  (void)attrib;
   if (dpy != (EGLDisplay)1)
     return 0;
-  if (configs && size > 0)
-    configs[0] = (EGLConfig)1;
+  const eom_egl_config *matched[EGL_CONFIG_COUNT];
+  EGLint total = 0;
+  for (EGLint k = 0; k < EGL_CONFIG_COUNT; k++) {
+    if (!config_matches(&egl_configs[k], attrib))
+      continue;
+    EGLint pos = total++;
+    matched[pos] = &egl_configs[k];
+    while (pos > 0 && config_better(matched[pos], matched[pos - 1])) {
+      const eom_egl_config *tmp = matched[pos];
+      matched[pos] = matched[pos - 1];
+      matched[pos - 1] = tmp;
+      pos--;
+    }
+  }
+  if (!configs) {
+    /* Count-only query: report every match. */
+    if (num)
+      *num = total;
+    return 1;
+  }
+  EGLint written = total < size ? total : size;
+  for (EGLint k = 0; k < written; k++)
+    configs[k] = (EGLConfig)(unsigned long)matched[k]->id;
   if (num)
-    *num = 1;
+    *num = written;
   return 1;
 }
 EGLBoolean eglGetConfigs(EGLDisplay dpy, EGLConfig *configs, EGLint size, EGLint *num) {
@@ -244,7 +409,8 @@ EGLBoolean eglGetConfigs(EGLDisplay dpy, EGLConfig *configs, EGLint size, EGLint
 }
 EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig cfg, EGLint attr, EGLint *value) {
   trace("eglGetConfigAttrib", (long)(attr), (long)(value ? *value : -1));
-  if (dpy != (EGLDisplay)1 || cfg != (EGLConfig)1 || !value)
+  const eom_egl_config *info = config_from_handle(cfg);
+  if (dpy != (EGLDisplay)1 || !info || !value)
     return 0;
   switch (attr) {
   case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE: case EGL_ALPHA_SIZE:
@@ -252,18 +418,24 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig cfg, EGLint attr, EGLint
   case EGL_BUFFER_SIZE: *value = 32; break;
   case EGL_DEPTH_SIZE: *value = 24; break;
   case EGL_STENCIL_SIZE: *value = 8; break;
-  case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: *value = 0; break;
+  case EGL_SAMPLES: *value = info->samples; break;
+  case EGL_SAMPLE_BUFFERS: *value = info->sample_buffers; break;
   case EGL_SURFACE_TYPE: *value = EGL_WINDOW_BIT | EGL_PBUFFER_BIT; break;
   case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT:
-    *value = EGL_OPENGL_ES2_BIT | EGL_OPENGL_BIT; break;
-  case EGL_CONFIG_ID: *value = 1; break;
+    /* The bridge context is desktop OpenGL 4.1 core; ES2 and ES3 calls are
+     * served through the same entry points (the GLES shim translates
+     * ES shaders). The 2x/4x configs are backed by a multisampled bridge
+     * FBO resolved before presentation. */
+    *value = EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT_KHR | EGL_OPENGL_BIT; break;
+  case EGL_CONFIG_ID: *value = info->id; break;
   case EGL_NATIVE_VISUAL_ID: *value = native_visual_id(); break;
   case EGL_CONFIG_CAVEAT: case EGL_TRANSPARENT_TYPE: *value = EGL_NONE; break;
   case EGL_LEVEL: *value = 0; break;
   case EGL_MAX_PBUFFER_WIDTH: case EGL_MAX_PBUFFER_HEIGHT: case EGL_MAX_PBUFFER_PIXMAP:
     *value = 4096; break;
   case EGL_NATIVE_RENDERABLE: *value = 1; break;
-  case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA: *value = 1; break;
+  case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA:
+    *value = info->samples ? 0 : 1; break;
   case EGL_MIN_SWAP_INTERVAL: *value = 0; break;
   case EGL_MAX_SWAP_INTERVAL: *value = 1; break;
   default: *value = 0; break;
@@ -274,13 +446,34 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativeWindow
                                   const EGLint *attrib) {
   trace("eglCreateWindowSurface", (long)(win), (long)(0));
   (void)attrib;
-  if (dpy != (EGLDisplay)1 || cfg != (EGLConfig)1)
+  const eom_egl_config *info = config_from_handle(cfg);
+  if (dpy != (EGLDisplay)1 || !info)
     return 0;
   window_surface = (EGLSurface)win;
+  surface_config_set(window_surface, info);
   return window_surface;
 }
+/* Core/EXT platform variants: apps that ask eglGetProcAddress for these (VLC)
+ * would otherwise get NULL and never create a window surface. */
+EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig cfg, void *win,
+                                             const EGLint *attrib);
+EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig cfg, void *win,
+                                         const EGLint *attrib);
+EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig cfg, void *win,
+                                             const EGLint *attrib) {
+  /* For the X11 platform, the platform entry point takes a *pointer* to the
+   * X11 Window (unlike eglCreateWindowSurface, which takes the XID itself). */
+  EGLNativeWindowType xid = win ? *(EGLNativeWindowType *)win : 0;
+  trace("eglCreatePlatformWindowSurfaceEXT", (long)xid, (long)(win));
+  return eglCreateWindowSurface(dpy, cfg, xid, attrib);
+}
+EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig cfg, void *win,
+                                         const EGLint *attrib) {
+  return eglCreatePlatformWindowSurfaceEXT(dpy, cfg, win, attrib);
+}
 EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig cfg, const EGLint *attrib) {
-  if (dpy != (EGLDisplay)1 || cfg != (EGLConfig)1)
+  const eom_egl_config *info = config_from_handle(cfg);
+  if (dpy != (EGLDisplay)1 || !info)
     return 0;
   for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) {
     if (a[0] == EGL_WIDTH && a[1] > 0)
@@ -288,8 +481,9 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig cfg, const EGLint *
     else if (a[0] == EGL_HEIGHT && a[1] > 0)
       surface_height = (unsigned)a[1];
   }
-  pbuffer_surface = (EGLSurface)1;
-  return pbuffer_surface;
+  EGLSurface surface = (EGLSurface)((1ul << 63) | (unsigned long)++pbuffer_count);
+  surface_config_set(surface, info);
+  return surface;
 }
 /* Pixmap surfaces are not backed by this shim (the GL bridge presents to an
  * X11 window); the entry point exists so ES2 apps relocate and can fall back. */
@@ -298,11 +492,39 @@ EGLSurface eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativePixmap
   (void)dpy; (void)cfg; (void)pixmap; (void)attrib;
   return 0;
 }
+static EGLint context_client_version = 2;
 EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig cfg, EGLContext share,
                             const EGLint *attrib) {
   trace("eglCreateContext", (long)(dpy), (long)(attrib ? attrib[1] : -1));
-  (void)share; (void)attrib;
-  return dpy == (EGLDisplay)1 && cfg == (EGLConfig)1 ? (EGLContext)1 : 0;
+  (void)share;
+  if (getenv("ELFONMAC_DEBUG")) {
+    fprintf(stderr, "[EGLCTX] attribs:");
+    for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2)
+      fprintf(stderr, " %#x=%d", a[0], a[1]);
+    fprintf(stderr, "\n");
+  }
+  EGLint major = 2, minor = 0;
+  for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) {
+    if (a[0] == EGL_CONTEXT_CLIENT_VERSION) {
+      major = a[1];
+      minor = 0;
+    } else if (a[0] == EGL_CONTEXT_MINOR_VERSION_KHR) {
+      minor = a[1];
+    }
+  }
+  /* The host context is desktop GL 4.1 core: ES 3.x entry points and shaders
+   * are translated onto it, but nothing newer than ES 3.0 is claimed. */
+  if (major < 2)
+    major = 2;
+  if (major > 3)
+    major = 3;
+  if (major == 3 && minor > 0)
+    minor = 0;
+  context_client_version = major;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[EGLCTX] -> major=%d minor=%d client=%d\n", (int)major, (int)minor,
+            (int)context_client_version);
+  return dpy == (EGLDisplay)1 && config_from_handle(cfg) ? (EGLContext)1 : 0;
 }
 EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
   (void)dpy; (void)ctx;
@@ -312,8 +534,7 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surf) {
   (void)dpy;
   if (surf == window_surface)
     window_surface = 0;
-  if (surf == pbuffer_surface)
-    pbuffer_surface = 0;
+  surface_config_forget(surf);
   return 1;
 }
 EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
@@ -326,9 +547,12 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
   current_context = ctx;
   if (ctx && draw) {
     /* The host receives the drawable plus a flag saying whether it is an X11
-     * window (0) or an offscreen pbuffer sentinel (1). */
-    int offscreen = draw == pbuffer_surface && draw != window_surface;
-    gl_call(EGL_MAKECURRENT, (u64)draw, (u64)offscreen, 0, 0, 0, 0);
+     * window (0) or an offscreen pbuffer (1), and the sample count of the
+     * surface's EGL config so it can size the bridge FBO accordingly. */
+    EGLint samples = 0;
+    surface_config_get(draw, &samples, 0);
+    gl_call(EGL_MAKECURRENT, (u64)draw, (u64)surface_is_pbuffer(draw), (u64)samples,
+            0, 0, 0);
   }
   return 1;
 }
@@ -340,7 +564,7 @@ EGLDisplay eglGetCurrentDisplay(void) { return current_display; }
 EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
   (void)dpy;
   /* A pbuffer has no window to present to; swap is a no-op. */
-  if (surf && surf == pbuffer_surface && surf != window_surface)
+  if (surf && surface_is_pbuffer(surf))
     return 1;
   return gl_call(EGL_SWAP, 0, 0, 0, 0, 0, 0) != 0;
 }
@@ -349,15 +573,31 @@ EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
   return 1;
 }
 EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attr, EGLint *value) {
-  (void)dpy; (void)surf;
+  (void)dpy;
   if (!value)
     return 0;
-  if (attr == EGL_WIDTH)
+  EGLint samples = 0, config_id = 0;
+  surface_config_get(surf, &samples, &config_id);
+  switch (attr) {
+  case EGL_WIDTH:
     *value = (EGLint)surface_width;
-  else if (attr == EGL_HEIGHT)
+    break;
+  case EGL_HEIGHT:
     *value = (EGLint)surface_height;
-  else
+    break;
+  case EGL_CONFIG_ID:
+    *value = config_id;
+    break;
+  case EGL_SAMPLES:
+    *value = samples;
+    break;
+  case EGL_SAMPLE_BUFFERS:
+    *value = samples > 0 ? 1 : 0;
+    break;
+  default:
     *value = 0;
+    break;
+  }
   return 1;
 }
 EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surf, EGLint attr, EGLint value) {
@@ -365,8 +605,10 @@ EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surf, EGLint attr, EGLint
   return 1;
 }
 EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attr, EGLint *value) {
-  (void)dpy; (void)ctx; (void)attr;
-  if (value) *value = 0;
+  (void)dpy; (void)ctx;
+  if (!value)
+    return 0;
+  *value = attr == EGL_CONTEXT_CLIENT_VERSION ? context_client_version : 0;
   return 1;
 }
 /* Defined after eglGetProcAddress below. */
@@ -388,6 +630,7 @@ EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image);
   X(eglGetPlatformDisplayEXT) X(eglInitialize) X(eglTerminate) \
   X(eglQueryString) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
   X(eglGetConfigs) X(eglGetConfigAttrib) X(eglCreateWindowSurface) \
+  X(eglCreatePlatformWindowSurface) X(eglCreatePlatformWindowSurfaceEXT) \
   X(eglCreatePbufferSurface) X(eglCreatePixmapSurface) X(eglCreateContext) X(eglMakeCurrent) \
   X(eglQueryContext) X(eglQuerySurface) X(eglSwapBuffers) X(eglSwapInterval) \
   X(eglDestroySurface) X(eglDestroyContext) X(eglReleaseThread) \
@@ -474,6 +717,7 @@ EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
   }
   if (plane >= (int)d.num_planes)
     return 0;
+  trace("dmabuf-plane2", (long)plane, (long)d.num_planes);
   if (!width) width = (EGLint)d.width;
   if (!height) height = (EGLint)d.height;
   if (!fourcc) fourcc = (EGLint)d.fourcc;
@@ -496,9 +740,11 @@ EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
     image->planes[p].height = p ? (d.height + 1) / 2 : d.height;
   }
   if (d.flags & EOM_DRM_FLAG_CPU_PIXELS) {
-    unsigned size = image->planes[plane].width * image->planes[plane].height;
-    if (plane)
-      size *= 2; /* interleaved U/V bytes */
+    /* Row bytes come from the plane pitch: NV12 and P010 share the two-plane
+     * shape but P010 samples are 16-bit. */
+    unsigned pitch = image->planes[plane].pitch ? image->planes[plane].pitch
+                                                : image->planes[plane].width;
+    unsigned size = pitch * image->planes[plane].height;
     void *pixels = malloc(size);
     if (!pixels) {
       free(image);
@@ -511,6 +757,7 @@ EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
     }
     image->pixels = (uint64_t)(unsigned long)pixels;
   }
+  trace("dmabuf-image", (long)(unsigned long)image, (long)plane);
   return (EGLImageKHR)image;
 }
 EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {

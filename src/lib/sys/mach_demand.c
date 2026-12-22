@@ -169,12 +169,14 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
                                (mach_vm_address_t)pc, sizeof(ins),
                                (mach_vm_address_t)(uintptr_t)&ins,
                                &got) == KERN_SUCCESS && got == sizeof(ins)) {
+      uintptr_t moff = 0;
+      const char *mn = eom_module_name((uintptr_t)pc, &moff);
       if (getenv("EOM_DEMAND_DEBUG"))
-        fprintf(stderr, "[ILL] pc=%#llx ins=%#x\n",
-                (unsigned long long)pc, ins);
+        fprintf(stderr, "[ILL] pid=%d pc=%#llx %s+%#llx ins=%#x\n",
+                (int)getpid(), (unsigned long long)pc, mn ? mn : "?",
+                (unsigned long long)moff, ins);
       uint32_t op = ins & 0xffffffe0u;
-      if (op == 0xd5380000u || op == 0xd53b0020u || op == 0xd53b00e0u ||
-          (op & 0xfffff000u) == 0xd5380000u) {
+      if ((ins & 0xffe00000u) == 0xd5200000u) { /* MRS, any system reg */
         unsigned rt = ins & 31;
         uint64_t val = op == 0xd5380000u ? 0x410fd034ULL
                      : op == 0xd53b0020u ? 0x8444c004ULL

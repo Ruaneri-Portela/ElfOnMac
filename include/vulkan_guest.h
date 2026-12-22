@@ -190,6 +190,7 @@ typedef struct VkImageSubresourceLayout {
 #define VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003)
 #define VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR 1000074000
 #define VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR 1000074001
+#define VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR 1000074002
 #define VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT 0x00000001u
 /* Linux DRM PRIME fds in the guest are ElfOnMac descriptors; the DMA_BUF
  * handle type is accepted only for descriptors produced by this process. */
@@ -210,6 +211,15 @@ typedef struct VkMemoryFdPropertiesKHR {
   void *pNext;
   uint32_t memoryTypeBits;
 } VkMemoryFdPropertiesKHR;
+
+/* Export counterpart of VkImportMemoryFdInfoKHR: only memories created by
+ * importing one of the descriptors above can be exported. */
+typedef struct VkMemoryGetFdInfoKHR {
+  VkStructureType sType;
+  const void *pNext;
+  uint64_t memory;
+  uint32_t handleType;
+} VkMemoryGetFdInfoKHR;
 #define VK_PHYSICAL_DEVICE_TYPE_OTHER 0
 #define VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU 1
 #define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU 2
@@ -313,5 +323,6 @@ void vkCmdUpdateBuffer(void *command_buffer, void *dst_buffer, uint64_t dst_offs
                        uint64_t data_size, const void *data);
 VkResult vkGetMemoryFdPropertiesKHR(VkDevice device, uint32_t handle_type, int fd,
                                    VkMemoryFdPropertiesKHR *properties);
+VkResult vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *info, int *fd);
 
 #endif

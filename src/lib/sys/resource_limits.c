@@ -199,11 +199,10 @@ pid_t eom_guest_fork(void){
   }
   pid_t pid=fork();
   int saved=errno;
-  if (getenv("EOM_DEBUG_EXEC"))
-    fprintf(stderr, "[EXECDBG] eom_guest_fork pid=%d ret=%d\n", getpid(), (int)pid);
   if(pid==0){
+    /* Pos-fork, apenas estado local: o pai ja registrou este pid no guest e
+     * na sessao. Evite locks/alocacao aqui (outra thread pode tê-los). */
     memset(children,0,sizeof(children));
-    (void)eom_root_pid_add(getpid());
   }
   else if(pid>0){
     children[slot]=pid;
@@ -212,6 +211,8 @@ pid_t eom_guest_fork(void){
   }
   else __atomic_fetch_sub(&session->forks,1,__ATOMIC_RELAXED);
   pthread_mutex_unlock(&child_lock);
+  if (getenv("EOM_DEBUG_EXEC") && pid != 0)
+    fprintf(stderr, "[EXECDBG] eom_guest_fork pid=%d ret=%d\n", getpid(), (int)pid);
   errno=saved;return pid;
 }
 void eom_guest_reaped(pid_t pid){

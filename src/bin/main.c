@@ -1,5 +1,6 @@
 #include "elfonmac.h"
 #include "linuxfs.h"
+#include "pointer_lock.h"
 #include "x18_abi.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,6 +148,8 @@ int main(int argc, const char **argv)
 #endif
         if (guest_start >= 0)
             eom_title_reexec(filt[guest_start], argc, argv);
+        if (getenv("EOM_POINTER_LOCK"))
+            eom_pointer_lock_start();
         int result = eom_main(n, filt);
         free(filt);
         return result;

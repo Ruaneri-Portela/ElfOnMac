@@ -141,13 +141,22 @@ static int present_synced(Window win, const uint8_t *px, int w, int h, int fmt) 
   return ok;
 }
 
+static int compare_u64(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return x < y ? -1 : x > y;
+}
+
 static void benchmark(const char *label, int w, int h, int frames, int mode,
                       int buffers) {
   Window win = make_window(w, h);
   eom_x11_present_configure(mode, buffers);
   uint8_t *px = malloc((size_t)w * h * 4);
-  if (!px)
+  uint64_t *samples = calloc((size_t)frames, sizeof(*samples));
+  if (!px || !samples) {
+    free(px);
+    free(samples);
     return;
+  }
   fill_rgba(px, w, h, 3);
   /* Warm-up also forces the transport setup (SHM attach or fallback). */
   for (int i = 0; i < 5; i++)
@@ -156,21 +165,30 @@ static void benchmark(const char *label, int w, int h, int frames, int mode,
   XSync(dpy, False);
   uint64_t t0 = now_ns();
   int ok = 0;
-  for (int i = 0; i < frames; i++)
+  for (int i = 0; i < frames; i++) {
+    uint64_t t = now_ns();
     ok += eom_x11_present_window_fmt(dpy, win, px, (uint32_t)w, (uint32_t)h,
                                     (uint32_t)w * 4, EOM_X11_FMT_RGBA);
+    samples[i] = now_ns() - t;
+  }
   uint64_t t1 = now_ns();
   XSync(dpy, False);
   const char *backend = eom_x11_present_backend(dpy, win);
   double ms = (double)(t1 - t0) / 1e6 / frames;
   double mb = (double)w * h * 4 * frames / (1024.0 * 1024.0);
   double secs = (double)(t1 - t0) / 1e9;
+  qsort(samples, (size_t)frames, sizeof(*samples), compare_u64);
+  double p50 = (double)samples[frames * 50 / 100] / 1e6;
+  double p95 = (double)samples[frames * 95 / 100] / 1e6;
+  double p99 = (double)samples[frames * 99 / 100] / 1e6;
   printf("[x11-present bench] %-22s %4dx%-4d %-9s ring=%d frames=%d ok=%d "
-         "%.3f ms/frame %.1f MiB/s\n",
-         label, w, h, backend, buffers, frames, ok, ms, mb / (secs > 0 ? secs : 1));
+         "%.3f ms/frame p50=%.3f p95=%.3f p99=%.3f %.1f MiB/s\n",
+         label, w, h, backend, buffers, frames, ok, ms, p50, p95, p99,
+         mb / (secs > 0 ? secs : 1));
   eom_x11_present_configure(EOM_PRESENT_AUTO, 2);
   XDestroyWindow(dpy, win);
   XSync(dpy, False);
+  free(samples);
   free(px);
 }
 
@@ -262,7 +280,11 @@ int main(void) {
   benchmark("1080p shmfd ring3", 1920, 1080, 90, EOM_PRESENT_AUTO, 3);
   benchmark("1440p shmfd", 2560, 1440, 45, EOM_PRESENT_AUTO, 2);
   benchmark("4K shmfd", 3840, 2160, 24, EOM_PRESENT_AUTO, 2);
-  benchmark("1080p xputimage", 1920, 1080, 30, EOM_PRESENT_XPUTIMAGE, 2);
+  /* Compatibility transport, same sizes: the before/after comparison. */
+  benchmark("720p xputimage", 1280, 720, 120, EOM_PRESENT_XPUTIMAGE, 2);
+  benchmark("1080p xputimage", 1920, 1080, 90, EOM_PRESENT_XPUTIMAGE, 2);
+  benchmark("1440p xputimage", 2560, 1440, 45, EOM_PRESENT_XPUTIMAGE, 2);
+  benchmark("4K xputimage", 3840, 2160, 24, EOM_PRESENT_XPUTIMAGE, 2);
 
   /* ---- forced SysV MIT-SHM transport (EOM_SHMFD=0) ---- */
   eom_x11_present_shutdown();

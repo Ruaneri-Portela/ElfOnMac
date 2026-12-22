@@ -568,6 +568,22 @@ static present_xcb_slot *xcb_slot_acquire_locked(present_xcb *t) {
   for (int i = 0; i < t->slots; i++)
     if (t->slot[i].state == PRESENT_SLOT_FREE)
       return &t->slot[i];
+  /* O servidor pode nao entregar ShmCompletion (XQuartz em algumas versoes),
+   * ou entregar so para parte dos segmentos, ou o proprio convidado pode
+   * consumir os eventos na conexao compartilhada. Depois do reply do sync o
+   * servidor processou todos os PutImage anteriores, logo ja leu os
+   * segmentos e reutilizar e seguro. Mesma politica do caminho Xlib
+   * (slot_acquire_locked). */
+  if (g_xcb_shm_completion < 0) {
+    g_xcb_shm_completion = 0;
+    eom_gpu_caps_note_shm(1, 0);
+  }
+  for (int i = 0; i < t->slots; i++)
+    if (t->slot[i].state == PRESENT_SLOT_IN_FLIGHT)
+      t->slot[i].state = PRESENT_SLOT_FREE;
+  for (int i = 0; i < t->slots; i++)
+    if (t->slot[i].state == PRESENT_SLOT_FREE)
+      return &t->slot[i];
   return NULL;
 }
 #endif /* EOM_HAVE_XCB_SHM */
@@ -725,22 +741,22 @@ static int slot_acquire_locked(Display *dpy, present_window *w) {
   return -1;
 }
 
-/* Converte o frame top-down para o formato do XImage. */
+/* Converte o frame top-down para o formato do XImage, na posicao (dx,dy). */
 static void convert_frame(const uint8_t *src_base, uint32_t stride, int format,
-                          XImage *img, int width, int height) {
+                          XImage *img, int width, int height, int dx, int dy) {
   int flip = format == EOM_X11_FMT_RGBA_BOTTOMUP;
   int fast = img->bits_per_pixel == 32 && img->byte_order == LSBFirst &&
              img->red_mask == 0xff0000 && img->green_mask == 0xff00 &&
              img->blue_mask == 0xff;
   for (int y = 0; y < height; y++) {
-    uint32_t *dst = (uint32_t *)(void *)(img->data + (size_t)y * img->bytes_per_line);
+    uint32_t *dst = (uint32_t *)(void *)(img->data + (size_t)(y + dy) * img->bytes_per_line);
     const uint8_t *row = src_base + (size_t)(flip ? height - 1 - y : y) * stride;
     if (fast && format == EOM_X11_FMT_ARGB32) {
-      memcpy(dst, row, (size_t)width * 4);
+      memcpy(dst + dx, row, (size_t)width * 4);
     } else if (fast) {
       for (int x = 0; x < width; x++)
-        dst[x] = ((uint32_t)row[x * 4] << 16) | ((uint32_t)row[x * 4 + 1] << 8) |
-                 (uint32_t)row[x * 4 + 2];
+        dst[dx + x] = ((uint32_t)row[x * 4] << 16) | ((uint32_t)row[x * 4 + 1] << 8) |
+                      (uint32_t)row[x * 4 + 2];
     } else {
       for (int x = 0; x < width; x++) {
         unsigned long v = 0;
@@ -756,20 +772,23 @@ static void convert_frame(const uint8_t *src_base, uint32_t stride, int format,
                              : row[x * 4 + c];
           v |= ((src * range + 127) / 255 << shift) & mask;
         }
-        XPutPixel(img, x, y, v);
+        XPutPixel(img, x + dx, y + dy, v);
       }
     }
   }
 }
 
 #ifdef EOM_HAVE_XCB_SHM
-/* Alvo 32 bpp LSBFirst (depth 24); o transporte XCB so aceita esse caso. */
+/* Alvo 32 bpp LSBFirst (depth 24); o transporte XCB so aceita esse caso.
+ * dst_pitch e o pitch do segmento (largura da janela * 4). */
 static void convert_to_xcb(const uint8_t *src_base, uint32_t stride, int format,
-                           present_xcb *t, void *dst_base, int width, int height) {
+                           present_xcb *t, void *dst_base, unsigned dst_pitch,
+                           int width, int height, int dx, int dy) {
   int flip = format == EOM_X11_FMT_RGBA_BOTTOMUP;
   int fast = t->red_mask == 0xff0000 && t->green_mask == 0xff00 && t->blue_mask == 0xff;
   for (int y = 0; y < height; y++) {
-    uint32_t *dst = (uint32_t *)(void *)((uint8_t *)dst_base + (size_t)y * width * 4);
+    uint32_t *dst =
+        (uint32_t *)(void *)((uint8_t *)dst_base + (size_t)(y + dy) * dst_pitch + (size_t)dx * 4);
     const uint8_t *row = src_base + (size_t)(flip ? height - 1 - y : y) * stride;
     if (fast && format == EOM_X11_FMT_ARGB32) {
       memcpy(dst, row, (size_t)width * 4);
@@ -815,21 +834,31 @@ int eom_x11_present_window(Display *dpy, Window win, const uint8_t *rgba,
 int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *rgba,
                               uint32_t width, uint32_t height, uint32_t stride,
                               int format) {
+  return eom_x11_present_window_fmt_at(dpy, win, rgba, width, height, stride, format, 0, 0);
+}
+
+int eom_x11_present_window_fmt_at(Display *dpy, Window win, const uint8_t *rgba,
+                                 uint32_t width, uint32_t height, uint32_t stride,
+                                 int format, int dx, int dy) {
   if (!dpy || !win || !rgba || !present_size_ok(width, height) ||
-      stride < width * 4)
+      stride < width * 4 || dx < 0 || dy < 0)
     return 0;
   uint64_t t0 = now_ns();
   int ok = 0;
+  const char *why = "ok";
   pthread_mutex_lock(&g_present_lock);
   present_window *w = window_get_locked(dpy, win);
-  if (!w)
+  if (!w) {
+    why = "no-window";
     goto out;
+  }
   w->last_used = ++g_tick;
   /* Only a frame larger than the transport buffer forces a new window setup.
    * A smaller frame is clipped below: recreating on every size mismatch made
    * a viewport smaller than its window re-attach the SHM segments each frame,
    * so no ShmCompletion ever matched and the ring-full sync could block. */
-  if (width > (uint32_t)w->width || height > (uint32_t)w->height) {
+  if (width + (uint32_t)dx > (uint32_t)w->width ||
+      height + (uint32_t)dy > (uint32_t)w->height) {
     window_destroy(w);
     if (!window_setup_locked(dpy, win, w))
       goto out;
@@ -837,20 +866,24 @@ int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *rgba,
 #ifdef EOM_HAVE_XCB_SHM
   if (w->xcb_ok) {
     present_xcb_slot *s = xcb_slot_acquire_locked(&w->xcb);
-    if (!s)
+    if (!s) {
+      why = "no-xcb-slot";
       goto out;
+    }
     /* A window manager may still not have applied a requested resize: never
      * write past the transport buffer. The overlapping region is the same
-     * (0,0)-(pw,ph) policy used by the GL present path. */
-    uint32_t pw = width < (uint32_t)w->width ? width : (uint32_t)w->width;
-    uint32_t ph = height < (uint32_t)w->height ? height : (uint32_t)w->height;
+     * policy used by the GL present path. */
+    uint32_t pw = width < (uint32_t)(w->width - dx) ? width : (uint32_t)(w->width - dx);
+    uint32_t ph = height < (uint32_t)(w->height - dy) ? height : (uint32_t)(w->height - dy);
     if (!pw || !ph)
       goto out;
-    convert_to_xcb(rgba, stride, format, &w->xcb, s->addr, (int)pw, (int)ph);
+    convert_to_xcb(rgba, stride, format, &w->xcb, s->addr, (unsigned)w->width * 4,
+                   (int)pw, (int)ph, dx, dy);
     uint64_t t1 = now_ns();
     s->state = PRESENT_SLOT_IN_FLIGHT;
-    xcb_shm_put_image(g_xcb, w->win, w->xcb.gc, (uint16_t)pw, (uint16_t)ph,
-                      0, 0, (uint16_t)pw, (uint16_t)ph, 0, 0, (uint8_t)w->depth,
+    xcb_shm_put_image(g_xcb, w->win, w->xcb.gc, (uint16_t)w->width,
+                      (uint16_t)w->height, (int16_t)dx, (int16_t)dy, (uint16_t)pw,
+                      (uint16_t)ph, (int16_t)dx, (int16_t)dy, (uint8_t)w->depth,
                       XCB_IMAGE_FORMAT_Z_PIXMAP, 1, s->seg, 0);
     xcb_flush(g_xcb);
     uint64_t t2 = now_ns();
@@ -867,19 +900,19 @@ int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *rgba,
   if (slot < 0)
     goto out;
   present_slot *s = &w->slot[slot];
-  uint32_t pw = width < (uint32_t)w->width ? width : (uint32_t)w->width;
-  uint32_t ph = height < (uint32_t)w->height ? height : (uint32_t)w->height;
+  uint32_t pw = width < (uint32_t)(w->width - dx) ? width : (uint32_t)(w->width - dx);
+  uint32_t ph = height < (uint32_t)(w->height - dy) ? height : (uint32_t)(w->height - dy);
   if (!pw || !ph)
     goto out;
-  convert_frame(rgba, stride, format, s->image, (int)pw, (int)ph);
+  convert_frame(rgba, stride, format, s->image, (int)pw, (int)ph, dx, dy);
   uint64_t t1 = now_ns();
   if (w->shm_ok) {
     s->state = PRESENT_SLOT_IN_FLIGHT;
-    XShmPutImage(dpy, win, w->gc, s->image, 0, 0, 0, 0, pw, ph, True);
+    XShmPutImage(dpy, win, w->gc, s->image, dx, dy, dx, dy, pw, ph, True);
     XFlush(dpy);
     g_stats.shm_frames++;
   } else {
-    XPutImage(dpy, win, w->gc, s->image, 0, 0, 0, 0, pw, ph);
+    XPutImage(dpy, win, w->gc, s->image, dx, dy, dx, dy, pw, ph);
     XFlush(dpy);
     g_stats.put_frames++;
   }
@@ -892,6 +925,15 @@ int eom_x11_present_window_fmt(Display *dpy, Window win, const uint8_t *rgba,
 out:
   if (!ok)
     g_stats.errors++;
+  if ((!ok || getenv("EOM_X11_PRESENT_DEBUG")) && (getenv("ELFONMAC_DEBUG") || getenv("EOM_X11_PRESENT_DEBUG")))
+    fprintf(stderr, "[X11-PRESENT] fmt win=%#llx %ux%u ok=%d why=%s xcb=%d shm=%d ring=%d\n",
+            (unsigned long long)win, width, height, ok, why,
+#ifdef EOM_HAVE_XCB_SHM
+            w ? w->xcb_ok : 0,
+#else
+            0,
+#endif
+            w ? w->shm_ok : 0, w ? w->slots : 0);
   pthread_mutex_unlock(&g_present_lock);
   metrics_maybe_report();
   return ok;
