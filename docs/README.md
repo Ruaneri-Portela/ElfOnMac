@@ -7,6 +7,7 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | Topic | Reference |
 | --- | --- |
 | Installation, launch options, environment and limits | [Usage](USAGE.md) |
+| Display servers (stock/custom XQuartz, eomxserver, Wayland) | [Display servers](DISPLAY_SERVERS.md) |
 | Display and audio forwarding (X11, PulseAudio) | [X11 and PulseAudio](X11_PULSEAUDIO.md) |
 | X11 presentation (MIT-SHM, caching, measurements) | [X11 presentation](X11_PRESENTATION.md) |
 | Loader, JIT, ABI adapters and subsystem boundaries | [Architecture](ARCHITECTURE.md) |

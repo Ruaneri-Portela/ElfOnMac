@@ -1,6 +1,6 @@
 # Apresentação X11: transporte MIT-SHM por fd, cache e medições
 
-[English](X11_PRESENTATION.md)
+[English](X11_PRESENTATION.md) · [Servidores de display](DISPLAY_SERVERS.pt-BR.md)
 
 Este documento descreve o caminho de apresentação implementado em
 `src/lib/bind/graphics/x11_present.c` (interface em

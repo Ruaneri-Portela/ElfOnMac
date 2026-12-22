@@ -7,6 +7,7 @@ Leia [Uso](USAGE.pt-BR.md) primeiro para compilar e executar um convidado. A mat
 | Tópico | Referência |
 | --- | --- |
 | Instalação, opções, ambiente e limites | [Uso](USAGE.pt-BR.md) |
+| Servidores de display (XQuartz stock/custom, eomxserver, Wayland) | [Servidores de display](DISPLAY_SERVERS.pt-BR.md) |
 | Encaminhamento de display e áudio (X11, PulseAudio) | [X11 e PulseAudio](X11_PULSEAUDIO.pt-BR.md) |
 | Apresentação X11 (MIT-SHM, cache, medições) | [Apresentação X11](X11_PRESENTATION.pt-BR.md) |
 | Loader, JIT, adaptadores ABI e subsistemas | [Arquitetura](ARCHITECTURE.pt-BR.md) |

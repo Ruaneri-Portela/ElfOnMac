@@ -28,7 +28,7 @@ The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy
 ## Launch interface
 
 ```text
-ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11] [--pulseaudio] [--gpu] [--vaapi] [--sensors]
+ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -40,9 +40,10 @@ ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11] [--pulseaudio] 
 | `--no-root` | Forward the invoking user's uid/gid/groups to the guest instead of presenting `--root` as uid/gid 0 |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Repeatable directory mapping into an absolute guest path |
 | `--bind /absolute/path` | Map the same path in host and guest |
-| `--x11` | Verify the X11 display named by `DISPLAY` (XQuartz) and expose its socket and `XAUTHORITY` inside `--root`; aborts before the guest starts if the display is unusable |
+| `--x11[=MODE]` | Verify and forward X11. `MODE` is `auto` (default: `embedded` when `eomxserver` is available, otherwise the display named by `DISPLAY`), `xquartz` (force the host display) or `embedded` (start or reuse the shared `eomxserver`). Sockets and `XAUTHORITY` are exposed inside `--root`; aborts before the guest starts if the display is unusable. Graphical apps default to the host GPU shims (Apple CGL OpenGL and Vulkan over MoltenVK/KosmicKrisp) when they are available; `EOM_NO_GPU=1` keeps the guest Mesa stack |
 | `--pulseaudio` | Verify the PulseAudio server (Unix socket from `PULSE_SERVER`, `PULSE_RUNTIME_PATH` or `XDG_RUNTIME_DIR`) with `PULSE_COOKIE`, mask it at `/dev/pulseaudio/native` with the cookie and client config and forward them; aborts before the guest starts if the server is unreachable |
-| `--gpu` | Bind the guest GPU shims at `/run/eom/gl`, enable host GPU OpenGL/OpenCL and expose Vulkan/MoltenVK and OpenAL when present. Uses `ELFONMAC_LIB_PATH` or `modules/gpu` beside the launcher |
+| `--wayland` | Find a running Wayland compositor (Cocoa-Way by default), mask its socket at `/dev/wayland/<name>` and set an absolute guest `WAYLAND_DISPLAY` (also selects SDL's Wayland driver when `SDL_VIDEODRIVER` is unset); aborts before the guest starts if no socket is found |
+| `--gpu` | Bind the guest GPU shims at `/run/eom/gl`, enable host GPU OpenGL/OpenCL and expose Vulkan/MoltenVK and OpenAL when present. Uses `ELFONMAC_LIB_PATH` or `modules/gpu` beside the launcher. Implied by `--x11` unless `EOM_NO_GPU=1`; `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` select a specific Vulkan ICD (MoltenVK or KosmicKrisp) |
 | `--vaapi` | Bind the VA-API shims at `/run/eom/vaapi` and configure libva to load the VideoToolbox driver. Uses `modules/va` beside the launcher or `ELFONMAC_VAAPI_LIB_PATH` |
 | `--sensors` | Expose host sensors in the guest `/sys`: the battery under `/sys/class/power_supply` and AppleSMC temperatures/fans as `/sys/class/hwmon/hwmon0` (`applesmc`). Off by default; without it neither tree is generated |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
@@ -120,6 +121,7 @@ With `--root DIR` the guest is confined to `DIR` plus the declared binds:
 - **/dev**: a synthetic directory under the session tmp root (`EOM_TMP_DIR`, stable across execs) exposes host devices under Linux names: `null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`, `pts/N` (mapped to `ttysNNN`), `stdin`/`stdout`/`stderr`, and `sd[a-z][N]` aliases for `/dev/disk*`. The rootfs `/dev` contents are not shown.
 - **/tmp**: the rootfs `DIR/tmp` by default; `--tmp DIR2` forces `DIR2` instead (also in non-chroot runs).
 - **Mounts**: `/proc/mounts`, `/proc/self/mounts` and `/proc/<pid>/mountinfo` list only `/dev/eom /` plus the binds, never the host mount table. Bind sources are reported under `/dev/eom/<name>`, and host paths in `/proc/<pid>/maps` are rewritten to the guest view (`/dev/eom/<name>` when outside the root).
+- **/dev/eom**: the launcher node. `/dev/eom PROGRAM` execs PROGRAM inside the same root, binds and credentials; it never falls back to a macOS binary.
 - **Processes**: `/proc` lists processes from guest sessions using the same root directory (plus virtual pid 1), including across separate launcher instances; sessions using different roots stay hidden. `/proc/<pid>` for unrelated host processes is not materialized. This is visibility emulation, not a security boundary.
 - **Blocks**: `/proc/partitions` and `/sys/block` are derived from the mapped `/dev` (`sd*`), not from host disks.
 - **Credentials**: `/proc` status files report uid/gid 0 (root); `id`, `setuid` and friends use the virtual credential layer. With `--no-root` the guest sees the invoking user (uid/gid/groups and passwd/group entries) instead, while the root remains the same.
@@ -246,7 +248,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_SKIP_FUTEX_WAKE=1` | Ignore futex wake calls |
 | `EOM_ALLOC_CHECK=1` | Allocation canaries |
 | `EOM_GL_HARDWARE=1` | Force the hardware CGL OpenGL path (set by `--gpu`) |
-| `ELFONMAC_VULKAN_LIBRARY` | MoltenVK dylib used by the Vulkan shim (auto-detected when unset) |
+| `ELFONMAC_VULKAN_LIBRARY` | MoltenVK or KosmicKrisp Vulkan library used by the Vulkan shim (ICD manifests in the standard directories and `~/VulkanSDK` are auto-detected when unset) |
 
 Standard variables inherit the host value: `HOME`, `TMPDIR`, `DISPLAY`,
 `XAUTHORITY`, `LD_LIBRARY_PATH`, `LD_BIND_NOW`, `POSIXLY_CORRECT`, and the
@@ -408,19 +410,24 @@ The current driver supports progressive 8-bit 4:2:0 NV12: H.264, HEVC,
 VP9 Profile 0, AV1 Profile 0 and Baseline JPEG decoding, H.264, HEVC and
 JPEG encoding, and single-reference decoding per list. AV1 and VP9
 encode entry points appear only when the running macOS VideoToolbox
-provides such an encoder. DMA-BUF export, zero-copy rendering, Wayland,
+provides such an encoder. DMA-BUF export outside ElfOnMac,
 10-bit/4:4:4 profiles and non-4:2:0 JPEG are outside this implementation;
+zero-copy interop is available through the ElfOnMac DRM descriptor (EGL
+image import) and a libva Wayland display frontend.
 ProRes has no VA-API profile. The round-trip test and desktop sweep are
 described in [Testing](TESTING.md).
 
 ### Graphical apps with `--x11` and `--pulseaudio`
 
 See [X11 and PulseAudio](X11_PULSEAUDIO.md) for the complete setup guide
-(starting XQuartz and PulseAudio, verification and troubleshooting).
+(starting XQuartz and PulseAudio, verification and troubleshooting), and
+[Display servers](DISPLAY_SERVERS.md) for choosing between stock/custom
+XQuartz, `eomxserver` and Wayland.
 
-`--x11` checks that the XQuartz display in `DISPLAY` can be opened, forwards
-its socket and `XAUTHORITY` into the root, and fails with a clear error before
-starting the guest if it cannot. Both are masked into the guest VFS (no bind
+`--x11` checks that the selected X11 display can be opened (the host
+`DISPLAY` by default, or the shared `eomxserver` with `embedded`/`auto`),
+forwards its socket and `XAUTHORITY` into the root, and fails with a clear
+error before starting the guest if it cannot. Both are masked into the guest VFS (no bind
 mount, no symlink): `/dev/x11` holds the display socket and `Xauthority` (the
 guest's `XAUTHORITY`). `--pulseaudio` checks that the PulseAudio server
 answers with `PULSE_COOKIE` and exposes its native socket at
@@ -445,3 +452,31 @@ export PULSE_SERVER=unix:${XDG_RUNTIME_DIR:-$HOME/.config/pulse}/pulse/native
 Use `DISPLAY=unix/:0` when an app falls back to MIT-SHM: ordinary Xlib drawing
 works, while shared-memory images cannot attach to the guest's emulated SysV
 segments.
+
+### Wayland apps with `--wayland`
+
+`--wayland` forwards a running Wayland compositor into the guest. The socket
+is masked under `/dev/wayland` and the guest receives an absolute
+`WAYLAND_DISPLAY`, so no network interface (not even loopback) is involved.
+The socket is looked up from `WAYLAND_DISPLAY` (absolute, or relative to
+`XDG_RUNTIME_DIR`), then in `$XDG_RUNTIME_DIR`, `$COCOA_WAY_RUNTIME_DIR`,
+`$TMPDIR/cocoa-way` and `/tmp/cocoa-way`. The last two match the runtime
+directory published by [Cocoa-Way](https://github.com/J-x-Z/cocoa-way), a
+native macOS Wayland compositor with a Metal renderer:
+
+```sh
+# Start Cocoa-Way first; it publishes $TMPDIR/cocoa-way/wayland-N.
+./build/ElfOnMac --root assets/eom-alpine --wayland \
+  /usr/bin/your-wayland-app
+```
+
+`wl_shm` clients work through the forwarded socket: guest memfd buffers
+travel over `SCM_RIGHTS` and Cocoa-Way maps them natively. With `--gpu`,
+the EGL/GLES shims render through Apple's CGL/Metal stack and present each
+frame through `wl_shm`; the Vulkan shim likewise presents MoltenVK
+swapchain images through the guest's Wayland surface (the guest owns the
+Wayland connection). Without `--gpu`, the guest Mesa stack
+(llvmpipe/lavapipe) is used. `--x11` can be combined for toolkits that
+fall back to X11. `tests/wayland/` contains small xdg-shell/`wl_shm` and
+GLES2 probes (`build.sh` cross-compiles them, `run.sh` runs them through
+`--wayland`).

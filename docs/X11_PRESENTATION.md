@@ -1,6 +1,6 @@
 # X11 presentation: MIT-SHM fd transport, caching and measurements
 
-[Português (BR)](X11_PRESENTATION.pt-BR.md)
+[Português (BR)](X11_PRESENTATION.pt-BR.md) · [Display servers](DISPLAY_SERVERS.md)
 
 This document describes the presentation path implemented in
 `src/lib/bind/graphics/x11_present.c` (interface in

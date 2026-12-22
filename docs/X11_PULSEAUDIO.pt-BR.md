@@ -1,6 +1,6 @@
 # X11 e PulseAudio
 
-[English](X11_PULSEAUDIO.md) · **Português (BR)** · [Uso](USAGE.pt-BR.md) · [Documentação](README.pt-BR.md)
+[English](X11_PULSEAUDIO.md) · **Português (BR)** · [Uso](USAGE.pt-BR.md) · [Servidores de display](DISPLAY_SERVERS.pt-BR.md) · [Documentação](README.pt-BR.md)
 
 Este guia mostra como dar display e áudio a um convidado Linux: como
 iniciar o XQuartz e o PulseAudio no Mac, como configurar o ambiente e

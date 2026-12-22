@@ -1,6 +1,6 @@
 # X11 and PulseAudio
 
-**English** · [Português (BR)](X11_PULSEAUDIO.pt-BR.md) · [Usage](USAGE.md) · [Documentation](README.md)
+**English** · [Português (BR)](X11_PULSEAUDIO.pt-BR.md) · [Usage](USAGE.md) · [Display servers](DISPLAY_SERVERS.md) · [Documentation](README.md)
 
 This guide shows how to give a Linux guest a display and audio: how to
 start XQuartz and PulseAudio on the Mac, how to set up the environment and
