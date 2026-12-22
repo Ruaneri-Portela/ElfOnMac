@@ -15,6 +15,8 @@
 #include "gpu_interop.h"
 
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 
@@ -218,6 +220,7 @@ void *eom_gpu_nv12_plane_iosurface_create(unsigned plane, unsigned width, unsign
  * Returns 0 on success. */
 int eom_gpu_nv12_plane_iosurface_fill(void *surface, void *pixel_buffer, unsigned plane,
                                      unsigned width, unsigned height) {
+  int trace = getenv("EOM_VAAPI_DEBUG") != NULL;
   if (!surface || !pixel_buffer || plane > 1 || !width || !height)
     return -1;
   CVPixelBufferRef frame = (CVPixelBufferRef)pixel_buffer;
@@ -225,8 +228,16 @@ int eom_gpu_nv12_plane_iosurface_fill(void *surface, void *pixel_buffer, unsigne
                       : (unsigned)CVPixelBufferGetWidth(frame);
   unsigned ph = plane ? (unsigned)(CVPixelBufferGetHeight(frame) + 1) / 2
                       : (unsigned)CVPixelBufferGetHeight(frame);
-  if (width != pw || height != ph)
+  /* The decoded buffer is coded-size padded (e.g. 1080 -> 1088 rows), while
+   * the VkImage covers the visible extent: copy the overlapping region. */
+  unsigned copy_w = width < pw ? width : pw;
+  unsigned copy_h = height < ph ? height : ph;
+  if (!copy_w || !copy_h) {
+    if (trace)
+      fprintf(stderr, "[GPU-NV12] plane=%u size mismatch dst=%ux%u src=%ux%u\n", plane, width,
+              height, pw, ph);
     return -1;
+  }
   int result = -1;
   pthread_mutex_lock(&gpu_lock);
   if (gpu_ready()) {
@@ -242,8 +253,11 @@ int eom_gpu_nv12_plane_iosurface_fill(void *surface, void *pixel_buffer, unsigne
     CVMetalTextureRef source = NULL;
     CVReturn status =
         texture ? CVMetalTextureCacheCreateTextureFromImage(NULL, gpu_texture_cache, frame, NULL,
-                                                            format, width, height, plane, &source)
+                                                            format, copy_w, copy_h, plane, &source)
                 : kCVReturnInvalidArgument;
+    if (trace)
+      fprintf(stderr, "[GPU-NV12] plane=%u dst=%ux%u copy=%ux%u texture=%d cv_status=%d\n", plane,
+              width, height, copy_w, copy_h, texture != nil, (int)status);
     if (status == kCVReturnSuccess) {
       @autoreleasepool {
         id<MTLCommandBuffer> command = [gpu_queue commandBuffer];
@@ -251,7 +265,7 @@ int eom_gpu_nv12_plane_iosurface_fill(void *surface, void *pixel_buffer, unsigne
         [encoder setComputePipelineState:gpu_copy_pipeline];
         [encoder setTexture:CVMetalTextureGetTexture(source) atIndex:0];
         [encoder setTexture:texture atIndex:1];
-        [encoder dispatchThreads:MTLSizeMake(width, height, 1)
+        [encoder dispatchThreads:MTLSizeMake(copy_w, copy_h, 1)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         [encoder endEncoding];
         [command commit];

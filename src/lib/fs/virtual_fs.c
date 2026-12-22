@@ -316,16 +316,39 @@ static int ifstat_get(const char *name, ifstat_t *st) {
 #else
   int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0};
 #endif
-  size_t need = 0;
-  if (sysctl(mib, 6, NULL, &need, NULL, 0) < 0 || !need)
-    return -1;
-  char *buf = malloc(need);
-  if (!buf)
-    return -1;
-  if (sysctl(mib, 6, buf, &need, NULL, 0) < 0) {
-    free(buf);
-    return -1;
+  /* One interface snapshot per short window: /sys/class/net/<if>/... asks
+   * once per attribute file, so a materialization pass would otherwise run
+   * the whole NET_RT_IFLIST2 sysctl hundreds of times. The buffer is never
+   * freed (process-lifetime snapshot, like lfs_ifaddrs) so a racing reader
+   * cannot see a dangling pointer. */
+  static char *snap;
+  static size_t snap_len;
+  static double snap_at;
+  struct timespec now_ts;
+  clock_gettime(CLOCK_MONOTONIC, &now_ts);
+  double now = now_ts.tv_sec * 1e3 + now_ts.tv_nsec / 1e6;
+  if (!snap || now - snap_at > 100.0) {
+    size_t need = 0;
+    if (sysctl(mib, 6, NULL, &need, NULL, 0) < 0 || !need)
+      return -1;
+    char *buf = malloc(need);
+    if (!buf)
+      return -1;
+    if (sysctl(mib, 6, buf, &need, NULL, 0) < 0) {
+      free(buf);
+      return -1;
+    }
+    snap = buf;
+    snap_len = need;
+    snap_at = now;
   }
+  char *buf = snap;
+  size_t need = snap_len;
+  /* Compare the wanted index directly: if_indextoname() per message made
+   * each lookup cost one syscall per interface on the host. */
+  unsigned want = if_nametoindex(name);
+  if (!want)
+    return -1;
   int found = -1;
   for (size_t off = 0; off + 4 <= need;) {
     struct if_msghdr *m = (struct if_msghdr *)(buf + off);
@@ -339,9 +362,7 @@ static int ifstat_get(const char *name, ifstat_t *st) {
          || type == RTM_IFINFO2
 #endif
          )) {
-      char iname[IFNAMSIZ] = {0};
-      if_indextoname(m->ifm_index, iname);
-      if (!strcmp(iname, name)) {
+      if (m->ifm_index == want) {
         st->flags = m->ifm_flags;
 #if defined(NET_RT_IFLIST2) && defined(RTM_IFINFO2)
         if (type == RTM_IFINFO2) {
@@ -380,7 +401,6 @@ static int ifstat_get(const char *name, ifstat_t *st) {
     }
     off += mlen;
   }
-  free(buf);
   return found;
 }
 

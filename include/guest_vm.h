@@ -32,5 +32,6 @@ int eom_vm_overlaps_registered_except(uintptr_t lo,uintptr_t hi,uintptr_t ex_lo,
 size_t eom_vm_bytes(void);
 int eom_vm_futex_shared(const void *addr);
 int eom_vm_query(const void *addr,uintptr_t *,uintptr_t *,int *,int *,int *);
+int eom_vm_query_try(const void *addr,uintptr_t *,uintptr_t *,int *,int *,int *);
 size_t eom_vm_find_word(uint64_t needle,uintptr_t *out,size_t max,size_t budget);
 #endif

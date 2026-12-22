@@ -2870,11 +2870,12 @@ static void print_help(const char *prog) {
 "  --bind HOST:GUEST          mount HOST at GUEST inside the root (repeatable)\n"
 "  --x11[=MODE]               verify and forward X11 (MODE: xquartz, embedded,\n"
 "                             auto; default auto). auto starts or reuses the\n"
-"                             custom eomxserver when available, else uses the\n"
-"                             host display; sockets under /dev/x11. Graphical\n"
-"                             apps default to the host GPU shims (Apple CGL\n"
-"                             OpenGL, Vulkan over MoltenVK/KosmicKrisp);\n"
-"                             EOM_NO_GPU=1 keeps the guest Mesa stack\n"
+"                             custom eomxserver when available, else the host\n"
+"                             display in DISPLAY; embedded forces it; sockets under\n"
+"                             /dev/x11. Graphical apps default to the host GPU\n"
+"                             shims (Apple CGL OpenGL, Vulkan over\n"
+"                             MoltenVK/KosmicKrisp); EOM_NO_GPU=1 keeps the\n"
+"                             guest Mesa stack\n"
 "  --pulseaudio               verify and forward PulseAudio\n"
 "                             (socket, cookie under /dev/pulseaudio)\n"
 "  --wayland                  forward the running Wayland compositor\n"
@@ -2923,7 +2924,7 @@ static void print_help(const char *prog) {
 "  EOM_NO_INPROC_EXEC=1      disable in-process exec (default ON in chroots)\n"
 "  EOM_BLOCK_SIGCHLD=1       strict POSIX SIGCHLD mask semantics\n"
 "  EOM_NO_SIGALTSTACK=1      do not expose the guest alternate signal stack\n"
-"  EOM_SYS_LAZY=1            materialize /sys lazily\n"
+"  EOM_SYS_EAGER=1          materialize /sys eagerly (default: on first access)\n"
 "  EOM_DEMAND_STACK=1        demand-grown guest stacks\n"
 "  EOM_JIT_WRITE_OPEN=1       keep the JIT writable\n"
 "  ELFONMAC_NOBRK=1          disable heap growth via brk\n"
@@ -3187,12 +3188,13 @@ int eom_main(int argc, const char **argv) {
         return 1;
       }
       enable_x11 = 1;
-      /* Bare --x11 prefers the custom MacXServer (eomxserver) when it is
-       * available and falls back to the host XQuartz display otherwise.
-       * --x11=xquartz still forces the host display. */
-      x11_mode = !mode || !strcmp(mode, "auto") ? 2
-                 : !strcmp(mode, "embedded")    ? 1
-                                               : 0;
+      /* Bare --x11 prefers the custom eomxserver (shared, idle-exiting)
+       * when it is available and falls back to the host XQuartz display.
+       * --x11=xquartz forces the host display; --x11=embedded forces the
+       * custom server. */
+      x11_mode = !mode || !strcmp(mode, "auto")     ? 2
+                 : !strcmp(mode, "embedded")       ? 1
+                                                  : 0;
       argv++;
       argc--;
       continue;
@@ -5749,9 +5751,13 @@ int eom_main(int argc, const char **argv) {
   }
   {
     extern void eom_sys_materialize(void);
-    /* /sys ja com todo o estado do loader inicializado: a materializacao no
-     * inicio de init_proc_fs pode falhar por depender desse estado. */
-    eom_sys_materialize();
+    /* /sys is built on first access by map_guest_path_at, which skips the
+     * ~200 ms tree build for the many guests that never read it.
+     * EOM_SYS_EAGER=1 keeps the old eager behaviour; it runs here, with all
+     * the loader state initialized, because an early build in init_proc_fs
+     * can fail on state it depends on. */
+    if (getenv("EOM_SYS_EAGER"))
+      eom_sys_materialize();
   }
   {
     /* Diagnostico: torna somente-leitura a pagina de um endereco do convidado

@@ -84,9 +84,10 @@ ARM64, run `sh scripts/alpine-browser.sh firefox` or
 temporary profiles, software rendering, `--net all`, reduced browser sandboxing
 and a one-hour timeout. Avoid sensitive sessions.
 
-`--x11` now prefers the shared `eomxserver` when it is available (started or
+`--x11` forwards the host XQuartz display named by `DISPLAY` by default;
+`--x11=auto` prefers the shared `eomxserver` when it is available (started or
 reused automatically, and it exits by itself once no `eom` process is
-connected); `--x11=xquartz` forces the XQuartz display named by `DISPLAY`.
+connected) and `--x11=embedded` forces it.
 `sh scripts/eom-bundle.sh` assembles `dist/eom.app` with the `eom` launcher,
 `eomxserver`, MoltenVK and the guest graphics modules.
 

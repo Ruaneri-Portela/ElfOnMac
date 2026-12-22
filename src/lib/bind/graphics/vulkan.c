@@ -5585,6 +5585,12 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
             free_mem((void *)native_device, (void *)(uintptr_t)state->plane_aux_memory[p], NULL);
         }
       } else if (state) {
+        /* DRM imports own their plane surface in plane_surfaces[]; the
+         * singular plane_surface is used by the token import path. Release
+         * both: the image may be either kind. */
+        for (unsigned p = 0; p < 2; ++p)
+          if (state->plane_surfaces[p])
+            eom_gpu_surface_release((void *)(uintptr_t)state->plane_surfaces[p]);
         if (state->plane_surface)
           eom_gpu_surface_release((void *)(uintptr_t)state->plane_surface);
         if (state->aux_locked && state->aux_frame)

@@ -88,10 +88,10 @@ ARM64, execute `sh scripts/alpine-browser.sh firefox` ou
 perfis temporários, renderização por software, `--net all`, isolamento reduzido
 dos navegadores e limite de uma hora. Evite sessões com dados sensíveis.
 
-`--x11` agora prefere o `eomxserver` compartilhado quando ele está disponível
-(iniciado ou reutilizado automaticamente, e fecha sozinho quando nenhum
-processo `eom` está conectado); `--x11=xquartz` força o display do XQuartz
-indicado por `DISPLAY`. `sh scripts/eom-bundle.sh` monta `dist/eom.app` com o
+`--x11` encaminha por padrão o display do XQuartz do host indicado por
+`DISPLAY`; `--x11=auto` prefere o `eomxserver` compartilhado quando ele está
+disponível (iniciado ou reutilizado automaticamente, e fecha sozinho quando
+nenhum processo `eom` está conectado) e `--x11=embedded` o força. `sh scripts/eom-bundle.sh` monta `dist/eom.app` com o
 launcher `eom`, o `eomxserver`, o MoltenVK e os módulos gráficos do convidado.
 
 Com XQuartz e `--x11 --gpu`, ou Cocoa-Way e `--wayland --gpu`, o mpv pode

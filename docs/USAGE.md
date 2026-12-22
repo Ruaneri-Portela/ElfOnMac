@@ -40,7 +40,7 @@ ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulse
 | `--no-root` | Forward the invoking user's uid/gid/groups to the guest instead of presenting `--root` as uid/gid 0 |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Repeatable directory mapping into an absolute guest path |
 | `--bind /absolute/path` | Map the same path in host and guest |
-| `--x11[=MODE]` | Verify and forward X11. `MODE` is `auto` (default: `embedded` when `eomxserver` is available, otherwise the display named by `DISPLAY`), `xquartz` (force the host display) or `embedded` (start or reuse the shared `eomxserver`). Sockets and `XAUTHORITY` are exposed inside `--root`; aborts before the guest starts if the display is unusable. Graphical apps default to the host GPU shims (Apple CGL OpenGL and Vulkan over MoltenVK/KosmicKrisp) when they are available; `EOM_NO_GPU=1` keeps the guest Mesa stack |
+| `--x11[=MODE]` | Verify and forward X11. `MODE` is `xquartz` (default: the host display named by `DISPLAY`), `auto` (prefer the shared `eomxserver` when available) or `embedded` (start or reuse the shared `eomxserver`). Sockets and `XAUTHORITY` are exposed inside `--root`; aborts before the guest starts if the display is unusable. Graphical apps default to the host GPU shims (Apple CGL OpenGL and Vulkan over MoltenVK/KosmicKrisp) when they are available; `EOM_NO_GPU=1` keeps the guest Mesa stack |
 | `--pulseaudio` | Verify the PulseAudio server (Unix socket from `PULSE_SERVER`, `PULSE_RUNTIME_PATH` or `XDG_RUNTIME_DIR`) with `PULSE_COOKIE`, mask it at `/dev/pulseaudio/native` with the cookie and client config and forward them; aborts before the guest starts if the server is unreachable |
 | `--wayland` | Find a running Wayland compositor (Cocoa-Way by default), mask its socket at `/dev/wayland/<name>` and set an absolute guest `WAYLAND_DISPLAY` (also selects SDL's Wayland driver when `SDL_VIDEODRIVER` is unset); aborts before the guest starts if no socket is found |
 | `--gpu` | Bind the guest GPU shims at `/run/eom/gl`, enable host GPU OpenGL/OpenCL and expose Vulkan/MoltenVK and OpenAL when present. Uses `ELFONMAC_LIB_PATH` or `modules/gpu` beside the launcher. Implied by `--x11` unless `EOM_NO_GPU=1`; `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` select a specific Vulkan ICD (MoltenVK or KosmicKrisp) |
@@ -157,7 +157,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_NO_INPROC_EXEC=1` | Disable in-process exec (it is the default inside chroots) |
 | `EOM_BLOCK_SIGCHLD=1` | Strict POSIX SIGCHLD mask semantics |
 | `EOM_NO_SIGALTSTACK=1` | Do not expose the guest alternate signal stack |
-| `EOM_SYS_LAZY=1` | Materialize `/sys` lazily |
+| `EOM_SYS_EAGER=1` | Materialize `/sys` eagerly at startup (default: on first access) |
 | `EOM_DEMAND_STACK=1` | Demand-grown guest stacks |
 | `EOM_JIT_WRITE_OPEN=1` | Keep the JIT region writable |
 | `ELFONMAC_NOBRK=1` | Disable heap growth via brk |

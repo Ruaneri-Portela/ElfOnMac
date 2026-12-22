@@ -521,6 +521,30 @@ static int rwx_elf_split_locked(uintptr_t addr, size_t size) {
   return 0;
 }
 
+/* Apply prot to a sub-host-page range. The effective host protection of a
+ * page is the union of prot and the protections of the registered ranges
+ * outside [lo,hi) that share the page, so a 4 KiB guard (PROT_NONE) never
+ * removes access from a neighbouring mapping and a committed 4 KiB never
+ * hides a guard. The registry still records the exact guest intent. */
+static int protect_subpage(uintptr_t lo, uintptr_t hi, int prot) {
+  uintptr_t p = lo & ~(uintptr_t)(page - 1);
+  uintptr_t end = (hi + page - 1) & ~(uintptr_t)(page - 1);
+  for (; p < end; p += page) {
+    int eff = prot;
+    for (size_t i = 0; i < count; i++) {
+      region *r = &regions[i];
+      if (r->hi <= p || r->lo >= p + page)
+        continue;
+      if (r->lo >= lo && r->hi <= hi)
+        continue; /* fully inside the request: represented by prot */
+      eff |= r->prot;
+    }
+    if (mprotect((void *)p, page, eff))
+      return -1;
+  }
+  return 0;
+}
+
 int eom_vm_protect(void *addr,size_t len,int prot){
   trace_op("protect",(uintptr_t)addr,len,prot);
   pthread_once(&once,init_once);
@@ -531,6 +555,11 @@ int eom_vm_protect(void *addr,size_t len,int prot){
   int jit_ok = 0;
   int split_done = 0;
   int cov = covered(lo,hi,0,0,0);
+  /* Darwin maps 16 KiB pages: several 4 KiB guest mappings share one host
+   * page. mprotect() only works on whole host pages, so a sub-page request
+   * must not take access away from (or give it to) its neighbours. Each
+   * host page gets the union of every protection requested inside it. */
+  int partial = page > 1 && (((lo | hi) & (page - 1)) != 0);
   /* Watch the latest multi-megabyte commit: later maps/unmaps/protects that
    * touch it are logged with the calling thread to find re-protections. */
   if(len>=0x200000&&getenv("ELFONMAC_DEBUG")){
@@ -543,7 +572,7 @@ int eom_vm_protect(void *addr,size_t len,int prot){
             (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,cov);
   if(!cov)rc=err(EPERM);
   else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
-  else if((rc=mprotect(addr,hi-lo,prot))){
+  else if((rc=partial?protect_subpage(lo,hi,prot):mprotect(addr,hi-lo,prot))){
     /* macOS arm64 refuses to add PROT_EXEC to ordinary anonymous memory
      * (W^X). MAP_JIT memory can be made executable, and a PROT_NONE
      * reservation has no contents to preserve, so replace it in place. This
@@ -835,6 +864,17 @@ static int query_locked(uintptr_t a, uintptr_t *lo, uintptr_t *hi, int *prot, in
 int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
   pthread_once(&once,init_once);
   pthread_mutex_lock(&lock);
+  int r=query_locked((uintptr_t)addr,lo,hi,prot,shared,anon);
+  pthread_mutex_unlock(&lock);
+  return r;
+}
+
+/* Non-blocking query for signal handlers: the interrupted thread may hold
+ * the registry lock, so never wait for it. 0 also covers contention. */
+int eom_vm_query_try(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
+  pthread_once(&once,init_once);
+  if (lock_try_spin())
+    return 0;
   int r=query_locked((uintptr_t)addr,lo,hi,prot,shared,anon);
   pthread_mutex_unlock(&lock);
   return r;

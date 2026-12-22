@@ -307,7 +307,7 @@ index af599d7..e6ceb34 100644
  }
 +
 diff --git a/Sources/SwiftXServerCore/CocoaWindowBridge.swift b/Sources/SwiftXServerCore/CocoaWindowBridge.swift
-index bdb4c38..15a3a2d 100644
+index bdb4c38..3fa3533 100644
 --- a/Sources/SwiftXServerCore/CocoaWindowBridge.swift
 +++ b/Sources/SwiftXServerCore/CocoaWindowBridge.swift
 @@ -46,6 +46,18 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
@@ -389,7 +389,32 @@ index bdb4c38..15a3a2d 100644
              // Resize the FlippedXView's backing bitmap to the new logical
              // dimensions so subsequent draws aren't clipped to the prior
              // size. autoresizingMask=[.width,.height] keeps the view's
-@@ -3140,6 +3179,16 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
+@@ -2855,11 +2894,24 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
+     public func setCursor(topLevel: UInt32, glyph: UInt16?) {
+         appendDeferred(topLevel: topLevel) { [weak self] in
+             guard let view = self?.slot(topLevel)?.view else { return }
++            view.setCursorAnimation([])
+             view.currentCursor = nsCursor(forXCursorGlyph: glyph)
+         }
+         flushTopLevel(topLevel)
+     }
+ 
++    public func setAnimatedCursor(topLevel: UInt32, frames: [CursorFrame]) {
++        appendDeferred(topLevel: topLevel) { [weak self] in
++            guard let view = self?.slot(topLevel)?.view else { return }
++            let resolved = frames.map {
++                (cursor: nsCursor(forXCursorGlyph: $0.sourceGlyph),
++                 delay: TimeInterval($0.delay) / 1000.0)
++            }
++            view.setCursorAnimation(resolved)
++        }
++        flushTopLevel(topLevel)
++    }
++
+     /// Set the NSWindow background color (and the view's live-resize fill color)
+     /// so newly-uncovered area during a drag shows the right color.
+     public func setTopLevelWindowBackground(id: UInt32, color: RGB16) {
+@@ -3140,6 +3192,16 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
      fileprivate func handleNSWindowResize(id: UInt32) {
          let view = slot(id)?.view
          guard let view = view else { return }
@@ -406,7 +431,7 @@ index bdb4c38..15a3a2d 100644
          let backingScale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
          let bounds = view.bounds
          let newLogicalW = Int((bounds.width * backingScale / CGFloat(scaleFactor)).rounded())
-@@ -3151,19 +3200,37 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
+@@ -3151,19 +3213,37 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
              // xterm to react to a zero-delta resize).
              return
          }
@@ -457,7 +482,7 @@ index bdb4c38..15a3a2d 100644
          fireResize(id: id, w: UInt16(min(newLogicalW, 65535)), h: UInt16(min(newLogicalH, 65535)))
      }
  
-@@ -3218,6 +3285,14 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
+@@ -3218,6 +3298,14 @@ public final class CocoaWindowBridge: WindowBridge, @unchecked Sendable {
      @MainActor
      fileprivate func handleNSWindowDidEndLiveResize(id: UInt32) {
          guard let view = slot(id)?.view else { return }
@@ -473,10 +498,48 @@ index bdb4c38..15a3a2d 100644
          let bounds = view.bounds
          let newLogicalW = Int((bounds.width * backingScale / CGFloat(scaleFactor)).rounded())
 diff --git a/Sources/SwiftXServerCore/FlippedXView.swift b/Sources/SwiftXServerCore/FlippedXView.swift
-index 6b1fdfc..8ccc897 100644
+index 6b1fdfc..9adfb0c 100644
 --- a/Sources/SwiftXServerCore/FlippedXView.swift
 +++ b/Sources/SwiftXServerCore/FlippedXView.swift
-@@ -530,13 +530,11 @@ public final class FlippedXView: NSView {
+@@ -91,6 +91,37 @@ public final class FlippedXView: NSView {
+         addCursorRect(bounds, cursor: currentCursor)
+     }
+ 
++    private var cursorAnimation: [(cursor: NSCursor, delay: TimeInterval)] = []
++    private var cursorAnimationIndex = 0
++    private var cursorAnimationTimer: Timer?
++
++    /// Start (or stop, with an empty list) an animated cursor. Callers are on
++    /// the main thread through CocoaWindowBridge.
++    func setCursorAnimation(_ frames: [(cursor: NSCursor, delay: TimeInterval)]) {
++        cursorAnimationTimer?.invalidate()
++        cursorAnimationTimer = nil
++        cursorAnimation = frames
++        cursorAnimationIndex = 0
++        guard let first = frames.first else { return }
++        currentCursor = first.cursor
++        guard frames.count > 1 else { return }
++        scheduleCursorFrame()
++    }
++
++    private func scheduleCursorFrame() {
++        guard cursorAnimation.count > 1 else { return }
++        let delay = max(0.01, cursorAnimation[cursorAnimationIndex].delay)
++        cursorAnimationTimer = Timer.scheduledTimer(
++            withTimeInterval: delay, repeats: false
++        ) { [weak self] _ in
++            guard let self, !self.cursorAnimation.isEmpty else { return }
++            self.cursorAnimationIndex =
++                (self.cursorAnimationIndex + 1) % self.cursorAnimation.count
++            self.currentCursor = self.cursorAnimation[self.cursorAnimationIndex].cursor
++            self.scheduleCursorFrame()
++        }
++    }
++
+     /// Paste sink. The bridge installs this; FlippedXView calls it when the
+     /// user invokes paste (Cmd-V) with the NSPasteboard's string content.
+     /// The session synthesises a KeyPress/KeyRelease pair per character so
+@@ -530,13 +561,11 @@ public final class FlippedXView: NSView {
              bitmapInfo: info
          ) else { return }
  
@@ -496,7 +559,7 @@ index 6b1fdfc..8ccc897 100644
  
          // NorthWest blit. The CGContext is in raw CG y-up coords here (no
 diff --git a/Sources/SwiftXServerCore/Listener.swift b/Sources/SwiftXServerCore/Listener.swift
-index 743910b..8d37a81 100644
+index 743910b..3c7b012 100644
 --- a/Sources/SwiftXServerCore/Listener.swift
 +++ b/Sources/SwiftXServerCore/Listener.swift
 @@ -36,6 +36,9 @@ public enum ListenerError: Error, Sendable {
@@ -555,7 +618,16 @@ index 743910b..8d37a81 100644
          fd = try createListenSocket(host: host, port: port)
          return try getActualPort(fd: fd)
      }
-@@ -255,6 +289,7 @@ public final class Listener: @unchecked Sendable {
+@@ -238,7 +272,7 @@ public final class Listener: @unchecked Sendable {
+         // bytes immediately before they go on the wire.
+         session.writeCallback = { bytes in
+             captureSink?.record(direction: .serverToClient, bytes: bytes)
+-            writeAllToSocket(clientFd, bytes)
++            writeAllToSocket(clientFd, bytes, fds: session.takePendingSendFDs())
+         }
+ 
+         let readSource = DispatchSource.makeReadSource(
+@@ -255,11 +289,18 @@ public final class Listener: @unchecked Sendable {
          sourcesLock.lock()
          activeSources[registryKey] = readSource
          sourcesLock.unlock()
@@ -563,7 +635,29 @@ index 743910b..8d37a81 100644
  
          readSource.setEventHandler {
              var readBuffer = [UInt8](repeating: 0, count: 65536)
-@@ -292,6 +327,7 @@ public final class Listener: @unchecked Sendable {
+-            let n = readBuffer.withUnsafeMutableBufferPointer { ptr -> Int in
+-                Darwin.read(clientFd, ptr.baseAddress, ptr.count)
++            let (n, fds) = readBuffer.withUnsafeMutableBytes { raw in
++                readWithAncillaryFDs(clientFd, into: raw)
++            }
++            if n > 0 && !fds.isEmpty {
++                // DRI3 hands buffer fds along with the request bytes.
++                session.enqueueReceivedFDs(fds)
++            } else if !fds.isEmpty {
++                for fd in fds { Darwin.close(fd) }
+             }
+             if n == 0 {
+                 sourceHolder.source?.cancel()
+@@ -276,7 +317,7 @@ public final class Listener: @unchecked Sendable {
+             let outBytes = session.feed(chunk)
+             if !outBytes.isEmpty {
+                 captureSink?.record(direction: .serverToClient, bytes: outBytes)
+-                writeAllToSocket(clientFd, outBytes)
++                writeAllToSocket(clientFd, outBytes, fds: session.takePendingSendFDs())
+             }
+             // Session marked itself unrecoverable (e.g., a bogus request
+             // length wedged the parse stream). Drain any outbound bytes
+@@ -292,6 +333,7 @@ public final class Listener: @unchecked Sendable {
              self?.sourcesLock.lock()
              self?.activeSources.removeValue(forKey: registryKey)
              self?.sourcesLock.unlock()
@@ -571,7 +665,106 @@ index 743910b..8d37a81 100644
              sessionLog?.log("client disconnected")
              // Per X11 spec, default close-down mode is DestroyAll — the
              // server destroys all the client's resources. The most visible
-@@ -342,6 +378,61 @@ private func writeAllToSocket(_ fd: Int32, _ bytes: [UInt8]) {
+@@ -325,14 +367,96 @@ private final class ReadSourceHolder: @unchecked Sendable {
+     init(source: DispatchSourceRead) { self.source = source }
+ }
+ 
++/// read(2) plus SCM_RIGHTS: returns the bytes read and any file descriptors
++/// sent alongside them (DRI3 buffer imports). fds are close-on-exec.
++private func readWithAncillaryFDs(
++    _ fd: Int32, into buffer: UnsafeMutableRawBufferPointer
++) -> (count: Int, fds: [Int32]) {
++    var iov = iovec(iov_base: buffer.baseAddress, iov_len: buffer.count)
++    var msg = msghdr()
++    msg.msg_iov = withUnsafeMutablePointer(to: &iov) { $0 }
++    msg.msg_iovlen = 1
++
++    var control = [UInt8](repeating: 0, count: 256)
++    var fds: [Int32] = []
++    let n: Int = control.withUnsafeMutableBytes { raw -> Int in
++        msg.msg_control = raw.baseAddress
++        msg.msg_controllen = socklen_t(raw.count)
++        let n = recvmsg(fd, &msg, 0)
++        guard n > 0 else { return Int(n) }
++        let controllen = Int(msg.msg_controllen)
++        var offset = 0
++        while offset + MemoryLayout<cmsghdr>.size <= controllen {
++            let header = raw.baseAddress!.advanced(by: offset)
++                .assumingMemoryBound(to: cmsghdr.self)
++            let len = Int(header.pointee.cmsg_len)
++            if len < MemoryLayout<cmsghdr>.size { break }
++            if header.pointee.cmsg_level == SOL_SOCKET
++                && header.pointee.cmsg_type == SCM_RIGHTS {
++                let count = (len - MemoryLayout<cmsghdr>.size) / MemoryLayout<Int32>.size
++                let data = UnsafeRawPointer(header)
++                    .advanced(by: MemoryLayout<cmsghdr>.size)
++                    .assumingMemoryBound(to: Int32.self)
++                for i in 0..<count {
++                    let received = data[i]
++                    _ = fcntl(received, F_SETFD, FD_CLOEXEC)
++                    fds.append(received)
++                }
++            }
++            offset += (len + 3) & ~3
++        }
++        return Int(n)
++    }
++    return (n, fds)
++}
++
+ /// Free-function socket writer. Called only from a session's protocolQueue
+ /// (either from the read source's event handler after `feed`, or from
+ /// `flushOutbound` invoked at the tail of an AppKit-side handler), so no
+ /// locking is needed.
+-private func writeAllToSocket(_ fd: Int32, _ bytes: [UInt8]) {
+-    guard !bytes.isEmpty else { return }
++/// sendmsg with SCM_RIGHTS. Returns bytes of payload written, or -1.
++private func sendBytesWithFDs(_ fd: Int32, _ bytes: [UInt8], _ fds: [Int32]) -> Int {
++    guard !fds.isEmpty else { return -1 }
++    var iov = iovec()
++    var msg = msghdr()
++    let dataBytes = fds.count * MemoryLayout<Int32>.size
++    let cmsgLen = MemoryLayout<cmsghdr>.size + dataBytes
++    let controlLen = (cmsgLen + 3) & ~3
++    var control = [UInt8](repeating: 0, count: controlLen)
++    return bytes.withUnsafeBytes { raw -> Int in
++        iov.iov_base = UnsafeMutableRawPointer(mutating: raw.baseAddress)
++        iov.iov_len = raw.count
++        msg.msg_iov = withUnsafeMutablePointer(to: &iov) { $0 }
++        msg.msg_iovlen = 1
++        return control.withUnsafeMutableBytes { ctrl -> Int in
++            let header = ctrl.baseAddress!.assumingMemoryBound(to: cmsghdr.self)
++            header.pointee.cmsg_len = socklen_t(cmsgLen)
++            header.pointee.cmsg_level = SOL_SOCKET
++            header.pointee.cmsg_type = SCM_RIGHTS
++            let data = UnsafeMutableRawPointer(header)
++                .advanced(by: MemoryLayout<cmsghdr>.size)
++                .assumingMemoryBound(to: Int32.self)
++            for (i, value) in fds.enumerated() { data[i] = value }
++            msg.msg_control = ctrl.baseAddress
++            msg.msg_controllen = socklen_t(controlLen)
++            return sendmsg(fd, &msg, 0)
++        }
++    }
++}
++
++private func writeAllToSocket(_ fd: Int32, _ bytes: [UInt8], fds: [Int32] = []) {
++    guard !bytes.isEmpty else {
++        for value in fds { Darwin.close(value) }
++        return
++    }
+     WireTrace.shared?.wrote(byteCount: bytes.count, peek: Array(bytes.prefix(8)))
+     var written = 0
++    if !fds.isEmpty {
++        let sent = sendBytesWithFDs(fd, bytes, fds)
++        for value in fds { Darwin.close(value) }
++        if sent < 0 { return }
++        written = sent
++    }
+     while written < bytes.count {
+         let w = bytes.withUnsafeBufferPointer { ptr -> Int in
+             Darwin.write(fd, ptr.baseAddress!.advanced(by: written), bytes.count - written)
+@@ -342,6 +466,61 @@ private func writeAllToSocket(_ fd: Int32, _ bytes: [UInt8]) {
      }
  }
  
@@ -634,10 +827,10 @@ index 743910b..8d37a81 100644
      let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
      guard fd >= 0 else { throw ListenerError.socketCreate(errno: errno) }
 diff --git a/Sources/SwiftXServerCore/PixelBuffer.swift b/Sources/SwiftXServerCore/PixelBuffer.swift
-index 2a91430..9b74ee3 100644
+index 2a91430..e1c0cbf 100644
 --- a/Sources/SwiftXServerCore/PixelBuffer.swift
 +++ b/Sources/SwiftXServerCore/PixelBuffer.swift
-@@ -63,6 +63,41 @@ public struct PixelBuffer {
+@@ -63,6 +63,43 @@ public struct PixelBuffer {
      /// save-under area).
      public let scaleFactor: Double
  
@@ -654,17 +847,19 @@ index 2a91430..9b74ee3 100644
 +    /// lifetime of the buffer; CGContext does not free external data.
 +    public init?(externalData: UnsafeMutableRawPointer,
 +                 width: Int, height: Int,
++                 bytesPerRow: Int? = nil,
 +                 format: ExternalFormat = .premultipliedARGB) {
 +        guard width > 0, height > 0 else { return nil }
++        let stride = bytesPerRow ?? width * 4
++        guard stride >= width * 4 else { return nil }
 +        let cs = CGColorSpaceCreateDeviceRGB()
-+        let bytesPerRow = width * 4
 +        let alpha: CGImageAlphaInfo = format == .opaqueBGRX ? .noneSkipFirst : .premultipliedFirst
 +        let info: UInt32 = alpha.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 +        guard let ctx = CGContext(
 +            data: externalData,
 +            width: width, height: height,
 +            bitsPerComponent: 8,
-+            bytesPerRow: bytesPerRow,
++            bytesPerRow: stride,
 +            space: cs,
 +            bitmapInfo: info
 +        ) else { return nil }
@@ -696,7 +891,7 @@ index 0fe5230..a927a18 100644
          }
      }
 diff --git a/Sources/SwiftXServerCore/ResourceTables.swift b/Sources/SwiftXServerCore/ResourceTables.swift
-index 1701863..473ae78 100644
+index 1701863..7873feb 100644
 --- a/Sources/SwiftXServerCore/ResourceTables.swift
 +++ b/Sources/SwiftXServerCore/ResourceTables.swift
 @@ -716,6 +716,17 @@ public final class PixmapTable: @unchecked Sendable {
@@ -717,6 +912,44 @@ index 1701863..473ae78 100644
      /// Drop the pixmap and free its pixel buffer (FreePixmap).
      public func remove(_ id: UInt32) {
          pixmaps.removeValue(forKey: id)
+@@ -773,14 +784,26 @@ public final class FontTable {
+ /// fg/bg colors and mask glyphs are ignored because we substitute NSCursor
+ /// system cursors at render time. The substitution happens on the bridge
+ /// side; this table just remembers the glyph for each id.
++public struct CursorFrame: Equatable, Sendable {
++    public var sourceGlyph: UInt16
++    /// Display time for this frame in milliseconds.
++    public var delay: UInt32
++    public init(sourceGlyph: UInt16, delay: UInt32) {
++        self.sourceGlyph = sourceGlyph; self.delay = delay
++    }
++}
++
+ public struct CursorEntry: Equatable, Sendable {
+     /// The cursor's XID.
+     public var id: UInt32
+     /// Source-glyph index from the X cursor font (e.g. XC_xterm = 152).
+     public var sourceGlyph: UInt16
++    /// Animation frames; empty for a static cursor. sourceGlyph mirrors the
++    /// first frame so existing static lookups keep working.
++    public var frames: [CursorFrame]
+     /// Builds a cursor entry from an XID and its cursor-font glyph index.
+-    public init(id: UInt32, sourceGlyph: UInt16) {
+-        self.id = id; self.sourceGlyph = sourceGlyph
++    public init(id: UInt32, sourceGlyph: UInt16, frames: [CursorFrame] = []) {
++        self.id = id; self.sourceGlyph = sourceGlyph; self.frames = frames
+     }
+ }
+ 
+@@ -797,6 +820,8 @@ public final class CursorTable {
+     public func remove(_ id: UInt32) { cursors.removeValue(forKey: id) }
+     /// Look up a cursor's source glyph by XID; nil if unknown.
+     public func glyph(_ id: UInt32) -> UInt16? { cursors[id]?.sourceGlyph }
++    /// Animation frames for a cursor; empty for static or unknown cursors.
++    public func frames(_ id: UInt32) -> [CursorFrame] { cursors[id]?.frames ?? [] }
+ 
+     /// Number of cursors currently tracked.
+     public var count: Int { cursors.count }
 diff --git a/Sources/SwiftXServerCore/ServerCoordinator.swift b/Sources/SwiftXServerCore/ServerCoordinator.swift
 index 4eb8224..ea660df 100644
 --- a/Sources/SwiftXServerCore/ServerCoordinator.swift
@@ -870,7 +1103,7 @@ index 4eb8224..ea660df 100644
      /// `lock`. PRIMARY (atom 1) is the only selection that matters in the
      /// xterm-on-u5 era; all selections are tracked anyway.
 diff --git a/Sources/SwiftXServerCore/ServerSession.swift b/Sources/SwiftXServerCore/ServerSession.swift
-index 96b1634..98d8fd7 100644
+index 96b1634..4046329 100644
 --- a/Sources/SwiftXServerCore/ServerSession.swift
 +++ b/Sources/SwiftXServerCore/ServerSession.swift
 @@ -1,4 +1,5 @@
@@ -952,7 +1185,47 @@ index 96b1634..98d8fd7 100644
          }
      }
  
-@@ -1859,6 +1889,231 @@ public final class ServerSession: @unchecked Sendable {
+@@ -1786,11 +1816,39 @@ public final class ServerSession: @unchecked Sendable {
+         return nil
+     }
+ 
++    /// Effective cursor XID for a window (walking the parent chain), or nil.
++    /// The Motif-scrollbar override is handled by the glyph path.
++    private func resolveCursorID(for window: UInt32) -> UInt32? {
++        if isMotifSkinnedScrollbar(window) { return nil }
++        var cur: UInt32? = window
++        while let id = cur, let entry = windows.get(id) {
++            if let cursorId = entry.cursor { return cursorId }
++            if entry.parent == config.rootWindowId || entry.parent == 0 { break }
++            cur = entry.parent
++        }
++        return nil
++    }
++
++    private func applyCursor(topLevel: UInt32, cursorID: UInt32) {
++        let frames = cursors.frames(cursorID)
++        if frames.count > 1 {
++            bridge?.setAnimatedCursor(topLevel: topLevel, frames: frames)
++        } else {
++            bridge?.setCursor(topLevel: topLevel, glyph: cursors.glyph(cursorID))
++        }
++    }
++
+     /// Push the effective cursor for `currentPointerWindow[topLevel]` to the
+     /// bridge. Called whenever the pointer's containing window changes (in
+     /// emitCrossings) and whenever a window's cursor attribute changes (in
+     /// ChangeWindowAttributes).
+     private func refreshCursor(topLevel: UInt32) {
++        if let window = currentPointerWindow[topLevel],
++           let cursorID = resolveCursorID(for: window),
++           cursors.frames(cursorID).count > 1 {
++            applyCursor(topLevel: topLevel, cursorID: cursorID)
++            return
++        }
+         let glyph = currentPointerWindow[topLevel].flatMap(resolveCursorGlyph(for:))
+         bridge?.setCursor(topLevel: topLevel, glyph: glyph)
+     }
+@@ -1859,6 +1917,268 @@ public final class ServerSession: @unchecked Sendable {
      static let shapeEventBase: UInt8 = 64       // ShapeNotify = shapeEventBase + 0
      static let shapeFirstError: UInt8 = 0
  
@@ -1181,10 +1454,47 @@ index 96b1634..98d8fd7 100644
 +    static let xkbMajorOpcode: UInt8 = 140
 +    static let xkbEventBase: UInt8 = 76
 +
++    // XInputExtension: XI1 version/device listing plus the XI2 version and
++    // device queries toolkits need. Two core master devices are reported;
++    // grabs and focus requests are accepted without moving real state.
++    static let xinputMajorOpcode: UInt8 = 141
++    static let xinputEventBase: UInt8 = 88
++
++    // DRI3: fd-passing buffer import. The server receives SCM_RIGHTS fds from
++    // the Listener and wraps memfd/file-backed buffers as pixmaps. GPU dma-buf
++    // descriptors that cannot be mmap'd are rejected honestly.
++    static let dri3MajorOpcode: UInt8 = 142
++    private var receivedFDs: [Int32] = []
++    private var pendingSendFDs: [Int32] = []
++    private var dri3Mappings: [UInt32: (address: UnsafeMutableRawPointer, size: Int)] = [:]
++    /// DRI3 fence id → imported fence fd (owned until the fence is exported
++    /// again or the client disconnects).
++    private var dri3Fences: [UInt32: Int32] = [:]
++
++    func enqueueReceivedFDs(_ fds: [Int32]) {
++        receivedFDs.append(contentsOf: fds)
++    }
++
++    private func takeReceivedFD() -> Int32? {
++        guard !receivedFDs.isEmpty else { return nil }
++        return receivedFDs.removeFirst()
++    }
++
++    /// Attach `fd` to the next bytes the Listener writes (DRI3 reply export).
++    func queueSendFD(_ fd: Int32) {
++        pendingSendFDs.append(fd)
++    }
++
++    func takePendingSendFDs() -> [Int32] {
++        let fds = pendingSendFDs
++        pendingSendFDs.removeAll()
++        return fds
++    }
++
      /// Emit PropertyNotify to a window if its event mask has
      /// PropertyChangeMask. Called from ChangeProperty (state=NewValue) and
      /// DeleteProperty (state=Deleted, only if the property existed). Per
-@@ -1982,11 +2237,11 @@ public final class ServerSession: @unchecked Sendable {
+@@ -1982,11 +2302,11 @@ public final class ServerSession: @unchecked Sendable {
          // correctly nil because all direct children went through unlink).
          for id in toRemove {
              SiblingChain.unlink(id, in: windows)
@@ -1198,7 +1508,16 @@ index 96b1634..98d8fd7 100644
          }
      }
  
-@@ -2875,6 +3130,32 @@ public final class ServerSession: @unchecked Sendable {
+@@ -2049,7 +2369,7 @@ public final class ServerSession: @unchecked Sendable {
+         log?.log("  GrabPointer window=0x\(String(r.grabWindow, radix: 16)) mask=0x\(String(r.eventMask, radix: 16)) ownerEvents=\(r.ownerEvents) cursor=0x\(String(r.cursor, radix: 16))")
+         // Push the grab cursor immediately; restored on Ungrab via refreshCursor.
+         if r.cursor != 0, let topLevel = topLevelAncestor(of: r.grabWindow) {
+-            bridge?.setCursor(topLevel: topLevel, glyph: cursors.glyph(r.cursor))
++            applyCursor(topLevel: topLevel, cursorID: r.cursor)
+         }
+         // Per X spec § 11.4 + R6 dix/events.c:761 (ActivatePointerGrab),
+         // emit crossing chain with mode=Grab from current pointer window
+@@ -2875,6 +3195,32 @@ public final class ServerSession: @unchecked Sendable {
          return argb
      }
  
@@ -1231,7 +1550,7 @@ index 96b1634..98d8fd7 100644
      /// Expand a ZPixmap depth=8 source (bpp=8, scanlines padded to 32 bits)
      /// into row-major BGRA bytes. Each source byte is a colormap index
      /// resolved by `resolve`. Returns nil if the source is too short.
-@@ -3530,6 +3811,17 @@ public final class ServerSession: @unchecked Sendable {
+@@ -3530,6 +3876,17 @@ public final class ServerSession: @unchecked Sendable {
          guard let target = validateDrawTarget(r.drawable, majorOpcode: PolyFillRectangle.opcode) else { return }
          guard validateGC(r.gc, majorOpcode: PolyFillRectangle.opcode) != nil else { return }
          guard let bridge = bridge else { return }
@@ -1249,7 +1568,7 @@ index 96b1634..98d8fd7 100644
          // Motif-skin hack: a fill into the xterm scrollbar window is the
          // stippled thumb. Suppress it; record the filled rows and repaint the
          // Motif slider over the reconstructed thumb extent instead.
-@@ -3803,6 +4095,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -3803,6 +4160,8 @@ public final class ServerSession: @unchecked Sendable {
              clipMaskOriginX: clipMaskOriginX,
              clipMaskOriginY: clipMaskOriginY
          )
@@ -1258,7 +1577,7 @@ index 96b1634..98d8fd7 100644
          // X11 spec: when GC has graphics-exposures=True, CopyArea must be
          // followed by GraphicsExpose events (one per obscured source
          // region) OR a single NoExpose if the source had no obscured
-@@ -3986,6 +4280,13 @@ public final class ServerSession: @unchecked Sendable {
+@@ -3986,6 +4345,13 @@ public final class ServerSession: @unchecked Sendable {
      }
  
      private func handleClearArea(_ r: ClearArea, byteOrder: ByteOrder) {
@@ -1272,7 +1591,7 @@ index 96b1634..98d8fd7 100644
          guard let entry = validateWindow(r.window, majorOpcode: ClearArea.opcode) else { return }
          // Motif-skin hack: a clear in the xterm scrollbar window is xterm
          // erasing the vacated part of the thumb. Suppress the normal trough
-@@ -4135,12 +4436,47 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4135,12 +4501,57 @@ public final class ServerSession: @unchecked Sendable {
      /// `protocolQueue` so the bridge's destroyTopLevel runs in the same
      /// thread context as session-state mutation.
      public func cleanupOnDisconnect() {
@@ -1306,6 +1625,16 @@ index 96b1634..98d8fd7 100644
 +        compositeRedirected.removeAll()
 +        compositeNamedPixmaps.removeAll()
 +        presentEventContexts.removeAll()
++        for fd in receivedFDs { close(fd) }
++        receivedFDs.removeAll()
++        for fd in pendingSendFDs { close(fd) }
++        pendingSendFDs.removeAll()
++        for (_, mapping) in dri3Mappings {
++            munmap(mapping.address, mapping.size)
++        }
++        dri3Mappings.removeAll()
++        for (_, fd) in dri3Fences { close(fd) }
++        dri3Fences.removeAll()
          // Revoke selection ownership held by ANY window this session created
          // (R6 dispatch.c:DeleteClientFromAnySelections). Without this,
          // GetSelectionOwner from another client would return a stale window
@@ -1321,7 +1650,7 @@ index 96b1634..98d8fd7 100644
          let revoked = coordinator.revokeSelections(ownedBy: allIds)
          if !revoked.isEmpty {
              log?.log("disconnect: revoked ownership of \(revoked.count) selection(s)")
-@@ -4161,7 +4497,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4161,7 +4572,7 @@ public final class ServerSession: @unchecked Sendable {
          // Snapshot top-level ids first (mutating windows during walk would
          // be a bug). Top-levels = direct children of the root window.
          let topLevels = windows.windows
@@ -1330,7 +1659,7 @@ index 96b1634..98d8fd7 100644
              .map { $0.key }
          log?.log("disconnect: destroying \(topLevels.count) top-level window(s)")
          for id in topLevels {
-@@ -4169,7 +4505,12 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4169,7 +4580,12 @@ public final class ServerSession: @unchecked Sendable {
                  id: id, byteOrder: bo,
                  sequence: sequenceNumber, outbound: outbound
              )
@@ -1344,7 +1673,7 @@ index 96b1634..98d8fd7 100644
          }
      }
  
-@@ -4297,7 +4638,30 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4297,7 +4713,30 @@ public final class ServerSession: @unchecked Sendable {
          case .lsbFirst: lenIn4 = UInt16(inbound[2]) | (UInt16(inbound[3]) << 8)
          case .msbFirst: lenIn4 = (UInt16(inbound[2]) << 8) | UInt16(inbound[3])
          }
@@ -1376,7 +1705,7 @@ index 96b1634..98d8fd7 100644
          guard totalSize >= 4 else {
              // length=0 leaves us unable to advance the stream — we don't
              // know how many bytes to skip. Per spec we may emit BadLength
-@@ -4313,10 +4677,24 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4313,10 +4752,24 @@ public final class ServerSession: @unchecked Sendable {
          }
          guard inbound.count >= totalSize else { return nil }
  
@@ -1402,7 +1731,7 @@ index 96b1634..98d8fd7 100644
          do {
              let request = try Request.decode(from: bytes, byteOrder: byteOrder)
              log?.log("req[\(sequenceNumber)] \(opcodeName(request))")
-@@ -4366,182 +4744,3087 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4366,72 +4819,3492 @@ public final class ServerSession: @unchecked Sendable {
          emitError(.request, majorOpcode: op)
      }
  
@@ -1424,41 +1753,6 @@ index 96b1634..98d8fd7 100644
 -            let mask = r.valueMask
 -            let read = { (bit: UInt32) -> UInt32? in
 -                ValueListReader.read(valueList: r.valueList, mask: mask, bit: bit, byteOrder: byteOrder)
--            }
--            let eventMask = read(CW.eventMask) ?? 0
--            // CWBackPixmap and CWBackPixel are alternatives; the reference
--            // X server applies value-mask bits in ascending order, so
--            // CWBackPixel (bit 1) wins when both are supplied with CWBackPixmap
--            // (bit 0). Resolve here: pixmap first, then let an explicit
--            // backPixel override.
--            let backPixel = read(CW.backPixel)
--            var backPixmapId: UInt32? = nil
--            var backPixmapParentRelative = false
--            var bgValidationError: XErrorCode? = nil
--            var bgValidationBadId: UInt32 = 0
--            if let pmRaw = read(CW.backPixmap) {
--                switch pmRaw {
--                case 0:    // None — leave all bg state nil; server won't paint
--                    break
--                case 1:    // ParentRelative
--                    backPixmapParentRelative = true
--                default:   // real pixmap id
--                    if let pix = pixmaps.get(pmRaw) {
--                        if pix.depth != r.depth {
--                            // BadMatch: pixmap depth must match window depth.
--                            bgValidationError = .match
--                        } else {
--                            backPixmapId = pmRaw
--                        }
--                    } else {
--                        bgValidationError = .pixmap
--                        bgValidationBadId = pmRaw
--                    }
--                }
--                // CWBackPixel in the same call overrides pixmap state.
--                if backPixel != nil {
--                    backPixmapId = nil
--                    backPixmapParentRelative = false
 +    private func emitShmError(_ code: XErrorCode, minor: UInt8, badResourceId: UInt32 = 0) {
 +        emitError(code, majorOpcode: Self.shmMajorOpcode,
 +                  badResourceId: badResourceId, minorOpcode: UInt16(minor))
@@ -1499,7 +1793,7 @@ index 96b1634..98d8fd7 100644
 +                    detachShmSegment(r.shmseg)
 +                } else {
 +                    emitShmError(.value, minor: minor, badResourceId: r.shmseg)
-                 }
++                }
 +
 +            case ShmMinor.putImage:
 +                let r = try ShmPutImage.decode(from: bytes, byteOrder: byteOrder)
@@ -1517,46 +1811,35 @@ index 96b1634..98d8fd7 100644
 +                emitError(.request, majorOpcode: Self.shmMajorOpcode,
 +                          minorOpcode: UInt16(minor))
              }
--            if let code = bgValidationError {
--                emitError(code, majorOpcode: CreateWindow.opcode, badResourceId: bgValidationBadId)
--                break
--            }
--            let borderPixel = read(CW.borderPixel)
--            let cursor = read(CW.cursor)
--            let overrideRedirect = (read(CW.overrideRedirect) ?? 0) != 0
--            // All the other CW* fields (synthesis #6 "ChangeWindowAttributes
--            // attribute drops"). Default values per X11 spec.
--            let bitGravity = UInt8(truncatingIfNeeded: read(CW.bitGravity) ?? 0)        // Forget
--            let winGravity = UInt8(truncatingIfNeeded: read(CW.winGravity) ?? 1)        // NorthWest
--            let backingStore = UInt8(truncatingIfNeeded: read(CW.backingStore) ?? 0)    // NotUseful
--            let backingPlanes = read(CW.backingPlanes) ?? ~UInt32(0)
--            let backingPixel = read(CW.backingPixel) ?? 0
--            let saveUnder = (read(CW.saveUnder) ?? 0) != 0
--            let colormapRaw = read(CW.colormap)
--            // CWColormap value 0 = CopyFromParent — store nil so the read
--            // path can fall back to the inherited / default cmap.
--            let colormap: UInt32? = (colormapRaw == 0) ? nil : colormapRaw
--            let doNotPropagateMask = UInt16(truncatingIfNeeded: read(CW.dontPropagate) ?? 0)
--            let entry = WindowEntry(
--                id: r.wid, parent: r.parent, depth: r.depth,
--                x: r.x, y: r.y, width: r.width, height: r.height,
--                borderWidth: r.borderWidth, windowClass: r.windowClass, visual: r.visual,
--                valueMask: mask, valueList: r.valueList,
--                mapped: false, eventMask: eventMask,
--                backPixel: backPixel,
--                backPixmapId: backPixmapId,
--                backPixmapParentRelative: backPixmapParentRelative,
--                borderPixel: borderPixel,
--                cursor: (cursor == 0) ? nil : cursor,
--                overrideRedirect: overrideRedirect,
--                bitGravity: bitGravity,
--                winGravity: winGravity,
--                backingStore: backingStore,
--                backingPlanes: backingPlanes,
--                backingPixel: backingPixel,
--                saveUnder: saveUnder,
--                colormap: colormap,
--                doNotPropagateMask: doNotPropagateMask
+-            let eventMask = read(CW.eventMask) ?? 0
+-            // CWBackPixmap and CWBackPixel are alternatives; the reference
+-            // X server applies value-mask bits in ascending order, so
+-            // CWBackPixel (bit 1) wins when both are supplied with CWBackPixmap
+-            // (bit 0). Resolve here: pixmap first, then let an explicit
+-            // backPixel override.
+-            let backPixel = read(CW.backPixel)
+-            var backPixmapId: UInt32? = nil
+-            var backPixmapParentRelative = false
+-            var bgValidationError: XErrorCode? = nil
+-            var bgValidationBadId: UInt32 = 0
+-            if let pmRaw = read(CW.backPixmap) {
+-                switch pmRaw {
+-                case 0:    // None — leave all bg state nil; server won't paint
+-                    break
+-                case 1:    // ParentRelative
+-                    backPixmapParentRelative = true
+-                default:   // real pixmap id
+-                    if let pix = pixmaps.get(pmRaw) {
+-                        if pix.depth != r.depth {
+-                            // BadMatch: pixmap depth must match window depth.
+-                            bgValidationError = .match
+-                        } else {
+-                            backPixmapId = pmRaw
+-                        }
+-                    } else {
+-                        bgValidationError = .pixmap
+-                        bgValidationBadId = pmRaw
+-                    }
 +        } catch {
 +            emitError(.length, majorOpcode: Self.shmMajorOpcode,
 +                      minorOpcode: UInt16(minor))
@@ -1580,55 +1863,7 @@ index 96b1634..98d8fd7 100644
 +            let reply = BigReqEnableReply(
 +                sequenceNumber: sequenceNumber,
 +                maxRequestSize: Self.bigRequestsMaxBytes / 4
-             )
--            windows.insert(entry)
--            // Link into parent's sibling chain at the TOP — newly created
--            // windows go above all existing siblings per X spec
--            // ("MapWindow with no sibling specified, default Above"). No-op
--            // for top-levels (root has no WindowEntry to anchor on);
--            // AppKit handles inter-top-level stacking.
--            SiblingChain.linkAtTop(r.wid, parent: r.parent, in: windows)
--            let isTop = r.parent == config.rootWindowId
--            log?.log("  CreateWindow wid=0x\(String(r.wid, radix: 16)) parent=0x\(String(r.parent, radix: 16)) \(r.width)x\(r.height) at (\(r.x),\(r.y)) bw=\(r.borderWidth) eventMask=0x\(String(eventMask, radix: 16)) topLevel=\(isTop) override=\(overrideRedirect)")
--            // Register top-levels with the bridge. Both regular and
--            // override-redirect get a slot — the override-redirect path
--            // skips NSWindow chrome but the bridge still needs the slot
--            // to (a) attach a backing context and view, (b) honor unmap
--            // / orderOut later, (c) route drawing requests targeting the
--            // popup's drawable id. Skipping registerTopLevel for
--            // override-redirect previously meant slot(id) returned nil
--            // and the popup never received drawings or its unmap.
--            // Quickplot helper windows (1x1 / 5x5) are excluded by their
--            // small size / non-mapping path; popups (real menus) come
--            // up via MapWindow with override=true and DO need a slot.
--            if isTop {
--                bridge?.registerTopLevel(
--                    id: r.wid,
--                    geometry: TopLevelGeometry(
--                        x: r.x, y: r.y, width: r.width, height: r.height,
--                        borderWidth: r.borderWidth
--                    ),
--                    eventMask: eventMask
--                )
--            }
--            // Per X11 spec section 10.5: CreateNotify is emitted to clients
--            // with SubstructureNotifyMask on the parent. WMs use this to
--            // notice new top-levels; deep-widget toolkits use it to track
--            // children. Parent=root case is skipped because root isn't in
--            // our windows table.
--            let seq = sequenceNumber
--            let parent = r.parent
--            let wid = r.wid
--            let cx = r.x, cy = r.y, cw = r.width, ch = r.height
--            let cbw = r.borderWidth
--            let cOR = overrideRedirect
--            notifySubstructure(parent: parent) { eventTarget in
--                CreateNotifyEvent(
--                    sequenceNumber: seq, parent: eventTarget, window: wid,
--                    x: cx, y: cy, width: cw, height: ch,
--                    borderWidth: cbw, overrideRedirect: cOR
--                ).encode(byteOrder: byteOrder)
--            }
++            )
 +            outbound.append(reply.encode(byteOrder: byteOrder))
 +            log?.log("BIG-REQUESTS enabled (max \(Self.bigRequestsMaxBytes) bytes)")
 +        } catch {
@@ -1636,16 +1871,7 @@ index 96b1634..98d8fd7 100644
 +                      minorOpcode: UInt16(minor))
 +        }
 +    }
- 
--        case .changeWindowAttributes(let r):
--            guard validateWindowOrRoot(r.window, majorOpcode: ChangeWindowAttributes.opcode) else { break }
--            if let newMask = ValueListReader.read(valueList: r.valueList, mask: r.valueMask, bit: CW.eventMask, byteOrder: byteOrder) {
--                if r.window == config.rootWindowId {
--                    // Root has no WindowEntry; track its event mask
--                    // separately so SubstructureNotify-on-root works.
--                    rootEventMask = newMask
--                } else {
--                    windows.setEventMask(r.window, newMask)
++
 +    /// Attach a guest-created SysV segment. ElfOnMac materialises every
 +    /// segment as a file under $EOM_IPC_ROOT/sysvipc/shm/<id>, so the X
 +    /// server maps exactly the bytes the client mapped.
@@ -1668,7 +1894,11 @@ index 96b1634..98d8fd7 100644
 +                if sized {
 +                    let prot = PROT_READ | (r.readOnly ? 0 : PROT_WRITE)
 +                    mapped = mmap(nil, size, prot, MAP_SHARED, fd, 0)
-+                }
+                 }
+-                // CWBackPixel in the same call overrides pixmap state.
+-                if backPixel != nil {
+-                    backPixmapId = nil
+-                    backPixmapParentRelative = false
 +                close(fd)
 +                if let address = mapped, address != MAP_FAILED {
 +                    shmSegments[r.shmseg] = ShmSegment(address: address, length: size,
@@ -1678,27 +1908,8 @@ index 96b1634..98d8fd7 100644
 +                    return
                  }
              }
--            // CWBackPixmap is bit 0 — applied BEFORE CWBackPixel (bit 1) so
--            // a CWBackPixel in the same call wins per the reference X server's
--            // ascending-bit dispatch order. None of these are paint triggers
--            // per spec — the new bg only fires on next Expose/ClearArea.
--            var bgPmError: XErrorCode? = nil
--            var bgPmBadId: UInt32 = 0
--            if let pmRaw = ValueListReader.read(valueList: r.valueList, mask: r.valueMask, bit: CW.backPixmap, byteOrder: byteOrder) {
--                let isRoot = r.window == config.rootWindowId
--                switch pmRaw {
--                case 0:    // None
--                    if !isRoot { windows.setBackgroundNone(r.window) }
--                case 1:    // ParentRelative
--                    if !isRoot { windows.setBackPixmapParentRelative(r.window) }
--                default:   // real pixmap id
--                    if let pix = pixmaps.get(pmRaw) {
--                        let winDepth: UInt8 = isRoot ? 24 : (windows.get(r.window)?.depth ?? 24)
--                        if pix.depth != winDepth {
--                            bgPmError = .match
--                        } else if !isRoot {
--                            windows.setBackPixmapId(r.window, pmRaw)
--                        }
+-            if let code = bgValidationError {
+-                emitError(code, majorOpcode: CreateWindow.opcode, badResourceId: bgValidationBadId)
 +        }
 +        // Host-created segment: the ElfOnMac presenter runs on the host and
 +        // calls the real shmget, so the segment lives in the macOS kernel.
@@ -2007,8 +2218,16 @@ index 96b1634..98d8fd7 100644
 +                // implemented; leave the picture unclipped and say so.
 +                log?.log("RENDER: CPClipMask picture 0x\(String(v, radix: 16)) ignored")
 +            default:
-+                break
-+            }
+                 break
+             }
+-            let borderPixel = read(CW.borderPixel)
+-            let cursor = read(CW.cursor)
+-            let overrideRedirect = (read(CW.overrideRedirect) ?? 0) != 0
+-            // All the other CW* fields (synthesis #6 "ChangeWindowAttributes
+-            // attribute drops"). Default values per X11 spec.
+-            let bitGravity = UInt8(truncatingIfNeeded: read(CW.bitGravity) ?? 0)        // Forget
+-            let winGravity = UInt8(truncatingIfNeeded: read(CW.winGravity) ?? 1)        // NorthWest
+-            let backingStore = UInt8(truncatingIfNeeded: read(CW.backingStore) ?? 0)    // NotUseful
 +        }
 +        renderPictures[id] = pic
 +        if ProcessInfo.processInfo.environment["EOM_XSERVER_VERBOSE"] != nil {
@@ -2025,7 +2244,9 @@ index 96b1634..98d8fd7 100644
 +        do {
 +            switch minor {
 +            case RenderMinor.queryVersion:
-+                _ = try RenderQueryVersion.decode(from: bytes, byteOrder: byteOrder)
++                // The body carries the client's version but is advisory, and
++                // some clients send the short 4-byte form. Never decode it
++                // strictly: a throw here used to kill XRenderCreateAnimCursor.
 +                let reply = RenderQueryVersionReply(
 +                    sequenceNumber: sequenceNumber, majorVersion: 0, minorVersion: 11
 +                )
@@ -2081,6 +2302,37 @@ index 96b1634..98d8fd7 100644
 +            case RenderMinor.triangles:
 +                let r = try RenderTriangles.decode(from: bytes, byteOrder: byteOrder)
 +                handleRenderTriangles(r)
++
++            case RenderMinor.triStrip:
++                let r = try RenderTriStrip.decode(from: bytes, byteOrder: byteOrder)
++                var triangles: [RenderTriangle] = []
++                if r.points.count >= 3 {
++                    for i in 2..<r.points.count {
++                        let a = r.points[i - 2], b = r.points[i - 1], c = r.points[i]
++                        triangles.append(i % 2 == 0
++                            ? RenderTriangle(p1: a, p2: b, p3: c)
++                            : RenderTriangle(p1: b, p2: a, p3: c))
++                    }
++                }
++                handleRenderTriangles(RenderTriangles(
++                    op: r.op, src: r.src, dst: r.dst, maskFormat: r.maskFormat,
++                    xSrc: r.xSrc, ySrc: r.ySrc, triangles: triangles
++                ))
++
++            case RenderMinor.triFan:
++                let r = try RenderTriFan.decode(from: bytes, byteOrder: byteOrder)
++                var triangles: [RenderTriangle] = []
++                if r.points.count >= 3 {
++                    for i in 1..<(r.points.count - 1) {
++                        triangles.append(RenderTriangle(
++                            p1: r.points[0], p2: r.points[i], p3: r.points[i + 1]
++                        ))
++                    }
++                }
++                handleRenderTriangles(RenderTriangles(
++                    op: r.op, src: r.src, dst: r.dst, maskFormat: r.maskFormat,
++                    xSrc: r.xSrc, ySrc: r.ySrc, triangles: triangles
++                ))
 +
 +            case RenderMinor.trapezoids:
 +                let r = try RenderTrapezoids.decode(from: bytes, byteOrder: byteOrder)
@@ -2187,12 +2439,52 @@ index 96b1634..98d8fd7 100644
 +                let r = try RenderSetPictureFilter.decode(from: bytes, byteOrder: byteOrder)
 +                renderPictures[r.picture]?.filter = r.name
 +
++            case RenderMinor.queryPictIndexValues:
++                _ = try RenderQueryPictIndexValues.decode(from: bytes, byteOrder: byteOrder)
++                // Only Direct formats are advertised, so there are no index
++                // values to return: Match is the spec'd error.
++                emitError(.match, majorOpcode: Self.renderMajorOpcode,
++                          minorOpcode: UInt16(RenderMinor.queryPictIndexValues))
++
++            case RenderMinor.createCursor:
++                let r = try RenderCreateCursor.decode(from: bytes, byteOrder: byteOrder)
++                guard renderPictures[r.src] != nil else {
++                    renderPictureError(.drawable, r.src)
++                    break
++                }
++                cursors.insert(CursorEntry(id: r.cid, sourceGlyph: 0xFFFF))
++                log?.log("RENDER CreateCursor cid=0x\(String(r.cid, radix: 16)) src=0x\(String(r.src, radix: 16)) hotspot=\(r.x),\(r.y)")
++
++            case RenderMinor.createAnimCursor:
++                // Parse leniently; the tail is padding-sensitive. Keep every
++                // frame so the AppKit view can cycle them.
++                var reader = ByteReader(bytes: bytes, byteOrder: byteOrder)
++                _ = try? reader.readUInt8()
++                _ = try? reader.readUInt8()
++                _ = try? reader.readUInt16()
++                if let cid = try? reader.readUInt32() {
++                    var frames: [CursorFrame] = []
++                    while reader.remaining >= 8 {
++                        guard let cursor = try? reader.readUInt32(),
++                              let delay = try? reader.readUInt32() else { break }
++                        if let glyph = cursors.glyph(cursor) {
++                            frames.append(CursorFrame(sourceGlyph: glyph, delay: delay))
++                        }
++                    }
++                    cursors.insert(CursorEntry(
++                        id: cid,
++                        sourceGlyph: frames.first?.sourceGlyph ?? 0xFFFF,
++                        frames: frames
++                    ))
++                }
++
 +            default:
 +                log?.log("RENDER: unsupported minor opcode \(minor)")
 +                emitError(.request, majorOpcode: Self.renderMajorOpcode,
 +                          minorOpcode: UInt16(minor))
 +            }
 +        } catch {
++            log?.log("RENDER: request \(minor) failed to decode (\(bytes.count) bytes)")
 +            emitError(.length, majorOpcode: Self.renderMajorOpcode,
 +                      minorOpcode: UInt16(minor))
 +        }
@@ -3747,8 +4039,10 @@ index 96b1634..98d8fd7 100644
 +        case 11: // DestroyAlarm
 +            if let id = try? r.readUInt32() { syncAlarms.remove(id) }
 +
-+        case 12: // SetPriority
-+            break
++        case 12: // SetPriority: xfwm4 calls this only when have_xsync is true
++            let id = (try? r.readUInt32()) ?? 0
++            let priority = (try? r.readUInt32()) ?? 0
++            log?.log("SYNC SetPriority id=0x\(String(id, radix: 16)) priority=\(priority)")
 +
 +        case 13: // GetPriority
 +            var w = ByteWriter(byteOrder: byteOrder)
@@ -4249,6 +4543,9 @@ index 96b1634..98d8fd7 100644
 +            return
 +        }
 +        let minor = bytes[1]
++        if ProcessInfo.processInfo.environment["EOM_XSERVER_VERBOSE"] != nil {
++            log?.log("GLX request minor \(minor)")
++        }
 +        var r = ByteReader(bytes: bytes, byteOrder: byteOrder)
 +        _ = try? r.readUInt8()
 +        _ = try? r.readUInt8()
@@ -4267,20 +4564,50 @@ index 96b1634..98d8fd7 100644
 +            outbound.append(w.bytes)
 +            log?.log("GLX QueryVersion → 1.\(served) (client-side shim provides contexts)")
 +
-+        case 14: // GetVisualConfigs: no server-side GLX visuals
++        case 14: // GetVisualConfigs: one visual (0x22, TrueColor depth 24)
++            // Fixed property order from glxproto.h / X.Org's
++            // __glX_send_visual_configs.
++            let visual: [UInt32] = [
++                1, 24, 0, 1, 1, 0, 0,          // useGL, buffer, level, rgba, double, stereo, aux
++                8, 8, 8, 0, 24, 8,             // rgba sizes, depth, stencil
++                0, 0, 0, 0,                   // accum rgba
++                0x8000, 0x22,                 // caveat None, visual id
++            ]
 +            var w = ByteWriter(byteOrder: byteOrder)
 +            w.writeUInt8(1); w.writeUInt8(0); w.writeUInt16(sequenceNumber)
-+            w.writeUInt32(0)
-+            w.writeUInt32(0); w.writeUInt32(0)
++            w.writeUInt32(UInt32(visual.count))
++            w.writeUInt32(1)  // numVisuals
++            w.writeUInt32(UInt32(visual.count))  // numProps
 +            w.writePadding(16)
++            for value in visual { w.writeUInt32(value) }
 +            outbound.append(w.bytes)
 +
-+        case 21: // GetFBConfigs: empty, the shim supplies its own
++        case 21: // GetFBConfigs: one RGBA config matching visual 0x22
++            let attribs: [(UInt32, UInt32)] = [
++                (0x8013, 0x22),   // FBCONFIG_ID
++                (0x800b, 0x22),   // VISUAL_ID
++                (0x8012, 1),      // X_RENDERABLE
++                (0x8010, 3),      // DRAWABLE_TYPE: window|pixmap
++                (0x8011, 1),      // RENDER_TYPE: rgba
++                (0x22, 0x8002),   // X_VISUAL_TYPE: true color
++                (0x20, 0x8000),   // CONFIG_CAVEAT: none
++                (5, 1),           // DOUBLEBUFFER
++                (8, 8), (9, 8), (10, 8), (11, 8),  // RGBA sizes
++                (12, 24), (13, 8),                 // depth, stencil
++                (0x20D0, 1),      // BIND_TO_TEXTURE_RGB
++                (0x20D1, 1),      // BIND_TO_TEXTURE_RGBA
++                (0x20D3, 2),      // BIND_TO_TEXTURE_TARGETS: 2D
++                (0x20D4, 0),      // Y_INVERTED
++            ]
 +            var w = ByteWriter(byteOrder: byteOrder)
 +            w.writeUInt8(1); w.writeUInt8(0); w.writeUInt16(sequenceNumber)
-+            w.writeUInt32(0)
-+            w.writeUInt32(0); w.writeUInt32(0)
++            w.writeUInt32(UInt32(attribs.count * 2))
++            w.writeUInt32(1)               // numFBConfigs
++            w.writeUInt32(UInt32(attribs.count))  // numAttribs
 +            w.writePadding(16)
++            for (attribute, value) in attribs {
++                w.writeUInt32(attribute); w.writeUInt32(value)
++            }
 +            outbound.append(w.bytes)
 +
 +        case 18, 19: // QueryExtensionsString / QueryServerString (empty)
@@ -4463,10 +4790,428 @@ index 96b1634..98d8fd7 100644
 +                 XkbMinor.setDebuggingFlags:
 +                break
 +            default:
++                log?.log("XKB: unsupported minor opcode \(minor)")
 +                emitError(.request, majorOpcode: Self.xkbMajorOpcode,
 +                          minorOpcode: UInt16(minor))
 +            }
 +        }
++    }
++
++    // MARK: - XInput handlers
++
++    /// XI2 replies carry the request minor opcode in byte 1 (unlike core
++    /// replies, where that byte is padding).
++    private func xi2Header(_ minor: UInt8, _ length: UInt32, _ w: inout ByteWriter) {
++        w.writeUInt8(1)
++        w.writeUInt8(minor)
++        w.writeUInt16(sequenceNumber)
++        w.writeUInt32(length)
++    }
++
++    private func handleXInputRequest(bytes: [UInt8], byteOrder: ByteOrder) {
++        guard bytes.count >= 4 else {
++            emitError(.length, majorOpcode: Self.xinputMajorOpcode)
++            return
++        }
++        let minor = bytes[1]
++        var r = ByteReader(bytes: bytes, byteOrder: byteOrder)
++        _ = try? r.readUInt8()
++        _ = try? r.readUInt8()
++        _ = try? r.readUInt16()
++
++        switch minor {
++        case 1: // XI1 GetExtensionVersion
++            let reply = XInputGetExtensionVersionReply(
++                sequenceNumber: sequenceNumber, majorVersion: 2,
++                minorVersion: 4, present: true
++            )
++            outbound.append(reply.encode(byteOrder: byteOrder))
++
++        case 2: // XI1 ListInputDevices: core devices come from XI2 below
++            let reply = XInputListInputDevicesReply(
++                sequenceNumber: sequenceNumber, devices: []
++            )
++            outbound.append(reply.encode(byteOrder: byteOrder))
++
++        case 4, 6, 11, 12, 13, 14: // Close/SelectEvents/Change*Device/Grab
++            break
++
++        case 20: // XI1 GetDeviceFocus
++            _ = try? r.readUInt16(); _ = try? r.readUInt16()
++            let reply = XInputGetDeviceFocusReply(
++                sequenceNumber: sequenceNumber, focus: 1 /* PointerRoot */,
++                time: 0, revertTo: 1
++            )
++            outbound.append(reply.encode(byteOrder: byteOrder))
++
++        case 30: // XI1 QueryDeviceState
++            _ = try? r.readUInt16(); _ = try? r.readUInt16()
++            let reply = XInputQueryDeviceStateReply(
++                sequenceNumber: sequenceNumber, classes: []
++            )
++            outbound.append(reply.encode(byteOrder: byteOrder))
++
++        case 41, 42, 43, 44, 52, 53, 57, 58, 61:
++            // Warp/ChangeCursor/ChangeHierarchy/SetClientPointer/Ungrab/
++            // AllowEvents/ChangeProperty/DeleteProperty/BarrierRelease.
++            break
++
++        case 46: // XISelectEvents
++            break
++
++        case 47: // XIQueryVersion
++            let clientMajor = (try? r.readUInt16()) ?? 2
++            let clientMinor = (try? r.readUInt16()) ?? 4
++            let servedMajor: UInt16 = clientMajor >= 2 ? 2 : clientMajor
++            let servedMinor: UInt16 = servedMajor == 2 ? min(clientMinor, 4) : 0
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(47, 0, &w)
++            w.writeUInt16(servedMajor); w.writeUInt16(servedMinor)
++            w.writePadding(20)
++            outbound.append(w.bytes)
++            log?.log("XInput XIQueryVersion → \(servedMajor).\(servedMinor)")
++
++        case 48: // XIQueryDevice
++            _ = try? r.readUInt16()
++            _ = try? r.readUInt16()
++            var trailer = ByteWriter(byteOrder: byteOrder)
++            let devices: [(UInt16, UInt16, UInt16, String)] = [
++                (2, 1, 3, "eom pointer"),   // master pointer
++                (3, 2, 2, "eom keyboard"),  // master keyboard
++            ]
++            for (id, use, attachment, name) in devices {
++                let nameBytes = Array(name.utf8)
++                trailer.writeUInt16(id)
++                trailer.writeUInt16(use)
++                trailer.writeUInt16(attachment)
++                trailer.writeUInt16(0)  // num_classes
++                trailer.writeUInt16(UInt16(nameBytes.count))
++                trailer.writeUInt8(1)   // enabled
++                trailer.writeUInt8(0)   // pad
++                trailer.writeBytes(nameBytes)
++                trailer.writePadding(xPad(nameBytes.count))
++            }
++            let payload = trailer.bytes
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(48, UInt32(payload.count / 4), &w)
++            w.writeUInt16(UInt16(devices.count)); w.writeUInt16(0)
++            w.writePadding(20)
++            w.writeBytes(payload)
++            outbound.append(w.bytes)
++
++        case 45: // XIGetClientPointer
++            _ = try? r.readUInt32()
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(45, 0, &w)
++            w.writeUInt8(1)   // set
++            w.writeUInt8(0)
++            w.writeUInt16(2)  // virtual core pointer
++            w.writePadding(20)
++            outbound.append(w.bytes)
++
++        case 40: // XIQueryPointer
++            _ = try? r.readUInt32()
++            _ = try? r.readUInt16()
++            _ = try? r.readUInt16()
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(40, 6, &w)
++            w.writeUInt32(config.rootWindowId)  // root
++            w.writeUInt32(0)                   // child
++            w.writeUInt32(0); w.writeUInt32(0)  // root x,y
++            w.writeUInt32(0); w.writeUInt32(0)  // win x,y
++            w.writeUInt8(1); w.writeUInt8(0); w.writeUInt16(0) // same, pad, buttons
++            w.writePadding(16)  // modifier info
++            w.writePadding(4)   // group info
++            outbound.append(w.bytes)
++
++        case 49: // XISetFocus
++            _ = try? r.readUInt32()
++            _ = try? r.readUInt32()
++            _ = try? r.readUInt16()
++            _ = try? r.readUInt16()
++
++        case 50: // XIGetFocus
++            _ = try? r.readUInt16()
++            _ = try? r.readUInt16()
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(50, 0, &w)
++            w.writeUInt32(config.rootWindowId)
++            w.writePadding(20)
++            outbound.append(w.bytes)
++
++        case 51: // XIGrabDevice
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(51, 0, &w)
++            w.writeUInt8(0)  // status: Success
++            w.writeUInt8(0)
++            w.writeUInt16(0)
++            w.writePadding(20)
++            outbound.append(w.bytes)
++
++        case 56: // XIListProperties
++            _ = try? r.readUInt16()
++            _ = try? r.readUInt16()
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(56, 0, &w)
++            w.writeUInt16(0); w.writeUInt16(0)
++            w.writePadding(20)
++            outbound.append(w.bytes)
++
++        case 59: // XIGetProperty: no properties exist
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(59, 0, &w)
++            w.writeUInt32(0)  // property type None
++            w.writeUInt32(0)  // bytes after
++            w.writeUInt32(0)  // num items
++            w.writePadding(12)
++            outbound.append(w.bytes)
++
++        case 60: // XIGetSelectedEvents
++            _ = try? r.readUInt32()
++            var w = ByteWriter(byteOrder: byteOrder)
++            xi2Header(60, 0, &w)
++            w.writeUInt16(0)  // num masks
++            w.writeUInt16(0)
++            w.writePadding(20)
++            outbound.append(w.bytes)
++
++        default:
++            log?.log("XInput: unsupported minor opcode \(minor)")
++            emitError(.request, majorOpcode: Self.xinputMajorOpcode,
++                      minorOpcode: UInt16(minor))
++        }
++    }
++
++    // MARK: - DRI3 handlers
++
++    private func handleDRI3Request(bytes: [UInt8], byteOrder: ByteOrder) {
++        guard bytes.count >= 4 else {
++            emitError(.length, majorOpcode: Self.dri3MajorOpcode)
++            return
++        }
++        let minor = bytes[1]
++        var r = ByteReader(bytes: bytes, byteOrder: byteOrder)
++        _ = try? r.readUInt8()
++        _ = try? r.readUInt8()
++        _ = try? r.readUInt16()
++
++        switch minor {
++        case 0: // QueryVersion
++            let major = (try? r.readUInt32()) ?? 1
++            let requested = (try? r.readUInt32()) ?? 0
++            let majorOut = min(major, 1)
++            let minorOut: UInt32 = majorOut < 1 ? 0 : min(requested, 2)
++            var w = ByteWriter(byteOrder: byteOrder)
++            w.writeUInt8(1); w.writeUInt8(0); w.writeUInt16(sequenceNumber)
++            w.writeUInt32(0)
++            w.writeUInt32(majorOut); w.writeUInt32(minorOut)
++            w.writePadding(16)
++            outbound.append(w.bytes)
++            log?.log("DRI3 QueryVersion → \(majorOut).\(minorOut)")
++
++        case 1: // Open: the client sends a DRM device fd
++            if let fd = takeReceivedFD() { close(fd) }
++            // nfd=0: no DRM device fd is exported back.
++            var w = ByteWriter(byteOrder: byteOrder)
++            w.writeUInt8(1); w.writeUInt8(0); w.writeUInt16(sequenceNumber)
++            w.writeUInt32(0)
++            w.writePadding(24)
++            outbound.append(w.bytes)
++
++        case 2: // PixmapFromBuffer
++            let fd = takeReceivedFD()
++            guard let pixmap = try? r.readUInt32(),
++                  let drawable = try? r.readUInt32(),
++                  let size = try? r.readUInt32(),
++                  let width = try? r.readUInt16(),
++                  let height = try? r.readUInt16(),
++                  let stride = try? r.readUInt16(),
++                  let depth = try? r.readUInt8(),
++                  let bpp = try? r.readUInt8() else {
++                if let fd { close(fd) }
++                return
++            }
++            defer { if let fd { close(fd) } }
++            guard let fd else {
++                emitError(.value, majorOpcode: Self.dri3MajorOpcode, minorOpcode: 2)
++                return
++            }
++            guard bpp == 32, depth == 24 || depth == 32, width > 0, height > 0 else {
++                emitError(.match, majorOpcode: Self.dri3MajorOpcode, minorOpcode: 2)
++                return
++            }
++            let rowBytes = max(Int(stride), Int(width) * 4)
++            guard Int(size) >= rowBytes * Int(height) else {
++                emitError(.value, majorOpcode: Self.dri3MajorOpcode, minorOpcode: 2)
++                return
++            }
++            guard !isResourceIdInUse(pixmap) else {
++                emitError(.idChoice, majorOpcode: Self.dri3MajorOpcode, badResourceId: pixmap)
++                return
++            }
++            guard let address = mmap(nil, Int(size), PROT_READ | PROT_WRITE,
++                                     MAP_SHARED, fd, 0),
++                  address != MAP_FAILED else {
++                log?.log("DRI3 PixmapFromBuffer: mmap failed errno=\(errno)")
++                emitError(.implementation, majorOpcode: Self.dri3MajorOpcode, minorOpcode: 2)
++                return
++            }
++            let format: PixelBuffer.ExternalFormat =
++                depth == 32 ? .premultipliedARGB : .opaqueBGRX
++            guard let buffer = PixelBuffer(
++                externalData: address, width: Int(width), height: Int(height),
++                bytesPerRow: rowBytes, format: format
++            ) else {
++                munmap(address, Int(size))
++                emitError(.implementation, majorOpcode: Self.dri3MajorOpcode, minorOpcode: 2)
++                return
++            }
++            pixmaps.allocateExternal(id: pixmap, drawable: drawable, depth: depth,
++                                     width: width, height: height, buffer: buffer)
++            dri3Mappings[pixmap] = (address, Int(size))
++            log?.log("DRI3 PixmapFromBuffer 0x\(String(pixmap, radix: 16)) \(width)x\(height) stride=\(rowBytes) depth=\(depth)")
++
++        case 3: // BufferFromPixmap
++            guard let pixmap = try? r.readUInt32() else { return }
++            let entry = pixmaps.get(pixmap)
++            let exported = entry.flatMap { dri3ExportPixmap(pixmap, entry: $0) }
++            if exported != nil {
++                // The fd must ride with this reply, not with earlier bytes.
++                flushOutbound()
++                queueSendFD(exported!)
++            }
++            var w = ByteWriter(byteOrder: byteOrder)
++            w.writeUInt8(1)
++            w.writeUInt8(exported != nil ? 1 : 0)
++            w.writeUInt16(sequenceNumber)
++            w.writeUInt32(0)
++            w.writeUInt32(entry.map { UInt32($0.width) * UInt32($0.height) * 4 } ?? 0)
++            w.writeUInt16(entry?.width ?? 0); w.writeUInt16(entry?.height ?? 0)
++            w.writeUInt16(UInt16((entry.map { Int($0.width) * 4 }) ?? 0))
++            w.writeUInt8(entry?.depth ?? 0); w.writeUInt8(32)
++            w.writePadding(12)
++            outbound.append(w.bytes)
++            if exported != nil { flushOutbound() }
++
++        case 4: // FenceFromFD
++            _ = try? r.readUInt32()  // drawable
++            let fence = (try? r.readUInt32()) ?? 0
++            _ = try? r.readUInt8()   // initially triggered
++            _ = try? r.readUInt8()
++            _ = try? r.readUInt8()
++            _ = try? r.readUInt8()
++            guard let fd = takeReceivedFD() else { return }
++            if let old = dri3Fences.removeValue(forKey: fence) { close(old) }
++            dri3Fences[fence] = fd
++
++        case 5: // FDFromFence
++            _ = try? r.readUInt32()  // drawable
++            let fence = (try? r.readUInt32()) ?? 0
++            var exportFD: Int32 = -1
++            if let stored = dri3Fences[fence] {
++                // Hand back a duplicate of the client's own fence fd: the
++                // fence state (pipe/sync object) is preserved.
++                exportFD = dup(stored)
++            } else {
++                // Unknown fence: emulate an already-signalled one.
++                var pipeFDs: [Int32] = [-1, -1]
++                if pipeFDs.withUnsafeMutableBufferPointer({ pipe($0.baseAddress) }) == 0 {
++                    var byte: UInt8 = 1
++                    let written = write(pipeFDs[1], &byte, 1)
++                    close(pipeFDs[1])
++                    if written == 1 { exportFD = pipeFDs[0] }
++                    else { close(pipeFDs[0]) }
++                }
++            }
++            let nfd: UInt8 = exportFD >= 0 ? 1 : 0
++            if exportFD >= 0 {
++                queueSendFD(exportFD)
++                flushOutbound()
++            }
++            var w = ByteWriter(byteOrder: byteOrder)
++            w.writeUInt8(1); w.writeUInt8(nfd); w.writeUInt16(sequenceNumber)
++            w.writeUInt32(0)
++            w.writePadding(24)
++            outbound.append(w.bytes)
++            if nfd != 0 { flushOutbound() }
++
++        case 6: // GetSupportedModifiers
++            var w = ByteWriter(byteOrder: byteOrder)
++            w.writeUInt8(1); w.writeUInt8(0); w.writeUInt16(sequenceNumber)
++            w.writeUInt32(0)
++            w.writeUInt32(0)  // window modifiers
++            w.writeUInt32(0)  // screen modifiers
++            w.writePadding(16)
++            outbound.append(w.bytes)
++
++        case 7: // PixmapFromBuffers: several fds, no mmap-able payload here
++            let numBuffers = bytes.count > 12 ? Int(bytes[12]) : 0
++            for _ in 0..<numBuffers {
++                if let fd = takeReceivedFD() { close(fd) }
++            }
++            emitError(.implementation, majorOpcode: Self.dri3MajorOpcode, minorOpcode: 7)
++
++        case 8: // BuffersFromPixmap
++            var w = ByteWriter(byteOrder: byteOrder)
++            w.writeUInt8(1); w.writeUInt8(0); w.writeUInt16(sequenceNumber)
++            w.writeUInt32(0)
++            w.writePadding(24)
++            outbound.append(w.bytes)
++
++        case 9: // SetDRMDeviceInUse
++            break
++
++        case 10, 11: // ImportSyncobj / FreeSyncobj
++            break
++
++        default:
++            emitError(.request, majorOpcode: Self.dri3MajorOpcode,
++                      minorOpcode: UInt16(minor))
++        }
++    }
++
++    /// Export a pixmap as a file fd in X pixel format for DRI3
++    /// BufferFromPixmap. Returns nil for non-ARGB surfaces.
++    private func dri3ExportPixmap(_ pixmap: UInt32, entry: PixmapEntry) -> Int32? {
++        guard entry.depth == 24 || entry.depth == 32,
++              entry.width > 0, entry.height > 0 else { return nil }
++        let width = Int(entry.width), height = Int(entry.height)
++        let stride = width * 4
++        let size = stride * height
++        guard let pixels = bridge?.readDrawablePixels(
++            from: .pixmap(id: pixmap, depth: entry.depth),
++            srcX: 0, srcY: 0, width: width, height: height
++        ), pixels.count == width * height else { return nil }
++
++        var template = Array((NSTemporaryDirectory() + "eom-dri3-XXXXXX").utf8CString)
++        let fd = mkstemp(&template)
++        guard fd >= 0 else { return nil }
++        _ = unlink(template)
++        guard ftruncate(fd, off_t(size)) == 0 else {
++            close(fd)
++            return nil
++        }
++        guard let mapping = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
++              mapping != MAP_FAILED else {
++            close(fd)
++            return nil
++        }
++        let bytes = mapping.assumingMemoryBound(to: UInt8.self)
++        for y in 0..<height {
++            let row = y * stride
++            for x in 0..<width {
++                let pixel = pixels[y * width + x]
++                let offset = row + x * 4
++                bytes[offset + 0] = UInt8(pixel & 0xff)          // B
++                bytes[offset + 1] = UInt8((pixel >> 8) & 0xff)   // G
++                bytes[offset + 2] = UInt8((pixel >> 16) & 0xff)  // R
++                bytes[offset + 3] = entry.depth == 32
++                    ? UInt8((pixel >> 24) & 0xff) : 0
++            }
++        }
++        munmap(mapping, size)
++        _ = lseek(fd, 0, SEEK_SET)
++        return fd
 +    }
 +
 +    private func dispatch(_ request: Request, byteOrder: ByteOrder) {
@@ -4535,36 +5280,13 @@ index 96b1634..98d8fd7 100644
 +            let bitGravity = UInt8(truncatingIfNeeded: read(CW.bitGravity) ?? 0)        // Forget
 +            let winGravity = UInt8(truncatingIfNeeded: read(CW.winGravity) ?? 1)        // NorthWest
 +            let backingStore = UInt8(truncatingIfNeeded: read(CW.backingStore) ?? 0)    // NotUseful
-+            let backingPlanes = read(CW.backingPlanes) ?? ~UInt32(0)
-+            let backingPixel = read(CW.backingPixel) ?? 0
-+            let saveUnder = (read(CW.saveUnder) ?? 0) != 0
-+            let colormapRaw = read(CW.colormap)
-+            // CWColormap value 0 = CopyFromParent — store nil so the read
-+            // path can fall back to the inherited / default cmap.
-+            let colormap: UInt32? = (colormapRaw == 0) ? nil : colormapRaw
-+            let doNotPropagateMask = UInt16(truncatingIfNeeded: read(CW.dontPropagate) ?? 0)
-+            let entry = WindowEntry(
-+                id: r.wid, parent: r.parent, depth: r.depth,
-+                x: r.x, y: r.y, width: r.width, height: r.height,
-+                borderWidth: r.borderWidth, windowClass: r.windowClass, visual: r.visual,
-+                valueMask: mask, valueList: r.valueList,
-+                mapped: false, eventMask: eventMask,
-+                backPixel: backPixel,
-+                backPixmapId: backPixmapId,
-+                backPixmapParentRelative: backPixmapParentRelative,
-+                borderPixel: borderPixel,
-+                cursor: (cursor == 0) ? nil : cursor,
-+                overrideRedirect: overrideRedirect,
-+                bitGravity: bitGravity,
-+                winGravity: winGravity,
-+                backingStore: backingStore,
-+                backingPlanes: backingPlanes,
-+                backingPixel: backingPixel,
-+                saveUnder: saveUnder,
-+                colormap: colormap,
-+                doNotPropagateMask: doNotPropagateMask
-+            )
-+            windows.insert(entry)
+             let backingPlanes = read(CW.backingPlanes) ?? ~UInt32(0)
+             let backingPixel = read(CW.backingPixel) ?? 0
+             let saveUnder = (read(CW.saveUnder) ?? 0) != 0
+@@ -4462,6 +8335,14 @@ public final class ServerSession: @unchecked Sendable {
+                 doNotPropagateMask: doNotPropagateMask
+             )
+             windows.insert(entry)
 +            coordinator.registerWindowOwner(r.wid) { [weak self] event in
 +                guard let self else { return }
 +                self.protocolQueue.async {
@@ -4573,93 +5295,22 @@ index 96b1634..98d8fd7 100644
 +                    self.flushOutbound()
 +                }
 +            }
-+            // Link into parent's sibling chain at the TOP — newly created
-+            // windows go above all existing siblings per X spec
-+            // ("MapWindow with no sibling specified, default Above"). No-op
-+            // for top-levels (root has no WindowEntry to anchor on);
-+            // AppKit handles inter-top-level stacking.
-+            SiblingChain.linkAtTop(r.wid, parent: r.parent, in: windows)
-+            let isTop = r.parent == config.rootWindowId
-+            log?.log("  CreateWindow wid=0x\(String(r.wid, radix: 16)) parent=0x\(String(r.parent, radix: 16)) \(r.width)x\(r.height) at (\(r.x),\(r.y)) bw=\(r.borderWidth) eventMask=0x\(String(eventMask, radix: 16)) topLevel=\(isTop) override=\(overrideRedirect)")
-+            // Register top-levels with the bridge. Both regular and
-+            // override-redirect get a slot — the override-redirect path
-+            // skips NSWindow chrome but the bridge still needs the slot
-+            // to (a) attach a backing context and view, (b) honor unmap
-+            // / orderOut later, (c) route drawing requests targeting the
-+            // popup's drawable id. Skipping registerTopLevel for
-+            // override-redirect previously meant slot(id) returned nil
-+            // and the popup never received drawings or its unmap.
-+            // Quickplot helper windows (1x1 / 5x5) are excluded by their
-+            // small size / non-mapping path; popups (real menus) come
-+            // up via MapWindow with override=true and DO need a slot.
-+            if isTop {
-+                bridge?.registerTopLevel(
-+                    id: r.wid,
-+                    geometry: TopLevelGeometry(
-+                        x: r.x, y: r.y, width: r.width, height: r.height,
-+                        borderWidth: r.borderWidth
-+                    ),
-+                    eventMask: eventMask
-+                )
-+            }
-+            // Per X11 spec section 10.5: CreateNotify is emitted to clients
-+            // with SubstructureNotifyMask on the parent. WMs use this to
-+            // notice new top-levels; deep-widget toolkits use it to track
-+            // children. Parent=root case is skipped because root isn't in
-+            // our windows table.
-+            let seq = sequenceNumber
-+            let parent = r.parent
-+            let wid = r.wid
-+            let cx = r.x, cy = r.y, cw = r.width, ch = r.height
-+            let cbw = r.borderWidth
-+            let cOR = overrideRedirect
-+            notifySubstructure(parent: parent) { eventTarget in
-+                CreateNotifyEvent(
-+                    sequenceNumber: seq, parent: eventTarget, window: wid,
-+                    x: cx, y: cy, width: cw, height: ch,
-+                    borderWidth: cbw, overrideRedirect: cOR
-+                ).encode(byteOrder: byteOrder)
-+            }
-+
-+        case .changeWindowAttributes(let r):
-+            guard validateWindowOrRoot(r.window, majorOpcode: ChangeWindowAttributes.opcode) else { break }
-+            if let newMask = ValueListReader.read(valueList: r.valueList, mask: r.valueMask, bit: CW.eventMask, byteOrder: byteOrder) {
-+                if r.window == config.rootWindowId {
-+                    // Root has no WindowEntry; track its event mask
-+                    // separately so SubstructureNotify-on-root works.
-+                    rootEventMask = newMask
-+                } else {
-+                    windows.setEventMask(r.window, newMask)
-+                }
-+            }
-+            // CWBackPixmap is bit 0 — applied BEFORE CWBackPixel (bit 1) so
-+            // a CWBackPixel in the same call wins per the reference X server's
-+            // ascending-bit dispatch order. None of these are paint triggers
-+            // per spec — the new bg only fires on next Expose/ClearArea.
-+            var bgPmError: XErrorCode? = nil
-+            var bgPmBadId: UInt32 = 0
-+            if let pmRaw = ValueListReader.read(valueList: r.valueList, mask: r.valueMask, bit: CW.backPixmap, byteOrder: byteOrder) {
-+                let isRoot = r.window == config.rootWindowId
-+                switch pmRaw {
-+                case 0:    // None
-+                    if !isRoot { windows.setBackgroundNone(r.window) }
-+                case 1:    // ParentRelative
-+                    if !isRoot { windows.setBackPixmapParentRelative(r.window) }
-+                default:   // real pixmap id
-+                    if let pix = pixmaps.get(pmRaw) {
+             // Link into parent's sibling chain at the TOP — newly created
+             // windows go above all existing siblings per X spec
+             // ("MapWindow with no sibling specified, default Above"). No-op
+@@ -4536,7 +8417,10 @@ public final class ServerSession: @unchecked Sendable {
+                     if !isRoot { windows.setBackPixmapParentRelative(r.window) }
+                 default:   // real pixmap id
+                     if let pix = pixmaps.get(pmRaw) {
+-                        let winDepth: UInt8 = isRoot ? 24 : (windows.get(r.window)?.depth ?? 24)
 +                        var winDepth: UInt8 = isRoot ? config.rootDepth
 +                                                    : (windows.get(r.window)?.depth ?? config.rootDepth)
 +                        // CopyFromParent windows store depth 0.
 +                        if winDepth == 0 { winDepth = config.rootDepth }
-+                        if pix.depth != winDepth {
-+                            bgPmError = .match
-+                        } else if !isRoot {
-+                            windows.setBackPixmapId(r.window, pmRaw)
-+                        }
-                     } else {
-                         bgPmError = .pixmap
-                         bgPmBadId = pmRaw
-@@ -4672,7 +7955,7 @@ public final class ServerSession: @unchecked Sendable {
+                         if pix.depth != winDepth {
+                             bgPmError = .match
+                         } else if !isRoot {
+@@ -4672,7 +8556,7 @@ public final class ServerSession: @unchecked Sendable {
                      ).encode(byteOrder: byteOrder)
                  }
                  SiblingChain.unlink(id, in: windows)
@@ -4668,7 +5319,7 @@ index 96b1634..98d8fd7 100644
                  properties.deleteAll(window: id)
              }
  
-@@ -4687,7 +7970,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4687,7 +8571,7 @@ public final class ServerSession: @unchecked Sendable {
              // itself. unlink() handles fixing both ends of every link
              // (firstChild/lastChild, prevSib/nextSib of neighbors).
              SiblingChain.unlink(r.window, in: windows)
@@ -4677,7 +5328,7 @@ index 96b1634..98d8fd7 100644
              properties.deleteAll(window: r.window)
              if wasTopLevel {
                  // destroyTopLevel emits DestroyNotify(event=window). The
-@@ -4725,6 +8008,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4725,6 +8609,8 @@ public final class ServerSession: @unchecked Sendable {
              }
  
          case .mapWindow(let r):
@@ -4686,7 +5337,7 @@ index 96b1634..98d8fd7 100644
              guard let preMapEntry = validateWindow(r.window, majorOpcode: MapWindow.opcode) else { break }
              // Per X11 spec section 10.5: "If the window is already mapped,
              // this request has no effect." Some Motif/Xt apps (quickplot
-@@ -4997,6 +8282,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4997,6 +8883,7 @@ public final class ServerSession: @unchecked Sendable {
              }
  
          case .unmapWindow(let r):
@@ -4694,7 +5345,7 @@ index 96b1634..98d8fd7 100644
              guard let entry = validateWindow(r.window, majorOpcode: UnmapWindow.opcode) else { break }
              let parentId = entry.parent
              // Capture the soon-to-be-unmapped child's borderClip. After
-@@ -5224,7 +8510,28 @@ public final class ServerSession: @unchecked Sendable {
+@@ -5224,7 +9111,28 @@ public final class ServerSession: @unchecked Sendable {
                              borderWidth: new.borderWidth,
                              overrideRedirect: false
                          )
@@ -4724,15 +5375,18 @@ index 96b1634..98d8fd7 100644
                      }
                      // SubstructureNotify variant on the parent. Athena/Motif
                      // geometry managers use this to know "my child changed
-@@ -5982,6 +9289,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -5982,6 +9890,10 @@ public final class ServerSession: @unchecked Sendable {
                  break
              }
              pixmaps.remove(r.pixmap)
 +            releaseSharedPixmap(r.pixmap)
++            if let mapping = dri3Mappings.removeValue(forKey: r.pixmap) {
++                munmap(mapping.address, mapping.size)
++            }
  
          case .createGC(let r):
              // BadDrawable on bad drawable arg (drawable supplies the GC's
-@@ -6017,10 +9325,17 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6017,10 +9929,17 @@ public final class ServerSession: @unchecked Sendable {
          // shouldn't; reference X11R6 returns the same codes we do.)
  
          case .createColormap(let r):
@@ -4754,7 +5408,7 @@ index 96b1634..98d8fd7 100644
  
          case .freeColormap(let r):
              if r.cmap == config.defaultColormapId {
-@@ -6028,10 +9343,11 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6028,10 +9947,11 @@ public final class ServerSession: @unchecked Sendable {
                  emitError(.access, majorOpcode: FreeColormap.opcode, badResourceId: r.cmap)
                  break
              }
@@ -4767,7 +5421,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: CopyColormapAndFree.opcode, badResourceId: r.srcCmap)
                  break
              }
-@@ -6043,12 +9359,12 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6043,12 +9963,12 @@ public final class ServerSession: @unchecked Sendable {
              // BadColor otherwise. Real impl would also emit
              // ColormapNotify(installed=true) when something actually
              // changes. Here nothing changes.
@@ -4782,7 +5436,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: UninstallColormap.opcode, badResourceId: r.cmap)
              }
              // Uninstalling the default is a no-op in our model (it's
-@@ -6079,7 +9395,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6079,7 +9999,7 @@ public final class ServerSession: @unchecked Sendable {
              // reference counting yet. Accepting silently on the default
              // cmap (the client's allocation will eventually be reused
              // because we don't recycle anyway). BadColor otherwise.
@@ -4791,7 +5445,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: FreeColors.opcode, badResourceId: r.cmap)
              }
  
-@@ -6089,14 +9405,14 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6089,14 +10009,14 @@ public final class ServerSession: @unchecked Sendable {
              // via AllocColorCells/AllocColorPlanes — neither of which we
              // honor. Per spec, attempting to store into a cell the client
              // doesn't own r/w is BadAccess. (BadColor on bad cmap.)
@@ -4808,7 +5462,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: StoreNamedColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6105,7 +9421,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6105,7 +10025,7 @@ public final class ServerSession: @unchecked Sendable {
          case .allocColor(let r):
              // BadColor on cmap arg that isn't a known colormap. We only
              // advertise the default colormap; anything else is BadColor.
@@ -4817,7 +5471,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: AllocColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6125,7 +9441,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6125,7 +10045,7 @@ public final class ServerSession: @unchecked Sendable {
              // names fall back to black with a warning — we don't emit XErrors
              // yet (per SHORTCUTS), so this keeps clients moving rather than
              // hanging on a missing reply.
@@ -4826,7 +5480,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: AllocNamedColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6150,7 +9466,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6150,7 +10070,7 @@ public final class ServerSession: @unchecked Sendable {
              // Same name resolution as AllocNamedColor but doesn't allocate a
              // pixel. xterm uses this for `-fg <name>` when it intends to do
              // its own AllocColor on the resolved RGB.
@@ -4835,7 +5489,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: LookupColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6188,8 +9504,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6188,8 +10108,8 @@ public final class ServerSession: @unchecked Sendable {
              outbound.append(reply.encode(byteOrder: byteOrder))
  
          case .queryExtension(let r):
@@ -4846,7 +5500,7 @@ index 96b1634..98d8fd7 100644
              let name = String(decoding: r.name, as: UTF8.self)
              let reply: QueryExtensionReply
              if name == "SHAPE" {
-@@ -6200,6 +9516,102 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6200,6 +10120,118 @@ public final class ServerSession: @unchecked Sendable {
                      firstEvent: Self.shapeEventBase,
                      firstError: Self.shapeFirstError
                  )
@@ -4946,10 +5600,35 @@ index 96b1634..98d8fd7 100644
 +                    firstEvent: Self.xkbEventBase,
 +                    firstError: 0
 +                )
++            } else if name == "XInputExtension" {
++                reply = QueryExtensionReply(
++                    sequenceNumber: sequenceNumber,
++                    present: true,
++                    majorOpcode: Self.xinputMajorOpcode,
++                    firstEvent: Self.xinputEventBase,
++                    firstError: 0
++                )
++            } else if name == "DRI3" {
++                reply = QueryExtensionReply(
++                    sequenceNumber: sequenceNumber,
++                    present: true,
++                    majorOpcode: Self.dri3MajorOpcode,
++                    firstEvent: 0,
++                    firstError: 0
++                )
              } else {
                  reply = QueryExtensionReply(
                      sequenceNumber: sequenceNumber,
-@@ -6393,6 +9805,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6343,7 +10375,7 @@ public final class ServerSession: @unchecked Sendable {
+                 )
+                 pointerGrab = grab
+                 if r.cursor != 0, let topLevel = topLevelAncestor(of: grab.window) {
+-                    bridge?.setCursor(topLevel: topLevel, glyph: cursors.glyph(r.cursor))
++                    applyCursor(topLevel: topLevel, cursorID: r.cursor)
+                 }
+                 log?.log("  ChangeActivePointerGrab: cursor=0x\(String(r.cursor, radix: 16)) eventMask=0x\(String(r.eventMask, radix: 16))")
+             } else {
+@@ -6393,6 +10425,8 @@ public final class ServerSession: @unchecked Sendable {
                  break
              }
              guard validateGC(r.gc, majorOpcode: PutImage.opcode) != nil else { break }
@@ -4958,7 +5637,7 @@ index 96b1634..98d8fd7 100644
  
              // Formats implemented:
              //   - Bitmap (format=0, depth=1): packed 1bpp source, expanded
-@@ -6491,6 +9905,26 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6491,6 +10525,26 @@ public final class ServerSession: @unchecked Sendable {
                      )
                  }
  
@@ -4985,7 +5664,7 @@ index 96b1634..98d8fd7 100644
              case (.zPixmap, _):
                  // Any other ZPixmap depth is spec-illegal: we advertise
                  // exactly one PixmapFormat (depth=24) plus the implicit
-@@ -7117,7 +10551,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7117,7 +11171,7 @@ public final class ServerSession: @unchecked Sendable {
          case .queryColors(let r):
              // Look up each requested pixel in our ColorTable; unknown pixels
              // resolve to black (consistent with the dispatch-time fallback).
@@ -4994,7 +5673,7 @@ index 96b1634..98d8fd7 100644
                  emitError(.color, majorOpcode: QueryColors.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -7536,9 +10970,18 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7536,9 +11590,19 @@ public final class ServerSession: @unchecked Sendable {
              outbound.append(reply.encode(byteOrder: byteOrder))
  
          case .listExtensions:
@@ -5011,12 +5690,13 @@ index 96b1634..98d8fd7 100644
 +                        Array("SYNC".utf8), Array("DAMAGE".utf8),
 +                        Array("Composite".utf8), Array("Present".utf8),
 +                        Array("X-Resource".utf8), Array("GLX".utf8),
-+                        Array("XKEYBOARD".utf8)]
++                        Array("XKEYBOARD".utf8), Array("XInputExtension".utf8),
++                        Array("DRI3".utf8)]
 +            )
              outbound.append(reply.encode(byteOrder: byteOrder))
  
          case .queryKeymap:
-@@ -7560,7 +11003,10 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7560,7 +11624,10 @@ public final class ServerSession: @unchecked Sendable {
          // server still has no handler and emits BadRequest per the
          // XError-honesty policy, just like the .unknown path.
          // Helper inline (file-private nested func not available in a switch).
@@ -5028,7 +5708,7 @@ index 96b1634..98d8fd7 100644
          case .listProperties:          reportUnimplementedOpcode(ListProperties.opcode)
          case .setFontPath:             reportUnimplementedOpcode(SetFontPath.opcode)
          case .getFontPath:             reportUnimplementedOpcode(GetFontPath.opcode)
-@@ -7612,6 +11058,54 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7612,6 +11679,62 @@ public final class ServerSession: @unchecked Sendable {
                  handleShapeRequest(bytes: bytes, byteOrder: byteOrder)
                  break
              }
@@ -5080,6 +5760,189 @@ index 96b1634..98d8fd7 100644
 +                handleXkbRequest(bytes: bytes, byteOrder: byteOrder)
 +                break
 +            }
++            if op == Self.xinputMajorOpcode {
++                handleXInputRequest(bytes: bytes, byteOrder: byteOrder)
++                break
++            }
++            if op == Self.dri3MajorOpcode {
++                handleDRI3Request(bytes: bytes, byteOrder: byteOrder)
++                break
++            }
              unknownOpcodes.append(op)
              let n = Framer.opcodeName(op) ?? "unknown"
              log?.log("dispatch: unknown opcode \(op) (\(n))")
+diff --git a/Sources/SwiftXServerCore/WindowBridge.swift b/Sources/SwiftXServerCore/WindowBridge.swift
+index e322503..23ab9fe 100644
+--- a/Sources/SwiftXServerCore/WindowBridge.swift
++++ b/Sources/SwiftXServerCore/WindowBridge.swift
+@@ -676,6 +676,9 @@ public protocol WindowBridge: AnyObject, Sendable {
+     /// means "use the default" (macOS arrow). Called from the session on
+     /// every pointer-window transition.
+     func setCursor(topLevel: UInt32, glyph: UInt16?)
++    /// Animated cursor: cycle `frames` while the pointer is inside the
++    /// top-level. Empty frames falls back to the static glyph.
++    func setAnimatedCursor(topLevel: UInt32, frames: [CursorFrame])
+ 
+     /// Apply (or clear) a top-level's SHAPE bounding region. `rects` are
+     /// in X window-local DEVICE pixels (DEVICE_COORDS_REFACTOR.md) and
+@@ -868,6 +871,7 @@ public extension WindowBridge {
+     func setWindowBoundingShape(topLevel: UInt32, rects: [Rectangle]?) {}
+     func readDepth1MaskDevicePixels(pixmapId: UInt32) -> (pixels: [UInt32], width: Int, height: Int)? { nil }
+     func setCursor(topLevel: UInt32, glyph: UInt16?) {}
++    func setAnimatedCursor(topLevel: UInt32, frames: [CursorFrame]) {}
+     func setTopLevelWindowBackground(id: UInt32, color: RGB16) {}
+     func setTopLevelXterm(id: UInt32, isXterm: Bool) {}
+     func paintMotifScrollbar(target: DrawTarget, windowRect: Rectangle,
+diff --git a/Tests/SwiftXServerCoreTests/PutImageDispatchTests.swift b/Tests/SwiftXServerCoreTests/PutImageDispatchTests.swift
+index 682d334..1ef46d0 100644
+--- a/Tests/SwiftXServerCoreTests/PutImageDispatchTests.swift
++++ b/Tests/SwiftXServerCoreTests/PutImageDispatchTests.swift
+@@ -1,5 +1,6 @@
+ import XCTest
+ import Foundation
++import Darwin
+ import Framer
+ @testable import SwiftXServerCore
+ 
+@@ -372,4 +373,141 @@ final class PutImageDispatchTests: XCTestCase {
+         XCTAssertEqual(bytes[1], 9, "error code 9 = BadDrawable")
+         XCTAssertEqual(bridge.calls.count, 0)
+     }
++
++    /// RENDER TriStrip/TriFan are converted to the triangle rasterizer: a
++    /// 100x100 square must produce ARGB spans carrying the red source.
++    func testRenderTriStripAndTriFanRasterize() throws {
++        let bridge = RecPutImageBridge()
++        bridge.readPixelsResult = [UInt32](repeating: 0, count: 100 * 100)
++        let session = ServerSession(bridge: bridge)
++        _ = session.feed(SetupRequest(byteOrder: .lsbFirst).encode())
++        let opcode = ServerSession.renderMajorOpcode
++        let pixmap: UInt32 = 0x4400010
++        let picture: UInt32 = 0x4400011
++        let solid: UInt32 = 0x4400012
++        _ = session.feed(CreatePixmap(depth: 24, pid: pixmap, drawable: 0x28,
++                                     width: 100, height: 100)
++                            .encode(byteOrder: .lsbFirst))
++        _ = session.feed(RenderCreatePicture(
++            pid: picture, drawable: pixmap, format: 0x101,
++            valueMask: 0, valueList: []
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++        _ = session.feed(RenderCreateSolidFill(
++            pid: solid,
++            color: RenderColor(red: 0xffff, green: 0, blue: 0, alpha: 0xffff)
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++
++        let p0 = RenderPointFixed(x: 0, y: 0)
++        let p1 = RenderPointFixed(x: 100 << 16, y: 0)
++        let p2 = RenderPointFixed(x: 0, y: 100 << 16)
++        let p3 = RenderPointFixed(x: 100 << 16, y: 100 << 16)
++
++        _ = session.feed(RenderTriStrip(
++            op: 1, src: solid, dst: picture, maskFormat: 0,
++            xSrc: 0, ySrc: 0, points: [p0, p1, p2, p3]
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++        XCTAssertFalse(bridge.argbCalls.isEmpty, "TriStrip must rasterize spans")
++        let argb = bridge.argbCalls.flatMap { $0.argb }
++        XCTAssertTrue(argb.contains(255), "span carries the red source color")
++
++        let before = bridge.argbCalls.count
++        _ = session.feed(RenderTriFan(
++            op: 1, src: solid, dst: picture, maskFormat: 0,
++            xSrc: 0, ySrc: 0, points: [p0, p1, p2, p3]
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++        XCTAssertGreaterThan(bridge.argbCalls.count, before, "TriFan must rasterize spans")
++    }
++
++    /// CreateCursor registers the cursor; CreateAnimCursor aliases the first
++    /// frame (no animation in the AppKit bridge).
++    func testRenderCreateCursorAndAnimCursorRegister() throws {
++        let bridge = RecPutImageBridge()
++        let session = ServerSession(bridge: bridge)
++        _ = session.feed(SetupRequest(byteOrder: .lsbFirst).encode())
++        let opcode = ServerSession.renderMajorOpcode
++        let pixmap: UInt32 = 0x4400030
++        let picture: UInt32 = 0x4400031
++        _ = session.feed(CreatePixmap(depth: 24, pid: pixmap, drawable: 0x28,
++                                     width: 16, height: 16)
++                            .encode(byteOrder: .lsbFirst))
++        _ = session.feed(RenderCreatePicture(
++            pid: picture, drawable: pixmap, format: 0x101,
++            valueMask: 0, valueList: []
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++
++        let cursor: UInt32 = 0x4400032
++        _ = session.feed(RenderCreateCursor(
++            cid: cursor, src: picture, x: 1, y: 2
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++        XCTAssertNotNil(session.cursors.glyph(cursor))
++
++        let cursor2: UInt32 = 0x4400034
++        _ = session.feed(RenderCreateCursor(
++            cid: cursor2, src: picture, x: 3, y: 4
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++
++        let animated: UInt32 = 0x4400033
++        _ = session.feed(RenderCreateAnimCursor(
++            cid: animated,
++            elts: [RenderAnimCursorElt(cursor: cursor, delay: 100),
++                   RenderAnimCursorElt(cursor: cursor2, delay: 200)]
++        ).encode(majorOpcode: opcode, byteOrder: .lsbFirst))
++        XCTAssertNotNil(session.cursors.glyph(animated))
++        let frames = session.cursors.frames(animated)
++        XCTAssertEqual(frames.count, 2)
++        XCTAssertEqual(frames.map(\.delay), [100, 200])
++    }
++
++    /// DRI3 FDFromFence queues a signalled pipe fd for SCM_RIGHTS and replies
++    /// with nfd=1. The fd itself is closed by the test.
++    func testDRI3FDFromFenceExportsFD() throws {
++        let bridge = RecPutImageBridge()
++        let session = ServerSession(bridge: bridge)
++        _ = session.feed(SetupRequest(byteOrder: .lsbFirst).encode())
++        let request: [UInt8] = [
++            ServerSession.dri3MajorOpcode, 5, 3, 0,   // FDFromFence, 12 bytes
++            0x28, 0, 0, 0,                            // drawable: root
++            0x40, 0, 0, 0,                            // fence id
++        ]
++        let reply = session.feed(request)
++        let fds = session.takePendingSendFDs()
++        XCTAssertEqual(fds.count, 1, "one fence fd must be queued")
++        for fd in fds { Darwin.close(fd) }
++        XCTAssertEqual(reply.count, 32)
++        XCTAssertEqual(reply[1], 1, "reply nfd must be 1")
++    }
++
++    /// FenceFromFD imports the client's fd; FDFromFence returns a dup of the
++    /// same fence object, so data written to the original pipe is readable
++    /// from the exported fd.
++    func testDRI3FenceFromFDExportsSameFD() throws {
++        let bridge = RecPutImageBridge()
++        let session = ServerSession(bridge: bridge)
++        _ = session.feed(SetupRequest(byteOrder: .lsbFirst).encode())
++        var pipeFDs: [Int32] = [0, 0]
++        XCTAssertEqual(pipeFDs.withUnsafeMutableBufferPointer { pipe($0.baseAddress) }, 0)
++        var byte: UInt8 = 7
++        XCTAssertEqual(Darwin.write(pipeFDs[1], &byte, 1), 1)
++        session.enqueueReceivedFDs([pipeFDs[0]])
++        let opcode = ServerSession.dri3MajorOpcode
++        _ = session.feed([
++            opcode, 4, 4, 0,              // FenceFromFD, 16 bytes
++            0x28, 0, 0, 0,               // drawable
++            0x41, 0, 0, 0,               // fence
++            0, 0, 0, 0,                  // initially-triggered + pad
++        ])
++        let reply = session.feed([
++            opcode, 5, 3, 0,             // FDFromFence, 12 bytes
++            0x28, 0, 0, 0,               // drawable
++            0x41, 0, 0, 0,               // fence
++        ])
++        let fds = session.takePendingSendFDs()
++        XCTAssertEqual(fds.count, 1)
++        var out: UInt8 = 0
++        XCTAssertEqual(Darwin.read(fds[0], &out, 1), 1)
++        XCTAssertEqual(out, 7, "exported fd shares the imported fence")
++        Darwin.close(fds[0])
++        Darwin.close(pipeFDs[1])
++        XCTAssertEqual(reply[1], 1)
++    }
+ }

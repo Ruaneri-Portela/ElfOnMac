@@ -121,6 +121,10 @@ int main(int argc, const char **argv)
         }
     }
     if (!strcmp(eng, "native")) {
+        /* Reexec for the process title before probing x18: the reexec replaces
+         * the image, so probing first would run the probe twice per launch. */
+        if (guest_start >= 0)
+            eom_title_reexec(filt[guest_start], argc, argv);
 #if defined(__arm64__) || defined(__aarch64__)
         const char *request = x18_request(x18);
         int rc = eom_x18_configure(request);
@@ -146,8 +150,6 @@ int main(int argc, const char **argv)
             return 1;
         }
 #endif
-        if (guest_start >= 0)
-            eom_title_reexec(filt[guest_start], argc, argv);
         if (getenv("EOM_POINTER_LOCK"))
             eom_pointer_lock_start();
         int result = eom_main(n, filt);

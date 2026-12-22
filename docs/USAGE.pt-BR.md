@@ -40,7 +40,7 @@ ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulse
 | `--no-root` | Encaminha uid/gid/grupos do usuário que iniciou o launcher em vez de apresentar o `--root` como uid/gid 0 |
 | `--bind HOST:GUEST`, `--bind=HOST:GUEST` | Mapeamento repetível de diretórios para caminho absoluto do convidado |
 | `--bind /absolute/path` | Mapeia o mesmo caminho no host e no convidado |
-| `--x11[=MODO]` | Verifica e encaminha X11. `MODO` é `auto` (padrão: `embedded` quando o `eomxserver` está disponível, senão o display em `DISPLAY`), `xquartz` (força o display do host) ou `embedded` (inicia ou reutiliza o `eomxserver` compartilhado). Expõe no `--root` o socket e o `XAUTHORITY`; aborta antes do convidado se o display não abrir. Aplicativos gráficos usam por padrão os shims da GPU do host (OpenGL CGL da Apple e Vulkan via MoltenVK/KosmicKrisp) quando disponíveis; `EOM_NO_GPU=1` mantém o Mesa do convidado |
+| `--x11[=MODO]` | Verifica e encaminha X11. `MODO` é `xquartz` (padrão: o display do host indicado por `DISPLAY`), `auto` (prefere o `eomxserver` compartilhado quando disponível) ou `embedded` (inicia ou reutiliza o `eomxserver` compartilhado). Expõe no `--root` o socket e o `XAUTHORITY`; aborta antes do convidado se o display não abrir. Aplicativos gráficos usam por padrão os shims da GPU do host (OpenGL CGL da Apple e Vulkan via MoltenVK/KosmicKrisp) quando disponíveis; `EOM_NO_GPU=1` mantém o Mesa do convidado |
 | `--pulseaudio` | Verifica o servidor PulseAudio (socket Unix de `PULSE_SERVER`, `PULSE_RUNTIME_PATH` ou `XDG_RUNTIME_DIR`) com `PULSE_COOKIE`, mascara o socket em `/dev/pulseaudio/native` com cookie e configuração do cliente e os encaminha; aborta antes do convidado se o servidor não responder |
 | `--wayland` | Encontra um compositor Wayland em execução (Cocoa-Way por padrão), mascara o socket em `/dev/wayland/<nome>` e define um `WAYLAND_DISPLAY` absoluto no convidado (também seleciona o driver Wayland do SDL quando `SDL_VIDEODRIVER` não está definido); aborta antes do convidado se nenhum socket for encontrado |
 | `--gpu` | Monta os shims gráficos em `/run/eom/gl`, ativa o OpenGL/OpenCL na GPU do host e expõe Vulkan/MoltenVK e OpenAL quando presentes. Usa `ELFONMAC_LIB_PATH` ou `modules/gpu` ao lado do launcher. Implícito em `--x11` a menos que `EOM_NO_GPU=1`; `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` escolhem um ICD Vulkan específico (MoltenVK ou KosmicKrisp) |
@@ -157,7 +157,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | `EOM_NO_INPROC_EXEC=1` | Desativa exec em processo (é o padrão dentro de chroots) |
 | `EOM_BLOCK_SIGCHLD=1` | Semântica POSIX estrita da máscara de SIGCHLD |
 | `EOM_NO_SIGALTSTACK=1` | Não expõe a pilha alternativa de sinais do convidado |
-| `EOM_SYS_LAZY=1` | Materializa `/sys` sob demanda |
+| `EOM_SYS_EAGER=1` | Materializa `/sys` de imediato no startup (padrão: no primeiro acesso) |
 | `EOM_DEMAND_STACK=1` | Pilhas do convidado crescidas sob demanda |
 | `EOM_JIT_WRITE_OPEN=1` | Mantém a região JIT gravável |
 | `ELFONMAC_NOBRK=1` | Desativa crescimento do heap via brk |

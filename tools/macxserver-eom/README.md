@@ -125,6 +125,19 @@ server offers it.
   and Vulkan ICD JSON staged from `assets/eom-alpine`; KosmicKrisp is
   included when the rootfs provides it).
 
+## GLX and compositing
+
+GLX in the server is query-only (presence, version, empty visual/FBConfig
+lists). Real GL contexts come from ElfOnMac's `libGL` shim, which is also
+exposed as `libGLX.so.0`/`libOpenGL.so.0` so epoxy finds a provider. That
+shim-backed path is validated directly (FBConfig → visual → context →
+make-current → swap).
+
+xfwm4 does not select its GLX compositing path in this environment: epoxy
+reports GLX 1.4, but `glXChooseFBConfig` is never reached, so the window
+manager composites through XRender. This is the supported configuration for
+now; server-side GLX contexts are not planned in this architecture.
+
 ## Known gaps
 
 - GLX is query-only: no server-side contexts or indirect rendering.
@@ -152,5 +165,17 @@ gradientes, glifos), RANDR 1.5, XFIXES, SYNC, DAMAGE, Composite, Present,
 X-Resource e GLX apenas de consulta. Mantém o X autoritativo sobre o
 tamanho da janela. GLX/EGL/Vulkan/OpenGL/VAAPI continuam no lado do
 convidado (shims do ElfOnMac + DRM virtual).
-Pendências: contextos GLX server-side, DRI3/XKB/XInput, operadores RENDER
-exóticos e HiDPI nativo por padrão.
+Pendências: operadores RENDER exóticos e HiDPI nativo por padrão.
+
+### GLX e composição
+
+O GLX do servidor é só de consulta (presença, versão e listas vazias de
+visuais/FBConfigs). Os contextos GL reais vêm do shim `libGL` do ElfOnMac,
+também exposto como `libGLX.so.0`/`libOpenGL.so.0` para o epoxy achar um
+provedor. Esse caminho é validado diretamente (FBConfig → visual → contexto →
+make-current → swap).
+
+O xfwm4 não seleciona o caminho GLX de composição neste ambiente: o epoxy
+reporta GLX 1.4, mas `glXChooseFBConfig` nunca é alcançado, então o compositor
+usa XRender. Essa é a configuração suportada por enquanto; contextos GLX
+server-side não estão planejados nesta arquitetura.

@@ -610,11 +610,11 @@ void init_proc_fs(void) {
     char sys_tmpl[] = "/tmp/eom.sys.XXXXXX";
     if (mkdtemp(sys_tmpl)) {
       snprintf(g_sys_root, sizeof(g_sys_root), "%s", sys_tmpl);
-      /* Materializing /sys lazily on first access saves ~20 ms per startup,
-       * but building it later from a hook has been observed to crash inside
-       * Darwin's malloc (e.g. brctl), so eager is the default and
-       * EOM_SYS_LAZY=1 opts into the fast path. */
-      if (!getenv("EOM_SYS_LAZY"))
+      /* /sys is materialized on first access: most guests never touch it,
+       * and building the whole tree eagerly costs ~200 ms per process start.
+       * EOM_SYS_EAGER=1 restores the eager build (from the loader, where the
+       * state it depends on is already initialized). */
+      if (getenv("EOM_SYS_EAGER"))
         materialize_sys_tree_lazy();
     }
   }
@@ -1290,6 +1290,30 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
   const uint32_t esr = uc->uc_mcontext->__es.__esr;
   /* Lower-EL data abort, write, permission fault at any translation level. */
   if ((esr & 0xfc00007cu) != 0x9000004cu) {
+    if (getenv("EOM_DEBUG_ABORT") && info) {
+      /* Registry says the range is ours; ask Mach what is really there. */
+      uintptr_t a = (uintptr_t)info->si_addr, rlo = 0, rhi = 0;
+      int rprot = 0, rsh = 0, ran = 0;
+      mach_vm_address_t mreg = a;
+      mach_vm_size_t msz = 0;
+      vm_region_basic_info_data_64_t minfo;
+      mach_msg_type_number_t mcnt = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t mobj = MACH_PORT_NULL;
+      kern_return_t mkr = a ? mach_vm_region(mach_task_self(), &mreg, &msz,
+                                            VM_REGION_BASIC_INFO_64,
+                                            (vm_region_info_t)&minfo, &mcnt, &mobj)
+                            : KERN_INVALID_ADDRESS;
+      if (mobj != MACH_PORT_NULL)
+        mach_port_deallocate(mach_task_self(), mobj);
+      int reg = eom_vm_query_try((void *)a, &rlo, &rhi, &rprot, &rsh, &ran);
+      fprintf(stderr,
+              "[JITFAULT] skip esr=%#x addr=%#lx mach kr=%d %#llx-%#llx prot=%#x reg=%d %#lx-%#lx prot=%#x mask=%#llx\n",
+              esr, (unsigned long)a, (int)mkr, (unsigned long long)mreg,
+              (unsigned long long)(mreg + msz),
+              mkr == KERN_SUCCESS ? (unsigned)minfo.protection : 0u, reg,
+              (unsigned long)rlo, (unsigned long)rhi, rprot,
+              (unsigned long long)((const uint64_t *)&uc->uc_sigmask)[0]);
+    }
     JITFAULT_DBG("skip esr=%#x sig=%d\n", esr, sig);
     return 0;
   }
@@ -3635,6 +3659,8 @@ static int valid_uctx(ucontext_t *uc) {
   return uc && (uintptr_t)uc >= 0x10000 && uc->uc_mcontext && (uintptr_t)uc->uc_mcontext >= 0x10000;
 }
 
+static void eom_guest_altstack_view(void **sp, size_t *size, int *flags);
+
 static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc, siginfo_t *info) {
   memset(lu, 0, sizeof(*lu));
   if (!valid_uctx(uc))
@@ -3648,6 +3674,25 @@ static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc, si
   mc->sp = uc->uc_mcontext->__ss.__sp;
   mc->pc = uc->uc_mcontext->__ss.__pc;
   mc->pstate = uc->uc_mcontext->__ss.__cpsr;
+  /* Linux saves the task's altstack in every RT frame (__save_altstack);
+   * handlers such as FEX's recover their thread object from ss_sp. */
+  {
+    void *sp;
+    size_t size;
+    int flags;
+    eom_guest_altstack_view(&sp, &size, &flags);
+    lu->uc_stack.ss_sp = (uint64_t)(uintptr_t)sp;
+    lu->uc_stack.ss_size = (uint64_t)size;
+    lu->uc_stack.ss_flags = flags;
+    if (getenv("EOM_DEBUG_ABORT")) {
+      uint64_t val = 0;
+      int rd = sp && eom_vm_can_read((char *)sp - 8, 8);
+      if (rd)
+        memcpy(&val, (char *)sp - 8, 8);
+      fprintf(stderr, "[ALTSTACK] tid=%d sp=%p size=%#llx flags=%d rd=%d val=%#llx\n",
+              g_guest_tid, sp, (unsigned long long)size, flags, rd, (unsigned long long)val);
+    }
+  }
 }
 
 static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
@@ -3799,6 +3844,7 @@ static int valid_uctx(ucontext_t *uc) {
   return uc && (uintptr_t)uc >= 0x10000 && uc->uc_mcontext && (uintptr_t)uc->uc_mcontext >= 0x10000;
 }
 
+static void eom_guest_altstack_view(void **sp, size_t *size, int *flags);
 static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc, siginfo_t *info) {
   memset(lu, 0, sizeof(*lu));
   if (!valid_uctx(uc))
@@ -3826,6 +3872,15 @@ static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc, si
   g[EOM_X86_CSGSFS] = (uint64_t)(uint16_t)ss->__cs | ((uint64_t)(uint16_t)ss->__gs << 16) |
                       ((uint64_t)(uint16_t)ss->__fs << 32);
   g[EOM_X86_CR2] = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+  {
+    void *sp;
+    size_t size;
+    int flags;
+    eom_guest_altstack_view(&sp, &size, &flags);
+    lu->uc_stack.ss_sp = (uint64_t)(uintptr_t)sp;
+    lu->uc_stack.ss_size = (uint64_t)size;
+    lu->uc_stack.ss_flags = flags;
+  }
   /* Expose the FP/SIMD state in the Linux fxsave layout so a handler can
    * inspect and modify it. */
   const struct __darwin_x86_float_state64 *fs = &uc->uc_mcontext->__fs;
@@ -4069,6 +4124,20 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   /* sig chega na numeracao do macOS; o slot e indexado pela do Linux e o
    * handler do convidado espera receber o numero Linux. */
   int lsig = mac_to_lin_sig(sig);
+  /* Darwin arm64 reports permission faults as SIGBUS/BUS_ADRALN, while
+   * Linux reports them as SIGSEGV/SEGV_ACCERR. Guests with Linux fault
+   * handling (FEX's interrupt fault page, stack guards) must see the Linux
+   * numbering, or they treat the fault as an unaligned access and loop. */
+  int segv_from_bus = 0;
+  if (sig == SIGBUS && info) {
+    uintptr_t rlo = 0, rhi = 0;
+    int rprot = 0, rsh = 0, ran = 0;
+    if (eom_vm_query_try(info->si_addr, &rlo, &rhi, &rprot, &rsh, &ran) &&
+        rprot == PROT_NONE) {
+      lsig = SIGSEGV;
+      segv_from_bus = 1;
+    }
+  }
   static __thread eom_rt_sig_t tls_rt_deliver;
   int rt_delivering = 0;
   if (sig == EOM_RT_MUX_SIG) {
@@ -4183,6 +4252,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     memset(g_last_siginfo, 0, sizeof(g_last_siginfo));
     memcpy(g_last_siginfo, &lsig, 4);
     int code = info ? info->si_code : 0;
+    if (segv_from_bus)
+      code = 2; /* SEGV_ACCERR */
     memcpy(g_last_siginfo + 8, &code, 4);
     if (info && info->si_code > 0 && info->si_pid) {
       int cpid = (int)info->si_pid;
@@ -4336,6 +4407,9 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     memcpy(p, " addr=", 6);
     p += 6;
     p = eom_hex(p, (uint64_t)(uintptr_t)(info ? info->si_addr : 0));
+    memcpy(p, " code=", 6);
+    p += 6;
+    p = eom_hex(p, (uint64_t)(info ? info->si_code : 0));
 #if defined(__aarch64__) || defined(__arm64__)
     memcpy(p, " pc=", 4);
     p += 4;
@@ -4521,6 +4595,8 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   memset(fake, 0, sizeof(fake));
   int signo = lsig; /* numeracao Linux no siginfo do convidado */
   int code = info ? info->si_code : 0;
+  if (segv_from_bus)
+    code = 2; /* SEGV_ACCERR: Darwin reported the permission fault as SIGBUS */
   memcpy(fake, &signo, sizeof(int));
   memcpy(fake + 8, &code, sizeof(int));
   if (info) {
@@ -5223,6 +5299,33 @@ long hook_sigaltstack(const void *ss, void *old) {
   g_sigalt_guest.__pad = 0;
   g_sigalt_guest_set = 1;
   return 0;
+}
+
+/* The guest's view of its alternate signal stack, for uc_stack in the Linux
+ * ucontext handed to handlers: Linux saves the task's altstack in every RT
+ * frame (__save_altstack), with SS_ONSTACK when the handler runs on it.
+ * Darwin uses a different SS_DISABLE value and ElfOnMac may have substituted
+ * a larger host stack, so report the guest's own registration. */
+static void eom_guest_altstack_view(void **sp, size_t *size, int *flags) {
+  stack_t mac;
+  int onstack = 0, disabled = 1;
+  if (sigaltstack(NULL, &mac) == 0) {
+    onstack = (mac.ss_flags & SS_ONSTACK) != 0;
+    disabled = (mac.ss_flags & SS_DISABLE) != 0 || !mac.ss_sp;
+  }
+  if (g_sigalt_guest_set) {
+    *sp = g_sigalt_guest.ss_sp;
+    *size = g_sigalt_guest.ss_size;
+    *flags = onstack ? 1 : 0; /* Linux SS_ONSTACK */
+  } else if (disabled) {
+    *sp = NULL;
+    *size = 0;
+    *flags = 2; /* Linux SS_DISABLE */
+  } else {
+    *sp = mac.ss_sp;
+    *size = mac.ss_size;
+    *flags = onstack ? 1 : 0;
+  }
 }
 
 /* ============================================================
@@ -13757,8 +13860,8 @@ static void eom_zero_elf_segment_tails(int fd, void *addr, size_t len, int prot,
 
 /* MAP_FIXED de uma pagina convidada de 4 KiB dentro de uma pagina de 16 KiB
  * do host: a base pedida nao pode ser alinhada a pagina do host. Mapeia a
- * pagina inteira de forma anonima, preserva os bytes fora do intervalo
- * pedido e copia o intervalo do ficheiro. */
+ * pagina inteira de forma anonima, preserva os bytes e as protecoes fora do
+ * intervalo pedido e copia o intervalo do ficheiro. */
 static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, off_t off,
                                      size_t hpage) {
   uintptr_t a = (uintptr_t)addr;
@@ -13767,12 +13870,26 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
     return (void *)(long)-22;
   uintptr_t end = (a + len + hpage - 1) & ~(uintptr_t)(hpage - 1);
   size_t total = end - base;
+  const size_t gp = g_guest_page_size ? (size_t)g_guest_page_size : 4096;
+  const size_t nslots = total / gp;
   unsigned char *save = calloc(1, total);
   unsigned char *have = calloc(1, total);
-  if (!save || !have) {
+  int *nprot = malloc(nslots * sizeof(*nprot));
+  if (!save || !have || !nprot) {
     free(save);
     free(have);
+    free(nprot);
     return (void *)(long)-12;
+  }
+  for (size_t k = 0; k < nslots; k++) {
+    uintptr_t q = base + k * gp;
+    nprot[k] = -1;
+    if (q >= a && q + gp <= a + len)
+      continue;
+    uintptr_t rlo = 0, rhi = 0;
+    int rprot = 0, rsh = 0, ran = 0;
+    if (eom_vm_query_try((void *)q, &rlo, &rhi, &rprot, &rsh, &ran))
+      nprot[k] = rprot;
   }
   for (uintptr_t p = base; p < end; p += hpage) {
     if (p >= a && p + hpage <= a + len)
@@ -13797,8 +13914,12 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
                        MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0, 0);
   if (r == MAP_FAILED) {
     int saved = errno;
+    if (getenv("EOM_DEBUG_MMAP"))
+      fprintf(stderr, "[MMAP-FIXU] base=%#lx total=%#zx a=%#lx len=%#zx map failed errno=%d\n",
+              (unsigned long)base, total, (unsigned long)a, len, saved);
     free(save);
     free(have);
+    free(nprot);
     return (void *)(long)-to_linux_errno(saved);
   }
   for (uintptr_t p = base; p < end; p += hpage)
@@ -13818,8 +13939,24 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
   free(have);
   if (eom_vm_protect((void *)base, total, prot)) {
     int saved = errno;
+    if (getenv("EOM_DEBUG_MMAP"))
+      fprintf(stderr, "[MMAP-FIXU] base=%#lx total=%#zx a=%#lx len=%#zx protect=%d failed errno=%d\n",
+              (unsigned long)base, total, (unsigned long)a, len, prot, saved);
+    free(nprot);
     return (void *)(long)-to_linux_errno(saved);
   }
+  /* eom_vm_protect() applied prot to whole host pages, taking the
+   * neighbouring sub-mappings with it. Put their protections back; the
+   * union rule in eom_vm_protect keeps the host page accessible. */
+  for (size_t k = 0; k < nslots; k++) {
+    if (nprot[k] < 0)
+      continue;
+    uintptr_t q = base + k * gp;
+    if (eom_vm_protect((void *)q, gp, nprot[k]) && getenv("EOM_DEBUG_MMAP"))
+      fprintf(stderr, "[MMAP-FIXU] restore %#lx prot=%d failed errno=%d\n", (unsigned long)q,
+              nprot[k], errno);
+  }
+  free(nprot);
   return addr;
 }
 
@@ -13879,11 +14016,18 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
         return r;
       return (char *)r + delta;
     }
+    /* Fixed address inside a host page but not at its start, or a mapping
+     * shorter than a host page: the host mmap/mprotect would cover whole
+     * pages and clobber the neighbouring guest mappings. */
+    if (hpage > 1 && fixed && addr &&
+        (((uintptr_t)addr & (hpage - 1)) || len < (size_t)hpage))
+      return eom_mmap_fixed_unaligned(addr, len, prot, fd, off, (size_t)hpage);
   }
 
-  /* Linux ignora o endereço sugerido quando MAP_FIXED não foi pedido. */
-  if (!fixed && !noreplace)
-    addr = NULL;
+  /* Linux trata o endereco sugerido como dica: usa-o quando possivel e
+   * recorre a outro quando ocupado. Honorar o hint importa para convidados
+   * que reservam faixas fixas de pilha/VA (FEX reserva a stack perto do topo
+   * de 47 bits e depois mapeia o ELF x86 no espaco restante). */
   if (fd >= 0 && io_uring_is_ring(fd))
     return io_uring_mmap(fd, addr, len, prot, off);
 
@@ -13899,7 +14043,7 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     long hpage = sysconf(_SC_PAGESIZE);
     if (getenv("EOM_DEBUG_MMAP"))
       fprintf(stderr, "[MMAP] anon-fixed addr=%p len=%#zx hpage=%ld\n", addr, len, hpage);
-    if (hpage > 1 && ((uintptr_t)addr & (hpage - 1)))
+    if (hpage > 1 && (((uintptr_t)addr & (hpage - 1)) || len < (size_t)hpage))
       return eom_mmap_fixed_unaligned(addr, len, prot, -1, 0, (size_t)hpage);
   }
   if (fixed && addr && eom_fixed_overlaps_host(addr, len)) {
