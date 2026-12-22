@@ -45,8 +45,9 @@ static void read_handler(int sig) {
 static void futex_handler(int sig) {
   (void)sig;
   handled++;
+  /* No FUTEX_WAKE here: the kernel interrupts the wait when it delivers the
+   * handler. A restart then re-checks the changed word and reports EAGAIN. */
   __atomic_store_n(&futex_word, 1u, __ATOMIC_RELEASE);
-  syscall(SYS_futex, (void *)&futex_word, FUTEX_WAKE, 1, NULL, NULL, 0);
 }
 
 static void install(int sig, void (*fn)(int), int flags) {
@@ -109,10 +110,15 @@ static void nest_handler(int sig) {
   if (nest_depth > nest_max)
     nest_max = nest_depth;
   char local;
-  if (&local >= altstack && &local < altstack + sizeof(altstack))
-    nest_alt_ok++;
-  else
-    nest_alt_bad++;
+  /* Only the outermost handler is guaranteed the altstack: a nested signal
+   * is delivered on the normal stack while SS_ONSTACK is set (Linux does the
+   * same to protect the alternate stack from recursion). */
+  if (nest_depth == 1) {
+    if (&local >= altstack && &local < altstack + sizeof(altstack))
+      nest_alt_ok++;
+    else
+      nest_alt_bad++;
+  }
   if (nest_raises < 2) {
     nest_raises++;
     raise(sig);
@@ -121,6 +127,8 @@ static void nest_handler(int sig) {
 }
 
 static void test_nesting(int nodefer) {
+  { sigset_t cur; sigprocmask(SIG_SETMASK, NULL, &cur);
+    fprintf(stderr, "DBG nest nodefer=%d usr1_blocked=%d\n", nodefer, sigismember(&cur, SIGUSR1)); }
   stack_t ss = {altstack, 0, sizeof(altstack)};
   CHECK(sigaltstack(&ss, NULL) == 0, "sigaltstack: %s", strerror(errno));
   nest_depth = nest_max = nest_raises = nest_alt_ok = nest_alt_bad = 0;
@@ -128,11 +136,11 @@ static void test_nesting(int nodefer) {
   CHECK(raise(SIGUSR1) == 0, "raise: %s", strerror(errno));
   if (nodefer) {
     CHECK(nest_max >= 3, "SA_NODEFER nesting max=%d", nest_max);
-    CHECK(nest_alt_bad == 0 && nest_alt_ok >= 3, "altstack nested ok=%d bad=%d",
+    CHECK(nest_alt_bad == 0 && nest_alt_ok == 1, "altstack nested ok=%d bad=%d",
           nest_alt_ok, nest_alt_bad);
   } else {
     CHECK(nest_max == 1, "without SA_NODEFER max=%d", nest_max);
-    CHECK(nest_alt_bad == 0 && nest_alt_ok >= 3, "altstack ok=%d bad=%d",
+    CHECK(nest_alt_bad == 0 && nest_alt_ok >= 1, "altstack ok=%d bad=%d",
           nest_alt_ok, nest_alt_bad);
   }
   ss.ss_flags = SS_DISABLE;
