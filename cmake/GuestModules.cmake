@@ -100,6 +100,11 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E create_symlink libopenal.so.1 "${GPU_DIR}/libopenal.so"
   COMMAND ${CMAKE_COMMAND} -E create_symlink libOpenCL.so.1 "${GPU_DIR}/libOpenCL.so"
   COMMAND ${CMAKE_COMMAND} -E create_symlink libGL.so.1 "${GPU_DIR}/libGLESv2.so.2"
+  # Epoxy (GDK/xfwm4) looks GLX up through libGLX.so.0 and libOpenGL.so.0.
+  # They are the same shim image, not copies: two copies would duplicate the
+  # shim's global GL/GLX state.
+  COMMAND ${CMAKE_COMMAND} -E create_symlink libGL.so.1 "${GPU_DIR}/libGLX.so.0"
+  COMMAND ${CMAKE_COMMAND} -E create_symlink libGL.so.1 "${GPU_DIR}/libOpenGL.so.0"
   DEPENDS ${GPU_SOURCES} ElfOnMac
   COMMENT "Building guest GPU modules (modules/gpu)"
   VERBATIM)
@@ -113,6 +118,7 @@ set(VA_OBJ "${VA_DIR}/.obj")
 set(VA_SOURCES
     "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_shim.c"
     "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_drm_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_wayland_shim.c"
     "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_h264.c"
     "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_hevc.c"
     "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_vp9.c"
@@ -123,11 +129,15 @@ if(EXISTS "${EOM_GUEST_ROOT}/usr/lib/libva.so.2" AND
    EXISTS "${EOM_GUEST_ROOT}/usr/include/va/va_backend.h")
   add_custom_command(
     OUTPUT "${VA_DIR}/elfonmac_drv_video.so" "${VA_DIR}/libva-drm.so.2"
+           "${VA_DIR}/libva-wayland.so.2"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${VA_DIR}" "${VA_OBJ}"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
             -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_shim.c" -o "${VA_OBJ}/vaapi_shim.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
             -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_drm_shim.c" -o "${VA_OBJ}/vaapi_drm_shim.o"
+    COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
+            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_wayland_shim.c"
+            -o "${VA_OBJ}/vaapi_wayland_shim.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
             -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_h264.c" -o "${VA_OBJ}/vaapi_h264.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
@@ -145,11 +155,15 @@ if(EXISTS "${EOM_GUEST_ROOT}/usr/lib/libva.so.2" AND
     COMMAND ${EOM_GUEST_LINK} -soname libva-drm.so.2
             -o /mnt/eom-modules/va/libva-drm.so.2
             /mnt/eom-modules/va/.obj/vaapi_drm_shim.o /usr/lib/libva.so.2
+    COMMAND ${EOM_GUEST_LINK} -soname libva-wayland.so.2
+            -o /mnt/eom-modules/va/libva-wayland.so.2
+            /mnt/eom-modules/va/.obj/vaapi_wayland_shim.o /usr/lib/libva.so.2
     DEPENDS ${VA_SOURCES} ElfOnMac
     COMMENT "Building guest VA-API modules (modules/va)"
     VERBATIM)
   add_custom_target(modules-va DEPENDS
-                    "${VA_DIR}/elfonmac_drv_video.so" "${VA_DIR}/libva-drm.so.2")
+                    "${VA_DIR}/elfonmac_drv_video.so" "${VA_DIR}/libva-drm.so.2"
+                    "${VA_DIR}/libva-wayland.so.2")
 else()
   message(STATUS "ElfOnMac: modules/va skipped (libva-dev not in the guest root)")
   add_custom_target(modules-va)

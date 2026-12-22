@@ -1290,8 +1290,8 @@ void *get_syscall_function(int nr) {
     return hook_syscall_enosys;
   case 111: /* timer_delete */
     return hook_syscall_enosys;
-  case 112:
-    return hook_eperm;
+  case 112: /* clock_settime */
+    return hook_clock_settime;
   case 116: /* syslog */
     return hook_syscall_enosys;
   case 117:
@@ -1310,10 +1310,10 @@ void *get_syscall_function(int nr) {
     return hook_rt_sigqueueinfo;
   case 162:
     return hook_noop;
-  case 170:
-    return hook_eperm;
+  case 170: /* settimeofday */
+    return hook_settimeofday;
   case 171: /* adjtimex */
-    return hook_syscall_enosys;
+    return hook_adjtimex;
   case 180:
     return hook_mq_open;
   case 181:
@@ -1401,7 +1401,7 @@ void *get_syscall_function(int nr) {
   case 265:
     return hook_open_by_handle_at;
   case 266: /* clock_adjtime */
-    return hook_syscall_enosys;
+    return hook_clock_adjtime;
   case 267:
     return hook_syncfs;
   case 268: /* setns */

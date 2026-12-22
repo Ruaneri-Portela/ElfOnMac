@@ -315,7 +315,9 @@ static void probe_multisampling(EGLDisplay display, EGLConfig default_config,
   probe_check(control_blends == 0, "single-sampled edges are hard");
 
   /* Real 4x config: the bridge default framebuffer must be multisampled. */
-  EGLContext ms_context = eglCreateContext(display, ms4_config, EGL_NO_CONTEXT,
+  /* Share the default context: the scene program/VBO are created there and
+   * are only valid here through a real share group. */
+  EGLContext ms_context = eglCreateContext(display, ms4_config, default_context,
                                            context_attribs);
   EGLSurface ms_surface = eglCreatePbufferSurface(display, ms4_config,
                                                  surface_attribs);

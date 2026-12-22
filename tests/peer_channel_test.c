@@ -98,7 +98,7 @@ int main(void) {
   if (!server) {
     close(sv[0]);
     for (;;) {
-      int r = eom_peer_serve_vm(sv[1], shared_range_ok);
+      int r = eom_peer_serve_vm(sv[1], shared_range_ok, NULL);
       if (r == -EPROTO || r == -EPIPE || r == -ECONNRESET)
         break;
     }

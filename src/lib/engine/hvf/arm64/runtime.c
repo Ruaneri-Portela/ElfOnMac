@@ -349,6 +349,7 @@ struct hvf_thread_slot {
     int used;
     int tid;
     pthread_t thread;
+    hv_vcpu_t vcpu;
 };
 static struct hvf_thread_slot g_threads[HVF_THREAD_MAX];
 static pthread_mutex_t g_thread_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -357,6 +358,14 @@ static pthread_t g_main_thread;
 static __thread int g_thread_tid;
 static __thread int g_thread_slot = -1;
 static __thread uint32_t *g_clear_child_tid;
+static struct guest *g_dbg_guest;
+/* Guest sigaltstack of this thread (Linux layout) and whether the current
+ * handler frame was placed on it. */
+static __thread struct {
+    uint64_t sp, size;
+    int flags, onstack;
+} g_altstack;
+
 
 static struct hvf_thread_slot *thread_by_tid(int tid) {
     for (int i = 0; i < HVF_THREAD_MAX; i++)
@@ -365,8 +374,19 @@ static struct hvf_thread_slot *thread_by_tid(int tid) {
     return NULL;
 }
 
+static int hvf_rt_enqueue(int sig, int tid, int code, int pid, int uid,
+                          uint64_t value);
 /* tkill/tgkill: tid sintetico de thread -> pthread_kill na thread certa. */
 static int64_t guest_tkill(int tid, int sig) {
+    if (sig >= 32 && sig <= 64) {
+        if (tid != getpid()) {
+            pthread_mutex_lock(&g_thread_lock);
+            int known = thread_by_tid(tid) != NULL;
+            pthread_mutex_unlock(&g_thread_lock);
+            if (!known) return -3; /* ESRCH */
+        }
+        return hvf_rt_enqueue(sig, tid, -6 /* SI_TKILL */, getpid(), getuid(), 0);
+    }
     int host_sig = eom_signal_to_host(sig);
     if (host_sig < 0) return -22;
     if (host_sig == SIGKILL || host_sig == SIGSTOP)
@@ -457,6 +477,18 @@ static int futex_wait(uint32_t *address, uint32_t value,
     return result;
 }
 
+/* Clear a CLONE_CHILD_CLEARTID word and wake its waiters under one lock: a
+ * joiner can then neither miss the wake nor sleep through the clear. */
+static void futex_clear_and_wake(uint32_t *address) {
+    pthread_mutex_lock(&g_futex_lock);
+    __atomic_store_n(address, 0, __ATOMIC_RELEASE);
+    for (hvf_waiter_t *w = g_futex_waiters; w; w = w->next) {
+        if (w->address != address) continue;
+        w->woken = 1;
+        pthread_cond_signal(&w->cond);
+    }
+    pthread_mutex_unlock(&g_futex_lock);
+}
 static int futex_wake(uint32_t *address, int count) {
     int woken = 0;
     pthread_mutex_lock(&g_futex_lock);
@@ -472,13 +504,26 @@ static int futex_wake(uint32_t *address, int count) {
 
 /* Saida de uma thread convidada (exit, nao exit_group). */
 static void hvf_thread_finish(hv_vcpu_t vcpu) {
-    if (getenv("ELFONMAC_DEBUG"))
-        fprintf(stderr, "[THR] finish tid=%d clear=%p\n", g_thread_tid,
-                (void *)g_clear_child_tid);
-    if (g_clear_child_tid) {
-        __atomic_store_n(g_clear_child_tid, 0, __ATOMIC_RELEASE);
-        futex_wake(g_clear_child_tid, 1);
+    if (getenv("ELFONMAC_DEBUG")) {
+        uint64_t elr = 0;
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &elr);
+        fprintf(stderr, "[THR] finish tid=%d clear=%p elr=%#llx\n", g_thread_tid,
+                (void *)g_clear_child_tid, (unsigned long long)elr);
+        if (g_dbg_guest && elr > 0x40) {
+            uint32_t words[6] = {0};
+            void *m = hvf_span(&g_dbg_guest->memory, elr - 0x30, sizeof(words),
+                               HVF_PAGE_R);
+            if (m) {
+                memcpy(words, m, sizeof(words));
+                fprintf(stderr, "[THR] before-exit:");
+                for (int i = 0; i < 6; i++)
+                    fprintf(stderr, " %08x", words[i]);
+                fprintf(stderr, "\n");
+            }
+        }
     }
+    if (g_clear_child_tid)
+        futex_clear_and_wake(g_clear_child_tid);
     hv_vcpu_destroy(vcpu);
     pthread_mutex_lock(&g_thread_lock);
     if (g_thread_slot >= 0 && g_thread_slot < HVF_THREAD_MAX)
@@ -504,6 +549,37 @@ static int64_t guest_clock(struct hvf_memory *m, uint64_t nr, uint64_t id,
         memcpy(out, wire, sizeof(wire));
     }
     return rc;
+}
+
+/* getitimer/setitimer (102/103): Linux and Darwin share the two-timeval
+ * layout on 64-bit. The timer is a host timer, so SIGALRM reaches the process
+ * and the signal machinery above delivers it to the guest. */
+static int64_t guest_itimer(struct hvf_memory *m, uint64_t nr, uint64_t which,
+                            uint64_t nv, uint64_t ov) {
+    struct itimerval newv, oldv;
+    struct itimerval *np = NULL, *op = ov ? &oldv : NULL;
+    if (which > 2)
+        return -22;
+    if (nr == 103 && nv) {
+        void *p = hvf_span(m, nv, sizeof(newv), HVF_PAGE_R);
+        if (!p)
+            return -14;
+        memcpy(&newv, p, sizeof(newv));
+        if (newv.it_value.tv_sec < 0 || newv.it_value.tv_usec < 0 ||
+            newv.it_value.tv_usec >= 1000000 || newv.it_interval.tv_sec < 0 ||
+            newv.it_interval.tv_usec < 0 || newv.it_interval.tv_usec >= 1000000)
+            return -22;
+        np = &newv;
+    }
+    long r = nr == 103 ? hook_setitimer((int)which, np, op)
+                       : hook_getitimer((int)which, op);
+    if (r == 0 && ov) {
+        void *p = hvf_span(m, ov, sizeof(oldv), HVF_PAGE_W);
+        if (!p)
+            return -14;
+        memcpy(p, &oldv, sizeof(oldv));
+    }
+    return r;
 }
 
 static int64_t guest_sleep(struct hvf_memory *m, uint64_t req, uint64_t rem)
@@ -907,6 +983,7 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         return r;
     }
     case 101: return guest_sleep(m, a0, a1);
+    case 102: case 103: return guest_itimer(m, nr, a0, a1, a2);
     case 113: case 114: return guest_clock(m, nr, a0, a1);
     case 123: return guest_affinity(m, a0, a1, a2);
     case 124: return hook_sched_yield();
@@ -944,10 +1021,19 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         return g_thread_tid ? g_thread_tid : getpid();
     case 98: { /* futex: WAIT/WAKE (e BITSET) na memoria compartilhada */
         uint32_t *address = hvf_span(m, a0, 4, HVF_PAGE_R | HVF_PAGE_W);
-        if (!address) return -14;
+        if (!address) {
+            if (getenv("ELFONMAC_DEBUG"))
+                fprintf(stderr, "[FUTEX] span failed a0=%#llx tid=%d\n",
+                        (unsigned long long)a0, g_thread_tid);
+            return -14;
+        }
+        int op = (int)a1 & ~0x180; /* sem PRIVATE/CLOCK_REALTIME */
         struct timespec ts;
         const struct timespec *timeout = NULL;
-        if (a3) {
+        /* The timeout only exists for WAIT/WAIT_BITSET; Linux ignores x3 for
+         * wake ops and musl does not clear it, so parsing it there would
+         * reject a valid wake with EFAULT. */
+        if ((op == 0 || op == 9) && a3) {
             p = hvf_span(m, a3, 16, HVF_PAGE_R);
             if (!p) return -14;
             int64_t wire[2];
@@ -956,7 +1042,6 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
             ts.tv_nsec = (long)wire[1];
             timeout = &ts;
         }
-        int op = (int)a1 & ~0x180; /* sem PRIVATE/CLOCK_REALTIME */
         if (getenv("ELFONMAC_DEBUG"))
             fprintf(stderr, "[FUTEX] op=%d addr=%p val=%u cur=%u tid=%d\n", op,
                     (void *)address, (uint32_t)a2,
@@ -992,7 +1077,15 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         }
         return r;
     }
-    case 129: return hook_kill((int)a0, (int)a1);
+    case 129: {
+        int sig = (int)a1;
+        if (sig >= 32 && sig <= 64) {
+            int pid = (int)a0;
+            if (pid != 0 && pid != getpid()) return -1; /* EPERM */
+            return hvf_rt_enqueue(sig, 0, 0 /* SI_USER */, getpid(), getuid(), 0);
+        }
+        return hook_kill((int)a0, (int)a1);
+    }
     case 130: return guest_tkill((int)a0, (int)a1);
     case 131: /* tgkill */
         if (getenv("ELFONMAC_DEBUG"))
@@ -1020,6 +1113,8 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
                     (int)a1);
         if (id < 0) return -9;
         if (a3) return -22;
+        if ((int)a1 >= 32 && (int)a1 <= 64)
+            return hvf_rt_enqueue((int)a1, id, 0, getpid(), getuid(), 0);
         int host_sig = eom_signal_to_host((int)a1);
         if (host_sig < 0) return -22;
         if (host_sig == SIGKILL || host_sig == SIGSTOP)
@@ -1035,6 +1130,74 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
     /* Disposicao/mascara de sinais: DFL/IGN funcionam; handlers do convidado
      * ainda nao sao despachados (a entrega dentro da VM exigiria um frame
      * de sinal proprio), entao sao recusados com ENOSYS. */
+    case 132: { /* sigaltstack */
+        struct { uint64_t sp; int flags; int pad; uint64_t size; } ss, old;
+        if (a0) {
+            p = hvf_span(m, a0, sizeof(ss), HVF_PAGE_R);
+            if (!p) return -14;
+            memcpy(&ss, p, sizeof(ss));
+            if (ss.flags & ~2) return -22;
+            if (ss.flags & 2) {
+                g_altstack.sp = g_altstack.size = 0;
+                g_altstack.flags = 2;
+            } else {
+                if (ss.size < 2048) return -12; /* ENOMEM */
+                g_altstack.sp = ss.sp;
+                g_altstack.size = ss.size;
+                g_altstack.flags = 0;
+            }
+        }
+        if (a1) {
+            old.sp = g_altstack.sp;
+            old.flags = g_altstack.flags | (g_altstack.onstack ? 1 : 0);
+            old.pad = 0;
+            old.size = g_altstack.size;
+            p = hvf_span(m, a1, sizeof(old), HVF_PAGE_W);
+            if (!p) return -14;
+            memcpy(p, &old, sizeof(old));
+        }
+        return 0;
+    }
+    case 138: { /* rt_sigqueueinfo(pid, sig, siginfo) */
+        int sig = (int)a1;
+        if (sig <= 0 || sig > 64) return -22;
+        if ((int)a0 != getpid() && (int)a0 != 0 && !eom_guest_pid_visible((int)a0))
+            return -1;
+        if (sig >= 32) {
+            uint8_t info[128];
+            p = hvf_span(m, a2, sizeof(info), HVF_PAGE_R);
+            if (!p) return -14;
+            memcpy(info, p, sizeof(info));
+            int32_t code, spid, suid;
+            uint64_t value;
+            memcpy(&code, info + 8, 4);
+            memcpy(&spid, info + 16, 4);
+            memcpy(&suid, info + 20, 4);
+            memcpy(&value, info + 24, 8);
+            return hvf_rt_enqueue(sig, 0, code, spid, suid, value);
+        }
+        return hook_rt_sigqueueinfo((int)a0, sig, (void *)(uintptr_t)a2);
+    }
+    case 240: { /* rt_tgsigqueueinfo(tgid, tid, sig, siginfo) */
+        int sig = (int)a2;
+        if (sig <= 0 || sig > 64) return -22;
+        if ((int)a0 != getpid()) return -1;
+        if (sig >= 32) {
+            uint8_t info[128];
+            p = hvf_span(m, a3, sizeof(info), HVF_PAGE_R);
+            if (!p) return -14;
+            memcpy(info, p, sizeof(info));
+            int32_t code, spid, suid;
+            uint64_t value;
+            memcpy(&code, info + 8, 4);
+            memcpy(&spid, info + 16, 4);
+            memcpy(&suid, info + 20, 4);
+            memcpy(&value, info + 24, 8);
+            return hvf_rt_enqueue(sig, (int)a1, code, spid, suid, value);
+        }
+        return hook_rt_tgsigqueueinfo((int)a0, (int)a1, sig,
+                                      (void *)(uintptr_t)a3);
+    }
     case 134: /* rt_sigaction */
         return signal_action(g, (int)a0, a1, a2, a3);
     case 135: { /* rt_sigprocmask */
@@ -1322,10 +1485,11 @@ static int fd_table_import(struct guest *g, const char *path) {
 /* ------------------------------------------------------------------ */
 /*  Entrega de sinais ao convidado                                     */
 /* ------------------------------------------------------------------ */
-#define HVF_SIG_MAX 64
+#define HVF_SIG_MAX 65
 #define HVF_SIGFRAME_MAGIC UINT64_C(0x454f4d5349474631)
 #define LINUX_SA_RESTART 0x10000000UL
 #define LINUX_SA_NODEFER 0x40000000UL
+#define LINUX_SA_ONSTACK 0x08000000UL
 typedef struct {
     uint64_t magic;
     uint64_t x[31];
@@ -1351,6 +1515,76 @@ static struct {
 } g_sigaction[HVF_SIG_MAX];
 static volatile sig_atomic_t g_sig_pending[HVF_SIG_MAX];
 static __thread hv_vcpu_t g_running_vcpu;
+static hv_vcpu_t g_main_vcpu;
+
+/* Darwin has no real-time signals. 32-64 are queued here and delivered to the
+ * target vCPU through the same Linux signal frame as host signals. */
+#define HVF_RT_MAX 128
+struct hvf_rt_sig {
+    int sig, tid, code;
+    int32_t pid;
+    uint32_t uid;
+    uint64_t value;
+};
+static struct hvf_rt_sig g_rt[HVF_RT_MAX];
+static int g_rt_count;
+static pthread_mutex_t g_rt_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void hvf_poke(int tid) {
+    hv_vcpu_t target = 0;
+    pthread_mutex_lock(&g_thread_lock);
+    if (tid == 0 || tid == getpid())
+        target = g_main_vcpu;
+    else {
+        struct hvf_thread_slot *slot = thread_by_tid(tid);
+        if (slot)
+            target = slot->vcpu;
+    }
+    pthread_mutex_unlock(&g_thread_lock);
+    if (target)
+        hv_vcpus_exit(&target, 1);
+}
+static int hvf_rt_enqueue(int sig, int tid, int code, int pid, int uid,
+                          uint64_t value) {
+    if (sig < 32 || sig > 64)
+        return -22;
+    pthread_mutex_lock(&g_rt_lock);
+    if (g_rt_count >= HVF_RT_MAX) {
+        pthread_mutex_unlock(&g_rt_lock);
+        return -11;
+    }
+    g_rt[g_rt_count++] = (struct hvf_rt_sig){sig, tid, code, pid, (uint32_t)uid, value};
+    pthread_mutex_unlock(&g_rt_lock);
+    hvf_poke(tid);
+    return 0;
+}
+static int hvf_rt_take(int tid, uint64_t blocked, struct hvf_rt_sig *out) {
+    int found = 0;
+    pthread_mutex_lock(&g_rt_lock);
+    for (int i = 0; i < g_rt_count; i++) {
+        if ((g_rt[i].tid == 0 || g_rt[i].tid == tid) &&
+            !(blocked & (UINT64_C(1) << (g_rt[i].sig - 1)))) {
+            if (out)
+                *out = g_rt[i];
+            memmove(&g_rt[i], &g_rt[i + 1],
+                    (size_t)(g_rt_count - i - 1) * sizeof(g_rt[0]));
+            g_rt_count--;
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rt_lock);
+    return found;
+}
+static int hvf_rt_pending(int tid) {
+    int pending = 0;
+    pthread_mutex_lock(&g_rt_lock);
+    for (int i = 0; i < g_rt_count && !pending; i++)
+        if (g_rt[i].tid == 0 || g_rt[i].tid == tid)
+            pending = 1;
+    pthread_mutex_unlock(&g_rt_lock);
+    return pending;
+}
 
 static void hvf_signal_handler(int host_sig) {
     int sig = eom_signal_from_host(host_sig);
@@ -1360,7 +1594,18 @@ static void hvf_signal_handler(int host_sig) {
     if (vcpu) hv_vcpus_exit(&vcpu, 1);
 }
 
+/* Exposed to the shared blocking hooks: a pending guest signal whose action
+ * does not ask for SA_RESTART must make the interrupted syscall return
+ * EINTR. Native engines never set g_sig_pending. */
+int eom_guest_sig_interrupt(void) {
+    for (int i = 1; i < HVF_SIG_MAX; i++)
+        if (g_sig_pending[i] && !(g_sigaction[i].flags & LINUX_SA_RESTART))
+            return 1;
+    return 0;
+}
 static int signal_pending(void) {
+    if (hvf_rt_pending(g_thread_tid ? g_thread_tid : getpid()))
+        return 1;
     for (int i = 1; i < HVF_SIG_MAX; i++)
         if (g_sig_pending[i]) return 1;
     return 0;
@@ -1382,7 +1627,15 @@ static int signal_action_set(int sig, uint64_t handler, uint64_t restorer,
         return 0;
     }
     int host = eom_signal_to_host(sig);
-    if (host <= 0) return -22;
+    if (host <= 0) {
+        /* Linux-only signals (real-time 32-64 among them) have no Darwin
+         * handler: the runtime delivers them from its own queue. */
+        g_sigaction[sig].handler = handler;
+        g_sigaction[sig].flags = flags;
+        g_sigaction[sig].restorer = restorer;
+        g_sigaction[sig].mask = mask;
+        return 0;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     if (handler == 1) {
@@ -1398,6 +1651,7 @@ static int signal_action_set(int sig, uint64_t handler, uint64_t restorer,
         sa.sa_handler = hvf_signal_handler;
         sigemptyset(&sa.sa_mask);
         if (flags & LINUX_SA_RESTART) sa.sa_flags |= SA_RESTART;
+        if (flags & LINUX_SA_NODEFER) sa.sa_flags |= SA_NODEFER;
     }
     if (sigaction(host, &sa, NULL)) return -to_linux_errno(errno);
     g_sigaction[sig].handler = handler;
@@ -1437,7 +1691,8 @@ static int64_t signal_action(struct guest *g, int sig, uint64_t act_ptr,
  * contexto interrompido em ELR_EL1/SPSR_EL1). fault/fault_code preenchem o
  * siginfo de um fault sincrono (si_addr) em vez do layout SI_USER. */
 static int signal_deliver_one(struct guest *g, hv_vcpu_t vcpu, int sig,
-                              uint64_t fault, int fault_code) {
+                              uint64_t fault, int fault_code,
+                              const struct hvf_rt_sig *rt) {
     uint64_t handler = g_sigaction[sig].handler;
     uint64_t restorer = g_sigaction[sig].restorer;
     if (handler <= 1 || !restorer) {
@@ -1475,7 +1730,12 @@ static int signal_deliver_one(struct guest *g, hv_vcpu_t vcpu, int sig,
         memcpy(frame.siginfo + 0, &signo, 4);
         memcpy(frame.siginfo + 4, &err, 4);
         memcpy(frame.siginfo + 8, &code, 4);
-        if (fault_code) {
+        if (rt) {
+            memcpy(frame.siginfo + 8, &rt->code, 4);
+            memcpy(frame.siginfo + 16, &rt->pid, 4);
+            memcpy(frame.siginfo + 20, &rt->uid, 4);
+            memcpy(frame.siginfo + 24, &rt->value, 8);
+        } else if (fault_code) {
             memcpy(frame.siginfo + 16, &fault, 8); /* _sigfault.si_addr */
         } else {
             int32_t sender_pid = getpid(), sender_uid = (int32_t)getuid();
@@ -1492,7 +1752,16 @@ static int signal_deliver_one(struct guest *g, hv_vcpu_t vcpu, int sig,
         memcpy(frame.ucontext + HVF_UC_MCONTEXT + HVF_MC_PC, &frame.pc, 8);
         memcpy(frame.ucontext + HVF_UC_MCONTEXT + HVF_MC_PSTATE, &frame.pstate, 8);
     }
-    uint64_t frame_addr = (frame.sp - sizeof(frame) - 16) & ~UINT64_C(15);
+    uint64_t frame_addr;
+    int use_alt = (g_sigaction[sig].flags & LINUX_SA_ONSTACK) && g_altstack.size &&
+                  !(frame.sp > g_altstack.sp &&
+                    frame.sp <= g_altstack.sp + g_altstack.size);
+    if (use_alt)
+        frame_addr = (g_altstack.sp + g_altstack.size - sizeof(frame) - 16) &
+                     ~UINT64_C(15);
+    else
+        frame_addr = (frame.sp - sizeof(frame) - 16) & ~UINT64_C(15);
+    g_altstack.onstack = use_alt;
     void *p = hvf_span(&g->memory, frame_addr, sizeof(frame),
                        HVF_PAGE_R | HVF_PAGE_W);
     if (!p) return 0;
@@ -1501,7 +1770,8 @@ static int signal_deliver_one(struct guest *g, hv_vcpu_t vcpu, int sig,
     if (!(g_sigaction[sig].flags & LINUX_SA_NODEFER))
         new_mask |= UINT64_C(1) << (sig - 1);
     if (hook_rt_sigprocmask(2, &new_mask, NULL, 8)) return 0;
-    g_sig_pending[sig] = 0;
+    if (!rt)
+        g_sig_pending[sig] = 0;
     hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)sig);
     hv_vcpu_set_reg(vcpu, HV_REG_X1,
                     (g_sigaction[sig].flags & HVF_SA_SIGINFO)
@@ -1519,11 +1789,17 @@ static int signal_deliver_one(struct guest *g, hv_vcpu_t vcpu, int sig,
 }
 
 static int signal_deliver(struct guest *g, hv_vcpu_t vcpu) {
+    int self = g_thread_tid ? g_thread_tid : getpid();
+    uint64_t blocked = 0;
+    struct hvf_rt_sig rt;
+    if (hook_rt_sigprocmask(2, NULL, &blocked, 8) == 0 &&
+        hvf_rt_take(self, blocked, &rt))
+        return signal_deliver_one(g, vcpu, rt.sig, rt.value, rt.code, &rt);
     int sig = -1;
     for (int i = 1; i < HVF_SIG_MAX; i++)
         if (g_sig_pending[i]) { sig = i; break; }
     if (sig < 0) return 0;
-    return signal_deliver_one(g, vcpu, sig, 0, 0);
+    return signal_deliver_one(g, vcpu, sig, 0, 0, NULL);
 }
 
 /* rt_sigreturn: restaura o frame; devolve o x0 salvo para o loop gravar. */
@@ -1550,6 +1826,7 @@ static int64_t signal_return(struct guest *g, hv_vcpu_t vcpu) {    uint64_t sp =
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, frame.pc);
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, frame.pstate);
     hook_rt_sigprocmask(2, &frame.saved_mask, NULL, 8);
+    g_altstack.onstack = 0;
     return (int64_t)frame.x[0];
 }
 
@@ -1623,7 +1900,7 @@ static int hvf_run_loop(struct guest *g, hv_vcpu_t vcpu,
                 unsigned fsc = (unsigned)(esr & 0x3f);
                 /* Permission fault -> SEGV_ACCERR, translation -> SEGV_MAPERR. */
                 int code = (fsc & 0x3c) == 0x0c ? 2 : 1;
-                if (signal_deliver_one(g, vcpu, 11, farv, code))
+                if (signal_deliver_one(g, vcpu, 11, farv, code, NULL))
                     continue;
             }
             hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &sp0v);
@@ -1693,6 +1970,9 @@ static int hvf_run_loop(struct guest *g, hv_vcpu_t vcpu,
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X3, &a3));
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X4, &a4));
         CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X5, &a5));
+        if (getenv("ELFONMAC_DEBUG"))
+            fprintf(stderr, "[SVC] tid=%d elr=%#llx nr=%llu\n", g_thread_tid,
+                    (unsigned long long)elr, (unsigned long long)nr);
         int64_t result = -38; /* ENOSYS */
         switch (nr) {
         case 93: case 94:
@@ -1845,6 +2125,10 @@ static void *hvf_thread_entry(void *arg) {
                 (unsigned long long)stack, (unsigned long long)tls);
     free(ts);
     if (hv_vcpu_create(&vcpu, &info, NULL)) goto done;
+    pthread_mutex_lock(&g_thread_lock);
+    if (g_thread_slot >= 0 && g_thread_slot < HVF_THREAD_MAX)
+        g_threads[g_thread_slot].vcpu = vcpu;
+    pthread_mutex_unlock(&g_thread_lock);
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SCTLR_EL1,
                         SCTLR_RES1 | 1 | (1ULL << 2) | (1ULL << 12));
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR0_EL1, L0);
@@ -1895,6 +2179,8 @@ done:
 int eom_hvf_run(int argc, const char **argv)
 {
     g_engine_is_hvf = 1;
+    g_main_thread = pthread_self();
+    eom_set_guest_sig_interrupt(eom_guest_sig_interrupt);
     if (argc < 1) { fprintf(stderr, "usage: ElfOnMac --backend=hvf ELF [args...]\n"); return 2; }
     /* exec de um convidado: o caminho da nova imagem vem por EOM_HVF_EXEC
      * (o argv[0] continua sendo o nome visivel ao convidado). */
@@ -1914,6 +2200,7 @@ int eom_hvf_run(int argc, const char **argv)
     if (eom_session_init()) { fprintf(stderr, "hvf: guest session limits\n"); return 1; }
     struct guest *g = calloc(1, sizeof(*g));
     if (!g) return 1;
+    g_dbg_guest = g;
     hvf_fd_init(&g->descriptors);
     g->root = -1;
     const char *root = getenv("EOM_HVF_ROOT");
@@ -2012,6 +2299,7 @@ int eom_hvf_run(int argc, const char **argv)
     CHECK(hv_vm_map(g->memory.ram, 0, RAM, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
     mapped = 1;
     CHECK(hv_vcpu_create(&vcpu, &info, NULL)); cpu = 1;
+    g_main_vcpu = vcpu;
     SYS(SCTLR_EL1, SCTLR_RES1);
     SYS(TTBR0_EL1, L0);
     SYS(TCR_EL1, 16ULL | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |

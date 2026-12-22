@@ -46,6 +46,9 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <sys/stat.h>
 #include <libproc.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/file.h>
 #include <spawn.h>
 #include <errno.h>
 #include <unistd.h>
@@ -1425,7 +1428,203 @@ static int forward_config_file(const char *name, const char *path, int rooted,
   return setenv(name, resolved, 1);
 }
 
-static int enable_guest_x11(int rooted) {
+/* ---- Embedded X server (eomxserver) ---------------------------------
+ * The MacXServer-derived eomxserver is started on demand and shared: the
+ * first ElfOnMac binds /tmp/.X11-unix/XN, later runs connect to it, and the
+ * server exits by itself once no client has been connected for a while
+ * (--idle-exit, default 20s). The display number defaults to 9 so it never
+ * fights XQuartz's :0; EOM_XSERVER_DISPLAY overrides it. */
+
+static int sibling_shim_dir(char *out, size_t capacity, const char *name);
+
+static int xserver_socket_ready(const char *path) {
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0)
+    return 0;
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  addr.sun_len = (unsigned char)sizeof(addr);
+  int ready = 0;
+  if (strlen(path) < sizeof(addr.sun_path)) {
+    strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    ready = connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+  }
+  close(fd);
+  return ready;
+}
+
+static int find_eomxserver(char *out, size_t capacity) {
+  const char *env = getenv("EOM_XSERVER");
+  if (env && *env) {
+    if (snprintf(out, capacity, "%s", env) < (int)capacity && access(out, X_OK) == 0)
+      return 0;
+  }
+  static const char *const beside[] = {"eomxserver", "modules/eomxserver"};
+  for (size_t i = 0; i < sizeof(beside) / sizeof(beside[0]); i++) {
+    if (!sibling_shim_dir(out, capacity, beside[i]) && access(out, X_OK) == 0)
+      return 0;
+  }
+  /* App bundle: Contents/MacOS/ElfOnMac -> Contents/Resources/eomxserver. */
+  const char *exe = g_loader_abs;
+  const char *slash = exe ? strrchr(exe, '/') : NULL;
+  if (slash &&
+      snprintf(out, capacity, "%.*s/../Resources/eomxserver", (int)(slash - exe), exe) <
+          (int)capacity &&
+      access(out, X_OK) == 0)
+    return 0;
+  const char *path = getenv("PATH");
+  while (path && *path) {
+    const char *end = strchr(path, ':');
+    size_t len = end ? (size_t)(end - path) : strlen(path);
+    if (len && snprintf(out, capacity, "%.*s/eomxserver", (int)len, path) < (int)capacity &&
+        access(out, X_OK) == 0)
+      return 0;
+    if (!end)
+      break;
+    path = end + 1;
+  }
+  errno = ENOENT;
+  return -1;
+}
+
+static int start_eomxserver(const char *exe, int display, const char *socket_path) {
+  if (mkdir("/tmp/.X11-unix", 0777) && errno != EEXIST)
+    return -1;
+  const char *tmp = eom_tmp_root();
+  char log_path[EOM_PATH_CAP];
+  if (tmp && *tmp) {
+    if (snprintf(log_path, sizeof(log_path), "%s/eomxserver.log", tmp) >=
+        (int)sizeof(log_path)) {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
+  } else if (snprintf(log_path, sizeof(log_path), "/tmp/eomxserver.log") >=
+             (int)sizeof(log_path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  char display_string[16], idle_string[16];
+  const char *idle = getenv("EOM_XSERVER_IDLE_EXIT");
+  snprintf(display_string, sizeof(display_string), "%d", display);
+  snprintf(idle_string, sizeof(idle_string), "%s", idle && *idle ? idle : "20");
+
+  pid_t pid = fork();
+  if (pid < 0)
+    return -1;
+  if (pid == 0) {
+    setsid();
+    /* Double fork: the server is reparented to launchd, so it outlives this
+     * ElfOnMac process and never becomes a zombie in our process table. */
+    pid_t grandchild = fork();
+    if (grandchild < 0)
+      _exit(127);
+    if (grandchild > 0)
+      _exit(0);
+    int devnull = open("/dev/null", O_RDONLY);
+    int log = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (devnull >= 0) {
+      dup2(devnull, 0);
+      if (devnull > 2)
+        close(devnull);
+    }
+    if (log >= 0) {
+      dup2(log, 1);
+      dup2(log, 2);
+      if (log > 2)
+        close(log);
+    }
+    execl(exe, "eomxserver", "--unix", socket_path, "--display", display_string,
+          "--idle-exit", idle_string, "--accessory", (char *)NULL);
+    _exit(127);
+  }
+  int status;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  const struct timespec pause = {0, 20 * 1000 * 1000};
+  for (int i = 0; i < 250; i++) {
+    if (xserver_socket_ready(socket_path))
+      return 0;
+    nanosleep(&pause, NULL);
+  }
+  errno = ETIMEDOUT;
+  return -1;
+}
+
+static int ensure_eomxserver(void) {
+  /* One per-user SysV shm namespace for X11: the guest creates segments here
+   * and eomxserver (a separate process, possibly shared by several guests)
+   * attaches them through MIT-SHM. Path depends only on uid, so every
+   * session and the server agree on it. */
+  char ipc_root[128];
+  if (snprintf(ipc_root, sizeof(ipc_root), "/tmp/.eom-x11-ipc-%u",
+               (unsigned)getuid()) >= (int)sizeof(ipc_root)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (mkdir(ipc_root, 0700) && errno != EEXIST)
+    return -1;
+  if (setenv("EOM_IPC_ROOT", ipc_root, 1))
+    return -1;
+  int display = 9;
+  const char *env = getenv("EOM_XSERVER_DISPLAY");
+  if (env && *env) {
+    char *end = NULL;
+    long value = strtol(env, &end, 10);
+    if (end && end != env && !*end && value >= 0 && value < 1024)
+      display = (int)value;
+  }
+  char socket_path[64];
+  if (snprintf(socket_path, sizeof(socket_path), "/tmp/.X11-unix/X%d", display) >=
+      (int)sizeof(socket_path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (mkdir("/tmp/.X11-unix", 0777) && errno != EEXIST)
+    return -1;
+  /* Serialize launchers: the stale-socket probe/unlink/bind sequence in
+   * eomxserver is not atomic between processes. One lock per display. */
+  char lock_path[96];
+  if (snprintf(lock_path, sizeof(lock_path), "/tmp/.X11-unix/.eom-xserver-%d.lock",
+               display) >= (int)sizeof(lock_path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  int lock_fd = open(lock_path, O_RDWR | O_CREAT, 0600);
+  if (lock_fd < 0)
+    return -1;
+  while (flock(lock_fd, LOCK_EX) < 0) {
+    if (errno != EINTR) {
+      int saved = errno;
+      close(lock_fd);
+      errno = saved;
+      return -1;
+    }
+  }
+  int result = 0;
+  if (!xserver_socket_ready(socket_path)) {
+    char exe[EOM_PATH_CAP];
+    if (find_eomxserver(exe, sizeof(exe)) || start_eomxserver(exe, display, socket_path))
+      result = -1;
+  }
+  char display_string[32];
+  if (!result &&
+      snprintf(display_string, sizeof(display_string), ":%d", display) >=
+          (int)sizeof(display_string)) {
+    errno = ENAMETOOLONG;
+    result = -1;
+  }
+  if (!result && setenv("DISPLAY", display_string, 1))
+    result = -1;
+  int saved = errno;
+  flock(lock_fd, LOCK_UN);
+  close(lock_fd);
+  errno = saved;
+  return result;
+}
+
+static int enable_guest_x11(int rooted, int embedded) {
+  if (embedded && ensure_eomxserver())
+    return -1;
   const char *display = getenv("DISPLAY");
   if (!display || !*display) {
     errno = ENOENT;
@@ -1463,21 +1662,23 @@ static int enable_guest_x11(int rooted) {
    * unix/:N form is only for the host Xlib below. */
   if ((rooted && eom_x11_enable()) || setenv("DISPLAY", display, 1))
     return -1;
-  const char *authority = getenv("XAUTHORITY");
-  char default_authority[EOM_PATH_CAP];
-  const char *home = getenv("HOME");
-  if ((!authority || !*authority) && home) {
-    int n = snprintf(default_authority, sizeof(default_authority), "%s/.Xauthority", home);
-    if (n > 0 && (size_t)n < sizeof(default_authority) && !access(default_authority, R_OK))
-      authority = default_authority;
-  }
-  if (rooted) {
-    if (authority && *authority) {
-      if (eom_x11_authority(authority) || setenv("XAUTHORITY", "/dev/x11/Xauthority", 1))
-        return -1;
+  if (!embedded) {
+    const char *authority = getenv("XAUTHORITY");
+    char default_authority[EOM_PATH_CAP];
+    const char *home = getenv("HOME");
+    if ((!authority || !*authority) && home) {
+      int n = snprintf(default_authority, sizeof(default_authority), "%s/.Xauthority", home);
+      if (n > 0 && (size_t)n < sizeof(default_authority) && !access(default_authority, R_OK))
+        authority = default_authority;
     }
-  } else if (forward_config_file("XAUTHORITY", authority, 0, NULL)) {
-    return -1;
+    if (rooted) {
+      if (authority && *authority) {
+        if (eom_x11_authority(authority) || setenv("XAUTHORITY", "/dev/x11/Xauthority", 1))
+          return -1;
+      }
+    } else if (forward_config_file("XAUTHORITY", authority, 0, NULL)) {
+      return -1;
+    }
   }
   if (host_display)
     eom_gl_set_host_display(host_display);
@@ -1556,6 +1757,22 @@ static int enable_guest_pulseaudio(int rooted) {
       return -1;
   }
   return setenv("PULSE_SERVER", eom_pulseaudio_socket(), 1);
+}
+
+static int enable_guest_wayland(void) {
+  if (eom_wayland_enable())
+    return -1;
+  const char *guest = eom_wayland_socket();
+  if (!guest || !*guest)
+    return errno = ENOENT, -1;
+  /* WAYLAND_DISPLAY is an absolute guest path, so libwayland connects
+   * without touching XDG_RUNTIME_DIR. */
+  if (setenv("WAYLAND_DISPLAY", guest, 1))
+    return -1;
+  /* SDL2 has a Wayland video driver; keep an explicit user choice. */
+  setenv("SDL_VIDEODRIVER", "wayland", 0);
+  setenv("SDL_VIDEO_DRIVER", "wayland", 0);
+  return setenv("EOM_WAYLAND", "1", 1);
 }
 
 static int prepend_guest_shims(const char *path, const char *mount, int rooted) {
@@ -1657,9 +1874,44 @@ static int enable_guest_gpu(int rooted) {
   if (!shim_present(shim, "libGL.so.1") || prepend_guest_shims(shim, "/run/eom/gl", rooted))
     return -1;
   const char *mvk = getenv("ELFONMAC_VULKAN_LIBRARY");
-  static const char moltenvk[] = "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib";
-  if ((!mvk || !*mvk) && access(moltenvk, R_OK) == 0)
-    setenv("ELFONMAC_VULKAN_LIBRARY", moltenvk, 1);
+  const char *icd_choice = getenv("VK_ICD_FILENAMES");
+  if (!icd_choice || !*icd_choice)
+    icd_choice = getenv("VK_DRIVER_FILES");
+  /* An explicit ICD manifest (MoltenVK or KosmicKrisp) wins over the
+   * default MoltenVK library; the shim reads the same variables. */
+  if ((!mvk || !*mvk) && (!icd_choice || !*icd_choice)) {
+    char candidate[EOM_PATH_CAP];
+    const char *found = NULL;
+    /* The bundle's copy wins over whatever is installed on the host, so
+     * the shipped MoltenVK is what actually runs. */
+    if (!sibling_shim_dir(candidate, sizeof(candidate), "libMoltenVK.dylib") &&
+        access(candidate, R_OK) == 0) {
+      found = candidate;
+    } else {
+      /* App bundle: Contents/MacOS/ElfOnMac -> Contents/Frameworks. */
+      const char *exe = g_loader_abs;
+      const char *slash = exe ? strrchr(exe, '/') : NULL;
+      if (slash &&
+          snprintf(candidate, sizeof(candidate), "%.*s/../Frameworks/libMoltenVK.dylib",
+                   (int)(slash - exe), exe) < (int)sizeof(candidate) &&
+          access(candidate, R_OK) == 0)
+        found = candidate;
+    }
+    if (!found) {
+      static const char *const host_paths[] = {
+          "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+          "/usr/local/opt/molten-vk/lib/libMoltenVK.dylib",
+          "/opt/local/lib/libMoltenVK.dylib"};
+      for (size_t i = 0; i < sizeof(host_paths) / sizeof(host_paths[0]); i++) {
+        if (access(host_paths[i], R_OK) == 0) {
+          found = host_paths[i];
+          break;
+        }
+      }
+    }
+    if (found)
+      setenv("ELFONMAC_VULKAN_LIBRARY", found, 1);
+  }
   /* Force the host GPU path in the OpenGL module. Vulkan (MoltenVK) and
    * GLES shims in the same directory are exposed to the guest by the
    * LD_LIBRARY_PATH entry above. */
@@ -1830,7 +2082,7 @@ static int guest_env_add(char **items, int *n, int max, const char *name,
   return 0;
 }
 static const char **chroot_env_snapshot(int *count, int x11, int pulse,
-                                        int vaapi, int gpu) {
+                                        int wayland, int vaapi, int gpu) {
   extern char **environ;
   enum { ENV_MAX = 4096 };
   static char *items[ENV_MAX];
@@ -1897,6 +2149,10 @@ static const char **chroot_env_snapshot(int *count, int x11, int pulse,
     const char *d = eom_x11_display();
     if (!d || !*d)
       d = eom_x11_socket();
+    /* TCP displays (e.g. MacXServer on 127.0.0.1:0) have no unix socket:
+     * eom_x11_enable() forwards the host display string unchanged. */
+    if (!d || !*d)
+      d = getenv("DISPLAY");
     guest_env_add(items, &n, ENV_MAX, "DISPLAY", d);
     const char *auth = getenv("XAUTHORITY");
     if (auth && *auth) {
@@ -1911,11 +2167,19 @@ static const char **chroot_env_snapshot(int *count, int x11, int pulse,
     guest_env_add(items, &n, ENV_MAX, "PULSE_COOKIE", getenv("PULSE_COOKIE"));
     guest_env_add(items, &n, ENV_MAX, "PULSE_CLIENTCONFIG", getenv("PULSE_CLIENTCONFIG"));
   }
+  if (wayland)
+    guest_env_add(items, &n, ENV_MAX, "WAYLAND_DISPLAY", getenv("WAYLAND_DISPLAY"));
   if (vaapi) {
     guest_env_add(items, &n, ENV_MAX, "LIBVA_DRIVERS_PATH", getenv("LIBVA_DRIVERS_PATH"));
     guest_env_add(items, &n, ENV_MAX, "LIBVA_DRIVER_NAME", getenv("LIBVA_DRIVER_NAME"));
   }
   if (gpu) {
+    guest_env_add(items, &n, ENV_MAX, "ELFONMAC_VULKAN_LIBRARY",
+                  getenv("ELFONMAC_VULKAN_LIBRARY"));
+    /* Explicit ICD choice (MoltenVK or KosmicKrisp manifests) reaches the
+     * Vulkan shim inside the guest. */
+    guest_env_add(items, &n, ENV_MAX, "VK_ICD_FILENAMES", getenv("VK_ICD_FILENAMES"));
+    guest_env_add(items, &n, ENV_MAX, "VK_DRIVER_FILES", getenv("VK_DRIVER_FILES"));
     guest_env_add(items, &n, ENV_MAX, "SDL_VIDEO_FORCE_EGL", getenv("SDL_VIDEO_FORCE_EGL"));
     guest_env_add(items, &n, ENV_MAX, "SDL_VIDEO_DRIVER", getenv("SDL_VIDEO_DRIVER"));
     guest_env_add(items, &n, ENV_MAX, "SDL_VIDEODRIVER", getenv("SDL_VIDEODRIVER"));
@@ -2604,11 +2868,19 @@ static void print_help(const char *prog) {
 "  --kill                     SIGKILL every process of the --root session\n"
 "                             (all root sessions of this user without --root)\n"
 "  --bind HOST:GUEST          mount HOST at GUEST inside the root (repeatable)\n"
-"  --x11                      verify and forward the host X11 display\n"
-"                             (socket and Xauthority under /dev/x11)\n"
+"  --x11[=MODE]               verify and forward X11 (MODE: xquartz, embedded,\n"
+"                             auto; default auto). auto starts or reuses the\n"
+"                             custom eomxserver when available, else uses the\n"
+"                             host display; sockets under /dev/x11. Graphical\n"
+"                             apps default to the host GPU shims (Apple CGL\n"
+"                             OpenGL, Vulkan over MoltenVK/KosmicKrisp);\n"
+"                             EOM_NO_GPU=1 keeps the guest Mesa stack\n"
 "  --pulseaudio               verify and forward PulseAudio\n"
 "                             (socket, cookie under /dev/pulseaudio)\n"
+"  --wayland                  forward the running Wayland compositor\n"
+"                             (Cocoa-Way socket under /dev/wayland)\n"
  "  --gpu                      expose host OpenGL/OpenCL plus Vulkan/GLES/OpenAL shims\n"
+"                             (implied by --x11 unless EOM_NO_GPU=1)\n"
  "                             (ELFONMAC_LIB_PATH overrides the directory)\n"
  "  --vaapi                    enable the VideoToolbox VA-API shim\n"
  "  --sensors                  expose host sensors in /sys (battery, SMC\n"
@@ -2850,7 +3122,9 @@ int eom_main(int argc, const char **argv) {
   int exec_argv0 = 0;
   int kill_mode = 0;
   int enable_x11 = 0;
+  int x11_mode = 0; /* 0 = xquartz (host display), 1 = embedded eomxserver, 2 = auto */
   int enable_pulseaudio = 0;
+  int enable_wayland = 0;
   int enable_gpu = 0;
   int enable_vaapi = 0;
   const char *tmp_dir = NULL;
@@ -2898,16 +3172,42 @@ int eom_main(int argc, const char **argv) {
       argv++; argc--;
       continue;
     }
-    if (!strcmp(opt, "--x11") || !strcmp(opt, "--pulseaudio") ||
-        !strcmp(opt, "--gpu") || !strcmp(opt, "--vaapi")) {
+    if (!strcmp(opt, "--x11")) {
+      const char *mode = inline_val;
+      if (!mode && argc >= 3 &&
+          (!strcmp(argv[2], "xquartz") || !strcmp(argv[2], "embedded") ||
+           !strcmp(argv[2], "auto"))) {
+        mode = argv[2];
+        argv++;
+        argc--;
+      }
+      if (mode && strcmp(mode, "xquartz") && strcmp(mode, "embedded") &&
+          strcmp(mode, "auto")) {
+        fprintf(stderr, "[-] --x11: unknown mode '%s' (use xquartz, embedded or auto)\n", mode);
+        return 1;
+      }
+      enable_x11 = 1;
+      /* Bare --x11 prefers the custom MacXServer (eomxserver) when it is
+       * available and falls back to the host XQuartz display otherwise.
+       * --x11=xquartz still forces the host display. */
+      x11_mode = !mode || !strcmp(mode, "auto") ? 2
+                 : !strcmp(mode, "embedded")    ? 1
+                                               : 0;
+      argv++;
+      argc--;
+      continue;
+    }
+    if (!strcmp(opt, "--pulseaudio") ||
+        !strcmp(opt, "--wayland") || !strcmp(opt, "--gpu") ||
+        !strcmp(opt, "--vaapi")) {
       if (inline_val) {
         fprintf(stderr, "[-] %s takes no argument\n", opt);
         return 1;
       }
-      if (!strcmp(opt, "--x11"))
-        enable_x11 = 1;
-      else if (!strcmp(opt, "--pulseaudio"))
+      if (!strcmp(opt, "--pulseaudio"))
         enable_pulseaudio = 1;
+      else if (!strcmp(opt, "--wayland"))
+        enable_wayland = 1;
       else if (!strcmp(opt, "--vaapi"))
         enable_vaapi = 1;
       else
@@ -3029,7 +3329,7 @@ int eom_main(int argc, const char **argv) {
   }
   /* Publish the cross-process memory service for this guest process. */
   eom_peer_server_start();
-  if ((enable_x11 || enable_pulseaudio || enable_gpu || enable_vaapi) &&
+  if ((enable_x11 || enable_pulseaudio || enable_wayland || enable_gpu || enable_vaapi) &&
       eom_hard_mode() == EOM_HARD_MACOS) {
     fprintf(stderr, "[-] graphics forwarding requires an emulated root, not --chroot-hard macos\n");
     return 1;
@@ -3040,25 +3340,53 @@ int eom_main(int argc, const char **argv) {
     fprintf(stderr, "[-] exec: cannot rebuild forwarded services: %s\n", strerror(errno));
     return 1;
   }
+  /* X11 graphical apps default to the host GPU shims: Apple's CGL OpenGL
+   * for GL/GLX/GLES and MoltenVK/KosmicKrisp for Vulkan. EOM_NO_GPU=1 keeps
+   * the guest Mesa stack (llvmpipe/lavapipe). */
+  int gpu_auto = 0;
+  if (!enable_gpu && enable_x11 && !getenv("EOM_NO_GPU")) {
+    enable_gpu = 1;
+    gpu_auto = 1;
+  }
   if (enable_gpu && enable_guest_gpu(rooted)) {
-    fprintf(stderr, "[-] --gpu: cannot expose the host GPU OpenGL: %s "
-                    "(build the guest shims and point ELFONMAC_LIB_PATH at them)\n",
-            strerror(errno));
-    return 1;
+    if (!gpu_auto) {
+      fprintf(stderr, "[-] --gpu: cannot expose the host GPU OpenGL: %s "
+                      "(build the guest shims and point ELFONMAC_LIB_PATH at them)\n",
+              strerror(errno));
+      return 1;
+    }
+    /* No shims available: keep --x11 usable with the guest Mesa stack. */
+    enable_gpu = 0;
   }
   if (enable_vaapi && enable_guest_vaapi(rooted)) {
     fprintf(stderr, "[-] --vaapi: %s (run cmake --build build --target modules-va "
                     "or set ELFONMAC_VAAPI_LIB_PATH)\n", strerror(errno));
     return 1;
   }
-  if (enable_x11 && enable_guest_x11(rooted)) {
-    fprintf(stderr, "[-] --x11: cannot use DISPLAY=%s: %s (check XQuartz and XAUTHORITY)\n",
-            getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)", strerror(errno));
+  int x11_embedded = 0;
+  if (enable_x11) {
+    x11_embedded = x11_mode == 1;
+    if (x11_mode == 2) {
+      char xserver[EOM_PATH_CAP];
+      x11_embedded = find_eomxserver(xserver, sizeof(xserver)) == 0;
+    }
+  }
+  if (enable_x11 && enable_guest_x11(rooted, x11_embedded)) {
+    fprintf(stderr, "[-] --x11%s: cannot use DISPLAY=%s: %s (%s)\n",
+            x11_embedded ? "=embedded" : "",
+            getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)", strerror(errno),
+            x11_embedded ? "check eomxserver/EOM_XSERVER"
+                         : "check XQuartz and XAUTHORITY");
     return 1;
   }
   if (enable_pulseaudio && enable_guest_pulseaudio(rooted)) {
     fprintf(stderr, "[-] --pulseaudio: %s (check pactl, PULSE_COOKIE and PULSE_SERVER)\n",
             strerror(errno));
+    return 1;
+  }
+  if (enable_wayland && enable_guest_wayland()) {
+    fprintf(stderr, "[-] --wayland: cannot find a running Wayland compositor: %s "
+                    "(start Cocoa-Way or set WAYLAND_DISPLAY)\n", strerror(errno));
     return 1;
   }
   /* Sem chroot o convidado acessa tudo como um processo macOS normal: /dev,
@@ -4825,6 +5153,7 @@ int eom_main(int argc, const char **argv) {
         g_guest_envp = chroot_env_snapshot(
             &g_guest_envc, enable_x11 || getenv("EOM_X11"),
             enable_pulseaudio || getenv("EOM_PULSE_HOST_SOCKET"),
+            enable_wayland || getenv("EOM_WAYLAND"),
             enable_vaapi || getenv("EOM_VAAPI"), enable_gpu || getenv("EOM_GL"));
         setenv("EOM_GUEST_ENV", "1", 1);
       }

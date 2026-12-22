@@ -1,15 +1,27 @@
 /* /proc/self/auxv must expose the same pairs the guest stack carries. */
 #define _GNU_SOURCE
 #include <elf.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <unistd.h>
 
 static int failures;
+
+static volatile int peer_tid, peer_stop;
+static void *peer_thread(void *arg) {
+  (void)arg;
+  peer_tid = (int)syscall(SYS_gettid);
+  while (!peer_stop) {
+  }
+  return NULL;
+}
 
 #define CHECK(cond, ...)                                                                           \
   do {                                                                                             \
@@ -65,6 +77,69 @@ int main(void) {
   if (fd >= 0)
     close(fd);
   CHECK(sn > 0 && strstr(st, "Name:") && strstr(st, "Pid:"), "/proc/self/status incomplete");
+
+  /* fdinfo describes an open descriptor and disappears with it. */
+  int p[2] = {-1, -1};
+  CHECK(pipe(p) == 0, "pipe: %s", strerror(errno));
+  if (p[0] >= 0 && p[1] >= 0) {
+    char want[40];
+    snprintf(want, sizeof(want), "/proc/self/fdinfo/%d", p[1]);
+    fd = open(want, O_RDONLY);
+    char fi[512] = {0};
+    ssize_t fn = fd >= 0 ? read(fd, fi, sizeof(fi) - 1) : -1;
+    if (fd >= 0)
+      close(fd);
+    CHECK(fn > 0 && strstr(fi, "pos:") && strstr(fi, "flags:"), "fdinfo %s incomplete",
+          want);
+
+    char one[16], two[16];
+    snprintf(one, sizeof(one), "%d", p[0]);
+    snprintf(two, sizeof(two), "%d", p[1]);
+    DIR *d = opendir("/proc/self/fdinfo");
+    int saw0 = 0, saw1 = 0;
+    if (d) {
+      struct dirent *de;
+      while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, one))
+          saw0 = 1;
+        if (!strcmp(de->d_name, two))
+          saw1 = 1;
+      }
+      closedir(d);
+    }
+    CHECK(d && saw0 && saw1, "fdinfo directory misses the pipe fds %s/%s", one, two);
+
+    close(p[0]);
+    close(p[1]);
+  }
+
+  /* /proc/self/task must list every live guest thread, not just the main one. */
+  pthread_t th;
+  peer_tid = 0;
+  peer_stop = 0;
+  CHECK(pthread_create(&th, NULL, peer_thread, NULL) == 0, "pthread_create: %s",
+        strerror(errno));
+  while (!peer_tid) {
+  }
+  DIR *td = opendir("/proc/self/task");
+  char main_tid[16], peer_name[16];
+  snprintf(main_tid, sizeof(main_tid), "%d", (int)getpid());
+  snprintf(peer_name, sizeof(peer_name), "%d", peer_tid);
+  int saw_main = 0, saw_peer = 0;
+  if (td) {
+    struct dirent *de;
+    while ((de = readdir(td))) {
+      if (!strcmp(de->d_name, main_tid))
+        saw_main = 1;
+      if (!strcmp(de->d_name, peer_name))
+        saw_peer = 1;
+    }
+    closedir(td);
+  }
+  CHECK(td && saw_main && saw_peer, "task list misses main=%s peer=%s", main_tid,
+        peer_name);
+  peer_stop = 1;
+  pthread_join(th, NULL);
 
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
   return failures ? 1 : 0;

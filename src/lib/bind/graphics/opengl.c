@@ -38,6 +38,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach_vm.h>
+#endif
 
 /* PBO/fence entry points may come from a legacy header set. */
 #ifndef GL_PIXEL_PACK_BUFFER
@@ -109,6 +112,11 @@ static GLuint hw_fbo, hw_color, hw_depth;
  * SDL never create one, so the bridge binds a default VAO and maps the
  * app's "bind VAO 0" onto it. */
 static GLuint core_vao;
+/* Backend that owns the bridge-created GL object names (0 = CGL, 1 = GLX). */
+static int g_emu_backend = 0;
+static void gl_emu_context_sync(void);
+/* Drops the EGL back-buffer age (defined with the core FBO state). */
+static void egl_buffer_age_invalidate(void);
 /* Last client-array/projection state, for the one-shot geometry dump. */
 static GLint g_vp_size, g_tc_size; static GLenum g_vp_type, g_tc_type;
 static GLsizei g_vp_stride, g_tc_stride, g_c_stride; static const void *g_vp_ptr, *g_tc_ptr, *g_c_ptr; static GLint g_c_size; static GLenum g_c_type;
@@ -124,6 +132,7 @@ static int hw_lighting;
  * queryable on the host X connection. */
 static unsigned long g_glx_visual_hint;
 static Display *xdisplay;
+static int ensure_xdisplay(void);
 static Window xwindow;
 static int g_x11_quiet_error;
 static int x11_quiet_error(Display *d, XErrorEvent *e) {
@@ -179,10 +188,16 @@ static void *eom_gl_symbol(const char *name) {
   return dlsym(RTLD_DEFAULT, name);
 }
 
+static void gl_proc_cache_reset(void);
+
 static void gl_dispatch_aliases_refresh(void) {
 #define EOM_LOAD(name) eom_##name = (__typeof__(&name))eom_gl_symbol(#name);
   EOM_GL_ALIASES(EOM_LOAD)
 #undef EOM_LOAD
+  /* The proc cache is backend-specific: an entry resolved against
+   * OpenGL.framework is invalid while a GLX context is current (and the
+   * reverse after switching back). */
+  gl_proc_cache_reset();
 }
 
 /* EOM_PRESENT=auto|shm|xputimage e EOM_PRESENT_BUFFERS=N (2..3). */
@@ -194,7 +209,9 @@ static void present_config_from_env(void) {
       mode = EOM_PRESENT_SHM;
     else if (!strcmp(m, "xputimage"))
       mode = EOM_PRESENT_XPUTIMAGE;
-    else if (!strcmp(m, "auto"))
+    else if (!strcmp(m, "auto") || !strcmp(m, "glx"))
+      /* "glx" selects the native GLX backend (glx_wanted()); the pixel
+       * presenter is bypassed there, so its transport stays auto. */
       mode = EOM_PRESENT_AUTO;
     else
       fprintf(stderr, "[X11-PRESENT] EOM_PRESENT desconhecido: %s (usando auto)\n", m);
@@ -203,18 +220,15 @@ static void present_config_from_env(void) {
   eom_x11_present_configure(mode, b ? atoi(b) : 2);
 }
 
-void elf_gl_init(void) {
-  if (ready)
-    return;
-  ready = 1;
-  eom_gpu_caps_init();
-  present_config_from_env();
+/* Opens the X11 connection on first use. Wayland and pbuffer clients never
+ * need it, so init must not fail (or crash) when DISPLAY is absent. */
+static int gl_open_x11(void) {
+  if (xdisplay)
+    return 1;
   if (host_display) {
     xdisplay = host_display;
     eom_gpu_caps_note_x11(1);
-    gl_dispatch_aliases_refresh();
-    eom_gpu_caps_report("init");
-    return;
+    return 1;
   }
   /* Xlib connects to a Unix socket in the kernel namespace, which does not
    * go through the guest VFS path translation. In an exec'd child prefer
@@ -247,12 +261,21 @@ void elf_gl_init(void) {
             getenv("DISPLAY") ? getenv("DISPLAY") : "(null)",
             getenv("XAUTHORITY") ? getenv("XAUTHORITY") : "(null)", strerror(errno));
   eom_gpu_caps_note_x11(xdisplay != NULL);
+  return xdisplay != NULL;
+}
+
+void elf_gl_init(void) {
+  if (ready)
+    return;
+  ready = 1;
+  eom_gpu_caps_init();
+  present_config_from_env();
   gl_dispatch_aliases_refresh();
   eom_gpu_caps_report("init");
 }
 
 static void readback_and_put(void) {
-  if (!xdisplay || !xwindow || !gl_ctx)
+  if (!ensure_xdisplay() || !xwindow || !gl_ctx)
     return;
   if (getenv("ELFONMAC_GLTEST")) {
     glClearColor(1, 0, 0, 1);
@@ -302,7 +325,7 @@ static void set_window(Window window) {
   xwindow=window;
 }
 static int present(void) {
-  if(!xdisplay || !xwindow || !glsw_pixels())return 0;
+  if(!ensure_xdisplay() || !xwindow || !glsw_pixels())return 0;
   XWindowAttributes attr;
   if(!x11_window_attributes_quiet(xdisplay,xwindow,&attr))return 0;
   int w=glsw_width(), h=glsw_height();
@@ -335,7 +358,9 @@ static int glx_wanted(void) {
  * every GL entry point is refreshed from the GLX dispatch and the bridge FBO
  * is retired (the drawable is the X11 window itself). */
 static int native_make_current(int core) {
-  if (!glx_wanted() || !xdisplay || !xwindow)
+  if (!glx_wanted())
+    return 0;
+  if (!ensure_xdisplay() || !xwindow)
     return 0;
   /* The guest visual is only a hint for the case where the guest's own Xlib
    * connection has not flushed the window creation yet. */
@@ -352,6 +377,7 @@ static int native_make_current(int core) {
   hw_state = 1;
   g_core_mode = core ? 1 : 0;
   hw_fbo = hw_color = hw_depth = 0;
+  egl_buffer_age_invalidate(); /* backend switch */
   hw_w = win_w > 0 ? win_w : 640;
   hw_h = win_h > 0 ? win_h : 480;
   eom_gpu_caps_report("glx");
@@ -702,7 +728,7 @@ static void restore_fbo_bindings(GLint read_fb, GLint draw_fb) {
 }
 
 static int64_t hw_present(void) {
-  if (hw_state != 1 || !xdisplay || !xwindow) {
+  if (hw_state != 1 || !ensure_xdisplay() || !xwindow) {
     if (getenv("ELFONMAC_DEBUG") || getenv("EOM_GL_CALLS"))
       fprintf(stderr, "[GL-HW] present skipped state=%d xdisplay=%p xwindow=%#lx\n",
               hw_state, (void *)xdisplay, (unsigned long)xwindow);
@@ -845,6 +871,8 @@ static int64_t hw_present(void) {
 typedef struct { char name[64]; void *fn; } gl_proc_cache_t;
 static gl_proc_cache_t g_gl_proc_cache[512];
 static int g_gl_proc_cached;
+
+static void gl_proc_cache_reset(void) { g_gl_proc_cached = 0; }
 
 static void *resolve_gl_proc(const char *name) {
   for (int i = 0; i < g_gl_proc_cached; i++)
@@ -1434,45 +1462,220 @@ static GLuint core_msaa_fbo, core_msaa_color, core_msaa_depth;
 static int core_w, core_h;
 static int core_samples; /* samples of the FBO currently bound as hw_fbo */
 static int core_viewport_set;
+/* EGL_KHR_buffer_age: the CGL FBO keeps its contents after a present, so the
+ * next back buffer is exactly the last presented frame (age 1). Resize,
+ * context switch and backend switch invalidate it (age 0). The GLX window
+ * back buffer is undefined after a swap and always reports 0. */
+static unsigned g_egl_buffer_age;
+static int g_egl_age_invalid = 1;
+static void egl_buffer_age_invalidate(void) {
+  g_egl_buffer_age = 0;
+  g_egl_age_invalid = 1;
+}
 
-static int core_create_context(void) {
-  if (core_state)
-    return core_state > 0;
+/* Emulation state that belongs to the current GL context: buffer bindings,
+ * the guest VAO (0 is remapped to the bridge VAO) and its array buffer, and
+ * the index VBO for client-side index arrays. Saved/restored per EGL context
+ * so switching contexts cannot mix object names. */
+static GLuint g_array_buffer_binding, g_element_buffer_binding;
+static GLuint g_index_vbo;
+static GLuint g_cur_vao;
+typedef struct { GLuint vao, ab; } vao_ab_entry;
+static vao_ab_entry g_vao_ab[64];
+
+/* One slot per EGL context handle. CGL contexts of a share group share GL
+ * objects (CGLCreateContext with a share context); FBOs, VAOs and the buffer
+ * age are per context, so they live here and are swapped into the globals
+ * when a context becomes current. */
+typedef struct {
+  uint64_t handle;
+  CGLContextObj cgl;
+  GLuint fbo, color, depth, msaa_fbo, msaa_color, msaa_depth;
+  int width, height, samples, viewport_set;
+  GLuint vao, cur_vao, index_vbo, array_buffer, element_buffer;
+  vao_ab_entry vao_ab[64];
+  unsigned buffer_age;
+  int age_invalid;
+} egl_context_slot;
+#define EOM_EGL_CONTEXT_SLOTS 16
+static egl_context_slot g_egl_contexts[EOM_EGL_CONTEXT_SLOTS];
+static egl_context_slot *g_egl_ctx;
+static CGLPixelFormatObj core_pix;
+
+static egl_context_slot *egl_context_find(uint64_t handle) {
+  if (!handle)
+    return NULL;
+  for (int i = 0; i < EOM_EGL_CONTEXT_SLOTS; i++)
+    if (g_egl_contexts[i].handle == handle)
+      return &g_egl_contexts[i];
+  return NULL;
+}
+
+static void egl_context_save(egl_context_slot *s) {
+  s->fbo = core_fbo;
+  s->color = core_color;
+  s->depth = core_depth;
+  s->msaa_fbo = core_msaa_fbo;
+  s->msaa_color = core_msaa_color;
+  s->msaa_depth = core_msaa_depth;
+  s->width = core_w;
+  s->height = core_h;
+  s->samples = core_samples;
+  s->viewport_set = core_viewport_set;
+  s->vao = core_vao;
+  s->cur_vao = g_cur_vao;
+  s->index_vbo = g_index_vbo;
+  s->array_buffer = g_array_buffer_binding;
+  s->element_buffer = g_element_buffer_binding;
+  memcpy(s->vao_ab, g_vao_ab, sizeof(g_vao_ab));
+  s->buffer_age = g_egl_buffer_age;
+  s->age_invalid = g_egl_age_invalid;
+}
+
+static void egl_context_load(egl_context_slot *s) {
+  core_ctx = s->cgl;
+  CGLSetCurrentContext(core_ctx);
+  core_fbo = s->fbo;
+  core_color = s->color;
+  core_depth = s->depth;
+  core_msaa_fbo = s->msaa_fbo;
+  core_msaa_color = s->msaa_color;
+  core_msaa_depth = s->msaa_depth;
+  core_w = s->width;
+  core_h = s->height;
+  core_samples = s->samples;
+  core_viewport_set = s->viewport_set;
+  core_vao = s->vao;
+  g_cur_vao = s->cur_vao;
+  g_index_vbo = s->index_vbo;
+  g_array_buffer_binding = s->array_buffer;
+  g_element_buffer_binding = s->element_buffer;
+  memcpy(g_vao_ab, s->vao_ab, sizeof(g_vao_ab));
+  g_egl_buffer_age = s->buffer_age;
+  g_egl_age_invalid = s->age_invalid;
+}
+
+static int core_pixel_format(void) {
+  if (core_pix)
+    return 1;
   CGLPixelFormatAttribute attrs[] = {
       kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core,
       kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
       kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8,
       kCGLPFADepthSize, (CGLPixelFormatAttribute)24,
       (CGLPixelFormatAttribute)0};
-  CGLPixelFormatObj pix = NULL;
   GLint npix = 0;
-  CGLError err = CGLChoosePixelFormat(attrs, &pix, &npix);
-  if (err != kCGLNoError || !pix) {
+  CGLError err = CGLChoosePixelFormat(attrs, &core_pix, &npix);
+  if (err != kCGLNoError || !core_pix) {
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-CORE] CGLChoosePixelFormat(GL4) failed: %s\n",
               CGLErrorString(err));
     attrs[1] = (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core;
-    err = CGLChoosePixelFormat(attrs, &pix, &npix);
-    if (err != kCGLNoError || !pix) {
+    err = CGLChoosePixelFormat(attrs, &core_pix, &npix);
+    if (err != kCGLNoError || !core_pix) {
       if (getenv("ELFONMAC_DEBUG"))
         fprintf(stderr, "[GL-CORE] CGLChoosePixelFormat(GL3.2) failed: %s\n",
                 CGLErrorString(err));
-      core_state = -1;
       return 0;
     }
   }
-  err = CGLCreateContext(pix, NULL, &core_ctx);
-  CGLDestroyPixelFormat(pix);
-  if (err != kCGLNoError || !core_ctx) {
-    if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[GL-CORE] CGLCreateContext failed: %s\n", CGLErrorString(err));
-    core_ctx = NULL;
-    core_state = -1;
-    return 0;
-  }
-  core_state = 1;
-  g_host_gl_used = 1;
   return 1;
+}
+
+static egl_context_slot *egl_context_create(uint64_t handle, uint64_t share) {
+  if (!handle || egl_context_find(handle)) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[GL-CORE] context create rejected handle=%llu (exists=%d)\n",
+              (unsigned long long)handle, (int)(egl_context_find(handle) != NULL));
+    return NULL;
+  }
+  CGLContextObj share_ctx = NULL;
+  if (share) {
+    egl_context_slot *parent = egl_context_find(share);
+    if (!parent) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[GL-CORE] context create: share %llu not found\n",
+                (unsigned long long)share);
+      return NULL;
+    }
+    share_ctx = parent->cgl;
+  }
+  if (!core_pixel_format()) {
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[GL-CORE] context create: no core pixel format\n");
+    return NULL;
+  }
+  for (int i = 0; i < EOM_EGL_CONTEXT_SLOTS; i++) {
+    egl_context_slot *s = &g_egl_contexts[i];
+    if (s->handle)
+      continue;
+    CGLContextObj cgl = NULL;
+    CGLError err = CGLCreateContext(core_pix, share_ctx, &cgl);
+    if (err != kCGLNoError || !cgl) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[GL-CORE] CGLCreateContext(handle=%llu share=%llu) failed: %s\n",
+                (unsigned long long)handle, (unsigned long long)share,
+                CGLErrorString(err));
+      return NULL;
+    }
+    memset(s, 0, sizeof(*s));
+    s->handle = handle;
+    s->cgl = cgl;
+    s->age_invalid = 1;
+    core_state = 1;
+    g_host_gl_used = 1;
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[GL-CORE] context handle=%llu cgl=%p share=%llu\n",
+              (unsigned long long)handle, (void *)cgl, (unsigned long long)share);
+    return s;
+  }
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[GL-CORE] context create: no free slot for handle=%llu\n",
+            (unsigned long long)handle);
+  return NULL;
+}
+
+static int egl_context_make_current(uint64_t handle) {
+  egl_context_slot *slot = egl_context_find(handle);
+  if (handle && !slot)
+    return 0;
+  if (slot == g_egl_ctx)
+    return slot != NULL;
+  if (g_egl_ctx)
+    egl_context_save(g_egl_ctx);
+  g_egl_ctx = slot;
+  if (slot)
+    egl_context_load(slot);
+  return slot != NULL;
+}
+
+static void egl_context_destroy(uint64_t handle) {
+  egl_context_slot *s = egl_context_find(handle);
+  if (!s)
+    return;
+  if (s == g_egl_ctx) {
+    /* The live globals belong to the destroyed context. */
+    core_fbo = core_color = core_depth = 0;
+    core_msaa_fbo = core_msaa_color = core_msaa_depth = 0;
+    core_w = core_h = core_samples = 0;
+    core_viewport_set = 0;
+    core_vao = 0;
+    g_egl_buffer_age = 0;
+    g_egl_age_invalid = 1;
+    CGLSetCurrentContext(NULL);
+    core_ctx = NULL;
+    g_egl_ctx = NULL;
+  }
+  CGLDestroyContext(s->cgl);
+  memset(s, 0, sizeof(*s));
+}
+
+static int core_create_context(void) {
+  if (core_ctx)
+    return 1;
+  if (!egl_context_find(1) && !egl_context_create(1, 0))
+    return 0;
+  return egl_context_make_current(1);
 }
 
 /* (Re)creates the core FBOs at width x height. The guest EGL config advertises
@@ -1497,6 +1700,7 @@ static int core_fbo_ensure(int width, int height, int samples) {
   }
   if (core_fbo && core_w == width && core_h == height && core_samples == samples)
     return 1;
+  egl_buffer_age_invalidate(); /* new FBO storage: no previous frame to reuse */
   typedef void (*gen_t)(GLsizei, GLuint *);
   typedef void (*bind_t)(GLenum, GLuint);
   typedef void (*tex2d_t)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum,
@@ -1668,6 +1872,7 @@ static int core_make_current(int width, int height, int samples) {
   CGLSetCurrentContext(core_ctx);
   gl_dispatch_aliases_refresh();
   g_core_mode = 1;
+  egl_buffer_age_invalidate(); /* context switch: back buffer content not assumed */
   if (!core_vao) {
     void (*gen_va)(GLsizei, GLuint *) =
         (void (*)(GLsizei, GLuint *))resolve_gl_proc("glGenVertexArrays");
@@ -1834,12 +2039,6 @@ typedef struct {
   GLuint vbo;
 } eom_client_attr_t;
 static eom_client_attr_t g_client_attr[16];
-static GLuint g_array_buffer_binding, g_element_buffer_binding;
-static GLuint g_index_vbo;
-/* Core-profile buffer bindings live in the current VAO. Track the guest VAO
- * (0 is remapped to the bridge VAO before forwarding) and its array buffer. */
-static GLuint g_cur_vao;
-static struct { GLuint vao, ab; } g_vao_ab[64];
 static GLuint vao_ab_get(GLuint vao) {
   for (int i = 0; i < 64 && g_vao_ab[i].vao; i++)
     if (g_vao_ab[i].vao == vao)
@@ -1858,6 +2057,23 @@ static void vao_ab_set(GLuint vao, GLuint ab) {
       return;
     }
   }
+}
+
+/* GL object names are context-local. The bridge-created VAO and index VBO
+ * belong to the context that created them (CGL or GLX), so a backend switch
+ * must regenerate them in the new context. The abandoned names leak once per
+ * switch: deleting them would need the old context, no longer current. */
+static void gl_emu_context_sync(void) {
+  int glx = eom_glx_is_current();
+  if (glx == g_emu_backend)
+    return;
+  g_emu_backend = glx;
+  core_vao = 0;
+  g_cur_vao = 0;
+  g_index_vbo = 0;
+  g_array_buffer_binding = 0;
+  g_element_buffer_binding = 0;
+  memset(g_vao_ab, 0, sizeof(g_vao_ab));
 }
 
 static size_t gl_attr_type_size(GLenum type) {
@@ -1927,6 +2143,26 @@ static int prepare_client_arrays(int indexed, GLint first, GLsizei count, GLenum
         continue;
     }
     bind_fn(GL_ARRAY_BUFFER, attr->vbo);
+    if (getenv("EOM_GL_ARRAY_DEBUG")) {
+#ifdef __APPLE__
+      mach_vm_address_t q = (mach_vm_address_t)(uintptr_t)attr->ptr;
+      mach_vm_size_t qsz = 0;
+      vm_region_basic_info_data_64_t qi;
+      mach_port_t qobj = MACH_PORT_NULL;
+      mach_msg_type_number_t qc = VM_REGION_BASIC_INFO_COUNT_64;
+      kern_return_t qkr = mach_vm_region(mach_task_self(), &q, &qsz,
+          VM_REGION_BASIC_INFO_64, (vm_region_info_t)&qi, &qc, &qobj);
+      fprintf(stderr,
+              "[ARR] a=%d ptr=%p span=%zu first=%d count=%d indexed=%d vbo=%u "
+              "region=%#llx+%#llx prot=%#x kr=%d\n",
+              a, attr->ptr, span, first, count, indexed, attr->vbo,
+              (unsigned long long)q, (unsigned long long)qsz, qi.protection,
+              (int)qkr);
+#else
+      fprintf(stderr, "[ARR] a=%d ptr=%p span=%zu first=%d count=%d indexed=%d vbo=%u\n",
+              a, attr->ptr, span, first, count, indexed, attr->vbo);
+#endif
+    }
     data_fn(GL_ARRAY_BUFFER, (GLsizeiptr)span, attr->ptr, GL_STREAM_DRAW);
     if (attr->integer && iptr_fn)
       iptr_fn((GLuint)a, attr->size, attr->type, attr->stride, 0);
@@ -1971,6 +2207,7 @@ static int64_t gl_generic_call(uint64_t *blk) {
   const char *name = (const char *)(uintptr_t)blk[17];
   if (!name || !*name)
     return 0;
+  gl_emu_context_sync();
   note_core_evidence(name);
   /* The app's default framebuffer is the bridge FBO. */
   if (hw_fbo && blk[1] == 0 &&
@@ -1991,8 +2228,22 @@ static int64_t gl_generic_call(uint64_t *blk) {
       !strcmp(name, "glBindVertexArrayOES") || !strcmp(name, "glBindVertexArrayAPPLE")) {
     g_cur_vao = (GLuint)blk[0];
     g_array_buffer_binding = vao_ab_get(g_cur_vao);
-    if (core_vao && blk[0] == 0)
-      blk[0] = core_vao;
+    if (blk[0] == 0) {
+      /* Core profile has no default VAO: create one in the *current* context
+       * on first use, so a backend switch never reuses the other context's
+       * name. */
+      if (!core_vao) {
+        void (*gen_va)(GLsizei, GLuint *) =
+            (void (*)(GLsizei, GLuint *))resolve_gl_proc("glGenVertexArrays");
+        void (*bind_va)(GLuint) = (void (*)(GLuint))resolve_gl_proc("glBindVertexArray");
+        if (gen_va && bind_va) {
+          gen_va(1, &core_vao);
+          bind_va(core_vao);
+        }
+      }
+      if (core_vao)
+        blk[0] = core_vao;
+    }
   }
   /* Track buffer bindings and emulate client-side vertex arrays. The ARB
    * entry points are what Irrlicht/SDL actually use. */
@@ -2104,6 +2355,14 @@ static int64_t gl_generic_call(uint64_t *blk) {
       }
       g_client_attr[idx].active = 0;
     }
+  }
+  /* Disabling an attribute array invalidates the recorded client pointer:
+   * apps commonly free the array afterwards, and the draw-time upload would
+   * read unmapped memory. */
+  if (!strcmp(name, "glDisableVertexAttribArray")) {
+    unsigned idx = (unsigned)blk[0];
+    if (idx < 16)
+      g_client_attr[idx].active = 0;
   }
   int is_draw_arrays = !strcmp(name, "glDrawArrays");
   int is_draw_elements = !strcmp(name, "glDrawElements");
@@ -2983,9 +3242,15 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
         CGLSetCurrentContext(gl_ctx);
     }
     /* Make the CGL context current here: guests issue GL calls before the
-     * first glViewport. The window size is the initial render target. */
-    hw_init(win_w > 0 ? win_w : 640, win_h > 0 ? win_h : 480);
-    return 0; /* the common path performs the assignment */
+     * first glViewport. The window size is the initial render target.
+     * If that succeeds the request is fully handled: the software fallback
+     * below would demand an X display even though this path renders into its
+     * own FBO and the X11 presenter handles SwapBuffers separately. */
+    if (hw_init(win_w > 0 ? win_w : 640, win_h > 0 ? win_h : 480)) {
+      *result = 1;
+      return 1;
+    }
+    return 0;
   case GL_OP_MATRIXMODE:
     if (hw_state != 1)
       return 0;
@@ -4048,14 +4313,27 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-CORE] create context -> %lld\n", (long long)*result);
     return 1;
+  case GL_OP_EGL_CREATE_CONTEXT:
+    *result = egl_context_create((uint64_t)i[0], (uint64_t)i[1]) != NULL;
+    return 1;
+  case GL_OP_EGL_DESTROY_CONTEXT:
+    egl_context_destroy((uint64_t)i[0]);
+    *result = 1;
+    return 1;
   case GL_OP_EGL_MAKECURRENT: {
-    if (!i[0]) { /* release current */
+    if (!i[0] && !i[1]) { /* release current */
       if (eom_glx_is_current()) {
         eom_glx_release_current();
         gl_dispatch_aliases_refresh();
         hw_state = 0;
       }
       *result = 1;
+      return 1;
+    }
+    /* i[3] is the EGL context handle: swap the per-context bridge state. */
+    uint64_t context_handle = (uint64_t)i[3];
+    if (context_handle && !egl_context_make_current(context_handle)) {
+      *result = 0;
       return 1;
     }
     /* i[1] marks a pbuffer/surfaceless EGL surface: its handle is not an XID,
@@ -4067,6 +4345,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     uint32_t hh = win_h > 0 ? (uint32_t)win_h : 480;
     int bounds = 0;
     if (!offscreen) {
+      ensure_xdisplay();
       bounds = eom_x11_window_bounds((uint64_t)xwindow, &ww, &hh);
       if (!bounds) {
         ww = win_w > 0 ? (uint32_t)win_w : 640;
@@ -4075,6 +4354,12 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     }
     win_w = (int)ww;
     win_h = (int)hh;
+    if (offscreen && i[4] > 0 && i[5] > 0) {
+      /* Wayland (or another non-X11 presenter) supplies the drawable size:
+       * there is no X window to query. */
+      win_w = (int)i[4];
+      win_h = (int)i[5];
+    }
     if (g_legacy_demoted) {
       /* The app already proved it is fixed-function: never go back to core. */
       if (hw_state != 1)
@@ -4114,9 +4399,57 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
         core_resize((int)bw, (int)bh);
     }
     *result = hw_present();
+    /* Age 1 means the back buffer still holds the last presented frame; a
+     * resize during this swap (or a failed present) invalidates it. */
+    g_egl_buffer_age = (!g_egl_age_invalid && *result) ? 1 : 0;
+    g_egl_age_invalid = 0;
     return 1;
+  case GL_OP_EGL_READ_PIXELS: {
+    unsigned char *dst = (unsigned char *)(uintptr_t)i[0];
+    int w = (int)i[1], h = (int)i[2];
+    if (hw_state != 1 || !dst || w <= 0 || h <= 0 || w > hw_w || h > hw_h) {
+      *result = 0;
+      return 1;
+    }
+    GLuint fbo = hw_fbo;
+    if (g_core_mode && core_bridge_samples() > 0 && core_resolve())
+      fbo = core_bridge_fbo();
+    if (fbo && g_core_mode) {
+      void (*bind_fb)(GLenum, GLuint) =
+          (void (*)(GLenum, GLuint))resolve_gl_proc("glBindFramebuffer");
+      if (!bind_fb) {
+        *result = 0;
+        return 1;
+      }
+      bind_fb(GL_FRAMEBUFFER, fbo);
+    } else if (fbo) {
+      glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+    }
+    glFinish();
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, 0x80E1 /* GL_BGRA */, GL_UNSIGNED_BYTE, dst);
+    *result = 1;
+    return 1;
+  }
   case GL_OP_EGL_IMAGE_TEXTURE:
     *result = (int64_t)egl_image_texture((GLenum)i[0], (uint64_t)i[1]);
+    return 1;
+  case GL_OP_EGL_SWAP_INTERVAL: {
+    int interval = (int)i[0];
+    if (eom_glx_is_current()) {
+      *result = eom_glx_swap_interval(interval);
+    } else {
+      CGLContextObj cgl = CGLGetCurrentContext();
+      GLint value = interval;
+      *result = cgl && CGLSetParameter(cgl, kCGLCPSwapInterval, &value) == kCGLNoError;
+    }
+    return 1;
+  }
+  case GL_OP_EGL_BUFFER_AGE:
+    /* The GLX window back buffer is undefined after a swap; the CGL FBO is
+     * preserved by the presenter (1 after a present, 0 after an
+     * invalidation). */
+    *result = eom_glx_is_current() ? 0 : (int64_t)g_egl_buffer_age;
     return 1;
   default:
     if (getenv("GLPROCDBG"))
@@ -4236,8 +4569,8 @@ int64_t elf_gl_dispatch(elf_gl_call_t *c) {
 int64_t elf_x11_call(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
   elf_gl_init();
   if (op == 0)
-    return xdisplay != NULL;
-  if (!xdisplay)
+    return ensure_xdisplay();
+  if (!ensure_xdisplay())
     return 0;
   switch (op) {
   case 1: /* cria janela: x,y,w,h */
@@ -4293,8 +4626,8 @@ int64_t elf_x11_call(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 /* Vulkan guests reach the X11 helpers without ever loading the GL shim, so
  * make sure the host connection opened by --x11 is wired up on demand. */
 static int ensure_xdisplay(void) {
-  if (!xdisplay && (host_display || getenv("EOM_X11")))
-    elf_gl_init();
+  if (!xdisplay && (host_display || getenv("EOM_X11") || getenv("DISPLAY")))
+    gl_open_x11();
   return xdisplay != NULL;
 }
 

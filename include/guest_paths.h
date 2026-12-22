@@ -22,6 +22,11 @@ const char *eom_pulseaudio_socket(void);
 const char *eom_pulseaudio_host_socket(void);
 /* Expose an extra PulseAudio file (cookie, client.conf) in /dev/pulseaudio. */
 int eom_pulseaudio_forward_file(const char *name, const char *host_path);
+/* Mask a running Wayland compositor socket (Cocoa-Way by default) under
+ * /dev/wayland and return the guest path of the socket. */
+int eom_wayland_enable(void);
+const char *eom_wayland_socket(void);
+const char *eom_wayland_host_socket(void);
 /* Lista os nomes mascarados sob um diretorio virtual (/dev/x11,
  * /dev/pulseaudio), um por linha. -1 quando nao ha entradas. */
 int eom_mask_dir_list(const char *dir, char *out, size_t cap);

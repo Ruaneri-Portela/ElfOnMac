@@ -46,7 +46,7 @@ NAT amd64 agree unless stated.
 |---|---|---|---|---|---|---|---|
 | PT_INTERP: real guest ld.so from rootfs | `elftrans.c` | `src/lib/core/loader.c:3281-3566` | implemented + tested (manual) | implemented but unverified | implemented but unverified | shared loader | Audit done; no CI coverage |
 | Initial auxv (AT_PHDR/BASE/ENTRY/RANDOM/EXECFN) | `elftrans.c` | `loader.c` auxv block, `stack.c:15-53`, ARM64 top reserve in `trampoline.s` | implemented + tested | implemented but unverified | implemented + tested | implemented via `stack.c` | Tested with `tests/auxv_guest.c` |
-| Custom linker / libc fallback | `stage_glibc.py` | `src/lib/bind/libc/linker.c`, `core/elf/dynamic_loader.c` | implemented + tested | implemented + tested | implemented + tested | shared | Keep as opt-in fallback |
+| Custom linker / libc fallback | `stage_glibc.py` | `src/lib/bind/libc/linker.c`, `core/elf/dynamic_loader.c`, `bridge.c` | implemented + tested | implemented + tested | implemented + tested | shared | Opt-in; `v*`, frame variadics and x64 FP varargs covered |
 | PT_LOAD offsets, BSS, bounds | `elftrans.c` | `loader.c:3162-3174`, `3453-3462`, `4621-4631` | implemented + tested | implemented + tested | implemented + tested | shared | `p_align` congruence not checked |
 | PT_GNU_RELRO | `elftrans.c` | `loader.c` (RELRO after relocation) | implemented + tested | implemented but unverified | implemented but unverified | shared loader | With a guest interpreter it is delegated to ld.so and verified by the fixture |
 | PT_GNU_STACK | `elftrans.c` | `loader.c` `eom_guest_stack_*`, amd64 `syscall_hook.c` | partial (size honored; PF_X blocked) | partial | partial | partial | macOS denies RWX anonymous memory |
@@ -58,35 +58,35 @@ NAT amd64 agree unless stated.
 | TLS base above 4 GiB | `build-macos.sh` | 64-bit `guest_fs_base` | not applicable | implemented | implemented | not applicable | Add regression |
 | ARM64 TPIDR_EL0 guest TLS | `syscalls.c` | `arm64/syscall_hook.c:1667-1736`, `trampoline.s` | implemented + tested | not applicable | not applicable | implemented (separate semantics) | Heuristic TP recovery remains |
 | ARM64 x18 ABI | `build-macos.sh` | `arm64/x18_abi.c`, `x18_rewrite.c` | implemented + tested | not applicable | not applicable | implemented | Custom-ABI DSOs not revalidated |
-| Signal delivery bridge | `signals.c` | `linux_dispatch.c` `eom_sig_bridge` | implemented but unverified | implemented but unverified | implemented but unverified | guest handlers not dispatched | Add native test |
-| Linux signal frame (siginfo/ucontext/fpstate) | `signals.c` | `linux_dispatch.c` frame builders | implemented + tested (fpstate) | partial | implemented + tested (fpstate) | partial | Nesting/masks remain |
+| Signal delivery bridge | `signals.c` | `linux_dispatch.c` `eom_sig_bridge`, HVF `runtime.c` | implemented + tested | implemented + tested (Rosetta) | implemented + tested | implemented + tested (static HVF fixture, RT included) | `tests/sa_restart_guest.c`, `sigframe_guest.c`, `hvf_signal_guest.c` |
+| Linux signal frame (siginfo/ucontext/fpstate) | `signals.c` | `linux_dispatch.c` frame builders | implemented + tested (fpstate, mask) | implemented + tested (mask via Rosetta) | implemented + tested (fpstate, mask) | partial | Handler mask is now the Linux mask |
 | `rt_sigprocmask` (64-bit set) | `signals.c` | `linux_dispatch.c` hook plus a per-thread 64-bit shadow for signals 32-64 | implemented + tested | implemented but unverified | implemented + tested | shared | SIGCHLD force-unblocked by default |
 | `rt_sigreturn` | `signals.c` | `linux_dispatch.c` `hook_rt_sigreturn`: direct resume on ARM64, `setjmp`/`longjmp` back to the bridge on x86-64 | implemented + tested | implemented but unverified | implemented + tested | partial | Tested by `tests/rt_sigreturn_guest.c` |
-| SA_SIGINFO / ONSTACK / NODEFER / RESETHAND / RESTART | `signals.c` | `linux_dispatch.c:2503-2518`, handler call | partial | partial | partial | partial | NODEFER nesting, RESTART/EINTR |
+| SA_SIGINFO / ONSTACK / NODEFER / RESETHAND / RESTART | `signals.c` | `linux_dispatch.c` bridge mask + handler call | partial | partial | partial | partial | NODEFER nesting and RESTART for read/recvfrom/futex done; RESETHAND and remaining-time gaps |
 | Real-time signals 32-64 | `signals.c` | RT queue in `linux_dispatch.c` (`rt_enqueue/rt_take/rt_pending_mask`), consumed by signalfd/sigtimedwait and delivered to handlers through the SIGEMT mux | implemented + tested | implemented but unverified | implemented + tested | shared | Queue and handler delivery |
 | FP/SIMD in signal frames | `signals.c` | arm64 q-reg save + FPCR/FPSR; x86 `uc_mcontext.fpregs` (fxsave image) filled and applied | implemented + tested | implemented + tested | implemented + tested | partial (HVF) | ARM64 fpsimd_context missing |
 | Futex WAIT/WAKE/BITSET/REQUEUE | `syscalls.c` | `src/lib/proc/threading.c:227-546` | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Add guest-level test |
 | Futex WAKE_OP | `syscalls.c` | `src/lib/proc/threading.c` (WAKE_OP branch) | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Guest-level wiring unverified |
 | PI futexes / owner death | `syscalls.c` | `elf_futex_pi` (wait graph + cycle detection), `elf_futex_wait_requeue_pi`, `elf_futex_requeue_pi` (`threading.c`), routed by `hook_futex` | implemented + tested | implemented but unverified | implemented + tested | shared | No real priority boost |
-| Private vs shared futex | `syscalls.c` | `shared_futex.c:17-60`, `linux_dispatch.c:2105-2116` | partial | partial | partial | shared | Shared requeue/masks |
+| Private vs shared futex | `syscalls.c` | `src/lib/proc/shared_futex.c` (shared-memory broker), `linux_dispatch.c` `hook_futex` | implemented + tested | implemented + tested | implemented + tested | shared | WAIT/WAKE, bitsets, REQUEUE/CMP_REQUEUE and WAKE_OP across processes |
 | Robust futex list | `syscalls.c` | `hook_set/get_robust_list`, `elf_robust_list_exit` (`threading.c`), called from `os_exit`/`exit_group` | implemented + tested | implemented but unverified | implemented + tested | ignored (separate address space) | Deadlock-chain detection still missing |
 | clone / clone3 | `syscalls.c` | `linux_dispatch.c` `hook_clone3`, `amd64/syscall_hook.c` `do_clone3` | implemented + tested (arg validation) | implemented + tested (arg validation) | implemented + tested (arg validation) | checkpoint fork | `set_tid` now refused with EPERM instead of ignored |
 | CLONE_CHILD_CLEARTID | `syscalls.c` | `host_dispatch.c:478-497` | partial | partial | partial | shared | Cover thread kill/cancel |
-| eventfd | `events.c` | `linux_dispatch.c` eventfd hooks, shared state | implemented + tested | implemented but unverified | implemented + tested | shared | dup/fork share the counter; SCM_RIGHTS still not recognized |
-| epoll | `events.c` | `linux_dispatch.c` epoll hooks | implemented + tested | implemented but unverified | implemented + tested | shared | EPOLLEXCLUSIVE ignored |
-| timerfd | `events.c` | `linux_dispatch.c` timerfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | flags/timespec validated; actual clock-step cancellation not implemented |
+| eventfd | `events.c` | `linux_dispatch.c` eventfd hooks, FIFO-backed shared state | implemented + tested | implemented but unverified | implemented + tested | shared | dup/fork/SCM_RIGHTS share the counter (`eventfd_scm_guest`) |
+| epoll | `events.c` | `linux_dispatch.c` epoll hooks | implemented + tested | implemented but unverified | implemented + tested | shared | EPOLLEXCLUSIVE validated and cross-process arbitrated (`epoll_exclusive_guest`, `epoll_exclusive_xproc_guest`) |
+| timerfd | `events.c` | `linux_dispatch.c` timerfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | flags/timespec validated and `CANCEL_ON_SET` cancels on a guest clock step (`timerfd_cancel_guest`) |
 | signalfd | `events.c` | `linux_dispatch.c` signalfd hooks | implemented + tested (1-31 and RT 40) | implemented but unverified | implemented + tested (1-31 and RT 40) | shared | RT queue is bounded to 128 entries |
-| procfs `/proc/self` and `/proc/<pid>` | `procfs.c` | `src/lib/fs/virtual_fs.c:1373-2282` | partial | partial | partial | shared | `/proc/self/auxv` added; fdinfo and task lists remain |
-| `/proc/<pid>/maps` | `procfs.c` | `virtual_fs.c` `proc_maps_string` | implemented + tested (self ranges) | implemented + tested (self ranges) | implemented + tested (self ranges) | shared | Peer pid is empty; stack and image ranges verified by `stack_relro_guest` |
+| procfs `/proc/self` and `/proc/<pid>` | `procfs.c` | `src/lib/fs/virtual_fs.c` `generate()` | partial | partial | partial | shared | auxv, fdinfo, task list and peer maps/smaps/status/stat/statm/task/per-task stat+status/fdinfo |
+| `/proc/<pid>/maps` | `procfs.c` | `virtual_fs.c` `proc_maps_string`, `peer_channel.c` | implemented + tested | implemented + tested | implemented + tested | shared | Self ranges (`stack_relro_guest`) and peer maps/smaps/status through the authorized channel (`peer_maps_guest`) |
 | `/proc/self/auxv` | `procfs.c` | `virtual_fs.c` (auxv handler) | implemented + tested | implemented but unverified | implemented + tested | shared | Guest fixture `tests/procfs_guest.c` |
-| process_vm_readv/writev | `procpeer.c` | `linux_dispatch.c` (`process_vm_copy`, peer server/client), `src/lib/proc/peer_channel.c` | implemented + tested | implemented but unverified | implemented + tested | shared (client only) | Same-session peers via the authorized channel; unrelated pid is EPERM, missing pid ESRCH |
+| process_vm_readv/writev | `procpeer.c` | `linux_dispatch.c` (`process_vm_copy`, peer server/client), `src/lib/proc/peer_channel.c` | implemented + tested | implemented but unverified | implemented + tested | shared (client only) | Same-session peers via the authorized channel; unrelated pid is EPERM, missing pid ESRCH; the same channel now serves peer maps |
 | AF_UNIX pathname | `net.c` | `linux_dispatch.c` socket hooks | implemented but unverified | implemented but unverified | implemented but unverified | shared | Now covered by the guest fixture |
 | AF_UNIX abstract namespace | `net.c:28-53` | `src/lib/net/abstract_unix.c`, `linux_dispatch.c` | implemented + tested | implemented but unverified | implemented + tested | shared | Session-scoped mapping (this change) |
 | SCM_RIGHTS | `net.c` | `linux_dispatch.c` cmsg translation | implemented + tested | implemented but unverified | implemented + tested | shared | Covered by the guest fixture |
 | netlink / network policy | `net.c` | `src/lib/net/netlink.c`, `interface_policy.c` | implemented + tested | implemented + tested | implemented + tested | shared | Preserve policy |
 | Persistent AOT metadata/cache | `elfaot.c`, `elfaot_format.h`, `macho.c` | `include/aot_cache.h`, `amd64/aot_cache.c`, serialization in `amd64/syscall_hook.c`, `x18_rewrite.c:378-440` (arm64 patch-list cache) | partial (x86 engine only) | partial (x86 engine only) | implemented + tested (opt-in) | missing | Opt-in via `EOM_AOT_CACHE=1` |
 | Capstone-confirmed patch planning | `elfaot.c` | `amd64/emitter.c`, `arm64` rewriter | implemented | implemented | implemented | n/a | Already stronger than byte patterns |
-| HVF backend | `build-macos.sh` | `src/lib/engine/hvf/arm64/*` | n/a | n/a | n/a | experimental | Guest signals not dispatched |
+| HVF backend | `build-macos.sh` | `src/lib/engine/hvf/arm64/*` | n/a | n/a | n/a | experimental | Static guests only (no `--bind`); signals including RT 32-64 delivered |
 
 ## What changed in this review
 
@@ -681,6 +681,366 @@ destination read and a negative-displacement write, then restores the old
 FS base. It passes on x86-64 under Rosetta and reports success (nothing to
 test) on AArch64.
 
+### Signal bridge: SA_NODEFER nesting and SA_RESTART (P0.3)
+
+The bridge used to block every signal while a guest handler ran, and it
+saved the kernel's handler mask (interrupted | sa_mask | delivered) as the
+Linux ucontext mask. That left the delivered signal blocked after its
+handler, so a second delivery of the same signal never happened, and no
+handler could nest.
+
+- The interrupted mask is reconstructed from the kernel mask by removing
+  `sa_mask` and the delivered bit (unless `SA_NODEFER`), and is what the
+  Linux ucontext and the Darwin `uc_sigmask` receive on return. A handler's
+  mask edits are applied on both engines.
+- While the handler runs, the host mask is the Linux handler mask
+  (`interrupted | sa_mask | delivered`, no delivered bit with
+  `SA_NODEFER`), with the JIT's trap and synchronous fault signals kept
+  deliverable. Nesting is bounded to 4 levels by the per-depth frames.
+- The per-depth bridge state is restored correctly (`g_bridge_lu_cur`), and
+  the x86-64 hook stack is sliced per nested scope instead of reusing one
+  region.
+- Blocking `read`, `recvfrom` and futex waits now restart after a handler
+  with `SA_RESTART` (futex with the remaining relative timeout), and return
+  `EINTR` otherwise. A handler that leaves the delivered signal blocked
+  (musl's cancel handler) is never restarted.
+- `guest_mask_to_linux` translated Darwin signal numbers as Linux ones; it
+  now uses the existing number mapping.
+
+`tests/sa_restart_guest.c` is single-threaded (an interval timer interrupts
+the main thread) and covers: restarting vs EINTR for a pipe read and a
+futex wait; `SA_NODEFER` nesting to depth 3 vs no nesting without it; and
+`SA_ONSTACK` execution on a 64 KiB guest alternate stack. It passes on
+AArch64 and x86-64 under Rosetta. The full CTest suite of the arm64 build
+passes on this host (one X11 test skipped), including `cancel_guest` and
+`vlc_shutdown`, which exercise cancellation during condvar waits.
+
+### libc stub: x86-64 SysV va_list decoding (P0.1)
+
+The stub models the guest `va_list` in the guest's own ABI layout, but the
+type was hard-coded to the AAPCS64 five-field cursor. On x86-64 every `v*`
+entry point (`vfprintf`, `vsnprintf`, `vsscanf`, `vswprintf`, `vsprintf`,
+`vasprintf`) therefore misread the System V cursor. `guest_va_list` is now
+ABI-specific (`gp_offset`/`fp_offset`/overflow area/register-save area on
+x86-64) and `guest_va_gp()`/`guest_va_fp()` consume it; the `v*` cases that
+only forward the guest's list are enabled on x86-64, and `snprintf` builds
+the list from the compiler's own SysV `va_list`. Integer, pointer and
+string and floating-point conversions are covered: the AMD64 trampoline does
+not touch XMM, so `dispatch_frame()` captures xmm0-7 into the argument frame
+and `guest_va_fp()` consumes them through the System V `fp_offset`/register
+save area.
+
+The frame path is wired too: `eom_cur_frame()` publishes
+`eom_amd64_arg_frame_t` (the six SysV GP argument registers in ABI order
+plus the guest SP) for the duration of a hook, and `guest_variadic_ap()`
+builds a System V cursor with the real register numbering and the stack
+overflow area at `sp + 8`. The `printf`, `fprintf`, `sprintf`, `snprintf`,
+`sscanf` and fortified `_chk` dispatcher cases are enabled on x86-64, so
+both register and stack arguments are covered. `snprintf` used to be
+resolved straight to the C bridge function, bypassing the JIT trampoline (and
+therefore the save frame) on AArch64; it is now a normal stub slot with an
+`EOM_LC_snprintf` dispatcher case, so the frame path runs on both engines.
+
+`tests/libc_stub_va_guest.c` (run with `ELFONMAC_LIBC_STUB=1`) exercises
+`vsnprintf("%d-%s-%x")`, `vsscanf("%d %s %x")` and `vfprintf` on both
+engines, plus `snprintf` with eight integers, `fprintf`, `sprintf` and
+`sscanf` on x86-64. The full CTest suite passes on this host (one X11 test
+skipped).
+
+### Shared futex broker: requeue, bitset and WAKE_OP (P0.4)
+
+Darwin's `__ulock_wait2`/`__ulock_wake` can only wait on and wake one
+address; they have no requeue or combined op+wake primitive. Process-shared
+futexes are now brokered through a file-backed `MAP_SHARED` registry
+(`src/lib/proc/shared_futex.c`; one file per session directory and uid, so
+every guest process of a session maps the same table):
+
+- a waiter allocates a slot, checks the futex word and enqueues it under the
+  registry lock (no lost wake), then blocks in `__ulock_wait2` on its own
+  slot wake word;
+- `FUTEX_WAKE`/`WAKE_BITSET` claim matching slots (bit masks included),
+  unlink them and wake their words;
+- `FUTEX_REQUEUE`/`CMP_REQUEUE` move slots to the target address's bucket
+  without waking them, as the kernel does;
+- `FUTEX_WAKE_OP` applies the encoded SET/ADD/OR/ANDN/XOR operation to the
+  second word and wakes the two queues according to the comparison.
+
+The registry lock is a pid-owned spinlock: a lock left by a crashed process
+is detected and stolen. The kernel `__ulock` path remains the fallback for
+plain waits when the registry cannot be mapped or has no free slot.
+
+Waiters are identified by the futex word's virtual address. That is exact
+for threads and for forked children of a `MAP_SHARED` mapping, which see the
+same address. Independent processes that map the same file at different
+addresses are not matched: Darwin's `proc_regionfilename` reports unrelated
+vnode names for the guest's synthetic mappings (it named the registry file
+and `libxcb` for the same anonymous address in parent and child), so a
+file-backed identity cannot be derived reliably. A future fix has to carry
+a file identity through the VM registry.
+
+`tests/guest_shared_futex_test.c` covers a real cross-process
+`CMP_REQUEUE` followed by a wake on the target, and
+`tests/shared_futex_guest.c` runs WAIT/WAKE, non-matching and matching
+WAIT/WAKE_BITSET masks, CMP_REQUEUE and WAKE_OP between forked guest
+processes; both pass on AArch64 and x86-64 under Rosetta. The full CTest
+suite passes on this host (one X11 test skipped).
+
+Limitations: waiters are matched by address (see above; no cross-exec or
+independent-remap sharing), a single global spinlock (correctness, not
+scalability), the registry file can outlive a crashed process, PI futexes
+are not brokered, and the fallback path ignores bit-set masks when the
+registry is unavailable.
+
+### /proc fdinfo (P1.3)
+
+`generate()` now serves `/proc/self/fdinfo`, `/proc/thread-self/fdinfo`
+and `/proc/<pid>/fdinfo` as a directory listing the open descriptors, and
+`fdinfo/<fd>` with the Linux-shaped fields `pos`, `flags` (including
+`O_CLOEXEC`), `mnt_id` and `ino` (from `fstat`). A descriptor that is not
+open makes the generator decline, so normal path resolution reports the
+error. `lfs_getdents()` treats numeric entries under `fdinfo` as files
+instead of pid directories. `tests/procfs_guest.c` checks the contents for
+a pipe end and that both ends appear in the directory listing; it passes on
+AArch64 and x86-64 under Rosetta, and the full CTest suite passes on this
+host (one X11 test skipped).
+
+### /proc task lists (P1.3)
+
+`eom_guest_thread_list()` snapshots the live guest tids of the process
+(main thread first) from the thread registry, and `/proc/self/task` now
+lists all of them instead of only the main thread. Per-task directories
+already validated a tid through `eom_guest_tid_to_pthread()` and serve
+`stat`/`status`. `tests/procfs_guest.c` creates a thread, records its
+`gettid()`, and checks both tids appear in the directory; it passes on
+AArch64 and x86-64 under Rosetta.
+
+### Peer proc entries through the authorized channel (P1.3)
+
+`/proc/<pid>/{maps,smaps,status,stat,statm,task}` and
+`/proc/<pid>/{task/<tid>/{stat,status},fdinfo[,/<fd>]}` for another guest
+process used to be empty or, for status, exposed host process data. The peer
+protocol now has the proc request kinds `EOM_PEER_KIND_MAPS`, `_SMAPS`,
+`_STATUS`, `_TASK`, `_STAT`, `_STATM`, `_TASK_STAT`, `_TASK_STATUS`,
+`_FDINFO` and `_FDINFO_DIR`; the request's write field carries the tid or fd.
+The server generates its own listing with the shared
+`eom_proc_*_string()` generators (or the thread registry for task) and
+streams it back as a status word, a 32-bit length and the bounded payload
+(`EOM_PEER_MAPS_MAX`, 4 MiB). `eom_peer_proc()`/`eom_peer_proc_arg()` are
+the client half and `eom_peer_proc_for_pid()` connects to the target's
+published endpoint, so the existing same-uid/root-session authorization
+applies unchanged.
+
+`tests/peer_maps_guest.c` forks, re-execs itself, maps a marker file and
+starts a second thread in the child. The parent must find the marker in the
+child's maps and smaps, the child's `Pid:` in its status, the child pid in
+stat and seven fields in statm, two entries (main + thread) in the peer task
+list, per-task stat/status for both tids, and the child's fdinfo directory
+plus `fdinfo/0`; pid 1 must not leak host mappings or host status. It passes
+on AArch64 and x86-64 under Rosetta, as do
+`process_vm_guest`/`process_vm_peer_guest` and the full CTest suite on this
+host.
+
+Materializing a virtual proc directory used to create every listed child as
+an empty file; a peer thread tid then made `task/<tid>/status` fail with
+`ENOTDIR`. `proc_refresh()` now asks the generator whether a child is a
+directory and creates a directory in that case (guest path, not host path).
+
+### Benchmark matrix (section 7)
+
+Reproduce with `python3 tests/bench.py` (builds both launchers first). The
+script records the environment, takes the median of 5 startup runs and 3
+microbenchmark runs, and prints the two tables below.
+
+- Host: Apple M4 Pro, 12 CPUs, 24 GiB, macOS 27.3.1 (26C91), arm64
+- Compiler: Apple clang 21.0.0 (clang-2100.5.3.3)
+- Build: `build` and `build-x64` have no `CMAKE_BUILD_TYPE` (unoptimized)
+- Rootfs: Alpine 3.25.1 (arm64), Alpine 3.25.0 (x86-64)
+- Guest: dynamically linked against the rootfs musl; x86-64 runs under Rosetta
+
+Startup, median wall time in ms (`/bin/busybox echo ok`):
+
+| Target | AOT off | AOT cold | AOT warm |
+|---|---|---|---|
+| arm64 native | 81.5 | 82.8 | 81.2 |
+| x86-64 Rosetta | 689.9 | 726.8 | 556.1 |
+
+Guest microbenchmarks, median ns per operation:
+
+| Metric | arm64 native | x86-64 Rosetta |
+|---|---|---|
+| `getpid` | 311.5 ns | 19869.5 ns |
+| `write` (/dev/null) | 840.0 ns | 21303.9 ns |
+| `read` (/dev/zero) | 1493.5 ns | 21948.1 ns |
+| TLS read/write | 0.8 ns | 9624.4 ns |
+| futex ping-pong | 4338.1 ns | 13839.5 ns |
+| dlopen+dlsym+dlclose | 0.035 ms | 0.436 ms |
+| fork+exec+wait | 18.528 ms | 341.266 ms |
+
+Observations limited to what the numbers show: the warm AOT cache cuts
+x86-64 startup by 133.8 ms (19.4%) versus AOT off, while AArch64 startup is
+unchanged (the AOT cache belongs to the x86 engine; AArch64 has its own
+patch-list cache). AArch64 TLS access is essentially native; x86-64 pays the
+FS helper and Rosetta translation, and every x86-64 absolute value here is
+from an unoptimized build, so it must not be compared with native Intel
+numbers. Peak RSS, CPU time and the media/graphics workloads were not
+measured on this run.
+
+### eventfd over SCM_RIGHTS (P1.1)
+
+An eventfd is now an unlinked FIFO opened `O_RDWR`, not a pipe pair: the
+same descriptor is readable and writable (a token written by any holder
+wakes poll) and, unlike a kqueue fd, can be transferred over `SCM_RIGHTS`
+(Darwin rejects kqueue with `EINVAL`). The 64-bit counter lives in a
+file-backed `MAP_SHARED` registry keyed by the FIFO's `(device, inode)`;
+`recvmsg` re-identifies every received `SCM_RIGHTS` descriptor against that
+registry, so dup, fork and descriptor passing all share one Linux-style
+file description.
+
+`tests/eventfd_scm_guest.c` passes an eventfd through a socketpair, then
+checks that writes through either descriptor are read from the other, that
+the received fd is pollable, and that closing the sender leaves the
+receiver usable. It passes on AArch64 and x86-64 under Rosetta. While
+validating this, `signalfd_guest` on x86-64 exposed that
+`jit_reserve_below_sp()` still assumed the AArch64 JIT save frame; it is
+now AArch64-only (x86-64 separates nested hooks with
+`elfonmac_enter_hook_scope()`), and the full CTest suite passes on this
+host.
+
+### EPOLLEXCLUSIVE arbitration (P1.1)
+
+`EPOLLEXCLUSIVE` was accepted and ignored. It is now validated like Linux
+(ADD only; `EINVAL` with `EPOLLONESHOT` or on `EPOLL_CTL_MOD`) and
+arbitrated: the registration table stores each interest's event mask and
+user data, and only one exclusive registration per target fd owns the
+kqueue filter at a time. When the owner's event is consumed, ownership is
+released and the next `epoll_wait` claims it lazily, so two epoll sets on
+the same pipe or eventfd are woken one at a time; non-exclusive
+registrations always keep their own filter.
+
+Ownership is cross-process: a session-shared, file-backed registry keyed by
+the target fd's `(device, inode)` holds one claim token per watched object.
+A process claims the token before installing its kqueue filter and releases
+it when it serves the event or closes the registration; a process that
+becomes owner while not waiting applies the filter at its next
+`epoll_wait`. A kqueue filter cannot be installed into another process's
+kqueue, so a non-owner blocked in `epoll_wait` is not woken when ownership
+moves - it takes over on its next call. The local table is reset in a forked
+child so it never unapplies the parent's filters.
+
+`tests/epoll_exclusive_guest.c` covers the validation errors, two epoll
+sets on a pipe and on an eventfd (exactly one wake per event, draining
+between waits) and the non-exclusive control (both sets wake);
+`tests/epoll_exclusive_xproc_guest.c` covers two processes with separate
+epoll sets on one pipe, ownership moving from the parent to the child. Both
+pass on AArch64 and x86-64 under Rosetta, and the full CTest suite passes.
+
+### timerfd TFD_TIMER_CANCEL_ON_SET (P1.1)
+
+The guest realtime clock is the host clock plus a settable offset:
+`clock_settime`, `settimeofday` and `adjtimex(ADJ_SETOFFSET)` (also through
+`clock_adjtime` for realtime clocks) adjust the offset and bump a generation
+counter, and `clock_gettime`/`gettimeofday` apply it. The host clock itself
+is never changed. A timer armed with
+`TFD_TIMER_ABSTIME|TFD_TIMER_CANCEL_ON_SET` records the generation, and its
+blocking read polls in 20 ms slices: when the generation changed it disarms
+the kqueue timer and returns `ECANCELED`. Timers without the flag are
+unaffected.
+
+`tests/timerfd_cancel_guest.c` covers a blocking read canceled by
+`clock_settime` from another thread, a non-cancelable timer surviving the
+same step, and `adjtimex(ADJ_SETOFFSET)` cancellation. It passes on AArch64
+and x86-64 under Rosetta; the full CTest suite passes on this host.
+
+### Final supported-matrix regression (2026-12-22)
+
+Environment: Apple M4 Pro (12 CPUs, 24 GiB), macOS 27.3.1 (26C91), Apple
+clang 21.0.0, target `bcbc2c2` plus the uncommitted slices, arm64 Alpine
+3.25.1 and x86-64 Alpine 3.25.0 rootfs, unoptimized `build`/`build-x64`.
+
+Host suite:
+
+```
+ctest --test-dir build --output-on-failure
+100% tests passed out of 81
+1 test skipped (glx_native_regression)
+```
+
+Guest fixture sweep, run for every fixture on both targets with
+`python3 tests/guest_fixture.py --targets <arm64|x64> --fixture tests/<f>.c`:
+
+| Fixtures | arm64 | x64 (Rosetta) |
+|---|---|---|
+| sa_restart, auxv, procfs, fp_signal, events, robust_futex, pi_futex, pi_requeue, process_vm, process_vm_peer, gs_tls, signalfd, rt_signal, sigset64, rt_async, rt_sigreturn, sigframe, abstract_unix, clone3, fs_tls, shared_futex, eventfd_scm, epoll_exclusive, timerfd_cancel, peer_maps | PASS | PASS |
+| libc_stub_va, stack_relro (`ELFONMAC_LIBC_STUB=1`) | PASS | PASS |
+| aot (cache off and warm) | PASS | PASS |
+
+54/54 runs passed. `glx_native_regression` is skipped (no GLX context in
+this environment).
+
+### Remaining blockers and reproduction steps
+
+**HVF guest signal delivery.** The HVF backend runs on this host (the
+launcher is signed with `com.apple.security.hypervisor`) and now delivers
+real-time signals through a runtime-owned queue (see the HVF entry above).
+Evidence:
+
+```
+$ ./build/ElfOnMac --backend hvf ./assets/busybox.elf sh -c \
+    'trap "echo RT40" 40; kill -40 $$; echo after'
+RT40
+after
+$ zig cc -target aarch64-linux-musl -static -O1 -o /tmp/hvf_signal_guest \
+    tests/hvf_signal_guest.c
+$ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest
+PASS: 0 failure(s)
+```
+
+The fixture covers `SA_NODEFER` nesting, RT delivery with `SI_TKILL`,
+`sigqueue` sigval through `rt_sigqueueinfo`, and an alternate signal stack.
+
+HVF limits resolved on this host:
+
+- **Thread join, sequential create, fork and SA_RESTART now pass.** Two
+  fixes: the futex handler parsed x3 as a timeout for `FUTEX_WAKE` (Linux
+  ignores it; musl leaves garbage there), and `CLONE_CHILD_CLEARTID` cleared
+  and woke in two steps. The clear and the wake now happen under the futex
+  lock (`futex_clear_and_wake`). Verified:
+
+  ```
+  $ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest
+  PASS: 0 failure(s)
+  $ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest restart
+  PASS: 0 failure(s)
+  $ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest eintr    # 3/3
+  PASS: 0 failure(s)
+  $ ./build/ElfOnMac --backend hvf /tmp/seq      # three create/join pairs
+  seq ok
+  $ ./build/ElfOnMac --backend hvf /tmp/fk       # fork + wait
+  child
+  parent
+  ```
+
+  Note for fixture authors: `pthread_kill(pthread_self(), ...)` did not
+  interrupt the main thread's blocking poll under HVF; the fixture targets
+  the kernel tid with `tgkill(getpid(), gettid(), SIGALRM)` instead.
+
+Remaining HVF limits:
+- `setitimer` is not dispatched by the HVF runtime.
+- The loader rejects `--bind`, so only static guests run; `rt_sigtimedwait`
+  and sigreturn frame edits are untested.
+
+**PI futex priority - incomplete, host-blocked.** The visible PI semantics
+are emulated and tested (`pi_futex_guest`, `pi_requeue_guest`): owner word,
+handoff, deadlock detection and owner-death takeover. Real priority
+inheritance is not implemented because Darwin does not provide it: the API
+accepts `PTHREAD_PRIO_INHERIT` but does not boost the owner. Reproduce
+natively with a `PTHREAD_PRIO_INHERIT` mutex: the owner thread set to
+`QOS_CLASS_BACKGROUND` locks it, a `QOS_CLASS_USER_INTERACTIVE` waiter
+blocks on it, and `pthread_get_qos_class_np()` on the owner still reports
+BACKGROUND (9, while USER_INTERACTIVE is 33). `__ulock` has no PI operation
+either. The only correct fix needs a host primitive that actually boosts
+the owner; the guest-visible lock state is already correct.
+
 ## Remaining limitations and next steps
 
 Ordered by expected value, from the audits above:
@@ -690,26 +1050,32 @@ Ordered by expected value, from the audits above:
 2. `PT_GNU_RELRO` is applied by ElfOnMac only when the libc stub is active.
    With a guest interpreter or static glibc, ld.so/libc owns it (the loader
    must not do it earlier). ET_EXEC coverage is now the RELRO fixture.
-3. The signal frames carry FP/SIMD state and apply handler edits, and
-   guest `rt_sigreturn` works, but `SA_NODEFER` nesting and true
-   `SA_RESTART`/remaining-time semantics are still partial. HVF guests do
-   not dispatch guest signal handlers.
-4. Shared (process-shared) futexes cover the basic operations; requeue and
-   bitset variants across real processes still need coverage. PI futexes
-   have no real priority inheritance.
-5. The optional libc stub is AArch64-only for variadic calls: on x86-64
-   `eom_cur_frame()` is NULL and the `guest_va_*` decoders assume the
-   AAPCS64 va_list, so `printf`/`sscanf`-style functions misbehave when
-   `ELFONMAC_LIBC_STUB=1` is forced on an x86-64 guest. Keep it opt-in on
-   that engine; implementing the SysV x86-64 va_list and frame layout is
-   the next step.
-6. eventfd descriptors transferred with `SCM_RIGHTS` are not re-identified
-   as eventfds by the receiver. epoll accepts `EPOLLEXCLUSIVE` but ignores
-   exclusivity (spurious wakeups are Linux-legal). timerfd validates
-   `CANCEL_ON_SET` but cannot cancel on a clock step.
+3. The signal frames carry FP/SIMD state, the Linux handler mask and
+   handler edits; guest `rt_sigreturn` works, `SA_NODEFER` nests and
+   `SA_RESTART` is honored for read/recvfrom/futex. Remaining: restartable
+   syscalls beyond that set, `FUTEX_WAIT_BITSET` remaining-time accounting
+   (absolute timeout is passed through), `SA_RESETHAND` bookkeeping in the
+   bridge, and mask edits with a real interpreter on x86-64 are applied by
+   the bridge but then overridden by the kernel sigreturn. HVF delivers
+   normal and real-time signals; its remaining limits are in the blocker
+   section.
+4. Shared (process-shared) futexes are broker-backed for WAIT/WAKE,
+   bitsets, requeue and WAKE_OP, keyed by virtual address (fork-inherited
+   mappings). Still open: matching independent processes that map the same
+   file at different addresses, one global spinlock limits scalability, PI
+   futexes have no real priority inheritance, and the registry file is not
+   garbage-collected after crashes.
+5. The optional libc stub decodes the guest `va_list` on both ABIs, reads
+   the argument frame for the frame-constructed cases on both engines and
+   carries XMM0-7 for x86-64 floating varargs. Still open:
+   `eom_cur_frame()` is only valid while a hook runs. Keep the stub opt-in.
+6. `EPOLLEXCLUSIVE` ownership is shared across processes, but a non-owner
+   blocked in `epoll_wait` is not woken when ownership moves (it takes over
+   on its next call), because a kqueue filter cannot be installed into
+   another process's kqueue.
 7. `clone3` refuses `set_tid`; pid selection is unavailable. `/proc/<pid>`
-   only exposes the current process, fdinfo and task lists are still
-   missing, and peer maps are empty.
+   serves the self task list and peer maps/smaps/status/stat/statm/task,
+   per-task stat/status and fdinfo.
 8. The LDT probe is in place but integration is blocked on a native Intel
    host; `%gs` is virtualized only for the instruction forms the JIT
    recognizes.

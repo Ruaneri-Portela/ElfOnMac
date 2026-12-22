@@ -12,8 +12,8 @@ versions in sync.
 - [x] `/proc/<pid>/{cwd,root,exe,fd,cmdline,environ}` follow the guest view.
 - [x] `/dev/eom` is the launcher executable (hardlink) and can be exec'd.
 - [x] The macOS environment is not forwarded into a chroot guest.
-- [ ] Decide the nested-launch semantics of `/dev/eom`: it currently re-execs
-      the launcher without inheriting root, binds or credentials.
+- [x] Nested launch through `/dev/eom` inherits root, binds and credentials:
+      `/dev/eom /bin/sh` runs the rootfs shell, never the macOS one.
 - [ ] Re-check forwarded services with XQuartz running (`--x11`):
       `DISPLAY`, `XAUTHORITY` and `/dev/x11` entries.
 - [ ] Validate `--chroot-hard macos` and `sudo --no-root` on a real chroot

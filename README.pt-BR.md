@@ -88,10 +88,18 @@ ARM64, execute `sh scripts/alpine-browser.sh firefox` ou
 perfis temporários, renderização por software, `--net all`, isolamento reduzido
 dos navegadores e limite de uma hora. Evite sessões com dados sensíveis.
 
-Com XQuartz e `--x11 --gpu`, o mpv pode usar a ponte Vulkan experimental
-com `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. A biblioteca MoltenVK
-do host precisa ser compatível com a arquitetura do launcher, inclusive
-x86_64 sob Rosetta. Use `ELFONMAC_VULKAN_LIBRARY` para selecionar uma dylib.
+`--x11` agora prefere o `eomxserver` compartilhado quando ele está disponível
+(iniciado ou reutilizado automaticamente, e fecha sozinho quando nenhum
+processo `eom` está conectado); `--x11=xquartz` força o display do XQuartz
+indicado por `DISPLAY`. `sh scripts/eom-bundle.sh` monta `dist/eom.app` com o
+launcher `eom`, o `eomxserver`, o MoltenVK e os módulos gráficos do convidado.
+
+Com XQuartz e `--x11 --gpu`, ou Cocoa-Way e `--wayland --gpu`, o mpv pode
+usar a ponte Vulkan experimental com `--vo=gpu --gpu-api=vulkan`
+(`--gpu-context=x11vk` ou `waylandvk`). A biblioteca Vulkan do host pode ser
+MoltenVK ou KosmicKrisp (ICD); ela precisa ser compatível com a arquitetura
+do launcher, inclusive x86_64 sob Rosetta. Use `ELFONMAC_VULKAN_LIBRARY`
+para selecionar uma dylib.
 No x86_64 sob Rosetta, `--vf=format=rgb24 --gpu-dumb-mode=yes` reduz a
 quantidade de shaders que o mpv compila na inicialização. Para GLES por
 software usando o Mesa do convidado, `LP_NUM_THREADS=0 GALLIVM_PERF=nopt`
@@ -99,7 +107,8 @@ deixa o llvmpipe single-threaded e evita um deadlock intermitente das
 threads worker.
 
 O shim EGL incluído usa OpenGL desktop do macOS. Para criar um contexto
-OpenGL ES, use o Mesa llvmpipe do convidado com `--x11` e sem `--gpu`.
+OpenGL ES pelo Mesa llvmpipe do convidado, use `EOM_NO_GPU=1` com `--x11`
+(o caminho X11 ativa os shims da GPU do host por padrão).
 No arm64, carregue antes o [shim Mesa x18](docs/USAGE.pt-BR.md#alpine-arm64-glxgears-com-mesa).
 
 ## Estrutura do projeto

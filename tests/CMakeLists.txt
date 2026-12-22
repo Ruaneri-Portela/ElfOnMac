@@ -101,7 +101,8 @@ if(APPLE)
     ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
     ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
-    ${EOM_ROOT}/src/lib/fs/drm_device.c)
+    ${EOM_ROOT}/src/lib/fs/drm_device.c
+    ${EOM_ROOT}/src/lib/sys/host_compat.c)
   target_compile_definitions(vulkan_import_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
   target_link_libraries(vulkan_import_test PRIVATE
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
@@ -118,7 +119,8 @@ if(APPLE)
     ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
     ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
-    ${EOM_ROOT}/src/lib/fs/drm_device.c)
+    ${EOM_ROOT}/src/lib/fs/drm_device.c
+    ${EOM_ROOT}/src/lib/sys/host_compat.c)
   target_compile_definitions(vulkan_present_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
   target_link_libraries(vulkan_present_test PRIVATE
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
@@ -318,6 +320,21 @@ if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
     /usr/bin/python3 /mnt/eom-tests/gl_rowlen_guest.py)
   set_tests_properties(gl_rowlen_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77)
+  # EGL window-surface semantics on the default CGL backend and on the
+  # opt-in native GLX backend: surface geometry after resize, swap interval
+  # acceptance, EGL_SWAP_BEHAVIOR/EGL_BUFFER_AGE, context sharing.
+  add_test(NAME egl_window_semantics_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine"
+    --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py)
+  set_tests_properties(egl_window_semantics_regression PROPERTIES
+    TIMEOUT 60 SKIP_RETURN_CODE 77)
+  add_test(NAME egl_glx_semantics_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> --root "${PROJECT_SOURCE_DIR}/assets/eom-alpine"
+    --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py)
+  set_tests_properties(egl_glx_semantics_regression PROPERTIES
+    TIMEOUT 60 SKIP_RETURN_CODE 77 ENVIRONMENT "EOM_PRESENT=glx")
 endif()
 
 # Real guest consumer of the DRM PRIME -> Vulkan per-plane import: FFmpeg

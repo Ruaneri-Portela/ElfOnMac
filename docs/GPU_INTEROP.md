@@ -1367,6 +1367,85 @@ real `CAMetalLayer`, so the bridge ignores `pLayer` and owns the window. A
 guest app reaches it only through the shim's `vkCreateMetalSurfaceEXT`; it is
 not in the advertised instance extension list.
 
+### 8.18 EGL over the native GLX backend: renders opt-in, presentation not verifiable here
+
+The EGL window-surface path tries the native GLX backend when it is opted in
+(`EOM_PRESENT=glx` or `EOM_GLX_NATIVE=1`): `GL_OP_EGL_MAKECURRENT` calls
+`native_make_current()` and `GL_OP_EGL_SWAP` calls `eom_glx_swap()`.
+
+First measurement: swaps succeeded on a viewable overlay (823 in 6 s, 0 X
+errors), but every draw returned `GL_INVALID_OPERATION` (0x502) and the GLX
+back buffer stayed black. Two bridge caches are context-local but were reused
+across the CGL/GLX switch:
+
+- `resolve_gl_proc()` cached entry points for the process lifetime, so a name
+  resolved against OpenGL.framework stayed bound after GLX became current
+  (and the reverse);
+- the emulated VAO and index VBO were created in the CGL context and their
+  names were mapped into the GLX context.
+
+Both are per-backend now: `gl_dispatch_aliases_refresh()` clears the proc
+cache, and `gl_emu_context_sync()` drops the emulated VAO/index VBO when
+`eom_glx_is_current()` changes; the VAO behind the app's "bind 0" is created
+lazily in the current context (the abandoned names leak once per switch,
+because the old context is no longer current to delete them).
+
+After the fix, `es2gears_x11` on the GLX backend reads back animated frames
+from the GLX back buffer (`EOM_PRESENT_VERIFY=1`, every 60 frames):
+
+```text
+verify frame=60  vp=300x300 nonblack=1340 colored=759 checksum=0x66abae762d7c42ef
+verify frame=120 vp=300x300 nonblack=1340 colored=758 checksum=0xaebce8379f89efc0
+verify frame=180 vp=300x300 nonblack=1340 colored=763 checksum=0xbcf5d3dcb0df3a45
+```
+
+Visible presentation could not be asserted in this session: the WindowServer
+capture of GLX content is blank here - the same environment limitation that
+makes `glx_native_regression` skip (8.13) - for the EGL overlay as well as for
+the plain GLX test. The back-buffer readback is not a presentation proof.
+
+The CGL FBO path remains the default and the one with captured-pixel
+evidence. EGL-over-GLX is opt-in, now renders, and is not advertised as
+visually verified until a capture on the main display is available.
+
+#### EGL semantics on the GLX path (measured)
+
+`egl_glx_semantics_guest.py` (CTest `egl_window_semantics_regression`, and
+`egl_glx_semantics_regression` with `EOM_PRESENT=glx`) creates an X11 window,
+an EGL window surface and an ES2 context, and measures the same items on both
+backends:
+
+| Item | CGL default | GLX opt-in |
+|---|---|---|
+| `EGL_WIDTH`/`EGL_HEIGHT` after `XResizeWindow` 200x150 -> 260x190 | 260x190 (follows) | 260x190 (follows) |
+| `eglSwapInterval(1)` / `(0)` | accepted; median swap 0.55 / 0.54 ms - the pixel present never waits for vsync | forwarded to `glXSwapIntervalEXT`: median swap 5.9 ms (0) vs 8.3 ms (1) |
+| `EGL_SWAP_BEHAVIOR` query | `EGL_BUFFER_DESTROYED` (0x3095) | same |
+| set `EGL_SWAP_BEHAVIOR=PRESERVED` | refused (0) | refused (0) |
+| `EGL_KHR_buffer_age` after a swap | advertised; age 1 (0 after a resize, 1 again after the next swap) | advertised; age 0 (window back buffer undefined) |
+| `eglCreateContext` handles | 0x1, 0x2 (share=0x1), 0x3 (share=None) | same |
+| object visibility | ctx2 sees ctx1's shader, ctx3 does not, ctx1 keeps it | same |
+
+Three shim defects were found and fixed while measuring:
+
+- `eglQuerySurface(EGL_WIDTH/HEIGHT)` returned a fixed 320x240 for window
+  surfaces; it now follows the live X11 geometry (`XGetGeometry`).
+- `EGL_SWAP_BEHAVIOR` returned an invalid 0 while `PRESERVED` was silently
+  accepted; `DESTROYED` is now reported and `PRESERVED` is refused.
+- `EGLNativeDisplayType` was `int`, truncating the `Display *` to 32 bits and
+  breaking any X11 query made from EGL; it is `void *` now.
+
+Each EGL context now owns a CGL context (`CGLCreateContext` with the parent
+as the share context when a share handle is given) plus its FBO/VAO/buffer-age
+state, swapped into the bridge globals on make-current; `gles3_probe` now asks
+for the real share group instead of relying on the old single context.
+
+Remaining limitations: `eglSwapInterval` is applied (GLX swap control on the
+overlay drawable, `kCGLCPSwapInterval` on the CGL context), but the CGL
+present path is an X11 pixel put and never waits for vsync, so the interval
+has no observable pacing effect there; buffer age is meaningful only on the
+CGL path (the GLX window back buffer is undefined after a swap and XQuartz
+has no GLX buffer-age extension).
+
 ## 9. Capability manifest by API
 
 Measured in this tree on the machine of section 1. "Supported" means a
@@ -1407,10 +1486,10 @@ implementation. Regression names are CTest entries.
   attachment, drawable resize tracking, multisampled FBO resolve on present.
 - Partial: ES 3.0 only (a 3.1 request is clamped and no compute/SSBO/image
   load-store entry points are exported); `eglCreatePixmapSurface` returns
-  `EGL_NO_SURFACE`. EGL deliberately stays on the CGL FBO bridge instead of
-  the native GLX backend: native GLX cannot reliably present into
-  guest-created windows (5.1, 8.3), so routing EGL through it would trade a
-  working path for an intermittent one.
+  `EGL_NO_SURFACE`. The opt-in native GLX branch (`EOM_PRESENT=glx`) renders
+  into the GLX back buffer after the per-context object fix, but visible
+  presentation could not be verified in this environment (8.18); the CGL FBO
+  bridge remains the default.
 - Unsupported: ES 3.1 and later.
 - Regressions: `gles_depth_regression`, `gles_resize_regression`,
   `gles3_regression`, `gles_msaa_present_regression`,

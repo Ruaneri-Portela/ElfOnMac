@@ -303,9 +303,10 @@ void arch_set_load_info(uint64_t vmin, uint64_t vmax, int64_t bias, int is_dyn) 
 /* Endereco vindo do convidado pode ser virtual do ELF (imediato ainda nao
  * convertido) ou ja um ponteiro do host (derivado de rsp/TLS). */
 int64_t guest_bias(void) { return img_bias; }
-/* x86-64 uses its own register frame (amd64_regs_t) passed to the hooks;
- * the arm64 JIT-slice cursor has no equivalent here. */
-void *eom_cur_frame(void) { return NULL; }
+/* The libc stub needs the guest's argument registers; dispatch_frame()
+ * publishes the current SysV frame for the duration of the hook. */
+static __thread eom_amd64_arg_frame_t *tls_arg_frame;
+void *eom_cur_frame(void) { return tls_arg_frame; }
 /* Debug helper used by hook_futex diagnostics. */
 uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {
   if (last_msr_lr) *last_msr_lr = 0;
@@ -1080,9 +1081,9 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 154: /* modify_ldt */ return hook_syscall_enosys();
   case 155: /* pivot_root */ return hook_syscall_enosys();
   case 156: /* _sysctl */ return hook_syscall_enosys();
-  case 159: /* adjtimex */ return hook_syscall_enosys();
+  case 159: return hook_adjtimex((void *)(uintptr_t)a0); /* adjtimex */
   case 163: return hook_eperm();
-  case 164: return hook_eperm();
+  case 164: return hook_settimeofday((const struct timeval *)(uintptr_t)a0, (void *)(uintptr_t)a1); /* settimeofday */
   case 165: return hook_eperm();
   case 166: return hook_eperm();
   case 167: return hook_eperm();
@@ -1143,7 +1144,7 @@ case 207: return hook_io_destroy((unsigned long)a0); /* io_destroy */
   case 224: /* timer_gettime */ return hook_syscall_enosys();
   case 225: /* timer_getoverrun */ return hook_syscall_enosys();
   case 226: /* timer_delete */ return hook_syscall_enosys();
-  case 227: return hook_eperm();
+  case 227: return hook_clock_settime((int)a0, (const struct timespec *)(uintptr_t)a1); /* clock_settime */
 case 229: return hook_clock_getres((int)a0, (struct timespec *)(uintptr_t)a1); /* clock_getres */
 case 230: return hook_clock_nanosleep((int)a0, (int)a1, (const struct timespec *)(uintptr_t)a2, (struct timespec *)(uintptr_t)a3); /* clock_nanosleep */
   case 232: /* epoll_wait */
@@ -1216,7 +1217,7 @@ case 293: return hook_pipe2((int *)(uintptr_t)a0, (int)a1); /* pipe2 */
 case 302: return hook_prlimit64((int)a0, (int)a1, (const struct linux_rlimit *)(uintptr_t)a2, (struct linux_rlimit *)(uintptr_t)a3); /* prlimit64 */
   case 303: return hook_name_to_handle_at((int)a0, (const char *)a1, (void *)a2, (int *)a3, (int)a4);
   case 304: return hook_open_by_handle_at((int)a0, (void *)a1, (int)a2);
-  case 305: /* clock_adjtime */ return hook_syscall_enosys();
+  case 305: return hook_clock_adjtime((int)a0, (void *)(uintptr_t)a1); /* clock_adjtime */
   case 306: return hook_syncfs((int)a0);
 case 307: return hook_sendmmsg((int)a0, (void *)(uintptr_t)a1, (unsigned)a2, (int)a3); /* sendmmsg */
   case 308: /* setns */ return hook_syscall_enosys();
@@ -1308,7 +1309,26 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
 /*  Geracao do trampoline                                              */
 /* ------------------------------------------------------------------ */
 static long dispatch_frame(amd64_regs_t *r,uint64_t unused){
-  (void)unused;return hook_syscall_dispatch(r);
+  eom_amd64_arg_frame_t f;
+  f.gp[0] = r->rdi; f.gp[1] = r->rsi; f.gp[2] = r->rdx;
+  f.gp[3] = r->rcx; f.gp[4] = r->r8;  f.gp[5] = r->r9;
+  f.sp = r->rsp;
+  /* The trampoline only saves GP registers and does not touch XMM, and this
+   * is the first C code it calls, so the guest's xmm0-7 (variadic floating
+   * arguments) are still live here. */
+  __asm__ volatile("movdqu %%xmm0, %0\n\tmovdqu %%xmm1, %1\n\t"
+                   "movdqu %%xmm2, %2\n\tmovdqu %%xmm3, %3\n\t"
+                   "movdqu %%xmm4, %4\n\tmovdqu %%xmm5, %5\n\t"
+                   "movdqu %%xmm6, %6\n\tmovdqu %%xmm7, %7"
+                   : "=m"(f.xmm[0]), "=m"(f.xmm[1]), "=m"(f.xmm[2]),
+                     "=m"(f.xmm[3]), "=m"(f.xmm[4]), "=m"(f.xmm[5]),
+                     "=m"(f.xmm[6]), "=m"(f.xmm[7]));
+  eom_amd64_arg_frame_t *saved = tls_arg_frame;
+  tls_arg_frame = &f;
+  (void)unused;
+  long rc = hook_syscall_dispatch(r);
+  tls_arg_frame = saved;
+  return rc;
 }
 static uint8_t *build_trampoline(uint64_t hook_stack,uint64_t ret,
                                  const uint8_t *tail,size_t tail_len){

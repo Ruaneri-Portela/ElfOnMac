@@ -3804,13 +3804,15 @@ static int guest_posix_spawnp(int *pid,const char *file,const void *actions,
   *pid = child;
   return 0;
 }
-/* AArch64 SysV/Linux va_list is the five-field AAPCS64 cursor. Decode it
- * ourselves; Darwin's va_list representation is deliberately not involved. */
+/* Guest va_list cursor, decoded in the guest's own ABI layout: AAPCS64 on
+ * AArch64 (five fields) and System V on x86-64 (four fields). Darwin's
+ * va_list representation is deliberately not involved. */
+#if defined(__aarch64__) || defined(__arm64__)
 typedef struct {
   uint8_t *stack, *gr_top, *vr_top;
   int32_t gr_offs, vr_offs;
-} guest_aarch64_va_list;
-static uint64_t guest_va_gp(guest_aarch64_va_list *ap) {
+} guest_va_list;
+static uint64_t guest_va_gp(guest_va_list *ap) {
   uint64_t value=0;
   if(ap->gr_offs<0){
     memcpy(&value,ap->gr_top+ap->gr_offs,sizeof(value));
@@ -3821,7 +3823,7 @@ static uint64_t guest_va_gp(guest_aarch64_va_list *ap) {
   }
   return value;
 }
-static double guest_va_fp(guest_aarch64_va_list *ap) {
+static double guest_va_fp(guest_va_list *ap) {
   double value=0;
   if(ap->vr_offs<0){
     memcpy(&value,ap->vr_top+ap->vr_offs,sizeof(value));
@@ -3833,8 +3835,91 @@ static double guest_va_fp(guest_aarch64_va_list *ap) {
   }
   return value;
 }
+#else
+/* x86-64 System V: { gp_offset, fp_offset, overflow_arg_area,
+ * reg_save_area }. Six GP and eight SSE registers live in the save area. */
+typedef struct {
+  uint32_t gp_offset, fp_offset;
+  void *overflow_arg_area, *reg_save_area;
+} guest_va_list;
+static uint64_t guest_va_gp(guest_va_list *ap) {
+  uint64_t value = 0;
+  if (ap->gp_offset <= 40) {
+    memcpy(&value, (uint8_t *)ap->reg_save_area + ap->gp_offset, sizeof(value));
+    ap->gp_offset += 8;
+  } else {
+    memcpy(&value, ap->overflow_arg_area, sizeof(value));
+    ap->overflow_arg_area = (uint8_t *)ap->overflow_arg_area + 8;
+  }
+  return value;
+}
+static double guest_va_fp(guest_va_list *ap) {
+  double value = 0;
+  if (ap->fp_offset <= 160) {
+    memcpy(&value, (uint8_t *)ap->reg_save_area + ap->fp_offset, sizeof(value));
+    ap->fp_offset += 16;
+  } else {
+    memcpy(&value, ap->overflow_arg_area, sizeof(value));
+    ap->overflow_arg_area = (uint8_t *)ap->overflow_arg_area + 8;
+  }
+  return value;
+}
+#endif
+/* Register save area handed to guest_va_gp()/guest_va_fp(). On x86-64 the
+ * System V cursor expects GP registers at offsets 0..47 and SSE registers at
+ * 48..175, so gp[6] is followed directly by the eight XMM slots. */
+typedef struct {
+#if defined(__aarch64__) || defined(__arm64__)
+  uint64_t gp[8];
+#else
+  uint64_t gp[6];
+#endif
+  uint64_t fp[8][2];
+} guest_variadic_regs;
+
+static int guest_variadic_ap(int fixed_gp, guest_va_list *ap,
+                             guest_variadic_regs *regs) {
+#if defined(__aarch64__) || defined(__arm64__)
+  extern void *eom_cur_frame(void);
+  uint8_t *frame = eom_cur_frame();
+  if (!frame || fixed_gp < 0 || fixed_gp > 7)
+    return -1;
+  static const int offset[8] = {520, 256, 272, 280, 288, 296, 304, 312};
+  int n = 8 - fixed_gp;
+  for (int i = 0; i < n; i++)
+    memcpy(&regs->gp[i], frame + offset[fixed_gp + i], 8);
+  for (int i = 0; i < 8; i++)
+    memcpy(regs->fp[i], frame + i * 16, 16);
+  uint64_t saved_sp = 0;
+  memcpy(&saved_sp, frame + 480, 8);
+  ap->stack = (uint8_t *)(uintptr_t)(saved_sp + 16);
+  ap->gr_top = (uint8_t *)(regs->gp + n);
+  ap->vr_top = (uint8_t *)(regs->fp + 8);
+  ap->gr_offs = -8 * n;
+  ap->vr_offs = -128;
+  return 0;
+#else
+  /* x86-64: eom_cur_frame() publishes the six SysV GP argument registers,
+   * the guest SP and xmm0-7. The register save area is laid out exactly as
+   * the System V va_list expects. */
+  extern void *eom_cur_frame(void);
+  const eom_amd64_arg_frame_t *f = eom_cur_frame();
+  if (!f || fixed_gp < 0 || fixed_gp > 6)
+    return -1;
+  for (int i = 0; i < 6; i++)
+    regs->gp[i] = f->gp[i];
+  for (int i = 0; i < 8; i++)
+    memcpy(regs->fp[i], f->xmm[i], 16);
+  ap->gp_offset = (uint32_t)(fixed_gp * 8);
+  ap->fp_offset = 48;
+  ap->reg_save_area = regs;
+  ap->overflow_arg_area = (void *)(uintptr_t)(f->sp + 8);
+  return 0;
+#endif
+}
+
 static int guest_vsscanf(const char *input,const char *format,
-                         guest_aarch64_va_list *ap) {
+                         guest_va_list *ap) {
   if(!input||!format||!ap){guest_errno=22;return -1;}
   const char *src=input,*fmt=format;
   int assigned=0,conversions=0;
@@ -4049,30 +4134,9 @@ static void *guest_lsearch(const void *key, void *base, size_t *nelp,
   return slot;
 }
 
-static int guest_variadic_ap(int fixed_gp, guest_aarch64_va_list *ap,
-                             uint64_t *gp, uint64_t fp[8][2]) {
-  extern void *eom_cur_frame(void);
-  uint8_t *frame = eom_cur_frame();
-  if (!frame || fixed_gp < 0 || fixed_gp > 7)
-    return -1;
-  static const int offset[8] = {520, 256, 272, 280, 288, 296, 304, 312};
-  int n = 8 - fixed_gp;
-  for (int i = 0; i < n; i++)
-    memcpy(&gp[i], frame + offset[fixed_gp + i], 8);
-  for (int i = 0; i < 8; i++)
-    memcpy(fp[i], frame + i * 16, 16);
-  uint64_t saved_sp = 0;
-  memcpy(&saved_sp, frame + 480, 8);
-  ap->stack = (uint8_t *)(uintptr_t)(saved_sp + 16);
-  ap->gr_top = (uint8_t *)(gp + n);
-  ap->vr_top = (uint8_t *)(fp + 8);
-  ap->gr_offs = -8 * n;
-  ap->vr_offs = -128;
-  return 0;
-}
 static int guest_vsnprintf_chk(char *dst,size_t capacity,int flag,
                                size_t object_size,const char *format,
-                               guest_aarch64_va_list *ap) {
+                               guest_va_list *ap) {
   LIBC_HOST_TLS_GUARD;
   if(!format||(!dst&&capacity)){guest_errno=22;return -1;}
   if(flag&&capacity>object_size){guest_errno=75;return -1;}
@@ -4166,11 +4230,11 @@ static int guest_vsnprintf_chk(char *dst,size_t capacity,int flag,
   return (int)total;
 }
 static int guest_vfprintf_chk(void *stream,int flag,const char *format,
-                              const guest_aarch64_va_list *guest_ap) {
+                              const guest_va_list *guest_ap) {
   LIBC_HOST_TLS_GUARD;
   guest_FILE *file=guest_file_get(stream);
   if(!file||!format||!guest_ap){guest_errno=22;return -1;}
-  guest_aarch64_va_list ap;
+  guest_va_list ap;
   memcpy(&ap,guest_ap,sizeof(ap));
   int required=guest_vsnprintf_chk(NULL,0,flag,SIZE_MAX,format,&ap);
   if(required<0)return -1;
@@ -4212,7 +4276,7 @@ static long output(const char *s, size_t n) {
 }
 static int guest_vsnprintf_chk(char *dst,size_t capacity,int flag,
                                size_t object_size,const char *format,
-                               guest_aarch64_va_list *ap);
+                               guest_va_list *ap);
 /* Limited integer/string printf; no host variadic ABI is exposed to guests.
  * The conversion spec is rebuilt and each field is formatted by the host
  * snprintf, so flags, '*', width and precision behave like glibc's. */
@@ -4291,29 +4355,6 @@ static long format(const char *fmt, const long *args, unsigned count) {
   }
   if (total > INT_MAX) { guest_errno = 75; return -1; }
   return total;
-}
-static int guest_snprintf(char *dst,size_t capacity,const char *format,...) {
-  /* Variadic arguments follow AAPCS64; read them from the JIT save frame
-   * rather than exposing a host va_list to the guest. */
-#if defined(__aarch64__) || defined(__arm64__)
-  extern void *eom_cur_frame(void);
-  uint8_t *frame=eom_cur_frame();
-  if(!frame){guest_errno=38;return -1;}
-  uint64_t gp[5],fp[8][2];
-  for(unsigned i=0;i<5;i++)
-    memcpy(&gp[i],frame+280+i*8,sizeof(gp[i])); /* x3..x7 */
-  for(unsigned i=0;i<8;i++)memcpy(fp[i],frame+i*16,sizeof(fp[i]));
-  uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
-  guest_aarch64_va_list ap={
-    .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
-    .gr_top=(uint8_t *)(gp+5),.vr_top=(uint8_t *)(fp+8),
-    .gr_offs=-40,.vr_offs=-128
-  };
-  return guest_vsnprintf_chk(dst,capacity,0,SIZE_MAX,format,&ap);
-#else
-  (void)dst;(void)capacity;(void)format;
-  guest_errno=38;return -1;
-#endif
 }
 
 static uint64_t guest_rand_seed;
@@ -4432,15 +4473,15 @@ static _Thread_local int g_math_float;
 static void guest_error(int status,int errnum,const char *format,...) {
   LIBC_HOST_TLS_GUARD;
   char buffer[1024];
-  uint64_t gp[8], fp[8][2];
-  guest_aarch64_va_list ap;
+  guest_variadic_regs regs;
+  guest_va_list ap;
   buffer[0]=0;
-  int ar=guest_variadic_ap(3,&ap,gp,fp);
+  int ar=guest_variadic_ap(3, &ap, &regs);
   if(!ar)
     guest_vsnprintf_chk(buffer,sizeof(buffer),0,SIZE_MAX,format?format:"",&ap);
   if(getenv("GLPROCDBG"))
     fprintf(stderr,"[ERR] pid=%d status=%d errnum=%d ap=%d gp0=%#llx fmt='%s' buf='%s'\n",
-            getpid(),status,errnum,ar,(unsigned long long)gp[0],
+            getpid(),status,errnum,ar,(unsigned long long)regs.gp[0],
             format?format:"(null)",buffer);
   if(errnum)
     fprintf(stderr,"%s: %s: %s\n",
@@ -5086,10 +5127,10 @@ static size_t guest_wcsnrtombs(char *dst, const wchar_t **src, size_t nwc,
 }
 
 static long guest__obstack_printf_chk(eom_obstack *o, int flag, const char *fmt) {
-  uint64_t gp[8], fp[8][2];
-  guest_aarch64_va_list ap;
+  guest_variadic_regs regs;
+  guest_va_list ap;
   if (!o || !fmt) return -1;
-  if (guest_variadic_ap(3, &ap, gp, fp)) return -1;
+  if (guest_variadic_ap(3, &ap, &regs)) return -1;
   char msg[2048];
   int n = guest_vsnprintf_chk(msg, sizeof(msg), flag, SIZE_MAX, fmt, &ap);
   if (n < 0) return -1;
@@ -5099,7 +5140,7 @@ static long guest__obstack_printf_chk(eom_obstack *o, int flag, const char *fmt)
 }
 
 static long guest_obstack_vprintf(eom_obstack *o, const char *fmt,
-                                  guest_aarch64_va_list *ap) {
+                                  guest_va_list *ap) {
   if (!o || !fmt || !ap) return -1;
   char msg[2048];
   int n = guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX, fmt, ap);
@@ -5854,46 +5895,22 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC___isoc99_sscanf: {
-#if defined(__aarch64__) || defined(__arm64__)
-    extern void *eom_cur_frame(void);
-    uint64_t *frame=eom_cur_frame();
-    if(!frame){guest_errno=38;return -1;}
-    /* The ARM64 syscall trampoline stores guest x2-x7 at frame offsets
-     * 272..312; x28 records the pushed guest SP (original SP is x28+8).
-     * Build the Linux AAPCS64 va_list cursor here instead of forwarding
-     * Darwin's variadic ABI. */
-    uint64_t gp[6];
-    for(unsigned i=0;i<6;i++)memcpy(&gp[i],(uint8_t *)frame+272+i*8,8);
-    uint64_t saved_sp=0;
-    memcpy(&saved_sp,(uint8_t *)frame+480,8);
-    guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
-      .gr_top=(uint8_t *)(gp+6),.vr_top=NULL,
-      .gr_offs=-48,.vr_offs=0
-    };
-    return guest_vsscanf((const char *)a,(const char *)b,&ap);
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(2, &ap, &regs)) { guest_errno = 38; return -1; }
+    return guest_vsscanf((const char *)a, (const char *)b, &ap);
 #else
     guest_errno=38;return -1;
 #endif
   }
   case EOM_LC___fprintf_chk: {
-#if defined(__aarch64__) || defined(__arm64__)
-    extern void *eom_cur_frame(void);
-    uint8_t *frame=eom_cur_frame();
-    if(!frame){guest_errno=38;return -1;}
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
     guest_FILE *stream=guest_file_get((void *)(uintptr_t)a);
     if(!stream)return -1;
-    uint64_t gp[5],fp[8][2];
-    for(unsigned i=0;i<5;i++)
-      memcpy(&gp[i],frame+280+i*8,sizeof(gp[i])); /* x3..x7 */
-    for(unsigned i=0;i<8;i++)
-      memcpy(fp[i],frame+i*16,sizeof(fp[i])); /* v0..v7 */
-    uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
-    guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
-      .gr_top=(uint8_t *)(gp+5),.vr_top=(uint8_t *)(fp+8),
-      .gr_offs=-40,.vr_offs=-128
-    };
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(3, &ap, &regs)) { guest_errno = 38; return -1; }
     size_t capacity=65536;
     char *buffer=eom_stub_malloc(capacity);
     if(!buffer){guest_errno=12;return -1;}
@@ -5913,13 +5930,13 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC___vasprintf_chk: {
-#if defined(__aarch64__) || defined(__arm64__)
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
     char **output_ptr=(char **)(uintptr_t)a;
-    const guest_aarch64_va_list *guest_ap=
-        (const guest_aarch64_va_list *)(uintptr_t)d;
+    const guest_va_list *guest_ap=
+        (const guest_va_list *)(uintptr_t)d;
     if(!output_ptr||!guest_ap){guest_errno=22;return -1;}
     *output_ptr=NULL;
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     memcpy(&ap,guest_ap,sizeof(ap));
     int required=guest_vsnprintf_chk(NULL,0,(int)b,SIZE_MAX,
                                      (const char *)c,&ap);
@@ -5938,20 +5955,11 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC___sprintf_chk: {
-#if defined(__aarch64__) || defined(__arm64__)
-    extern void *eom_cur_frame(void);
-    uint8_t *frame=eom_cur_frame();
-    if(!frame||!a){guest_errno=22;return -1;}
-    uint64_t gp[4],fp[8][2];
-    for(unsigned i=0;i<4;i++)
-      memcpy(&gp[i],frame+288+i*8,sizeof(gp[i])); /* x4..x7 */
-    for(unsigned i=0;i<8;i++)memcpy(fp[i],frame+i*16,sizeof(fp[i]));
-    uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
-    guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
-      .gr_top=(uint8_t *)(gp+4),.vr_top=(uint8_t *)(fp+8),
-      .gr_offs=-32,.vr_offs=-128
-    };
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+    if(!a){guest_errno=22;return -1;}
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(4, &ap, &regs)) { guest_errno = 38; return -1; }
     size_t bound=(size_t)c;
     size_t capacity=bound==SIZE_MAX?SIZE_MAX:bound;
     int length=guest_vsnprintf_chk((char *)(uintptr_t)a,capacity,(int)b,
@@ -5964,20 +5972,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC___snprintf_chk: {
-#if defined(__aarch64__) || defined(__arm64__)
-    extern void *eom_cur_frame(void);
-    uint8_t *frame=eom_cur_frame();
-    if(!frame){guest_errno=38;return -1;}
-    uint64_t gp[3],fp[8][2];
-    for(unsigned i=0;i<3;i++)
-      memcpy(&gp[i],frame+296+i*8,sizeof(gp[i])); /* x5..x7 */
-    for(unsigned i=0;i<8;i++)memcpy(fp[i],frame+i*16,sizeof(fp[i]));
-    uint64_t saved_sp=0;memcpy(&saved_sp,frame+480,sizeof(saved_sp));
-    guest_aarch64_va_list ap={
-      .stack=(uint8_t *)(uintptr_t)(saved_sp+16),
-      .gr_top=(uint8_t *)(gp+3),.vr_top=(uint8_t *)(fp+8),
-      .gr_offs=-24,.vr_offs=-128
-    };
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(5, &ap, &regs)) { guest_errno = 38; return -1; }
     return guest_vsnprintf_chk((char *)(uintptr_t)a,(size_t)b,(int)c,
                                (size_t)d,(const char *)e,&ap);
 #else
@@ -5985,9 +5983,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC_vsprintf: {
-#if defined(__aarch64__) || defined(__arm64__)
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
     if (!c) { guest_errno = 22; return -1; }
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     memcpy(&ap, (void *)(uintptr_t)c, sizeof(ap));
     return guest_vsnprintf_chk((char *)(uintptr_t)a, SIZE_MAX, 0, SIZE_MAX,
                                (const char *)(uintptr_t)b, &ap);
@@ -5997,9 +5995,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC_vsnprintf: {
-#if defined(__aarch64__) || defined(__arm64__)
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
     if (!d) { guest_errno = 22; return -1; }
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     memcpy(&ap, (void *)(uintptr_t)d, sizeof(ap));
     return guest_vsnprintf_chk((char *)(uintptr_t)a, (size_t)b, 0, SIZE_MAX,
                                (const char *)(uintptr_t)c, &ap);
@@ -6008,9 +6006,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC_vfprintf: {
-#if defined(__aarch64__) || defined(__arm64__)
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
     if (!c) { guest_errno = 22; return -1; }
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     memcpy(&ap, (void *)(uintptr_t)c, sizeof(ap));
     return guest_vfprintf_chk((void *)(uintptr_t)a, 0,
                               (const char *)(uintptr_t)b, &ap);
@@ -6024,11 +6022,22 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return dispatch(EOM_LC___vasprintf_chk, a, 0, b, c, 0, 0);
   case EOM_LC_sscanf:
     return dispatch(EOM_LC___isoc99_sscanf, a, b, c, d, e, f);
+  case EOM_LC_snprintf: {
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(3, &ap, &regs)) { guest_errno = 38; return -1; }
+    return guest_vsnprintf_chk((char *)(uintptr_t)a, (size_t)b, 0, SIZE_MAX,
+                               (const char *)(uintptr_t)c, &ap);
+#else
+    guest_errno = 38; return -1;
+#endif
+  }
   case EOM_LC_sprintf: {
-#if defined(__aarch64__) || defined(__arm64__)
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(2, &ap, gp, fp)) { guest_errno = 38; return -1; }
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(2, &ap, &regs)) { guest_errno = 38; return -1; }
     return guest_vsnprintf_chk((char *)(uintptr_t)a, SIZE_MAX, 0, SIZE_MAX,
                                (const char *)(uintptr_t)b, &ap);
 #else
@@ -6036,10 +6045,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC_fprintf: {
-#if defined(__aarch64__) || defined(__arm64__)
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(2, &ap, gp, fp)) { guest_errno = 38; return -1; }
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(2, &ap, &regs)) { guest_errno = 38; return -1; }
     return guest_vfprintf_chk((void *)(uintptr_t)a, 0,
                               (const char *)(uintptr_t)b, &ap);
 #else
@@ -6047,17 +6056,17 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
 #endif
   }
   case EOM_LC_dprintf: {
-#if defined(__aarch64__) || defined(__arm64__)
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(2, &ap, gp, fp)) { guest_errno = 38; return -1; }
+#if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(2, &ap, &regs)) { guest_errno = 38; return -1; }
     const char *format = (const char *)(uintptr_t)b;
     int required = guest_vsnprintf_chk(NULL, 0, 0, SIZE_MAX, format, &ap);
     if (required < 0) return -1;
     if ((size_t)required == SIZE_MAX) { guest_errno = 75; return -1; }
     char *buffer = eom_stub_malloc((size_t)required + 1);
     if (!buffer) { guest_errno = 12; return -1; }
-    if (guest_variadic_ap(2, &ap, gp, fp)) { eom_stub_free(buffer); return -1; }
+    if (guest_variadic_ap(2, &ap, &regs)) { eom_stub_free(buffer); return -1; }
     int produced = guest_vsnprintf_chk(buffer, (size_t)required + 1, 0,
                                       (size_t)required + 1, format, &ap);
     if (produced < 0) { eom_stub_free(buffer); return -1; }
@@ -6369,11 +6378,11 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return guest__obstack_printf_chk((eom_obstack *)a, (int)b, (const char *)c);
   case EOM_LC_obstack_vprintf:
     return guest_obstack_vprintf((eom_obstack *)a, (const char *)b,
-                                 (guest_aarch64_va_list *)(uintptr_t)c);
+                                 (guest_va_list *)(uintptr_t)c);
   case EOM_LC_obstack_printf: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(2, &ap, gp, fp)) return -1;
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(2, &ap, &regs)) return -1;
     return guest_obstack_vprintf((eom_obstack *)a, (const char *)b, &ap);
   }
   case EOM_LC_hcreate_r: return guest_hcreate_r((size_t)a, (void *)b);
@@ -6543,7 +6552,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
                         (const char *)(uintptr_t)a,
-                        (guest_aarch64_va_list *)(uintptr_t)b);
+                        (guest_va_list *)(uintptr_t)b);
     fprintf(stderr, "%s: %s\n",
             program_invocation_short_name ? program_invocation_short_name : "?", msg);
     return 0;
@@ -6790,9 +6799,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return lseek(f->fd, (off_t)*(long long *)b, SEEK_SET) < 0 ? -1 : 0;
   }
   case EOM_LC_error_at_line: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(5, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(5, &ap, &regs)) { guest_errno = 38; return -1; }
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX, (const char *)(uintptr_t)e, &ap);
     if (c)
@@ -6820,7 +6829,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC___vsprintf_chk: {
 #if defined(__aarch64__) || defined(__arm64__)
     if (!e) { guest_errno = 22; return -1; }
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     memcpy(&ap, (void *)(uintptr_t)e, sizeof(ap));
     return guest_vsnprintf_chk((char *)(uintptr_t)a, SIZE_MAX, (int)b, SIZE_MAX,
                                (const char *)(uintptr_t)d, &ap);
@@ -6850,9 +6859,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_setnetent: case EOM_LC_endnetent: return 0;
   case EOM_LC_pututxline: return a; /* no persistent utmp on this host */
   case EOM_LC___dprintf_chk: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(3, &ap, gp, fp)) return -1;
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(3, &ap, &regs)) return -1;
     char msg[2048];
     int n = guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX, (const char *)(uintptr_t)c, &ap);
     if (n < 0) return -1;
@@ -6863,14 +6872,14 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     char msg[2048];
     int n = guest_vsnprintf_chk(msg, sizeof(msg), (int)b, (size_t)c,
                                 (const char *)(uintptr_t)d,
-                                (guest_aarch64_va_list *)(uintptr_t)e);
+                                (guest_va_list *)(uintptr_t)e);
     if (n < 0) return -1;
     if (n > (int)sizeof(msg) - 1) n = (int)sizeof(msg) - 1;
     return result(hook_write_g((int)a, msg, (size_t)n));
   }
   case EOM_LC___vsyslog_chk: {
     if (!d) return -1;
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     memcpy(&ap, (void *)(uintptr_t)d, sizeof(ap));
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX, (const char *)(uintptr_t)c, &ap);
@@ -6883,9 +6892,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_msgrcv:
     return result(hook_msgrcv((int)a, (void *)b, (size_t)c, (long)d, (int)e));
   case EOM_LC___syslog_chk: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(3, &ap, gp, fp)) return -1;
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(3, &ap, &regs)) return -1;
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX, (const char *)(uintptr_t)c, &ap);
     syslog((int)a, "%s", msg);
@@ -7392,7 +7401,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return guest_fread((void *)a, (size_t)c, (size_t)d, (void *)e);
   case EOM_LC___vprintf_chk:
     return guest_vfprintf_chk(guest_stdout, (int)a, (const char *)(uintptr_t)b,
-                              (guest_aarch64_va_list *)(uintptr_t)c);
+                              (guest_va_list *)(uintptr_t)c);
   case EOM_LC___libc_scratch_buffer_grow:
     return guest_scratch_buffer_grow((void *)(uintptr_t)a);
   case EOM_LC_fwrite_unlocked: return guest_fwrite((const void *)a,(size_t)b,(size_t)c,(void *)d);
@@ -7437,7 +7446,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
                         (const char *)(uintptr_t)b,
-                        (guest_aarch64_va_list *)(uintptr_t)c);
+                        (guest_va_list *)(uintptr_t)c);
     fprintf(stderr, "%s: %s\n",
             program_invocation_short_name ? program_invocation_short_name : "?", msg);
     exit((int)a);
@@ -7446,7 +7455,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
                         (const char *)(uintptr_t)a,
-                        (guest_aarch64_va_list *)(uintptr_t)b);
+                        (guest_va_list *)(uintptr_t)b);
     fprintf(stderr, "%s: %s: %s\n",
             program_invocation_short_name ? program_invocation_short_name : "?",
             msg, strerror(guest_errno));
@@ -7456,7 +7465,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX,
                         (const char *)(uintptr_t)b,
-                        (guest_aarch64_va_list *)(uintptr_t)c);
+                        (guest_va_list *)(uintptr_t)c);
     fprintf(stderr, "%s: %s: %s\n",
             program_invocation_short_name ? program_invocation_short_name : "?",
             msg, strerror(guest_errno));
@@ -7740,9 +7749,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_shmctl: return result(hook_shmctl((int)a, (int)b, (void *)(uintptr_t)c));
   case EOM_LC_openlog: openlog((const char *)(uintptr_t)a, (int)b, (int)c); return 0;
   case EOM_LC_syslog: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(2, &ap, gp, fp)) return -1;
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(2, &ap, &regs)) return -1;
     char buf[1024];
     guest_vsnprintf_chk(buf, sizeof buf, 0, sizeof buf, (const char *)(uintptr_t)b, &ap);
     syslog((int)a, "%s", buf);
@@ -7961,7 +7970,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return (long)guest_signal((int)a, (void *)(uintptr_t)b);
   case EOM_LC_vsscanf:
     return guest_vsscanf((const char *)a, (const char *)b,
-                         (guest_aarch64_va_list *)(uintptr_t)c);
+                         (guest_va_list *)(uintptr_t)c);
   case EOM_LC_getprotobynumber: return (long)getprotobynumber((int)a);
   case EOM_LC_getservbyport:
     return (long)getservbyport((int)a, (const char *)(uintptr_t)b);
@@ -8047,7 +8056,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     char msg[2048];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, sizeof(msg),
                         (const char *)(uintptr_t)b,
-                        (guest_aarch64_va_list *)(uintptr_t)c);
+                        (guest_va_list *)(uintptr_t)c);
     syslog((int)a, "%s", msg);
     return 0;
   }
@@ -8096,7 +8105,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
                                        (size_t *)(uintptr_t)c, (size_t)d,
                                        (int (*)(const void *, const void *))(uintptr_t)e);
   case EOM_LC_vswprintf: {
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     if (!d) { guest_errno = 22; return -1; }
     memcpy(&ap, (void *)(uintptr_t)d, sizeof(ap));
     int *wdst = (int *)(uintptr_t)a;
@@ -8121,9 +8130,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
                                          (size_t *)(uintptr_t)c, (size_t)d,
                                          (int (*)(const void *, const void *))(uintptr_t)e);
   case EOM_LC_swprintf: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(3, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(3, &ap, &regs)) { guest_errno = 38; return -1; }
     int *wdst = (int *)(uintptr_t)a;
     size_t wmax = (size_t)b;
     const int *wfmt = (const int *)(uintptr_t)c;
@@ -8208,17 +8217,17 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     if (d) memset((void *)(uintptr_t)d, 0, 8); /* sched_param */
     return 0;
   case EOM_LC_asprintf: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
+    guest_variadic_regs regs;
+    guest_va_list ap;
     char **out = (char **)(uintptr_t)a;
     const char *fmt = (const char *)(uintptr_t)b;
-    if (!out || !fmt || guest_variadic_ap(2, &ap, gp, fp)) { guest_errno = 22; return -1; }
+    if (!out || !fmt || guest_variadic_ap(2, &ap, &regs)) { guest_errno = 22; return -1; }
     *out = NULL;
     int required = guest_vsnprintf_chk(NULL, 0, 0, SIZE_MAX, fmt, &ap);
     if (required < 0) return -1;
     char *buffer = eom_stub_malloc((size_t)required + 1);
     if (!buffer) { guest_errno = 12; return -1; }
-    if (guest_variadic_ap(2, &ap, gp, fp)) { eom_stub_free(buffer); return -1; }
+    if (guest_variadic_ap(2, &ap, &regs)) { eom_stub_free(buffer); return -1; }
     int written = guest_vsnprintf_chk(buffer, (size_t)required + 1, 0,
                                       (size_t)required + 1, fmt, &ap);
     if (written < 0) { eom_stub_free(buffer); return -1; }
@@ -8454,7 +8463,7 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_vfscanf: {
     guest_FILE *file = guest_file_get((void *)(uintptr_t)a);
     if (!file || !c) { guest_errno = 22; return -1; }
-    guest_aarch64_va_list ap;
+    guest_va_list ap;
     memcpy(&ap, (void *)(uintptr_t)c, sizeof ap);
     char line[4096];
     if (!guest_fgets(line, sizeof line, file)) return -1;
@@ -8770,9 +8779,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return 0;
   }
   case EOM_LC_execlp: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(1, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(1, &ap, &regs)) { guest_errno = 38; return -1; }
     char *argv[128];
     int n = 0;
     argv[n++] = (char *)(uintptr_t)a;
@@ -8785,9 +8794,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return dispatch(EOM_LC_execvp, a, (long)(uintptr_t)argv, 0, 0, 0, 0);
   }
   case EOM_LC_execle: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(1, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(1, &ap, &regs)) { guest_errno = 38; return -1; }
     char *argv[128];
     int n = 0;
     while (n < 127) {
@@ -8801,16 +8810,16 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   }
   case EOM_LC_crypt: guest_errno = 38; return 0;
   case EOM_LC___asprintf_chk: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(3, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(3, &ap, &regs)) { guest_errno = 38; return -1; }
     return dispatch(EOM_LC___vasprintf_chk, a, b, c, (long)(uintptr_t)&ap, 0, 0);
   }
   case EOM_LC_err: case EOM_LC_errx: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
+    guest_variadic_regs regs;
+    guest_va_list ap;
     int fixed = id == EOM_LC_err ? 3 : 2;
-    if (guest_variadic_ap(fixed, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    if (guest_variadic_ap(fixed, &ap, &regs)) { guest_errno = 38; return -1; }
     const char *fmt = (const char *)(uintptr_t)(fixed == 3 ? c : b);
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX, fmt, &ap);
@@ -8860,9 +8869,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return result(r);
   }
   case EOM_LC_warn: case EOM_LC_warnx: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(1, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(1, &ap, &regs)) { guest_errno = 38; return -1; }
     char msg[1024];
     guest_vsnprintf_chk(msg, sizeof(msg), 0, SIZE_MAX, (const char *)(uintptr_t)a, &ap);
     if (id == EOM_LC_warn)
@@ -8872,9 +8881,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return 0;
   }
   case EOM_LC_execl: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(1, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(1, &ap, &regs)) { guest_errno = 38; return -1; }
     /* execl(path, arg0, arg1, ..., NULL): argv[0] is the first vararg,
      * not the path. */
     char *argv[128];
@@ -8925,9 +8934,9 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
   case EOM_LC_getdomainname: return result(getdomainname((char *)a, (int)b));
     case EOM_LC_getwc: return guest_fgetwc((void *)(uintptr_t)a);
   case EOM_LC_fscanf: case EOM_LC___isoc99_fscanf: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(2, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(2, &ap, &regs)) { guest_errno = 38; return -1; }
     guest_FILE *file = guest_file_get((void *)(uintptr_t)a);
     if (!file) return -1;
     char line[4096];
@@ -8940,12 +8949,12 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     char line[4096];
     if (!guest_fgets(line, sizeof(line), file)) return -1;
     return guest_vsscanf(line, (const char *)(uintptr_t)b,
-                         (guest_aarch64_va_list *)(uintptr_t)c);
+                         (guest_va_list *)(uintptr_t)c);
   }
   case EOM_LC_scanf: {
-    uint64_t gp[8], fp[8][2];
-    guest_aarch64_va_list ap;
-    if (guest_variadic_ap(1, &ap, gp, fp)) { guest_errno = 38; return -1; }
+    guest_variadic_regs regs;
+    guest_va_list ap;
+    if (guest_variadic_ap(1, &ap, &regs)) { guest_errno = 38; return -1; }
     char line[4096];
     if (!guest_fgets(line, sizeof line, guest_stdin)) return -1;
     return guest_vsscanf(line, (const char *)(uintptr_t)a, &ap);
@@ -9387,7 +9396,6 @@ uint64_t eom_libc_resolve(const char *name) {
   if (!strcmp(name,"getgrgid")) return (uintptr_t)&guest_getgrgid;
   if (!strcmp(name,"__open_2")) return (uintptr_t)&guest_open_2;
   if (!strcmp(name,"__open64_2")) return (uintptr_t)&guest_open_2;
-  if (!strcmp(name,"snprintf")) return (uintptr_t)&guest_snprintf;
   if (!strcmp(name,"__libc_single_threaded")) return (uintptr_t)&guest_single_threaded;
   if (!strcmp(name,"_libc_intl_domainname")) return (uintptr_t)&guest_intl_domainname;
   if (!strcmp(name,"optreset")) return (uintptr_t)&guest_optreset;

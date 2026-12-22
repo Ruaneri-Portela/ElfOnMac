@@ -60,7 +60,17 @@ enum {
   GL_OP_GLX_CURRENT = 255,
   GL_OP_GLX_BIND = 256,
   /* Bind an eom_egl_image (from the EGL DMA-BUF import) to a texture. */
-  GL_OP_EGL_IMAGE_TEXTURE = 257
+  GL_OP_EGL_IMAGE_TEXTURE = 257,
+  /* Apply the EGL swap interval to the active backend (GLX or CGL). */
+  GL_OP_EGL_SWAP_INTERVAL = 258,
+  /* Age of the EGL back buffer (EGL_KHR_buffer_age). */
+  GL_OP_EGL_BUFFER_AGE = 259,
+  /* Per-EGL-context host state: create (handle, share) / destroy (handle). */
+  GL_OP_EGL_CREATE_CONTEXT = 260,
+  GL_OP_EGL_DESTROY_CONTEXT = 261,
+  /* Read the current EGL drawable into guest memory: i[0]=dst, i[1]=w,
+   * i[2]=h. Used by the Wayland presenter (wl_shm). */
+  GL_OP_EGL_READ_PIXELS = 262
 };
 
 /* Inicializa o modulo (contexto OpenGL + conexao X11). */

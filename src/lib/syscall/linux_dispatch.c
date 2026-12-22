@@ -1163,9 +1163,23 @@ static void proc_refresh(const char *guest_path) {
       snprintf(child, sizeof(child), "%s/%s", target, name);
       struct stat st;
       if (lstat(child, &st) != 0) {
-        FILE *cf = fopen(child, "w");
-        if (cf)
-          fclose(cf);
+        /* A listed child may itself be a directory (a pid, a tid, an fd
+         * number): creating it as a file would make the next open of
+         * <dir>/<child>/... fail with ENOTDIR. */
+        char gchild[1400];
+        snprintf(gchild, sizeof(gchild), "%s/%s", pathbuf, name);
+        char *cdata = NULL;
+        size_t clen = 0;
+        int cdir = 0;
+        int known = lfs_generate(gchild, &cdata, &clen, &cdir) == 0;
+        free(cdata);
+        if (known && cdir) {
+          mkdir(child, 0755);
+        } else {
+          FILE *cf = fopen(child, "w");
+          if (cf)
+            fclose(cf);
+        }
       }
     }
     free(data);
@@ -2276,6 +2290,11 @@ static void frame_check(const char *where) {
 
 /* Defined next to the signal bridge below; hook_futex runs earlier. */
 static __thread volatile unsigned g_sig_bridge_stop;
+/* Set by an execution backend that tracks pending guest signals outside
+ * the native bridge (the HVF runtime): a pending signal without SA_RESTART
+ * must interrupt a blocking host syscall. NULL on native engines. */
+static int (*g_guest_sig_interrupt)(void);
+void eom_set_guest_sig_interrupt(int (*fn)(void)) { g_guest_sig_interrupt = fn; }
 
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -2454,10 +2473,19 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
   }
   if (!(op & FUTEX_WAIT_PRIVATE)) {
     int shared = eom_vm_futex_shared(uaddr);
+    if (getenv("EOM_SF_DEBUG"))
+      fprintf(stderr, "[SF] pid=%d futex addr=%p op=%d shared=%d\n", (int)getpid(),
+              uaddr, op, shared);
     if (shared < 0)
       return fail(14);
     if (shared) {
-      int rc = eom_shared_futex(uaddr, op, (uint32_t)val, timeout, val3);
+      const char *session = eom_tmp_root();
+      if ((!session || !*session) && eom_tmp_init(NULL) == 0)
+        session = eom_tmp_root();
+      eom_shared_futex_set_dir(session && *session ? session : "/tmp");
+      struct eom_shared_futex_args sfa = {uaddr, op, (uint32_t)val, timeout,
+                                          uaddr2, (uint32_t)val3};
+      int rc = eom_shared_futex_ex(&sfa);
       return RET(rc);
     }
     int cmd = op & 127;
@@ -2476,13 +2504,15 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
     if (ts->tv_sec >= 0 && ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000L) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      rel_deadline.tv_sec = now.tv_sec + ts->tv_sec;
-      rel_deadline.tv_nsec = now.tv_nsec + ts->tv_nsec;
-      if (rel_deadline.tv_nsec >= 1000000000L) {
-        rel_deadline.tv_sec++;
-        rel_deadline.tv_nsec -= 1000000000L;
+      if (ts->tv_sec < (time_t)(INT64_MAX - now.tv_sec - 1)) {
+        rel_deadline.tv_sec = now.tv_sec + ts->tv_sec;
+        rel_deadline.tv_nsec = now.tv_nsec + ts->tv_nsec;
+        if (rel_deadline.tv_nsec >= 1000000000L) {
+          rel_deadline.tv_sec++;
+          rel_deadline.tv_nsec -= 1000000000L;
+        }
+        rel_has_deadline = 1;
       }
-      rel_has_deadline = 1;
     }
   }
   unsigned futex_stop = g_sig_bridge_stop;
@@ -2543,7 +2573,9 @@ static uint64_t guest_mask_to_linux(const sigset_t *host) {
     if (sigismember(host, s) == 1)
       hb |= 1U << (s - 1);
   mac_sigset_to_linux(hb, &lm);
-  return tls_guest_sig_blocked | lm;
+  /* tls_guest_sig_blocked mirrors the full 64-bit request in some paths;
+   * the host mask already carries 1-31, so only 32-64 come from it. */
+  return (tls_guest_sig_blocked & ~UINT64_C(0x7fffffff)) | lm;
 }
 /* Restore the mask a handler left in uc_sigmask, like the Linux sigreturn:
  * the handler's own rt_sigprocmask changes are discarded. */
@@ -3860,6 +3892,7 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
  * slice. A bridged handler that makes syscalls would otherwise allocate a
  * nested frame right on top of the interrupted hook's variables. */
 static void jit_reserve_below_sp(uintptr_t isp) {
+#if defined(__aarch64__) || defined(__arm64__)
   void *fr = eom_cur_frame();
   if (!fr || isp < 0x10000)
     return;
@@ -3875,6 +3908,11 @@ static void jit_reserve_below_sp(uintptr_t isp) {
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[BRIDGE] reserve cursor %#llx -> %#llx (isp=%#llx)\n", (unsigned long long)old,
             (unsigned long long)*cursor, (unsigned long long)isp);
+#else
+  /* x86-64 has no JIT-slice cursor; nested handler hooks are separated by
+   * elfonmac_enter_hook_scope() instead. */
+  (void)isp;
+#endif
 }
 
 static void rseq_abort_pc(void *uctx);
@@ -4532,16 +4570,34 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
                      "stp q30, q31, [%0, #480]" ::"r"(fpbuf)
                      : "memory");
 #endif
-    /* Keep async signals pending while the guest handler runs: nested
-     * delivery on top of a bridged handler reuses a frame we cannot fully
-     * describe, and the kernel replays them after sigreturn anyway. */
     if (g_sig_debug)
       fprintf(stderr, "[BRIDGE] phase fp-saved mc=%p\n", ((ucontext_t *)uctx)->uc_mcontext);
+    /* The kernel hands us (interrupted | sa_mask | delivered). Recover the
+     * interrupted mask: the Linux ucontext and sigreturn must restore it,
+     * otherwise the delivered signal stays blocked after its handler and
+     * the next one is never delivered. */
     sigset_t allsig, oldmask;
-    sigfillset(&allsig);
-    /* SIGTRAP (and SIGILL in ud2 mode) belongs to the JIT dispatcher: guest
-     * code running in the handler may still hit a trap-patched site, and a
-     * blocked trap would resume in the middle of the original instruction. */
+    pthread_sigmask(SIG_SETMASK, NULL, &oldmask);
+    uint64_t interrupted_mask = guest_mask_to_linux(&oldmask);
+    interrupted_mask &=
+        ~(s.mask | ((s.flags & 0x40000000UL) ? 0 : (1ULL << (lsig - 1))));
+    /* Run the handler with the Linux handler mask (interrupted | sa_mask |
+     * delivered, unless SA_NODEFER), so nested delivery observes the same
+     * mask a Linux handler would and restores it afterwards. The JIT's own
+     * traps and synchronous faults stay deliverable. Depth is bounded by
+     * the per-depth frames (bridge_lu[4], bridge_uctx[8]). */
+    if (bridge_depth < 4) {
+      uint64_t hmask = interrupted_mask | s.mask;
+      if (!(s.flags & 0x40000000UL))
+        hmask |= 1ULL << (lsig - 1);
+      uint32_t hb = linux_sigset_to_mac(&hmask);
+      sigemptyset(&allsig);
+      for (int sig = 1; sig <= 32; sig++)
+        if (hb & (1U << (sig - 1)))
+          sigaddset(&allsig, sig);
+    } else {
+      sigfillset(&allsig);
+    }
     sigdelset(&allsig, SIGTRAP);
 #if defined(__x86_64__)
     {
@@ -4550,21 +4606,15 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
         sigdelset(&allsig, SIGILL);
     }
 #endif
-    /* SA_NODEFER: Linux leaves the delivered signal unblocked while its
-     * handler runs, so a re-raise nests. Keep everything else blocked: the
-     * per-depth frames are bounded (bridge_lu[4], bridge_uctx[8]). */
-    if ((s.flags & 0x40000000UL) && bridge_depth < 4)
-      sigdelset(&allsig, sig);
-    sigprocmask(SIG_BLOCK, &allsig, &oldmask);
-    /* The kernel hands us (interrupted | sa_mask | delivered). Recover the
-     * interrupted mask: the Linux ucontext and sigreturn must restore it,
-     * otherwise the delivered signal stays blocked after its handler and
-     * the next one is never delivered. */
-    uint64_t interrupted_mask = guest_mask_to_linux(&oldmask);
-    interrupted_mask &=
-        ~(s.mask | ((s.flags & 0x40000000UL) ? 0 : (1ULL << (lsig - 1))));
+    sigdelset(&allsig, SIGKILL);
+    sigdelset(&allsig, SIGSTOP);
+    sigdelset(&allsig, SIGSEGV);
+    sigdelset(&allsig, SIGBUS);
+    sigdelset(&allsig, SIGILL);
+    sigdelset(&allsig, SIGFPE);
+    sigprocmask(SIG_SETMASK, &allsig, NULL);
     if (g_sig_debug)
-      fprintf(stderr, "[BRIDGE] phase mask-blocked mc=%p mask=%#llx interrupted=%#llx\n",
+      fprintf(stderr, "[BRIDGE] phase mask-set mc=%p mask=%#llx interrupted=%#llx\n",
               ((ucontext_t *)uctx)->uc_mcontext, (unsigned long long)s.mask,
               (unsigned long long)interrupted_mask);
     uint64_t saved_uc[28];
@@ -4657,8 +4707,13 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       }
       tls_guest_sig_blocked = rt_mask_saved;
       /* Linux restarts an interrupted syscall only when the delivered
-       * action asked for SA_RESTART; record a non-restartable delivery. */
-      if (!g_sig_skip_handler && !(s.flags & 0x10000000UL))
+       * action asked for SA_RESTART; record a non-restartable delivery.
+       * A handler that leaves the delivered signal blocked (musl's cancel
+       * handler does) must not be restarted: the pending copy could never
+       * interrupt the restarted wait again. */
+      if (!g_sig_skip_handler &&
+          (!(s.flags & 0x10000000UL) ||
+           (lu->uc_sigmask[0] & (1ULL << (lsig - 1)))))
         g_sig_bridge_stop++;
 #if defined(__aarch64__) || defined(__arm64__)
       /* A plain guest brk (not an ElfOnMac trap: those were emulated before
@@ -4703,13 +4758,6 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       sigdelset(&rs, SIGKILL);
       sigdelset(&rs, SIGSTOP);
       ((ucontext_t *)uctx)->uc_sigmask = rs;
-      if (g_sig_debug) {
-        sigset_t now;
-        pthread_sigmask(SIG_SETMASK, NULL, &now);
-        fprintf(stderr, "[BRIDGE] post-mask usr1=%d frame_usr1=%d raw=%#x at=%p\n",
-                sigismember(&now, SIGUSR1), sigismember(&rs, SIGUSR1),
-                (unsigned)((ucontext_t *)uctx)->uc_sigmask, uctx);
-      }
     }
     /* Prefer resuming the private context over returning to the sigtramp:
      * the kernel may have rewritten the frame during the handler. */
@@ -5035,9 +5083,9 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
     const char *mod = lr ? eom_module_name(lr - 4, &off) : NULL;
     sigset_t now;
     pthread_sigmask(SIG_SETMASK, NULL, &now);
-    fprintf(stderr, "[MASK] pid=%d th=%p how=%d set=%#llx r=%d chld_now=%d usr1_now=%d at=%s+%#llx\n", getpid(),
+    fprintf(stderr, "[MASK] pid=%d th=%p how=%d set=%#llx r=%d chld_now=%d at=%s+%#llx\n", getpid(),
             (void *)pthread_self(), how, set ? (unsigned long long)*set : 0ULL, r,
-            sigismember(&now, SIGCHLD), sigismember(&now, SIGUSR1), mod ? mod : "?", (unsigned long long)off);
+            sigismember(&now, SIGCHLD), mod ? mod : "?", (unsigned long long)off);
   }
   if (getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] sigprocmask how=%d set=%#llx -> %d\n", how,
@@ -5180,6 +5228,70 @@ long hook_sigaltstack(const void *ss, void *old) {
 /* ============================================================
  *  Time / random
  * ============================================================ */
+/* Guest realtime clock: the host clock plus an offset the guest may set.
+ * Setting it bumps g_realtime_gen so an armed TFD_TIMER_CANCEL_ON_SET
+ * timer reports ECANCELED instead of firing on a stepped clock. */
+static _Atomic int64_t g_realtime_off_ns;
+static _Atomic unsigned g_realtime_gen;
+static int realtime_id(int id) { return id == 0 || id == 5 || id == 8; }
+static int64_t realtime_off(void) {
+  return atomic_load_explicit(&g_realtime_off_ns, memory_order_acquire);
+}
+static unsigned realtime_gen(void) {
+  return atomic_load_explicit(&g_realtime_gen, memory_order_acquire);
+}
+static int64_t host_realtime_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts))
+    return 0;
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static void realtime_step(int64_t off) {
+  atomic_store_explicit(&g_realtime_off_ns, off, memory_order_release);
+  atomic_fetch_add_explicit(&g_realtime_gen, 1, memory_order_release);
+}
+long hook_clock_settime(int id, const struct timespec *tp) {
+  if (!tp)
+    return fail(14);
+  if (tp->tv_sec < 0 || tp->tv_nsec < 0 || tp->tv_nsec >= 1000000000L)
+    return fail(22);
+  if (!realtime_id(id))
+    return fail(22);
+  int64_t want = (int64_t)tp->tv_sec * 1000000000 + tp->tv_nsec;
+  realtime_step(want - host_realtime_ns());
+  return 0;
+}
+long hook_settimeofday(const struct timeval *tv, void *tz) {
+  (void)tz;
+  if (!tv)
+    return fail(14);
+  if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000)
+    return fail(22);
+  int64_t want = (int64_t)tv->tv_sec * 1000000000 + (int64_t)tv->tv_usec * 1000;
+  realtime_step(want - host_realtime_ns());
+  return 0;
+}
+/* struct timex, 64-bit Linux layout: modes at 0, time at 72. ADJ_SETOFFSET
+ * is a clock step; other adjustments do not cancel timers. */
+long hook_adjtimex(void *utx) {
+  if (!utx)
+    return fail(14);
+  int modes = 0;
+  memcpy(&modes, utx, sizeof(modes));
+  if (modes & 0x0100) { /* ADJ_SETOFFSET */
+    struct timeval tv;
+    memcpy(&tv, (char *)utx + 72, sizeof(tv));
+    int64_t delta = (int64_t)tv.tv_sec * 1000000000 + (int64_t)tv.tv_usec * 1000;
+    realtime_step(realtime_off() + delta);
+  }
+  return 0; /* TIME_OK */
+}
+long hook_clock_adjtime(int id, void *utx) {
+  if (!realtime_id(id))
+    return fail(22);
+  return hook_adjtimex(utx);
+}
+
 static int linux_clk(int id) {
   switch (id) {
   case 0: case 5: return CLOCK_REALTIME; /* coarse is approximated */
@@ -5194,7 +5306,14 @@ long hook_clock_gettime(int id, struct timespec *tp) {
   int clock = linux_clk(id);
   if (clock < 0) return fail(22);
   if (!tp) return fail(14);
-  return RET(clock_gettime(clock, tp));
+  long r = RET(clock_gettime(clock, tp));
+  if (r == 0 && realtime_id(id)) {
+    int64_t ns = (int64_t)tp->tv_sec * 1000000000 + tp->tv_nsec + realtime_off();
+    tp->tv_sec = ns / 1000000000;
+    tp->tv_nsec = ns % 1000000000;
+    if (tp->tv_nsec < 0) { tp->tv_sec--; tp->tv_nsec += 1000000000; }
+  }
+  return r;
 }
 long hook_clock_getres(int id, struct timespec *tp) {
   int clock = linux_clk(id);
@@ -5243,7 +5362,14 @@ long hook_getitimer(int which, struct itimerval *cur) {
   return r;
 }
 long hook_gettimeofday(struct timeval *tv, void *tz) {
-  return RET(gettimeofday(tv, (struct timezone *)tz));
+  long r = RET(gettimeofday(tv, (struct timezone *)tz));
+  if (r == 0 && tv) {
+    int64_t us = (int64_t)tv->tv_sec * 1000000 + tv->tv_usec + realtime_off() / 1000;
+    tv->tv_sec = us / 1000000;
+    tv->tv_usec = us % 1000000;
+    if (tv->tv_usec < 0) { tv->tv_sec--; tv->tv_usec += 1000000; }
+  }
+  return r;
 }
 long hook_getrandom(void *buf, size_t len, unsigned int flags) {
   if (flags & ~3u)
@@ -5974,16 +6100,15 @@ static int elf_needs_gl(const char *guest_path) {
 long hook_execve(const char *path, const char **argv, const char **envp) {
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] execve pid=%d path=%s\n", getpid(), path ? path : "(null)");
-  /* /dev/eom e o executavel do launcher no convidado: um exec real dele
-   * reentra no ElfOnMac preservando o ambiente interno EOM_*. */
+  /* /dev/eom is the launcher node in the guest. Running it with a guest
+   * program must stay in the same session (root, binds, credentials), so it
+   * behaves like a plain exec of that program. The old re-exec passed argv
+   * through without --root, letting /dev/eom /bin/sh start the macOS shell. */
   if (g_chroot_dir && *g_chroot_dir && path && !strcmp(path, "/dev/eom")) {
-    extern char **environ;
-    tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
-    char *merged[EOM_EXEC_MAX_ENV + 1];
-    if (eom_exec_env(envp, (const char *const *)environ, merged, EOM_EXEC_MAX_ENV + 1))
-      return RET(-1);
-    execve(g_loader_abs, (char *const *)argv, merged);
-    return RET(-1);
+    if (!argv || !argv[1])
+      return RET(fail(22));
+    path = argv[1];
+    argv++;
   }
   /* /proc/self/exe is a magic link: a child re-exec must receive the real
    * guest path, or the next loader resolves the link back to itself and
@@ -6301,6 +6426,20 @@ void eom_unregister_guest_tid(int tid) {
     if (g_guest_threads[i].tid == tid)
       g_guest_threads[i].tid = 0;
   pthread_mutex_unlock(&g_guest_threads_lock);
+}
+/* Snapshot of the live guest tids of this process (main thread first).
+ * Used by /proc/self/task. Returns the number written. */
+int eom_guest_thread_list(int *tids, int max) {
+  if (!tids || max <= 0)
+    return 0;
+  int n = 0;
+  pthread_mutex_lock(&g_guest_threads_lock);
+  tids[n++] = (int)getpid();
+  for (int i = 0; i < EOM_MAX_GUEST_THREADS && n < max; i++)
+    if (g_guest_threads[i].tid && g_guest_threads[i].tid != (int)getpid())
+      tids[n++] = g_guest_threads[i].tid;
+  pthread_mutex_unlock(&g_guest_threads_lock);
+  return n;
 }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out) {
   if (tid == getpid()) {
@@ -7194,6 +7333,8 @@ long hook_recvfrom(int fd, void *buf, size_t len, int flags, void *sa, void *sal
       bridge_seq = g_sig_bridge_seq; /* SA_RESTART: keep waiting */
       bridge_stop = g_sig_bridge_stop;
     }
+    if (g_guest_sig_interrupt && g_guest_sig_interrupt())
+      return fail(4); /* HVF: pending signal without SA_RESTART */
     int slice = nowait ? 0 : 50;
     if (deadline) {
       struct timespec now;
@@ -7500,6 +7641,7 @@ long hook_sendmsg(int fd, const void *msg, int flags) {
   }
   return RET(sent);
 }
+static void eventfd_adopt(int fd);
 long hook_recvmsg(int fd, void *msg, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   struct linux_msghdr *m = (struct linux_msghdr *)msg;
@@ -7570,6 +7712,24 @@ long hook_recvmsg(int fd, void *msg, int flags) {
                                                          m->msg_name, m->msg_namelen);
     if (m->msg_control)
       m->msg_controllen = cmsg_mac_to_lin(cbuf, mm.msg_controllen, m->msg_control, guest_ctrl);
+    /* Re-identify eventfds received through SCM_RIGHTS: the kernel gave us
+     * the same kqueue object, so the shared registry can reconnect it. */
+    if (m->msg_control && m->msg_controllen) {
+      size_t off = 0;
+      while (off + sizeof(struct linux_cmsghdr) <= m->msg_controllen) {
+        struct linux_cmsghdr *lc =
+            (struct linux_cmsghdr *)((char *)m->msg_control + off);
+        if (lc->cmsg_len < sizeof(*lc) || off + lc->cmsg_len > m->msg_controllen)
+          break;
+        if (lc->cmsg_level == 1 && lc->cmsg_type == 1) { /* SCM_RIGHTS */
+          size_t nf = (lc->cmsg_len - sizeof(*lc)) / sizeof(int);
+          int *fds = (int *)((char *)lc + sizeof(*lc));
+          for (size_t k = 0; k < nf; k++)
+            eventfd_adopt(fds[k]);
+        }
+        off += LIN_CMSG_ALIGN(lc->cmsg_len);
+      }
+    }
     if (elf_debug()) {
       const struct iovec *iv = (const struct iovec *)m->msg_iov;
       const unsigned char *head = iv && iv->iov_base && iv->iov_len ? iv->iov_base : NULL;
@@ -8431,6 +8591,8 @@ typedef struct {
   int clockid; /* numeracao Linux */
   uint64_t value_ns, interval_ns, next_ns;
   int armed;
+  int cancel_on_set;   /* TFD_TIMER_CANCEL_ON_SET && realtime */
+  unsigned cancel_gen; /* realtime generation when armed */
 } eom_timerfd_t;
 static eom_timerfd_t g_timerfds[EOM_TIMERFD_MAX];
 static unsigned char g_timerfd_valid[EOM_TIMERFD_MAX];
@@ -8458,7 +8620,10 @@ static int timerfd_host_clock(int lin) {
 static uint64_t timerfd_now(int lin) {
   struct timespec ts;
   clock_gettime(timerfd_host_clock(lin), &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+  uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+  if (lin == 0 || lin == 8)
+    ns = (uint64_t)((int64_t)ns + realtime_off());
+  return ns;
 }
 static uint64_t timespec_ns(const struct timespec *ts) {
   return ts ? (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec : 0;
@@ -8525,6 +8690,7 @@ long hook_timerfd_settime(int fd, int flags, const void *new_value, void *old_va
     kevent(t->kq, &ev, 1, NULL, 0, NULL);
     t->armed = 0;
     t->value_ns = t->interval_ns = 0;
+    t->cancel_on_set = 0;
   } else {
     uint64_t target = (flags & 1) ? val_ns : now + val_ns; /* ABSTIME */
     if (target < now)
@@ -8538,6 +8704,8 @@ long hook_timerfd_settime(int fd, int flags, const void *new_value, void *old_va
       t->value_ns = val_ns;
       t->interval_ns = int_ns;
       t->next_ns = target;
+      t->cancel_on_set = (flags & 2) != 0;
+      t->cancel_gen = realtime_gen();
     }
   }
   pthread_mutex_unlock(&g_timerfd_lock);
@@ -8567,10 +8735,37 @@ static long timerfd_read(int fd, void *buf, size_t n) {
   }
   int kq = g_timerfds[fd].kq;
   int nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
+  int cancel = g_timerfds[fd].cancel_on_set && g_timerfds[fd].armed;
+  unsigned cancel_gen = g_timerfds[fd].cancel_gen;
   pthread_mutex_unlock(&g_timerfd_lock);
   struct kevent ev;
   struct timespec zero = {0, 0};
-  int r = kevent(kq, NULL, 0, &ev, 1, nonblock ? &zero : NULL);
+  int r;
+  for (;;) {
+    /* TFD_TIMER_CANCEL_ON_SET: a guest clock step cancels the timer instead
+     * of letting the absolute deadline fire on the new clock. Realtime
+     * steps do not touch the kqueue timer, so poll in short slices while a
+     * cancellable timer is armed. */
+    if (cancel && realtime_gen() != cancel_gen) {
+      pthread_mutex_lock(&g_timerfd_lock);
+      eom_timerfd_t *t = &g_timerfds[fd];
+      if (g_timerfd_valid[fd]) {
+        struct kevent del;
+        EV_SET(&del, 1, EVFILT_TIMER, EV_DELETE, 0, 0, 0);
+        kevent(t->kq, &del, 1, NULL, 0, NULL);
+        t->armed = 0;
+        t->cancel_on_set = 0;
+      }
+      pthread_mutex_unlock(&g_timerfd_lock);
+      return fail(125); /* ECANCELED */
+    }
+    struct timespec slice = {0, 20000000};
+    r = kevent(kq, NULL, 0, &ev, 1,
+               nonblock ? &zero : (cancel ? &slice : NULL));
+    if (r == 0 && cancel && !nonblock)
+      continue;
+    break;
+  }
   if (r < 0)
     return RET(-1);
   if (r == 0) {
@@ -9208,21 +9403,38 @@ long hook_read_g(int fd, void *buf, size_t n) {
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0 && !(fl & O_NONBLOCK) && fstat(fd, &st) == 0 &&
         (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode))) {
-      unsigned seq = g_sig_bridge_seq, stop = g_sig_bridge_stop;
-      for (;;) {
-        if (g_sig_bridge_seq != seq) {
-          if (g_sig_bridge_stop != stop)
-            return fail(4); /* EINTR: a non-restartable handler ran */
-          seq = g_sig_bridge_seq; /* SA_RESTART: keep waiting */
-          stop = g_sig_bridge_stop;
+      int wait_first = 1;
+      if (S_ISCHR(st.st_mode)) {
+        /* In non-canonical mode with VMIN=0 the kernel read never blocks:
+         * it returns available bytes or 0. Waiting for POLLIN here would
+         * ignore that contract and hang guests that read until 0 (btop's
+         * input loop after a keypress). */
+        struct termios tio;
+        if (tcgetattr(fd, &tio) == 0 && !(tio.c_lflag & ICANON) && tio.c_cc[VMIN] == 0)
+          wait_first = 0;
+      }
+      if (wait_first) {
+        unsigned seq = g_sig_bridge_seq, stop = g_sig_bridge_stop;
+        for (;;) {
+          if (g_sig_bridge_seq != seq) {
+            if (g_sig_bridge_stop != stop)
+              return fail(4); /* EINTR: a non-restartable handler ran */
+            seq = g_sig_bridge_seq; /* SA_RESTART: keep waiting */
+            stop = g_sig_bridge_stop;
+          }
+          if (g_guest_sig_interrupt && g_guest_sig_interrupt())
+            return fail(4); /* HVF: pending signal without SA_RESTART */
+          struct pollfd p = {fd, POLLIN, 0};
+          int pr = poll(&p, 1, 50);
+          if (pr < 0 && errno == EINTR && elf_debug())
+            fprintf(stderr, "[READ] poll EINTR pending=%d\n",
+                    g_guest_sig_interrupt ? g_guest_sig_interrupt() : -1);
+          if (pr > 0)
+            break;
+          if (pr == 0 || errno == EINTR)
+            continue;
+          return fail(4);
         }
-        struct pollfd p = {fd, POLLIN, 0};
-        int pr = poll(&p, 1, 50);
-        if (pr > 0)
-          break;
-        if (pr == 0 || errno == EINTR)
-          continue;
-        return fail(4);
       }
     }
   }
@@ -9245,35 +9457,62 @@ long hook_read_g(int fd, void *buf, size_t n) {
   }
   return _r;
 }
-/* eventfd2 emulated on a pipe pair used only as a readiness signal: the
- * counter lives in a MAP_SHARED pool, so dup(), fork() and threads share the
- * same file description as on Linux (the pipe itself already is shared).
- * Writes never block on a full pipe: a real eventfd is a counter, and
- * blocking the GTK main loop on a full pipe deadlocked the whole UI. */
+/* eventfd2: the guest fd is an unlinked FIFO opened O_RDWR, so the same
+ * descriptor is both readable and writable (a token written by any holder
+ * makes it readable) and can travel over SCM_RIGHTS, which a kqueue fd
+ * cannot. The 64-bit counter lives in a file-backed MAP_SHARED registry
+ * keyed by the FIFO's (device, inode), so dup, fork and transferred
+ * descriptors share one Linux-style file description. */
 #define EOM_EVENTFD_MAX 1024
 #define EOM_EVENTFD_POOL EOM_EVENTFD_MAX
 typedef struct {
   _Atomic uint64_t count;
   _Atomic int refs;
   _Atomic int nonblock;
-  int sem; /* immutable after creation */
+  _Atomic uint64_t ino, dev; /* identity of the backing kqueue fd */
+  int sem;                  /* immutable after creation */
 } eom_eventfd_state;
 static eom_eventfd_state *g_eventfd_pool;
 static eom_eventfd_state *g_eventfd_state[EOM_EVENTFD_MAX];
+/* AIO contexts still use a pipe write end; that is not an eventfd. */
 static int g_eventfd_wr[EOM_EVENTFD_MAX];
 static unsigned char g_eventfd_valid[EOM_EVENTFD_MAX];
 
 static eom_eventfd_state *eventfd_pool(void) {
-  if (!g_eventfd_pool) {
-    void *m = mmap(NULL, sizeof(eom_eventfd_state) * EOM_EVENTFD_POOL,
-                   PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
-    if (m == MAP_FAILED)
-      return NULL;
-    g_eventfd_pool = m;
+  if (g_eventfd_pool)
+    return g_eventfd_pool;
+  const char *tmp = eom_tmp_root();
+  if ((!tmp || !*tmp) && eom_tmp_init(NULL) == 0)
+    tmp = eom_tmp_root();
+  if (!tmp || !*tmp)
+    tmp = "/tmp";
+  char path[1200];
+  snprintf(path, sizeof(path), "%s/eom-eventfd-%u.shm", tmp, (unsigned)getuid());
+  int fd = open(path, O_RDWR | O_CREAT, 0600);
+  if (fd < 0)
+    return NULL;
+  if (flock(fd, LOCK_EX) < 0) {
+    close(fd);
+    return NULL;
   }
+  size_t size = sizeof(eom_eventfd_state) * EOM_EVENTFD_POOL;
+  struct stat st;
+  void *m = MAP_FAILED;
+  if (fstat(fd, &st) == 0) {
+    if ((size_t)st.st_size != size && ftruncate(fd, (off_t)size) < 0)
+      m = MAP_FAILED;
+    else
+      m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  }
+  flock(fd, LOCK_UN);
+  close(fd);
+  if (m == MAP_FAILED)
+    return NULL;
+  g_eventfd_pool = m;
   return g_eventfd_pool;
 }
-static eom_eventfd_state *eventfd_state_new(int sem, int nonblock, uint64_t init) {
+static eom_eventfd_state *eventfd_state_new(int sem, int nonblock, uint64_t init,
+                                            uint64_t ino, uint64_t dev) {
   eom_eventfd_state *pool = eventfd_pool();
   if (!pool)
     return NULL;
@@ -9285,6 +9524,8 @@ static eom_eventfd_state *eventfd_state_new(int sem, int nonblock, uint64_t init
     pool[i].sem = sem;
     atomic_store_explicit(&pool[i].count, init, memory_order_relaxed);
     atomic_store_explicit(&pool[i].nonblock, nonblock, memory_order_relaxed);
+    atomic_store_explicit(&pool[i].ino, ino, memory_order_relaxed);
+    atomic_store_explicit(&pool[i].dev, dev, memory_order_relaxed);
     return &pool[i];
   }
   return NULL;
@@ -9294,8 +9535,11 @@ static void eventfd_state_ref(eom_eventfd_state *s) {
     atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
 }
 static void eventfd_state_unref(eom_eventfd_state *s) {
-  if (s && atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1)
+  if (s && atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1) {
     atomic_store_explicit(&s->count, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->ino, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->dev, 0, memory_order_relaxed);
+  }
 }
 /* fork() duplicates every inherited descriptor: each one is a new reference
  * to the same (shared) eventfd state. */
@@ -9308,17 +9552,36 @@ static int eom_eventfd_write_end(int fd) {
     return -1;
   return g_eventfd_wr[fd];
 }
-/* Leave one byte in the pipe: it only wakes poll(). A full pipe is fine,
- * the counter is authoritative and the reader drains stale tokens. */
-static void eventfd_signal(int fd) {
-  if (fd < 0 || fd >= EOM_EVENTFD_MAX || g_eventfd_wr[fd] < 0)
-    return;
+/* Leave one token in the FIFO: it only wakes poll(). A full FIFO is fine,
+ * the counter is authoritative and readers drain stale tokens. */
+static void eventfd_trigger(int fd) {
   uint64_t one = 1;
-  (void)write(g_eventfd_wr[fd], &one, sizeof(one));
+  (void)write(fd, &one, sizeof(one));
 }
-static void eventfd_drain(int fd) {
+static void eventfd_clear(int fd) {
   uint64_t junk;
   while (read(fd, &junk, sizeof(junk)) == (ssize_t)sizeof(junk)) {
+  }
+}
+/* A descriptor received through SCM_RIGHTS is the same kqueue object: find
+ * its state by (device, inode) so the receiver shares the counter. */
+static void eventfd_adopt(int fd) {
+  if (fd < 0 || fd >= EOM_EVENTFD_MAX || g_eventfd_state[fd])
+    return;
+  struct stat st;
+  if (fstat(fd, &st))
+    return;
+  eom_eventfd_state *pool = eventfd_pool();
+  if (!pool)
+    return;
+  for (int i = 0; i < EOM_EVENTFD_POOL; i++) {
+    if (atomic_load_explicit(&pool[i].refs, memory_order_acquire) > 0 &&
+        atomic_load_explicit(&pool[i].ino, memory_order_relaxed) == (uint64_t)st.st_ino &&
+        atomic_load_explicit(&pool[i].dev, memory_order_relaxed) == (uint64_t)st.st_dev) {
+      g_eventfd_state[fd] = &pool[i];
+      eventfd_state_ref(&pool[i]);
+      return;
+    }
   }
 }
 static long eventfd_write(int fd, const void *buf, size_t n) {
@@ -9339,7 +9602,7 @@ static long eventfd_write(int fd, const void *buf, size_t n) {
                                              memory_order_release, memory_order_relaxed))
       break;
   }
-  eventfd_signal(fd);
+  eventfd_trigger(fd);
   return 8;
 }
 /* -2 = not an eventfd. */
@@ -9356,10 +9619,14 @@ static long eventfd_read(int fd, void *buf, size_t n) {
       if (!atomic_compare_exchange_weak_explicit(&s->count, &c, c - take,
                                                 memory_order_acq_rel, memory_order_acquire))
         continue;
-      if (c == take)
-        eventfd_drain(fd);
-      else if (s->sem)
-        eventfd_signal(fd); /* keep the remaining count discoverable */
+      if (c == take) {
+        eventfd_clear(fd);
+        /* A writer may have added to the counter while we drained. */
+        if (atomic_load_explicit(&s->count, memory_order_relaxed))
+          eventfd_trigger(fd);
+      } else if (s->sem) {
+        eventfd_trigger(fd); /* keep the remaining count discoverable */
+      }
       memcpy(buf, &take, 8);
       return 8;
     }
@@ -9372,26 +9639,28 @@ static long eventfd_read(int fd, void *buf, size_t n) {
         continue;
       return fail(4);
     }
-    /* Clear a stale readiness token so a wakeup without a counter cannot
-     * spin this loop. */
+    /* Consume stale readiness so a wakeup without a counter cannot spin. */
     if (!atomic_load_explicit(&s->count, memory_order_relaxed))
-      eventfd_drain(fd);
+      eventfd_clear(fd);
   }
 }
-/* dup()/dup2()/fcntl(F_DUPFD) share the file description: both slots must
- * reference the same counter, and the old destination state is released. */
+/* dup()/dup2()/fcntl(F_DUPFD) share the same kqueue object and state. */
 static long eventfd_duplicate(int src, long dst) {
   if (dst < 0 || dst == src)
     return dst;
+  if (dst < EOM_EVENTFD_MAX && g_eventfd_state[dst]) {
+    eventfd_state_unref(g_eventfd_state[dst]);
+    g_eventfd_state[dst] = NULL;
+  }
   int writer = eom_eventfd_write_end(src);
   int old = eom_eventfd_write_end((int)dst);
   if (old >= 0) {
     close(old);
     g_eventfd_valid[dst] = 0;
   }
-  if (dst < EOM_EVENTFD_MAX && g_eventfd_state[dst]) {
-    eventfd_state_unref(g_eventfd_state[dst]);
-    g_eventfd_state[dst] = NULL;
+  if (src >= 0 && src < EOM_EVENTFD_MAX && g_eventfd_state[src] && dst < EOM_EVENTFD_MAX) {
+    g_eventfd_state[dst] = g_eventfd_state[src];
+    eventfd_state_ref(g_eventfd_state[dst]);
   }
   if (writer < 0 || dst >= EOM_EVENTFD_MAX)
     return dst;
@@ -9402,39 +9671,53 @@ static long eventfd_duplicate(int src, long dst) {
   }
   g_eventfd_wr[dst] = copy;
   g_eventfd_valid[dst] = 1;
-  g_eventfd_state[dst] = g_eventfd_state[src];
-  eventfd_state_ref(g_eventfd_state[dst]);
   return dst;
 }
 long hook_eventfd2(unsigned int initval, int flags) {
   if (flags & ~(1 | LINUX_O_CLOEXEC | LINUX_O_NONBLOCK))
     return fail(22);
-  int p[2];
-  if (eom_host_pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0)
+  const char *tmp = eom_tmp_root();
+  if ((!tmp || !*tmp) && eom_tmp_init(NULL) == 0)
+    tmp = eom_tmp_root();
+  if (!tmp || !*tmp)
+    tmp = "/tmp";
+  static _Atomic unsigned fifo_seq;
+  unsigned seq = atomic_fetch_add(&fifo_seq, 1) + 1;
+  char path[1200];
+  snprintf(path, sizeof(path), "%s/eom-eventfd-%d-%u.fifo", tmp, (int)getpid(), seq);
+  unlink(path);
+  if (mkfifo(path, 0600) < 0)
     return RET(-1);
-  int rfd = p[0];
-  eom_eventfd_state *s =
-      rfd >= 0 && rfd < EOM_EVENTFD_MAX
-          ? eventfd_state_new((flags & 1) != 0, (flags & LINUX_O_NONBLOCK) != 0, initval)
-          : NULL;
-  if (s) {
-    if (!(flags & LINUX_O_CLOEXEC) && fcntl(rfd, F_SETFD, 0) < 0) {
-      int saved = errno;
-      eventfd_state_unref(s);
-      close(p[0]);
-      close(p[1]);
-      return fail(to_linux_errno(saved));
-    }
-    g_eventfd_wr[rfd] = p[1];
-    g_eventfd_valid[rfd] = 1;
-    g_eventfd_state[rfd] = s;
-    if (initval)
-      eventfd_signal(rfd);
-    return rfd;
+  int fd = open(path, O_RDWR | O_NONBLOCK);
+  int saved = errno;
+  unlink(path);
+  if (fd < 0) {
+    errno = saved;
+    return RET(-1);
   }
-  close(p[0]);
-  close(p[1]);
-  return fail(24); /* EMFILE */
+  if (fd >= EOM_EVENTFD_MAX) {
+    close(fd);
+    return fail(24); /* EMFILE */
+  }
+  struct stat st;
+  eom_eventfd_state *s = NULL;
+  if (fstat(fd, &st) == 0)
+    s = eventfd_state_new((flags & 1) != 0, (flags & LINUX_O_NONBLOCK) != 0,
+                          initval, (uint64_t)st.st_ino, (uint64_t)st.st_dev);
+  if (!s) {
+    close(fd);
+    return fail(24);
+  }
+  if (fcntl(fd, F_SETFD, (flags & LINUX_O_CLOEXEC) ? FD_CLOEXEC : 0) < 0) {
+    int e = errno;
+    eventfd_state_unref(s);
+    close(fd);
+    return fail(to_linux_errno(e));
+  }
+  g_eventfd_state[fd] = s;
+  if (initval)
+    eventfd_trigger(fd);
+  return fd;
 }
 /* AIO do Linux emulado sobre um pipe: io_setup devolve o read end (que o
  * nginx registra no epoll) e guarda o write end na tabela do eventfd.
@@ -9722,6 +10005,7 @@ long hook_io_pgetevents(unsigned long ctx, long min_nr, long nr, void *events,
 #define EOM_EPOLLERR 0x008u
 #define EOM_EPOLLHUP 0x010u
 #define EOM_EPOLLRDHUP 0x2000u
+#define EOM_EPOLLEXCLUSIVE 0x10000000u
 #define EOM_EPOLLONESHOT 0x40000000u
 #define EOM_EPOLLET 0x80000000u
 /* struct epoll_event e "packed" so no x86-64; no arm64 o data fica no
@@ -9749,13 +10033,23 @@ static void epoll_event_put(void *p, uint32_t events, uint64_t data) {
 }
 /* kqueue silently updates an existing filter and only reports ENOENT for a
  * delete, so a bounded (epfd, fd) list backs Linux's EEXIST/ENOENT contract.
- * It is a hint, never authority for deletes: the kevent result still counts. */
+ * It is a hint, never authority for deletes: the kevent result still counts.
+ * EPOLLEXCLUSIVE registrations arbitrate ownership of the kqueue filter: one
+ * exclusive registration per fd is "applied" at a time and hands off after
+ * its event is consumed. */
 #define EOM_EPOLL_REG_MAX 4096
 static struct {
   int epfd, fd;
+  int exclusive, applied;
+  uint32_t events;
+  uint64_t data;
 } g_epoll_regs[EOM_EPOLL_REG_MAX];
 static int g_epoll_reg_count;
 static pthread_mutex_t g_epoll_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static void epoll_drop_filters(int epfd, int fd);
+static int epoll_reg_apply(int i);
+static void epoll_reg_unapply(int i);
+static int epoll_excl_served(int epfd, int fd);
 
 static int epoll_reg_find(int epfd, int fd) {
   for (int i = 0; i < g_epoll_reg_count; i++)
@@ -9763,16 +10057,46 @@ static int epoll_reg_find(int epfd, int fd) {
       return i;
   return -1;
 }
-static void epoll_reg_remove_at(int i) {
-  g_epoll_regs[i] = g_epoll_regs[--g_epoll_reg_count];
+/* Next exclusive registration for fd, cyclically after `after` (or from the
+ * start when after < 0). */
+static int epoll_reg_find_exclusive(int fd, int after) {
+  if (!g_epoll_reg_count)
+    return -1;
+  for (int k = 1; k <= g_epoll_reg_count; k++) {
+    int i = (after + k + g_epoll_reg_count) % g_epoll_reg_count;
+    if (g_epoll_regs[i].fd == fd && g_epoll_regs[i].exclusive)
+      return i;
+  }
+  return -1;
 }
-static int epoll_reg_add(int epfd, int fd) {
+static void epoll_reg_remove_at(int i) {
+  int fd = g_epoll_regs[i].fd;
+  int epfd = g_epoll_regs[i].epfd;
+  int exclusive = g_epoll_regs[i].exclusive;
+  int handoff = exclusive && g_epoll_regs[i].applied;
+  if (g_epoll_regs[i].applied)
+    epoll_reg_unapply(i);
+  g_epoll_regs[i] = g_epoll_regs[--g_epoll_reg_count];
+  if (exclusive)
+    (void)epoll_excl_served(epfd, fd);
+  if (handoff) {
+    int next = epoll_reg_find_exclusive(fd, -1);
+    if (next >= 0)
+      (void)epoll_reg_apply(next);
+  }
+}
+static int epoll_reg_add(int epfd, int fd, int exclusive, uint32_t events,
+                         uint64_t data) {
   if (g_epoll_reg_count >= EOM_EPOLL_REG_MAX)
-    return 0;
-  g_epoll_regs[g_epoll_reg_count].epfd = epfd;
-  g_epoll_regs[g_epoll_reg_count].fd = fd;
-  g_epoll_reg_count++;
-  return 1;
+    return -1;
+  int i = g_epoll_reg_count++;
+  g_epoll_regs[i].epfd = epfd;
+  g_epoll_regs[i].fd = fd;
+  g_epoll_regs[i].exclusive = exclusive;
+  g_epoll_regs[i].applied = 0;
+  g_epoll_regs[i].events = events;
+  g_epoll_regs[i].data = data;
+  return i;
 }
 /* Remove one registration; 1 when it existed. */
 static int epoll_reg_del(int epfd, int fd) {
@@ -9795,10 +10119,34 @@ static void epoll_reg_close(int fd) {
 }
 static void epoll_reg_dup(int oldfd, int newfd) {
   pthread_mutex_lock(&g_epoll_reg_lock);
-  int n = g_epoll_reg_count;
-  for (int i = 0; i < n; i++)
-    if (g_epoll_regs[i].fd == oldfd)
-      epoll_reg_add(g_epoll_regs[i].epfd, newfd);
+  int n = 1;
+  for (int i = 0; n && i < g_epoll_reg_count; i++)
+    if (g_epoll_regs[i].fd == oldfd) {
+      int ri = epoll_reg_add(g_epoll_regs[i].epfd, newfd,
+                             g_epoll_regs[i].exclusive, g_epoll_regs[i].events,
+                             g_epoll_regs[i].data);
+      if (ri >= 0 &&
+          (!g_epoll_regs[ri].exclusive ||
+           epoll_reg_find_exclusive(newfd, -1) == ri))
+        (void)epoll_reg_apply(ri);
+      n = g_epoll_reg_count;
+    }
+  pthread_mutex_unlock(&g_epoll_reg_lock);
+}
+/* The owner consumed an event: rotate the exclusive ownership so another
+ * epoll instance registered on the same fd is woken next. */
+static void epoll_reg_served(int epfd, int fd) {
+  pthread_mutex_lock(&g_epoll_reg_lock);
+  int i = epoll_reg_find(epfd, fd);
+  if (i >= 0 && g_epoll_regs[i].exclusive && g_epoll_regs[i].applied) {
+    epoll_reg_unapply(i);
+    if (!epoll_excl_served(epfd, fd)) {
+      /* No shared registry: hand the filter to the next local registration. */
+      int next = epoll_reg_find_exclusive(fd, i);
+      if (next >= 0)
+        (void)epoll_reg_apply(next);
+    }
+  }
   pthread_mutex_unlock(&g_epoll_reg_lock);
 }
 static void epoll_drop_filters(int epfd, int fd) {
@@ -9808,9 +10156,235 @@ static void epoll_drop_filters(int epfd, int fd) {
   EV_SET(&kev, (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
   (void)kevent(epfd, &kev, 1, NULL, 0, NULL);
 }
+static int epoll_reg_apply(int i) {
+  struct {
+    int epfd, fd;
+    int exclusive, applied;
+    uint32_t events;
+    uint64_t data;
+  } *g = &g_epoll_regs[i];
+  struct kevent kev[2];
+  int n = 0;
+  uint16_t kflags = EV_ADD | EV_ENABLE;
+  if (g->events & EOM_EPOLLET)
+    kflags |= EV_CLEAR;
+  if (g->events & EOM_EPOLLONESHOT)
+    kflags |= EV_ONESHOT;
+  void *ud = (void *)(uintptr_t)g->data;
+  if (g->events & (EOM_EPOLLIN | 0x002 | 0x040 | 0x080 | EOM_EPOLLRDHUP))
+    EV_SET(&kev[n++], (uintptr_t)g->fd, EVFILT_READ, kflags, 0, 0, ud);
+  if (g->events & (EOM_EPOLLOUT | 0x100 | 0x200))
+    EV_SET(&kev[n++], (uintptr_t)g->fd, EVFILT_WRITE, kflags, 0, 0, ud);
+  if (n && kevent(g->epfd, kev, n, NULL, 0, NULL) < 0)
+    return -1;
+  g->applied = 1;
+  return 0;
+}
+static void epoll_reg_unapply(int i) {
+  epoll_drop_filters(g_epoll_regs[i].epfd, g_epoll_regs[i].fd);
+  g_epoll_regs[i].applied = 0;
+}
+/* Cross-process EPOLLEXCLUSIVE ownership. The local table above decides
+ * which kqueue holds the filter, but several guest processes may watch the
+ * same object. A session-shared registry keyed by the target fd's
+ * (device, inode) holds one claim token per object: the claimer installs the
+ * filter, and after it serves an event (or closes the registration) the
+ * token is released and the next epoll_wait claims it lazily. A kqueue
+ * filter cannot be installed into another process's kqueue, so ownership
+ * moves only when that process next calls epoll_wait. */
+#define EOM_EXCL_ENTRIES 128
+typedef struct {
+  _Atomic uint64_t key;
+  _Atomic int32_t owner_pid;
+  _Atomic int32_t owner_epfd;
+} eom_excl_entry;
+typedef struct {
+  _Atomic uint32_t magic;
+  _Atomic uint32_t lock;
+  eom_excl_entry e[EOM_EXCL_ENTRIES];
+} eom_excl_registry;
+#define EOM_EXCL_MAGIC 0x454f4d45u /* "EOME" */
+static eom_excl_registry *g_excl_reg;
+static int g_excl_reg_state;
+
+static void excl_lock(_Atomic uint32_t *l) {
+  uint32_t self = (uint32_t)getpid() + 1;
+  for (;;) {
+    uint32_t expected = 0;
+    if (atomic_compare_exchange_weak_explicit(l, &expected, self,
+                                              memory_order_acquire,
+                                              memory_order_relaxed))
+      return;
+    if (expected) {
+      pid_t owner = (pid_t)(expected - 1);
+      if (kill(owner, 0) < 0 && errno == ESRCH &&
+          atomic_compare_exchange_strong_explicit(l, &expected, self,
+                                                 memory_order_acquire,
+                                                 memory_order_relaxed))
+        return;
+    }
+    sched_yield();
+  }
+}
+static void excl_unlock(_Atomic uint32_t *l) {
+  atomic_store_explicit(l, 0, memory_order_release);
+}
+static eom_excl_registry *excl_registry(void) {
+  if (g_excl_reg_state)
+    return g_excl_reg_state > 0 ? g_excl_reg : NULL;
+  const char *tmp = eom_tmp_root();
+  if ((!tmp || !*tmp) && eom_tmp_init(NULL) == 0)
+    tmp = eom_tmp_root();
+  if (!tmp || !*tmp)
+    tmp = "/tmp";
+  char path[1200];
+  snprintf(path, sizeof(path), "%s/eom-epoll-excl-%u.shm", tmp, (unsigned)getuid());
+  int fd = open(path, O_RDWR | O_CREAT, 0600);
+  if (fd < 0) {
+    g_excl_reg_state = -1;
+    return NULL;
+  }
+  if (flock(fd, LOCK_EX) < 0) {
+    close(fd);
+    g_excl_reg_state = -1;
+    return NULL;
+  }
+  size_t size = sizeof(eom_excl_registry);
+  struct stat st;
+  void *m = MAP_FAILED;
+  if (fstat(fd, &st) == 0) {
+    if ((size_t)st.st_size != size && ftruncate(fd, (off_t)size) < 0)
+      m = MAP_FAILED;
+    else
+      m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  }
+  flock(fd, LOCK_UN);
+  close(fd);
+  if (m == MAP_FAILED) {
+    g_excl_reg_state = -1;
+    return NULL;
+  }
+  g_excl_reg = m;
+  if (atomic_load_explicit(&g_excl_reg->magic, memory_order_acquire) !=
+      EOM_EXCL_MAGIC)
+    atomic_store_explicit(&g_excl_reg->magic, EOM_EXCL_MAGIC, memory_order_release);
+  g_excl_reg_state = 1;
+  return g_excl_reg;
+}
+static uint64_t excl_key(int fd) {
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st))
+    return 0;
+  uint64_t key = (uint64_t)st.st_ino * 0x9e3779b97f4a7c15ULL ^
+                 (uint64_t)(uint32_t)st.st_dev;
+  return key ? key : 1;
+}
+/* Registry lock held. */
+static eom_excl_entry *excl_find(eom_excl_registry *r, uint64_t key, int create) {
+  eom_excl_entry *free_slot = NULL;
+  for (int i = 0; i < EOM_EXCL_ENTRIES; i++) {
+    uint64_t k = atomic_load_explicit(&r->e[i].key, memory_order_relaxed);
+    if (k == key)
+      return &r->e[i];
+    if (!k && !free_slot)
+      free_slot = &r->e[i];
+  }
+  if (!create || !free_slot)
+    return NULL;
+  atomic_store_explicit(&free_slot->key, key, memory_order_relaxed);
+  atomic_store_explicit(&free_slot->owner_pid, 0, memory_order_relaxed);
+  atomic_store_explicit(&free_slot->owner_epfd, 0, memory_order_relaxed);
+  return free_slot;
+}
+static void excl_purge(eom_excl_entry *e) {
+  int pid = atomic_load_explicit(&e->owner_pid, memory_order_relaxed);
+  if (pid && kill(pid, 0) < 0 && errno == ESRCH) {
+    atomic_store_explicit(&e->owner_pid, 0, memory_order_relaxed);
+    atomic_store_explicit(&e->owner_epfd, 0, memory_order_relaxed);
+  }
+}
+static int excl_is_owner(eom_excl_entry *e, int epfd) {
+  return atomic_load_explicit(&e->owner_pid, memory_order_relaxed) == getpid() &&
+         atomic_load_explicit(&e->owner_epfd, memory_order_relaxed) == epfd;
+}
+static int excl_claim(eom_excl_entry *e, int epfd) {
+  int32_t expected = 0;
+  if (!atomic_compare_exchange_strong_explicit(&e->owner_pid, &expected,
+                                              (int32_t)getpid(),
+                                              memory_order_acq_rel,
+                                              memory_order_relaxed))
+    return 0;
+  atomic_store_explicit(&e->owner_epfd, (int32_t)epfd, memory_order_relaxed);
+  return 1;
+}
+static void excl_release(eom_excl_entry *e, int epfd) {
+  if (!excl_is_owner(e, epfd))
+    return;
+  atomic_store_explicit(&e->owner_epfd, 0, memory_order_relaxed);
+  atomic_store_explicit(&e->owner_pid, 0, memory_order_release);
+}
+/* Rotate one served/released registration. Registry lock held. */
+static void excl_served(eom_excl_registry *r, int epfd, int fd) {
+  uint64_t key = excl_key(fd);
+  eom_excl_entry *e = key ? excl_find(r, key, 0) : NULL;
+  if (e)
+    excl_release(e, epfd);
+}
+/* Release the claim of one registration. Returns 1 when the shared registry
+ * handled it, 0 when unavailable. The caller holds g_epoll_reg_lock. */
+static int epoll_excl_served(int epfd, int fd) {
+  eom_excl_registry *r = excl_registry();
+  if (!r)
+    return 0;
+  excl_lock(&r->lock);
+  excl_served(r, epfd, fd);
+  excl_unlock(&r->lock);
+  return 1;
+}
+/* Lazy ownership re-application: a process that becomes the owner while it
+ * was not waiting applies the kqueue filter here, at its next epoll_wait. */
+static void epoll_excl_sync(void) {
+  eom_excl_registry *r = excl_registry();
+  if (!r)
+    return;
+  pthread_mutex_lock(&g_epoll_reg_lock);
+  excl_lock(&r->lock);
+  for (int i = 0; i < g_epoll_reg_count; i++) {
+    if (!g_epoll_regs[i].exclusive)
+      continue;
+    uint64_t key = excl_key(g_epoll_regs[i].fd);
+    eom_excl_entry *e = key ? excl_find(r, key, 1) : NULL;
+    if (!e) {
+      if (g_epoll_regs[i].applied)
+        epoll_reg_unapply(i);
+      continue;
+    }
+    excl_purge(e);
+    int mine = excl_is_owner(e, g_epoll_regs[i].epfd);
+    if (!mine && atomic_load_explicit(&e->owner_pid, memory_order_relaxed) == 0)
+      mine = excl_claim(e, g_epoll_regs[i].epfd);
+    if (mine) {
+      if (!g_epoll_regs[i].applied)
+        (void)epoll_reg_apply(i);
+    } else if (g_epoll_regs[i].applied) {
+      epoll_reg_unapply(i);
+    }
+  }
+  excl_unlock(&r->lock);
+  pthread_mutex_unlock(&g_epoll_reg_lock);
+}
+static pthread_once_t epoll_reg_once = PTHREAD_ONCE_INIT;
+static void epoll_reg_child(void) {
+  /* The child shares kqueues with the parent but must not unapply the
+   * parent's filters; it rebuilds its own bookkeeping. */
+  g_epoll_reg_count = 0;
+  g_epoll_reg_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+}
+static void epoll_reg_atfork(void) { pthread_atfork(NULL, NULL, epoll_reg_child); }
 long hook_epoll_create1(int flags) {
   if (flags & ~LINUX_O_CLOEXEC)
     return fail(22);
+  pthread_once(&epoll_reg_once, epoll_reg_atfork);
   int kq = kqueue();
   if (kq < 0)
     return RET(-1);
@@ -9837,45 +10411,59 @@ long hook_epoll_ctl(int epfd, int op, int fd, void *event) {
     return fail(14);
   struct eom_epoll_event _ev = epoll_event_get(event);
   struct eom_epoll_event *ev = &_ev;
+  int excl = (ev->events & EOM_EPOLLEXCLUSIVE) != 0;
+  /* Linux: exclusive wakeup is an ADD-time attribute and cannot be
+   * combined with EPOLLONESHOT. */
+  if (excl && (op != 1 || (ev->events & EOM_EPOLLONESHOT)))
+    return fail(22);
   if (op == 3) { /* EPOLL_CTL_MOD */
     pthread_mutex_lock(&g_epoll_reg_lock);
-    int known = epoll_reg_find(epfd, fd) >= 0;
-    pthread_mutex_unlock(&g_epoll_reg_lock);
-    if (!known)
+    int i = epoll_reg_find(epfd, fd);
+    if (i < 0) {
+      pthread_mutex_unlock(&g_epoll_reg_lock);
       return fail(2); /* ENOENT */
-    epoll_drop_filters(epfd, fd);
-  } else if (op != 1) {
+    }
+    epoll_reg_unapply(i);
+    g_epoll_regs[i].events = ev->events;
+    g_epoll_regs[i].data = ev->data;
+    int rc = epoll_reg_apply(i);
+    pthread_mutex_unlock(&g_epoll_reg_lock);
+    return rc < 0 ? RET(-1) : 0;
+  }
+  if (op != 1)
     return fail(22);
-  } else { /* EPOLL_CTL_ADD */
-    pthread_mutex_lock(&g_epoll_reg_lock);
-    int dup_add = epoll_reg_find(epfd, fd) >= 0;
+  pthread_mutex_lock(&g_epoll_reg_lock);
+  if (epoll_reg_find(epfd, fd) >= 0) {
     pthread_mutex_unlock(&g_epoll_reg_lock);
-    if (dup_add)
-      return fail(17); /* EEXIST */
+    return fail(17); /* EEXIST */
   }
-  struct kevent kev[2];
-  int n = 0;
-  uint16_t kflags = EV_ADD | EV_ENABLE;
-  if (ev->events & EOM_EPOLLET)
-    kflags |= EV_CLEAR;
-  if (ev->events & EOM_EPOLLONESHOT)
-    kflags |= EV_ONESHOT;
-  void *ud = (void *)(uintptr_t)ev->data;
-  if (ev->events & (EOM_EPOLLIN | 0x002 | 0x040 | 0x080 | EOM_EPOLLRDHUP))
-    EV_SET(&kev[n++], (uintptr_t)fd, EVFILT_READ, kflags, 0, 0, ud);
-  if (ev->events & (EOM_EPOLLOUT | 0x100 | 0x200))
-    EV_SET(&kev[n++], (uintptr_t)fd, EVFILT_WRITE, kflags, 0, 0, ud);
-  if (n && kevent(epfd, kev, n, NULL, 0, NULL) < 0)
-    return RET(-1);
-  /* Linux registers the fd even with no data filter (async-io arms an
-   * EPOLLONESHOT-only interest first and arms it later with MOD), so the
-   * bookkeeping cannot depend on kevent having run. */
-  if (op == 1) {
-    pthread_mutex_lock(&g_epoll_reg_lock);
-    epoll_reg_add(epfd, fd);
-    pthread_mutex_unlock(&g_epoll_reg_lock);
+  int i = epoll_reg_add(epfd, fd, excl, ev->events, ev->data);
+  int rc = 0;
+  if (i < 0) {
+    rc = -1;
+  } else if (!excl) {
+    rc = epoll_reg_apply(i);
+  } else {
+    uint64_t key = excl_key(fd);
+    eom_excl_registry *R = excl_registry();
+    if (!R || !key) {
+      rc = epoll_reg_apply(i);
+    } else {
+      excl_lock(&R->lock);
+      eom_excl_entry *e = excl_find(R, key, 1);
+      excl_purge(e);
+      int mine = excl_is_owner(e, epfd);
+      if (!mine && atomic_load_explicit(&e->owner_pid, memory_order_relaxed) == 0)
+        mine = excl_claim(e, epfd);
+      if (mine)
+        rc = epoll_reg_apply(i);
+      excl_unlock(&R->lock);
+    }
   }
-  return 0;
+  pthread_mutex_unlock(&g_epoll_reg_lock);
+  if (i < 0)
+    return fail(12); /* ENOMEM: registration table full */
+  return rc < 0 ? RET(-1) : 0;
 }
 static long epoll_wait_common(int epfd, void *events, int maxevents,
                               const struct timespec *timeout) {
@@ -9883,6 +10471,7 @@ static long epoll_wait_common(int epfd, void *events, int maxevents,
     return fail(22);
   if (!events)
     return fail(14);
+  epoll_excl_sync();
   char *out = events;
   int total = 0;
   uint64_t deadline = 0;
@@ -9935,6 +10524,7 @@ static long epoll_wait_common(int epfd, void *events, int maxevents,
       }
       epoll_event_put(out + (size_t)(total + i) * EOM_EPOLL_EVENT_SIZE, ev,
                       (uint64_t)(uintptr_t)kev[i].udata);
+      epoll_reg_served(epfd, (int)kev[i].ident);
     }
     total += n;
     if (n < want)
@@ -9972,7 +10562,7 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   long r;
   if (nl_is_fd(fd))
     r = nl_sendto(fd, buf, n);
-  else if (eom_eventfd_write_end(fd) >= 0)
+  else if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_state[fd])
     r = eventfd_write(fd, buf, n);
   else
     r = RET(write(fd, buf, n));
@@ -10050,13 +10640,15 @@ long hook_close_fd(int fd) {
   if (fd >= 0 && fd < EOM_PERF_MAX)
     g_perf[fd].valid = 0;
   io_uring_close(fd);
-  if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_valid[fd]) {
-    close(g_eventfd_wr[fd]);
-    g_eventfd_wr[fd] = -1;
-    g_eventfd_valid[fd] = 0;
+  if (fd >= 0 && fd < EOM_EVENTFD_MAX) {
     if (g_eventfd_state[fd]) {
       eventfd_state_unref(g_eventfd_state[fd]);
       g_eventfd_state[fd] = NULL;
+    }
+    if (g_eventfd_valid[fd]) {
+      close(g_eventfd_wr[fd]);
+      g_eventfd_wr[fd] = -1;
+      g_eventfd_valid[fd] = 0;
     }
   }
   if (nl_is_fd(fd))
@@ -10244,7 +10836,7 @@ long hook_dup2(int oldfd, int newfd) {
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
   if (fd == eom_session_fd())
     return fail(9);
-  if (eom_eventfd_write_end(fd) >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_state[fd]) {
+  if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_state[fd]) {
     if (cmd == 3) /* F_GETFL */
       return atomic_load_explicit(&g_eventfd_state[fd]->nonblock, memory_order_relaxed)
                  ? O_NONBLOCK
@@ -11423,6 +12015,21 @@ static int peer_socket_path(int pid, char *out, size_t cap) {
   snprintf(out, cap, "%s/%d.sock", g_peer_dir, pid);
   return 0;
 }
+/* Maps of another guest process of this session, through its authorized
+ * peer service. Returns -ESRCH when the pid has no service (or is not a
+ * guest process). */
+long eom_peer_proc_for_pid(int pid, uint32_t kind, uint32_t arg, char **out,
+                           size_t *len) {
+  char path[EOM_PATH_CAP];
+  if (pid <= 0 || peer_socket_path(pid, path, sizeof(path)) || access(path, F_OK))
+    return -ESRCH;
+  int fd = eom_peer_connect(path);
+  if (fd < 0)
+    return -ESRCH;
+  long r = eom_peer_proc_arg(fd, kind, arg, out, len);
+  eom_peer_close(fd);
+  return r;
+}
 static int g_peer_listen_fd = -1;
 static int g_peer_started;
 static pthread_mutex_t g_peer_start_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -11432,6 +12039,61 @@ static void peer_after_fork_child(void) {
   g_peer_listen_fd = -1;
   g_peer_dir[0] = 0;
   g_peer_start_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+}
+extern int eom_proc_maps_string(int pid, int smaps, char **out, size_t *len);
+extern int eom_proc_status_string(int pid, char **out, size_t *len);
+extern int eom_proc_stat_string(int pid, char **out, size_t *len);
+extern int eom_proc_statm_string(int pid, char **out, size_t *len);
+extern int eom_proc_task_stat_string(int pid, int tid, char **out, size_t *len);
+extern int eom_proc_task_status_string(int pid, int tid, char **out, size_t *len);
+extern int eom_proc_fdinfo_string(int fd, char **out, size_t *len);
+extern int eom_proc_fdinfo_list(char **out, size_t *len);
+static int peer_proc_out(uint32_t kind, uint32_t arg, char **out, size_t *len) {
+  switch (kind) {
+  case EOM_PEER_KIND_MAPS:
+  case EOM_PEER_KIND_SMAPS:
+    return eom_proc_maps_string(getpid(), kind == EOM_PEER_KIND_SMAPS, out, len)
+               ? -EIO
+               : 0;
+  case EOM_PEER_KIND_STATUS:
+    return eom_proc_status_string(getpid(), out, len) ? -EIO : 0;
+  case EOM_PEER_KIND_STAT:
+    return eom_proc_stat_string(getpid(), out, len) ? -EIO : 0;
+  case EOM_PEER_KIND_STATM:
+    return eom_proc_statm_string(getpid(), out, len) ? -EIO : 0;
+  case EOM_PEER_KIND_TASK_STAT:
+  case EOM_PEER_KIND_TASK_STATUS: {
+    pthread_t thread;
+    int tid = (int)arg;
+    if (tid <= 0 || (tid != getpid() && eom_guest_tid_to_pthread(tid, &thread)))
+      return -ESRCH;
+    return (kind == EOM_PEER_KIND_TASK_STAT
+                ? eom_proc_task_stat_string(getpid(), tid, out, len)
+                : eom_proc_task_status_string(getpid(), tid, out, len))
+               ? -EIO
+               : 0;
+  }
+  case EOM_PEER_KIND_FDINFO:
+    return eom_proc_fdinfo_string((int)arg, out, len) ? -EBADF : 0;
+  case EOM_PEER_KIND_FDINFO_DIR:
+    return eom_proc_fdinfo_list(out, len) ? -EIO : 0;
+  case EOM_PEER_KIND_TASK: {
+    extern int eom_guest_thread_list(int *tids, int max);
+    int tids[256];
+    int n = eom_guest_thread_list(tids, 256);
+    char *data = malloc((size_t)(n > 0 ? n : 1) * 16);
+    if (!data)
+      return -ENOMEM;
+    size_t k = 0;
+    for (int i = 0; i < n; i++)
+      k += (size_t)snprintf(data + k, (size_t)(n > 0 ? n : 1) * 16 - k, "%d\n", tids[i]);
+    *out = data;
+    *len = k;
+    return 0;
+  }
+  default:
+    return -EINVAL;
+  }
 }
 static void *peer_server_main(void *arg) {
   int lfd = (int)(intptr_t)arg;
@@ -11453,7 +12115,7 @@ static void *peer_server_main(void *arg) {
       eom_peer_close(cfd);
       continue;
     }
-    while (eom_peer_serve_vm(cfd, eom_proc_vm_addr_ok) == 0) {
+    while (eom_peer_serve_vm(cfd, eom_proc_vm_addr_ok, peer_proc_out) == 0) {
     }
     eom_peer_close(cfd);
   }
@@ -13841,7 +14503,11 @@ static struct {
 static pthread_mutex_t g_shmat_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int ipc_dir(const char *kind, char *out, size_t n) {
-  const char *tmp = eom_tmp_root();
+  /* Shared X11 sessions put SysV segments in one per-user directory so the
+   * (possibly shared) eomxserver can attach them for MIT-SHM. */
+  const char *tmp = getenv("EOM_IPC_ROOT");
+  if (!tmp || !*tmp)
+    tmp = eom_tmp_root();
   if (!tmp || !*tmp) {
     errno = ENOENT;
     return -1;
@@ -14157,9 +14823,10 @@ long hook_shmctl(int shmid, int cmd, void *buf) {
   long r = 0;
   switch (cmd) {
   case 0: { /* IPC_RMID */
-    char seg[EOM_PATH_CAP];
-    snprintf(seg, sizeof(seg), "%s/%d", dir, shmid);
-    unlink(seg);
+    /* Keep the backing file: like Linux, a removed segment stays alive
+     * while other processes (the X server for MIT-SHM, other clients)
+     * still have it mapped. eomxserver garbage-collects orphans on its
+     * next start. */
     memmove(&v[pos], &v[pos + 1], (size_t)(count - pos - 1) * sizeof(v[0]));
     ipc_reg_save(reg, v, count - 1);
     break;

@@ -1,6 +1,7 @@
 #include "vulkan_bridge.h"
 #include "vulkan_guest.h"
 #include "guest_drm.h"
+#include "host_compat.h"
 #include <stddef.h>
 #include <unistd.h>
 #ifdef EOM_VK_TEST_TRANSPORT
@@ -208,7 +209,9 @@ VkResult vkGetImageDrmFormatModifierPropertiesEXT(VkDevice device, uint64_t imag
 
 VkResult vkCreateInstance(const VkInstanceCreateInfo *create_info,
                           const VkAllocationCallbacks *allocator, VkInstance *instance) {
-  /* XCB and Xlib use the same XQuartz window IDs and offscreen swapchain. */
+  /* XCB and Xlib use the same XQuartz window IDs and offscreen swapchain.
+   * Wayland is kept in the list: the host translates it to a headless (or
+   * Metal) surface and never passes it to the ICD. */
   VkInstanceCreateInfo translated;
   const char *extensions[32];
   if (create_info && create_info->enabledExtensionCount <= 32 &&
@@ -374,6 +377,234 @@ VkResult vkCreateMetalSurfaceEXT(VkInstance instance,
   return vulkan_call(&request);
 }
 
+/* ---- Wayland presentation for Vulkan -------------------------------
+ * The guest owns the Wayland connection and wl_surface. The host renders
+ * through MoltenVK into an offscreen image and reads it back into the
+ * wl_shm buffer we pass on present; we attach and commit it here. All
+ * Wayland entry points are resolved with dlopen so the shim keeps building
+ * without wayland-client headers or link-time dependencies. */
+extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
+extern void *malloc(unsigned long);
+extern void free(void *);
+extern void *mmap(void *, unsigned long, int, int, int, long);
+extern int munmap(void *, unsigned long);
+extern int close(int);
+extern int memfd_create(const char *, unsigned);
+
+#if defined(__APPLE__)
+/* The host has no memfd_create; the host test binaries link the compat
+ * implementation from src/lib/sys/host_compat.c. */
+int memfd_create(const char *name, unsigned flags)
+{
+  return eom_host_memfd(name, flags);
+}
+#endif
+
+typedef struct {
+  uint64_t surface;
+  void *display;
+  void *wl_surface;
+  void *shm;
+  void *queue;
+} eom_vkwl_surface;
+#define EOM_VK_WL_SURFACES 8
+static eom_vkwl_surface vkwl_surfaces[EOM_VK_WL_SURFACES];
+typedef struct {
+  uint64_t swapchain;
+  eom_vkwl_surface *surface;
+  uint32_t width, height;
+} eom_vkwl_swapchain;
+#define EOM_VK_WL_SWAPCHAINS 8
+static eom_vkwl_swapchain vkwl_swapchains[EOM_VK_WL_SWAPCHAINS];
+
+typedef void *(*vkwl_marshal_t)(void *, unsigned, const void *, unsigned, unsigned, ...);
+typedef int (*vkwl_add_listener_t)(void *, const void *, void *);
+typedef unsigned (*vkwl_get_version_t)(void *);
+typedef void (*vkwl_destroy_t)(void *);
+typedef void *(*vkwl_create_queue_t)(void *);
+typedef void (*vkwl_set_queue_t)(void *, void *);
+typedef int (*vkwl_roundtrip_queue_t)(void *, void *);
+typedef int (*vkwl_dispatch_queue_pending_t)(void *, void *);
+typedef int (*vkwl_flush_t)(void *);
+static vkwl_marshal_t vkwl_marshal;
+static vkwl_add_listener_t vkwl_add_listener;
+static vkwl_get_version_t vkwl_get_version;
+static vkwl_destroy_t vkwl_proxy_destroy;
+static vkwl_create_queue_t vkwl_create_queue;
+static vkwl_set_queue_t vkwl_set_queue;
+static vkwl_roundtrip_queue_t vkwl_roundtrip_queue;
+static vkwl_dispatch_queue_pending_t vkwl_dispatch_queue_pending;
+static vkwl_flush_t vkwl_flush;
+static void *vkwl_lib, *vkwl_shm_interface, *vkwl_registry_interface;
+static void *vkwl_shm_pool_interface, *vkwl_buffer_interface;
+
+static int vkwl_load(void) {
+  if (!vkwl_lib)
+    vkwl_lib = dlopen("libwayland-client.so.0", 2);
+  if (!vkwl_lib)
+    return 0;
+  if (!vkwl_marshal) {
+    vkwl_marshal = (vkwl_marshal_t)dlsym(vkwl_lib, "wl_proxy_marshal_flags");
+    vkwl_add_listener = (vkwl_add_listener_t)dlsym(vkwl_lib, "wl_proxy_add_listener");
+    vkwl_get_version = (vkwl_get_version_t)dlsym(vkwl_lib, "wl_proxy_get_version");
+    vkwl_proxy_destroy = (vkwl_destroy_t)dlsym(vkwl_lib, "wl_proxy_destroy");
+    vkwl_create_queue = (vkwl_create_queue_t)dlsym(vkwl_lib, "wl_display_create_queue");
+    vkwl_set_queue = (vkwl_set_queue_t)dlsym(vkwl_lib, "wl_proxy_set_queue");
+    vkwl_roundtrip_queue =
+        (vkwl_roundtrip_queue_t)dlsym(vkwl_lib, "wl_display_roundtrip_queue");
+    vkwl_dispatch_queue_pending =
+        (vkwl_dispatch_queue_pending_t)dlsym(vkwl_lib, "wl_display_dispatch_queue_pending");
+    vkwl_flush = (vkwl_flush_t)dlsym(vkwl_lib, "wl_display_flush");
+    vkwl_shm_interface = dlsym(vkwl_lib, "wl_shm_interface");
+    vkwl_registry_interface = dlsym(vkwl_lib, "wl_registry_interface");
+    vkwl_shm_pool_interface = dlsym(vkwl_lib, "wl_shm_pool_interface");
+    vkwl_buffer_interface = dlsym(vkwl_lib, "wl_buffer_interface");
+  }
+  return vkwl_marshal && vkwl_add_listener && vkwl_get_version && vkwl_proxy_destroy &&
+         vkwl_create_queue && vkwl_set_queue && vkwl_roundtrip_queue &&
+         vkwl_dispatch_queue_pending && vkwl_flush && vkwl_shm_interface &&
+         vkwl_registry_interface && vkwl_shm_pool_interface && vkwl_buffer_interface;
+}
+
+struct eom_vkwl_registry_listener {
+  void (*global)(void *, void *, unsigned, const char *, unsigned);
+  void (*global_remove)(void *, void *, unsigned);
+};
+static void vkwl_global(void *data, void *registry, unsigned name, const char *interface,
+                        unsigned version) {
+  eom_vkwl_surface *s = data;
+  (void)version;
+  if (!s->shm && name_eq(interface, "wl_shm"))
+    s->shm = vkwl_marshal(registry, 0 /* bind */, vkwl_shm_interface,
+                         vkwl_get_version(registry), 0, name,
+                         *(const char *const *)vkwl_shm_interface, 1, 0);
+}
+static void vkwl_global_remove(void *data, void *registry, unsigned name) {
+  (void)data;
+  (void)registry;
+  (void)name;
+}
+static const struct eom_vkwl_registry_listener vkwl_registry_listener = {
+    vkwl_global, vkwl_global_remove};
+
+static int vkwl_ensure_shm(eom_vkwl_surface *s) {
+  if (s->shm)
+    return 1;
+  if (!vkwl_load() || !s->display)
+    return 0;
+  if (!s->queue)
+    s->queue = vkwl_create_queue(s->display);
+  if (!s->queue)
+    return 0;
+  void *registry = vkwl_marshal(s->display, 1 /* get_registry */, vkwl_registry_interface,
+                                vkwl_get_version(s->display), 0, 0);
+  if (!registry)
+    return 0;
+  vkwl_set_queue(registry, s->queue);
+  vkwl_add_listener(registry, &vkwl_registry_listener, s);
+  int rt = vkwl_roundtrip_queue(s->display, s->queue);
+  vkwl_proxy_destroy(registry);
+  return s->shm != 0 && rt >= 0;
+}
+
+#define EOM_VK_WL_SLOTS 3
+typedef struct {
+  void *buffer;
+  unsigned char *map;
+  unsigned long size;
+  int busy, width, height;
+} eom_vkwl_slot;
+static eom_vkwl_slot vkwl_slots[EOM_VK_WL_SLOTS];
+static unsigned vkwl_slot_next;
+struct eom_vkwl_buffer_listener {
+  void (*release)(void *, void *);
+};
+static void vkwl_buffer_release(void *data, void *buffer) {
+  (void)buffer;
+  ((eom_vkwl_slot *)data)->busy = 0;
+}
+static const struct eom_vkwl_buffer_listener vkwl_buffer_listener = {
+    vkwl_buffer_release};
+
+static eom_vkwl_slot *vkwl_slot_get(eom_vkwl_surface *surface, int w, int h) {
+  unsigned long size = (unsigned long)w * (unsigned long)h * 4;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    for (unsigned k = 0; k < EOM_VK_WL_SLOTS; k++) {
+      eom_vkwl_slot *s = &vkwl_slots[(vkwl_slot_next + k) % EOM_VK_WL_SLOTS];
+      if (s->busy)
+        continue;
+      if (s->buffer && (s->width != w || s->height != h)) {
+        vkwl_marshal(s->buffer, 0 /* destroy */, 0, vkwl_get_version(s->buffer), 1);
+        munmap(s->map, s->size);
+        s->buffer = 0;
+        s->map = 0;
+      }
+      if (!s->buffer) {
+        void *map, *pool, *buffer;
+        int fd = memfd_create("eom-vk-wayland", 1);
+        if (fd < 0)
+          return 0;
+        if (ftruncate(fd, (long)size)) {
+          close(fd);
+          return 0;
+        }
+        map = mmap(0, size, 3, 1, fd, 0);
+        pool = vkwl_marshal(surface->shm, 0 /* create_pool */, vkwl_shm_pool_interface,
+                            vkwl_get_version(surface->shm), 0, 0, fd, (int)size);
+        buffer = pool ? vkwl_marshal(pool, 0 /* create_buffer */, vkwl_buffer_interface,
+                                    vkwl_get_version(pool), 0, 0, 0, w, h, w * 4, 0)
+                      : 0;
+        if (pool)
+          vkwl_marshal(pool, 1 /* destroy */, 0, vkwl_get_version(pool), 1);
+        close(fd);
+        if (map == (void *)-1 || !buffer) {
+          if (map != (void *)-1)
+            munmap(map, size);
+          return 0;
+        }
+        s->buffer = buffer;
+        s->map = map;
+        s->size = size;
+        s->width = w;
+        s->height = h;
+        vkwl_set_queue(buffer, surface->queue);
+        vkwl_add_listener(buffer, &vkwl_buffer_listener, s);
+      }
+      s->busy = 1;
+      vkwl_slot_next = (unsigned)(s - vkwl_slots) + 1;
+      return s;
+    }
+    vkwl_dispatch_queue_pending(surface->display, surface->queue);
+    vkwl_roundtrip_queue(surface->display, surface->queue);
+  }
+  return 0;
+}
+
+static void vkwl_commit(eom_vkwl_surface *surface, eom_vkwl_slot *slot) {
+  vkwl_marshal(surface->wl_surface, 1 /* attach */, 0,
+               vkwl_get_version(surface->wl_surface), 0, slot->buffer, 0, 0);
+  vkwl_marshal(surface->wl_surface, 2 /* damage */, 0,
+               vkwl_get_version(surface->wl_surface), 0, 0, 0, slot->width,
+               slot->height);
+  vkwl_marshal(surface->wl_surface, 6 /* commit */, 0,
+               vkwl_get_version(surface->wl_surface), 0);
+  vkwl_flush(surface->display);
+}
+
+static eom_vkwl_surface *vkwl_surface_find(uint64_t token) {
+  for (int i = 0; i < EOM_VK_WL_SURFACES; i++)
+    if (vkwl_surfaces[i].surface == token)
+      return &vkwl_surfaces[i];
+  return 0;
+}
+static eom_vkwl_swapchain *vkwl_swapchain_find(uint64_t token) {
+  for (int i = 0; i < EOM_VK_WL_SWAPCHAINS; i++)
+    if (vkwl_swapchains[i].swapchain == token)
+      return &vkwl_swapchains[i];
+  return 0;
+}
+
 VkResult vkCreateXlibSurfaceKHR(VkInstance instance, const VkXlibSurfaceCreateInfoKHR *create_info,
                                 const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface) {
   eom_vulkan_request request = {.operation = EOM_VK_CREATE_XLIB_SURFACE,
@@ -414,6 +645,13 @@ void vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
       .operation = EOM_VK_DESTROY_SURFACE,
       .argument = {(uintptr_t)instance, surface, (uintptr_t)allocator, 0, 0, 0}};
   (void)vulkan_call(&request);
+  eom_vkwl_surface *gone = vkwl_surface_find((uint64_t)surface);
+  if (gone) {
+    for (int i = 0; i < EOM_VK_WL_SWAPCHAINS; i++)
+      if (vkwl_swapchains[i].surface == gone)
+        vkwl_swapchains[i] = (eom_vkwl_swapchain){0};
+    *gone = (eom_vkwl_surface){0};
+  }
 }
 
 void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice device, uint32_t *count,
@@ -536,7 +774,21 @@ VkResult vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *c
   eom_vulkan_request request = {.operation = EOM_VK_CREATE_SWAPCHAIN,
                                 .argument = {(uintptr_t)device, (uintptr_t)create_info,
                                              (uintptr_t)allocator, (uintptr_t)swapchain, 0, 0}};
-  return vulkan_call(&request);
+  VkResult result = vulkan_call(&request);
+  if (result == VK_SUCCESS && create_info && swapchain && *swapchain) {
+    eom_vkwl_surface *surface = vkwl_surface_find((uint64_t)create_info->surface);
+    if (surface) {
+      for (int i = 0; i < EOM_VK_WL_SWAPCHAINS; i++)
+        if (!vkwl_swapchains[i].swapchain) {
+          vkwl_swapchains[i].swapchain = *swapchain;
+          vkwl_swapchains[i].surface = surface;
+          vkwl_swapchains[i].width = create_info->imageExtent.width;
+          vkwl_swapchains[i].height = create_info->imageExtent.height;
+          break;
+        }
+    }
+  }
+  return result;
 }
 
 VkResult vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t *count,
@@ -553,9 +805,32 @@ void vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
       .operation = EOM_VK_DESTROY_SWAPCHAIN,
       .argument = {(uintptr_t)device, swapchain, (uintptr_t)allocator, 0, 0, 0}};
   (void)vulkan_call(&request);
+  for (int i = 0; i < EOM_VK_WL_SWAPCHAINS; i++)
+    if (vkwl_swapchains[i].swapchain == (uint64_t)swapchain)
+      vkwl_swapchains[i] = (eom_vkwl_swapchain){0};
 }
 
 VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *present_info) {
+  eom_vkwl_swapchain *wayland = 0;
+  if (present_info && present_info->swapchainCount == 1 && present_info->pSwapchains)
+    wayland = vkwl_swapchain_find((uint64_t)present_info->pSwapchains[0]);
+  if (wayland && wayland->surface && wayland->width && wayland->height &&
+      vkwl_ensure_shm(wayland->surface)) {
+    eom_vkwl_slot *slot = vkwl_slot_get(wayland->surface, (int)wayland->width,
+                                       (int)wayland->height);
+    if (slot) {
+      eom_vulkan_request request = {
+          .operation = EOM_VK_QUEUE_PRESENT,
+          .argument = {(uintptr_t)queue, (uintptr_t)present_info, (uintptr_t)slot->map,
+                       slot->size, 0, 0}};
+      VkResult result = vulkan_call(&request);
+      if (result == VK_SUCCESS)
+        vkwl_commit(wayland->surface, slot);
+      else
+        slot->busy = 0;
+      return result;
+    }
+  }
   eom_vulkan_request request = {
       .operation = EOM_VK_QUEUE_PRESENT,
       .argument = {(uintptr_t)queue, (uintptr_t)present_info, 0, 0, 0, 0}};
@@ -605,8 +880,12 @@ VkResult vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *cou
 VkResult vkEnumerateInstanceLayerProperties(uint32_t *count, void *properties);
 VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice device, const char *layer,
                                               uint32_t *count, void *properties);
-VkResult vkCreateWaylandSurfaceKHR(VkInstance instance, const void *create_info,
-                                   const void *allocator, VkSurfaceKHR *surface);
+VkResult vkCreateWaylandSurfaceKHR(VkInstance instance,
+                                   const VkWaylandSurfaceCreateInfoKHR *create_info,
+                                   const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
+VkBool32 vkGetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice device,
+                                                          uint32_t queue_family,
+                                                          void *display);
 VkResult vkCreateDisplayPlaneSurfaceKHR(VkInstance instance, const void *create_info,
                                         const void *allocator, VkSurfaceKHR *surface);
 void vkGetPhysicalDeviceProperties2(VkPhysicalDevice device, void *properties);
@@ -1591,7 +1870,9 @@ static void *eom_vk_proc(const char *name) {
       EOM_VK_PROC(vkEnumerateInstanceExtensionProperties),
       EOM_VK_PROC(vkEnumerateInstanceLayerProperties),
       EOM_VK_PROC(vkEnumerateDeviceExtensionProperties),
-      EOM_VK_PROC(vkCreateWaylandSurfaceKHR), EOM_VK_PROC(vkCreateDisplayPlaneSurfaceKHR),
+      EOM_VK_PROC(vkCreateWaylandSurfaceKHR),
+      EOM_VK_PROC(vkGetPhysicalDeviceWaylandPresentationSupportKHR),
+      EOM_VK_PROC(vkCreateDisplayPlaneSurfaceKHR),
       EOM_VK_PROC(vkGetPhysicalDeviceProperties2),
       EOM_VK_PROC(vkGetPhysicalDeviceQueueFamilyProperties2),
       EOM_VK_PROC(vkGetPhysicalDeviceDisplayPropertiesKHR),
@@ -1695,7 +1976,8 @@ static void *eom_vk_proc(const char *name) {
  * Metal surfaces stay internal: tools such as vulkaninfo wire a surface
  * callback for every advertised extension and would call a NULL one. */
 static const char *const instance_extensions[] = {
-    "VK_KHR_surface", "VK_KHR_xlib_surface", VK_KHR_XCB_SURFACE_EXTENSION_NAME, NULL};
+    "VK_KHR_surface", "VK_KHR_xlib_surface", VK_KHR_XCB_SURFACE_EXTENSION_NAME,
+    VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME, NULL};
 
 VkResult vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *count,
                                                 void *properties) {
@@ -1742,14 +2024,42 @@ VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice device, const cha
   return vulkan_call(&request);
 }
 
-VkResult vkCreateWaylandSurfaceKHR(VkInstance instance, const void *create_info,
-                                   const void *allocator, VkSurfaceKHR *surface) {
-  (void)instance;
-  (void)create_info;
-  (void)allocator;
-  if (surface)
-    *surface = 0;
-  return VK_ERROR_EXTENSION_NOT_PRESENT;
+VkResult vkCreateWaylandSurfaceKHR(VkInstance instance,
+                                   const VkWaylandSurfaceCreateInfoKHR *create_info,
+                                   const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface) {
+  if (!create_info || !surface ||
+      create_info->sType != VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR ||
+      create_info->pNext || create_info->flags || !create_info->display ||
+      !create_info->surface)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  eom_vulkan_request request = {.operation = EOM_VK_CREATE_WAYLAND_SURFACE,
+                                .argument = {(uintptr_t)instance, (uintptr_t)create_info,
+                                             (uintptr_t)surface, (uintptr_t)allocator, 0, 0}};
+  VkResult result = vulkan_call(&request);
+  if (result == VK_SUCCESS && *surface) {
+    eom_vkwl_surface *entry = 0;
+    for (int i = 0; i < EOM_VK_WL_SURFACES; i++)
+      if (!vkwl_surfaces[i].surface) {
+        entry = &vkwl_surfaces[i];
+        break;
+      }
+    if (!entry)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+    entry->surface = *surface;
+    entry->display = create_info->display;
+    entry->wl_surface = create_info->surface;
+    entry->shm = 0;
+    entry->queue = 0;
+  }
+  return result;
+}
+
+VkBool32 vkGetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice device,
+                                                          uint32_t queue_family,
+                                                          void *display) {
+  (void)device;
+  (void)queue_family;
+  return display ? 1 : 0;
 }
 
 VkResult vkCreateDisplayPlaneSurfaceKHR(VkInstance instance, const void *create_info,

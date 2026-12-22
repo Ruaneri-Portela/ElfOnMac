@@ -267,7 +267,7 @@ X(__wcscpy_chk)
 X(__wcsncpy_chk)
 
 /* stdio va_list/variadic entry points (guest AAPCS64 cursor). */
-X(fprintf) X(vfprintf) X(vprintf) X(vsnprintf) X(vasprintf) X(sprintf)
+X(fprintf) X(vfprintf) X(vprintf) X(snprintf) X(vsnprintf) X(vasprintf) X(sprintf)
 X(sscanf) X(dprintf) X(perror) X(setbuf)
 
 /* Second batch: pure/host helpers used by Alpine binaries. */

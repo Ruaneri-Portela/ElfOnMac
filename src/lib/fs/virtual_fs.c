@@ -8,6 +8,7 @@
 #include "linuxfs.h"
 #include "guest_paths.h"
 #include "lfs_cursor.h"
+#include "peer_channel.h"
 #include <pthread.h>
 
 /* Raiz do chroot emulado (definida em linux_syscalls.c): quando presente,
@@ -20,9 +21,11 @@ extern uint32_t eom_guest_gid(void);
 extern const char **g_guest_envp;
 extern int g_guest_envc;
 extern int eom_guest_pid_visible(int pid);
+extern long eom_peer_proc_for_pid(int pid, uint32_t kind, uint32_t arg, char **out, size_t *len);
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -452,6 +455,10 @@ static int pid_stat_string(int pid, const char *comm, char *buf, size_t n) {
       start_ticks = st * 100 + bi.pbi_start_tvusec / 10000;
     }
   }
+  /* The guest pid 1 is the virtual init, whose parent is 0 as on Linux
+   * (the host launchd is pid 1 outside the chroot). */
+  if (g_chroot_dir && *g_chroot_dir && pid == 1)
+    ppid = 0;
   unsigned long ut = have_ru ? (unsigned long)(ri.ri_user_time / 10000000ULL) : 0;
   unsigned long st = have_ru ? (unsigned long)(ri.ri_system_time / 10000000ULL) : 0;
   unsigned long vs = have_ru ? (unsigned long)ri.ri_resident_size : 0;
@@ -532,6 +539,10 @@ static void guest_cmdline(char *buf, size_t len) {
 
 /* /proc/<pid>/maps (e smaps) do processo atual, a partir das regioes reais
  * da VM do Darwin. Outros processos nao expoem a VM sem task port. */
+static int proc_maps_string(int pid, int smaps, char **out, size_t *len);
+int eom_proc_maps_string(int pid, int smaps, char **out, size_t *len) {
+  return proc_maps_string(pid, smaps, out, len);
+}
 static int proc_maps_string(int pid, int smaps, char **out, size_t *len) {
   if (pid != getpid())
     return -1;
@@ -642,6 +653,148 @@ static int proc_maps_string(int pid, int smaps, char **out, size_t *len) {
 }
 
 /* Escapa um campo de /proc/mounts como o Linux (espaco, tab, newline, \\). */
+int eom_proc_stat_string(int pid, char **out, size_t *len) {
+  char buf[1024];
+  pid_stat_string(pid, NULL, buf, sizeof(buf));
+  *out = strdup(buf);
+  if (!*out)
+    return -1;
+  *len = strlen(*out);
+  return 0;
+}
+int eom_proc_statm_string(int pid, char **out, size_t *len) {
+  struct rusage_info_v4 ri;
+  memset(&ri, 0, sizeof(ri));
+  unsigned long rs = 0;
+  if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0)
+    rs = (unsigned long)(ri.ri_resident_size / 4096);
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%lu %lu 0 0 0 %lu 0\n", rs, rs, rs);
+  *out = strdup(buf);
+  if (!*out)
+    return -1;
+  *len = strlen(*out);
+  return 0;
+}
+
+/* /proc/<pid>/status for this process. Shared by the virtual file and the
+ * authorized peer service. */
+int eom_proc_status_string(int pid, char **out, size_t *len) {
+  char buf[4096];
+  int ncpu = sysctl_int("hw.ncpu", 1);
+  int ppid = 1, uid = 501, gid = 20;
+  int threads = proc_thread_count(pid);
+  struct proc_bsdinfo bi;
+  memset(&bi, 0, sizeof(bi));
+  if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == sizeof(bi)) {
+    ppid = (int)bi.pbi_ppid;
+    uid = (int)bi.pbi_uid;
+    gid = (int)bi.pbi_gid;
+  }
+  if (g_chroot_dir && *g_chroot_dir) {
+    uid = lfs_uid();
+    gid = lfs_gid();
+    if (pid == 1)
+      ppid = 0;
+  }
+  unsigned long long vsize = 0, rss = 0;
+  struct proc_taskinfo ti;
+  memset(&ti, 0, sizeof(ti));
+  if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == sizeof(ti)) {
+    vsize = ti.pti_virtual_size / 1024;
+    rss = ti.pti_resident_size / 1024;
+  }
+  unsigned long long cap = uid == 0 ? 0x1ffffffffffULL : 0;
+  unsigned long long mask = ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1);
+  char name[32];
+  host_proc_comm(pid, name, sizeof(name));
+  snprintf(buf, sizeof(buf),
+           "Name:\t%s\nState:\tS (sleeping)\nTgid:\t%d\nPid:\t%d\n"
+           "PPid:\t%d\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n"
+           "VmSize:\t%llu kB\nVmRSS:\t%llu kB\n"
+           "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\n"
+           "CapBnd:\t%016llx\nCapAmb:\t%016llx\nNoNewPrivs:\t0\n"
+           "Seccomp:\t0\nCpus_allowed:\t%llx\nCpus_allowed_list:\t0-%d\n"
+           "Mems_allowed:\t1\nMems_allowed_list:\t0\n"
+           "voluntary_ctxt_switches:\t0\n"
+           "nonvoluntary_ctxt_switches:\t0\nThreads:\t%d\n",
+           name, pid, pid, ppid, uid, uid, uid, uid, gid, gid, gid, gid, vsize,
+           rss, cap, cap, cap, cap, 0ULL, mask, ncpu - 1, threads);
+  *out = strdup(buf);
+  if (!*out)
+    return -1;
+  *len = strlen(*out);
+  return 0;
+}
+
+int eom_proc_task_status_string(int pid, int tid, char **out, size_t *len) {
+  char buf[1024], name[32];
+  host_proc_comm(pid, name, sizeof(name));
+  snprintf(buf, sizeof(buf),
+           "Name:\t%s\nState:\tS (sleeping)\nTgid:\t%d\nPid:\t%d\n"
+           "PPid:\t1\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n"
+           "Threads:\t%d\n",
+           name, pid, tid, lfs_uid(), lfs_uid(), lfs_uid(), lfs_uid(),
+           lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid(), proc_thread_count(pid));
+  *out = strdup(buf);
+  if (!*out)
+    return -1;
+  *len = strlen(*out);
+  return 0;
+}
+int eom_proc_task_stat_string(int pid, int tid, char **out, size_t *len) {
+  char buf[1024];
+  pid_stat_string(pid, NULL, buf, sizeof(buf));
+  if (tid > 0 && tid != pid) {
+    const char *rest = strchr(buf, ' ');
+    if (rest) {
+      char head[1024];
+      int n = snprintf(head, sizeof(head), "%d%s", tid, rest);
+      if (n > 0 && (size_t)n < sizeof(head))
+        memcpy(buf, head, (size_t)n + 1);
+    }
+  }
+  *out = strdup(buf);
+  if (!*out)
+    return -1;
+  *len = strlen(*out);
+  return 0;
+}
+int eom_proc_fdinfo_list(char **out, size_t *len) {
+  char list[4096];
+  size_t k = 0;
+  for (int i = 0; i < 1024 && k + 8 < sizeof(list); i++)
+    if (fcntl(i, F_GETFD) >= 0)
+      k += (size_t)snprintf(list + k, sizeof(list) - k, "%d\n", i);
+  *out = strdup(list);
+  if (!*out)
+    return -1;
+  *len = k;
+  return 0;
+}
+int eom_proc_fdinfo_string(int fd, char **out, size_t *len) {
+  int flags = fd >= 0 ? fcntl(fd, F_GETFL) : -1;
+  if (flags < 0)
+    return -1;
+  int fdflags = fcntl(fd, F_GETFD);
+  off_t pos = lseek(fd, 0, SEEK_CUR);
+  struct stat st;
+  unsigned long long ino = 0;
+  if (pos < 0)
+    pos = 0;
+  if (fstat(fd, &st) == 0)
+    ino = (unsigned long long)st.st_ino;
+  char buf[256];
+  snprintf(buf, sizeof(buf), "pos:\t%lld\nflags:\t%o\nmnt_id:\t1\nino:\t%llu\n",
+           (long long)pos,
+           (unsigned)(flags | (fdflags >= 0 && (fdflags & 1) ? 02000000 : 0)), ino);
+  *out = strdup(buf);
+  if (!*out)
+    return -1;
+  *len = strlen(*out);
+  return 0;
+}
+
 static size_t mount_field_escape(char *dst, size_t cap, const char *src) {
   size_t n = 0;
   for (; src && *src && n + 5 < cap; src++) {
@@ -1354,9 +1507,10 @@ static char *power_supply_value(const char *entry, int *is_dir) {
 /* Gera o conteudo de um arquivo virtual. */
 static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   *is_dir = 0;
-  /* /dev/x11 and /dev/pulseaudio are virtual directories: their entries come
-   * from the path resolver masks, never from symlinks on disk. */
-  if (!strcmp(p, "/dev/x11") || !strcmp(p, "/dev/pulseaudio")) {
+  /* /dev/x11, /dev/pulseaudio and /dev/wayland are virtual directories: their
+   * entries come from the path resolver masks, never from symlinks on disk. */
+  if (!strcmp(p, "/dev/x11") || !strcmp(p, "/dev/pulseaudio") ||
+      !strcmp(p, "/dev/wayland")) {
     char list[1024];
     if (eom_mask_dir_list(p, list, sizeof(list)))
       return -1;
@@ -2159,56 +2313,44 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       if (pid > 0) {
         char name[32];
         host_proc_comm(pid, name, sizeof(name));
+        if (!strncmp(what, "fdinfo", 6) && (what[6] == 0 || what[6] == '/')) {
+          if (pid != getpid()) {
+            uint32_t arg = what[6] ? (uint32_t)atoi(what + 7) : 0;
+            if (!what[6])
+              *is_dir = 1;
+            if (eom_peer_proc_for_pid(pid,
+                                  what[6] ? EOM_PEER_KIND_FDINFO
+                                          : EOM_PEER_KIND_FDINFO_DIR,
+                                  arg, out, len) >= 0)
+              return 0;
+            return -1;
+          }
+          if (!what[6]) {
+            *is_dir = 1;
+            return eom_proc_fdinfo_list(out, len);
+          }
+          return eom_proc_fdinfo_string(atoi(what + 7), out, len);
+        }
         if (!strcmp(what, "status")) {
-          int ppid = 1, uid = 501, gid = 20;
-          int threads = proc_thread_count(pid);
-          struct proc_bsdinfo bi;
-          memset(&bi, 0, sizeof(bi));
-          if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) ==
-              sizeof(bi)) {
-            ppid = (int)bi.pbi_ppid;
-            uid = (int)bi.pbi_uid;
-            gid = (int)bi.pbi_gid;
-          }
-          if (g_chroot_dir && *g_chroot_dir) { uid = lfs_uid(); gid = lfs_gid(); }
-          unsigned long long vsize = 0, rss = 0;
-          struct proc_taskinfo ti;
-          memset(&ti, 0, sizeof(ti));
-          if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) ==
-              sizeof(ti)) {
-            vsize = ti.pti_virtual_size / 1024;
-            rss = ti.pti_resident_size / 1024;
-          }
-          unsigned long long cap = uid == 0 ? 0x1ffffffffffULL : 0;
-          unsigned long long mask =
-              ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1);
-          snprintf(buf, sizeof(buf),
-                   "Name:\t%s\nState:\tS (sleeping)\nTgid:\t%d\nPid:\t%d\n"
-                   "PPid:\t%d\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n"
-                   "VmSize:\t%llu kB\nVmRSS:\t%llu kB\n"
-                   "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\n"
-                   "CapBnd:\t%016llx\nCapAmb:\t%016llx\nNoNewPrivs:\t0\n"
-                   "Seccomp:\t0\nCpus_allowed:\t%llx\nCpus_allowed_list:\t0-%d\n"
-                   "Mems_allowed:\t1\nMems_allowed_list:\t0\n"
-                   "voluntary_ctxt_switches:\t0\n"
-                   "nonvoluntary_ctxt_switches:\t0\nThreads:\t%d\n",
-                   name, pid, pid, ppid, uid, uid, uid, uid, gid, gid, gid, gid,
-                   vsize, rss, cap, cap, cap, cap, 0ULL, mask, ncpu - 1,
-                   threads);
-          *out = strdup(buf); *len = strlen(*out); return 0;
+          if (pid != getpid() &&
+              eom_peer_proc_for_pid(pid, EOM_PEER_KIND_STATUS, 0, out, len) >= 0)
+            return 0;
+          /* Never expose an empty status: parsers assume at least Name/Pid. */
+          return eom_proc_status_string(pid, out, len);
         }
         if (!strcmp(what, "stat")) {
-          pid_stat_string(pid, NULL, buf, sizeof(buf));
-          *out = strdup(buf); *len = strlen(*out); return 0;
+          if (pid != getpid() &&
+              eom_peer_proc_for_pid(pid, EOM_PEER_KIND_STAT, 0, out, len) >= 0)
+            return 0;
+          /* An empty stat file crashes BusyBox ps (strchr(buf, ')') is
+           * dereferenced without a NULL check): always emit a valid line. */
+          return eom_proc_stat_string(pid, out, len);
         }
         if (!strcmp(what, "statm")) {
-          struct rusage_info_v4 ri;
-          memset(&ri, 0, sizeof(ri));
-          unsigned long rs = 0;
-          if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0)
-            rs = (unsigned long)(ri.ri_resident_size / 4096);
-          snprintf(buf, sizeof(buf), "%lu %lu 0 0 0 %lu 0\n", rs, rs, rs);
-          *out = strdup(buf); *len = strlen(*out); return 0;
+          if (pid != getpid() &&
+              eom_peer_proc_for_pid(pid, EOM_PEER_KIND_STATM, 0, out, len) >= 0)
+            return 0;
+          return eom_proc_statm_string(pid, out, len);
         }
         if (!strcmp(what, "environ")) {
           if (pid == getpid()) {
@@ -2273,7 +2415,16 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           } else if (pid == getpid() &&
                      !proc_maps_string(pid, want_smaps, out, len)) {
             return 0;
-          } else {
+          } else if (pid != getpid()) {
+            /* Another guest process of this session: ask its authorized
+             * peer service for its own maps/smaps. */
+            if (eom_peer_proc_for_pid(pid,
+                                      want_smaps ? EOM_PEER_KIND_SMAPS
+                                                 : EOM_PEER_KIND_MAPS,
+                                      0, out, len) >= 0)
+              return 0;
+          }
+          {
             *out = strdup("");
             *len = 0;
           }
@@ -2281,8 +2432,22 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
         }
         if (!strcmp(what, "task")) {
           *is_dir = 1;
-          *out = xasprintf("%d\n", pid);
-          *len = strlen(*out);
+          extern int eom_guest_thread_list(int *tids, int max);
+          int tids[256];
+          if (pid != getpid() &&
+              eom_peer_proc_for_pid(pid, EOM_PEER_KIND_TASK, 0, out, len) >= 0)
+            return 0;
+          int n = pid == getpid() ? eom_guest_thread_list(tids, 256) : 0;
+          if (n <= 0) {
+            tids[0] = pid;
+            n = 1;
+          }
+          char list[4096];
+          size_t k = 0;
+          for (int i = 0; i < n && k + 16 < sizeof(list); i++)
+            k += (size_t)snprintf(list + k, sizeof(list) - k, "%d\n", tids[i]);
+          *out = strndup(list, k);
+          *len = k;
           return 0;
         }
         if (!strncmp(what, "task/", 5)) {
@@ -2302,24 +2467,24 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
           if (getenv("LFS_DEBUG"))
             fprintf(stderr, "[LFS] task pid=%d tid=%d known=%d host=%d\n", pid, tid,
                     tid == pid || registered, (int)getpid());
-          if (tid <= 0 || (tid != pid && !registered))
+          if (tid <= 0 || (pid == getpid() && tid != pid && !registered))
             return -1;
           /* /proc/<pid>/task/<tid>/stat | status */
           const char *file = strrchr(sub, '/');
           file = file ? file + 1 : sub;
           if (!strcmp(file, "stat")) {
-            pid_stat_string(pid, NULL, buf, sizeof(buf));
-            *out = strdup(buf); *len = strlen(*out); return 0;
+            if (pid != getpid() &&
+                eom_peer_proc_for_pid(pid, EOM_PEER_KIND_TASK_STAT, (uint32_t)tid,
+                                      out, len) >= 0)
+              return 0;
+            return eom_proc_task_stat_string(pid, tid, out, len);
           }
           if (!strcmp(file, "status")) {
-            snprintf(buf, sizeof(buf),
-                     "Name:\tproc%d\nState:\tS (sleeping)\nPid:\t%d\n"
-                     "PPid:\t1\nUid:\t%d\t%d\t%d\t%d\n"
-                     "Gid:\t%d\t%d\t%d\t%d\nThreads:\t%d\n",
-                     pid, pid, lfs_uid(), lfs_uid(), lfs_uid(), lfs_uid(),
-                     lfs_gid(), lfs_gid(), lfs_gid(), lfs_gid(),
-                     proc_thread_count(pid));
-            *out = strdup(buf); *len = strlen(*out); return 0;
+            if (pid != getpid() &&
+                eom_peer_proc_for_pid(pid, EOM_PEER_KIND_TASK_STATUS, (uint32_t)tid,
+                                      out, len) >= 0)
+              return 0;
+            return eom_proc_task_status_string(pid, tid, out, len);
           }
           *is_dir = 1;
           *out = strdup(""); *len = 0;
@@ -3098,10 +3263,12 @@ long lfs_getdents(int fd, void *buf, long count) {
   if (getenv("LFS_DEBUG"))
     fprintf(stderr, "[LFS] getdents %s pos=%zu len=%zu\n", f->path, f->pos,
             f->len);
+  /* fdinfo entries are numeric file names, not pids/tids. */
+  int fdinfo_dir=strstr(f->path,"/fdinfo")!=NULL;
   while(f->pos<f->len){
     const char *p=f->data+f->pos,*e=memchr(p,'\n',f->len-f->pos);
     size_t n=e?(size_t)(e-p):f->len-f->pos;
-    int isdir=all_dirs||(n==4&&!memcmp(p,"self",4))||(n&&p[0]>='0'&&p[0]<='9');
+    int isdir=all_dirs||(!fdinfo_dir&&((n==4&&!memcmp(p,"self",4))||(n&&p[0]>='0'&&p[0]<='9')));
     static const char *dirs[]={"devices","kernel","class","dev","system","cpu","cpu0","net","block","char","task","fd"};
     for(size_t k=0;k<sizeof(dirs)/sizeof(*dirs);k++)
       if(strlen(dirs[k])==n&&!memcmp(p,dirs[k],n))isdir=1;

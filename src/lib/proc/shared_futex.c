@@ -1,61 +1,612 @@
+/* Process-shared futexes.
+ *
+ * Darwin's __ulock_wait2/__ulock_wake can only wait on and wake one address;
+ * there is no primitive to atomically move waiters from one address to
+ * another (requeue) or to combine a memory operation with a wake (WAKE_OP).
+ *
+ * This file therefore brokers shared futexes in a file-backed MAP_SHARED
+ * registry (one file per session directory and uid, so every guest process
+ * of the session maps the same table):
+ *
+ *   - a waiter allocates a slot, enqueues it in the hash bucket of the futex
+ *     address (checking the futex word under the registry lock to avoid a
+ *     lost wake) and blocks in __ulock_wait2 on its own slot->wake word;
+ *   - WAKE claims matching slots (bit-set masks included), unlinks them and
+ *     wakes their private words;
+ *   - REQUEUE/CMP_REQUEUE move slots to the target address's bucket without
+ *     waking them, which is exactly what the kernel does;
+ *   - WAKE_OP applies the encoded operation to the second word and wakes the
+ *     two queues according to the comparison.
+ *
+ * A single spinlock protects the registry. It records the owner pid so a
+ * crashed owner can be detected and the lock stolen. This is a correctness
+ * design, not a fast path: the kernel __ulock path is still used when the
+ * registry cannot be mapped or has no free slot for a plain wait. */
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include "guest_shared_futex.h"
+
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
-#include <stddef.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
 #if defined(__APPLE__)
-extern int __ulock_wait2(uint32_t,void *,uint64_t,uint64_t,uint64_t) __attribute__((weak_import));
-extern int __ulock_wake(uint32_t,void *,uint64_t);
+extern int __ulock_wait2(uint32_t, void *, uint64_t, uint64_t, uint64_t)
+    __attribute__((weak_import));
+extern int __ulock_wake(uint32_t, void *, uint64_t);
 #define EOM_UL_SHARED 3u
-#define EOM_UL_WAKE_ALL 0x100u
 #elif defined(__linux__)
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
-static int fail(int e){errno=e;return -1;}
-int eom_shared_futex(uint32_t *addr,int op,uint32_t val,const struct timespec *timeout,int mask){
-  if(!addr)return fail(EFAULT);
-  if((uintptr_t)addr&3)return fail(EINVAL);
-  int base=op&~256;
-  if(base!=0&&base!=1&&base!=9&&base!=10)return fail(ENOSYS);
-  if((op&256)&&base!=9)return fail(ENOSYS);
-  if((base==9||base==10)&&mask!=-1)return fail(mask?ENOSYS:EINVAL);
-  int waiting=base==0||base==9;
-  if(!waiting){
-    if(val>INT_MAX)return fail(EINVAL);
-    if(!val)return 0;
-    if(val!=1&&val!=INT_MAX)return fail(ENOSYS);
-  }else if(timeout&&(timeout->tv_sec<0||timeout->tv_nsec<0||timeout->tv_nsec>=1000000000L))
-    return fail(EINVAL);
-#if defined(__APPLE__)
-  if(waiting){
-    if(!__ulock_wait2)return fail(ENOSYS);
-    if(__atomic_load_n(addr,__ATOMIC_ACQUIRE)!=val)return fail(EAGAIN);
-    uint64_t ns=0;
-    if(timeout){
-      struct timespec t=*timeout;
-      if(base==9){
-        struct timespec now;
-        if(clock_gettime(op&256?CLOCK_REALTIME:CLOCK_MONOTONIC,&now))return -1;
-        if(t.tv_sec<now.tv_sec||(t.tv_sec==now.tv_sec&&t.tv_nsec<=now.tv_nsec))return fail(ETIMEDOUT);
-        t.tv_sec-=now.tv_sec;t.tv_nsec-=now.tv_nsec;
-        if(t.tv_nsec<0){t.tv_sec--;t.tv_nsec+=1000000000L;}
-      }
-      if((uint64_t)t.tv_sec>(UINT64_MAX-(uint64_t)t.tv_nsec)/1000000000ULL)return fail(EINVAL);
-      ns=(uint64_t)t.tv_sec*1000000000ULL+(uint64_t)t.tv_nsec;
-      if(!ns)return fail(ETIMEDOUT);
+
+#define EOM_SF_MAGIC 0x454f4d53u /* "EOMS" */
+#define EOM_SF_VERSION 1u
+#define EOM_SF_BUCKETS 256
+#define EOM_SF_SLOTS 512
+
+/* Linux futex op codes used here. */
+#define EOM_FUTEX_WAIT 0
+#define EOM_FUTEX_WAKE 1
+#define EOM_FUTEX_REQUEUE 3
+#define EOM_FUTEX_CMP_REQUEUE 4
+#define EOM_FUTEX_WAIT_BITSET 9
+#define EOM_FUTEX_WAKE_BITSET 10
+#define EOM_FUTEX_WAKE_OP 5
+#define EOM_FUTEX_CLOCK_REALTIME 256
+
+enum { EOM_SF_FREE = 0, EOM_SF_QUEUED = 1, EOM_SF_CLAIMED = 2 };
+
+typedef struct {
+  _Atomic uint64_t key; /* stable identity: file+offset or virtual address */
+  _Atomic uint32_t next; /* next slot + 1, 0 = end */
+  _Atomic uint32_t state;
+  _Atomic uint32_t wake; /* __ulock word for this waiter */
+  _Atomic uint32_t bitset;
+  _Atomic int32_t pid;
+  _Atomic uint32_t bucket;
+} eom_sf_slot;
+
+typedef struct {
+  _Atomic uint32_t head; /* slot + 1, 0 = empty */
+} eom_sf_bucket;
+
+typedef struct {
+  _Atomic uint32_t magic;
+  _Atomic uint32_t version;
+  _Atomic uint32_t lock; /* owner pid + 1 */
+  _Atomic uint32_t free_head;
+  eom_sf_bucket buckets[EOM_SF_BUCKETS];
+  eom_sf_slot slots[EOM_SF_SLOTS];
+} eom_sf_registry;
+
+static eom_sf_registry *g_reg;
+static int g_reg_state; /* 0 unknown, 1 mapped, -1 unavailable */
+static char g_dir[1024] = "/tmp";
+
+void eom_shared_futex_set_dir(const char *dir) {
+  if (!dir || !*dir || !strcmp(g_dir, dir))
+    return;
+  snprintf(g_dir, sizeof(g_dir), "%s", dir);
+  /* A different session directory means a different registry. */
+  g_reg = NULL;
+  g_reg_state = 0;
+}
+
+static int fail(int e) {
+  errno = e;
+  return -1;
+}
+
+/* ---- registry lock (owner-checked spinlock) ------------------------- */
+static void sf_lock(eom_sf_registry *r) {
+  uint32_t self = (uint32_t)getpid() + 1;
+  for (;;) {
+    uint32_t expected = 0;
+    if (atomic_compare_exchange_weak_explicit(&r->lock, &expected, self,
+                                             memory_order_acquire,
+                                             memory_order_relaxed))
+      return;
+    if (expected) {
+      pid_t owner = (pid_t)(expected - 1);
+      if ((kill(owner, 0) < 0 && errno == ESRCH) &&
+          atomic_compare_exchange_strong_explicit(&r->lock, &expected, self,
+                                                 memory_order_acquire,
+                                                 memory_order_relaxed))
+        return;
     }
-    int r=__ulock_wait2(EOM_UL_SHARED,addr,val,ns,0);
-    return r<0?-1:0;
+    sched_yield();
   }
-  int r=__ulock_wake(EOM_UL_SHARED|(val==INT_MAX?EOM_UL_WAKE_ALL:0),addr,0);
-  /* XNU reports success rather than a precise number of woken waiters. */
-  if(r<0)return errno==ENOENT?0:-1;
-  return 1;
-#elif defined(__linux__)
-  return (int)syscall(SYS_futex,addr,op,val,waiting?timeout:NULL,NULL,mask);
+}
+static void sf_unlock(eom_sf_registry *r) {
+  atomic_store_explicit(&r->lock, 0, memory_order_release);
+}
+
+/* ---- mapping ------------------------------------------------------- */
+static eom_sf_registry *sf_registry(void) {
+  if (g_reg_state)
+    return g_reg_state > 0 ? g_reg : NULL;
+  char path[1200];
+  snprintf(path, sizeof(path), "%s/eom-shared-futex-%u.shm", g_dir,
+           (unsigned)getuid());
+  int fd = open(path, O_RDWR | O_CREAT, 0600);
+  if (fd < 0) {
+    g_reg_state = -1;
+    return NULL;
+  }
+  if (flock(fd, LOCK_EX) < 0) {
+    close(fd);
+    g_reg_state = -1;
+    return NULL;
+  }
+  struct stat st;
+  void *m = MAP_FAILED;
+  if (fstat(fd, &st) == 0) {
+    if (st.st_size != (off_t)sizeof(eom_sf_registry) &&
+        ftruncate(fd, (off_t)sizeof(eom_sf_registry)) < 0) {
+      flock(fd, LOCK_UN);
+      close(fd);
+      g_reg_state = -1;
+      return NULL;
+    }
+    m = mmap(NULL, sizeof(eom_sf_registry), PROT_READ | PROT_WRITE, MAP_SHARED,
+             fd, 0);
+  }
+  flock(fd, LOCK_UN);
+  close(fd);
+  if (m == MAP_FAILED) {
+    g_reg_state = -1;
+    return NULL;
+  }
+  eom_sf_registry *r = m;
+  if (atomic_load_explicit(&r->magic, memory_order_acquire) != EOM_SF_MAGIC ||
+      atomic_load_explicit(&r->version, memory_order_relaxed) != EOM_SF_VERSION) {
+    memset(r, 0, sizeof(*r));
+    for (int i = 0; i < EOM_SF_SLOTS; i++)
+      atomic_store_explicit(&r->slots[i].next,
+                            i + 1 < EOM_SF_SLOTS ? (uint32_t)(i + 2) : 0,
+                            memory_order_relaxed);
+    atomic_store_explicit(&r->free_head, 1, memory_order_relaxed);
+    atomic_store_explicit(&r->version, EOM_SF_VERSION, memory_order_relaxed);
+    atomic_store_explicit(&r->magic, EOM_SF_MAGIC, memory_order_release);
+  }
+  g_reg = r;
+  g_reg_state = 1;
+  return r;
+}
+
+/* Identity of a shared futex word. Darwin does not expose a reliable
+ * backing-object identity for the guest's synthetic mappings
+ * (proc_regionfilename returns unrelated vnode names), so the virtual
+ * address is used: it is identical for threads and forked children, which
+ * is what MAP_SHARED inheritance gives us. Independent processes that map
+ * the same file at different addresses are not matched; that would need a
+ * file identity threaded through the VM registry. */
+static int sf_key(uint32_t *addr, uint64_t *out) {
+  *out = (uint64_t)(uintptr_t)addr;
+  return 0;
+}
+static uint32_t sf_hash(uint64_t key) {
+  return (uint32_t)(((key >> 2) * 2654435761u) % EOM_SF_BUCKETS);
+}
+
+/* The registry lock must be held. */
+static int sf_alloc(eom_sf_registry *r) {
+  uint32_t head = atomic_load_explicit(&r->free_head, memory_order_relaxed);
+  if (!head)
+    return -1;
+  int idx = (int)head - 1;
+  eom_sf_slot *s = &r->slots[idx];
+  atomic_store_explicit(&r->free_head,
+                        atomic_load_explicit(&s->next, memory_order_relaxed),
+                        memory_order_relaxed);
+  atomic_store_explicit(&s->next, 0, memory_order_relaxed);
+  atomic_store_explicit(&s->wake, 0, memory_order_relaxed);
+  atomic_store_explicit(&s->state, EOM_SF_QUEUED, memory_order_relaxed);
+  atomic_store_explicit(&s->pid, (int32_t)getpid(), memory_order_relaxed);
+  return idx;
+}
+static void sf_free(eom_sf_registry *r, int idx) {
+  eom_sf_slot *s = &r->slots[idx];
+  atomic_store_explicit(&s->state, EOM_SF_FREE, memory_order_relaxed);
+  atomic_store_explicit(&s->next,
+                        atomic_load_explicit(&r->free_head, memory_order_relaxed),
+                        memory_order_relaxed);
+  atomic_store_explicit(&r->free_head, (uint32_t)(idx + 1), memory_order_release);
+}
+static void sf_push(eom_sf_registry *r, int bucket, int idx) {
+  eom_sf_slot *s = &r->slots[idx];
+  s->bucket = (uint32_t)bucket;
+  atomic_store_explicit(&s->next,
+                        atomic_load_explicit(&r->buckets[bucket].head,
+                                             memory_order_relaxed),
+                        memory_order_relaxed);
+  atomic_store_explicit(&r->buckets[bucket].head, (uint32_t)(idx + 1),
+                        memory_order_release);
+}
+static void sf_unlink(eom_sf_registry *r, int bucket, int idx) {
+  _Atomic uint32_t *link = &r->buckets[bucket].head;
+  for (;;) {
+    uint32_t cur = atomic_load_explicit(link, memory_order_relaxed);
+    if (!cur)
+      return;
+    if ((int)cur - 1 == idx) {
+      atomic_store_explicit(link,
+                            atomic_load_explicit(&r->slots[cur - 1].next,
+                                                 memory_order_relaxed),
+                            memory_order_release);
+      return;
+    }
+    link = &r->slots[cur - 1].next;
+  }
+}
+
+/* ---- time helpers -------------------------------------------------- */
+static uint64_t ts_ns(const struct timespec *ts) {
+  return (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+}
+static uint64_t mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts_ns(&ts);
+}
+/* Absolute (or relative) timeout -> monotonic deadline. */
+static int deadline_from(const struct timespec *timeout, int absolute,
+                         int realtime, uint64_t *deadline) {
+  if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+      timeout->tv_nsec >= 1000000000L)
+    return -1;
+  uint64_t now = mono_ns();
+  if (absolute) {
+    struct timespec src;
+    clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &src);
+    uint64_t want = ts_ns(timeout), have = ts_ns(&src);
+    if (want <= have) {
+      *deadline = now;
+      return 0;
+    }
+    *deadline = now + (want - have);
+  } else {
+    *deadline = now + ts_ns(timeout);
+  }
+  return 0;
+}
+
+/* ---- wait ---------------------------------------------------------- */
+static int sf_wait(uint32_t *addr, uint32_t val, const struct timespec *timeout,
+                   uint32_t bitset, int absolute, int realtime) {
+  eom_sf_registry *r = sf_registry();
+  if (!r)
+    return -2; /* caller falls back to __ulock */
+  uint64_t deadline = 0;
+  int has_deadline = timeout != NULL;
+  if (has_deadline && deadline_from(timeout, absolute, realtime, &deadline))
+    return fail(EINVAL);
+  uint64_t key = 0;
+  sf_key(addr, &key);
+  int bucket = (int)sf_hash(key);
+  int idx = -1;
+  sf_lock(r);
+  if (atomic_load_explicit((_Atomic uint32_t *)addr, memory_order_acquire) != val) {
+    sf_unlock(r);
+    return fail(EAGAIN);
+  }
+  idx = sf_alloc(r);
+  if (idx >= 0) {
+    eom_sf_slot *s = &r->slots[idx];
+    atomic_store_explicit(&s->key, key, memory_order_relaxed);
+    atomic_store_explicit(&s->bitset, bitset, memory_order_relaxed);
+    sf_push(r, bucket, idx);
+  }
+  sf_unlock(r);
+  if (idx < 0)
+    return -2;
+  eom_sf_slot *s = &r->slots[idx];
+  for (;;) {
+    uint64_t rem = UINT64_MAX;
+    if (has_deadline) {
+      uint64_t now = mono_ns();
+      if (now >= deadline) {
+        sf_lock(r);
+        if (atomic_load_explicit(&s->state, memory_order_acquire) ==
+            EOM_SF_CLAIMED) {
+          sf_free(r, idx);
+          sf_unlock(r);
+          return 0;
+        }
+        sf_unlink(r, (int)atomic_load_explicit(&s->bucket, memory_order_relaxed), idx);
+        sf_free(r, idx);
+        sf_unlock(r);
+        return fail(ETIMEDOUT);
+      }
+      rem = deadline - now;
+    }
+#if defined(__APPLE__)
+    if (!__ulock_wait2)
+      return fail(ENOSYS);
+    uint64_t val64 = 0;
+    int rc = __ulock_wait2(EOM_UL_SHARED, (void *)&s->wake, val64, rem, 0);
+    if (rc == 0) {
+      if (atomic_load_explicit(&s->state, memory_order_acquire) ==
+          EOM_SF_CLAIMED) {
+        sf_lock(r);
+        sf_free(r, idx);
+        sf_unlock(r);
+        return 0;
+      }
+      continue; /* spurious */
+    }
+    if (errno == EAGAIN) {
+      if (atomic_load_explicit(&s->state, memory_order_acquire) ==
+          EOM_SF_CLAIMED) {
+        sf_lock(r);
+        sf_free(r, idx);
+        sf_unlock(r);
+        return 0;
+      }
+      continue;
+    }
+    if (errno == EINTR)
+      continue;
+    if (errno == ETIMEDOUT)
+      continue; /* handled by the deadline check above */
 #else
-  return fail(ENOSYS);
+    return fail(ENOSYS);
 #endif
+    sf_lock(r);
+    sf_unlink(r, (int)atomic_load_explicit(&s->bucket, memory_order_relaxed), idx);
+    sf_free(r, idx);
+    sf_unlock(r);
+    return -1;
+  }
+}
+
+/* ---- wake / requeue ------------------------------------------------ */
+typedef struct {
+  int idx[EOM_SF_SLOTS];
+  int n;
+} eom_sf_claimed;
+
+/* Registry lock held: claim up to nr matching waiters. */
+static void sf_claim_locked(eom_sf_registry *r, int bucket, uint64_t addr,
+                            uint32_t nr, uint32_t bitset, eom_sf_claimed *out) {
+  _Atomic uint32_t *link = &r->buckets[bucket].head;
+  while (*link && (nr == UINT32_MAX || (uint32_t)out->n < nr)) {
+    uint32_t cur = atomic_load_explicit(link, memory_order_relaxed);
+    if (!cur)
+      break;
+    eom_sf_slot *s = &r->slots[cur - 1];
+    int match = atomic_load_explicit(&s->key, memory_order_relaxed) == addr &&
+                (atomic_load_explicit(&s->bitset, memory_order_relaxed) & bitset) &&
+                atomic_load_explicit(&s->state, memory_order_relaxed) == EOM_SF_QUEUED;
+    if (!match) {
+      link = &s->next;
+      continue;
+    }
+    atomic_store_explicit(link,
+                          atomic_load_explicit(&s->next, memory_order_relaxed),
+                          memory_order_release);
+    atomic_store_explicit(&s->state, EOM_SF_CLAIMED, memory_order_release);
+    atomic_store_explicit(&s->wake, 1, memory_order_release);
+    out->idx[out->n++] = (int)(cur - 1);
+  }
+}
+static void sf_wake_claimed(eom_sf_claimed *c) {
+#if defined(__APPLE__)
+  for (int i = 0; i < c->n; i++)
+    (void)__ulock_wake(EOM_UL_SHARED, (void *)&g_reg->slots[c->idx[i]].wake, 0);
+#endif
+  c->n = 0;
+}
+
+static int sf_wake(uint32_t *addr, uint32_t nr, uint32_t bitset) {
+  eom_sf_registry *r = sf_registry();
+  if (!r)
+    return -2;
+  if (!nr)
+    return 0;
+  eom_sf_claimed c = {.n = 0};
+  uint64_t key = 0;
+  sf_key(addr, &key);
+  int bucket = (int)sf_hash(key);
+  sf_lock(r);
+  sf_claim_locked(r, bucket, key, nr, bitset, &c);
+  sf_unlock(r);
+  int woken = c.n;
+  sf_wake_claimed(&c);
+  return woken;
+}
+
+static int sf_requeue(uint32_t *addr, uint32_t nr_wake, uint32_t nr_requeue,
+                      uint32_t *addr2, int cmp, uint32_t expected) {
+  eom_sf_registry *r = sf_registry();
+  if (!r)
+    return -2;
+  if (cmp && atomic_load_explicit((_Atomic uint32_t *)addr, memory_order_acquire) !=
+                  expected)
+    return fail(EAGAIN);
+  if (!addr2)
+    return fail(EINVAL);
+  eom_sf_claimed c = {.n = 0};
+  uint64_t key = 0, key2 = 0;
+  sf_key(addr, &key);
+  sf_key(addr2, &key2);
+  int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
+  int moved = 0;
+  sf_lock(r);
+  sf_claim_locked(r, b1, key, nr_wake, UINT32_MAX, &c);
+  _Atomic uint32_t *link = &r->buckets[b1].head;
+  while (addr != addr2 && *link &&
+         (nr_requeue == UINT32_MAX || (uint32_t)moved < nr_requeue)) {
+    uint32_t cur = atomic_load_explicit(link, memory_order_relaxed);
+    if (!cur)
+      break;
+    eom_sf_slot *s = &r->slots[cur - 1];
+    if (atomic_load_explicit(&s->key, memory_order_relaxed) != key ||
+        atomic_load_explicit(&s->state, memory_order_relaxed) != EOM_SF_QUEUED) {
+      link = &s->next;
+      continue;
+    }
+    atomic_store_explicit(link,
+                          atomic_load_explicit(&s->next, memory_order_relaxed),
+                          memory_order_release);
+    atomic_store_explicit(&s->key, key2, memory_order_relaxed);
+    sf_push(r, b2, (int)(cur - 1));
+    moved++;
+    /* sf_push relinked this slot; restart the walk from the bucket head. */
+    link = &r->buckets[b1].head;
+  }
+  sf_unlock(r);
+  int woken = c.n;
+  sf_wake_claimed(&c);
+  return woken + moved;
+}
+
+#define EOM_FUTEX_OP_SET 0
+#define EOM_FUTEX_OP_ADD 1
+#define EOM_FUTEX_OP_OR 2
+#define EOM_FUTEX_OP_ANDN 3
+#define EOM_FUTEX_OP_XOR 4
+#define EOM_FUTEX_OP_CMP_EQ 0
+#define EOM_FUTEX_OP_CMP_NE 1
+#define EOM_FUTEX_OP_CMP_LT 2
+#define EOM_FUTEX_OP_CMP_LE 3
+
+static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
+                      uint32_t *addr2, uint32_t encoded) {
+  eom_sf_registry *r = sf_registry();
+  if (!r)
+    return -2;
+  if (!addr2)
+    return fail(EINVAL);
+  unsigned op = (encoded >> 28) & 0xf;
+  unsigned cmp = (encoded >> 24) & 0xf;
+  uint32_t oparg = (encoded >> 12) & 0xfff;
+  uint32_t cmparg = encoded & 0xfff;
+  uint32_t old = 0, neu = 0;
+  for (;;) {
+    old = atomic_load_explicit((_Atomic uint32_t *)addr2, memory_order_acquire);
+    switch (op) {
+    case EOM_FUTEX_OP_SET: neu = oparg; break;
+    case EOM_FUTEX_OP_ADD: neu = old + oparg; break;
+    case EOM_FUTEX_OP_OR: neu = old | oparg; break;
+    case EOM_FUTEX_OP_ANDN: neu = old & ~oparg; break;
+    case EOM_FUTEX_OP_XOR: neu = old ^ oparg; break;
+    default: return fail(ENOSYS);
+    }
+    if (atomic_compare_exchange_weak_explicit((_Atomic uint32_t *)addr2, &old,
+                                              neu, memory_order_acq_rel,
+                                              memory_order_acquire))
+      break;
+  }
+  int cond = 0;
+  switch (cmp) {
+  case EOM_FUTEX_OP_CMP_EQ: cond = old == cmparg; break;
+  case EOM_FUTEX_OP_CMP_NE: cond = old != cmparg; break;
+  case EOM_FUTEX_OP_CMP_LT: cond = (int32_t)old < (int32_t)cmparg; break;
+  case EOM_FUTEX_OP_CMP_LE: cond = (int32_t)old <= (int32_t)cmparg; break;
+  default: return fail(ENOSYS);
+  }
+  eom_sf_claimed c = {.n = 0};
+  uint64_t key = 0, key2 = 0;
+  sf_key(addr, &key);
+  sf_key(addr2, &key2);
+  int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
+  sf_lock(r);
+  sf_claim_locked(r, b1, key, nr_wake, UINT32_MAX, &c);
+  if (cond)
+    sf_claim_locked(r, b2, key2, nr_wake2, UINT32_MAX, &c);
+  sf_unlock(r);
+  int woken = c.n;
+  sf_wake_claimed(&c);
+  return woken;
+}
+
+/* ---- public entry points ------------------------------------------- */
+int eom_shared_futex_ex(const struct eom_shared_futex_args *a) {
+  if (!a || !a->addr)
+    return fail(EFAULT);
+  if ((uintptr_t)a->addr & 3)
+    return fail(EINVAL);
+  int base = a->op & 127;
+  int waiting = base == EOM_FUTEX_WAIT || base == EOM_FUTEX_WAIT_BITSET;
+  if ((a->op & EOM_FUTEX_CLOCK_REALTIME) && base != EOM_FUTEX_WAIT_BITSET)
+    return fail(ENOSYS);
+  switch (base) {
+  case EOM_FUTEX_WAIT:
+  case EOM_FUTEX_WAIT_BITSET: {
+    uint32_t bitset = base == EOM_FUTEX_WAIT_BITSET ? a->val3 : UINT32_MAX;
+    if (!bitset)
+      return fail(EINVAL);
+    int rc = sf_wait(a->addr, a->val, a->timeout, bitset,
+                     base == EOM_FUTEX_WAIT_BITSET,
+                     (a->op & EOM_FUTEX_CLOCK_REALTIME) != 0);
+    if (rc != -2)
+      return rc;
+#if defined(__APPLE__)
+    /* Registry unavailable or full: plain waits still work on __ulock. */
+    if (!__ulock_wait2)
+      return fail(ENOSYS);
+    if (atomic_load_explicit((_Atomic uint32_t *)a->addr, memory_order_acquire) !=
+        a->val)
+      return fail(EAGAIN);
+    uint64_t ns = 0;
+    if (a->timeout) {
+      uint64_t deadline = 0;
+      if (deadline_from(a->timeout, base == EOM_FUTEX_WAIT_BITSET,
+                        (a->op & EOM_FUTEX_CLOCK_REALTIME) != 0, &deadline))
+        return fail(EINVAL);
+      uint64_t now = mono_ns();
+      if (now >= deadline)
+        return fail(ETIMEDOUT);
+      ns = deadline - now;
+    }
+    int r = __ulock_wait2(EOM_UL_SHARED, (void *)a->addr, a->val, ns, 0);
+    return r < 0 ? -1 : 0;
+#else
+    return fail(ENOSYS);
+#endif
+  }
+  case EOM_FUTEX_WAKE: {
+    int rc = sf_wake(a->addr, a->val, UINT32_MAX);
+    return rc == -2 ? fail(ENOSYS) : rc;
+  }
+  case EOM_FUTEX_WAKE_BITSET: {
+    if (!a->val3)
+      return fail(EINVAL);
+    int rc = sf_wake(a->addr, a->val, a->val3);
+    return rc == -2 ? fail(ENOSYS) : rc;
+  }
+  case EOM_FUTEX_REQUEUE:
+  case EOM_FUTEX_CMP_REQUEUE: {
+    uint32_t nr_requeue = (uint32_t)(uintptr_t)a->timeout;
+    int rc = sf_requeue(a->addr, a->val, nr_requeue, a->addr2,
+                        base == EOM_FUTEX_CMP_REQUEUE, a->val3);
+    return rc == -2 ? fail(ENOSYS) : rc;
+  }
+  case EOM_FUTEX_WAKE_OP: {
+    uint32_t nr_wake2 = (uint32_t)(uintptr_t)a->timeout;
+    int rc = sf_wake_op(a->addr, a->val, nr_wake2, a->addr2, a->val3);
+    return rc == -2 ? fail(ENOSYS) : rc;
+  }
+  default:
+    return fail(ENOSYS);
+  }
+}
+
+int eom_shared_futex(uint32_t *addr, int op, uint32_t val,
+                     const struct timespec *timeout, int mask) {
+  struct eom_shared_futex_args a = {addr, op, val, timeout, NULL, (uint32_t)mask};
+  return eom_shared_futex_ex(&a);
 }

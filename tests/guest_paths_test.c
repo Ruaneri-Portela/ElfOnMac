@@ -152,6 +152,52 @@ int main(void) {
     unlink(cookie);
     rmdir(pulsedir);
   }
+  /* Wayland compositor socket is masked under /dev/wayland. Cocoa-Way
+   * publishes it in $TMPDIR/cocoa-way, which is the default scan path. */
+  {
+    char wldir[EOM_PATH_CAP], wlsock[EOM_PATH_CAP], cwdir[EOM_PATH_CAP];
+    snprintf(cwdir, sizeof(cwdir), "%s/cocoa-way", base);
+    assert(!mkdir(cwdir, 0700));
+    snprintf(wlsock, sizeof(wlsock), "%s/wayland-1", cwdir);
+    int wfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(wfd >= 0);
+    struct sockaddr_un waddr = {0};
+    waddr.sun_family = AF_UNIX;
+    assert(strlen(wlsock) < sizeof(waddr.sun_path));
+    strcpy(waddr.sun_path, wlsock);
+    assert(!bind(wfd, (struct sockaddr *)&waddr, sizeof(waddr)));
+    assert(!setenv("TMPDIR", base, 1));
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("XDG_RUNTIME_DIR");
+    unsetenv("COCOA_WAY_RUNTIME_DIR");
+    assert(!eom_wayland_enable());
+    assert(!strcmp(eom_wayland_socket(), "/dev/wayland/wayland-1"));
+    assert(!eom_path_map(NULL, NULL, -100, "/dev/wayland/wayland-1", 1, out, sizeof(out)));
+    assert(!strcmp(out, wlsock));
+    {
+      char listing[EOM_PATH_CAP];
+      assert(!eom_mask_dir_list("/dev/wayland", listing, sizeof(listing)));
+      assert(strstr(listing, "wayland-1\n"));
+    }
+    /* Explicit WAYLAND_DISPLAY wins over the default directory scan. */
+    char other[EOM_PATH_CAP];
+    snprintf(other, sizeof(other), "%s/wayland-7", cwdir);
+    int ofd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(ofd >= 0);
+    struct sockaddr_un oaddr = {0};
+    oaddr.sun_family = AF_UNIX;
+    assert(strlen(other) < sizeof(oaddr.sun_path));
+    strcpy(oaddr.sun_path, other);
+    assert(!bind(ofd, (struct sockaddr *)&oaddr, sizeof(oaddr)));
+    assert(!setenv("WAYLAND_DISPLAY", other, 1));
+    assert(!eom_wayland_enable());
+    assert(!strcmp(eom_wayland_socket(), "/dev/wayland/wayland-7"));
+    close(ofd);
+    unlink(other);
+    close(wfd);
+    unlink(wlsock);
+    rmdir(cwdir);
+  }
   close(xfd);
   unlink(x11socket);
   rmdir(x11dir);

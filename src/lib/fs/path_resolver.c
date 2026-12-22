@@ -25,6 +25,8 @@ static char g_x11_socket[EOM_PATH_CAP];
 static char g_x11_display[32];
 static char g_pulse_socket[EOM_PATH_CAP];
 static char g_pulse_host_socket[EOM_PATH_CAP];
+static char g_wayland_socket[EOM_PATH_CAP];
+static char g_wayland_host_socket[EOM_PATH_CAP];
 
 /* Forwarded service files (X11 socket/Xauthority, PulseAudio socket/cookie/
  * client.conf) are masked into the VFS by guest path: the guest neither sees
@@ -378,6 +380,81 @@ int eom_pulseaudio_forward_file(const char *name, const char *host_path) {
 const char *eom_pulseaudio_socket(void) { return g_pulse_socket; }
 const char *eom_pulseaudio_host_socket(void) { return g_pulse_host_socket; }
 
+static int wayland_socket_candidate(const char *path) {
+  struct stat st;
+  return path && *path && !stat(path, &st) && S_ISSOCK(st.st_mode);
+}
+static int wayland_find_in_dir(const char *dir, char *out, size_t cap) {
+  if (!dir || !*dir)
+    return 0;
+  char cand[EOM_PATH_CAP], best[EOM_PATH_CAP] = "";
+  struct stat best_st = {0};
+  for (int i = 0; i < 10; i++) {
+    if (snprintf(cand, sizeof(cand), "%s/wayland-%d", dir, i) >= (int)sizeof(cand))
+      return 0;
+    struct stat st;
+    /* Several compositors may share the directory: the newest socket wins,
+     * so a stale wayland-N from a dead process is not selected first. */
+    if (!stat(cand, &st) && S_ISSOCK(st.st_mode) &&
+        (!best[0] || st.st_mtime > best_st.st_mtime)) {
+      if (copy(best, sizeof(best), cand))
+        return 0;
+      best_st = st;
+    }
+  }
+  return best[0] ? !copy(out, cap, best) : 0;
+}
+int eom_wayland_enable(void) {
+  char host[EOM_PATH_CAP] = "";
+  const char *name = getenv("WAYLAND_DISPLAY");
+  const char *xdg = getenv("XDG_RUNTIME_DIR");
+  if (name && name[0] == '/') {
+    if (!wayland_socket_candidate(name))
+      return error(ENOENT);
+    if (copy(host, sizeof(host), name))
+      return -1;
+  } else if (name && *name && xdg && *xdg) {
+    if (snprintf(host, sizeof(host), "%s/%s", xdg, name) >= (int)sizeof(host))
+      return error(ENAMETOOLONG);
+    if (!wayland_socket_candidate(host))
+      return error(ENOENT);
+  } else {
+    /* Cocoa-Way publishes its socket in $TMPDIR/cocoa-way by default. */
+    char cocoa_tmp[EOM_PATH_CAP];
+    const char *dirs[4];
+    int n = 0;
+    if (xdg && *xdg)
+      dirs[n++] = xdg;
+    const char *explicit_dir = getenv("COCOA_WAY_RUNTIME_DIR");
+    if (explicit_dir && *explicit_dir)
+      dirs[n++] = explicit_dir;
+    const char *tmp = getenv("TMPDIR");
+    if (tmp && *tmp &&
+        snprintf(cocoa_tmp, sizeof(cocoa_tmp), "%s/cocoa-way", tmp) < (int)sizeof(cocoa_tmp))
+      dirs[n++] = cocoa_tmp;
+    dirs[n++] = "/tmp/cocoa-way";
+    for (int i = 0; i < n && !host[0]; i++)
+      (void)wayland_find_in_dir(dirs[i], host, sizeof(host));
+    if (!host[0])
+      return error(ENOENT);
+  }
+  if (!realpath(host, g_wayland_host_socket))
+    return -1;
+  const char *base = strrchr(g_wayland_host_socket, '/');
+  base = base ? base + 1 : g_wayland_host_socket;
+  char guest[EOM_PATH_CAP];
+  if (snprintf(guest, sizeof(guest), "/dev/wayland/%s", base) >= (int)sizeof(guest))
+    return error(ENAMETOOLONG);
+  if (mask_add(guest, g_wayland_host_socket))
+    return -1;
+  /* Saved for eom_forwarded_replay() in an exec'd loader. */
+  setenv("EOM_WAYLAND_HOST_SOCKET", g_wayland_host_socket, 1);
+  setenv("EOM_WAYLAND_GUEST_PATH", guest, 1);
+  return copy(g_wayland_socket, sizeof(g_wayland_socket), guest);
+}
+const char *eom_wayland_socket(void) { return g_wayland_socket; }
+const char *eom_wayland_host_socket(void) { return g_wayland_host_socket; }
+
 int eom_forwarded_replay(void) {
   const char *sock = getenv("EOM_X11_HOST_SOCKET");
   const char *name = getenv("EOM_X11_GUEST_NAME");
@@ -409,6 +486,15 @@ int eom_forwarded_replay(void) {
       return -1;
     const char *conf = getenv("EOM_PULSE_HOST_CLIENTCONF");
     if (conf && *conf && mask_add("/dev/pulseaudio/client.conf", conf))
+      return -1;
+  }
+  const char *wsock = getenv("EOM_WAYLAND_HOST_SOCKET");
+  const char *wguest = getenv("EOM_WAYLAND_GUEST_PATH");
+  if (wsock && *wsock && wguest && *wguest) {
+    if (mask_add(wguest, wsock) ||
+        copy(g_wayland_socket, sizeof(g_wayland_socket), wguest))
+      return -1;
+    if (copy(g_wayland_host_socket, sizeof(g_wayland_host_socket), wsock))
       return -1;
   }
   return 0;
@@ -728,7 +814,7 @@ int eom_dev_init(const char *root) {
   {
     /* Forwarded service files are masked by the path resolver; these empty
      * directories only make the services visible in /dev listings. */
-    static const char *const services[] = {"x11", "pulseaudio"};
+    static const char *const services[] = {"x11", "pulseaudio", "wayland"};
     for (size_t i = 0; i < sizeof(services) / sizeof(services[0]); i++) {
       char guest[64], listing[EOM_PATH_CAP], path[EOM_PATH_CAP];
       snprintf(guest, sizeof(guest), "/dev/%s", services[i]);

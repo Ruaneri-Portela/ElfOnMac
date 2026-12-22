@@ -13,8 +13,8 @@ pendências acionáveis. Mantenha as duas versões de idioma em sincronia.
       convidado.
 - [x] `/dev/eom` é o executável do launcher (hardlink) e pode ser executado.
 - [x] O ambiente do macOS não é encaminhado para o convidado no chroot.
-- [ ] Definir a semântica de lançamento aninhado por `/dev/eom`: hoje ele
-      reexecuta o launcher sem herdar raiz, binds ou credenciais.
+- [x] Lançamento aninhado por `/dev/eom` herda raiz, binds e credenciais:
+      `/dev/eom /bin/sh` executa o shell do rootfs, nunca o do macOS.
 - [ ] Rever os serviços encaminhados com o XQuartz aberto (`--x11`):
       `DISPLAY`, `XAUTHORITY` e entradas de `/dev/x11`.
 - [ ] Validar `--chroot-hard macos` e `sudo --no-root` num chroot real

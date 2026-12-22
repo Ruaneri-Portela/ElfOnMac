@@ -357,30 +357,26 @@ extern char *getenv(const char *);
 static void glx_trace(const char *fn, long a, long b) {
   if (!getenv("EOM_GLX_TRACE"))
     return;
-  char buf[96];
-  unsigned n = 0;
-  const char *p = "[GLX] ";
-  while (*p) buf[n++] = *p++;
-  while (*fn) buf[n++] = *fn++;
-  for (int k = 0; k < 2; k++) {
-    unsigned long long v = (unsigned long long)(k ? b : a);
-    char tmp[20];
-    int t = 0;
-    do { tmp[t++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
-    buf[n++] = ' '; buf[n++] = '0'; buf[n++] = 'x';
-    while (t) buf[n++] = tmp[--t];
-  }
-  buf[n++] = '\n';
-  mod_writeall(2, buf, n);
+  dprintf(2, "[GLX] %s %#lx %#lx\n", fn, (unsigned long)a, (unsigned long)b);
+}
+
+/* Proves which libGL image a process actually loaded when tracing. */
+__attribute__((constructor)) static void eom_glx_shim_loaded(void) {
+  if (getenv("EOM_GLX_TRACE"))
+    dprintf(2, "[GLX] libGL shim loaded\n");
 }
 
 XVisualInfo *glXChooseVisual(void *d,int s,int *a){
   (void)a;
+  glx_trace("glXChooseVisual", s, 0);
   if (load_x_match_visual()) {
     XVisualInfo matched;
     /* 4 == TrueColor */
-    if (!x_match_visual(d, s, 24, 4, &matched))
+    if (!x_match_visual(d, s, 24, 4, &matched)) {
+      glx_trace("glXChooseVisual-nomatch", s, 0);
       return 0;
+    }
+    glx_trace("glXChooseVisual-visual", (long)matched.visualid, 0);
     /* Real libX11 callers XFree() the visual, so it must come from malloc. */
     XVisualInfo *vi = (XVisualInfo *)malloc(sizeof(*vi));
     if (vi) *vi = matched;
@@ -412,6 +408,7 @@ GLXContext glXCreateContext(void *d,void *v,GLXContext sh,int dir){
 }
 GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int dir,
                                      const int *attribs){
+  glx_trace("glXCreateContextAttribsARB", dir, (long)attribs);
   (void)d;(void)c;(void)sh;(void)dir;
   if (getenv("ELFONMAC_DEBUG"))
     for (const int *a = attribs; a && a[0]; a += 2)
@@ -500,6 +497,7 @@ int glXQueryDrawable(void *d,GLXDrawable w,int attr,unsigned int *v){
   (void)d;(void)w;(void)attr;if(v)*v=0;return 1;
 }
 int glXQueryExtension(void *d,int *error_base,int *event_base){
+  glx_trace("glXQueryExtension", 0, 0);
   (void)d;if(error_base)*error_base=0;if(event_base)*event_base=0;return 1;
 }
 GLXContext glXGetCurrentContext(void){return (GLXContext)gl_call(GLX_CURRENT, 2, 0, 0, 0, 0, 0);}
@@ -769,10 +767,14 @@ static int glx_attrib(int a) {
   case 0x22: return 0x8002; /* GLX_X_VISUAL_TYPE -> GLX_TRUE_COLOR */
   case 0x800b: return 0x22; /* GLX_VISUAL_ID */
   case 0x800c: return 0;    /* GLX_SCREEN */
-  case 0x8010: return 1;    /* GLX_DRAWABLE_TYPE -> GLX_WINDOW_BIT */
+  case 0x8010: return 1 | 2; /* GLX_DRAWABLE_TYPE -> WINDOW|PIXMAP */
   case 0x8011: return 1;    /* GLX_RENDER_TYPE -> GLX_RGBA_BIT */
   case 0x8012: return 1;    /* GLX_X_RENDERABLE */
   case 0x8013: return 0x22; /* GLX_FBCONFIG_ID */
+  case 0x20D0: return 1;    /* GLX_BIND_TO_TEXTURE_RGB_EXT */
+  case 0x20D1: return 1;    /* GLX_BIND_TO_TEXTURE_RGBA_EXT */
+  case 0x20D3: return 2;    /* GLX_BIND_TO_TEXTURE_TARGETS_EXT -> 2D */
+  case 0x20D4: return 0;    /* GLX_Y_INVERTED_EXT */
   case 0x8016: case 0x8017: return 4096; /* GLX_MAX_PBUFFER_WIDTH/HEIGHT */
   case 0x8018: return 4096 * 4096;      /* GLX_MAX_PBUFFER_PIXELS */
   case 100000: return 0;   /* GLX_SAMPLE_BUFFERS */
@@ -782,6 +784,7 @@ static int glx_attrib(int a) {
 }
 
 int glXQueryVersion(void *d, int *major, int *minor) {
+  glx_trace("glXQueryVersion", d ? 1 : 0, 0);
   if (!d) { if (major) *major = 0; if (minor) *minor = 0; return 0; }
   if (major) *major = 1;
   if (minor) *minor = 4;
@@ -800,6 +803,7 @@ const char *glXQueryServerString(void *d, int screen, int name) {
   return glXGetClientString(0, name);
 }
 int glXGetConfig(void *d, XVisualInfo *vi, int attrib, int *value) {
+  glx_trace("glXGetConfig", attrib, 0);
   (void)d; (void)vi;
   if (!value) return 1;
   *value = glx_attrib(attrib);
@@ -845,6 +849,7 @@ XVisualInfo *glXGetVisualFromFBConfig(void *d, GLXFBConfig c) {
   return glXChooseVisual(d, 0, 0);
 }
 GLXContext glXCreateNewContext(void *d, GLXFBConfig c, int renderType, GLXContext share, int direct) {
+  glx_trace("glXCreateNewContext", renderType, direct);
   (void)c; (void)renderType; (void)share; (void)direct;
   if (!d) return 0;
   /* Same policy as glXCreateContext: prefer the core context, which is the
@@ -873,26 +878,51 @@ static unsigned long g_egl_window;
 static void *g_egl_xdisplay;
 static EGLint g_egl_error = 0x3000; /* EGL_SUCCESS */
 
+/* In a Wayland session libEGL.so.1 (the complete EGL shim) owns the display:
+ * the GLX-oriented fallback below would treat the wl_display as an X11
+ * Display. Reuse the real libEGL when it is present. */
+static int eom_wayland_session(void) {
+  return getenv("WAYLAND_DISPLAY") != 0 && getenv("DISPLAY") == 0;
+}
+static void *egl_real_lib;
+static void *egl_real(const char *name) {
+  if (!egl_real_lib)
+    egl_real_lib = dlopen("libEGL.so.1", 2);
+  return egl_real_lib ? dlsym(egl_real_lib, name) : 0;
+}
+#define EOM_EGL_FORWARD(name, ...) \
+  do { \
+    if (eom_wayland_session()) { \
+      void *fn_ = egl_real(#name); \
+      if (fn_) \
+        return ((__typeof__(&name))fn_)(__VA_ARGS__); \
+    } \
+  } while (0)
+
 EGLint eglGetError(void) {
   EGLint e = g_egl_error;
   g_egl_error = 0x3000;
   return e;
 }
 EGLDisplay eglGetDisplay(void *native) {
+  EOM_EGL_FORWARD(eglGetDisplay, native);
   if (native) g_egl_xdisplay = native;
   return (EGLDisplay)1;
 }
 EGLDisplay eglGetPlatformDisplay(unsigned platform, void *native, const long long *attribs) {
+  EOM_EGL_FORWARD(eglGetPlatformDisplay, platform, native, attribs);
   (void)platform; (void)attribs;
   if (native) g_egl_xdisplay = native;
   return (EGLDisplay)1;
 }
 EGLDisplay eglGetPlatformDisplayEXT(unsigned platform, void *native, const EGLint *attribs) {
+  EOM_EGL_FORWARD(eglGetPlatformDisplayEXT, platform, native, attribs);
   (void)platform; (void)attribs;
   if (native) g_egl_xdisplay = native;
   return (EGLDisplay)1;
 }
 EGLBoolean eglInitialize(EGLDisplay d, EGLint *major, EGLint *minor) {
+  EOM_EGL_FORWARD(eglInitialize, d, major, minor);
   (void)d;
   if (major) *major = 1;
   if (minor) *minor = 5;
@@ -900,6 +930,7 @@ EGLBoolean eglInitialize(EGLDisplay d, EGLint *major, EGLint *minor) {
 }
 EGLBoolean eglTerminate(EGLDisplay d) { (void)d; return 1; }
 const char *eglQueryString(EGLDisplay d, EGLint name) {
+  EOM_EGL_FORWARD(eglQueryString, d, name);
   (void)d;
   const char *r = "";
   switch (name) {
@@ -917,6 +948,7 @@ EGLBoolean eglBindAPI(EGLenum api) { (void)api; return 1; }
 EGLenum eglQueryAPI(void) { return EGL_OPENGL_API; }
 EGLBoolean eglChooseConfig(EGLDisplay d, const EGLint *attrs, EGLConfig *cfgs,
                            EGLint size, EGLint *num) {
+  EOM_EGL_FORWARD(eglChooseConfig, d, attrs, cfgs, size, num);
   (void)d; (void)attrs;
   if (cfgs && size > 0) cfgs[0] = (EGLConfig)&g_egl_window;
   if (num) *num = 1;
@@ -926,6 +958,7 @@ EGLBoolean eglGetConfigs(EGLDisplay d, EGLConfig *cfgs, EGLint size, EGLint *num
   return eglChooseConfig(d, 0, cfgs, size, num);
 }
 EGLBoolean eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint attr, EGLint *v) {
+  EOM_EGL_FORWARD(eglGetConfigAttrib, d, c, attr, v);
   (void)d; (void)c;
   if (!v) return 0;
   switch (attr) {
@@ -970,22 +1003,26 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint attr, EGLint *v)
 }
 EGLSurface eglCreateWindowSurface(EGLDisplay d, EGLConfig c, unsigned long win,
                                   const EGLint *attrs) {
+  EOM_EGL_FORWARD(eglCreateWindowSurface, d, c, win, attrs);
   (void)d; (void)c; (void)attrs;
   g_egl_window = win;
   return (EGLSurface)2;
 }
 EGLSurface eglCreatePbufferSurface(EGLDisplay d, EGLConfig c, const EGLint *attrs) {
+  EOM_EGL_FORWARD(eglCreatePbufferSurface, d, c, attrs);
   (void)d; (void)c; (void)attrs;
   return (EGLSurface)2;
 }
 EGLContext eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share,
                             const EGLint *attrs) {
+  EOM_EGL_FORWARD(eglCreateContext, d, c, share, attrs);
   (void)d; (void)c; (void)share; (void)attrs;
   if (!gl_call(CREATE_CONTEXT, 0, 0, 0, 0, 0, 0))
     return 0;
   return (EGLContext)3;
 }
 EGLBoolean eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext ctx) {
+  EOM_EGL_FORWARD(eglMakeCurrent, d, draw, read, ctx);
   (void)d; (void)read; (void)draw;
   if (!ctx)
     return 1;
@@ -994,10 +1031,13 @@ EGLBoolean eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLCon
   return (EGLBoolean)gl_call(EGL_MAKECURRENT, (u64)g_egl_window, 0, 0, 0, 0, 0);
 }
 EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface s) {
+  EOM_EGL_FORWARD(eglSwapBuffers, d, s);
   (void)d; (void)s;
+  if (getenv("GLPROCDBG")) dprintf(2, "[EGL-SWAP] gl_shim fallback\n");
   return (EGLBoolean)gl_call(EGL_SWAP, 0, 0, 0, 0, 0, 0);
 }
 EGLBoolean eglQueryContext(EGLDisplay d, EGLContext c, EGLint attr, EGLint *value) {
+  EOM_EGL_FORWARD(eglQueryContext, d, c, attr, value);
   (void)d; (void)c;
   if (!value) return 0;
   /* Qt checks EGL_CONTEXT_CLIENT_VERSION; report the desktop GL context. */
@@ -1010,9 +1050,19 @@ EGLBoolean eglDestroyContext(EGLDisplay d, EGLContext c) { (void)d; (void)c; ret
 EGLBoolean eglReleaseThread(void) { return 1; }
 EGLBoolean eglWaitGL(void) { return 1; }
 EGLBoolean eglWaitClient(void) { return 1; }
-EGLContext eglGetCurrentContext(void) { return (EGLContext)3; }
-EGLDisplay eglGetCurrentDisplay(void) { return (EGLDisplay)1; }
-EGLSurface eglGetCurrentSurface(EGLint which) { (void)which; return (EGLSurface)2; }
+EGLContext eglGetCurrentContext(void) {
+  EOM_EGL_FORWARD(eglGetCurrentContext);
+  return (EGLContext)3;
+}
+EGLDisplay eglGetCurrentDisplay(void) {
+  EOM_EGL_FORWARD(eglGetCurrentDisplay);
+  return (EGLDisplay)1;
+}
+EGLSurface eglGetCurrentSurface(EGLint which) {
+  EOM_EGL_FORWARD(eglGetCurrentSurface, which);
+  (void)which;
+  return (EGLSurface)2;
+}
 static int eom_name_starts(const char *s, const char *p) {
   while (*p)
     if (*s++ != *p++)
@@ -1026,6 +1076,11 @@ static int eom_name_eq(const char *a, const char *b) {
 void *eglGetProcAddress(const char *name) {
   void *r = 0;
   if (!name) return 0;
+  if (eom_wayland_session()) {
+    void *fn = egl_real("eglGetProcAddress");
+    if (fn)
+      return ((void *(*)(const char *))fn)(name);
+  }
   if (name[0] == 'g' && name[1] == 'l')
     r = glXGetProcAddressARB(name);
   else if (eom_name_starts(name, "egl")) {

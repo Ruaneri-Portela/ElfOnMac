@@ -1083,6 +1083,37 @@ int eom_glx_swap(void) {
 
 int eom_glx_is_current(void) { return tls_slot >= 0; }
 
+/* Applies the swap interval to the current drawable. glXSwapIntervalEXT is
+ * per-drawable (XQuartz advertises it), MESA/SGI are per-context or global
+ * fallbacks. The value is also kept for contexts made current later. */
+static int g_swap_interval = -1;
+int eom_glx_swap_interval(int interval) {
+  if (interval < 0)
+    return 0;
+  g_swap_interval = interval;
+  if (tls_slot < 0)
+    return 0;
+  glx_context_slot *slot = &g_slots[tls_slot];
+  if (!slot->dpy || !slot->ctx)
+    return 0;
+  unsigned long target = (unsigned long)(slot->overlay ? slot->overlay : slot->win);
+  typedef void (*ext_t)(Display *, unsigned long, int);
+  typedef int (*mesa_t)(unsigned);
+  typedef int (*sgi_t)(int);
+  ext_t ext = (ext_t)eom_glx_resolve("glXSwapIntervalEXT");
+  if (ext) {
+    ext(slot->dpy, target, interval);
+    return 1;
+  }
+  mesa_t mesa = (mesa_t)eom_glx_resolve("glXSwapIntervalMESA");
+  if (mesa)
+    return mesa((unsigned)interval) == 0;
+  sgi_t sgi = (sgi_t)eom_glx_resolve("glXSwapIntervalSGI");
+  if (sgi)
+    return sgi(interval) == 0;
+  return 0;
+}
+
 uint64_t eom_glx_swap_count(void) {
   return __atomic_load_n(&g_swap_frames, __ATOMIC_RELAXED);
 }

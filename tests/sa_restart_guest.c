@@ -127,8 +127,6 @@ static void nest_handler(int sig) {
 }
 
 static void test_nesting(int nodefer) {
-  { sigset_t cur; sigprocmask(SIG_SETMASK, NULL, &cur);
-    fprintf(stderr, "DBG nest nodefer=%d usr1_blocked=%d\n", nodefer, sigismember(&cur, SIGUSR1)); }
   stack_t ss = {altstack, 0, sizeof(altstack)};
   CHECK(sigaltstack(&ss, NULL) == 0, "sigaltstack: %s", strerror(errno));
   nest_depth = nest_max = nest_raises = nest_alt_ok = nest_alt_bad = 0;

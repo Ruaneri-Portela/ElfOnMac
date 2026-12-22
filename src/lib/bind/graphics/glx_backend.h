@@ -48,6 +48,12 @@ void eom_glx_release_current(void);
  * a GLX swap was issued. */
 int eom_glx_swap(void);
 
+/* Applies the swap interval to the current GLX drawable through
+ * GLX_EXT_swap_control, GLX_MESA_swap_control or GLX_SGI_swap_control.
+ * Without a current context the value is kept for the next one.
+ * Returns 1 when the backend applied it. */
+int eom_glx_swap_interval(int interval);
+
 /* 1 when the calling thread has a native GLX context current. */
 int eom_glx_is_current(void);
 

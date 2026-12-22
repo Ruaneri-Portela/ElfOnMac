@@ -532,6 +532,10 @@ static pthread_mutex_t dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t loader_once = PTHREAD_ONCE_INIT;
 static void *vulkan_library;
 static int direct_moltenvk;
+/* Loaded through the ICD entry points (KosmicKrisp and other ICD-only dylibs):
+ * loader-level extensions such as VK_KHR_portability_enumeration do not
+ * belong in the instance. */
+static int vulkan_icd;
 /* X11 guest surfaces are backed by an offscreen CAMetalLayer when the host
  * lacks VK_EXT_headless_surface (KosmicKrisp). */
 static int x11_surface_uses_metal;
@@ -618,12 +622,18 @@ static void try_icd_dir(const char *dir) {
 }
 
 static void load_vulkan(void) {
+  int trace = getenv("EOM_VULKAN_TRACE") != NULL;
   const char *override = getenv("ELFONMAC_VULKAN_LIBRARY");
   if (override && *override) {
     vulkan_library = dlopen(override, RTLD_NOW | RTLD_LOCAL);
-    if (!vulkan_library)
+    if (!vulkan_library) {
+      if (trace)
+        fprintf(stderr, "[VULKAN] dlopen override failed: %s\n", dlerror());
       return;
+    }
     direct_moltenvk = strstr(override, "MoltenVK") != NULL;
+    if (trace)
+      fprintf(stderr, "[VULKAN] override loaded %s direct=%d\n", override, direct_moltenvk);
   }
   /* Manifestos ICD padrao (Vulkan loader): VK_ICD_FILENAMES/VK_DRIVER_FILES
    * e os diretorios convencionais, antes dos caminhos fixos. */
@@ -648,6 +658,29 @@ static void load_vulkan(void) {
         "/opt/local/etc/vulkan/icd.d"};
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]) && !vulkan_library; i++)
       try_icd_dir(dirs[i]);
+  }
+  if (!vulkan_library) {
+    const char *home = getenv("HOME");
+    if (home && *home) {
+      /* LunarG Vulkan SDK: ~/VulkanSDK/<version>/share/vulkan/icd.d holds the
+       * MoltenVK and KosmicKrisp ICD manifests. */
+      char sdk[1024];
+      if (snprintf(sdk, sizeof(sdk), "%s/VulkanSDK", home) < (int)sizeof(sdk)) {
+        DIR *listing = opendir(sdk);
+        if (listing) {
+          struct dirent *entry;
+          while (!vulkan_library && (entry = readdir(listing))) {
+            if (entry->d_name[0] == '.')
+              continue;
+            char dir[1024];
+            if (snprintf(dir, sizeof(dir), "%s/%s/share/vulkan/icd.d", sdk,
+                         entry->d_name) < (int)sizeof(dir))
+              try_icd_dir(dir);
+          }
+          closedir(listing);
+        }
+      }
+    }
   }
   if (!vulkan_library) {
     const char *home = getenv("HOME");
@@ -686,11 +719,25 @@ static void load_vulkan(void) {
       (vk_get_instance_proc_addr_fn)dlsym(vulkan_library, "vkGetInstanceProcAddr");
   host_create_device = (vk_create_device_fn)dlsym(vulkan_library, "vkCreateDevice");
   if (!host_create_instance) {
-    /* ICD padrao: a biblioteca so exporta vk_icdGetInstanceProcAddr. */
+    /* ICD padrao: a biblioteca so exporta vk_icdGetInstanceProcAddr. O
+     * loader negocia a versao da interface antes de pedir os entry points;
+     * ICDs como o KosmicKrisp recusam a chamada sem essa negociacao. */
+    typedef int32_t (*icd_negotiate_fn)(uint32_t *);
+    icd_negotiate_fn negotiate =
+        (icd_negotiate_fn)dlsym(vulkan_library, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    if (negotiate) {
+      uint32_t version = 5;
+      negotiate(&version);
+      if (trace)
+        fprintf(stderr, "[VULKAN] ICD interface version %u\n", version);
+    }
+    if (trace)
+      fprintf(stderr, "[VULKAN] using ICD entry points\n");
     typedef void *(*icd_proc_fn)(void *, const char *);
     icd_proc_fn icd_get =
         (icd_proc_fn)dlsym(vulkan_library, "vk_icdGetInstanceProcAddr");
     if (icd_get) {
+      vulkan_icd = 1;
       host_create_instance = (vk_create_instance_fn)icd_get(NULL, "vkCreateInstance");
       host_destroy_instance = (vk_destroy_instance_fn)icd_get(NULL, "vkDestroyInstance");
       host_enumerate_devices =
@@ -702,8 +749,14 @@ static void load_vulkan(void) {
       host_create_device = (vk_create_device_fn)icd_get(NULL, "vkCreateDevice");
     }
   }
-  if (!host_create_instance || !host_destroy_instance || !host_enumerate_devices ||
-      !host_get_device_properties || !host_get_instance_proc_addr || !host_create_device) {
+  if (!host_create_instance || !host_get_instance_proc_addr ||
+      (!vulkan_icd && (!host_destroy_instance || !host_enumerate_devices ||
+                       !host_get_device_properties || !host_create_device))) {
+    if (trace)
+      fprintf(stderr, "[VULKAN] ICD incomplete create=%d destroy=%d enum=%d props=%d proc=%d dev=%d\n",
+              !!host_create_instance, !!host_destroy_instance, !!host_enumerate_devices,
+              !!host_get_device_properties, !!host_get_instance_proc_addr,
+              !!host_create_device);
     dlclose(vulkan_library);
     vulkan_library = NULL;
   }
@@ -806,6 +859,22 @@ static int handle_x11_extent(uintptr_t token, uint64_t *window, uint32_t *width,
     if (handles[i].token == token && handles[i].type == EOM_VK_HANDLE_SWAPCHAIN &&
         handles[i].x11_window && handles[i].width && handles[i].height) {
       *window = handles[i].x11_window;
+      *width = handles[i].width;
+      *height = handles[i].height;
+      return 1;
+    }
+  return 0;
+}
+
+/* Extent of any swapchain, with or without an X11 window (Wayland surfaces
+ * only need the size for the guest readback). */
+static int handle_swapchain_extent(uintptr_t token, uint64_t *window, uint32_t *width,
+                                   uint32_t *height) {
+  for (size_t i = 0; i < EOM_VK_HANDLE_CAPACITY; ++i)
+    if (handles[i].token == token && handles[i].type == EOM_VK_HANDLE_SWAPCHAIN &&
+        handles[i].width && handles[i].height) {
+      if (window)
+        *window = handles[i].x11_window;
       *width = handles[i].width;
       *height = handles[i].height;
       return 1;
@@ -1789,7 +1858,8 @@ static int present_scaled(uint64_t window, const uint8_t *pixels, uint32_t width
  * before the copy is queued). */
 static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_token,
                                        uintptr_t swapchain_token, uint32_t image_index,
-                                       const uint64_t *wait_semaphores, uint32_t wait_count) {
+                                       const uint64_t *wait_semaphores, uint32_t wait_count,
+                                       unsigned char *guest_dst, uint64_t guest_cap) {
   uint64_t t_start = present_now_ns();
   uintptr_t device = handle_lookup(device_token, EOM_VK_HANDLE_LOGICAL_DEVICE);
   uintptr_t queue = handle_lookup_child(queue_token, EOM_VK_HANDLE_QUEUE, device_token);
@@ -1799,22 +1869,25 @@ static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_t
   uint64_t x11_window = 0;
   uint32_t width = 0, height = 0;
   uintptr_t image = handle_image(swapchain_token, image_index);
+  int wayland_target = guest_dst != 0;
   if (!device || !queue || !instance || !swapchain || !image ||
-      !handle_x11_extent(swapchain_token, &x11_window, &width, &height) || !width || !height ||
-      width > 4096 || height > 4096)
+      !handle_swapchain_extent(swapchain_token, &x11_window, &width, &height) || !width ||
+      !height || width > 4096 || height > 4096)
     return VK_ERROR_INITIALIZATION_FAILED;
   /* The X11 window is the real surface. In strict mode a window that no
    * longer fits the swapchain reports OUT_OF_DATE so the app recreates it;
    * by default the image is presented scaled into the window instead (the
    * image itself stays valid, see present_scaled). */
   uint32_t window_width = 0, window_height = 0;
-  int have_bounds = eom_x11_window_bounds(x11_window, &window_width, &window_height);
-  if (!have_bounds || !window_width || !window_height ||
-      (wsi_strict_resize() && (window_width < width || window_height < height))) {
-    if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[VULKAN-PRESENT] out of date win=%#llx swapchain=%ux%u window=%ux%u\n",
-              (unsigned long long)x11_window, width, height, window_width, window_height);
-    return EOM_VK_ERROR_OUT_OF_DATE_KHR;
+  if (!wayland_target) {
+    int have_bounds = eom_x11_window_bounds(x11_window, &window_width, &window_height);
+    if (!x11_window || !have_bounds || !window_width || !window_height ||
+        (wsi_strict_resize() && (window_width < width || window_height < height))) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[VULKAN-PRESENT] out of date win=%#llx swapchain=%ux%u window=%ux%u\n",
+                (unsigned long long)x11_window, width, height, window_width, window_height);
+      return EOM_VK_ERROR_OUT_OF_DATE_KHR;
+    }
   }
 
   uintptr_t physical = 0;
@@ -2067,7 +2140,40 @@ static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_t
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[VULKAN-PRESENT] swapchain format=%u\n", format);
   int presented;
-  if (format == 44 || format == 50) {
+  if (wayland_target) {
+    /* Guest-owned Wayland surface: hand the pixels back in BGRA order for a
+     * wl_shm XRGB8888 buffer instead of drawing into an X11 window. */
+    if (guest_cap < buffer_size) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      goto cleanup;
+    }
+    int bgra = format == 44 || format == 50;
+    int rgba = format == 37 || format == 43;
+    if (!bgra && !rgba) {
+      result = EOM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+      goto cleanup;
+    }
+    const uint8_t *src = (const uint8_t *)mapped;
+    uint8_t *dst = guest_dst;
+    size_t pixels = (size_t)width * height;
+    if (bgra) {
+      for (size_t i = 0; i < pixels * 4; i++)
+        dst[i] = src[i];
+    } else {
+      for (size_t i = 0; i < pixels; i++) {
+        dst[i * 4 + 0] = src[i * 4 + 2];
+        dst[i * 4 + 1] = src[i * 4 + 1];
+        dst[i * 4 + 2] = src[i * 4 + 0];
+        dst[i * 4 + 3] = 255;
+      }
+    }
+    presented = 1;
+    if (getenv("EOM_VK_PRES_DEBUG")) {
+      const uint8_t *center = dst + ((size_t)(height / 2) * width + width / 2) * 4;
+      fprintf(stderr, "[VULKAN-PRESENT] Wayland %ux%u center=(%u,%u,%u) present=PASS\n",
+              width, height, center[0], center[1], center[2]);
+    }
+  } else if (format == 44 || format == 50) {
     /* BGRA staging memory is already 0xAARRGGBB: hand it to the presenter as
      * ARGB32 and skip the full-frame RGBA conversion and allocation. */
     presented = present_scaled(x11_window, (const uint8_t *)mapped, width, height,
@@ -2080,7 +2186,7 @@ static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_t
     goto cleanup;
   }
   uint64_t t_x11 = present_now_ns();
-  if (getenv("EOM_VK_PRES_DEBUG")) {
+  if (getenv("EOM_VK_PRES_DEBUG") && !wayland_target) {
     const uint8_t *center = (const uint8_t *)mapped + ((size_t)(height / 2) * width + width / 2) * 4;
     fprintf(stderr, "[VULKAN-PRESENT] X11 win=%#llx %ux%u center=(%u,%u,%u) present=%s\n",
             (unsigned long long)x11_window, width, height, center[0], center[1], center[2],
@@ -2401,6 +2507,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     const char *const *guest_extensions = guest_info.ppEnabledExtensionNames;
     uint32_t host_extension_count = 0;
     int xlib_surface_requested = 0;
+    int wayland_surface_requested = 0;
     int headless_surface_requested = 0;
     for (uint32_t i = 0; i < guest_info.enabledExtensionCount; ++i) {
       uintptr_t slot = (uintptr_t)&guest_extensions[i];
@@ -2409,10 +2516,15 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
         result = VK_ERROR_INITIALIZATION_FAILED;
         break;
       }
-      if (direct_moltenvk && !strcmp(guest_extensions[i], EOM_VK_PORTABILITY_ENUMERATION_EXTENSION))
-        continue; /* This is a Vulkan-loader extension, not a MoltenVK ICD ext. */
+      if ((direct_moltenvk || vulkan_icd) &&
+          !strcmp(guest_extensions[i], EOM_VK_PORTABILITY_ENUMERATION_EXTENSION))
+        continue; /* This is a Vulkan-loader extension, not an ICD extension. */
       if (!strcmp(guest_extensions[i], EOM_VK_XLIB_SURFACE_EXTENSION)) {
         xlib_surface_requested = 1;
+        continue;
+      }
+      if (!strcmp(guest_extensions[i], VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME)) {
+        wayland_surface_requested = 1;
         continue;
       }
       if (!strcmp(guest_extensions[i], EOM_VK_HEADLESS_SURFACE_EXTENSION))
@@ -2422,7 +2534,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     if (result == VK_ERROR_INITIALIZATION_FAILED)
       break;
     int headless_slot = -1;
-    if (xlib_surface_requested && !headless_surface_requested) {
+    if ((xlib_surface_requested || wayland_surface_requested) && !headless_surface_requested) {
       if (host_extension_count >= sizeof(extension_names) / sizeof(extension_names[0])) {
         result = VK_ERROR_INITIALIZATION_FAILED;
         break;
@@ -2432,7 +2544,7 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     }
     /* The Vulkan loader on macOS treats MoltenVK as a portability ICD and
      * refuses instance creation without this extension/flag. */
-    if (!direct_moltenvk) {
+    if (!direct_moltenvk && !vulkan_icd) {
       int have_portability = 0;
       for (uint32_t i = 0; i < host_extension_count; ++i)
         if (!strcmp(extension_names[i], EOM_VK_PORTABILITY_ENUMERATION_EXTENSION))
@@ -2447,9 +2559,33 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     guest_info.ppEnabledLayerNames = NULL;
     guest_info.ppEnabledExtensionNames = extension_names;
     guest_info.enabledExtensionCount = host_extension_count;
-    if (direct_moltenvk)
+    if (direct_moltenvk || vulkan_icd)
       guest_info.flags &= ~EOM_VK_PORTABILITY_ENUMERATION_BIT;
     VkInstance native = NULL;
+    if (trace) {
+      fprintf(stderr, "[VULKAN] requested instance extensions:");
+      for (uint32_t i = 0; i < host_extension_count; ++i)
+        fprintf(stderr, " %s", extension_names[i]);
+      fprintf(stderr, "\n");
+      typedef VkResult (*enum_ext_fn)(const char *, uint32_t *, void *);
+      enum_ext_fn enum_ext = (enum_ext_fn)host_get_instance_proc_addr(
+          0, "vkEnumerateInstanceExtensionProperties");
+      if (enum_ext) {
+        uint32_t count = 0;
+        if (enum_ext(NULL, &count, NULL) == VK_SUCCESS && count < 64) {
+          struct {
+            char name[256];
+            uint32_t version;
+          } props[64];
+          if (enum_ext(NULL, &count, props) == VK_SUCCESS) {
+            fprintf(stderr, "[VULKAN] ICD instance extensions:");
+            for (uint32_t i = 0; i < count; ++i)
+              fprintf(stderr, " %s", props[i].name);
+            fprintf(stderr, "\n");
+          }
+        }
+      }
+    }
     result = host_create_instance(&guest_info, NULL, &native);
     if (result != VK_SUCCESS && headless_slot >= 0) {
       /* Host without VK_EXT_headless_surface (e.g. KosmicKrisp): render into
@@ -2464,6 +2600,21 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       fprintf(stderr, "[VULKAN] host vkCreateInstance=%d (X11=%d metal=%d)\n", result,
               xlib_surface_requested, x11_surface_uses_metal);
     if (result == VK_SUCCESS) {
+      /* ICD entry points for instance-level functions only resolve once the
+       * instance exists (the global vk_icdGetInstanceProcAddr(NULL, ...)
+       * returns just the global commands). */
+      if (!host_enumerate_devices)
+        host_enumerate_devices = (vk_enumerate_devices_fn)host_get_instance_proc_addr(
+            (uintptr_t)native, "vkEnumeratePhysicalDevices");
+      if (!host_get_device_properties)
+        host_get_device_properties = (vk_get_device_properties_fn)host_get_instance_proc_addr(
+            (uintptr_t)native, "vkGetPhysicalDeviceProperties");
+      if (!host_create_device)
+        host_create_device = (vk_create_device_fn)host_get_instance_proc_addr(
+            (uintptr_t)native, "vkCreateDevice");
+      if (!host_destroy_instance)
+        host_destroy_instance = (vk_destroy_instance_fn)host_get_instance_proc_addr(
+            (uintptr_t)native, "vkDestroyInstance");
       uintptr_t token = handle_insert((uintptr_t)native, EOM_VK_HANDLE_INSTANCE, 0);
       if (!token) {
         host_destroy_instance(native, NULL);
@@ -2873,6 +3024,68 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
         result = VK_ERROR_OUT_OF_HOST_MEMORY;
       } else {
         handle_set_x11_window(token, (uint64_t)guest_info.window);
+        if (offscreen_layer)
+          handle_set_auxiliary(token, EOM_VK_HANDLE_SURFACE, (uintptr_t)offscreen_layer);
+        memcpy((void *)(uintptr_t)a[2], &token, sizeof(VkSurfaceKHR));
+      }
+    } else if (offscreen_layer) {
+      eom_macos_window_destroy_metal_view(offscreen_layer);
+    }
+    break;
+  }
+  case EOM_VK_CREATE_WAYLAND_SURFACE: {
+    uintptr_t instance = handle_lookup(a[0], EOM_VK_HANDLE_INSTANCE);
+    if (!instance || a[3] || !a[1] || !a[2] ||
+        !eom_opencl_guest_range((uintptr_t)a[1], sizeof(VkWaylandSurfaceCreateInfoKHR), 0) ||
+        !eom_opencl_guest_range((uintptr_t)a[2], sizeof(VkSurfaceKHR), 1)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    VkWaylandSurfaceCreateInfoKHR guest_info;
+    memcpy(&guest_info, (const void *)(uintptr_t)a[1], sizeof(guest_info));
+    if (guest_info.sType != VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR ||
+        guest_info.pNext || guest_info.flags || !guest_info.display || !guest_info.surface) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      break;
+    }
+    vk_create_headless_surface_fn create_surface =
+        (vk_create_headless_surface_fn)host_get_instance_proc_addr(
+            instance, "vkCreateHeadlessSurfaceEXT");
+    vk_create_metal_surface_fn create_metal =
+        (vk_create_metal_surface_fn)host_get_instance_proc_addr(instance,
+                                                                "vkCreateMetalSurfaceEXT");
+    VkSurfaceKHR native_surface = 0;
+    void *offscreen_layer = NULL;
+    if (create_surface) {
+      eom_vk_headless_surface_create_info host_info = {.sType = EOM_VK_HEADLESS_SURFACE_S_TYPE};
+      result = create_surface(instance, &host_info, NULL, &native_surface);
+    } else {
+      result = VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (result != VK_SUCCESS && create_metal) {
+      /* Metal-only ICDs (KosmicKrisp) have no headless surface: render into
+       * an offscreen CAMetalLayer, like the X11 fallback. */
+      offscreen_layer = eom_macos_offscreen_metal_layer_create(800, 600);
+      if (offscreen_layer) {
+        VkMetalSurfaceCreateInfoEXT host_info = {
+            .sType = EOM_VK_METAL_SURFACE_S_TYPE, .pLayer = offscreen_layer};
+        result = create_metal(instance, &host_info, NULL, &native_surface);
+      }
+    }
+    if (result == VK_SUCCESS) {
+      uintptr_t token =
+          handle_insert((uintptr_t)native_surface, EOM_VK_HANDLE_SURFACE, (uintptr_t)a[0]);
+      if (!token) {
+        vk_destroy_surface_fn destroy_surface =
+            (vk_destroy_surface_fn)host_get_instance_proc_addr(instance, "vkDestroySurfaceKHR");
+        if (destroy_surface)
+          destroy_surface(instance, native_surface, NULL);
+        if (offscreen_layer)
+          eom_macos_window_destroy_metal_view(offscreen_layer);
+        result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      } else {
+        /* Mark the surface as guest-presented; the swapchain inherits it. */
+        handle_set_metadata(token, EOM_VK_HANDLE_SURFACE, 1);
         if (offscreen_layer)
           handle_set_auxiliary(token, EOM_VK_HANDLE_SURFACE, (uintptr_t)offscreen_layer);
         memcpy((void *)(uintptr_t)a[2], &token, sizeof(VkSurfaceKHR));
@@ -3588,6 +3801,8 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       } else {
         uint64_t x11_window = handle_x11_window(surface_token);
         handle_set_x11_window(token, x11_window);
+        if (handle_metadata(surface_token, EOM_VK_HANDLE_SURFACE))
+          handle_set_metadata(token, EOM_VK_HANDLE_SWAPCHAIN, 1);
         handle_set_extent(token, guest_info.imageExtent.width, guest_info.imageExtent.height);
         handle_set_format(token, guest_info.imageFormat);
         memcpy((void *)(uintptr_t)a[3], &token, sizeof(token));
@@ -3741,7 +3956,9 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
     uint32_t image_indices[EOM_VK_MAX_PRESENT_SWAPCHAINS];
     VkSwapchainKHR native_swapchains[EOM_VK_MAX_PRESENT_SWAPCHAINS];
     int swapchain_is_x11[EOM_VK_MAX_PRESENT_SWAPCHAINS];
+    int swapchain_is_wayland[EOM_VK_MAX_PRESENT_SWAPCHAINS];
     uint32_t x11_count = 0;
+    uint32_t wayland_count = 0;
     int invalid = 0;
     for (uint32_t s = 0; s < guest_info.swapchainCount && !invalid; ++s) {
       memcpy(&guest_swapchains[s],
@@ -3762,6 +3979,9 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
       swapchain_is_x11[s] =
           handle_x11_extent(guest_swapchains[s], &x11_window, &x11_width, &x11_height) ? 1 : 0;
       x11_count += (uint32_t)swapchain_is_x11[s];
+      swapchain_is_wayland[s] =
+          handle_metadata(guest_swapchains[s], EOM_VK_HANDLE_SWAPCHAIN) ? 1 : 0;
+      wayland_count += (uint32_t)swapchain_is_wayland[s];
     }
     uint64_t wait_semaphores[EOM_VK_MAX_PRESENT_WAITS];
     uint32_t wait_count = 0;
@@ -3825,7 +4045,8 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
             one = present_swapchain_xlib(device_token, a[0], guest_swapchains[s],
                                          image_indices[s],
                                          fold_waits ? wait_semaphores : NULL,
-                                         fold_waits ? wait_count : 0);
+                                         fold_waits ? wait_count : 0,
+                                         NULL, 0);
           } else if (present) {
             VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                                      .swapchainCount = 1,
@@ -3838,6 +4059,23 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
           overall = present_aggregate(overall, one);
         }
       }
+    } else if (wayland_count == 1 && guest_info.swapchainCount == 1 && a[2]) {
+      /* The guest owns the Wayland surface: read the image back into its
+       * wl_shm buffer; it attaches and commits after this call returns. */
+      VkResult one = VK_ERROR_INITIALIZATION_FAILED;
+      if (eom_opencl_guest_range((uintptr_t)a[2], (uint64_t)a[3], 1)) {
+        VkResult waited = wait_count ? present_consume_waits(
+                                           native_device, native_queue, get_device_proc,
+                                           wait_semaphores, wait_count)
+                                     : VK_SUCCESS;
+        one = waited == VK_SUCCESS
+                  ? present_swapchain_xlib(device_token, a[0], guest_swapchains[0],
+                                           image_indices[0], NULL, 0,
+                                           (unsigned char *)(uintptr_t)a[2], a[3])
+                  : waited;
+      }
+      per_swapchain[0] = one;
+      overall = one;
     } else if (present) {
       /* No readback: one native present call preserves the Vulkan batch
        * contract (each wait semaphore consumed once, per-swapchain results). */

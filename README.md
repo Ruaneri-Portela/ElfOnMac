@@ -84,17 +84,26 @@ ARM64, run `sh scripts/alpine-browser.sh firefox` or
 temporary profiles, software rendering, `--net all`, reduced browser sandboxing
 and a one-hour timeout. Avoid sensitive sessions.
 
-With XQuartz and `--x11 --gpu`, mpv can use the experimental Vulkan bridge
-with `--vo=gpu --gpu-context=x11vk --gpu-api=vulkan`. The host MoltenVK
-library must match the launcher's architecture, including x86_64 under
-Rosetta. Use `ELFONMAC_VULKAN_LIBRARY` to select a specific dylib.
+`--x11` now prefers the shared `eomxserver` when it is available (started or
+reused automatically, and it exits by itself once no `eom` process is
+connected); `--x11=xquartz` forces the XQuartz display named by `DISPLAY`.
+`sh scripts/eom-bundle.sh` assembles `dist/eom.app` with the `eom` launcher,
+`eomxserver`, MoltenVK and the guest graphics modules.
+
+With XQuartz and `--x11 --gpu`, or Cocoa-Way and `--wayland --gpu`, mpv can
+use the experimental Vulkan bridge with `--vo=gpu --gpu-api=vulkan`
+(`--gpu-context=x11vk` or `waylandvk`). The host Vulkan library can be
+MoltenVK or KosmicKrisp (ICD); it must match the launcher's architecture,
+including x86_64 under Rosetta. Use `ELFONMAC_VULKAN_LIBRARY` to select a
+specific dylib.
 On x86_64 under Rosetta, `--vf=format=rgb24 --gpu-dumb-mode=yes` reduces
 the number of shaders mpv compiles at startup. For software GLES via the
 guest's Mesa, `LP_NUM_THREADS=0 GALLIVM_PERF=nopt` makes llvmpipe
 single-threaded and avoids an intermittent worker-thread deadlock.
 
-The bundled EGL shim uses macOS desktop OpenGL. For an OpenGL ES context,
-use the guest's Mesa llvmpipe with `--x11` and omit `--gpu`. On arm64,
+The bundled EGL shim uses macOS desktop OpenGL. For an OpenGL ES context
+through the guest's Mesa llvmpipe, set `EOM_NO_GPU=1` with `--x11` (the X11
+path otherwise enables the host GPU shims). On arm64,
 preload the [Mesa x18 shim](docs/USAGE.md#alpine-arm64-glxgears-with-mesa).
 
 ## Project layout

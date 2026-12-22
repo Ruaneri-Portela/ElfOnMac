@@ -182,8 +182,10 @@ int eom_peer_authorized(pid_t peer_pid, uid_t peer_uid, uid_t self_uid,
   return in_session(peer_pid) ? 1 : 0;
 }
 
-int eom_peer_serve_vm(int fd, int (*range_ok)(uintptr_t addr, size_t len, int write)) {
-  if (fd < 0 || !range_ok)
+int eom_peer_serve_vm(int fd, int (*range_ok)(uintptr_t addr, size_t len, int write),
+                      int (*proc_out)(uint32_t kind, uint32_t arg, char **out,
+                                      size_t *len)) {
+  if (fd < 0)
     return -EINVAL;
   struct eom_peer_vm_req req;
   if (read_exact(fd, &req, sizeof(req)))
@@ -191,6 +193,36 @@ int eom_peer_serve_vm(int fd, int (*range_ok)(uintptr_t addr, size_t len, int wr
   int32_t status = EOM_PEER_VM_OK;
   if (req.magic != EOM_PEER_VM_MAGIC || req.version != EOM_PEER_VM_VERSION ||
       req.iov_count > EOM_PEER_IOV_MAX || req.data_len > EOM_PEER_MSG_MAX)
+    status = EOM_PEER_VM_EINVAL;
+  if (!status && req.kind >= EOM_PEER_KIND_MAPS &&
+      req.kind <= EOM_PEER_KIND_FDINFO_DIR) {
+    char *data = NULL;
+    size_t len = 0;
+    int rc = proc_out ? proc_out(req.kind, req.write, &data, &len) : -ENOSYS;
+    if (rc)
+      status = (rc == -EPERM || rc == -EACCES) ? EOM_PEER_VM_EPERM
+                                              : EOM_PEER_VM_EINVAL;
+    if (!status && len > EOM_PEER_MAPS_MAX)
+      len = EOM_PEER_MAPS_MAX;
+    if (write_all(fd, &status, sizeof(status))) {
+      free(data);
+      return -EPIPE;
+    }
+    if (status) {
+      free(data);
+      return status;
+    }
+    uint32_t n32 = (uint32_t)len;
+    if (write_all(fd, &n32, sizeof(n32)) || write_all(fd, data, len)) {
+      free(data);
+      return -EPIPE;
+    }
+    free(data);
+    return 0;
+  }
+  if (!status && req.kind != EOM_PEER_KIND_VM)
+    status = EOM_PEER_VM_EINVAL;
+  if (!status && !range_ok)
     status = EOM_PEER_VM_EINVAL;
   size_t total = 0;
   if (!status)
@@ -260,6 +292,47 @@ long eom_peer_vm_write(int fd, uintptr_t addr, const void *src, size_t len) {
   if (read_exact(fd, &status, sizeof(status)))
     return -EPROTO;
   return status ? status : (long)len;
+}
+
+long eom_peer_proc_arg(int fd, uint32_t kind, uint32_t arg, char **out,
+                       size_t *out_len) {
+  if (fd < 0 || !out || !out_len)
+    return -EINVAL;
+  struct eom_peer_vm_req req;
+  memset(&req, 0, sizeof(req));
+  req.magic = EOM_PEER_VM_MAGIC;
+  req.version = EOM_PEER_VM_VERSION;
+  req.kind = kind;
+  req.write = arg; /* request argument for proc kinds */
+  if (write_all(fd, &req, sizeof(req)))
+    return -EPIPE;
+  int32_t status = 0;
+  if (read_exact(fd, &status, sizeof(status)))
+    return -EPROTO;
+  if (status)
+    return status;
+  uint32_t len = 0;
+  if (read_exact(fd, &len, sizeof(len)))
+    return -EPROTO;
+  if (len > EOM_PEER_MAPS_MAX)
+    return -E2BIG;
+  char *buf = malloc((size_t)len + 1);
+  if (!buf)
+    return -ENOMEM;
+  if (read_exact(fd, buf, len)) {
+    free(buf);
+    return -EPROTO;
+  }
+  buf[len] = 0;
+  *out = buf;
+  *out_len = len;
+  return (long)len;
+}
+long eom_peer_proc(int fd, uint32_t kind, char **out, size_t *out_len) {
+  return eom_peer_proc_arg(fd, kind, 0, out, out_len);
+}
+long eom_peer_maps(int fd, char **out, size_t *out_len) {
+  return eom_peer_proc(fd, EOM_PEER_KIND_MAPS, out, out_len);
 }
 
 void eom_peer_close(int fd) {

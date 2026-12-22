@@ -218,6 +218,11 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old,
 long hook_rt_sigreturn(void);
 long hook_sigaltstack(const void *ss, void *old);
 long hook_clock_gettime(int id, struct timespec *tp);
+/* Register the backend's pending-signal query (HVF); NULL disables it. */
+void eom_set_guest_sig_interrupt(int (*fn)(void));
+long hook_clock_settime(int id, const struct timespec *tp);
+long hook_adjtimex(void *utx);
+long hook_clock_adjtime(int id, void *utx);
 long hook_clock_getres(int id, struct timespec *tp);
 long hook_clock_nanosleep(int id, int flags, const struct timespec *req,
                           struct timespec *rem);
@@ -227,6 +232,7 @@ long hook_setitimer(int which, const struct itimerval *nw,
                     struct itimerval *old);
 long hook_getitimer(int which, struct itimerval *cur);
 long hook_gettimeofday(struct timeval *tv, void *tz);
+long hook_settimeofday(const struct timeval *tv, void *tz);
 long hook_getrandom(void *buf, size_t len, unsigned int flags);
 long hook_times(void *buf);
 long hook_sysinfo(void *buf);
@@ -377,7 +383,15 @@ extern size_t jit_region_external_size;
 #if defined(__x86_64__)
 #define LINUX_O_DIRECTORY 0x10000
 #define LINUX_O_NOFOLLOW 0x20000
-/* x86-64 has no JIT save-frame cursor; returns NULL. */
+/* x86-64 argument frame exposed by eom_cur_frame() while a syscall hook
+ * runs: the six SysV GP argument registers in ABI order
+ * (rdi, rsi, rdx, rcx, r8, r9) followed by the guest stack pointer at the
+ * call site (stack arguments start at sp + 8). */
+typedef struct {
+  uint64_t gp[6];
+  uint64_t sp;
+  uint64_t xmm[8][2]; /* xmm0-7, low then high half */
+} eom_amd64_arg_frame_t;
 void *eom_cur_frame(void);
 /* Per-thread JIT W^X state (0 = writable). Records the caller of the last
  * enable for crash diagnostics. */

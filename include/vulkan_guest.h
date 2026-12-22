@@ -79,6 +79,14 @@ typedef struct VkXcbSurfaceCreateInfoKHR {
   uint32_t window;
 } VkXcbSurfaceCreateInfoKHR;
 
+typedef struct VkWaylandSurfaceCreateInfoKHR {
+  VkStructureType sType;
+  const void *pNext;
+  VkFlags flags;
+  void *display;
+  void *surface;
+} VkWaylandSurfaceCreateInfoKHR;
+
 typedef struct VkExtent2D {
   uint32_t width;
   uint32_t height;
@@ -230,6 +238,7 @@ typedef struct VkMemoryGetFdInfoKHR {
 #define VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT 1000256000
 #define VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT 1000217000
 #define VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR 1000004000
+#define VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR 1000006000
 #define VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO 2
 #define VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO 3
 #define VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR 1000001000
@@ -242,6 +251,7 @@ typedef struct VkMemoryGetFdInfoKHR {
 #define VK_EXT_METAL_SURFACE_EXTENSION_NAME "VK_EXT_metal_surface"
 #define VK_KHR_XLIB_SURFACE_EXTENSION_NAME "VK_KHR_xlib_surface"
 #define VK_KHR_XCB_SURFACE_EXTENSION_NAME "VK_KHR_xcb_surface"
+#define VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME "VK_KHR_wayland_surface"
 #define VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR 1000005000
 #define VK_KHR_SWAPCHAIN_EXTENSION_NAME "VK_KHR_swapchain"
 #define VK_SHARING_MODE_EXCLUSIVE 0
@@ -278,6 +288,12 @@ VkResult vkCreateMetalSurfaceEXT(VkInstance instance,
                                  const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
 VkResult vkCreateXlibSurfaceKHR(VkInstance instance, const VkXlibSurfaceCreateInfoKHR *create_info,
                                 const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
+VkResult vkCreateWaylandSurfaceKHR(VkInstance instance,
+                                  const VkWaylandSurfaceCreateInfoKHR *create_info,
+                                  const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
+VkBool32 vkGetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice device,
+                                                          uint32_t queue_family,
+                                                          void *display);
 VkResult vkCreateXcbSurfaceKHR(VkInstance instance, const VkXcbSurfaceCreateInfoKHR *create_info,
                               const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
 VkBool32 vkGetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice device,

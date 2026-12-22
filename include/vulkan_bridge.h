@@ -118,7 +118,11 @@ enum eom_vulkan_operation {
   EOM_VK_CMD_END_RENDERING,
   /* External memory export: a[0]=device, a[1]=VkMemoryGetFdInfoKHR, a[2]=fd out.
    * Only memories imported from an ElfOnMac DRM descriptor can be exported. */
-  EOM_VK_GET_MEMORY_FD
+  EOM_VK_GET_MEMORY_FD,
+  /* Wayland surface: a[0]=instance, a[1]=VkWaylandSurfaceCreateInfoKHR,
+   * a[2]=VkSurfaceKHR out, a[3]=allocator. The guest keeps wl_display and
+   * wl_surface and presents the readback itself. */
+  EOM_VK_CREATE_WAYLAND_SURFACE
 };
 
 typedef struct {
