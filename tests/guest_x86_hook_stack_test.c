@@ -26,6 +26,10 @@ static void *worker(void *arg) {
 }
 
 int main(void) {
+  if (!eom_x86_hook_stack_supported()) {
+    puts("native segment identity unsupported");
+    return 77;
+  }
   eom_x86_hook_stack_set(0x100000);
   assert(eom_x86_hook_stack_leaf() == 0x100000);
   pthread_t a,b;
