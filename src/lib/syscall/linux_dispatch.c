@@ -4044,6 +4044,31 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
    * active frame, even when a synchronous fault interrupts a handler. */
   if (bridge_depth >= 4)
     _exit(128 + sig);
+  /* A guest handler that returns without fixing the fault resumes at the
+   * same instruction and faults again: a livelock that hangs the process
+   * and leaves zombie children. Give up after enough repeats at one PC. */
+  if (sig == SIGBUS || sig == SIGSEGV || sig == SIGILL || sig == SIGFPE) {
+    static __thread uintptr_t last_pc;
+    static __thread unsigned repeat;
+    uintptr_t pc = 0;
+    if (uctx) {
+#if defined(__aarch64__) || defined(__arm64__)
+      pc = ((ucontext_t *)uctx)->uc_mcontext->__ss.__pc;
+#else
+      pc = ((ucontext_t *)uctx)->uc_mcontext->__ss.__rip;
+#endif
+    }
+    if (pc && pc == last_pc) {
+      if (++repeat >= 10000) {
+        fprintf(stderr, "[SIGLOOP] sig=%d pc=%#lx repeats=%u: abortando\n", sig,
+                (unsigned long)pc, repeat);
+        _exit(128 + sig);
+      }
+    } else {
+      last_pc = pc;
+      repeat = 1;
+    }
+  }
 #if defined(__aarch64__) || defined(__arm64__)
   /* Diagnostic brk from EOM_PATCH_FDCHECK: the dump is done, resume so the
    * restored original call runs and crashes as usual. */
