@@ -23,6 +23,10 @@
 #include "src/lib/core/loader/interp_loader.h"
 #include "src/lib/core/loader/main_image.h"
 #include "src/lib/core/loader/runtime_entry.h"
+#include "src/lib/core/loader/ifunc_resolver.h"
+#include "src/lib/core/loader/main_relocs.h"
+#include "src/lib/core/loader/libc_stub_setup.h"
+#include "src/lib/core/loader/dyn_shims.h"
 #include "elfonmac.h"
 #include "crash_output.h"
 #include "guest_exec.h"
@@ -572,6 +576,9 @@ int eom_main(int argc, const char **argv) {
         g_guest_page_size = (uint64_t)requested;
     }
   }
+  /* IFUNC resolvers are guest code: the minimal linker can only resolve them
+   * once the launcher provides the execution context. */
+  eom_ifunc_resolver_install();
 
   /* Com chroot/binds, um caminho absoluto do convidado normalmente e
    * relativo a raiz; se so existir no host, mantem o caminho como veio (o
@@ -1416,224 +1423,20 @@ int eom_main(int argc, const char **argv) {
     }
   }
 
-  /* Relocations such as R_AARCH64_COPY for __environ need the guest
-   * environment before the libc stub links the image. */
-  {
-    extern char **environ;
-    extern void eom_libc_set_invocation(char *);
-    if (g_chroot_dir && *g_chroot_dir) {
-      /* Ambiente do Linux dentro do chroot: nada do macOS atravessa. Os
-       * servicos encaminhados sobrevivem ao exec pelos marcadores EOM_*. */
-      if (getenv("EOM_GUEST_ENV")) {
-        g_guest_envp = eom_guest_env_reentry(&g_guest_envc);
-      } else {
-        g_guest_envp = eom_chroot_env_snapshot(
-            &g_guest_envc, enable_x11 || getenv("EOM_X11"),
-            enable_pulseaudio || getenv("EOM_PULSE_HOST_SOCKET"),
-            enable_wayland || getenv("EOM_WAYLAND"),
-            enable_vaapi || getenv("EOM_VAAPI"), enable_gpu || getenv("EOM_GL"));
-        setenv("EOM_GUEST_ENV", "1", 1);
-      }
-    } else {
-      int ne = 0;
-      while (environ && environ[ne]) ne++;
-      g_guest_envp = eom_env_snapshot((const char *const *)environ, ne);
-      g_guest_envc = ne;
-      /* TMPDIR do host aponta para fora da visao do convidado (chroot) ou para
-       * um /tmp compartilhado; /tmp do convidado e sempre o diretorio gerado.
-       * HOME em /Users/<user> vira /home/<user> dentro do chroot. */
-      {
-        const char *tmpdir = getenv("TMPDIR");
-        const char *home = getenv("HOME");
-        const char *x11 = NULL;
-        if (getenv("EOM_X11")) {
-          x11 = eom_x11_display();
-          if (!x11 || !*x11)
-            x11 = eom_x11_socket();
-        }
-        int fix_tmp = tmpdir && strcmp(tmpdir, "/tmp") != 0;
-        int fix_home = 0;
-        static char fixed_home[EOM_PATH_CAP];
-        static char fixed_display[EOM_PATH_CAP];
-        if (g_chroot_dir && g_chroot_dir[0] && home &&
-            !strncmp(home, "/Users", 6) && (!home[6] || home[6] == '/')) {
-          snprintf(fixed_home, sizeof(fixed_home), "HOME=/home%s", home + 6);
-          fix_home = 1;
-        }
-        int fix_display = x11 && x11[0] &&
-                          snprintf(fixed_display, sizeof(fixed_display), "DISPLAY=%s", x11) <
-                              (int)sizeof(fixed_display);
-        if (fix_tmp || fix_home || fix_display) {
-          static const char fixed_tmp[] = "TMPDIR=/tmp";
-          static const char *patched_env[4096];
-          int np = 0;
-          for (int i = 0; i < ne && np < 4095; i++) {
-            if (fix_tmp && !strncmp(environ[i], "TMPDIR=", 7))
-              patched_env[np++] = fixed_tmp;
-            else if (fix_home && !strncmp(environ[i], "HOME=", 5))
-              patched_env[np++] = fixed_home;
-            else if (fix_display && !strncmp(environ[i], "DISPLAY=", 8))
-              patched_env[np++] = fixed_display;
-            else
-              patched_env[np++] = environ[i];
-          }
-          patched_env[np] = NULL;
-          g_guest_envp = eom_env_snapshot(patched_env, np);
-          g_guest_envc = np;
-        }
-      }
-    }
-    eom_libc_set_invocation((char *)(g_guest_elf ? g_guest_elf : elf_path));
-  }
+  eom_guest_env_build(enable_x11, enable_pulseaudio, enable_wayland,
+                      enable_vaapi, enable_gpu,
+                      g_guest_elf ? g_guest_elf : elf_path);
+  if (use_libc_stub &&
+      eom_prepare_libc_stub(fd, &eh, base, lo, hi, arm_arena))
+    return 1;
 
-  if (use_libc_stub) {
-    void *storage = MAP_FAILED;
-    if (arm_arena != MAP_FAILED &&
-        mprotect(arm_arena, EOM_LIBC_CODE_SIZE, PROT_READ | PROT_WRITE) == 0)
-      storage = arm_arena;
-    if (storage == MAP_FAILED)
-      storage = mmap(NULL, EOM_LIBC_CODE_SIZE, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (storage == MAP_FAILED) {
-      fprintf(stderr, "[-] libc stub: cannot allocate trampoline storage: %s\n",
-              strerror(errno));
-      fprintf(stderr, "[-] libc stub fallback failed\n");
-      return 1;
-    }
-    if (eom_libc_prepare(storage, EOM_LIBC_CODE_SIZE)) {
-      fprintf(stderr, "[-] libc stub: trampoline initialization failed\n");
-      fprintf(stderr, "[-] libc stub fallback failed\n");
-      return 1;
-    }
-    if (eom_libc_relocate(fd, &eh, base, lo, hi)) {
-      fprintf(stderr, "[-] libc stub fallback failed\n");
-      return 1;
-    }
-    if (elfonmac_verbose)
-      fprintf(stderr, "[+] using built-in Linux ABI -> Darwin libc stub\n");
-  }
+  if (eom_load_dynamic_shims(fd, &eh, base, lo, hi, bias, has_interp,
+                             use_libc_stub))
+    return 1;
 
-  /* Native guest ld.so owns its dependencies; these shims are x86-64 only. */
-  if (!use_libc_stub && !has_interp && eh.e_machine == EM_X86_64) {
-    const char *libdir = getenv("ELFONMAC_LIB_PATH");
-    for (int i = 0; libdir && i < eh.e_phnum; i++) {
-      Elf64_Phdr ph;
-      pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
-      if (ph.p_type != PT_DYNAMIC) continue;
-      Elf64_Dyn *dyn = (Elf64_Dyn *)((uint8_t *)base + (ph.p_vaddr - lo));
-      Elf64_Dyn *end = dyn + ph.p_memsz / sizeof(*dyn);
-      for (; dyn < end && dyn->d_tag != DT_NULL; dyn++) {
-        if (dyn->d_tag != DT_NEEDED) continue;
-        if (getenv("ELFONMAC_DYNDBG"))
-          fprintf(stderr, "[DYNDBG] NEEDED val=%llu\n",
-                  (unsigned long long)dyn->d_un.d_val);
-        const char *name = 0;
-        /* string vem da tabela dinamica; procuramos em .dynstr via DT_STRTAB */
-        Elf64_Dyn *d2 = (Elf64_Dyn *)((uint8_t *)base + (ph.p_vaddr - lo));
-        uint64_t strtab = 0, strsz = 0;
-        for (; d2 < end && d2->d_tag != DT_NULL; d2++) {
-          if (d2->d_tag == DT_STRTAB) strtab = d2->d_un.d_ptr;
-          if (d2->d_tag == DT_STRSZ) strsz = d2->d_un.d_val;
-        }
-        strtab = elf_undyn(strtab, lo, bias);
-        uint64_t noff = dyn->d_un.d_val;
-        if (strtab < lo || !eom_elf_range_ok(strtab-lo,strsz,hi-lo) || noff >= strsz)
-          return 1;
-        name = (const char *)((uint8_t *)base + strtab - lo + noff);
-        if (!memchr(name,0,strsz-noff) || !*name || strchr(name,'/')) return 1;
-        if (getenv("ELFONMAC_DYNDBG"))
-          fprintf(stderr, "[DYNDBG] name=%s strtab=%llx\n", name,
-                  (unsigned long long)strtab);
-        char path[512];
-        if (snprintf(path, sizeof(path), "%s/%s", libdir, name) >= (int)sizeof(path))
-          return 1;
-        if (elf_dyn_load(path) == 0 && elfonmac_verbose)
-          fprintf(stderr, "[+] modulo %s carregado\n", name);
-      }
-    }
-  }
-
-  /* Relocacoes R_X86_64_RELATIVE de binarios PIE/ET_DYN.
-   * Com interprete, quem relocaliza e o ld.so do convidado. */
-  for (int i = 0; !use_libc_stub && !has_interp && i < eh.e_phnum; i++) {
-    Elf64_Phdr ph;
-    pread(fd, &ph, sizeof(ph), eh.e_phoff + i * sizeof(ph));
-    if (ph.p_type != PT_DYNAMIC)
-      continue;
-    Elf64_Dyn *dyn = (Elf64_Dyn *)((uint8_t *)base + (ph.p_vaddr - lo));
-    uint64_t rela = 0, relasz = 0, relaent = sizeof(Elf64_Rela);
-    uint64_t symtab_off = 0, strtab_off = 0, strsz = 0;
-    uint64_t jmprel = 0, pltrelsz = 0;
-    Elf64_Dyn *end = dyn + ph.p_memsz / sizeof(*dyn);
-    for (; dyn < end && dyn->d_tag != DT_NULL; dyn++) {
-      if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
-      if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
-      if (dyn->d_tag == DT_RELAENT) relaent = dyn->d_un.d_val;
-      if (dyn->d_tag == DT_JMPREL) jmprel = dyn->d_un.d_ptr;
-      if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
-      if (dyn->d_tag == DT_SYMTAB) symtab_off = dyn->d_un.d_ptr;
-      if (dyn->d_tag == DT_STRTAB) strtab_off = dyn->d_un.d_ptr;
-      if (dyn->d_tag == DT_STRSZ) strsz = dyn->d_un.d_val;
-    }
-    rela = elf_undyn(rela, lo, bias);
-    jmprel = elf_undyn(jmprel, lo, bias);
-    symtab_off = elf_undyn(symtab_off, lo, bias);
-    strtab_off = elf_undyn(strtab_off, lo, bias);
-    size_t nreloc = 0;
-    if (getenv("ELFONMAC_RELDBG"))
-      fprintf(stderr, "[RELTAB] rela=%llx relasz=%llx jmprel=%llx pltrelsz=%llx\n",
-              (unsigned long long)rela, (unsigned long long)relasz,
-              (unsigned long long)jmprel, (unsigned long long)pltrelsz);
-    for (int tab = 0; tab < 2; tab++) {
-    uint64_t table = tab ? jmprel : rela;
-    uint64_t tablesz = tab ? pltrelsz : relasz;
-    if (!tablesz) continue;
-    if (relaent != sizeof(Elf64_Rela) || tablesz % relaent || table < lo ||
-        !eom_elf_range_ok(table-lo,tablesz,hi-lo)) return 1;
-    for (uint64_t off = 0; off < tablesz; off += relaent) {
-      Elf64_Rela *r = (Elf64_Rela *)((uint8_t *)base + table - lo + off);
-      uint32_t type = ELF64_R_TYPE(r->r_info);
-      if (!type) continue;
-      if (r->r_offset < lo || !eom_elf_range_ok(r->r_offset-lo,8,hi-lo)) return 1;
-      uint64_t *slot = (uint64_t *)((uint8_t *)base + (r->r_offset - lo));
-      if (getenv("ELFONMAC_RELDBG"))
-        fprintf(stderr, "[REL] tab=%d off=%llx roff=%llx type=%u slot=%p\n",
-                tab, (unsigned long long)off, (unsigned long long)r->r_offset,
-                type, (void*)slot);
-      if ((eh.e_machine == EM_X86_64 && type == R_X86_64_RELATIVE) ||
-          (eh.e_machine == EM_AARCH64 && type == R_AARCH64_RELATIVE))
-        *slot = (uint64_t)base + (r->r_addend - lo);
-      else if (eh.e_machine == EM_X86_64 && type == R_X86_64_IRELATIVE) {
-        fprintf(stderr,"[-] legacy loader cannot safely execute an unpatched IFUNC\n");
-        return 1;
-      } else if (eh.e_machine == EM_X86_64 && (type == 6 || type == 7 || type == 1)) {
-        uint64_t idx = ELF64_R_SYM(r->r_info);
-        if (symtab_off < lo || idx > (UINT64_MAX-symtab_off)/sizeof(Elf64_Sym) ||
-            !eom_elf_range_ok(symtab_off-lo+idx*sizeof(Elf64_Sym),sizeof(Elf64_Sym),hi-lo) ||
-            strtab_off < lo || !eom_elf_range_ok(strtab_off-lo,strsz,hi-lo)) return 1;
-        Elf64_Sym *sym = (Elf64_Sym *)((uint8_t *)base + symtab_off - lo) + idx;
-        if (sym->st_name >= strsz) return 1;
-        const char *nm = (const char *)((uint8_t *)base + strtab_off - lo + sym->st_name);
-        if (!memchr(nm,0,strsz-sym->st_name)) return 1;
-        /* A directly executed dynamic linker defines its own data symbols
-         * (musl's __daylight, for example); no dependency owns them. */
-        uint64_t v = sym->st_shndx == SHN_ABS ? sym->st_value
-                     : sym->st_shndx != SHN_UNDEF ? (uint64_t)bias + sym->st_value
-                                                 : elf_dyn_resolve(nm);
-        if (!v && ELF64_ST_BIND(sym->st_info) != STB_WEAK) {
-          fprintf(stderr, "[DYN] unresolved symbol: %s\n", nm); return 1;
-        }
-        *slot = v + (type == R_X86_64_64 ? r->r_addend : 0);
-      } else
-        continue;
-      nreloc++;
-    }
-    }
-    if (nreloc)
-      if (elfonmac_verbose)
-        fprintf(stderr, "[+] applied %zu RELATIVE relocation(s)\n", nreloc);
-  }
-
+  if (eom_apply_main_relative_relocs(fd, &eh, base, lo, hi, bias, has_interp,
+                                     use_libc_stub))
+    return 1;
 
   /* JIT por ultimo: os bytes dos patches nao podem ser alterados depois */
 #if defined(__x86_64__)

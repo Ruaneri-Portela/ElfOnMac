@@ -16,6 +16,10 @@ set(COMMON_SOURCES
   src/lib/core/loader/interp_loader.c
   src/lib/core/loader/main_image.c
   src/lib/core/loader/runtime_entry.c
+  src/lib/core/loader/ifunc_resolver.c
+  src/lib/core/loader/main_relocs.c
+  src/lib/core/loader/libc_stub_setup.c
+  src/lib/core/loader/dyn_shims.c
   src/lib/syscall/host_dispatch.c
   src/lib/syscall/linux_dispatch.c
   src/lib/syscall/vectored_io.c

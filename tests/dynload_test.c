@@ -22,18 +22,32 @@ enum {
 };
 static unsigned char bytes[2048];
 
+/* Environment-provided IFUNC resolver for the fixture. The resolver address
+ * is load_bias + (VA + 0x700), so the bias is recoverable; the ordinary
+ * RELATIVE relocation at SLOT must already be applied when this runs. */
+static int ifunc_probe(uint64_t resolver, uint64_t *value) {
+  uint64_t bias = resolver - (VA + 0x700);
+  uint64_t slot = 0;
+  memcpy(&slot, (void *)(uintptr_t)(bias + VA + SLOT), sizeof(slot));
+  assert(slot == bias + VA + DATA);
+  *value = 0xcafe;
+  return 0;
+}
+
 #if defined(__arm64__) || defined(__aarch64__)
 #define EOM_TEST_MACHINE EM_AARCH64
 #define EOM_TEST_WRONG_MACHINE EM_X86_64
 #define EOM_TEST_RELATIVE R_AARCH64_RELATIVE
 #define EOM_TEST_JUMP_SLOT R_AARCH64_JUMP_SLOT
 #define EOM_TEST_ABS64 R_AARCH64_ABS64
+#define EOM_TEST_IRELATIVE R_AARCH64_IRELATIVE
 #else
 #define EOM_TEST_MACHINE EM_X86_64
 #define EOM_TEST_WRONG_MACHINE EM_AARCH64
 #define EOM_TEST_RELATIVE R_X86_64_RELATIVE
 #define EOM_TEST_JUMP_SLOT R_X86_64_JUMP_SLOT
 #define EOM_TEST_ABS64 R_X86_64_64
+#define EOM_TEST_IRELATIVE R_X86_64_IRELATIVE
 #endif
 
 int arch_machine(void) { return EOM_TEST_MACHINE; }
@@ -78,7 +92,7 @@ static void fixture(int bad, int modern) {
       {.d_tag = DT_RELASZ, .d_un.d_val = sizeof(Elf64_Rela)},
       {.d_tag = DT_RELAENT, .d_un.d_val = bad == 2 ? 0 : sizeof(Elf64_Rela)},
       {.d_tag = DT_JMPREL, .d_un.d_ptr = VA + JMP},
-      {.d_tag = DT_PLTRELSZ, .d_un.d_val = sizeof(Elf64_Rela)},
+      {.d_tag = DT_PLTRELSZ, .d_un.d_val = 2 * sizeof(Elf64_Rela)},
       {.d_tag = DT_PLTREL, .d_un.d_val = DT_RELA},
       {.d_tag = bad == 8 ? DT_NEEDED : modern ? DT_RELR : DT_DEBUG, .d_un.d_ptr = VA + 0x580},
       {.d_tag = modern ? DT_RELRSZ : DT_DEBUG, .d_un.d_val = modern ? 8 : 0},
@@ -135,6 +149,14 @@ static void fixture(int bad, int modern) {
   };
   memcpy(bytes + RELA, &relative, sizeof(relative));
   memcpy(bytes + JMP, &jump, sizeof(jump));
+  /* Local IFUNC resolver entry in DT_JMPREL: the loader must apply it after
+   * the ordinary relocations above. Addend = resolver vaddr - load base. */
+  Elf64_Rela ifunc = {
+      .r_offset = VA + 0x620,
+      .r_info = ELF64_R_INFO(0, EOM_TEST_IRELATIVE),
+      .r_addend = VA + 0x700,
+  };
+  memcpy(bytes + JMP + sizeof(Elf64_Rela), &ifunc, sizeof(ifunc));
   uint64_t data = 0x12345678;
   memcpy(bytes + DATA, &data, sizeof(data));
 }
@@ -152,6 +174,7 @@ int main(void) {
     assert(fflush(f) == 0);
     assert(elf_dyn_load(path) == -1);
   }
+  elf_ifunc_resolve = ifunc_probe;
   fixture(0, 0);
   rewind(f);
   assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
@@ -162,6 +185,9 @@ int main(void) {
   uint64_t actual;
   memcpy(&actual, (void *)(uintptr_t)slot, sizeof(actual));
   assert(actual == data);
+  /* IRELATIVE from DT_JMPREL, resolved after the ordinary relocations. */
+  memcpy(&actual, (void *)(uintptr_t)(data + (0x620 - DATA)), sizeof(actual));
+  assert(actual == 0xcafe);
   memcpy(&actual, (void *)(uintptr_t)data, sizeof(actual));
   assert(actual == 0x12345678);
   memcpy(&actual, (void *)(uintptr_t)(data + (PLT - DATA)), sizeof(actual));
@@ -219,6 +245,16 @@ int main(void) {
   assert(actual == late + 7);
   unlink(waiting);
   unlink(provider);
+  /* IRELATIVE without a resolver hook must reject the load, not be ignored. */
+  char nohook[] = "/tmp/elfonmac-ifunc-nohook-XXXXXX";
+  fd = mkstemp(nohook);
+  assert(fd >= 0);
+  fixture(0, 0);
+  assert(write(fd, bytes, sizeof(bytes)) == sizeof(bytes));
+  close(fd);
+  elf_ifunc_resolve = NULL;
+  assert(elf_dyn_load(nohook) == -1);
+  unlink(nohook);
   puts("shim loader regression tests passed");
   return 0;
 }

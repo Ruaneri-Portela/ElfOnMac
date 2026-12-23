@@ -237,3 +237,79 @@ const char **eom_guest_env_reentry(int *count) {
   *count = n;
   return snap;
 }
+
+/* Select the environment for the next image and register the invocation. */
+void eom_guest_env_build(int enable_x11, int enable_pulseaudio,
+                         int enable_wayland, int enable_vaapi, int enable_gpu,
+                         const char *invocation) {
+  /* Relocations such as R_AARCH64_COPY for __environ need the guest
+   * environment before the libc stub links the image. */
+  {
+    extern char **environ;
+    extern void eom_libc_set_invocation(char *);
+    if (g_chroot_dir && *g_chroot_dir) {
+      /* Ambiente do Linux dentro do chroot: nada do macOS atravessa. Os
+       * servicos encaminhados sobrevivem ao exec pelos marcadores EOM_*. */
+      if (getenv("EOM_GUEST_ENV")) {
+        g_guest_envp = eom_guest_env_reentry(&g_guest_envc);
+      } else {
+        g_guest_envp = eom_chroot_env_snapshot(
+            &g_guest_envc, enable_x11 || getenv("EOM_X11"),
+            enable_pulseaudio || getenv("EOM_PULSE_HOST_SOCKET"),
+            enable_wayland || getenv("EOM_WAYLAND"),
+            enable_vaapi || getenv("EOM_VAAPI"), enable_gpu || getenv("EOM_GL"));
+        setenv("EOM_GUEST_ENV", "1", 1);
+      }
+    } else {
+      int ne = 0;
+      while (environ && environ[ne]) ne++;
+      g_guest_envp = eom_env_snapshot((const char *const *)environ, ne);
+      g_guest_envc = ne;
+      /* TMPDIR do host aponta para fora da visao do convidado (chroot) ou para
+       * um /tmp compartilhado; /tmp do convidado e sempre o diretorio gerado.
+       * HOME em /Users/<user> vira /home/<user> dentro do chroot. */
+      {
+        const char *tmpdir = getenv("TMPDIR");
+        const char *home = getenv("HOME");
+        const char *x11 = NULL;
+        if (getenv("EOM_X11")) {
+          x11 = eom_x11_display();
+          if (!x11 || !*x11)
+            x11 = eom_x11_socket();
+        }
+        int fix_tmp = tmpdir && strcmp(tmpdir, "/tmp") != 0;
+        int fix_home = 0;
+        static char fixed_home[EOM_PATH_CAP];
+        static char fixed_display[EOM_PATH_CAP];
+        if (g_chroot_dir && g_chroot_dir[0] && home &&
+            !strncmp(home, "/Users", 6) && (!home[6] || home[6] == '/')) {
+          snprintf(fixed_home, sizeof(fixed_home), "HOME=/home%s", home + 6);
+          fix_home = 1;
+        }
+        int fix_display = x11 && x11[0] &&
+                          snprintf(fixed_display, sizeof(fixed_display), "DISPLAY=%s", x11) <
+                              (int)sizeof(fixed_display);
+        if (fix_tmp || fix_home || fix_display) {
+          static const char fixed_tmp[] = "TMPDIR=/tmp";
+          static const char *patched_env[4096];
+          int np = 0;
+          for (int i = 0; i < ne && np < 4095; i++) {
+            if (fix_tmp && !strncmp(environ[i], "TMPDIR=", 7))
+              patched_env[np++] = fixed_tmp;
+            else if (fix_home && !strncmp(environ[i], "HOME=", 5))
+              patched_env[np++] = fixed_home;
+            else if (fix_display && !strncmp(environ[i], "DISPLAY=", 8))
+              patched_env[np++] = fixed_display;
+            else
+              patched_env[np++] = environ[i];
+          }
+          patched_env[np] = NULL;
+          g_guest_envp = eom_env_snapshot(patched_env, np);
+          g_guest_envc = np;
+        }
+      }
+    }
+    eom_libc_set_invocation((char *)invocation);
+  }
+
+}

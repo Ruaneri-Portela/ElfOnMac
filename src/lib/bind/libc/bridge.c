@@ -1315,6 +1315,16 @@ static int guest_pthread_mutex_destroy(void *m) { (void)m; return 0; }
 static int guest_pthread_mutexattr_destroy(void *a) { (void)a; return 0; }
 static int guest_pthread_mutexattr_setpshared(void *a, int v) { (void)a; (void)v; return 0; }
 static int guest_pthread_mutexattr_getpshared(const void *a, int *v) { (void)a; if (v) *v = 0; return 0; }
+/* Darwin MAP_JIT write-protect toggle, exported to guests (FEX toggles it
+ * around JIT emission so code writes do not fault once per instruction). */
+static int guest_pthread_jit_write_protect_supported_np(void) {
+  return pthread_jit_write_protect_supported_np();
+}
+static int guest_pthread_jit_write_protect_np(int enable) {
+  if (pthread_jit_write_protect_supported_np())
+    pthread_jit_write_protect_np(enable);
+  return 0;
+}
 
 static int guest_pthread_cond_destroy(void *c) { (void)c; return 0; }
 static int guest_pthread_condattr_init(void *a) { if (a) *(unsigned *)a = 0; return 0; }
@@ -3539,14 +3549,14 @@ static void *guest_dlsym(void *handle,const char *symbol) {
     uint64_t address=eom_libc_resolve(symbol);
     if(address)ret=(void *)(uintptr_t)address;
   } else if(((uintptr_t)handle & 0xff000000u) == 0x45000000u) {
-    extern uint64_t elf_dyn_resolve_in(int idx, const char *name);
-    extern uint64_t elf_dyn_resolve(const char *name);
+    extern uint64_t elf_dyn_resolve_ifunc_in(int idx, const char *name);
+    extern uint64_t elf_dyn_resolve_ifunc(const char *name);
     int idx=(int)((uintptr_t)handle & 0xffffffu)-1;
-    uint64_t address=elf_dyn_resolve_in(idx,symbol);
-    if(!address)address=elf_dyn_resolve(symbol);
+    uint64_t address=elf_dyn_resolve_ifunc_in(idx,symbol);
+    if(!address)address=elf_dyn_resolve_ifunc(symbol);
     if(address)ret=(void *)(uintptr_t)address;
   } else {
-    extern uint64_t elf_dyn_resolve(const char *name);
+    extern uint64_t elf_dyn_resolve_ifunc(const char *name);
     uint64_t address=0;
     /* RTLD_NEXT must not hand a library its own allocator interposer. */
     if(!strcmp(symbol,"malloc")||!strcmp(symbol,"free")||
@@ -3556,7 +3566,7 @@ static void *guest_dlsym(void *handle,const char *symbol) {
        !strcmp(symbol,"valloc")||!strcmp(symbol,"malloc_usable_size")||
        !strcmp(symbol,"mallinfo2"))
       address=eom_libc_resolve(symbol);
-    if(!address)address=elf_dyn_resolve(symbol);
+    if(!address)address=elf_dyn_resolve_ifunc(symbol);
     /* RTLD_NEXT (and other opaque handles): the guest's libc may not be a
      * dlsym-visible object in the link map, but the stub still provides the
      * Linux entry point. Chromium resolves close() this way. */
@@ -9139,6 +9149,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return guest_sched_rr_get_interval((int)a, (struct timespec *)(uintptr_t)b);
   case EOM_LC_pthread_attr_setscope:
     return guest_pthread_attr_setscope((void *)(uintptr_t)a, (int)b);
+  case EOM_LC_pthread_jit_write_protect_np:
+    return guest_pthread_jit_write_protect_np((int)a);
+  case EOM_LC_pthread_jit_write_protect_supported_np:
+    return guest_pthread_jit_write_protect_supported_np();
   case EOM_LC___flt_rounds:
     return guest_flt_rounds();
   default: guest_errno = 38; return -1;

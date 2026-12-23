@@ -28,6 +28,11 @@ eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/proc/t
 set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
 eom_regression(crash_output crash_output_test.c ${EOM_ROOT}/src/lib/core/crash_output.c)
+if(APPLE)
+  eom_regression(ifunc_resolver ifunc_resolver_test.c
+    ${EOM_ROOT}/src/lib/core/loader/ifunc_resolver.c
+    ${EOM_ROOT}/src/lib/engine/native/arm64/x18_abi.c)
+endif()
 eom_regression(libc_stat_abi libc_stat_abi_test.c)
 eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/bind/libc/allocator.c)
 eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/proc/shared_futex.c
@@ -422,7 +427,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
   # Raw Linux futex ABI probes: absolute WAIT_BITSET deadline, PI handoff and
   # robust-list exit after the owner dies. Verified on the ARM64 backend.
   if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
-    set(EOM_FUTEX_GUESTS futex_wait_bitset_guest pi_futex_guest robust_futex_guest)
+    set(EOM_FUTEX_GUESTS futex_wait_bitset_guest pi_futex_guest pi_requeue_guest robust_futex_guest robust_pending_guest)
     set(_eom_futex_elfs "")
     foreach(g ${EOM_FUTEX_GUESTS})
       set(_elf "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")

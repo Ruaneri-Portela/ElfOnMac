@@ -17,12 +17,14 @@
 #define EOM_R_GLOB_DAT R_AARCH64_GLOB_DAT
 #define EOM_R_JUMP_SLOT R_AARCH64_JUMP_SLOT
 #define EOM_R_ABS64 R_AARCH64_ABS64
+#define EOM_R_IRELATIVE R_AARCH64_IRELATIVE
 #else
 #define EOM_R_NONE R_X86_64_NONE
 #define EOM_R_RELATIVE R_X86_64_RELATIVE
 #define EOM_R_GLOB_DAT R_X86_64_GLOB_DAT
 #define EOM_R_JUMP_SLOT R_X86_64_JUMP_SLOT
 #define EOM_R_ABS64 R_X86_64_64
+#define EOM_R_IRELATIVE R_X86_64_IRELATIVE
 #endif
 
 #define MAX_SO 512
@@ -48,6 +50,10 @@ unsigned (*elf_tls_module_add)(const uint8_t *, size_t, size_t, size_t,
 int (*elf_tls_relocate)(uint32_t, uint64_t *, unsigned, uint64_t,
                         const char *, int, uint64_t);
 void (*elf_tls_module_remove)(unsigned);
+/* IFUNC/IRELATIVE resolution is delegated like TLS: the embedder runs the
+ * resolver in the guest context and returns the implementation address.
+ * Returns 0 on success. Without a hook, IRELATIVE relocations are rejected. */
+int (*elf_ifunc_resolve)(uint64_t resolver, uint64_t *value);
 
 /* Relocations that referenced a symbol of an object not loaded yet. They are
  * filled once every dependence is mapped, instead of rejecting the object. */
@@ -307,8 +313,7 @@ static int load_symbols(so_t *so, const dyn_t *d, FILE *f,
 }
 
 static uint64_t symbol_value(const so_t *so, const Elf64_Sym *s) {
-  if (s->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(s->st_info) == STT_TLS ||
-      ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)
+  if (s->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(s->st_info) == STT_TLS)
     return 0;
   if (s->st_shndx == SHN_ABS)
     return s->st_value;
@@ -481,6 +486,9 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
     uint32_t type = ELF64_R_TYPE(r.r_info);
     uint64_t index = ELF64_R_SYM(r.r_info);
     if (type == EOM_R_NONE) continue;
+    /* IRELATIVE resolvers may depend on any ordinary relocation, so they
+     * are applied in a second pass (relocate_ifunc). */
+    if (type == EOM_R_IRELATIVE) continue;
     size_t width = sizeof(uint64_t);
 #if defined(__arm64__) || defined(__aarch64__)
     if (type == EOM_R_TLSDESC)
@@ -506,12 +514,16 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
         return -1;
       }
       const Elf64_Sym *s = &so->sym[index];
-      if(ELF64_ST_TYPE(s->st_info)==STT_TLS||ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC){
+      if(ELF64_ST_TYPE(s->st_info)==STT_TLS){
         if(getenv("ELFONMAC_DEBUG"))
           fprintf(stderr,"[DYN] unsupported symbol type: %s type=%u\n",
                   so->str+s->st_name, ELF64_ST_TYPE(s->st_info));
         return -1;
       }
+      /* IFUNC: the resolver may depend on any ordinary relocation, so the
+       * reference is applied in the second pass (relocate_ifunc). */
+      if (ELF64_ST_TYPE(s->st_info) == STT_GNU_IFUNC)
+        continue;
       value = symbol_value(so, s);
       if (!value) value = elf_dyn_resolve(so->str + s->st_name);
       if (!value && elf_dyn_extra_resolve)
@@ -555,6 +567,81 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
       return -1;
     }
     memcpy(site, &value, sizeof(value));
+  }
+  return 0;
+}
+
+/* Second relocation pass: IRELATIVE (IFUNC) entries, after every ordinary
+ * relocation of this object has been written. Covers both DT_RELA and
+ * DT_JMPREL, the usual home of local IFUNC resolvers. */
+static int relocate_ifunc(so_t *so, const Elf64_Phdr *ph, unsigned n,
+                          uint64_t va, uint64_t bytes) {
+  if (!bytes) return 0;
+  if (!va || bytes % sizeof(Elf64_Rela) ||
+      !loaded_range(ph, n, va, bytes, PF_R))
+    return -1;
+  const uint8_t *table = image_ptr(so, va, bytes);
+  if (!table)
+    return -1;
+  for (uint64_t off = 0; off < bytes; off += sizeof(Elf64_Rela)) {
+    Elf64_Rela r;
+    memcpy(&r, table + off, sizeof(r));
+    uint32_t type = ELF64_R_TYPE(r.r_info);
+    uint64_t index = ELF64_R_SYM(r.r_info);
+    int irel = type == EOM_R_IRELATIVE;
+    if (!irel) {
+      if (type != EOM_R_GLOB_DAT && type != EOM_R_JUMP_SLOT &&
+          type != EOM_R_ABS64)
+        continue;
+      if (index >= so->nsym)
+        return -1;
+      /* Ordinary symbols were already applied by the first pass. */
+      if (ELF64_ST_TYPE(so->sym[index].st_info) != STT_GNU_IFUNC)
+        continue;
+    }
+    void *site = image_ptr(so, r.r_offset, sizeof(uint64_t));
+    if (!site || !loaded_range(ph, n, r.r_offset, sizeof(uint64_t), PF_W) ||
+        (r.r_offset < va + bytes && va < r.r_offset + sizeof(uint64_t)))
+      return -1;
+    uint64_t resolver, addend = 0;
+    if (irel) {
+      resolver = (uintptr_t)so->base - so->lo + (uint64_t)r.r_addend;
+    } else {
+      const Elf64_Sym *s = &so->sym[index];
+      resolver = symbol_value(so, s);
+      if (!resolver)
+        resolver = elf_dyn_resolve(so->str + s->st_name);
+      if (!resolver && elf_dyn_extra_resolve)
+        resolver = elf_dyn_extra_resolve(so->str + s->st_name);
+      if (!resolver) {
+        if (ELF64_ST_BIND(s->st_info) == STB_WEAK) {
+          uint64_t zero = 0;
+          memcpy(site, &zero, sizeof(zero));
+          continue;
+        }
+        return -1;
+      }
+#if defined(__arm64__) || defined(__aarch64__)
+      addend = (uint64_t)r.r_addend;
+#else
+      addend = type == EOM_R_ABS64 ? (uint64_t)r.r_addend : 0;
+#endif
+    }
+    if (!elf_ifunc_resolve) {
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[DYN] IFUNC site=%#llx without a resolver hook in %s\n",
+                (unsigned long long)r.r_offset, so->name ? so->name : "?");
+      return -1;
+    }
+    uint64_t value = 0;
+    if (elf_ifunc_resolve(resolver, &value))
+      return -1;
+    value += addend;
+    memcpy(site, &value, sizeof(value));
+    if (getenv("ELFONMAC_DEBUG"))
+      fprintf(stderr, "[DYN] IFUNC site=%#llx resolver=%#llx -> %#llx\n",
+              (unsigned long long)r.r_offset, (unsigned long long)resolver,
+              (unsigned long long)value);
   }
   return 0;
 }
@@ -809,6 +896,11 @@ int elf_dyn_load(const char *path) {
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] PLT relocation failed\n");
     goto done;
   }
+  if (relocate_ifunc(&so, ph, eh.e_phnum, d.rela, d.relasz) ||
+      relocate_ifunc(&so, ph, eh.e_phnum, d.jmprel, d.pltrelsz)) {
+    if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] IFUNC relocation failed\n");
+    goto done;
+  }
   so.name = strdup(path);
   if (!so.name) goto done;
   so.phdr = malloc((size_t)eh.e_phnum * sizeof(Elf64_Phdr));
@@ -978,4 +1070,74 @@ uint64_t elf_dyn_resolve_in(int idx, const char *name) {
       return symbol_value(so, s);
   }
   return 0;
+}
+
+/* dlsym-visible resolution: STT_GNU_IFUNC symbols must yield the selected
+ * implementation, not the resolver that symbol_value returns for internal
+ * relocation use. */
+static uint64_t ifunc_finalize(const so_t *so, const Elf64_Sym *s,
+                               uint64_t value) {
+  if (!value || ELF64_ST_TYPE(s->st_info) != STT_GNU_IFUNC)
+    return value;
+  if (!elf_ifunc_resolve)
+    return 0;
+  uint64_t resolved = 0;
+  if (elf_ifunc_resolve(value, &resolved))
+    return 0;
+  if (getenv("EOM_DYN_RESOLVE_DEBUG"))
+    fprintf(stderr, "[DYN-IFUNC] %s in %s: %#llx -> %#llx\n",
+            so->str + s->st_name, so->name, (unsigned long long)value,
+            (unsigned long long)resolved);
+  return resolved;
+}
+
+uint64_t elf_dyn_resolve_ifunc_in(int idx, const char *name) {
+  if (idx < 0 || idx >= nso || !name)
+    return 0;
+  so_t *so = &sos[idx];
+  if (so->ghash) {
+    Elf64_Sym *s = gnu_lookup(name, dyn_gnu_hash(name), so);
+    uint64_t v = s ? ifunc_finalize(so, s, symbol_value(so, s)) : 0;
+    if (v) return v;
+  }
+  for (size_t k = 0; k < so->nsym; k++) {
+    Elf64_Sym *s = &so->sym[k];
+    unsigned bind = ELF64_ST_BIND(s->st_info);
+    unsigned vis = ELF64_ST_VISIBILITY(s->st_other);
+    if ((bind != STB_GLOBAL && bind != STB_WEAK) ||
+        (vis != STV_DEFAULT && vis != STV_PROTECTED))
+      continue;
+    if (!strcmp(so->str + s->st_name, name))
+      return ifunc_finalize(so, s, symbol_value(so, s));
+  }
+  return 0;
+}
+
+uint64_t elf_dyn_resolve_ifunc(const char *name) {
+  uint64_t value = elf_dyn_resolve(name);
+  if (!value)
+    return 0;
+  /* elf_dyn_resolve returns the resolver for an IFUNC: find it again to know
+   * the symbol type, then finalize through the resolver hook. */
+  uint32_t gh = dyn_gnu_hash(name);
+  for (int i = 0; i < nso; i++) {
+    so_t *so = &sos[i];
+    Elf64_Sym *s = so->ghash ? gnu_lookup(name, gh, so) : NULL;
+    if (!s) {
+      for (size_t k = 0; k < so->nsym; k++) {
+        Elf64_Sym *c = &so->sym[k];
+        unsigned bind = ELF64_ST_BIND(c->st_info);
+        unsigned vis = ELF64_ST_VISIBILITY(c->st_other);
+        if ((bind == STB_GLOBAL || bind == STB_WEAK) &&
+            (vis == STV_DEFAULT || vis == STV_PROTECTED) &&
+            !strcmp(so->str + c->st_name, name)) {
+          s = c;
+          break;
+        }
+      }
+    }
+    if (s && symbol_value(so, s) == value)
+      return ifunc_finalize(so, s, value);
+  }
+  return value;
 }
