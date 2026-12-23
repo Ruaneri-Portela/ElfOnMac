@@ -28,9 +28,10 @@ int eom_x86_avx_enabled(void){
  * 256 YMM high halves. Do not request AVX-512/AMX state. */
 static void xmask(emit *e){b(e,0xb8);d(e,7);b(e,0x31);b(e,0xd2);}
 
-size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
-                    uint64_t context,unsigned result_slot,uintptr_t ret,
-                    const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
+static size_t emit_trampoline(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                              uint64_t context,unsigned result_slot,uintptr_t ret,
+                              const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc,
+                              int leaf_getter){
   if(!dst||cap<EOM_X86_TRAMP_CAP||!getter||!dispatch||!ret||
      result_slot>=16||result_slot==7||tail_len>16||(!tail&&tail_len))return 0;
   static const unsigned regs[16]={0,3,1,2,6,7,5,4,8,9,10,11,12,13,14,15};
@@ -44,6 +45,12 @@ size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
   b(&e,0x48);b(&e,0xb8);uint8_t *resume=e.p;q(&e,0);
   frame(&e,0,0,136);
   b(&e,0x49);b(&e,0x89);b(&e,0xe4); /* r12 = frame (callee saved) */
+  if(leaf_getter){
+    /* All GPRs/flags are already saved. The assembly-only lookup does
+     * not modify FP/SIMD state, so pivot before allocating that save area. */
+    movabs(&e,0,getter);call_rax(&e);
+    b(&e,0x48);b(&e,0x89);b(&e,0xc4);
+  }
   lea_sp(&e,avx?-896:-576);
   b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xc0); /* align 64 */
   b(&e,0x49);b(&e,0x89);b(&e,0xe5); /* r13 = FP save */
@@ -58,9 +65,11 @@ size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
   }else{
     b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x45);b(&e,0); /* fxsave64 */
   }
-  movabs(&e,0,getter);call_rax(&e);
-  b(&e,0x48);b(&e,0x89);b(&e,0xc4); /* rsp = private hook stack */
-  b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xf0);
+  if(!leaf_getter){
+    movabs(&e,0,getter);call_rax(&e);
+    b(&e,0x48);b(&e,0x89);b(&e,0xc4); /* rsp = private hook stack */
+    b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xf0);
+  }
   b(&e,0x4c);b(&e,0x89);b(&e,0xe7); /* rdi = frame */
   movabs(&e,6,context);movabs(&e,0,dispatch);call_rax(&e);
   b(&e,0x49);b(&e,0x89);b(&e,0x84);b(&e,0x24);d(&e,result_slot*8);
@@ -85,4 +94,15 @@ size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
     fprintf(stderr, "[TRAMP] %p-%p ret=%#llx tail=%zu\n", (void *)dst,
             (void *)e.p, (unsigned long long)ret, tail_len);
   return (size_t)(e.p-dst);
+}
+
+size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                    uint64_t context,unsigned result_slot,uintptr_t ret,
+                    const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
+  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,0);
+}
+size_t eom_x86_emit_leaf(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                         uint64_t context,unsigned result_slot,uintptr_t ret,
+                         const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
+  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,1);
 }
