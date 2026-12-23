@@ -58,20 +58,40 @@ static void eom_jit_make_key(void) {
    * it from a key destructor would destroy the active stack. Slices leak
    * 1 MiB of VM per host thread ever created (untouched pages stay lazy),
    * which is bounded by the thread count of a single guest process. */
-  pthread_key_create(&eom_jit_key, NULL);
+  if (pthread_key_create(&eom_jit_key, NULL) != 0)
+    _exit(127);
 }
 void *eom_jit_stack_top(void) {
   pthread_once(&eom_jit_once, eom_jit_make_key);
   void *top = pthread_getspecific(eom_jit_key);
-  if (top)
+  if (top) {
+    uintptr_t limit = (uintptr_t)top;
+    uintptr_t cursor = *(uintptr_t *)(limit - 16);
+    /* Reserve the final 64 KiB for the C stack. Never clamp an exhausted
+     * cursor back into a live frame. */
+    if ((cursor & 15) || cursor > limit - 16 ||
+        cursor < limit - 0xF0000)
+      _exit(127);
     return top;
-  void *base =
-      mmap(NULL, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  }
+  long host_page = sysconf(_SC_PAGESIZE);
+  if (host_page <= 0 || (size_t)host_page > EOM_JIT_SLICE_SIZE)
+    _exit(127);
+  size_t guard = (size_t)host_page;
+  size_t total = EOM_JIT_SLICE_SIZE + guard;
+  void *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (base == MAP_FAILED)
-    abort();
-  top = (char *)base + EOM_JIT_SLICE_SIZE;
+    _exit(127);
+  if (mprotect((char *)base + guard, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE) != 0) {
+    munmap(base, total);
+    _exit(127);
+  }
+  top = (char *)base + total;
   *(void **)((char *)top - 16) = (char *)top - 16; /* cursor = free top */
-  pthread_setspecific(eom_jit_key, top);
+  if (pthread_setspecific(eom_jit_key, top) != 0) {
+    munmap(base, total);
+    _exit(127);
+  }
   return top;
 }
 /* Host-call entry used by the trampoline: the guest x18 is already saved in
