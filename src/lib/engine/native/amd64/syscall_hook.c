@@ -1607,38 +1607,82 @@ static int steal_tail(uint8_t *seg, size_t size, uint64_t start, size_t need,
   return 1;
 }
 
-#define MAX_BRANCH_TARGETS 200000
-static uint64_t branch_targets[MAX_BRANCH_TARGETS];
-static int n_branch_targets;
+/* Large enough for the whole executable: a full list is a correctness
+ * hazard for window selection, so grow it instead of silently dropping. */
+#define MAX_BRANCH_TARGETS 8000000
+static uint64_t *branch_targets;
+static int n_branch_targets, branch_targets_cap;
 static int branch_targets_full;
 static uint64_t syscall_prefixes[16384];
 static size_t n_syscall_prefixes;
 
 /* Targets of branches that the linear decoder actually saw, as opposed to
  * the raw byte scan above (which also matches immediates and data). */
-static uint64_t real_branch_targets[MAX_BRANCH_TARGETS];
-static int n_real_branch_targets;
+static uint64_t *real_branch_targets;
+static int n_real_branch_targets, real_branch_targets_cap;
 static int real_branch_targets_full;
 static int real_targets_ready;
-static void record_real_branch_target(uint64_t target) {
-  if (real_branch_targets_full)
+
+static void push_branch_target(uint64_t **v, int *n, int *cap, int *full,
+                               uint64_t target) {
+  if (*full)
     return;
-  if (n_real_branch_targets == MAX_BRANCH_TARGETS) {
-    real_branch_targets_full = 1;
-    return;
+  if (*n == *cap) {
+    int next = *cap ? *cap * 2 : 65536;
+    if (next > MAX_BRANCH_TARGETS)
+      next = MAX_BRANCH_TARGETS;
+    if (*n >= MAX_BRANCH_TARGETS) {
+      *full = 1;
+      return;
+    }
+    uint64_t *q = realloc(*v, (size_t)next * sizeof(*q));
+    if (!q) {
+      *full = 1;
+      return;
+    }
+    *v = q;
+    *cap = next;
   }
-  real_branch_targets[n_real_branch_targets++] = target;
+  (*v)[(*n)++] = target;
+}
+
+static void record_real_branch_target(uint64_t target) {
+  push_branch_target(&real_branch_targets, &n_real_branch_targets,
+                     &real_branch_targets_cap, &real_branch_targets_full,
+                     target);
 }
 
 static void record_branch_target(uint64_t target) {
-  if (n_branch_targets == MAX_BRANCH_TARGETS) {
-    branch_targets_full = 1;
-    return;
-  }
-  branch_targets[n_branch_targets++] = target;
+  push_branch_target(&branch_targets, &n_branch_targets, &branch_targets_cap,
+                     &branch_targets_full, target);
 }
 
-static int has_incoming_branch(uint64_t begin, uint64_t end);
+/* The lists are queried once per candidate window start: sort them so the
+ * lookups stay logarithmic instead of walking hundreds of thousands. */
+static void sort_branch_targets(void) {
+  if (n_branch_targets > 1)
+    qsort(branch_targets, (size_t)n_branch_targets, sizeof(*branch_targets),
+          cmp_u64);
+  if (n_real_branch_targets > 1)
+    qsort(real_branch_targets, (size_t)n_real_branch_targets,
+          sizeof(*real_branch_targets), cmp_u64);
+}
+
+static int has_incoming_branch(uint64_t begin, uint64_t end) {
+  if (branch_targets_full)
+    return 1;
+  if (!branch_targets)
+    return 0;
+  int lo = 0, hi = n_branch_targets;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (branch_targets[mid] < begin)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo < n_branch_targets && branch_targets[lo] < end;
+}
 
 typedef struct {
   size_t off, len;
@@ -2528,19 +2572,9 @@ static size_t collect_imm_patches(uint8_t *seg, size_t size,
               (unsigned long long)va);
   }
 
+  sort_branch_targets();
   cs_close(&h);
   return n;
-}
-
-/* Never overwrite a known entry point, including short branches. A full
- * target table is a reason to fall back, not to silently lose targets. */
-static int has_incoming_branch(uint64_t begin, uint64_t end) {
-  if (branch_targets_full)
-    return 1;
-  for (int i = 0; i < n_branch_targets; i++)
-    if (branch_targets[i] >= begin && branch_targets[i] < end)
-      return 1;
-  return 0;
 }
 
 static int patch_overlaps(size_t begin, size_t end,
@@ -2607,20 +2641,21 @@ static int has_incoming_real_branch(uint64_t begin, uint64_t end) {
 
 /* Highest real branch target in [begin, end). */
 static int last_real_branch(uint64_t begin, uint64_t end, uint64_t *out) {
-  if (!insn_starts || real_branch_targets_full)
+  if (!insn_starts || real_branch_targets_full || !real_branch_targets)
     return 0;
-  int found = 0;
-  uint64_t best = 0;
-  for (int i = 0; i < n_real_branch_targets; i++) {
-    uint64_t t = real_branch_targets[i];
-    if (t >= begin && t < end && (!found || t > best)) {
-      best = t;
-      found = 1;
-    }
+  int lo = 0, hi = n_real_branch_targets;
+  while (lo < hi) { /* lower_bound(end) */
+    int mid = lo + (hi - lo) / 2;
+    if (real_branch_targets[mid] < end)
+      lo = mid + 1;
+    else
+      hi = mid;
   }
-  if (found)
-    *out = best;
-  return found;
+  if (lo > 0 && real_branch_targets[lo - 1] >= begin) {
+    *out = real_branch_targets[lo - 1];
+    return 1;
+  }
+  return 0;
 }
 
 /* A conditional jump is replayable if its target is outside the stolen
@@ -2964,7 +2999,7 @@ static int aot_meta_restore(uint8_t *seg, size_t size, uint64_t *sites,
     for (uint32_t i = 0; i < nb; i++) {
       uint64_t off = aot_r_u64(&r);
       if (r.bad || off >= size) { ok = 0; break; }
-      branch_targets[i] = (uint64_t)(uintptr_t)(seg + off);
+      record_branch_target((uint64_t)(uintptr_t)(seg + off));
     }
   size_t loaded_fs = 0;
   if (ok)
@@ -3004,13 +3039,14 @@ static int aot_meta_restore(uint8_t *seg, size_t size, uint64_t *sites,
     *nsites = 0;
     *nimms = 0;
     *nfs = 0;
+    n_branch_targets = 0;
+    branch_targets_full = 0;
     free(blob);
     return 0;
   }
   *nsites = ns;
   *nimms = ni;
   *nfs = nf;
-  n_branch_targets = (int)nb;
   n_syscall_prefixes = np;
   branch_targets_full = bf ? 1 : 0;
   free(blob);
@@ -3073,6 +3109,7 @@ static void scan_instruction_boundaries(uint8_t *seg, size_t size) {
   cs_close(&h);
   if (n_insn_starts > 1)
     qsort(insn_starts, n_insn_starts, sizeof(*insn_starts), cmp_u64);
+  sort_branch_targets();
   real_targets_ready = 1;
 }
 
@@ -3372,7 +3409,7 @@ void arch_patch_segment(void *seg, size_t size) {
          * or the guest resumes in the middle of the next instruction. */
         if (steal_tail(seg, size, resume, 5 - m->len, &st, &cp, &cand) &&
             in_exec_range(resume, resume + st) &&
-            !has_incoming_real_branch(resume, resume + st) &&
+            !has_incoming_branch(resume, resume + st) &&
             !patch_overlaps(m->off + m->len, m->off + m->len + st, imms, nimms) &&
             !patch_overlaps(m->off + m->len, m->off + m->len + st, fsimms, nfs)) {
           ftail = site + m->len;
@@ -3445,7 +3482,7 @@ void arch_patch_segment(void *seg, size_t size) {
       uint64_t cand = resume;
       if (steal_tail(seg, size, resume, 5 - m->len, &st, &cp, &cand) &&
           in_exec_range(resume, resume + st) &&
-          !has_incoming_real_branch(resume, resume + st) &&
+          !has_incoming_branch(resume, resume + st) &&
           !patch_overlaps(m->off + m->len, m->off + m->len + st, imms, nimms) &&
           !patch_overlaps(m->off + m->len, m->off + m->len + st, fsimms, nfs)) {
         ftail = site + m->len;

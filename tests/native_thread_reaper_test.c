@@ -10,10 +10,39 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 static _Atomic int ready, allow_exit;
 static _Atomic(uintptr_t) address;
 static size_t page;
+
+/* mincore() on macOS 27 reports success for an unmapped range, so ask the
+ * VM region table directly there. Linux keeps the POSIX ENOMEM behaviour. */
+static int range_unmapped(void *p, size_t len) {
+#if defined(__APPLE__)
+  mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)p;
+  mach_vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t object = MACH_PORT_NULL;
+  kern_return_t kr =
+      mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                     (vm_region_info_t)&info, &count, &object);
+  if (object != MACH_PORT_NULL)
+    mach_port_deallocate(mach_task_self(), object);
+  /* mach_vm_region returns the first region at or after the address, so a
+   * successful lookup can still mean the range itself is unmapped. */
+  return kr == KERN_INVALID_ADDRESS ||
+         (kr == KERN_SUCCESS &&
+          addr >= (mach_vm_address_t)(uintptr_t)p + len);
+#else
+  unsigned char vec = 0;
+  return mincore(p, len, (void *)&vec) < 0 && errno == ENOMEM;
+#endif
+}
 
 static void pause_ms(void) {
   struct timespec delay = {0, 1000000};
@@ -49,7 +78,7 @@ int main(void) {
   assert(mincore(p, page, (void *)&vec) == 0);
   atomic_store(&allow_exit, 1);
   for (int i = 0; i < 5000; ++i) {
-    if (mincore(p, page, (void *)&vec) < 0 && errno == ENOMEM) {
+    if (range_unmapped(p, page)) {
       puts("native thread reaper waits for host thread termination");
       return 0;
     }

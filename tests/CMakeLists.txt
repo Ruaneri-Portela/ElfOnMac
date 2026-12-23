@@ -27,6 +27,7 @@ eom_regression(native_thread_reaper native_thread_reaper_test.c ${EOM_ROOT}/src/
 eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
 set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
+eom_regression(crash_output crash_output_test.c ${EOM_ROOT}/src/lib/core/crash_output.c)
 eom_regression(libc_stat_abi libc_stat_abi_test.c)
 eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/bind/libc/allocator.c)
 eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/proc/shared_futex.c

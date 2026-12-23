@@ -37,6 +37,8 @@ extern int g_engine_is_hvf;
 /* Restaura o termios original do host na saida/crash do convidado. */
 void eom_tty_save(void);
 void eom_tty_restore(void);
+/* Install a private crash-handler altstack for the calling thread. */
+void eom_crash_altstack_install(void);
 
 /* ------------------------------------------------------------------ */
 /*  Interface da camada especifica por arquitetura                     */
