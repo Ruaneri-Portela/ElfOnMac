@@ -647,11 +647,17 @@ static long do_clone3(amd64_regs_t *r, uint64_t uargs, uint64_t size) {
   memset(&ca, 0, sizeof(ca));
   memcpy(&ca, src, size < sizeof(ca) ? (size_t)size : sizeof(ca));
   for (size_t i = sizeof(ca); i < size; i++)
-    if (((const unsigned char *)src)[i]) return -22;
+    if (((const unsigned char *)src)[i]) return -7; /* E2BIG */
   if (ca.flags & EOM_CLONE_NEWTIME)
     return -38;
+  if (ca.set_tid_size > 1 || (!!ca.set_tid != !!ca.set_tid_size))
+    return -22;
   if (ca.set_tid_size) {
-    if (!ca.set_tid) return -22;
+    uintptr_t ptr = (uintptr_t)guest_to_host(ca.set_tid);
+    if (!eom_proc_vm_addr_ok(ptr, sizeof(int32_t), 0)) return -14;
+    int32_t wanted;
+    memcpy(&wanted, (const void *)ptr, sizeof(wanted));
+    if (wanted <= 0 || wanted >= 4194304) return -22;
     return -1; /* EPERM: choosing the child pid is not supported */
   }
   long flags = (long)(ca.flags | (ca.exit_signal & 0xff));
