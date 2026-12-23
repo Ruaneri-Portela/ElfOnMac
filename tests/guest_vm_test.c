@@ -118,6 +118,12 @@ int main(void){
   assert(!eom_vm_unmap(sa,2*p)&&!eom_vm_unmap(sb,2*p));
   close(fd);
   assert(!eom_vm_register_image(host,p));
+  int image_prot=0;
+  assert(eom_vm_query(host,NULL,NULL,&image_prot,NULL,NULL));
+  assert(image_prot==(PROT_READ|PROT_WRITE));
+  assert(!eom_vm_protect(host,p,PROT_READ));
+  assert(eom_vm_query(host,NULL,NULL,&image_prot,NULL,NULL));
+  assert(image_prot==PROT_READ);
   assert(eom_vm_unmap(host,p)==-1&&errno==EPERM);
   assert(eom_vm_map(host,p,PROT_NONE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==EPERM);
   assert(host[0]==77);
