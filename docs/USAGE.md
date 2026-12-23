@@ -223,7 +223,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | **JIT / x18** | |
 | `EOM_X18_REWRITE=1` | Select the rewrite strategy (same as `--x18=rewrite`) |
 | `EOM_X18_SHADOW=0` | Disable x18 shadow trampolines inside the rewrite strategy |
-| `EOM_X18_MODE=MODE` | x18 strategy: `auto` (custom, legacy, rewrite), `custom`, `legacy`, `rewrite`, `off`; same as `--x18` (see [ARM64 x18](arm64-x18.md)) |
+| `EOM_X18_MODE=MODE` | x18 strategy: `auto` (rewrite, custom, legacy), `custom`, `legacy`, `rewrite`, `off`; same as `--x18` (see [ARM64 x18](arm64-x18.md)) |
 | `EOM_X18_REWRITE_LIBS=1` | Apply the rewriter to libraries |
 | `EOM_X18_REWRITE_DEBUG=1` | Rewriter traces |
 | `EOM_X18_NO_CACHE=1` | Disable the rewriter patch-list cache |
