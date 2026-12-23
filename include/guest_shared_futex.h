@@ -23,6 +23,11 @@ int eom_vm_futex_key(const void *, struct eom_sf_key *);
 /* Session directory for the shared registry (default /tmp). */
 void eom_shared_futex_set_dir(const char *dir);
 int eom_shared_futex_ex(const struct eom_shared_futex_args *a);
+/* Atomic wait on shared backing-object keys, returning selected index
+ * or -1 with host errno. The caller validates guest memory. */
+struct eom_sf_vector { uint32_t *addr; uint32_t val; };
+int eom_shared_futex_waitv(const struct eom_sf_vector *vec,unsigned nr,
+                           const struct timespec *deadline,int realtime);
 /* Compatibility entry point for plain WAIT/WAKE/BITSET. */
 int eom_shared_futex(uint32_t *addr, int op, uint32_t val,
                      const struct timespec *timeout, int mask);
