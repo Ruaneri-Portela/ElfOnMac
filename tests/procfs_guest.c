@@ -15,9 +15,17 @@
 static int failures;
 
 static volatile int peer_tid, peer_stop;
+static int peer_status_ok;
 static void *peer_thread(void *arg) {
   (void)arg;
-  peer_tid = (int)syscall(SYS_gettid);
+  int tid = (int)syscall(SYS_gettid);
+  char buf[4096] = {0}, expected[64];
+  int fd = open("/proc/thread-self/status", O_RDONLY);
+  ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf)-1) : -1;
+  if (fd >= 0) close(fd);
+  snprintf(expected, sizeof(expected), "\nPid:\t%d\n", tid);
+  peer_status_ok = n > 0 && strstr(buf, expected) != NULL;
+  peer_tid = tid;
   while (!peer_stop) {
   }
   return NULL;
@@ -140,6 +148,7 @@ int main(void) {
         peer_name);
   peer_stop = 1;
   pthread_join(th, NULL);
+  CHECK(peer_status_ok, "/proc/thread-self/status does not report the calling thread");
 
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
   return failures ? 1 : 0;

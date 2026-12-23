@@ -49,7 +49,7 @@ int main(void) {
   memset(big, 0, sizeof(big));
   big[sizeof(args)] = 1;
   errno = 0;
-  CHECK(do_clone3((struct clone_args *)big, sizeof(big)) == -1 && errno == EINVAL,
+  CHECK(do_clone3((struct clone_args *)big, sizeof(big)) == -1 && errno == E2BIG,
         "non-zero tail: errno %d", errno);
 
   /* Choosing the child's pid cannot be honored; do not silently ignore it. */
@@ -59,6 +59,21 @@ int main(void) {
   errno = 0;
   CHECK(do_clone3(&args, sizeof(args)) == -1 && errno == EPERM,
         "set_tid must be EPERM: errno %d", errno);
+  args.set_tid = 8;
+  errno = 0;
+  CHECK(do_clone3(&args, sizeof(args)) == -1 && errno == EFAULT,
+        "set_tid bad pointer: errno %d", errno);
+  args.set_tid = (uint64_t)(uintptr_t)&wanted;
+  wanted = -1;
+  errno = 0;
+  CHECK(do_clone3(&args, sizeof(args)) == -1 && errno == EINVAL,
+        "negative set_tid: errno %d", errno);
+  wanted = 12345;
+  args.set_tid_size = 2;
+  errno = 0;
+  CHECK(do_clone3(&args, sizeof(args)) == -1 && errno == EINVAL,
+        "too many PID namespaces: errno %d", errno);
+  args.set_tid_size = 1;
   args.set_tid = 0;
   errno = 0;
   CHECK(do_clone3(&args, sizeof(args)) == -1 && errno == EINVAL,

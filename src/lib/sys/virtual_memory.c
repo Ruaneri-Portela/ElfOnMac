@@ -1,6 +1,8 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include "guest_vm.h"
+#include "guest_shared_futex.h"
+#include <sys/stat.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,7 +16,12 @@
 #include <unistd.h>
 #include <execinfo.h>
 #define MAX_REGIONS 4096
-typedef struct { uintptr_t lo,hi; int image,prot,anonymous,shared,jit; } region;
+typedef struct {
+  uintptr_t lo,hi;
+  int image,prot,anonymous,shared,jit;
+  struct eom_sf_key backing;
+} region;
+
 static region regions[MAX_REGIONS];
 static int remap_jit_preserve(uintptr_t addr, size_t size, int prot);
 static int rwx_elf_split_locked(uintptr_t addr, size_t size);
@@ -186,7 +193,9 @@ static void split(uintptr_t pos){
   for(size_t i=0;i<count;i++){
     region r=regions[i];
     if(r.lo<pos&&pos<r.hi){
-      regions[i].hi=pos;r.lo=pos;insert(r);return;
+      regions[i].hi=pos;
+      if(r.backing.kind) r.backing.offset += pos-r.lo;
+      r.lo=pos;insert(r);return;
     }
   }
 }
@@ -205,7 +214,10 @@ static void coalesce(void){
   for(size_t i=1;i<count;){
     region *a=&regions[i-1],*b=&regions[i];
     if(a->hi==b->lo&&a->image==b->image&&a->prot==b->prot&&a->anonymous==b->anonymous&&
-       a->shared==b->shared&&a->jit==b->jit){
+       a->shared==b->shared&&a->jit==b->jit&&
+       a->backing.kind==b->backing.kind&&a->backing.object==b->backing.object&&
+       a->backing.device==b->backing.device&&
+       (!a->backing.kind || a->backing.offset+(a->hi-a->lo)==b->backing.offset)){
       a->hi=b->hi;memmove(b,b+1,(count-i-1)*sizeof(region));count--;
     }else i++;
   }
@@ -358,14 +370,27 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
               (unsigned long)lo, (unsigned long)hi, prot, flags);
   }
   if(fixed)erase(lo,hi);
-  insert((region){lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),
-                  !!(flags&MAP_SHARED),!!(flags&MAP_JIT)});
+  region mapped = {lo,hi,0,prot,!!(flags&MAP_ANON)&&!!(flags&MAP_PRIVATE),
+                   !!(flags&MAP_SHARED),!!(flags&MAP_JIT),{0}};
+  if (mapped.shared) {
+    if (flags & MAP_ANON) {
+      uint64_t nonce[2];
+      arc4random_buf(nonce, sizeof(nonce));
+      mapped.backing = (struct eom_sf_key){2, nonce[0], nonce[1], 0};
+    } else {
+      struct stat st;
+      if (fd >= 0 && fstat(fd, &st) == 0)
+        mapped.backing = (struct eom_sf_key){1, (uint64_t)st.st_ino,
+                                            (uint64_t)st.st_dev, (uint64_t)off};
+    }
+  }
+  insert(mapped);
   used+=n;coalesce();
   /* The host refused RWX/RX: the range is mapped without PROT_EXEC and
    * executable pages are moved to MAP_JIT. Writes to RWX pages are replayed
    * by the JIT store handler. */
   if(map_prot!=prot){
-    if((prot & PROT_WRITE) && rwx_elf_split_locked(lo,hi)==0) {
+    if((prot & PROT_WRITE) && rwx_elf_split_locked(lo,hi-lo)==0) {
       /* split already updated the registry */
     } else {
       int jit = remap_jit_preserve(lo,hi-lo,prot)==0;
@@ -571,8 +596,10 @@ static int protect_subpage(uintptr_t lo, uintptr_t hi, int prot) {
       region *r = &regions[i];
       if (r->hi <= p || r->lo >= p + page)
         continue;
-      if (r->lo >= lo && r->hi <= hi)
-        continue; /* fully inside the request: represented by prot */
+      uintptr_t a = r->lo > p ? r->lo : p;
+      uintptr_t b = r->hi < p + page ? r->hi : p + page;
+      if (a >= lo && b <= hi)
+        continue; /* this page intersection is fully inside the request */
       eff |= r->prot;
     }
     /* A host page cannot be RWX on ordinary memory. Prefer the requested
@@ -645,7 +672,9 @@ int eom_vm_protect(void *addr,size_t len,int prot){
   const size_t gp = page > 4096 ? 4096 : page;
   uintptr_t a = (uintptr_t)addr;
   if((a & (gp - 1)) || len > SIZE_MAX - (page - 1))return err(EINVAL);
-  uintptr_t lo = a, hi = a + ((len + gp - 1) & ~(uintptr_t)(gp - 1));
+  size_t rounded = (len + gp - 1) & ~(size_t)(gp - 1);
+  if (rounded > UINTPTR_MAX - a) return err(EINVAL);
+  uintptr_t lo = a, hi = a + rounded;
   if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC))return err(EINVAL);
   vm_lock();int rc;
   int jit_ok = 0;
@@ -668,7 +697,12 @@ int eom_vm_protect(void *addr,size_t len,int prot){
             (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,cov);
   if(!cov)rc=err(EPERM);
   else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
-  else if((rc=partial?protect_subpage(lo,hi,prot):mprotect(addr,hi-lo,prot))){
+  else if (partial) {
+    /* Never fall through to whole-host-page remap helpers with a subpage
+     * address: Mach rounds the range and can replace adjacent JIT/data. */
+    rc = protect_subpage(lo,hi,prot);
+  }
+  else if((rc=mprotect(addr,hi-lo,prot))){
     /* macOS arm64 refuses to add PROT_EXEC to ordinary anonymous memory
      * (W^X). MAP_JIT memory can be made executable, and a PROT_NONE
      * reservation has no contents to preserve, so replace it in place. This
@@ -1130,4 +1164,23 @@ int eom_vm_futex_shared(const void *addr){
   }
   vm_unlock();
   return result;
+}
+
+/* Preserve the backing identity through split/coalesce, protection changes
+ * and fork; independent file mappings now rendezvous at the same offset. */
+int eom_vm_futex_key(const void *addr, struct eom_sf_key *key) {
+  uintptr_t a=(uintptr_t)addr;
+  int found=0;
+  vm_lock();
+  for(size_t i=0;i<count;i++){
+    const region *r=&regions[i];
+    if(r->shared && r->backing.kind && a>=r->lo && a<r->hi && r->hi-a>=4){
+      *key=r->backing;
+      key->offset += a-r->lo;
+      found=1;
+      break;
+    }
+  }
+  vm_unlock();
+  return found;
 }

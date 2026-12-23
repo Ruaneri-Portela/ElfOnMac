@@ -1561,7 +1561,7 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       (!p[16] || p[16] == '/') && smc_hwmon_value(p, out, len, is_dir) == 0)
     return 0;
 
-  if (!strcmp(p, "/proc") || !strcmp(p, "/proc/self") ||
+  if (!strcmp(p, "/proc") || !strcmp(p, "/proc/self") || !strcmp(p, "/proc/thread-self") ||
       !strcmp(p, "/sys") || !strcmp(p, "/sys/bus") ||
       !strcmp(p, "/sys/bus/usb") || !strcmp(p, "/sys/firmware") ||
       !strcmp(p, "/sys/firmware/devicetree") ||
@@ -1591,8 +1591,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       return 0;
     }
     const char *names;
-    if (!strcmp(p, "/proc/self"))
-      names = "cmdline\nenviron\nstatus\nstat\nmaps\nexe\nauxv\nfd\nio\n";
+    if (!strcmp(p, "/proc/self") || !strcmp(p, "/proc/thread-self"))
+      names = "cmdline\nenviron\nstatus\nstat\nstatm\nmaps\nsmaps\nexe\nauxv\nfd\nfdinfo\nio\ncomm\nlimits\ncgroup\ntask\n";
     else if (!strcmp(p, "/sys"))
       names = "devices\nkernel\nclass\ndev\nbus\nfirmware\nblock\n";
     else if (!strcmp(p, "/sys/bus"))
@@ -2314,8 +2314,11 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     }
   }
   if (!strncmp(p, "/proc/", 6)) {
-    char rest[64];
-    snprintf(rest, sizeof(rest), "%s", p + 6);
+    char rest[EOM_PATH_CAP];
+    if (snprintf(rest, sizeof(rest), "%s", p + 6) >= (int)sizeof(rest)) {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
     char *slash = strchr(rest, '/');
     if (slash) {
       int pid = 0;
@@ -2327,10 +2330,22 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
       } else if (!strncmp(rest, "thread-self/", 12)) {
         pid = getpid();
         what = rest + 12;
+        extern __thread int g_guest_tid;
+        int tid = g_guest_tid ? g_guest_tid : pid;
+        if (!strcmp(what, "stat")) return eom_proc_task_stat_string(pid, tid, out, len);
+        if (!strcmp(what, "status")) return eom_proc_task_status_string(pid, tid, out, len);
       } else {
-        pid = atoi(rest);
+        char *end = NULL;
+        long value = strtol(rest, &end, 10);
+        if (end != slash || value <= 0 || value > INT_MAX) {
+          errno = ENOENT;
+          return -1;
+        }
+        pid = (int)value;
       }
       if (pid > 0) {
+        if (pid == getpid() && !strcmp(what, "auxv"))
+          return generate("/proc/self/auxv", out, len, is_dir);
         char name[32];
         host_proc_comm(pid, name, sizeof(name));
         if (!strncmp(what, "fdinfo", 6) && (what[6] == 0 || what[6] == '/')) {
@@ -2431,7 +2446,9 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
             } else {
               *out = strdup(pid1_maps);
             }
+            if (!*out) return -1;
             *len = strlen(*out);
+            return 0;
           } else if (pid == getpid() &&
                      !proc_maps_string(pid, want_smaps, out, len)) {
             return 0;
@@ -2444,11 +2461,8 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
                                       0, out, len) >= 0)
               return 0;
           }
-          {
-            *out = strdup("");
-            *len = 0;
-          }
-          return 0;
+          errno = ENOENT;
+          return -1;
         }
         if (!strcmp(what, "task")) {
           *is_dir = 1;
@@ -2506,9 +2520,15 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
               return 0;
             return eom_proc_task_status_string(pid, tid, out, len);
           }
-          *is_dir = 1;
-          *out = strdup(""); *len = 0;
-          return 0;
+          if (!strchr(sub, '/') || !strcmp(file, "")) {
+            *is_dir = 1;
+            *out = strdup("stat\nstatus\n");
+            if (!*out) return -1;
+            *len = strlen(*out);
+            return 0;
+          }
+          errno = ENOENT;
+          return -1;
         }
         if (!strcmp(what, "cmdline")) {
           if (pid == getpid() && g_argc > 0) {

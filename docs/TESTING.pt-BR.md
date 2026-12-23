@@ -189,3 +189,35 @@ python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/
 ```
 
 O teste verifica a contagem de quadros no caminho nativo, ausência de download de pixels durante a transcodificação e contagem de quadros na saída decodificada. `EOM_VAAPI_DEBUG=1` ativa os diagnósticos. Defina `EOM_VAAPI_DISABLE_ZERO_COPY=1` no ambiente convidado para testar o caminho compacto anterior. Execute a suíte existente em ARM64 e x86-64 (Rosetta) antes do merge.
+
+### Regressão de paridade x86-64 / Rosetta
+
+Configure uma fatia x86-64 no Apple Silicon com **BusyBox Linux estático
+x86-64** (ELF machine 62, sem PT_INTERP), e as fatias x86-64 do Capstone e
+do X11. O rootfs convidado também deve corresponder à arquitetura.
+
+```sh
+cmake -S . -B build-x64 -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+  -DEOM_TEST_BUSYBOX="$PWD/tests/linux_amd64/busybox-linux-x64"
+cmake --build build-x64 --parallel 4
+ctest --test-dir build-x64 --output-on-failure
+python3 tests/chroot_nested_smoke.py --launcher build-x64/ElfOnMac \
+  --guest tests/linux_amd64/busybox-linux-x64 --machine 62
+```
+
+A regressão de chroot cobre dois/três níveis, binds rebaseados, chroot dentro
+de bind, /dev/eom, visibilidade fora da raiz e exec real. BusyBox ausente
+gera skip (77); ELF incompatível gera erro. Skip não comprova paridade.
+
+O cache AOT de candidatos ARM64 é opt-in via `EOM_AOT_CACHE=1`; teste
+desligado, frio e quente com `EOM_AOT_CACHE_DIR` privado. O cache guarda
+offsets das instruções, não código executável host. Não há ganho ARM64
+medido. Futexes compartilhados usam dispositivo/inode e offset do arquivo
+ou nonce herdado de mapeamento anônimo; o broker v2 exige a mesma versão
+de registro em todos os launchers participantes.
+
+Para testar a inicialização do AssaultCube, instale no rootfs x86-64
+correspondente e selecione seu ID real de desktop em
+`tests/alpine_gui_smoke.py --app`. Use primeiro x86-64/Rosetta; HVF/FEX é
+um alvo independente. Janela visível comprova apenas inicialização, não
+jogabilidade ou renderização correta. Este patch não foi executado no macOS.

@@ -698,7 +698,7 @@ static int load_guest_dependency(const char *name, unsigned machine,
                                  const char *origin, char *loaded,
                                  size_t loaded_cap);
 /* dlopen bridge: loads a guest shared object into the same table as the
- * DT_NEEDED graph. Returns 1 on success. */
+ * DT_NEEDED graph. Returns the object index plus one, or zero on failure. */
 static int load_guest_dependency_tree(const char *name, unsigned machine,
                                       const char *origin);
 int eom_libc_dlopen(const char *name) {
@@ -719,7 +719,7 @@ int eom_libc_dlopen(const char *name) {
     if (b && sz)
       eom_add_module(b, sz, name);
   }
-  return idx >= 0 ? idx + 1 : 1;
+  return idx >= 0 ? idx + 1 : 0;
 }
 
 /* Loads a dependency and, recursively, its own DT_NEEDED entries: the guest

@@ -1091,3 +1091,17 @@ Ordered by expected value, from the audits above:
 AMD64 native (Intel Mac) validation was not possible on this host; the
 AMD64 column above reflects shared code plus Rosetta runs and is marked
 blocked where execution evidence would be required.
+
+## Parity work in progress — native verification required
+
+The branch adds a v2 shared-futex backing-object key, broker restart and
+WAKE_OP fixes, ARM64 persistent candidate metadata, architecture-correct
+fixtures and subpage VM corrections. The libc bridge accepts a close of a
+known mapped object (NODELETE-style retention, not true unload).
+Procfs thread-self and numeric auxv routing are extended. Clone3 rejects
+invalid set_tid pointers/sizes/values before EPERM; choosing a process ID
+is still unsupported. The FEX nested-chroot fault, AssaultCube rendering,
+full libc unloading, broader procfs coverage, cross-process PI and
+crash recovery require further work. No native ARM64, Intel, Rosetta or
+HVF validation was run for this branch; the prior evidence table must not
+be interpreted as proof that these changes pass.

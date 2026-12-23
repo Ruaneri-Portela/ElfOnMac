@@ -3,13 +3,63 @@
 #include "guest_shared_futex.h"
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+static uint32_t *alias_a, *alias_b;
+static struct stat alias_stat;
+static size_t alias_page;
+static int alias_key(const void *addr, struct eom_sf_key *key) {
+  uintptr_t a = (uintptr_t)addr;
+  uintptr_t bases[] = {(uintptr_t)alias_a, (uintptr_t)alias_b};
+  for (int i = 0; i < 2; i++) {
+    if (a >= bases[i] && a - bases[i] < alias_page) {
+      *key = (struct eom_sf_key){1, (uint64_t)alias_stat.st_ino,
+                                (uint64_t)alias_stat.st_dev, a - bases[i]};
+      return 1;
+    }
+  }
+  return 0;
+}
+static void test_aliases(void) {
+  char file[] = "/tmp/eom-futex-alias.XXXXXX";
+  int fd = mkstemp(file);
+  assert(fd >= 0);
+  unlink(file);
+  alias_page = (size_t)sysconf(_SC_PAGESIZE);
+  assert(!ftruncate(fd, (off_t)alias_page) && !fstat(fd, &alias_stat));
+  alias_a = mmap(NULL, alias_page, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+  alias_b = mmap(NULL, alias_page, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+  assert(alias_a != MAP_FAILED && alias_b != MAP_FAILED && alias_a != alias_b);
+  close(fd);
+  eom_sf_key_resolver = alias_key;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child)
+    _exit(eom_shared_futex(alias_b, 0, 0, &(struct timespec){5, 0}, 0) ? 1 : 0);
+  int woken = 0;
+  for (int i = 0; i < 2000 && !woken; i++) {
+    woken = eom_shared_futex(alias_a, 1, 1, NULL, 0);
+    assert(woken >= 0);
+    if (!woken) nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  assert(woken == 1);
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  eom_sf_key_resolver = NULL;
+  munmap(alias_a, alias_page);
+  munmap(alias_b, alias_page);
+}
 int main(void) {
+  char dir[] = "/tmp/eom-futex-test.XXXXXX";
+  assert(mkdtemp(dir));
+  eom_shared_futex_set_dir(dir);
   uint32_t *word = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
   assert(word != MAP_FAILED);
   uint32_t *word2 = word + 1;
@@ -73,6 +123,20 @@ int main(void) {
   assert(eom_shared_futex(word2, 1, 1, NULL, 0) >= 1);
   assert(waitpid(q, &st, 0) == q && WIFEXITED(st) && WEXITSTATUS(st) == 0);
 
+  /* WAKE_OP arguments and comparisons are signed 12-bit fields. */
+  *word2 = 2;
+  struct eom_shared_futex_args op = {word, 5, 0, NULL, word2,
+                                    (1u << 28) | (0xfffu << 12) | 0xfffu};
+  assert(eom_shared_futex_ex(&op) == 0 && *word2 == 1);
+  op.val3 = (8u << 28) | (4u << 24) | (5u << 12); /* SET (1<<5), GT 0 */
+  assert(eom_shared_futex_ex(&op) == 0 && *word2 == 32);
+  op.val3 = (7u << 24); /* invalid compare must not change word2 */
+  assert(eom_shared_futex_ex(&op) == -1 && errno == ENOSYS && *word2 == 32);
+  test_aliases();
   munmap(word, 4096);
+  char registry[256];
+  snprintf(registry, sizeof(registry), "%s/eom-shared-futex-v2-%u.shm", dir, (unsigned)getuid());
+  unlink(registry);
+  rmdir(dir);
   puts("shared futex between processes passed");
 }
