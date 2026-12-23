@@ -7,6 +7,8 @@
 #define _GNU_SOURCE
 #include "guest_vm.h"
 #include <assert.h>
+#include <errno.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -38,6 +40,24 @@ int main(void) {
   /* Giving the whole page back its permissions keeps the contents. */
   assert(!eom_vm_protect(m, span, PROT_READ | PROT_WRITE));
   assert(m[0] == 1 && m[sub] == 4 && m[span - 1] == 6);
+  assert(!eom_vm_advise_guest(m, sub, 4, sub));
+  assert(m[0] == 0 && m[sub] == 4 && m[span - 1] == 6);
+  memset(m, 7, span);
+  assert(!eom_vm_protect(m + sub, sub, PROT_READ));
+  if (p > sub) {
+    /* Reject unsupported partial read-only discard before modifying
+     * any part of the requested interval. */
+    assert(eom_vm_advise_guest(m, 2 * sub, 4, sub) == -1 && errno == ENOTSUP);
+    assert(m[0] == 7 && m[sub] == 7 && m[2 * sub] == 7);
+  }
+  assert(!eom_vm_protect(m, span, PROT_READ | PROT_WRITE));
+  unsigned char vec[5] = {0xff,0xff,0xff,0xff,0xaa};
+  assert(!eom_vm_mincore_guest(m,4*sub,vec,sub));
+  for (int i=0;i<4;i++) assert(vec[i] <= 1);
+  assert(vec[4] == 0xaa);
+  unsigned char one[2] = {0xff,0xaa};
+  assert(!eom_vm_mincore_guest(m+sub,sub,one,sub));
+  assert(one[0] <= 1 && one[1] == 0xaa);
   assert(!eom_vm_unmap(m, span));
   puts("sub-page protection keeps neighbours accessible");
   return 0;
