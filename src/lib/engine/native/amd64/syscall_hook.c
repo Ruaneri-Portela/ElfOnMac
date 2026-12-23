@@ -384,12 +384,14 @@ uint64_t elfonmac_enter_hook_scope(void) {
     void *p = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED)
-      return saved;
+      _exit(127); /* Never reuse an interrupted hook stack. */
     tls_hook_alt = (uint64_t *)((uint8_t *)p + 1024 * 1024 - 256);
   }
+  /* Reusing the last slice would overwrite a still-active signal hook.
+   * Terminate rather than continue with corrupted guest or host state. */
+  if (tls_hook_scope_depth >= 8)
+    _exit(127);
   int depth = tls_hook_scope_depth++;
-  if (depth > 7)
-    depth = 7;
   tls_hook_stack = (uint64_t)tls_hook_alt - (uint64_t)depth * (128 * 1024);
   return saved;
 }
@@ -3090,8 +3092,12 @@ void arch_patch_segment(void *seg, size_t size) {
   } else {
     scan_instruction_boundaries((uint8_t *)seg, size);
   }
-  if (nfs == 262144)
-    fprintf(stderr, "[JIT] FS patch list full; some %%fs sites left unpatched\n");
+  /* A full table may have silently discarded sites. Do not execute an
+   * image containing potentially unmediated Linux syscalls or TLS access. */
+  if (nsites >= 16384 || nimms >= 16384 || nfs >= 262144) {
+    fprintf(stderr, "[JIT] patch table capacity exhausted; refusing guest image\n");
+    _exit(127);
+  }
   size_t hooks_here = 0, stolen_here = 0, prefix_hooks = 0;
   g_tls_traps = 0;
   /* Highest guest address already written by a patch in this segment.
