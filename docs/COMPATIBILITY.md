@@ -15,7 +15,7 @@
 | Intel JIT / FS | Invocation-local spill frames and supported absolute 64-bit FS loads; isolated emitter tested on Linux | Complete FS instructions, AVX upper halves, nested signals and Darwin joins |
 | ARM64 JIT / TP | Per-thread stack slices and TP switching | Eliminate heuristic TLS/pointer repairs; stress safe native guests |
 | Threads | Guest threads over host pthreads on ARM64 and Intel; `EOM_NO_THREADS=1` forces `EAGAIN` | Native clone/join, main-thread exit, robust lists and clone3 |
-| Futex | Local WAIT/WAKE, bitsets, requeue, WAKE_OP; MAP_SHARED basic adapter | Native XNU verification, selective masks, exact counts, shared requeue, signal interruption |
+| Futex | Local WAIT/WAKE, bitsets, requeue, atomic WAKE_OP and local atomic waitv; 32-bit futex2 wait/wake/requeue; MAP_SHARED broker for classic operations | Native XNU verification, shared multi-address waitv, PI and robust-list conformance, signal interruption |
 | Process execution | Bounded exec/shebang, argv/envp, root/binds, credential record, shared `/proc` PID visibility, signal/pidfd scope, guest-scoped process-group signals and session/terminal-group scoping for sessions using the same root (PIDs outside the root are rejected); pty terminal handoff and stop/continue statuses validated | Native process pipeline, exec errors and interactive shell job-control flows |
 | Credentials | Real/effective/saved/fs IDs; up to 256 supplementary groups | Permission semantics and set-ID transitions not equivalent to Linux |
 | Signals | Standard number mapping and wait status; real-time signals 32-64 are queued for signalfd/sigtimedwait (`tests/rt_signal_guest.c`) | Async delivery of real-time signals to handlers, full siginfo/ucontext/sigreturn and nesting |

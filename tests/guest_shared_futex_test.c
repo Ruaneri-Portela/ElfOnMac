@@ -69,6 +69,11 @@ int main(void) {
   /* Broker-backed ops with no waiters succeed with a zero count. */
   struct eom_shared_futex_args rq = {word, 3, 0, (void *)1, word2, 0};
   assert(eom_shared_futex_ex(&rq) == 0);
+  rq.addr2 = word;
+  assert(eom_shared_futex_ex(&rq) == -1 && errno == EINVAL);
+  rq.addr2 = word2;
+  rq.timeout = (void *)(uintptr_t)UINT32_MAX;
+  assert(eom_shared_futex_ex(&rq) == -1 && errno == EINVAL);
   assert(eom_shared_futex(word, 10, 1, NULL, 1) == 0);
 
   int ready[2];

@@ -295,7 +295,14 @@ static void sf_unlink(eom_sf_registry *r, int bucket, int idx) {
 
 /* ---- time helpers -------------------------------------------------- */
 static uint64_t ts_ns(const struct timespec *ts) {
-  return (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+  /* Saturation is preferable to turning a long timeout into a short
+   * timeout by unsigned wraparound. */
+  uint64_t sec = (uint64_t)ts->tv_sec, ns = (uint64_t)ts->tv_nsec;
+  if (sec > (UINT64_MAX - ns) / 1000000000ull) return UINT64_MAX;
+  return sec * 1000000000ull + ns;
+}
+static uint64_t add_ns(uint64_t a,uint64_t b) {
+  return b > UINT64_MAX - a ? UINT64_MAX : a+b;
 }
 static uint64_t mono_ns(void) {
   struct timespec ts;
@@ -317,9 +324,9 @@ static int deadline_from(const struct timespec *timeout, int absolute,
       *deadline = now;
       return 0;
     }
-    *deadline = now + (want - have);
+    *deadline = add_ns(now,want-have);
   } else {
-    *deadline = now + ts_ns(timeout);
+    *deadline = add_ns(now,ts_ns(timeout));
   }
   return 0;
 }
@@ -488,6 +495,8 @@ static int sf_requeue(uint32_t *addr, uint32_t nr_wake, uint32_t nr_requeue,
   struct eom_sf_key key, key2;
   sf_key(addr, &key);
   sf_key(addr2, &key2);
+  if (sf_key_eq(&key,&key2) || nr_wake > INT32_MAX || nr_requeue > INT32_MAX)
+    return fail(EINVAL);
   int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
   int moved = 0;
   sf_lock(r);
@@ -558,6 +567,7 @@ static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
   }
   if (op > EOM_FUTEX_OP_XOR || cmp > EOM_FUTEX_OP_CMP_GE)
     return fail(ENOSYS);
+  if (nr_wake2 > INT32_MAX) return fail(EINVAL);
   sf_lock(r);
   uint32_t old = 0, neu = 0;
   for (;;) {
