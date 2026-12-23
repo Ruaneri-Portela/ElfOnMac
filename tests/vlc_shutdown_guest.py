@@ -6,14 +6,15 @@ dummy video output. VLC's teardown cancels a decoder parked in a condvar futex
 wait; the cancellation must interrupt that wait so the decoder exits and the
 input thread can join it. See docs/GPU_INTEROP.md section 8.12.
 
-Usage: vlc_shutdown_guest.py <ElfOnMac launcher>
+Usage: vlc_shutdown_guest.py <ElfOnMac launcher> [guest rootfs]
 Skips with status 77 when the guest rootfs, VLC or the clip is unavailable.
 """
 import os
 import subprocess
 import sys
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", "eom-alpine"))
+ROOT = (os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", "eom-alpine")))
 CLIP = "tmp/media/test.webm"
 LAUNCHER = sys.argv[1] if len(sys.argv) > 1 else ""
 
@@ -44,14 +45,15 @@ def main() -> int:
         proc = subprocess.run(
             cmd,
             timeout=25,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
     except subprocess.TimeoutExpired:
         print("VLC did not exit within 25 s", file=sys.stderr)
         return 1
     if proc.returncode != 0:
-        print(f"VLC exited with status {proc.returncode}", file=sys.stderr)
+        print(f"VLC exited with status {proc.returncode}\n{proc.stdout}\n{proc.stderr}", file=sys.stderr)
         return 1
     return 0
 
