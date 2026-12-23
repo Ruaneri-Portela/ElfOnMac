@@ -6,6 +6,7 @@ set(COMMON_SOURCES
   src/lib/fs/virtual_fs.c
   src/lib/fs/drm_device.c
   src/lib/proc/threading.c
+  src/lib/proc/native_thread_reaper.c
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
   src/lib/bind/graphics/x11_present.c
