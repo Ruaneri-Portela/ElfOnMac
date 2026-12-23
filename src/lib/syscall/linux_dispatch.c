@@ -3975,28 +3975,32 @@ struct bridge_scope {
   uintptr_t old_cursor;
 };
 static void bridge_scope_restore(struct bridge_scope *scope) {
-  if (scope->jit_cursor)
-    *scope->jit_cursor = scope->old_cursor;
+#if defined(__aarch64__) || defined(__arm64__)
+  extern uintptr_t *eom_jit_existing_cursor(void);
+  /* If the first hook in the thread occurred in this handler, its newly
+   * created slice must return to an empty state as well. */
+  uintptr_t *cursor = scope->jit_cursor ? scope->jit_cursor : eom_jit_existing_cursor();
+  if (cursor)
+    *cursor = scope->jit_cursor ? scope->old_cursor : (uintptr_t)cursor;
+#endif
   g_bridge_lu_cur = scope->previous_lu;
   --*scope->depth;
 }
 static void jit_reserve_below_sp(uintptr_t isp, struct bridge_scope *scope) {
 #if defined(__aarch64__) || defined(__arm64__)
-  void *fr = eom_cur_frame();
-  if (!fr || isp < 0x10000)
+  extern uintptr_t *eom_jit_existing_cursor(void);
+  uintptr_t *cursor = eom_jit_existing_cursor();
+  if (!cursor)
     return;
-  uint64_t *frame = fr;
-  uintptr_t top = (uintptr_t)frame[1248 / 8];
-  if (!top || isp >= top || top - isp > (1ULL << 20))
-    return; /* the signal did not interrupt code running on the slice */
-  uintptr_t *cursor = (uintptr_t *)(top - 16);
   uintptr_t old = *cursor;
+  scope->jit_cursor = cursor;
+  scope->old_cursor = old;
+  uintptr_t top = (uintptr_t)cursor + 16;
+  if (isp < 0x10000 || isp >= top || top - isp > (1ULL << 20))
+    return; /* no host-stack reservation needed */
   uintptr_t want = (isp - 0x8000) & ~(uintptr_t)0xf;
-  if (old > want) {
-    scope->jit_cursor = cursor;
-    scope->old_cursor = old;
+  if (old > want)
     *cursor = want;
-  }
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[BRIDGE] reserve cursor %#llx -> %#llx (isp=%#llx)\n", (unsigned long long)old,
             (unsigned long long)*cursor, (unsigned long long)isp);
