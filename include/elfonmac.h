@@ -553,13 +553,13 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4,
                  unsigned long a5);
 long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
                       const struct timespec *timeout, int clkid);
-long hook_futex_wake(void *uaddr, unsigned int flags, int nr_wake,
-                     unsigned long mask);
+long hook_futex_wake(void *uaddr, unsigned long mask, int nr_wake,
+                     unsigned int flags);
 long hook_futex_wait(void *uaddr, unsigned long val, unsigned long mask,
                      unsigned int flags, const struct timespec *timeout,
                      int clockid);
-long hook_futex_requeue(void *uaddr, unsigned int flags, int nr_wake,
-                        int nr_requeue, void *uaddr2, unsigned long mask);
+long hook_futex_requeue(void *waiters, unsigned int flags, int nr_wake,
+                        int nr_requeue);
 long hook_vhangup(void);
 long hook_restart_syscall(void);
 long hook_rt_sigqueueinfo(int pid, int sig, void *info);
