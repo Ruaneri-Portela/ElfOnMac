@@ -5,8 +5,8 @@ Run on an Apple Silicon Mac with hardware virtualization enabled:
 ```sh
 cmake -S . -B build -DEOM_ENABLE_HVF=ON
 cmake --build build
-./build/ElfOnMac --backend=hvf /path/to/static-arm64.elf
-python3 tests/hvf_smoke.py build/ElfOnMac
+./build/eom --backend=hvf /path/to/static-arm64.elf
+python3 tests/hvf_smoke.py build/eom
 ```
 
 The default engine is unchanged. The HVF runner accepts static little-endian ET_EXEC and self-relocating ET_DYN (static PIE) images within a bounded 64 MiB identity-mapped address space, with non-overlapping RX/RW ELF pages. It builds a Linux-style initial stack with arguments (no inherited environment), runs EL0 on a single vCPU, and forwards SVC through an EL1 vector and HVC. It handles isolated descriptor read/write/readv/writev/close/dup/dup3/pipe2 and selected fcntl commands, clock_gettime/clock_getres (IDs 0–4), sched_yield, getrandom, getpid/gettid and exit/exit_group; and bounded anonymous data-only mmap, munmap, mprotect and brk; other syscall numbers return Linux ENOSYS. It does not patch guest code. Unsupported exceptions terminate the runner.
@@ -39,7 +39,7 @@ Built separately with `-DEOM_ENABLE_HVF=ON`; the ad-hoc signature carrying the h
 Passing on hardware:
 
 - `hvf_memory_regression`, `hvf_descriptors_regression` and `hvf_image_regression`.
-- `tests/hvf_smoke.py build-hvf/ElfOnMac build-hvf/fixtures/hvf_guest.elf`: SVC getpid/exit, malformed ELF rejection, X18/TPIDR_EL0 preservation across syscalls, anonymous mmap, pipe round trip, EFAULT handling and exit.
+- `tests/hvf_smoke.py build-hvf/eom build-hvf/fixtures/hvf_guest.elf`: SVC getpid/exit, malformed ELF rejection, X18/TPIDR_EL0 preservation across syscalls, anonymous mmap, pipe round trip, EFAULT handling and exit.
 - Static BusyBox as a real Linux guest: `echo`, `--list`, `uname -a` and `ls /` complete. With `--root`, the guest sees only that tree, host `/etc/hosts` is hidden, and guest writes appear in the root's `/tmp`.
 
 Measured limits:

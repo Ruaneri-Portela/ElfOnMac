@@ -37,4 +37,4 @@ open(out,'w').write('\n'.join('%x'%a for a in addrs)+'\n')
 print('[+] %d imediatos absolutos mapeados' % len(addrs))
 PY
 
-ELFONMAC_IMM_ADDRS="$LIST" "$ROOT/build/ElfOnMac" "$BB" "$@"
+ELFONMAC_IMM_ADDRS="$LIST" "$ROOT/build/eom" "$BB" "$@"

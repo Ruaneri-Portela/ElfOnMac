@@ -112,11 +112,12 @@ endif()
 # A biblioteca concentra toda a emulacao; o executavel e so a entrada.
 add_library(eom SHARED ${COMMON_SOURCES} ${ARCH_SOURCES})
 eom_shared_library(eom)
-add_executable(ElfOnMac src/bin/eom/main.c)
-target_link_libraries(ElfOnMac PRIVATE eom "-framework CoreFoundation" "-lobjc")
+add_executable(eom_cli src/bin/eom/main.c)
+set_target_properties(eom_cli PROPERTIES OUTPUT_NAME eom)
+target_link_libraries(eom_cli PRIVATE eom "-framework CoreFoundation" "-lobjc")
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   # Leave Linux ET_EXEC addresses available, including under Rosetta.
-  target_link_options(ElfOnMac PRIVATE
+  target_link_options(eom_cli PRIVATE
     -Wl,-no_pie -Wl,-pagezero_size,0x1000
     -Wl,-segaddr,__TEXT,0x100000000 -Wl,-segaddr,__GUEST,0x400000
     -Wl,-segprot,__GUEST,rwx,rw)
@@ -249,9 +250,9 @@ else()
 endif()
 
 # Preserve the @loader_path/lib install-name scheme after linking.
-add_custom_command(TARGET ElfOnMac POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ElfOnMac>/lib
-  COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:ElfOnMac>
+add_custom_command(TARGET eom_cli POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:eom_cli>/lib
+  COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:eom_cli> eom
   COMMENT "Adjusting dylib install names for @loader_path"
   VERBATIM)
 
@@ -266,18 +267,18 @@ if(EOM_ENABLE_HVF AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
     src/lib/eom/engine/hvf/arm64/memory.c
     src/lib/eom/engine/hvf/arm64/descriptors.c
     src/lib/eom/engine/hvf/arm64/image.c)
-  target_compile_definitions(ElfOnMac PRIVATE EOM_ENABLE_HVF=1)
-  target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_definitions(eom_cli PRIVATE EOM_ENABLE_HVF=1)
+  target_include_directories(eom_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(eom PRIVATE ${EOM_HYPERVISOR_FRAMEWORK})
 endif()
 
 # Entitlements for the executable that runs guest code: hypervisor (HVF) and
 # the custom x18 ABI used by the native ARM64 backend. Runs after fixlibs so
 # the final signature carries them.
-add_custom_command(TARGET ElfOnMac POST_BUILD
+add_custom_command(TARGET eom_cli POST_BUILD
   COMMAND codesign --force --sign - --entitlements
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/entitlements.plist"
-    "$<TARGET_FILE:ElfOnMac>"
+    "$<TARGET_FILE:eom_cli>"
   VERBATIM)
 
 # The legacy XNU rule reads the main executable's SDK metadata, not its
@@ -289,21 +290,22 @@ if(EOM_X18_SUPPORT AND EOM_X18_LEGACY_LAUNCHER AND EOM_ARCH MATCHES "^(arm64|aar
   check_c_source_compiles("int main(void){ return 0; }" EOM_X18_LEGACY_LINK_SUPPORTED)
   set(CMAKE_REQUIRED_LINK_OPTIONS "${_eom_saved_required_link_options}")
   if(EOM_X18_LEGACY_LINK_SUPPORTED)
-    add_executable(ElfOnMac-legacy src/bin/eom/main.c)
-    target_link_libraries(ElfOnMac-legacy PRIVATE eom "-framework CoreFoundation" "-lobjc")
-    target_link_options(ElfOnMac-legacy PRIVATE "-Wl,-platform_version,macos,11.0,12.3")
+    add_executable(eom_legacy_cli src/bin/eom/main.c)
+    set_target_properties(eom_legacy_cli PROPERTIES OUTPUT_NAME eom-legacy)
+    target_link_libraries(eom_legacy_cli PRIVATE eom "-framework CoreFoundation" "-lobjc")
+    target_link_options(eom_legacy_cli PRIVATE "-Wl,-platform_version,macos,11.0,12.3")
     if(EOM_ENABLE_HVF)
-      target_compile_definitions(ElfOnMac-legacy PRIVATE EOM_ENABLE_HVF=1)
-      target_include_directories(ElfOnMac-legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+      target_compile_definitions(eom_legacy_cli PRIVATE EOM_ENABLE_HVF=1)
+      target_include_directories(eom_legacy_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
     # fixlibs modifies shared bundled dylibs; serialize the two link steps.
-    add_dependencies(ElfOnMac-legacy ElfOnMac)
-    add_custom_command(TARGET ElfOnMac-legacy POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ElfOnMac-legacy>/lib
-      COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:ElfOnMac-legacy> ElfOnMac-legacy
+    add_dependencies(eom_legacy_cli eom_cli)
+    add_custom_command(TARGET eom_legacy_cli POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:eom_legacy_cli>/lib
+      COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/fixlibs.sh $<TARGET_FILE_DIR:eom_legacy_cli> eom-legacy
       COMMAND codesign --force --sign - --entitlements
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/entitlements.plist"
-        "$<TARGET_FILE:ElfOnMac-legacy>"
+        "$<TARGET_FILE:eom_legacy_cli>"
       VERBATIM)
   else()
     message(STATUS "ElfOnMac: legacy SDK linker option unavailable; runtime will fall back to rewrite")

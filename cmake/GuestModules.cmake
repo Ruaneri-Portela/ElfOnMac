@@ -53,7 +53,7 @@ set(EOM_GUEST_CFLAGS -target "${EOM_GUEST_TARGET}" -fPIC -ffreestanding -O2
     -I "${CMAKE_SOURCE_DIR}/include")
 set(EOM_GUEST_BIND "${EOM_MODULES_DIR}:/mnt/eom-modules")
 set(EOM_GUEST_LINK
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --bind "${EOM_GUEST_BIND}"
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --bind "${EOM_GUEST_BIND}"
     /usr/bin/ld.bfd -shared -z max-page-size=16384)
 
 # ---------------------------------------------------------------------------
@@ -105,7 +105,7 @@ add_custom_command(
   # shim's global GL/GLX state.
   COMMAND ${CMAKE_COMMAND} -E create_symlink libGL.so.1 "${GPU_DIR}/libGLX.so.0"
   COMMAND ${CMAKE_COMMAND} -E create_symlink libGL.so.1 "${GPU_DIR}/libOpenGL.so.0"
-  DEPENDS ${GPU_SOURCES} ElfOnMac
+  DEPENDS ${GPU_SOURCES} eom_cli
   COMMENT "Building guest GPU modules (modules/gpu)"
   VERBATIM)
 add_custom_target(modules-gpu DEPENDS ${GPU_OUTPUTS})
@@ -158,7 +158,7 @@ if(EXISTS "${EOM_GUEST_ROOT}/usr/lib/libva.so.2" AND
     COMMAND ${EOM_GUEST_LINK} -soname libva-wayland.so.2
             -o /mnt/eom-modules/va/libva-wayland.so.2
             /mnt/eom-modules/va/.obj/vaapi_wayland_shim.o /usr/lib/libva.so.2
-    DEPENDS ${VA_SOURCES} ElfOnMac
+    DEPENDS ${VA_SOURCES} eom_cli
     COMMENT "Building guest VA-API modules (modules/va)"
     VERBATIM)
   add_custom_target(modules-va DEPENDS
@@ -192,7 +192,7 @@ add_custom_command(
           -c "${LIBC_DIR}/libc_stub_exports.c" -o "${LIBC_DIR}/.obj/libc_stub_exports.o"
   COMMAND ${EOM_GUEST_LINK} -soname libc.so.6
           -o /mnt/eom-modules/libc/libc.so.6 /mnt/eom-modules/libc/.obj/libc_stub_exports.o
-  DEPENDS "${LIBC_DIR}/libc_stub_exports.c" "${LIBC_DEF}" ElfOnMac
+  DEPENDS "${LIBC_DIR}/libc_stub_exports.c" "${LIBC_DEF}" eom_cli
   COMMENT "Building guest libc module (modules/libc)"
   VERBATIM)
 add_custom_target(modules-libc DEPENDS "${LIBC_DIR}/libc.so.6")

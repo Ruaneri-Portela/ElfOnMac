@@ -63,5 +63,5 @@ ctest --test-dir build --output-on-failure
 python3 tests/bench.py
 zig cc -target aarch64-linux-musl -static -O1 -o /tmp/hvf_signal_guest \
     tests/hvf_signal_guest.c
-./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest
+./build/eom --backend hvf /tmp/hvf_signal_guest
 ```

@@ -5,7 +5,7 @@
  * Build/run:
  *   zig cc -target x86_64-linux-musl -static -fno-stack-protector \
  *       -o fs_forms_guest tests/fs_forms_guest.c
- *   ./build-x64/ElfOnMac ./fs_forms_guest      (Rosetta on Apple Silicon)
+ *   ./build-x64/eom ./fs_forms_guest      (Rosetta on Apple Silicon)
  */
 #define _GNU_SOURCE
 #include <asm/prctl.h>

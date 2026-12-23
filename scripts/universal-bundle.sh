@@ -37,11 +37,11 @@ for tool in cmake lipo otool install_name_tool codesign; do
   }
 done
 
-if [ ! -x "$ARM_BUILD/ElfOnMac" ]; then
+if [ ! -x "$ARM_BUILD/eom" ]; then
   echo "Missing arm64 launcher in $ARM_BUILD (run the arm64 build first)" >&2
   exit 1
 fi
-if [ ! -x "$X86_BUILD/ElfOnMac" ]; then
+if [ ! -x "$X86_BUILD/eom" ]; then
   echo "Missing x86_64 launcher in $X86_BUILD (run the x86_64 build first)" >&2
   exit 1
 fi
@@ -117,10 +117,10 @@ enqueue_deps() { # file arch
 }
 
 # Assemble the merged executable, keeping one thin copy per slice.
-EXE_ARM="$WORK/ElfOnMac.arm64"
-EXE_X86="$WORK/ElfOnMac.x86_64"
-extract_slice "$ARM_BUILD/ElfOnMac" arm64 "$EXE_ARM"
-extract_slice "$X86_BUILD/ElfOnMac" x86_64 "$EXE_X86"
+EXE_ARM="$WORK/eom.arm64"
+EXE_X86="$WORK/eom.x86_64"
+extract_slice "$ARM_BUILD/eom" arm64 "$EXE_ARM"
+extract_slice "$X86_BUILD/eom" x86_64 "$EXE_X86"
 enqueue_deps "$EXE_ARM" arm64
 enqueue_deps "$EXE_X86" x86_64
 
@@ -203,7 +203,7 @@ fix_exe_slice() { # thin file
 
 fix_exe_slice "$EXE_ARM"
 fix_exe_slice "$EXE_X86"
-lipo -create "$EXE_ARM" "$EXE_X86" -output "$MACOS/ElfOnMac"
+lipo -create "$EXE_ARM" "$EXE_X86" -output "$MACOS/eom"
 
 for lib in "$MACOS"/lib/*.dylib; do
   [ -e "$lib" ] && fix_names "$lib" 1
@@ -214,7 +214,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>ElfOnMac</string>
+  <key>CFBundleExecutable</key><string>eom</string>
   <key>CFBundleIdentifier</key><string>org.elfondarwin.runtime</string>
   <key>CFBundleName</key><string>ElfOnDarwin</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -234,10 +234,10 @@ for lib in "$OUT"/Contents/MacOS/lib/*.dylib; do
   [ -e "$lib" ] && codesign --force --sign "$IDENTITY" "$lib"
 done
 codesign --force --sign "$IDENTITY" --entitlements \
-  "$ROOT/cmake/entitlements.plist" "$OUT/Contents/MacOS/ElfOnMac"
+  "$ROOT/cmake/entitlements.plist" "$OUT/Contents/MacOS/eom"
 codesign --force --sign "$IDENTITY" "$OUT"
 
 echo "Universal app bundle: $OUT"
-file "$OUT/Contents/MacOS/ElfOnMac"
-lipo -archs "$OUT/Contents/MacOS/ElfOnMac"
-otool -L "$OUT/Contents/MacOS/ElfOnMac"
+file "$OUT/Contents/MacOS/eom"
+lipo -archs "$OUT/Contents/MacOS/eom"
+otool -L "$OUT/Contents/MacOS/eom"

@@ -55,9 +55,9 @@ can spin in the loader crash-recovery path.
 ### Basic smoke on Apple Silicon
 
 ```sh
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf echo OK
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf uname -a
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
+timeout -k 1 10 ./build/eom ./assets/busybox.elf echo OK
+timeout -k 1 10 ./build/eom ./assets/busybox.elf uname -a
+timeout -k 1 10 ./build/eom ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
 ```
 
 `tests/linux_arm64/hello.elf` is a known-broken fixture and must not be used as
@@ -67,10 +67,10 @@ rootfs setup.
 ### Loader and ABI regressions
 
 ```sh
-python3 tests/loader_regression.py build/ElfOnMac
-python3 tests/loader_regression.py build/ElfOnMac --busybox assets/busybox.elf
-python3 tests/libc_stub_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/aarch64
-python3 tests/event_wait_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/aarch64/event_wait.elf
+python3 tests/loader_regression.py build/eom
+python3 tests/loader_regression.py build/eom --busybox assets/busybox.elf
+python3 tests/libc_stub_regression.py build/eom /tmp/elfonmac-fixtures/aarch64
+python3 tests/event_wait_regression.py build/eom /tmp/elfonmac-fixtures/aarch64/event_wait.elf
 ```
 
 On an Intel host use `x86_64` fixture paths. `tests/build_libc_stub_guests.sh
@@ -80,22 +80,22 @@ guest architectures.
 ### Virtual filesystem, binds and BusyBox
 
 ```sh
-python3 tests/virtual_fs_guest_smoke.py build/ElfOnMac assets/busybox.elf
-python3 tests/bind_no_root_smoke.py build/ElfOnMac assets/busybox.elf
-python3 tests/no_root_identity_smoke.py build/ElfOnMac assets/busybox.elf
-python3 tests/lzo_guest_roundtrip.py build/ElfOnMac assets/busybox.elf
-python3 tests/ssl_client_loopback.py build/ElfOnMac assets/busybox.elf
+python3 tests/virtual_fs_guest_smoke.py build/eom assets/busybox.elf
+python3 tests/bind_no_root_smoke.py build/eom assets/busybox.elf
+python3 tests/no_root_identity_smoke.py build/eom assets/busybox.elf
+python3 tests/lzo_guest_roundtrip.py build/eom assets/busybox.elf
+python3 tests/ssl_client_loopback.py build/eom assets/busybox.elf
 python3 tests/bb_functional.py [APPLET...]
-python3 tests/bb_shell_chain.py build/ElfOnMac assets/eom-alpine
+python3 tests/bb_shell_chain.py build/eom assets/eom-alpine
 ```
 
 ### Process visibility, segmentation and policy
 
 ```sh
 python3 tests/root_process_visibility_integration.py \
-  --launcher ./build/ElfOnMac --guest ./assets/busybox.elf
+  --launcher ./build/eom --guest ./assets/busybox.elf
 python3 tests/process_segmentation_integration.py \
-  --launcher ./build/ElfOnMac --guest ./assets/busybox.elf
+  --launcher ./build/eom --guest ./assets/busybox.elf
 sh tests/network_policy_e2e.sh
 python3 tests/block_policy_e2e.py
 python3 tests/block_partition_policy_e2e.py
@@ -117,7 +117,7 @@ python3 tests/supervisor_test.py
 ```sh
 cmake -S . -B build-hvf -DEOM_ENABLE_HVF=ON
 cmake --build build-hvf
-python3 tests/hvf_smoke.py build-hvf/ElfOnMac build-hvf/fixtures/hvf_guest.elf
+python3 tests/hvf_smoke.py build-hvf/eom build-hvf/fixtures/hvf_guest.elf
 ```
 
 HVF also needs a signed binary with the hypervisor entitlement; see the
@@ -134,9 +134,9 @@ only as a startup check.
 
 ```sh
 cmake --build build --target modules
-python3 tests/alpine_gui_smoke.py build/ElfOnMac assets/eom-alpine \
+python3 tests/alpine_gui_smoke.py build/eom assets/eom-alpine \
   build/modules/gpu build/alpine-gui-results
-python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/va
+python3 tests/vaapi_roundtrip.py build/eom assets/eom-alpine build/modules/va
 ```
 
 Select desktop entries by repeating `--app ID`, or add `--pulseaudio` to
@@ -149,7 +149,7 @@ with software decoding.
 
 ```sh
 cd tests/linux_amd64 && sh build.sh && cd ../..
-timeout -k 1 10 ./build/ElfOnMac tests/linux_amd64/test_amd64.elf
+timeout -k 1 10 ./build/eom tests/linux_amd64/test_amd64.elf
 sh tests/linux_amd64/run_busybox.sh echo hello-from-busybox
 sh tests/linux_amd64/sweep.sh        # 401 applets with --help; expect OK=401 FAIL=0
 ```
@@ -184,7 +184,7 @@ The VideoToolbox bridge retains IOSurface-backed NV12 decoder frames and passes 
 Build the launcher and shim together, then run the strict native transcode regression on macOS:
 
 ```sh
-python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/va --codec h264 --native-transcode
+python3 tests/vaapi_roundtrip.py build/eom assets/eom-alpine build/modules/va --codec h264 --native-transcode
 ```
 
 The test checks native decode/encode log counts, no guest download during transcode, and the decoded output frame count. `EOM_VAAPI_DEBUG=1` enables bridge diagnostics. Set `EOM_VAAPI_DISABLE_ZERO_COPY=1` in the guest environment to exercise the legacy packed path. Run the existing roundtrip suite on both ARM64 and x86-64 (Rosetta) before merging.
@@ -200,7 +200,7 @@ cmake -S . -B build-x64 -DCMAKE_OSX_ARCHITECTURES=x86_64 \
   -DEOM_TEST_BUSYBOX="$PWD/tests/linux_amd64/busybox-linux-x64"
 cmake --build build-x64 --parallel 4
 ctest --test-dir build-x64 --output-on-failure
-python3 tests/chroot_nested_smoke.py --launcher build-x64/ElfOnMac \
+python3 tests/chroot_nested_smoke.py --launcher build-x64/eom \
   --guest tests/linux_amd64/busybox-linux-x64 --machine 62
 ```
 

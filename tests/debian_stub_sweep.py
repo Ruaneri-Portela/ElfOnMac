@@ -3,7 +3,7 @@
 import argparse, os, re, signal, subprocess, sys, time
 
 ROOTFS = "assets/eom-rootfs"
-LOADER = "./build/ElfOnMac"
+LOADER = "./build/eom"
 SKIP = {
     "init", "telinit", "shutdown", "reboot", "halt", "poweroff", "kexec",
     "pivot_root", "chroot", "mount", "umount", "swapon", "swapoff", "fsck",

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build the eom runtime bundle: the ElfOnMac launcher (as `eom`), the shared
-# X server (eomxserver), the guest graphics modules and the host MoltenVK /
+# Build the eom runtime bundle with its shared X server (eomxserver), guest
+# graphics modules and the host MoltenVK /
 # guest Mesa staging trees.
 #
 # Usage: sh scripts/eom-bundle.sh [OUT.app]
@@ -12,51 +12,84 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/dist/eom.app}
-CONTENTS="$OUT/Contents"
-MACOS="$CONTENTS/MacOS"
-LIBDIR="$MACOS/lib"
-FRAMEWORKS="$CONTENTS/Frameworks"
-RESOURCES="$CONTENTS/Resources"
 BUILD="$ROOT/build"
 ROOTFS="$ROOT/assets/eom-alpine"
 XSERVER=${EOM_XSERVER:-$ROOT/tools/macxserver-eom/MacXServer/.build/release/eomxserver}
 
-[ -x "$BUILD/ElfOnMac" ] || { echo "missing $BUILD/ElfOnMac (build first)" >&2; exit 1; }
+case "$OUT" in
+  *.app) ;;
+  *) echo "output must be an .app bundle path: $OUT" >&2; exit 2 ;;
+esac
+
+[ -x "$BUILD/eom" ] || { echo "missing $BUILD/eom (build first)" >&2; exit 1; }
 [ -x "$XSERVER" ] || { echo "missing eomxserver at $XSERVER (run tools/macxserver-eom/build.sh)" >&2; exit 1; }
+
+cmake --build "$BUILD" --target modules
 
 case $(uname -m) in
   arm64) ISA=aarch64 ;;
   *)     ISA=x86_64 ;;
 esac
+
+OUT_PARENT=$(dirname "$OUT")
+mkdir -p "$OUT_PARENT"
+OUT_PARENT=$(CDPATH= cd -- "$OUT_PARENT" && pwd -P)
+OUT_NAME=$(basename "$OUT")
+case "$OUT_NAME" in
+  ""|.|..) echo "invalid bundle output path: $OUT" >&2; exit 2 ;;
+esac
+OUT="$OUT_PARENT/$OUT_NAME"
+if [ "$OUT" = / ] || [ "$OUT" = "$ROOT" ] ||
+   { [ -n "${HOME:-}" ] && [ "$OUT" = "$HOME" ]; }; then
+  echo "refusing to replace unsafe output path: $OUT" >&2
+  exit 2
+fi
+
+[ -d "$BUILD/modules/gpu" ] || {
+  echo "missing guest modules at $BUILD/modules/gpu" >&2
+  exit 1
+}
+
+CONTENTS="$OUT/Contents"
+MACOS="$CONTENTS/MacOS"
+LIBDIR="$MACOS/lib"
+FRAMEWORKS="$CONTENTS/Frameworks"
+RESOURCES="$CONTENTS/Resources"
 MODULES="$RESOURCES/modules/$ISA"
 
 rm -rf "$OUT"
 mkdir -p "$MACOS" "$LIBDIR" "$FRAMEWORKS" "$MODULES/gpu" "$MODULES/va"
 
 # --- launcher + X server -----------------------------------------------------
-# The bundle's executable is `eom`; the source target keeps its ElfOnMac name.
-cp -f "$BUILD/ElfOnMac" "$MACOS/eom"
+# The bundle's executable is `eom`.
+cp -f "$BUILD/eom" "$MACOS/eom"
 chmod u+w "$MACOS/eom"
 cp -f "$XSERVER" "$MACOS/eomxserver"
 chmod u+w "$MACOS/eomxserver"
 
 # --- guest graphics modules -------------------------------------------------
 cp -Rf "$BUILD/modules/gpu/." "$MODULES/gpu/"
-cp -Rf "$BUILD/modules/va/." "$MODULES/va/"
+if [ -d "$BUILD/modules/va" ]; then
+  cp -Rf "$BUILD/modules/va/." "$MODULES/va/"
+fi
 
 # --- host dylibs (X11, capstone, ...) ---------------------------------------
 # Recursively copy non-system dependencies into Contents/MacOS/lib, then
 # rewrite every install name to @loader_path so the bundle is relocatable.
 copy_dylib() {
   src=$1
-  [ -e "$src" ] || return 0
+  [ -e "$src" ] || { echo "missing dependency: $src" >&2; return 1; }
   dst="$LIBDIR/$(basename "$src")"
   [ -e "$dst" ] && return 0
-  cp -f "$src" "$dst" || return 0
+  cp -f "$src" "$dst"
   chmod u+w "$dst"
   for dep in $(otool -L "$dst" 2>/dev/null | awk 'NR > 1 { print $1 }'); do
     case $dep in
       /opt/*|/usr/local/*) copy_dylib "$dep" ;;
+      @rpath/*|@loader_path/lib/*)
+        base=${dep##*/}
+        copy_dylib "$BUILD/lib/$base"
+        ;;
     esac
   done
 }
@@ -64,20 +97,20 @@ copy_dylib() {
 for dep in $(otool -L "$MACOS/eom" | awk 'NR > 1 { print $1 }'); do
   case $dep in
     /opt/*|/usr/local/*) copy_dylib "$dep" ;;
-    @loader_path/lib/*)
-      base=${dep#@loader_path/lib/}
-      [ -e "$BUILD/lib/$base" ] && cp -f "$BUILD/lib/$base" "$LIBDIR/$base"
+    @rpath/*|@loader_path/lib/*)
+      base=${dep##*/}
+      copy_dylib "$BUILD/lib/$base"
       ;;
   esac
 done
 
 for dylib in "$LIBDIR"/*.dylib; do
   [ -e "$dylib" ] || continue
-  install_name_tool -id "@loader_path/$(basename "$dylib")" "$dylib" 2>/dev/null || true
+  install_name_tool -id "@loader_path/$(basename "$dylib")" "$dylib"
   for dep in $(otool -L "$dylib" 2>/dev/null | awk 'NR > 1 { print $1 }'); do
     case $dep in
       /opt/*|/usr/local/*)
-        install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$dylib" 2>/dev/null || true
+        install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$dylib"
         ;;
     esac
   done
@@ -86,7 +119,7 @@ done
 for dep in $(otool -L "$MACOS/eom" | awk 'NR > 1 { print $1 }'); do
   case $dep in
     /opt/*|/usr/local/*)
-      install_name_tool -change "$dep" "@loader_path/lib/$(basename "$dep")" "$MACOS/eom" 2>/dev/null || true
+      install_name_tool -change "$dep" "@loader_path/lib/$(basename "$dep")" "$MACOS/eom"
       ;;
   esac
 done
@@ -190,15 +223,15 @@ PLIST
 # real identity afterwards (which invalidates nothing else in the layout).
 # Keep the launcher's entitlements (HVF / JIT); eomxserver needs none.
 codesign --force --sign - --entitlements "$ROOT/cmake/entitlements.plist" \
-  "$MACOS/eom" >/dev/null 2>&1 || true
-codesign --force --sign - "$MACOS/eomxserver" >/dev/null 2>&1 || true
+  "$MACOS/eom"
+codesign --force --sign - "$MACOS/eomxserver"
 for dylib in "$LIBDIR"/*.dylib "$FRAMEWORKS"/*.dylib; do
   [ -e "$dylib" ] || continue
-  codesign --force --sign - "$dylib" >/dev/null 2>&1 || true
+  codesign --force --sign - "$dylib"
 done
 # Bundle signature carries the launcher entitlements: signing the bundle
 # without them would overwrite the executable's HVF/x18 entitlements.
 codesign --force --sign - --entitlements "$ROOT/cmake/entitlements.plist" \
-  "$OUT" >/dev/null 2>&1 || true
+  "$OUT"
 
 echo "bundle: $OUT"

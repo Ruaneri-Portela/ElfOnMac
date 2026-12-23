@@ -13,7 +13,7 @@ if [ ! -x "$bundle/shared/bin/prismlauncher" ]; then
   exit 2
 fi
 
-exec timeout -k 2 3600 ./build/ElfOnMac --root "$root" --net all --x11 \
+exec timeout -k 2 3600 ./build/eom --root "$root" --net all --x11 \
   --bind "$PWD/$bundle:/opt/prism" \
   --bind "$PWD/$bundle/shared/lib/ld-linux-aarch64.so.1:/lib/ld-linux-aarch64.so.1" \
   /bin/sh -c '

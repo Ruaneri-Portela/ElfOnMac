@@ -5,7 +5,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 GUEST_ROOT=${1:-"$ROOT/assets/eom-alpine"}
 OUT=${2:-"$ROOT/build/mesa-x18"}
-BIN=${ELFONMAC_BIN:-"$ROOT/build/ElfOnMac"}
+BIN=${ELFONMAC_BIN:-"$ROOT/build/eom"}
 
 if [ ! -f "$GUEST_ROOT/usr/include/dlfcn.h" ] || [ ! -x "$GUEST_ROOT/usr/bin/ld.bfd" ]; then
   echo "Install musl-dev and binutils in the Alpine ARM64 rootfs first." >&2

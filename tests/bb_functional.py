@@ -17,7 +17,7 @@ from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SB = os.environ.get('EOM_BB_SB', '/tmp/eom_bb_sb')
-LOADER = ROOT + '/build/ElfOnMac'
+LOADER = ROOT + '/build/eom'
 ELF = ROOT + '/assets/busybox.elf'
 ROOTS = {
     'alpine': (ROOT + '/assets/eom-alpine', '/bin/busybox'),

@@ -17,7 +17,7 @@ que o checkout realmente faz agora.
 | Servidor X | XQuartz 2.9.0_beta1, X.Org 26.0.99, instalação oficial em `/opt/X11` |
 | Vulkan | vulkan-loader 1.4.363 (Homebrew); MoltenVK 1.4.2 (API 1.2.357 no dispositivo) e KosmicKrisp do SDK da LunarG (API 1.4.370 no dispositivo) |
 | Rootfs convidado | `assets/eom-alpine` (AArch64 musl), glxgears/glxinfo do Mesa demos |
-| Binário de teste | `build/ElfOnMac`, Release |
+| Binário de teste | `build/eom`, Release |
 
 A instalação do XQuartz nunca foi modificada. O ElfOnMac carrega apenas
 bibliotecas cliente (`libGL.1.dylib`, `libX11.6.dylib`).
@@ -574,7 +574,7 @@ Apple GL.
 Verificado com mpv v0.42.0 (não o modo `vaapi-copy` existente):
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11 --gpu --vaapi \
+./build/eom --root assets/eom-alpine --x11 --gpu --vaapi \
   --bind /tmp/eomvid:/mnt/vid /usr/bin/mpv --no-audio --hwdec=vaapi \
   --vaapi-device=/dev/dri/renderD128 --vo=gpu --gpu-api=opengl \
   --gpu-context=x11egl --script=/mnt/vid/shot.lua --length=2 /mnt/vid/test.mp4
@@ -856,7 +856,7 @@ Tentativas com consumidores reais:
 mpv 0.42.0 / libplacebo 7.387, saída Vulkan `x11vk` dentro do ElfOnMac:
 
 ```sh
-timeout -k 1 30 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu --vaapi \
+timeout -k 1 30 ./build/eom --root assets/eom-alpine --x11 --gpu --vaapi \
   /usr/bin/mpv --no-audio --hwdec=vaapi --vaapi-device=/dev/dri/renderD128 \
   --vo=gpu --gpu-api=vulkan --gpu-context=x11vk --length=1 /tmp/eom-test.mp4
 ```
@@ -873,7 +873,7 @@ qualquer import DRM PRIME:
 HWContext Vulkan do FFmpeg 9.1 no mesmo convidado:
 
 ```sh
-timeout -k 1 90 ./build/ElfOnMac --root assets/eom-alpine --gpu --vaapi \
+timeout -k 1 90 ./build/eom --root assets/eom-alpine --gpu --vaapi \
   --bind /tmp/eomvid:/mnt/vid /usr/bin/ffmpeg -init_hw_device vulkan=vk \
   -init_hw_device vaapi=va:/dev/dri/renderD128 -hwaccel vaapi \
   -hwaccel_output_format vaapi -i /mnt/vid/test.mp4 \
@@ -889,7 +889,7 @@ FFmpeg não é um consumidor utilizável aqui independentemente da ponte.
 
 ### 8.8 Cobertura das APIs do convidado e auditoria do roadmap X11
 
-Todas as execuções abaixo usam `timeout -k 1 N ./build/ElfOnMac --root
+Todas as execuções abaixo usam `timeout -k 1 N ./build/eom --root
 assets/eom-alpine ...` no host da seção 1, com os shims gerados por
 `modules-gpu`/`modules-va`.
 

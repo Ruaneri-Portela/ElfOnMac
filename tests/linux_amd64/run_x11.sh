@@ -24,4 +24,4 @@ trap cleanup EXIT INT TERM
 SRV=$!
 sleep 2
 
-"$ROOT/build/ElfOnMac" "$APP"
+"$ROOT/build/eom" "$APP"

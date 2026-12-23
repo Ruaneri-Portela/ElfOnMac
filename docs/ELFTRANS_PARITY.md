@@ -28,7 +28,7 @@ cmake --build build -j8                 # arm64 launcher: OK
 ctest --test-dir build                  # 77 tests: 76 passed, 1 skipped, 0 failed
 cmake --build build-x64 -j8             # full x64 tree: FAILS linking
                                        #   tests/gpu_vulkan_interop_test (pre-existing WIP)
-cmake --build build-x64 -j8 --target ElfOnMac   # x64 launcher: OK
+cmake --build build-x64 -j8 --target eom_cli    # x64 launcher: OK
 ```
 
 ## Status matrix
@@ -541,10 +541,10 @@ Evidence (2026-12-21):
 $ ctest --test-dir build -R abstract_unix --output-on-failure
 abstract_unix_regression  Passed
 
-$ ./build/ElfOnMac --root assets/eom-alpine --bind <scratch>:/mnt /mnt/abs
+$ ./build/eom --root assets/eom-alpine --bind <scratch>:/mnt /mnt/abs
 PASS: 0 failure(s)            # ARM64
 
-$ arch -x86_64 ./build-x64/ElfOnMac --root assets/eom-alpine-x64 --bind <scratch>:/mnt /mnt/abs
+$ arch -x86_64 ./build-x64/eom --root assets/eom-alpine-x64 --bind <scratch>:/mnt /mnt/abs
 PASS: 0 failure(s)            # x86-64 under Rosetta
 
 $ python3 tests/guest_fixture.py --fixture tests/procfs_guest.c
@@ -985,13 +985,13 @@ real-time signals through a runtime-owned queue (see the HVF entry above).
 Evidence:
 
 ```
-$ ./build/ElfOnMac --backend hvf ./assets/busybox.elf sh -c \
+$ ./build/eom --backend hvf ./assets/busybox.elf sh -c \
     'trap "echo RT40" 40; kill -40 $$; echo after'
 RT40
 after
 $ zig cc -target aarch64-linux-musl -static -O1 -o /tmp/hvf_signal_guest \
     tests/hvf_signal_guest.c
-$ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest
+$ ./build/eom --backend hvf /tmp/hvf_signal_guest
 PASS: 0 failure(s)
 ```
 
@@ -1007,15 +1007,15 @@ HVF limits resolved on this host:
   lock (`futex_clear_and_wake`). Verified:
 
   ```
-  $ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest
+  $ ./build/eom --backend hvf /tmp/hvf_signal_guest
   PASS: 0 failure(s)
-  $ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest restart
+  $ ./build/eom --backend hvf /tmp/hvf_signal_guest restart
   PASS: 0 failure(s)
-  $ ./build/ElfOnMac --backend hvf /tmp/hvf_signal_guest eintr    # 3/3
+  $ ./build/eom --backend hvf /tmp/hvf_signal_guest eintr    # 3/3
   PASS: 0 failure(s)
-  $ ./build/ElfOnMac --backend hvf /tmp/seq      # three create/join pairs
+  $ ./build/eom --backend hvf /tmp/seq      # three create/join pairs
   seq ok
-  $ ./build/ElfOnMac --backend hvf /tmp/fk       # fork + wait
+  $ ./build/eom --backend hvf /tmp/fk       # fork + wait
   child
   parent
   ```

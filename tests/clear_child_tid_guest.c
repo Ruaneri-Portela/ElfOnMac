@@ -7,7 +7,7 @@
  * Build/run (AArch64 Linux guest):
  *   zig cc -target aarch64-linux-musl -static -o clear_child_tid_guest \
  *       tests/clear_child_tid_guest.c
- *   ./build/ElfOnMac ./clear_child_tid_guest
+ *   ./build/eom ./clear_child_tid_guest
  */
 #define _GNU_SOURCE
 #include <pthread.h>

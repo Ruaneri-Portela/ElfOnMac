@@ -392,10 +392,10 @@ if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
 endif()
 
 find_program(EOM_PYTHON3 python3)
-if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3 AND EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
+if(APPLE AND TARGET eom_cli AND EOM_PYTHON3 AND EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
   add_test(NAME amd64_direct_syscall_regression
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/loader_regression.py"
-      $<TARGET_FILE:ElfOnMac> --direct-syscall)
+      $<TARGET_FILE:eom_cli> --direct-syscall)
   set_tests_properties(amd64_direct_syscall_regression PROPERTIES TIMEOUT 60)
 endif()
 if(EOM_PYTHON3)
@@ -510,24 +510,24 @@ endif()
 if(EXISTS "${CMAKE_BINARY_DIR}/modules/va/elfonmac_drv_video.so" AND
    EXISTS "${EOM_GUEST_ROOT}/usr/bin/python3")
   add_test(NAME va_prime_export_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --vaapi
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --vaapi
     --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/va_prime_export_guest.py)
   set_tests_properties(va_prime_export_regression PROPERTIES TIMEOUT 60)
   add_test(NAME va_buffer_handle_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --vaapi
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --vaapi
     --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/va_buffer_handle_guest.py)
   set_tests_properties(va_buffer_handle_regression PROPERTIES TIMEOUT 60)
   add_test(NAME va_surface_formats_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --vaapi
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --vaapi
     --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/va_surface_formats_guest.py)
   set_tests_properties(va_surface_formats_regression PROPERTIES TIMEOUT 60)
   # Legacy vaPutSurface presentation into a real X11 window, verified with
   # XGetImage (exits 77 without a display).
   add_test(NAME va_put_surface_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}"
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --vaapi --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/va_put_surface_guest.py)
   set_tests_properties(va_put_surface_regression PROPERTIES
@@ -539,7 +539,7 @@ if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
    EXISTS "${CMAKE_BINARY_DIR}/modules/va/elfonmac_drv_video.so" AND
    EXISTS "${EOM_GUEST_ROOT}/usr/bin/python3")
   add_test(NAME egl_dmabuf_import_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}"
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --gpu --vaapi --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/egl_dmabuf_import_guest.py)
   set_tests_properties(egl_dmabuf_import_regression PROPERTIES
@@ -551,7 +551,7 @@ endif()
 if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
    EXISTS "${EOM_GUEST_ROOT}/usr/bin/python3")
   add_test(NAME egl_pbuffer_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}"
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/egl_pbuffer_guest.py)
   set_tests_properties(egl_pbuffer_regression PROPERTIES
@@ -559,7 +559,7 @@ if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
   # NPOT advertisement + GL_UNPACK_ROW_LENGTH forwarding, checked at pixel
   # level for RGBA (subpictures) and GL_RED (video planes).
   add_test(NAME gl_rowlen_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}"
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/gl_rowlen_guest.py)
   set_tests_properties(gl_rowlen_regression PROPERTIES
@@ -568,13 +568,13 @@ if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
   # opt-in native GLX backend: surface geometry after resize, swap interval
   # acceptance, EGL_SWAP_BEHAVIOR/EGL_BUFFER_AGE, context sharing.
   add_test(NAME egl_window_semantics_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}"
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py)
   set_tests_properties(egl_window_semantics_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77)
   add_test(NAME egl_glx_semantics_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}"
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
     /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py)
   set_tests_properties(egl_glx_semantics_regression PROPERTIES
@@ -621,7 +621,7 @@ if(APPLE AND EOM_ZIG AND EOM_FFMPEG_ABI_OK AND EOM_GUEST_TARGET AND EOM_GUEST_RO
   set_tests_properties(vulkan_prime_guest_build PROPERTIES
     FIXTURES_SETUP vulkan_prime_guest TIMEOUT 300)
   add_test(NAME vulkan_prime_guest_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu --vaapi
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --gpu --vaapi
     --bind "${CMAKE_CURRENT_SOURCE_DIR}:/mnt/eom-tests"
     --bind "${CMAKE_CURRENT_BINARY_DIR}:/mnt/eom-bin"
     /mnt/eom-bin/vulkan_prime_guest.elf /mnt/eom-tests/media/h264_64x64.h264)
@@ -647,7 +647,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
   set_tests_properties(cancel_guest_build PROPERTIES
     FIXTURES_SETUP cancel_guest TIMEOUT 300)
   add_test(NAME cancel_guest_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> "${EOM_CANCEL_GUEST}")
+    $<TARGET_FILE:eom_cli> "${EOM_CANCEL_GUEST}")
   set_tests_properties(cancel_guest_regression PROPERTIES
     FIXTURES_REQUIRED cancel_guest TIMEOUT 90)
 
@@ -674,7 +674,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
       FIXTURES_SETUP futex_guests TIMEOUT 300)
     foreach(g ${EOM_FUTEX_GUESTS})
       add_test(NAME ${g}_regression COMMAND
-        $<TARGET_FILE:ElfOnMac> "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
+        $<TARGET_FILE:eom_cli> "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
       set_tests_properties(${g}_regression PROPERTIES
         FIXTURES_REQUIRED futex_guests TIMEOUT 90)
     endforeach()
@@ -708,7 +708,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
       FIXTURES_SETUP signal_guests TIMEOUT 300)
     foreach(g ${EOM_SIGNAL_GUESTS})
       add_test(NAME ${g}_regression COMMAND
-        $<TARGET_FILE:ElfOnMac> "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
+        $<TARGET_FILE:eom_cli> "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
       set_tests_properties(${g}_regression PROPERTIES
         FIXTURES_REQUIRED signal_guests TIMEOUT 90)
     endforeach()
@@ -731,7 +731,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
   set_tests_properties(chroot_nested_cwd_build PROPERTIES
     FIXTURES_SETUP chroot_nested_cwd TIMEOUT 300)
   add_test(NAME chroot_nested_cwd_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> "${EOM_NESTED_CWD_GUEST}")
+    $<TARGET_FILE:eom_cli> "${EOM_NESTED_CWD_GUEST}")
   set_tests_properties(chroot_nested_cwd_regression PROPERTIES
     FIXTURES_REQUIRED chroot_nested_cwd TIMEOUT 60)
 endif()
@@ -739,10 +739,10 @@ endif()
 # VLC 3.0 shutdown: after EOF the player must exit on its own. The decoder
 # parks with a pending cancellation, so the cancel signal must interrupt its
 # futex wait (docs/GPU_INTEROP.md 8.12). Skips (77) without the rootfs.
-if(APPLE AND TARGET ElfOnMac AND EOM_GUEST_ROOT)
+if(APPLE AND TARGET eom_cli AND EOM_GUEST_ROOT)
   add_test(NAME vlc_shutdown_regression COMMAND
     /usr/bin/python3 "${CMAKE_CURRENT_SOURCE_DIR}/vlc_shutdown_guest.py"
-    $<TARGET_FILE:ElfOnMac> "${EOM_GUEST_ROOT}")
+    $<TARGET_FILE:eom_cli> "${EOM_GUEST_ROOT}")
   set_tests_properties(vlc_shutdown_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77)
 endif()
@@ -750,10 +750,10 @@ endif()
 # Static TLS after the first thread creation through the libc stub: the
 # frozen layout must reject a new TLS module instead of exposing stale TLS.
 # Skips (77) when ld.lld is unavailable.
-if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3)
+if(APPLE AND TARGET eom_cli AND EOM_PYTHON3)
   add_test(NAME libc_stub_tls_regression COMMAND
     "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/libc_stub_tls_regression.py"
-    $<TARGET_FILE:ElfOnMac>)
+    $<TARGET_FILE:eom_cli>)
   set_tests_properties(libc_stub_tls_regression PROPERTIES
     TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
@@ -761,7 +761,7 @@ endif()
 # Chroot aninhado no backend nativo: chroot(2) dentro do chroot emulado,
 # inclusive para dentro de bind mounts (binds abaixo da nova raiz sao
 # rebaseados e o que fica fora deixa de resolver).
-if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3)
+if(APPLE AND TARGET eom_cli AND EOM_PYTHON3)
   if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
     set(_eom_busybox_default "${PROJECT_SOURCE_DIR}/tests/linux_amd64/busybox-linux-x64")
     set(_eom_busybox_machine 62)
@@ -776,7 +776,7 @@ if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3)
   endif()
   add_test(NAME chroot_nested_smoke COMMAND
     "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/chroot_nested_smoke.py"
-    --launcher $<TARGET_FILE:ElfOnMac>
+    --launcher $<TARGET_FILE:eom_cli>
     --guest "${_eom_busybox}" --machine "${_eom_busybox_machine}")
   set_tests_properties(chroot_nested_smoke PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
@@ -810,14 +810,14 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
   set_tests_properties(opencl_vector_add_build PROPERTIES
     FIXTURES_SETUP opencl_guest TIMEOUT 300)
   add_test(NAME opencl_vector_add_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --gpu
     --bind "${EOM_OPENCL_GUEST_DIR}:/mnt/eom-oc"
     /mnt/eom-oc/opencl-vector-add.elf)
   set_tests_properties(opencl_vector_add_regression PROPERTIES
     FIXTURES_REQUIRED opencl_guest TIMEOUT 60)
   if(EXISTS "${EOM_GUEST_ROOT}/usr/bin/clinfo")
     add_test(NAME opencl_clinfo_regression COMMAND
-      $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu /usr/bin/clinfo)
+      $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --gpu /usr/bin/clinfo)
     set_tests_properties(opencl_clinfo_regression PROPERTIES
       FIXTURES_REQUIRED opencl_guest TIMEOUT 60
       PASS_REGULAR_EXPRESSION "OpenCL 1\\.2"
@@ -854,7 +854,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
   set_tests_properties(gles_depth_build PROPERTIES
     FIXTURES_SETUP gles_depth TIMEOUT 300)
   add_test(NAME gles_depth_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --gpu
     --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles_depth_probe.elf)
   set_tests_properties(gles_depth_regression PROPERTIES
     FIXTURES_REQUIRED gles_depth TIMEOUT 60)
@@ -876,7 +876,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
     set_tests_properties(gles_resize_build PROPERTIES
       FIXTURES_SETUP gles_resize TIMEOUT 300)
     add_test(NAME gles_resize_regression COMMAND
-      $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --x11 --gpu
+      $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --x11 --gpu
       --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles_resize_probe.elf)
     set_tests_properties(gles_resize_regression PROPERTIES
       FIXTURES_REQUIRED gles_resize TIMEOUT 60 SKIP_RETURN_CODE 77)
@@ -900,7 +900,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
     set_tests_properties(gles_msaa_present_build PROPERTIES
       FIXTURES_SETUP gles_msaa_present TIMEOUT 300)
     add_test(NAME gles_msaa_present_regression COMMAND
-      $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --x11 --gpu
+      $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --x11 --gpu
       --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles_msaa_present_probe.elf)
     set_tests_properties(gles_msaa_present_regression PROPERTIES
       FIXTURES_REQUIRED gles_msaa_present TIMEOUT 60 SKIP_RETURN_CODE 77)
@@ -925,7 +925,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
   set_tests_properties(gles3_build PROPERTIES
     FIXTURES_SETUP gles3 TIMEOUT 300)
   add_test(NAME gles3_regression COMMAND
-    $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --gpu
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}" --gpu
     --bind "${EOM_GLES_GUEST_DIR}:/mnt/eom-bin" /mnt/eom-bin/gles3_probe.elf)
   set_tests_properties(gles3_regression PROPERTIES
     FIXTURES_REQUIRED gles3 TIMEOUT 60)
@@ -942,7 +942,7 @@ if(EOM_GUEST_ROOT AND EXISTS "${EOM_GUEST_ROOT}/usr/include/dlfcn.h" AND
     set_tests_properties(gpu_modules_build PROPERTIES
       FIXTURES_SETUP gpu_modules TIMEOUT 300)
     add_test(NAME openal_smoke_regression COMMAND
-      ${CMAKE_COMMAND} -E env "ELFONMAC_BIN=$<TARGET_FILE:ElfOnMac>"
+      ${CMAKE_COMMAND} -E env "ELFONMAC_BIN=$<TARGET_FILE:eom_cli>"
       "ELFONMAC_LIB_PATH=${CMAKE_BINARY_DIR}/modules/gpu" "EOM_GUEST_TARGET=${EOM_GUEST_TARGET}"
       sh "${CMAKE_CURRENT_SOURCE_DIR}/run_openal_smoke.sh" "${EOM_GUEST_ROOT}"
       "${CMAKE_CURRENT_BINARY_DIR}/openal-smoke")

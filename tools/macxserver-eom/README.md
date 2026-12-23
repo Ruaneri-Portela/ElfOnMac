@@ -97,14 +97,14 @@ checkout location with `MACXSERVER_SRC` and the toolchain with
   --display 9 --idle-exit 20 --accessory
 
 # terminal 2 (XQuartz not involved)
-DISPLAY=:9 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
+DISPLAY=:9 ./build/eom --root assets/eom-alpine --x11 --gpu \
   /usr/bin/glxgears
 ```
 
 With `--x11=embedded`, ElfOnMac starts/reuses the server itself:
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11=embedded --gpu /usr/bin/glxgears
+./build/eom --root assets/eom-alpine --x11=embedded --gpu /usr/bin/glxgears
 ```
 
 Verified against this build: `glxgears`, `es2gears_x11` (OpenGL ES),

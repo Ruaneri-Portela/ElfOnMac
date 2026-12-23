@@ -8,7 +8,7 @@
  * Build/run (AArch64 Linux guest):
  *   zig cc -target aarch64-linux-musl -static -o wait_bitset_guest \
  *       tests/futex_wait_bitset_guest.c
- *   ./build/ElfOnMac ./wait_bitset_guest
+ *   ./build/eom ./wait_bitset_guest
  */
 #define _GNU_SOURCE
 #include <errno.h>

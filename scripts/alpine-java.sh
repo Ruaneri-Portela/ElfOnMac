@@ -12,7 +12,7 @@ if [ ! -x "$bundle/java-openj9/bin/java" ]; then
   exit 2
 fi
 
-exec timeout -k 2 3600 ./build/ElfOnMac --root "$root" \
+exec timeout -k 2 3600 ./build/eom --root "$root" \
   --bind "$PWD/$bundle:/opt/prism" \
   /bin/sh -c '
     L=/opt/prism/shared/lib

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guest-side VA-API buffer-handle probe (runs *inside* ElfOnMac).
 
-    ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+    ./build/eom --root assets/eom-alpine --vaapi \
         --bind tests:/mnt/eom-tests /usr/bin/python3 /mnt/eom-tests/va_buffer_handle_guest.py
 
 It derives a VAImage from a surface (the path VLC's GL converter uses before

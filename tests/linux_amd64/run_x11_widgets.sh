@@ -22,4 +22,4 @@ if [ ! -S /tmp/.X11-unix/X0 ]; then
   done
 fi
 
-"$ROOT/build/ElfOnMac" "$APP"
+"$ROOT/build/eom" "$APP"

@@ -61,7 +61,7 @@ unmodified through the public Xlib/XCB/MIT-SHM APIs.
 open -a XQuartz
 export DISPLAY=:0          # or copy the value XQuartz publishes
 xdpyinfo | head -5         # the display must answer on the host
-./build/ElfOnMac --root assets/eom-alpine --x11=xquartz /usr/bin/xdpyinfo
+./build/eom --root assets/eom-alpine --x11=xquartz /usr/bin/xdpyinfo
 ```
 
 Use it when you already have an XQuartz session, when you want its window
@@ -89,7 +89,7 @@ Start it (default display `:1`) and run a guest against it:
 
 ```sh
 sh ~/Codes/xquartz-work/bin/eom-xquartz        # or: eom-xquartz 2
-DISPLAY=:1 ./build/ElfOnMac --root assets/eom-alpine --x11=xquartz \
+DISPLAY=:1 ./build/eom --root assets/eom-alpine --x11=xquartz \
   /usr/bin/glxgears
 ```
 
@@ -116,7 +116,7 @@ connects to. Source, patch and build instructions live in
 
 ```sh
 sh tools/macxserver-eom/build.sh        # clones/patches MacXServer, builds release
-./build/ElfOnMac --root assets/eom-alpine --x11=embedded --gpu /usr/bin/glxgears
+./build/eom --root assets/eom-alpine --x11=embedded --gpu /usr/bin/glxgears
 ```
 
 - One instance serves every ElfOnMac run on the machine. The first binds the
@@ -150,7 +150,7 @@ compositor with a Metal renderer:
 
 ```sh
 # Start Cocoa-Way first; it publishes $TMPDIR/cocoa-way/wayland-N.
-./build/ElfOnMac --root assets/eom-alpine --wayland \
+./build/eom --root assets/eom-alpine --wayland \
   /usr/bin/your-wayland-app
 ```
 
@@ -191,7 +191,7 @@ pgrep -alf 'X11.bin|XQuartz|eomxserver|quartz-wm|cocoa-way'
   ```
 
 - Logs: `$TMPDIR/eomxserver.log`, `/tmp/eom_xquartz_<N>.log`, `/tmp/eom_order.log`.
-- `./build/ElfOnMac --kill` ends every process of the current `--root`
+- `./build/eom --kill` ends every process of the current `--root`
   session (all sessions of the user without `--root`).
 - Do not remove `/tmp/.X11-unix/X0` while XQuartz is using it.
 - Regenerable junk (build trees, `dist/`, `.DS_Store`, `__pycache__`) is

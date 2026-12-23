@@ -9,7 +9,7 @@ The tree is split into three libraries and two launchers:
 | `lib/mrc/` | MacRuntimeCore: shared platform, diagnostics, guest address space, engine and personality ABIs (shared library `libmrc.dylib`) |
 | `lib/eom/` | ElfOnMac Linux personality (shared library `libeom.dylib`) |
 | `lib/mom/` | MachOnMac Darwin personality (shared library `libmom.dylib`) |
-| `bin/eom/main.c` | ElfOnMac launcher (`ElfOnMac`) |
+| `bin/eom/main.c` | ElfOnMac launcher (`eom`) |
 | `bin/mom/main.c` | MachOnMac launcher (`mom`) |
 | `../include/mrc/`, `../include/eom/`, `../include/mom/` | Public headers for the three libraries |
 

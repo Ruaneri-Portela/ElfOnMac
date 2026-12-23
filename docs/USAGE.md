@@ -21,14 +21,14 @@ scripts/universal-bundle.sh
 
 The script reads `build/` (arm64) and `build-x64/` (x86_64) by default - override with `EOM_ARM64_BUILD_DIR`/`EOM_X86_64_BUILD_DIR` - builds the guest modules when needed, copies them per ISA to `Contents/MacOS/modules/<isa>/{gpu,va,libc}`, merges the launchers and each bundled dylib with `lipo`, rewrites install names to `@loader_path`, and ad-hoc signs the result with the launcher entitlements. A dylib needed by both slices becomes universal; one needed by a single slice (Capstone is arm64-only here) stays thin, which is valid inside a universal app. Missing slices are looked up in `EOM_UNIVERSAL_LIB_DIRS` (default `/opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib`).
 
-Each build directory must contain `ElfOnMac`; `lib/*.dylib` dependencies are taken from the build directories or the fallback dirs. Validate the resulting bundle on both hosts before distribution. The build rejects the incomplete Tk.framework X11 stub.
+Each build directory must contain `eom`; `lib/*.dylib` dependencies are taken from the build directories or the fallback dirs. Validate the resulting bundle on both hosts before distribution. The build rejects the incomplete Tk.framework X11 stub.
 
 The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy Intel/MacPorts packaging helper; inspect the resulting dylib dependencies using `otool -L` before distributing.
 
 ## Launch interface
 
 ```text
-ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
+eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -64,7 +64,7 @@ are installed in the Alpine root. If that root has the HardInfo2 compatibility
 wrapper, launch it through the guest shell:
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11 /bin/sh \
+./build/eom --root assets/eom-alpine --x11 /bin/sh \
   -c 'hardinfo2 --skip-benchmarks'
 ```
 
@@ -102,11 +102,11 @@ Use a rootfs built for the host ISA. Bind sources must be real directories; gues
 ```sh
 mkdir -p "$HOME/elfonmac-share" ./rootfs/mnt
 python3 scripts/supervise.py --wall-seconds 30 -- \
-  ./build/ElfOnMac --root ./rootfs \
+  ./build/eom --root ./rootfs \
   --bind "$HOME/elfonmac-share:/mnt/shared" /bin/busybox ls /mnt/shared
 
 python3 scripts/supervise.py --wall-seconds 10 -- \
-  ./build/ElfOnMac --libc-stub ./program.elf
+  ./build/eom --libc-stub ./program.elf
 ```
 
 The runtime probe considers standard library directories, `LD_LIBRARY_PATH` and RPATH/RUNPATH with `$ORIGIN`; unknown tokens and loader-cache-only paths are not fully modeled. Prefer a matching Linux interpreter/libc for broader support. See [ELF internals](../src/lib/eom/core/elf/README.md).
@@ -135,7 +135,7 @@ On an ARM64 host, the BusyBox integration below exercises `/proc` through two in
 
 ```sh
 python3 tests/root_process_visibility_integration.py \
-  --launcher ./build/ElfOnMac --guest ./assets/busybox.elf
+  --launcher ./build/eom --guest ./assets/busybox.elf
 ```
 
 ## Environment and diagnostics
@@ -276,7 +276,7 @@ Fork/thread tokens are cumulative across the session and survive loader re-entry
 
 ```sh
 python3 scripts/supervise.py --wall-seconds 120 --rss-mib 1536 \
-  --cpu-seconds 90 -- ./build/ElfOnMac ./program.elf
+  --cpu-seconds 90 -- ./build/eom ./program.elf
 ```
 
 The optional supervisor creates a new process group, samples RSS/CPU and terminates the group on timeout, limit breach, interruption or leader exit. Shared pages may be counted multiple times; brief children may escape CPU sampling. Supervised guest group/session changes are restricted; interactive job control is not complete. It is not a sandbox, a hard memory cap or a guarantee against host failure. Always bound guest tests, and do not run untrusted ELFs or host-resource stress workloads.
@@ -290,7 +290,7 @@ mkdir -p "$HOME/.elfonmac"
 python3 scripts/elfonmac_service.py serve --socket "$HOME/.elfonmac/service.sock"
 # In another terminal:
 python3 scripts/elfonmac_service.py start --socket "$HOME/.elfonmac/service.sock" \
-  --name app -- ./build/ElfOnMac --root ./rootfs /bin/program
+  --name app -- ./build/eom --root ./rootfs /bin/program
 python3 scripts/elfonmac_service.py list --socket "$HOME/.elfonmac/service.sock"
 python3 scripts/elfonmac_service.py stop --socket "$HOME/.elfonmac/service.sock" SESSION_ID
 ```
@@ -318,7 +318,7 @@ Alpine rootfs. With XQuartz running, build and preload the guest shim:
 sh scripts/build-mesa-x18-shim.sh
 DISPLAY=unix/:0 LD_PRELOAD=/mnt/mesa-x18/mesa_x18_shim.so \
 MESA_SHADER_CACHE_DISABLE=true \
-timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 \
+timeout -k 1 20 ./build/eom --root assets/eom-alpine --x11 \
   --bind "$PWD/build/mesa-x18:/mnt/mesa-x18" /usr/bin/glxgears
 ```
 
@@ -335,7 +335,7 @@ them automatically:
 
 ```sh
 cmake --build build --target modules   # or modules-gpu / modules-va / modules-libc
-DISPLAY=unix/:0 timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
+DISPLAY=unix/:0 timeout -k 1 20 ./build/eom --root assets/eom-alpine --x11 --gpu \
   /usr/bin/glxgears
 ```
 
@@ -383,10 +383,10 @@ is the display shim's placeholder fd and does not require a DRM device.
 
 ```sh
 cmake --build build --target modules-va   # output: modules/va
-timeout -k 1 10 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+timeout -k 1 10 ./build/eom --root assets/eom-alpine --vaapi \
   /usr/bin/vainfo --display drm --device /dev/null
 
-timeout -k 1 30 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+timeout -k 1 30 ./build/eom --root assets/eom-alpine --vaapi \
   /usr/bin/ffmpeg \
   -init_hw_device vaapi=eom:/dev/null -filter_hw_device eom \
   -i /tmp/input.mp4 -an -vf format=nv12,hwupload \
@@ -435,7 +435,7 @@ under `/dev/pulseaudio`; the guest reaches it through the VFS, so no network
 interface (not even loopback) has to be opened. Both flags can be combined:
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11 --pulseaudio \
+./build/eom --root assets/eom-alpine --x11 --pulseaudio \
   /usr/bin/mpv --no-config --vo=x11 --ao=pulse /tmp/video.mp4
 ```
 
@@ -465,7 +465,7 @@ native macOS Wayland compositor with a Metal renderer:
 
 ```sh
 # Start Cocoa-Way first; it publishes $TMPDIR/cocoa-way/wayland-N.
-./build/ElfOnMac --root assets/eom-alpine --wayland \
+./build/eom --root assets/eom-alpine --wayland \
   /usr/bin/your-wayland-app
 ```
 

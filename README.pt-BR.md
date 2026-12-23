@@ -4,7 +4,7 @@
 
 Launcher experimental de userland Linux ELF64 para macOS na mesma arquitetura. O ElfOnMac carrega executáveis Linux em um processo macOS nativo e traduz chamadas de sistema Linux para Darwin. Não exige uma máquina virtual Linux, emulação de CPU ou recompilação dos convidados suportados.
 
-> **Estado do desenvolvimento:** compatibilidade parcial com a ABI Linux. As regressões nativas no macOS ainda não foram repetidas para as alterações mais recentes. Use apenas binários confiáveis: o ElfOnMac não é um sandbox.
+> **Estado do desenvolvimento:** compatibilidade parcial com a ABI Linux. A validação local mais recente no macOS passou em 138 casos CTest (um skip por dependência de display) e no smoke test ARM64 do BusyBox. Use apenas binários confiáveis: o ElfOnMac não é um sandbox.
 
 | Host macOS | Convidado Linux | Estado |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ No Apple Silicon, use a fixture BusyBox AArch64 incluída para um teste básico 
 
 ```sh
 python3 scripts/supervise.py --wall-seconds 10 -- \
-  ./build/ElfOnMac ./assets/busybox.elf echo OK
+  ./build/eom ./assets/busybox.elf echo OK
 ```
 
 No Intel, compile um convidado compatível seguindo os [testes Intel](docs/TESTING.pt-BR.md). Não use o ELF ARM64 incluído no Intel.
@@ -45,7 +45,7 @@ No Intel, compile um convidado compatível seguindo os [testes Intel](docs/TESTI
 
 ```sh
 python3 scripts/supervise.py --wall-seconds 120 --rss-mib 1536 -- \
-  ./build/ElfOnMac --root ./rootfs \
+  ./build/eom --root ./rootfs \
   --bind "$HOME/elfonmac-share:/mnt/shared" /bin/busybox sh
 ```
 
@@ -65,10 +65,10 @@ o endereço do mapeamento e a proteção de escrita/execução por thread do Dar
 Essas páginas também podem alternar entre escrita e execução sem perder
 seu conteúdo.
 
-Execute `python3 tests/virtual_fs_guest_smoke.py build/ElfOnMac assets/busybox.elf`
-e `python3 tests/bind_no_root_smoke.py build/ElfOnMac assets/busybox.elf`
+Execute `python3 tests/virtual_fs_guest_smoke.py build/eom assets/busybox.elf`
+e `python3 tests/bind_no_root_smoke.py build/eom assets/busybox.elf`
 para testar filesystem virtual traduzido e binds sem raiz convidada.
-`python3 tests/lzo_guest_roundtrip.py build/ElfOnMac assets/busybox.elf`
+`python3 tests/lzo_guest_roundtrip.py build/eom assets/busybox.elf`
 verifica compressão/descompressão LZO no BusyBox.
 
 A ausência do interpretador Linux ou da libc pode acionar o fallback de libc integrado. Use `--libc-stub` para forçá-lo ou `--no-libc-stub` para desativá-lo. A ponte implementa apenas um subconjunto documentado da libc Linux.
@@ -132,7 +132,7 @@ No arm64, carregue antes o [shim Mesa x18](docs/USAGE.pt-BR.md#alpine-arm64-glxg
 | `docs/` | Documentação técnica bilíngue |
 
 As três bibliotecas são objetos compartilhados (`libmrc.dylib`, `libeom.dylib`,
-`libmom.dylib`) em `build/lib`; `ElfOnMac` e `mom` são executáveis launchers
+`libmom.dylib`) em `build/lib`; `eom` e `mom` são executáveis launchers
 separados.
 
 ## Documentação

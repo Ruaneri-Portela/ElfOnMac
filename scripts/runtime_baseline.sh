@@ -8,6 +8,11 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
 build=${1:-build}
+TIMEOUT=$(command -v timeout || command -v gtimeout || true)
+[ -n "$TIMEOUT" ] || {
+    echo "timeout or gtimeout is required to run guest processes safely" >&2
+    exit 2
+}
 
 echo "== build =="
 cmake -S . -B "$build" >/dev/null
@@ -18,12 +23,8 @@ echo "== runtime regressions =="
 ctest --test-dir "$build" -R 'mrc_|mom_' --output-on-failure
 
 echo "== EOM smoke =="
-if [ -x "$build/ElfOnMac" ] && [ -f assets/busybox.elf ]; then
-    if command -v timeout >/dev/null 2>&1; then
-        timeout -k 1 10 "$build/ElfOnMac" ./assets/busybox.elf echo OK
-    else
-        "$build/ElfOnMac" ./assets/busybox.elf echo OK
-    fi
+if [ -x "$build/eom" ] && [ -f assets/busybox.elf ]; then
+    "$TIMEOUT" -k 1 10 "$build/eom" ./assets/busybox.elf echo OK
 fi
 
 echo "== startup baseline (best of 7) =="
@@ -31,23 +32,24 @@ if command -v python3 >/dev/null 2>&1; then
     bench() {
         python3 - "$@" <<'PY'
 import subprocess, sys, time
-cmd = sys.argv[1:]
+timeout, *cmd = sys.argv[1:]
 best = None
 for _ in range(7):
     start = time.perf_counter()
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    subprocess.run([timeout, "-k", "1", "10", *cmd],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    check=True)
     elapsed = (time.perf_counter() - start) * 1000.0
     best = elapsed if best is None else min(best, elapsed)
 print("  %7.2f ms  %s" % (best, " ".join(cmd)))
 PY
     }
-    bench "$build/mom" version
+    bench "$TIMEOUT" "$build/mom" version
     if [ -x "$build/tests/mom_hello" ]; then
-        bench "$build/mom" run "$build/tests/mom_hello"
+        bench "$TIMEOUT" "$build/mom" run "$build/tests/mom_hello"
     fi
-    if [ -x "$build/ElfOnMac" ] && [ -f assets/busybox.elf ]; then
-        bench "$build/ElfOnMac" ./assets/busybox.elf true
+    if [ -x "$build/eom" ] && [ -f assets/busybox.elf ]; then
+        bench "$TIMEOUT" "$build/eom" ./assets/busybox.elf true
     fi
 else
     echo "  python3 not found; skipping timing"

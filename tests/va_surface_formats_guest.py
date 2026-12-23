@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guest-side VA-API surface format probe (runs *inside* ElfOnMac).
 
-    ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+    ./build/eom --root assets/eom-alpine --vaapi \
         --bind tests:/mnt/eom-tests /usr/bin/python3 /mnt/eom-tests/va_surface_formats_guest.py
 
 It covers the two surface formats the shim accepts:

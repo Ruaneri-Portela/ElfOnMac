@@ -21,14 +21,14 @@ CONFIGS = {
         "cc": "aarch64-linux-musl",
         "rootfs": "assets/eom-alpine",
         "interp": "/lib/ld-musl-aarch64.so.1",
-        "launcher": "build/ElfOnMac",
+        "launcher": "build/eom",
         "prefix": [],
     },
     "x64": {
         "cc": "x86_64-linux-musl",
         "rootfs": "assets/eom-alpine-x64",
         "interp": "/lib/ld-musl-x86_64.so.1",
-        "launcher": "build-x64/ElfOnMac",
+        "launcher": "build-x64/eom",
         "prefix": ["arch", "-x86_64"],
     },
 }

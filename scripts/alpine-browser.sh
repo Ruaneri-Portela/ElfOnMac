@@ -12,7 +12,7 @@ esac
 profile=$(mktemp -d "$root/tmp/eom-$browser.XXXXXXXX")
 trap 'rm -rf "$profile"' EXIT
 guest_profile=/tmp/${profile##*/}
-set -- timeout -k 2 3600 ./build/ElfOnMac --root "$root" --net all --x11 --vaapi --pulseaudio
+set -- timeout -k 2 3600 ./build/eom --root "$root" --net all --x11 --vaapi --pulseaudio
 url=https://www.google.com/
 
 if [ "$browser" != firefox ]; then
@@ -44,7 +44,7 @@ user_pref("javascript.options.self_hosted.use_shared_memory", false);
 user_pref("javascript.options.experimental.self_hosted_cache", false);
 user_pref("javascript.options.other_processes_disable_jit", true);
 EOF
-  EOM_NO_INPROC_EXEC=1 EOM_X18_DIRECT_TP=1 "$@" --net all --gpu /usr/bin/env \
+  EOM_NO_INPROC_EXEC=1 EOM_X18_DIRECT_TP=1 "$@" --gpu /usr/bin/env \
     MOZ_FORCE_DISABLE_FISSION=1 MOZ_DISABLE_CONTENT_SANDBOX=1 \
     MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 \
     MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 /usr/lib/firefox/firefox \

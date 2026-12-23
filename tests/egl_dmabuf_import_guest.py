@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guest-side EGL DMA-BUF import probe (runs *inside* ElfOnMac).
 
-    ./build/ElfOnMac --root assets/eom-alpine --gpu --vaapi \
+    ./build/eom --root assets/eom-alpine --gpu --vaapi \
         --bind tests:/mnt/eom-tests /usr/bin/python3 \
         /mnt/eom-tests/egl_dmabuf_import_guest.py
 

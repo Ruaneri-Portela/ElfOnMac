@@ -6,7 +6,7 @@ before the first pthread succeeds and reads the initial value, while loading
 it afterwards is rejected: the stub freezes the static TLS layout when a
 thread is created and must not expose uninitialized TLS to running threads.
 
-Usage: libc_stub_tls_regression.py <ElfOnMac launcher>
+Usage: libc_stub_tls_regression.py <eom launcher>
 Mirrors libc_stub_regression.py: not part of ctest because it needs a
 cross-target guest toolchain (clang + lld) and the stub fixtures.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CC = os.environ.get("CC", "clang")
-LAUNCHER = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) > 1 else ROOT / "build" / "ElfOnMac"
+LAUNCHER = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) > 1 else ROOT / "build" / "eom"
 
 
 def launcher_machine(path):

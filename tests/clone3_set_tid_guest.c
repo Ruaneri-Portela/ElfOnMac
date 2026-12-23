@@ -6,7 +6,7 @@
  * Build/run (AArch64 Linux guest):
  *   zig cc -target aarch64-linux-musl -static -o clone3_set_tid_guest \
  *       tests/clone3_set_tid_guest.c
- *   ./build/ElfOnMac ./clone3_set_tid_guest
+ *   ./build/eom ./clone3_set_tid_guest
  */
 #define _GNU_SOURCE
 #include <errno.h>

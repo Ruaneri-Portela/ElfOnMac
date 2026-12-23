@@ -4,7 +4,7 @@
  * Build/run (AArch64 Linux guest, dynamically linked):
  *   zig cc -target aarch64-linux-musl -o dlopen_guest \
  *       tests/dlopen_real_ldso_guest.c
- *   ./build/ElfOnMac --root ./assets/eom-alpine ./dlopen_guest
+ *   ./build/eom --root ./assets/eom-alpine ./dlopen_guest
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

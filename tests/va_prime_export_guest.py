@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guest-side VA-API DRM PRIME export probe (runs *inside* ElfOnMac).
 
-    ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+    ./build/eom --root assets/eom-alpine --vaapi \
         --bind tests:/mnt/eom-tests /usr/bin/python3 /mnt/eom-tests/va_prime_export_guest.py
 
 It opens /dev/dri/renderD128 through the virtual DRM device, creates a VA

@@ -25,16 +25,17 @@ in `README.md` → Project layout.
 
 ```sh
 cmake -S . -B build && cmake --build build -j4   # canonical build dir: build/
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf echo OK        # ARM64 smoke test
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf uname -a
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
+timeout -k 1 10 ./build/eom ./assets/busybox.elf echo OK        # ARM64 smoke test
+timeout -k 1 10 ./build/eom ./assets/busybox.elf uname -a
+timeout -k 1 10 ./build/eom ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
 ```
 
 - Existing local build dirs (`build2/` etc.) are git-ignored scratch;
-  the canonical directory is `build/`. `scripts/bundle.sh` rebuilds into `build/`.
+  the canonical directory is `build/`. `scripts/bundle.sh` is a legacy
+  Intel/MacPorts packaging helper; see `docs/USAGE.md` for current bundles.
 - **Always wrap guest runs in `timeout`.** A faulting guest can spin
   forever in the crash-handler recovery path in `src/lib/eom/core/loader.c`
-  (pointer-recovery / junk-TP fixups). A bare `./build/ElfOnMac ...`
+  (pointer-recovery / junk-TP fixups). A bare `./build/eom ...`
   with no timeout can hang the session.
 - `tests/linux_arm64/hello.elf` currently faults/hangs in the loader
   recovery path — known-broken fixture, **not** a smoke test. Use
@@ -98,7 +99,7 @@ clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/lib/eom/proc/t
 
 # x86-64 guests (needs zig cc -target x86_64-linux-musl; see tests/linux_amd64/*.sh)
 cd tests/linux_amd64 && sh build.sh && cd ../..
-timeout -k 1 10 ./build/ElfOnMac tests/linux_amd64/test_amd64.elf
+timeout -k 1 10 ./build/eom tests/linux_amd64/test_amd64.elf
 sh tests/linux_amd64/run_busybox.sh echo hello-from-busybox
 sh tests/linux_amd64/sweep.sh        # 401 applets with --help; expect OK=401 FAIL=0
 ```
@@ -174,13 +175,14 @@ gráficos) está em `README.md` → Project layout.
 
 ```sh
 cmake -S . -B build && cmake --build build -j4   # diretório canônico: build/
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf echo OK        # smoke test ARM64
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf uname -a
-timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
+timeout -k 1 10 ./build/eom ./assets/busybox.elf echo OK        # smoke test ARM64
+timeout -k 1 10 ./build/eom ./assets/busybox.elf uname -a
+timeout -k 1 10 ./build/eom ./assets/busybox.elf sh -c 'echo abc | tr a-z A-Z'
 ```
 
 - Diretórios de build locais (`build2/` etc.) são rascunho ignorado pelo
-  git; o canônico é `build/`. O `scripts/bundle.sh` rebuilda em `build/`.
+  git; o canônico é `build/`. O `scripts/bundle.sh` é um helper legado de
+  empacotamento Intel/MacPorts; veja `docs/USAGE.pt-BR.md` para bundles atuais.
 - **Sempre envolva execuções do convidado em `timeout`.** Um convidado
   com falha pode girar para sempre no caminho de recuperação do crash
   handler em `src/lib/eom/core/loader.c` (recuperação de ponteiros / TP-lixo). Uma chamada
@@ -255,7 +257,7 @@ clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/lib/eom/proc/t
 
 # convidados x86-64 (precisa zig cc -target x86_64-linux-musl; veja tests/linux_amd64/*.sh)
 cd tests/linux_amd64 && sh build.sh && cd ../..
-timeout -k 1 10 ./build/ElfOnMac tests/linux_amd64/test_amd64.elf
+timeout -k 1 10 ./build/eom tests/linux_amd64/test_amd64.elf
 sh tests/linux_amd64/run_busybox.sh echo hello-from-busybox
 sh tests/linux_amd64/sweep.sh        # 401 applets com --help; esperado OK=401 FAIL=0
 ```

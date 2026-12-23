@@ -6499,7 +6499,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     int in = 0;
     /* Keep an absolute argv[0]: a later real exec in this process uses
      * g_loader_abs derived from it, and a bare name would not resolve. */
-    inargv[in++] = g_loader_abs ? g_loader_abs : g_loader_path ? g_loader_path : "ElfOnMac";
+    inargv[in++] = g_loader_abs ? g_loader_abs : g_loader_path ? g_loader_path : "eom";
     inargv[in++] = "--exec-argv0";
     inargv[in++] = (char *)scratch->plan.target;
     for (size_t a = 0; a < scratch->plan.argc; a++)

@@ -35,7 +35,7 @@ globally. The minimal ElfOnMac shim loader is AMD64-only; ARM64 requires
 its normal guest interpreter.
 
 Set EOM_VULKAN_LIBRARY to the absolute path of the host Vulkan loader
-(libvulkan.1.dylib) before starting ElfOnMac if it is not found automatically.
+(libvulkan.1.dylib) before starting `eom` if it is not found automatically.
 The loader selects installed ICDs; configure their manifests on the host
 as appropriate. On supported recent Apple Silicon, KosmicKrisp is an
 option; MoltenVK remains an alternative. The bridge internally enables

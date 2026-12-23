@@ -21,14 +21,14 @@ scripts/universal-bundle.sh
 
 O script lê `build/` (arm64) e `build-x64/` (x86_64) por padrão - sobrescreva com `EOM_ARM64_BUILD_DIR`/`EOM_X86_64_BUILD_DIR` - compila os módulos do convidado quando necessário, copia-os por ISA para `Contents/MacOS/modules/<isa>/{gpu,va,libc}`, combina o launcher e cada dylib empacotada com `lipo`, reescreve os install names para `@loader_path` e assina (ad-hoc) com os entitlements do launcher. Uma dylib necessária às duas fatias vira universal; uma usada por uma única fatia (o Capstone aqui é arm64-only) permanece thin, o que é válido dentro de um app universal. Fatias ausentes são procuradas em `EOM_UNIVERSAL_LIB_DIRS` (padrão `/opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib`).
 
-Cada diretório de build precisa conter `ElfOnMac`; as dependências `lib/*.dylib` vêm dos diretórios de build ou dos diretórios de fallback. Valide o bundle nos dois hosts antes de distribuir. O build rejeita o stub X11 incompleto do Tk.framework.
+Cada diretório de build precisa conter `eom`; as dependências `lib/*.dylib` vêm dos diretórios de build ou dos diretórios de fallback. Valide o bundle nos dois hosts antes de distribuir. O build rejeita o stub X11 incompleto do Tk.framework.
 
 O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxiliar legado de empacotamento Intel/MacPorts; inspecione as dependências das dylibs com `otool -L` antes de distribuir.
 
 ## Interface de execução
 
 ```text
-ElfOnMac [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
+eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -64,7 +64,7 @@ instalados na raiz Alpine. Se essa raiz tiver o wrapper de compatibilidade
 do HardInfo2, inicie pelo shell do convidado:
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11 /bin/sh \
+./build/eom --root assets/eom-alpine --x11 /bin/sh \
   -c 'hardinfo2 --skip-benchmarks'
 ```
 
@@ -102,11 +102,11 @@ Use rootfs da ISA do host. As origens dos binds devem ser diretórios reais; os 
 ```sh
 mkdir -p "$HOME/elfonmac-share" ./rootfs/mnt
 python3 scripts/supervise.py --wall-seconds 30 -- \
-  ./build/ElfOnMac --root ./rootfs \
+  ./build/eom --root ./rootfs \
   --bind "$HOME/elfonmac-share:/mnt/shared" /bin/busybox ls /mnt/shared
 
 python3 scripts/supervise.py --wall-seconds 10 -- \
-  ./build/ElfOnMac --libc-stub ./program.elf
+  ./build/eom --libc-stub ./program.elf
 ```
 
 A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../src/lib/eom/core/elf/README.pt-BR.md).
@@ -135,7 +135,7 @@ Em um host ARM64, a integração com BusyBox abaixo exercita `/proc` por meio de
 
 ```sh
 python3 tests/root_process_visibility_integration.py \
-  --launcher ./build/ElfOnMac --guest ./assets/busybox.elf
+  --launcher ./build/eom --guest ./assets/busybox.elf
 ```
 
 ## Ambiente e diagnóstico
@@ -276,7 +276,7 @@ Tokens de fork/thread são cumulativos na sessão e sobrevivem à reentrada. Lim
 
 ```sh
 python3 scripts/supervise.py --wall-seconds 120 --rss-mib 1536 \
-  --cpu-seconds 90 -- ./build/ElfOnMac ./program.elf
+  --cpu-seconds 90 -- ./build/eom ./program.elf
 ```
 
 O supervisor opcional cria um grupo de processos, amostra RSS/CPU e encerra o grupo ao atingir timeout, limite, interrupção ou saída do líder. Páginas compartilhadas podem ser contadas várias vezes; filhos breves podem escapar da amostragem de CPU. Mudanças de grupo/sessão do convidado supervisionado são restringidas; job control interativo é incompleto. Não é sandbox, limite rígido de memória ou garantia contra falhas do host. Sempre limite os testes e não execute ELFs não confiáveis nem testes que esgotem recursos do host.
@@ -290,7 +290,7 @@ mkdir -p "$HOME/.elfonmac"
 python3 scripts/elfonmac_service.py serve --socket "$HOME/.elfonmac/service.sock"
 # Em outro terminal:
 python3 scripts/elfonmac_service.py start --socket "$HOME/.elfonmac/service.sock" \
-  --name app -- ./build/ElfOnMac --root ./rootfs /bin/program
+  --name app -- ./build/eom --root ./rootfs /bin/program
 python3 scripts/elfonmac_service.py list --socket "$HOME/.elfonmac/service.sock"
 python3 scripts/elfonmac_service.py stop --socket "$HOME/.elfonmac/service.sock" SESSION_ID
 ```
@@ -318,7 +318,7 @@ Alpine. Com o XQuartz aberto, compile e pré-carregue o shim do convidado:
 sh scripts/build-mesa-x18-shim.sh
 DISPLAY=unix/:0 LD_PRELOAD=/mnt/mesa-x18/mesa_x18_shim.so \
 MESA_SHADER_CACHE_DISABLE=true \
-timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 \
+timeout -k 1 20 ./build/eom --root assets/eom-alpine --x11 \
   --bind "$PWD/build/mesa-x18:/mnt/mesa-x18" /usr/bin/glxgears
 ```
 
@@ -336,7 +336,7 @@ pelo CMake em `modules/{gpu,va,libc}` ao lado do launcher, onde `--gpu` e
 
 ```sh
 cmake --build build --target modules   # ou modules-gpu / modules-va / modules-libc
-DISPLAY=unix/:0 timeout -k 1 20 ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
+DISPLAY=unix/:0 timeout -k 1 20 ./build/eom --root assets/eom-alpine --x11 --gpu \
   /usr/bin/glxgears
 ```
 
@@ -386,10 +386,10 @@ O backend nativo usa sessões de hardware do VideoToolbox. O fd de `/dev/null`
 
 ```sh
 cmake --build build --target modules-va   # saída: modules/va
-timeout -k 1 10 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+timeout -k 1 10 ./build/eom --root assets/eom-alpine --vaapi \
   /usr/bin/vainfo --display drm --device /dev/null
 
-timeout -k 1 30 ./build/ElfOnMac --root assets/eom-alpine --vaapi \
+timeout -k 1 30 ./build/eom --root assets/eom-alpine --vaapi \
   /usr/bin/ffmpeg \
   -init_hw_device vaapi=eom:/dev/null -filter_hw_device eom \
   -i /tmp/input.mp4 -an -vf format=nv12,hwupload \
@@ -439,7 +439,7 @@ alcança pela VFS, então nenhuma interface de rede (nem o loopback) precisa ser
 aberta. As duas opções podem ser combinadas:
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11 --pulseaudio \
+./build/eom --root assets/eom-alpine --x11 --pulseaudio \
   /usr/bin/mpv --no-config --vo=x11 --ao=pulse /tmp/video.mp4
 ```
 
@@ -470,7 +470,7 @@ do macOS com renderizador Metal:
 
 ```sh
 # Inicie o Cocoa-Way antes; ele publica $TMPDIR/cocoa-way/wayland-N.
-./build/ElfOnMac --root assets/eom-alpine --wayland \
+./build/eom --root assets/eom-alpine --wayland \
   /usr/bin/seu-app-wayland
 ```
 

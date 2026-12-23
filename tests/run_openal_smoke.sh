@@ -1,13 +1,13 @@
 #!/bin/sh
-# Build and run the OpenAL shim smoke test under `ElfOnMac --gpu`.
+# Build and run the OpenAL shim smoke test under `eom --gpu`.
 # Requires the guest shims (`cmake --build build --target modules-gpu`) and a
-# built ElfOnMac binary. Usage: tests/run_openal_smoke.sh [guest-rootfs] [out-dir]
+# built eom binary. Usage: tests/run_openal_smoke.sh [guest-rootfs] [out-dir]
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 GUEST_ROOT=${1:-"$ROOT/assets/eom-alpine"}
 OUT=${2:-"$ROOT/build/openal-smoke"}
-BIN=${ELFONMAC_BIN:-"$ROOT/build/ElfOnMac"}
+BIN=${ELFONMAC_BIN:-"$ROOT/build/eom"}
 SHIM_DIR=${ELFONMAC_LIB_PATH:-"$ROOT/build/modules/gpu"}
 TARGET=${EOM_GUEST_TARGET:-}
 if [ -z "$TARGET" ]; then
@@ -24,7 +24,7 @@ case "$TARGET" in
 esac
 
 if [ ! -x "$BIN" ]; then
-  echo "Build ElfOnMac first: $BIN not found." >&2
+  echo "Build eom first: $BIN not found." >&2
   exit 1
 fi
 if [ ! -f "$SHIM_DIR/libopenal.so.1" ]; then

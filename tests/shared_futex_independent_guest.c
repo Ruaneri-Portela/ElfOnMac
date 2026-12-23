@@ -6,7 +6,7 @@
  * Build/run (AArch64 Linux guest):
  *   zig cc -target aarch64-linux-musl -static -o shared_futex_independent_guest \
  *       tests/shared_futex_independent_guest.c
- *   ./build/ElfOnMac ./shared_futex_independent_guest
+ *   ./build/eom ./shared_futex_independent_guest
  */
 #define _GNU_SOURCE
 #include <errno.h>

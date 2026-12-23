@@ -5,7 +5,7 @@
 set +e
 DIR=$1
 [ -d "$DIR/lib" ] || exit 0
-BIN=$DIR/${2:-ElfOnMac}
+BIN=$DIR/${2:-eom}
 
 deps_of() {
   otool -L "$1" 2>/dev/null | awk '/^\t\// {print $1}'

@@ -2,7 +2,7 @@
 # Executa cada applet do busybox com --help e registra os que falham.
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BB="$ROOT/tests/linux_amd64/busybox-linux-x64"
-LOADER=${LOADER:-$ROOT/build/ElfOnMac}
+LOADER=${LOADER:-$ROOT/build/eom}
 OUT=${1:-/tmp/sweep.out}
 : > "$OUT"
 ok=0; fail=0

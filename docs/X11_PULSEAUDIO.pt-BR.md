@@ -22,7 +22,7 @@ máscara existe apenas com `--root`; sem ele o convidado roda no namespace
 do host e usa os caminhos reais do macOS.
 
 ```sh
-ElfOnMac [--root DIR] [--x11] [--pulseaudio] [--net IFACE] GUEST_ELF [ARGS...]
+eom [--root DIR] [--x11] [--pulseaudio] [--net IFACE] GUEST_ELF [ARGS...]
 ```
 
 ## Requisitos
@@ -72,7 +72,7 @@ tenta `$HOME/.Xauthority`.
 ### 3. Execute o convidado
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11 /usr/bin/xdpyinfo
+./build/eom --root assets/eom-alpine --x11 /usr/bin/xdpyinfo
 ```
 
 Com `--x11`, o convidado recebe:
@@ -89,14 +89,14 @@ host.
 ### 4. Aplicativo gráfico
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --x11 \
+./build/eom --root assets/eom-alpine --x11 \
   /usr/bin/mpv --no-config --vo=x11 --vd-lavc-threads=1 /tmp/video.mp4
 ```
 
 Para aplicativos que usam MIT-SHM, use `DISPLAY=unix/:0`:
 
 ```sh
-DISPLAY=unix/:0 ./build/ElfOnMac --root assets/eom-alpine --x11 /usr/bin/xset q
+DISPLAY=unix/:0 ./build/eom --root assets/eom-alpine --x11 /usr/bin/xset q
 ```
 
 Para OpenGL, veja `--gpu` em [USAGE](USAGE.pt-BR.md).
@@ -165,7 +165,7 @@ O cookie é lido de `PULSE_COOKIE` ou, por padrão,
 ### 3. Execute o convidado
 
 ```sh
-./build/ElfOnMac --root assets/eom-alpine --pulseaudio /usr/bin/mpv --ao=pulse arquivo.mp4
+./build/eom --root assets/eom-alpine --pulseaudio /usr/bin/mpv --ao=pulse arquivo.mp4
 ```
 
 Com `--pulseaudio`, o convidado recebe:
@@ -196,7 +196,7 @@ config do cliente, todos resolvidos no VFS para os arquivos do host.
 DISPLAY=unix/:0 \
 PULSE_SERVER="unix:$HOME/.config/pulse/runtime/native" \
 PULSE_COOKIE="$HOME/.config/pulse/cookie" \
-./build/ElfOnMac --root assets/eom-alpine --x11 --pulseaudio \
+./build/eom --root assets/eom-alpine --x11 --pulseaudio \
   --bind "$HOME/Videos:/media" \
   /usr/bin/mpv --no-config --vo=x11 --ao=pulse --vd-lavc-threads=1 \
   /media/episodio-01.mkv

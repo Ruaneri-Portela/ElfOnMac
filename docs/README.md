@@ -11,6 +11,7 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | Display and audio forwarding (X11, PulseAudio) | [X11 and PulseAudio](X11_PULSEAUDIO.md) |
 | X11 presentation (MIT-SHM, caching, measurements) | [X11 presentation](X11_PRESENTATION.md) |
 | Loader, JIT, ABI adapters and subsystem boundaries | [Architecture](ARCHITECTURE.md) |
+| Runtime architecture diagram | [Diagram (SVG)](arquitetura.svg) |
 | ELF loading, initial stack and syscall ABI | [Process startup](PROCESS_STARTUP.md) |
 | Syscall families and documented subsets | [Syscall coverage](SYSCALL_COVERAGE.md) |
 | Current support, historical results and roadmap | [Compatibility](COMPATIBILITY.md) |
@@ -26,4 +27,4 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | Source layout and subsystem ownership | [Source architecture](../src/README.md) |
 | Contribution rules | [Contributing](../CONTRIBUTING.md) |
 
-English is the canonical documentation language. Update the corresponding `.pt-BR.md` page in the same change. The old architecture, startup and ARM64 README paths remain as link-preserving redirects. The old [Portuguese SVG](arquitetura.svg) is a historical Intel-only diagram, not a current implementation reference.
+English is the canonical documentation language. Update the corresponding `.pt-BR.md` page in the same change. The old architecture, startup and ARM64 README paths remain as link-preserving redirects. The [runtime diagram](arquitetura.svg) shows the current EOM, MRC and MOM boundaries; it is a high-level overview, not an implementation specification.

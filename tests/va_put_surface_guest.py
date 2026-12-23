@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guest-side VA-API vaPutSurface probe (runs *inside* ElfOnMac).
 
-    ./build/ElfOnMac --root assets/eom-alpine --x11 --vaapi \
+    ./build/eom --root assets/eom-alpine --x11 --vaapi \
         --bind tests:/mnt/eom-tests /usr/bin/python3 /mnt/eom-tests/va_put_surface_guest.py
 
 It creates a real X11 window, an NV12 VA surface filled with a solid colour

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guest-side GL_UNPACK_ROW_LENGTH and NPOT capability probe.
 
-    ./build/ElfOnMac --root assets/eom-alpine --x11 --gpu \
+    ./build/eom --root assets/eom-alpine --x11 --gpu \
         --bind tests:/mnt/eom-tests /usr/bin/python3 \
         /mnt/eom-tests/gl_rowlen_guest.py
 

@@ -4,7 +4,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT=${1:-"$ROOT/build/network-policy-e2e"}
 ZIG=${ZIG:-/opt/local/bin/zig}
-LOADER=${ELFONMAC_LOADER:-"$ROOT/build/ElfOnMac"}
+LOADER=${ELFONMAC_LOADER:-"$ROOT/build/eom"}
 BACKEND_ARG=
 if [ -n "${ELFONMAC_BACKEND:-}" ]; then
   BACKEND_ARG="--backend=$ELFONMAC_BACKEND"

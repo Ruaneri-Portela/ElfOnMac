@@ -19,7 +19,7 @@ MacRuntimeCore (mrc)      shared: address space, threads, signals, thunks, engin
 
 | Project | Location | Artifacts | State |
 | --- | --- | --- | --- |
-| ElfOnMac (EOM) | `src/lib/eom/`, `src/bin/eom/`, `include/eom/` | `libeom.dylib` + `ElfOnMac` launcher | Mature Linux compatibility layer; unchanged behaviour is the first priority |
+| ElfOnMac (EOM) | `src/lib/eom/`, `src/bin/eom/`, `include/eom/` | `libeom.dylib` + `eom` launcher | Mature Linux compatibility layer; unchanged behaviour is the first priority |
 | MacRuntimeCore (MRC) | `src/lib/mrc/`, `include/mrc/`, `cmake/RuntimeCore.cmake` | `libmrc.dylib` | Incubated runtime with a public C API |
 | MachOnMac (MOM) | `src/lib/mom/`, `src/bin/mom/`, `include/mom/`, `cmake/MachOnMac.cmake` | `libmom.dylib` + `mom` launcher | Incubated Mach-O loader and Darwin personality |
 
@@ -34,7 +34,7 @@ not mean the phase is complete.
 
 | Phase | Status | Evidence |
 | --- | --- | --- |
-| 0. EOM audit and baseline | PARTIAL | Full build and `ctest`: 119/119 passed on ARM64 (2026-12-23); module ownership is documented in `ARCHITECTURE.md`; startup benchmark script added |
+| 0. EOM audit and baseline | PARTIAL | Full build and `ctest`: 138 passed, 1 environment-dependent test skipped on ARM64 (2026-12-23); module ownership is documented in `ARCHITECTURE.md`; startup benchmark script added |
 | 1. MacRuntimeCore | PARTIAL | C API: status, log, platform, hardware, guest memory v0, engine/personality interfaces; EOM consumes MRC for deadline arithmetic; MRC regressions pass |
 | 2. FEX-Darwin | PARTIAL | FEXCore-Darwin from the `momo5502/FEX` fork builds as `libFEXCore.dylib`; `libmomfex.dylib` adapts it to the `mom_fex_*` ABI and executes a freestanding x86-64 Mach-O |
 | 3. Memory | PARTIAL | `mrc_guest_as`: 4 KiB guest pages over 16 KiB hosts with per-host-page protection tracking and explicit rejection of unsafe partial protect/unmap; JIT invalidation and fault-based software checks are next |
@@ -62,7 +62,7 @@ not mean the phase is complete.
 
 ```sh
 cmake -S . -B build && cmake --build build -j4
-ctest --test-dir build --output-on-failure          # 119/119 on ARM64
+ctest --test-dir build --output-on-failure          # 138 passed, 1 skipped on ARM64
 sh scripts/runtime_baseline.sh                       # runtime seeds + smoke + timings
 ```
 
@@ -72,13 +72,16 @@ Measured startup on this Apple Silicon host (best of 7, illustrative only):
 | --- | --- |
 | `mom version` | ~2.4 ms |
 | `mom run <freestanding Mach-O>` | ~2.9 ms |
-| `ElfOnMac busybox.elf true` | ~34.5 ms |
+| `eom busybox.elf true` | ~34.5 ms |
 
 ## Priorities
 
 1. Preserve EOM: every extraction must keep the full regression suite green.
-2. Grow MRC by extracting low-risk host utilities before threads/signals.
-3. Port FEX to Darwin (external, longest pole); MOM AMD64 execution waits on it.
-4. Build MOM's Darwin personality (BSD syscalls, Mach traps, commpage) on top
-   of the loader already working today.
-5. Expand tests with every new backend instead of depending on app startup.
+2. Advance MRC guest-memory protection and JIT invalidation without changing
+   the established EOM behavior.
+3. Extend MOM dyld beyond one dylib and implement the missing libSystem and
+   commpage pieces; keep i386 support explicitly experimental.
+4. Stabilize the MRC engine/personality interfaces before moving EOM graphics
+   and audio backends into shared infrastructure.
+5. Expand native, fuzz, concurrency and comparative performance tests for
+   every new backend.

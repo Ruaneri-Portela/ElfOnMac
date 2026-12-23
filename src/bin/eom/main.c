@@ -31,7 +31,7 @@ static int legacy_launcher(char path[PATH_MAX])
     char *slash = strrchr(real, '/');
     if (!slash) return 0;
     *slash = '\0';
-    if (snprintf(path, PATH_MAX, "%s/ElfOnMac-legacy", real) >= PATH_MAX ||
+    if (snprintf(path, PATH_MAX, "%s/eom-legacy", real) >= PATH_MAX ||
         access(path, X_OK))
         return 0;
     pid_t pid = fork();

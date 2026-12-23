@@ -7,7 +7,7 @@
  * Build/run (AArch64 Linux guest):
  *   zig cc -target aarch64-linux-musl -static -o sa_restart_readv_guest \
  *       tests/sa_restart_readv_guest.c
- *   ./build/ElfOnMac ./sa_restart_readv_guest
+ *   ./build/eom ./sa_restart_readv_guest
  */
 #define _GNU_SOURCE
 #include <errno.h>

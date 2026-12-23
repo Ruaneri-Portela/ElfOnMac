@@ -2,7 +2,7 @@
 # Roda o glxgears Linux no XQuartz via ElfOnMac, com limite de tempo.
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-BIN=${ELFONMAC_BIN:-"$ROOT/build/ElfOnMac"}
+BIN=${ELFONMAC_BIN:-"$ROOT/build/eom"}
 WALL_SECONDS=${EOM_GLX_WALL_SECONDS:-20}
 XQUARTZ=${EOM_XQUARTZ_BIN:-/opt/local/bin/Xquartz}
 XDPYINFO=${EOM_XDPYINFO_BIN:-/opt/local/bin/xdpyinfo}

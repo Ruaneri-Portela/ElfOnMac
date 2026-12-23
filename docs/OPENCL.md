@@ -67,7 +67,7 @@ Build and run the guest fixture on a host with Zig and a usable OpenCL device:
 ```sh
 ZIG=/path/to/zig sh tests/build_opencl_vector_add.sh arm64 build/opencl-arm64
 ELFONMAC_LIB_PATH="$PWD/build/opencl-arm64/lib" \
-  timeout -k 1 30 ./build/ElfOnMac build/opencl-arm64/opencl-vector-add.elf
+  timeout -k 1 30 ./build/eom build/opencl-arm64/opencl-vector-add.elf
 ```
 
 Use `x86_64` instead of `arm64` on an Intel Mac. The tested vector-add result
@@ -77,7 +77,7 @@ With the shims built by `cmake --build build --target modules` and `clinfo`
 installed in the guest rootfs, device enumeration can be checked directly:
 
 ```sh
-timeout -k 1 30 ./build/ElfOnMac --root assets/eom-alpine --gpu /usr/bin/clinfo
+timeout -k 1 30 ./build/eom --root assets/eom-alpine --gpu /usr/bin/clinfo
 ```
 
 OpenCL remains deprecated by Apple, and device/runtime availability is not

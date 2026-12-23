@@ -7,7 +7,7 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH= cd -- "$here/../.." && pwd)
 root=${ROOT:-"$repo/assets/eom-alpine"}
-bin=${ELFONMAC:-"$repo/build/ElfOnMac"}
+bin=${ELFONMAC:-"$repo/build/eom"}
 probe=${PROBE:-"$repo/build/wayland/wl_shm_probe"}
 gles=${GLES_PROBE:-"$repo/build/wayland/gles2_probe"}
 [ -x "$probe" ] && [ -x "$gles" ] || sh "$here/build.sh" >/dev/null

@@ -4,7 +4,7 @@
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-BIN=${ELFONMAC_BIN:-"$ROOT_DIR/build/ElfOnMac"}
+BIN=${ELFONMAC_BIN:-"$ROOT_DIR/build/eom"}
 GUEST=${EOM_GUEST:-"$ROOT_DIR/assets/busybox.elf"}
 
 if [ "$(id -u)" -ne 0 ]; then

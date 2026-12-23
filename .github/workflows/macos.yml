@@ -63,28 +63,28 @@ jobs:
         if: matrix.arch == 'arm64'
         run: |
           if [ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" = 1 ]; then
-            python3 tests/hvf_smoke.py build/ElfOnMac /tmp/elfonmac-fixtures/aarch64/hvf_guest.elf
+            python3 tests/hvf_smoke.py build/eom /tmp/elfonmac-fixtures/aarch64/hvf_guest.elf
           else
             echo "::notice::HVF unavailable on this runner; runtime test not executed"
           fi
       - name: Test host code and malformed ELF handling
         run: |
           ctest --test-dir build --output-on-failure
-          python3 tests/loader_regression.py build/ElfOnMac
+          python3 tests/loader_regression.py build/eom
       - name: Test libc fallback and bind mounts
         run: |
           arch=x86_64
           if [ "$(uname -m)" = arm64 ]; then arch=aarch64; fi
-          python3 tests/libc_stub_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/$arch
+          python3 tests/libc_stub_regression.py build/eom /tmp/elfonmac-fixtures/$arch
       - name: Exercise native guest event waits
         run: |
           arch=x86_64
           if [ "$(uname -m)" = arm64 ]; then arch=aarch64; fi
-          python3 tests/event_wait_regression.py build/ElfOnMac /tmp/elfonmac-fixtures/$arch/event_wait.elf
+          python3 tests/event_wait_regression.py build/eom /tmp/elfonmac-fixtures/$arch/event_wait.elf
       - name: Validate ARM64 x18 ABI selection and preservation
         if: matrix.arch == 'arm64'
         run: |
-          python3 tests/arm64_x18_modes.py build/ElfOnMac
+          python3 tests/arm64_x18_modes.py build/eom
       - name: Run ARM64 BusyBox smoke tests
         if: matrix.arch == 'arm64'
-        run: python3 tests/loader_regression.py build/ElfOnMac --busybox assets/busybox.elf
+        run: python3 tests/loader_regression.py build/eom --busybox assets/busybox.elf
