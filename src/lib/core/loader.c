@@ -27,6 +27,7 @@ static uint64_t elf_undyn(uint64_t v, uint64_t lo, int64_t bias) {
 #include <ctype.h>
 #include <execinfo.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <dlfcn.h>
 #include <mach/mach_vm.h>
 #include <mach/mach_port.h>
@@ -122,13 +123,28 @@ void eom_tty_save(void) {
   }
 }
 
+/* Diagnostic recoveries can return normally. If diagnostics themselves
+ * fault, never recurse through stdio, malloc or the VM registry again.
+ * This guard reduces damage; the legacy recovery body is not fully
+ * async-signal-safe and must still be audited. */
+static __thread volatile sig_atomic_t crash_depth;
+static int crash_log_fd = -1;
+static void crash_scope_leave(volatile sig_atomic_t **depth) { **depth = 0; }
+
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
-  eom_tty_restore();
-  if (getenv("EOM_CRASH_LOG")) {
-    static int opened;
-    if (!opened) { opened = 1; freopen(getenv("EOM_CRASH_LOG"), "a", stderr); }
+  if (crash_depth) {
+    static const char msg[] = "[CRASH] recursive fault in diagnostic handler\n";
+    (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    _exit(128 + sig);
   }
+  crash_depth = 1;
+  volatile sig_atomic_t *scope __attribute__((cleanup(crash_scope_leave))) = &crash_depth;
+  if (crash_log_fd >= 0 && crash_log_fd != STDERR_FILENO)
+    (void)dup2(crash_log_fd, STDERR_FILENO);
+  eom_tty_restore();
   ucontext_t *uc = (ucontext_t *)ctx;
+  if (!uc || !uc->uc_mcontext)
+    _exit(128 + sig);
 #if defined(__aarch64__) || defined(__arm64__)
   {
     extern int eom_arm64_tp_trap(uint64_t, void *);
@@ -320,13 +336,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
      * module-relative offset from the code map (same meaning as pc - bias
      * for image code) and keep the subtraction as a last resort. */
     uint64_t pc_guest = pc - (uint64_t)b, lr_guest = lr - (uint64_t)b;
-    /* Racy x18 toggle: the API traps when the thread is already in the
-     * requested state, which is harmless. Resume after the call. */
-    if (sig == SIGTRAP && eom_x18_brk_recover(pc, lr)) {
-      uc->uc_mcontext->__ss.__pc = lr;
-      arch_restore_x18_on_resume(uc);
-      return;
-    }
+    /* Custom x18 toggle traps are not recoverable merely from a nearby
+     * return address. They follow the normal fatal diagnostic path. */
     /* EOM_CRASH_SCAN: several threads may fault together; park all but the
      * first so its dump and scan are not interleaved or cut short by
      * another handler's _exit. */
@@ -1230,6 +1241,17 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
 
 static char eom_altstack_main[1 << 16];
 static void install_crash_handler(void) {
+  /* fopen/freopen and getenv are not safe in a signal handler. Open
+   * the optional log in ordinary host context instead. */
+  const char *log_path = getenv("EOM_CRASH_LOG");
+  if (crash_log_fd >= 0 && crash_log_fd != STDERR_FILENO)
+    close(crash_log_fd);
+  crash_log_fd = -1;
+  if (log_path && *log_path) {
+    crash_log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (crash_log_fd < 0)
+      perror("EOM_CRASH_LOG");
+  }
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = crash_handler;
