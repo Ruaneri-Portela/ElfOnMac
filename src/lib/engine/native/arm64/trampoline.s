@@ -289,15 +289,9 @@ _trampoline_undefined_syscall_patch_jit_top_fn:
     movk    x16, #0, lsl #48
     blr     x16                 // x0 = slice top (frame staged on guest stack)
     ldr     x17, [x0, #-16]     // cursor: next free frame top
-    /* Clamp a leaked cursor near the bottom instead of resetting to the top:
-     * resetting would reuse frames that are still active (for example the
-     * C locals of an interrupted hook). */
-    mov     x11, #0xF0000
-    sub     x11, x0, x11
-    cmp     x17, x11
-    b.hs    5f
-    mov     x17, x11
-5:  sub     x16, x17, #0x500    // frame base
+    /* The stack getter validates the cursor and exits on exhaustion.
+     * Never move the cursor upward over a live frame. */
+    sub     x16, x17, #0x500    // frame base
     str     x16, [x0, #-16]     // cursor = frame base
     str     x0, [x16, #1248]    // slice top in frame
     str     x17, [x16, #1240]   // frame top in frame
@@ -507,15 +501,9 @@ _trampoline_defined_syscall_patch_jit_top_fn:
     movk    x16, #0, lsl #48
     blr     x16                 // x0 = slice top (frame staged on guest stack)
     ldr     x17, [x0, #-16]     // cursor: next free frame top
-    /* Clamp a leaked cursor near the bottom instead of resetting to the top:
-     * resetting would reuse frames that are still active (for example the
-     * C locals of an interrupted hook). */
-    mov     x11, #0xF0000
-    sub     x11, x0, x11
-    cmp     x17, x11
-    b.hs    5f
-    mov     x17, x11
-5:  sub     x16, x17, #0x500    // frame base
+    /* The stack getter validates the cursor and exits on exhaustion.
+     * Never move the cursor upward over a live frame. */
+    sub     x16, x17, #0x500    // frame base
     str     x16, [x0, #-16]     // cursor = frame base
     str     x0, [x16, #1248]    // slice top in frame
     str     x17, [x16, #1240]   // frame top in frame
