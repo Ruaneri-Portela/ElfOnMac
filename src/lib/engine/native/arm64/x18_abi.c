@@ -245,12 +245,14 @@ int eom_x18_configure(const char *choice) {
     return -1;
   int effective = requested;
   if (requested == EOM_X18_STRATEGY_AUTO) {
-    if (custom_available())
+    /* Rewriting avoids reliance on private entitlement/SDK behavior.
+     * Native strategies remain available explicitly after strict probes. */
+    if (rewrite_available())
+      effective = EOM_X18_STRATEGY_REWRITE;
+    else if (custom_available())
       effective = EOM_X18_STRATEGY_CUSTOM;
     else if (legacy_available())
       effective = EOM_X18_STRATEGY_LEGACY;
-    else if (rewrite_available())
-      effective = EOM_X18_STRATEGY_REWRITE;
     else
       effective = EOM_X18_STRATEGY_OFF;
   } else if ((requested == EOM_X18_STRATEGY_CUSTOM && !custom_available()) ||
@@ -314,29 +316,13 @@ void eom_x18_fork_child(void) {
     os_set_custom_x18_abi_enabled(false);
 }
 
-/* os_set_custom_x18_abi_enabled() aborts with brk when the thread is already
- * in the requested state. A signal delivered between x18_set's check and the
- * call can flip the state, so treat that trap as success: the state the
- * caller wanted already holds and execution resumes after the call. */
+/* A BRK immediate and a return address near x18_set cannot establish
+ * whether the API trapped on a redundant transition, a missing entitlement,
+ * or another error. Do not resume an unverified transition. */
 int eom_x18_brk_recover(uint64_t pc, uint64_t lr) {
-#ifdef EOM_X18_ABI_API
-  uint32_t ins = 0;
-  if (!pc || !custom_api())
-    return 0;
-  memcpy(&ins, (const void *)(uintptr_t)pc, sizeof(ins));
-  if (ins != 0xd4200020u) /* brk #1 */
-    return 0;
-  uintptr_t base = (uintptr_t)&x18_set;
-  uintptr_t off = (uintptr_t)lr - base;
-  /* Bound is a window, not the exact function size: x18_set has grown past
-   * the old 0x140 constant and the optimizer is free to inline helpers.
-   * Only x18_set calls the toggle API, so a wider window is safe. */
-  return off < 0x1000 ? 1 : 0;
-#else
   (void)pc;
   (void)lr;
   return 0;
-#endif
 }
 
 #else
