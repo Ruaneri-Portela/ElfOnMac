@@ -2332,18 +2332,25 @@ static void eom_pending_attach_add(GLuint fb, GLuint rb, GLuint attach, GLuint r
  * attachment, queue it for a later replay. */
 static void eom_pending_attach_track(const char *name, uint64_t target,
                                      uint64_t attachment, uint64_t rbtarget, uint64_t rb) {
+  if (getenv("EOM_FBO_DEBUG"))
+    fprintf(stderr, "[FBO] track %s target=%#llx attach=%#llx rb=%llu\n", name,
+            (unsigned long long)target, (unsigned long long)attachment,
+            (unsigned long long)rb);
   if (strcmp(name, "glFramebufferRenderbufferEXT") &&
       strcmp(name, "glFramebufferRenderbuffer"))
     return;
   if (!rb)
     return;
   GLint fb = eom_gl_int(0x8CA6);
+  void *query = eom_gl_query_proc();
+  GLint an = query ? eom_fb_attachment_name(query, (GLenum)target, (GLenum)attachment) : -2;
+  if (getenv("EOM_FBO_DEBUG"))
+    fprintf(stderr, "[FBO] track2 fb=%d query=%p name=%d\n", (int)fb, query, (int)an);
   if (fb <= 0)
     return;
-  void *query = eom_gl_query_proc();
   if (!query)
     return;
-  if (eom_fb_attachment_name(query, (GLenum)target, (GLenum)attachment) != 0)
+  if (an != 0)
     return;
   eom_pending_attach_add((GLuint)fb, (GLuint)rb, (GLuint)attachment, (GLuint)rbtarget);
 }
