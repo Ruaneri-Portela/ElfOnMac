@@ -1,6 +1,9 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include "guest_vm.h"
+#include "guest_shared_futex.h"
+#include <fcntl.h>
+#include <stdlib.h>
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -84,6 +87,21 @@ int main(void){
   if (pthread_jit_write_protect_supported_np())
     test_jit_discard(p);
 #endif
+  /* Different virtual addresses for the same shared file must have the
+   * same futex identity, including after a protection split. */
+  char file[]="/tmp/eom-vm-futex.XXXXXX";
+  int fd=mkstemp(file); assert(fd>=0); unlink(file);
+  assert(!ftruncate(fd,2*p));
+  unsigned char *sa=eom_vm_map(NULL,2*p,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0,0);
+  unsigned char *sb=eom_vm_map(NULL,2*p,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0,0);
+  assert(sa!=MAP_FAILED&&sb!=MAP_FAILED&&sa!=sb);
+  struct eom_sf_key ka,kb;
+  assert(eom_vm_futex_key(sa+p,&ka)&&eom_vm_futex_key(sb+p,&kb));
+  assert(ka.kind==1&&ka.object==kb.object&&ka.device==kb.device&&ka.offset==kb.offset);
+  assert(!eom_vm_protect(sa+p,p,PROT_READ));
+  assert(eom_vm_futex_key(sa+p,&ka)&&ka.offset==kb.offset);
+  assert(!eom_vm_unmap(sa,2*p)&&!eom_vm_unmap(sb,2*p));
+  close(fd);
   assert(!eom_vm_register_image(host,p));
   assert(eom_vm_unmap(host,p)==-1&&errno==EPERM);
   assert(eom_vm_map(host,p,PROT_NONE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==EPERM);
