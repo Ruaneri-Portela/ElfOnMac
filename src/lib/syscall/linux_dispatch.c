@@ -6528,6 +6528,10 @@ static void registry_child(void) {
   g_guest_tid = 0;
   g_in_guest_thread = 0;
   g_clear_child_tid = NULL;
+#if defined(__x86_64__)
+  extern void eom_x86_hook_stack_after_fork(void);
+  eom_x86_hook_stack_after_fork();
+#endif
   pthread_mutex_unlock(&g_guest_threads_lock);
 }
 static void registry_setup(void) {
