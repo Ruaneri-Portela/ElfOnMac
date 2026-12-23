@@ -237,11 +237,10 @@ int eom_vm_register_image(void *addr,size_t len){
   int rc=0;
   if(vmdbg())fprintf(stderr,"[VM] register_image %#lx-%#lx\n",(unsigned long)lo,(unsigned long)hi);
   if(count>=MAX_REGIONS||overlap(lo,hi))rc=err(EINVAL);
-  /* O intervalo registrado cobre segmentos R-X e R-W da imagem (e a heap):
-   * representa memoria possuida pelo convidado, com as permissoes finas
-   * aplicadas nos mapeamentos reais. So READ fazia rseq/ptrace-POKE
-   * recusarem enderecos estaticos (.bss) validos. */
-  else insert((region){lo,hi,1 /*image*/,PROT_READ|PROT_WRITE|PROT_EXEC,0,0,0});
+  /* Loader images and the guest heap are registered while writable.
+   * Final segment/RELRO protections must go through eom_vm_protect so
+   * ownership and permissions agree with the real mappings. */
+  else insert((region){lo,hi,1 /*image*/,PROT_READ|PROT_WRITE,0,0,0});
   vm_unlock();return rc;
 }
 /* Deterministic bump allocator for debugging (EOM_FIXED_LAYOUT=1): mmap at
