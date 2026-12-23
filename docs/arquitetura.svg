@@ -49,12 +49,12 @@
   <rect x="60" y="334" width="240" height="80" rx="8" fill="white" stroke="#fbbf24"/>
   <text x="75" y="360" font-size="14" font-weight="bold">Patch 1: E9 rel32</text>
   <text x="75" y="382" font-size="12">syscall → trampoline</text>
-  <text x="75" y="402" font-size="12">cauda de 3 bytes copiada</text>
+  <text x="75" y="402" font-size="12">cauda validada copiada</text>
 
   <rect x="325" y="334" width="250" height="80" rx="8" fill="white" stroke="#fbbf24"/>
-  <text x="340" y="360" font-size="14" font-weight="bold">Patch 2: CC 90 (int3)</text>
-  <text x="340" y="382" font-size="12">SIGTRAP → trampoline JIT</text>
-  <text x="340" y="402" font-size="12">sem sobrescrever instruções</text>
+  <text x="340" y="360" font-size="14" font-weight="bold">Patch 2: E9 rel32</text>
+  <text x="340" y="382" font-size="12">prefixo → trampoline JIT</text>
+  <text x="340" y="402" font-size="12">sem fallback por interrupção</text>
 
   <rect x="60" y="436" width="515" height="80" rx="8" fill="white" stroke="#fbbf24"/>
   <text x="75" y="462" font-size="14" font-weight="bold">Trampoline gerada em bytes (C, sem .s)</text>
