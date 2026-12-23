@@ -4154,12 +4154,15 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (!valid_uctx((ucontext_t *)uctx))
     _exit(128 + sig);
 #if defined(__aarch64__) || defined(__arm64__)
+  /* Snapshot the interrupted cursor before any successful early return.
+   * Otherwise cleanup can mistake an already active stack for a newly
+   * created one and reset its cursor over a live trampoline frame. */
+  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp, &scope);
   if (eom_guest_jit_write_fault(sig, info, uctx)) {
     eom_resume_guest(uctx);
     return;
   }
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc);
-  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp, &scope);
 #else
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rip);
   jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp, &scope);
@@ -14466,7 +14469,7 @@ long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags, void 
   return fail(38);
 }
 long hook_madvise(void *addr, size_t len, int advice) {
-  long result = RET(eom_vm_advise(addr, len, advice));
+  long result = RET(eom_vm_advise_guest(addr, len, advice, g_guest_page_size));
   if (result < 0 && getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] madvise pid=%d addr=%p len=%#zx advice=%d -> %ld\n",
             getpid(), addr, len, advice, result);
@@ -14474,7 +14477,14 @@ long hook_madvise(void *addr, size_t len, int advice) {
 }
 long hook_msync(void *addr, size_t len, int flags) { return RET(eom_vm_sync(addr, len, flags)); }
 long hook_mincore(void *addr, size_t len, unsigned char *vec) {
-  return RET(eom_vm_mincore(addr, len, vec));
+  size_t gp = g_guest_page_size;
+  if (gp < 4096 || gp > 65536 || (gp & (gp - 1)) ||
+      ((uintptr_t)addr & (gp - 1)) || len > SIZE_MAX - (gp - 1))
+    return -22;
+  size_t bytes = (len + gp - 1) / gp;
+  if (bytes && (!vec || !eom_proc_vm_addr_ok((uintptr_t)vec, bytes, 1)))
+    return -14;
+  return RET(eom_vm_mincore_guest(addr, len, vec, gp));
 }
 
 static int linux_resource(int r) {

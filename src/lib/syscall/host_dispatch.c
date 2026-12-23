@@ -22,20 +22,9 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
-/* ------------------------------------------------------------------ */
-/*  errno: Linux x86_64 usa os primeiros valores do BSD.               */
-/* ------------------------------------------------------------------ */
-static int linux_errno(int e) {
-  switch (e) {
-  case ENOTSUP: return 95; /* EOPNOTSUPP no Linux */
-  case EOVERFLOW: return 75;
-  case EILSEQ: return 84;
-  case EPROTO: return 71;
-  default: return e; /* 1..34 sao identicos */
-  }
-}
-
-static long fail(void) { return -linux_errno(errno); }
+/* The shared dispatcher knows the Linux errno numbering. Darwin EAGAIN,
+ * ENOSYS, EDEADLK, socket errors and many others differ numerically. */
+static long fail(void) { return -to_linux_errno(errno); }
 
 /* ------------------------------------------------------------------ */
 /*  Flags: Linux -> macOS                                              */

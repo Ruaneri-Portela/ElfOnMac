@@ -56,12 +56,13 @@ typedef struct pending_reloc {
   const char *name;
   uint32_t tls_type;
   unsigned tls_self;
+  int tls_defined;
   uint64_t st_value, addend;
   struct pending_reloc *next;
 } pending_reloc_t;
 static pending_reloc_t *pending_relocs;
 static int pending_add(uint64_t *site, const char *name, uint32_t tls_type,
-                       unsigned tls_self, uint64_t st_value, uint64_t addend) {
+                       unsigned tls_self, uint64_t st_value, uint64_t addend, int tls_defined) {
   pending_reloc_t *p = calloc(1, sizeof(*p));
   if (!p)
     return -1;
@@ -69,6 +70,7 @@ static int pending_add(uint64_t *site, const char *name, uint32_t tls_type,
   p->name = name;
   p->tls_type = tls_type;
   p->tls_self = tls_self;
+  p->tls_defined = tls_defined;
   p->st_value = st_value;
   p->addend = addend;
   p->next = pending_relocs;
@@ -113,11 +115,14 @@ int elf_dyn_resolve_pending(void) {
     if (p->tls_type) {
       if (elf_tls_relocate &&
           !elf_tls_relocate(p->tls_type, p->site, p->tls_self, p->st_value,
-                            p->name, 0, p->addend))
+                            p->name, p->tls_defined, p->addend))
         done = 1;
     } else {
       uint64_t v = elf_dyn_resolve(p->name);
+      if (!v && elf_dyn_extra_resolve)
+        v = elf_dyn_extra_resolve(p->name);
       if (v) {
+        v += p->addend;
         memcpy(p->site, &v, sizeof(v));
         done = 1;
       }
@@ -151,6 +156,7 @@ typedef struct {
   char **needed;   /* DT_NEEDED sonames */
   int nneeded;
   const uint32_t *ghash; /* DT_GNU_HASH, for fast symbol lookup */
+  size_t ghash_span;
   Elf64_Phdr *phdr; /* program header copy (dl_iterate_phdr) */
   unsigned phnum;
   uint64_t init, init_array, init_count; /* constructors run by the stub */
@@ -347,10 +353,17 @@ static uint32_t dyn_gnu_hash(const char *s) {
 }
 static Elf64_Sym *gnu_lookup(const char *name, uint32_t h, so_t *so) {
   const uint32_t *ht = so->ghash;
-  if (!ht)
+  if (!ht || so->ghash_span < 16)
     return 0;
   uint32_t nbuckets = ht[0], symoffset = ht[1], bloom_size = ht[2],
            bloom_shift = ht[3];
+  if (!nbuckets || !bloom_size || bloom_shift >= 32 ||
+      bloom_size > (so->ghash_span - 16) / 8)
+    return 0;
+  size_t header_bytes = 16 + (size_t)bloom_size * 8;
+  if (nbuckets > (so->ghash_span - header_bytes) / 4)
+    return 0;
+  size_t chain_count = (so->ghash_span - header_bytes - (size_t)nbuckets * 4) / 4;
   const uint64_t *bloom = (const uint64_t *)(ht + 4);
   const uint32_t *buckets = (const uint32_t *)(bloom + bloom_size);
   const uint32_t *chains = buckets + nbuckets;
@@ -359,14 +372,20 @@ static Elf64_Sym *gnu_lookup(const char *name, uint32_t h, so_t *so) {
   if ((word & mask) != mask)
     return 0;
   uint32_t i = buckets[h % nbuckets];
-  if (i < symoffset)
+  if (!i || i < symoffset)
     return 0;
   /* Bound by nsym: a truncated/partial hash table must not loop forever. */
-  for (; i < so->nsym; i++) {
+  for (; i < so->nsym && (size_t)(i - symoffset) < chain_count; i++) {
     uint32_t h2 = chains[i - symoffset];
     if ((h | 1) == (h2 | 1)) {
       Elf64_Sym *s = &so->sym[i];
-      if (!strcmp(name, so->str + s->st_name))
+      unsigned bind = ELF64_ST_BIND(s->st_info);
+      unsigned vis = ELF64_ST_VISIBILITY(s->st_other);
+      if ((bind == STB_GLOBAL || bind == STB_WEAK) &&
+          (vis == STV_DEFAULT || vis == STV_PROTECTED) &&
+          s->st_name < so->strsz &&
+          memchr(so->str + s->st_name, 0, so->strsz - s->st_name) &&
+          !strcmp(name, so->str + s->st_name))
         return s;
     }
     if (h2 & 1)
@@ -456,29 +475,20 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
               (unsigned long long)so->lo, so->size);
     return -1;
   }
-  /* Register this object's TLS block with the libc stub once. */
-  if (elf_tls_active && elf_tls_active() && elf_tls_module_add && !so->tls_id) {
-    for (unsigned i = 0; i < n; i++) {
-      if (ph[i].p_type != PT_TLS || !ph[i].p_memsz) continue;
-      const uint8_t *img = image_ptr(so, ph[i].p_vaddr,
-                                     ph[i].p_filesz ? ph[i].p_filesz : 1);
-      if (!img) return -1;
-      so->tls_id = elf_tls_module_add(img, ph[i].p_filesz, ph[i].p_memsz,
-                                      ph[i].p_align, (const uint8_t *)so->sym,
-                                      (const uint8_t *)so->str, so->strsz,
-                                      (uint64_t)so->nsym);
-      if (!so->tls_id) return -1;
-      break;
-    }
-  }
   for (uint64_t off = 0; off < bytes; off += sizeof(Elf64_Rela)) {
     Elf64_Rela r;
     memcpy(&r, table + off, sizeof(r));
     uint32_t type = ELF64_R_TYPE(r.r_info);
     uint64_t index = ELF64_R_SYM(r.r_info);
     if (type == EOM_R_NONE) continue;
-    void *site = image_ptr(so, r.r_offset, sizeof(uint64_t));
-    if (!site || !loaded_range(ph, n, r.r_offset, sizeof(uint64_t), PF_W)) {
+    size_t width = sizeof(uint64_t);
+#if defined(__arm64__) || defined(__aarch64__)
+    if (type == EOM_R_TLSDESC)
+      width = 2 * sizeof(uint64_t);
+#endif
+    void *site = image_ptr(so, r.r_offset, width);
+    if (!site || !loaded_range(ph, n, r.r_offset, width, PF_W) ||
+        (r.r_offset < va + bytes && va < r.r_offset + width)) {
       if (getenv("ELFONMAC_DEBUG"))
         fprintf(stderr, "[DYN] bad reloc site=%#llx so=%s\n",
                 (unsigned long long)r.r_offset, so->name);
@@ -506,14 +516,19 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
       if (!value) value = elf_dyn_resolve(so->str + s->st_name);
       if (!value && elf_dyn_extra_resolve)
         value = elf_dyn_extra_resolve(so->str + s->st_name);
+      uint64_t addend = type == EOM_R_ABS64 ? (uint64_t)r.r_addend : 0;
+#if defined(__arm64__) || defined(__aarch64__)
+      /* AArch64 GLOB_DAT/JUMP_SLOT are S+A; x86-64 uses S. */
+      addend = (uint64_t)r.r_addend;
+#endif
       if (!value && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
         if (getenv("ELFONMAC_DEBUG"))
           fprintf(stderr, "[DYN] deferred symbol: %s\n", so->str + s->st_name);
-        if (pending_add((uint64_t *)site, so->str + s->st_name, 0, 0, 0, 0))
+        if (pending_add((uint64_t *)site, so->str + s->st_name, 0, 0, 0, addend, 0))
           return -1;
         continue;
       }
-      if (type == EOM_R_ABS64) value += (uint64_t)r.r_addend;
+      value += addend;
 #if defined(__arm64__) || defined(__aarch64__)
     } else if (type == EOM_R_TLS_TPREL64 || type == EOM_R_TLS_DTPMOD64 ||
                type == EOM_R_TLS_DTPREL64 || type == EOM_R_TLSDESC) {
@@ -524,11 +539,12 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
       int defined = index == 0 ? 1 : (s->st_shndx != SHN_UNDEF);
       const char *sym_name = index == 0 ? "" : so->str + s->st_name;
       uint64_t sym_val = index == 0 ? 0 : s->st_value;
-      if (!elf_tls_relocate ||
-          elf_tls_relocate(type, site, so->tls_id, sym_val, sym_name, defined,
+      if (!elf_tls_relocate)
+        return -1;
+      if (elf_tls_relocate(type, site, so->tls_id, sym_val, sym_name, defined,
                            (uint64_t)r.r_addend)) {
         if (pending_add((uint64_t *)site, sym_name, type, so->tls_id, sym_val,
-                        (uint64_t)r.r_addend))
+                        (uint64_t)r.r_addend, defined))
           return -1;
       }
       continue;
@@ -577,7 +593,7 @@ int elf_dyn_load(const char *path) {
   int rc = -1;
   int prev_wp = eom_jit_protect_state(NULL);
   const char *failure_stage = "ELF inspection";
-  struct stat st;
+  struct stat st = {0};
   Elf64_Ehdr eh;
   Elf64_Phdr *ph = NULL;
   so_t so = {0};
@@ -694,29 +710,51 @@ int elf_dyn_load(const char *path) {
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid dynamic table\n");
     goto done;
   }
-  so.ghash = d.gnu_hash ? image_ptr(&so, d.gnu_hash, sizeof(uint32_t)) : NULL;
   if (load_symbols(&so, &d, f, &eh, fsz, ph)) {
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid symbol tables\n");
     goto done;
   }
+  if (d.gnu_hash) {
+    size_t hash_count = 0;
+    so.ghash_span = readable_span(ph, eh.e_phnum, d.gnu_hash);
+    so.ghash = image_ptr(&so, d.gnu_hash, so.ghash_span);
+    /* Validate GNU hash even when DT_HASH provided the symbol count. */
+    if ((d.gnu_hash & 7) || !so.ghash ||
+        eom_gnu_hash_count(so.ghash, so.ghash_span, so.nsym, &hash_count))
+      goto done;
+  }
   {
     /* Keep DT_NEEDED so the libc stub can recurse into dependencies. */
-    const Elf64_Dyn *dynv = NULL;
+    const unsigned char *dynv = NULL;
+    size_t dyn_count = 0;
     for (unsigned i = 0; i < eh.e_phnum && !dynv; i++)
-      if (ph[i].p_type == PT_DYNAMIC && ph[i].p_memsz)
+      if (ph[i].p_type == PT_DYNAMIC && ph[i].p_memsz) {
         dynv = image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz);
+        dyn_count = ph[i].p_memsz / sizeof(Elf64_Dyn);
+      }
     if (dynv) {
       uint64_t init = 0, ia = 0, iasz = 0;
-      for (uint64_t i = 0; dynv[i].d_tag; i++) {
-        if (dynv[i].d_tag == DT_NEEDED)
+      for (size_t i = 0; i < dyn_count; i++) {
+        Elf64_Dyn entry;
+        memcpy(&entry, dynv + i * sizeof(entry), sizeof(entry));
+        if (entry.d_tag == DT_NULL) break;
+        uint64_t val = entry.d_un.d_val;
+        if (entry.d_tag == DT_NEEDED) {
+          if (val >= so.strsz || !memchr(so.str + val, 0, so.strsz - val) ||
+              !so.str[val] || so.nneeded == INT_MAX)
+            goto done;
           so.nneeded++;
-        else if (dynv[i].d_tag == DT_INIT)
-          init = dynv[i].d_un.d_val;
-        else if (dynv[i].d_tag == DT_INIT_ARRAY)
-          ia = dynv[i].d_un.d_val;
-        else if (dynv[i].d_tag == DT_INIT_ARRAYSZ)
-          iasz = dynv[i].d_un.d_val;
+        } else if (entry.d_tag == DT_INIT)
+          init = val;
+        else if (entry.d_tag == DT_INIT_ARRAY)
+          ia = val;
+        else if (entry.d_tag == DT_INIT_ARRAYSZ)
+          iasz = val;
       }
+      if ((init && !loaded_range(ph, eh.e_phnum, init, 1, PF_X)) ||
+          (iasz % sizeof(uint64_t)) ||
+          (iasz && (!ia || !loaded_range(ph, eh.e_phnum, ia, iasz, PF_R))))
+        goto done;
       /* Store runtime addresses: vaddrs are relative to the load bias. */
       so.init = init ? (uintptr_t)so.base - so.lo + init : 0;
       so.init_array = ia ? (uintptr_t)so.base - so.lo + ia : 0;
@@ -724,10 +762,14 @@ int elf_dyn_load(const char *path) {
       if (so.nneeded) {
         so.needed = calloc((size_t)so.nneeded, sizeof(*so.needed));
         int k = 0;
-        for (uint64_t i = 0; so.needed && dynv[i].d_tag; i++)
-          if (dynv[i].d_tag == DT_NEEDED)
-            so.needed[k++] = so.str + dynv[i].d_un.d_val;
         if (!so.needed) { so.nneeded = 0; goto done; }
+        for (size_t i = 0; i < dyn_count; i++) {
+          Elf64_Dyn entry;
+          memcpy(&entry, dynv + i * sizeof(entry), sizeof(entry));
+          if (entry.d_tag == DT_NULL) break;
+          if (entry.d_tag == DT_NEEDED)
+            so.needed[k++] = so.str + entry.d_un.d_val;
+        }
       }
     }
   }
@@ -736,6 +778,24 @@ int elf_dyn_load(const char *path) {
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[DYN] unsupported relocation table format\n");
     goto done;
+  }
+  /* Register PT_TLS even for objects without a RELA/PLT table. */
+  if (elf_tls_active && elf_tls_active() && elf_tls_module_add) {
+    for (unsigned i = 0; i < eh.e_phnum; i++) {
+      if (ph[i].p_type != PT_TLS || !ph[i].p_memsz) continue;
+      uint64_t align = ph[i].p_align;
+      if (so.tls_id || ph[i].p_filesz > ph[i].p_memsz ||
+          (align && (align & (align - 1))) ||
+          !loaded_range(ph, eh.e_phnum, ph[i].p_vaddr, ph[i].p_memsz, PF_R))
+        goto done;
+      const uint8_t *img = image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz);
+      if (!img) goto done;
+      so.tls_id = elf_tls_module_add(img, ph[i].p_filesz, ph[i].p_memsz,
+                                    align, (const uint8_t *)so.sym,
+                                    (const uint8_t *)so.str, so.strsz,
+                                    (uint64_t)so.nsym);
+      if (!so.tls_id) goto done;
+    }
   }
   if (relocate_relr(&so,ph,eh.e_phnum,&d)) {
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] invalid RELR table\n");
@@ -818,6 +878,7 @@ done:
     if (so.base) munmap(so.base, so.size);
     free(so.name);
     free(so.phdr);
+    free(so.needed);
     if (getenv("ELFONMAC_DEBUG")) fprintf(stderr, "[DYN] rejected shim: %s\n", path);
   }
   free(page_prot);
@@ -903,7 +964,8 @@ uint64_t elf_dyn_resolve_in(int idx, const char *name) {
   so_t *so = &sos[idx];
   if (so->ghash) {
     Elf64_Sym *s = gnu_lookup(name, dyn_gnu_hash(name), so);
-    return s ? symbol_value(so, s) : 0;
+    uint64_t v = s ? symbol_value(so, s) : 0;
+    if (v) return v;
   }
   for (size_t k = 0; k < so->nsym; k++) {
     Elf64_Sym *s = &so->sym[k];

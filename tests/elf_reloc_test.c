@@ -14,6 +14,8 @@ int main(void){
   assert(eom_gnu_hash_count(hash,sizeof(hash),4,&n)==-1);
   hash[7]=0;hash[6]=0;
   assert(!eom_gnu_hash_count(hash,sizeof(hash),16,&n)&&n==2);
+  hash[3]=32;assert(eom_gnu_hash_count(hash,sizeof(hash),16,&n)==-1);
+  hash[3]=5;
   hash[2]=3;assert(eom_gnu_hash_count(hash,sizeof(hash),16,&n)==-1);
   uint64_t relr[]={0x1000,1|(1ULL<<1)|(1ULL<<3),0x1200};
   image[0]=10;image[1]=20;image[3]=30;image[64]=40;

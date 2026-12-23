@@ -9,7 +9,7 @@ int eom_gnu_hash_count(const void *table,size_t bytes,size_t max_symbols,size_t 
   if(max_symbols>MAX_SYMBOLS)max_symbols=MAX_SYMBOLS;
   const unsigned char *p=table;
   uint32_t buckets=u32(p),first=u32(p+4),bloom=u32(p+8),shift=u32(p+12);
-  if(!buckets||!bloom||(bloom&(bloom-1))||shift>=64||first>max_symbols)return -1;
+  if(!buckets||!bloom||(bloom&(bloom-1))||shift>=32||first>max_symbols)return -1;
   if(bloom>(bytes-16)/8)return -1;
   size_t off=16+(size_t)bloom*8;
   if(buckets>(bytes-off)/4||buckets>MAX_SYMBOLS)return -1;

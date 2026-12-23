@@ -57,4 +57,12 @@ Guest fork uses a session launch budget; thread IDs are assigned before child en
 
 The VM registry tracks guest mappings and restricts destructive hooks. Local futexes use an in-process pthread queue; registered MAP_SHARED futexes use a broker implementing wait/wake, bitsets, requeue and WAKE_OP; native Linux-conformance validation remains outstanding. Ordinary mmap hints are non-destructive; fault-context registry queries fail on contention or reentry. The supervisor is optional and independent of the loader; it samples a process group, not a hard sandbox.
 
+### Native runtime integrity
+
+- On compatible Intel hosts the hook-stack lookup is assembly-only, before SIMD/FP spills and host C calls; `EOM_X86_LEGACY_STACK=1` retains the older getter for diagnostics. The guest GPR frame still needs valid guest stack space below the red zone.
+- Native worker mappings are reclaimed after a host pthread join. Nested signal scopes preserve their prior JIT cursor even when a write fault is recovered early.
+- The Linux errno translation is shared by both syscall dispatch paths. Crash-log files are opened before signal installation; recursive diagnostic faults terminate instead of re-entering stdio. The diagnostic body is not fully async-signal-safe.
+- `MADV_DONTNEED` never remaps a partial host page: writable ordinary subranges are zeroed in place; unsupported read-only or JIT subranges return ENOTSUP. This preserves neighbouring bytes but does not decommit partial host pages. `mincore` emits one residency byte per advertised guest page; residency cannot be measured independently below host page granularity. Full Linux subpage mmap/munmap and hardware permission parity remain incomplete.
+- The minimal dynamic loader validates GNU hash, dependency and constructor metadata and the complete two-word TLSDESC target. Deferred relocations retain their addends and TLS definition state. PT_TLS registration no longer depends on a nonempty relocation table. General IFUNC resolution and full x86-64 dynamic TLS are not implemented.
+
 See [Process startup](PROCESS_STARTUP.md) for ABI details and [Compatibility](COMPATIBILITY.md) for validation status.
