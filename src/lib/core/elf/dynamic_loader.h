@@ -18,5 +18,9 @@ size_t elf_dyn_object_size(int index);
 /* Optional resolver installed by the libc stub so guest runtime libraries
  * loaded through the VFS can bind the stub's symbols. */
 extern uint64_t (*elf_dyn_extra_resolve)(const char *name);
+/* Optional ABI-aware resolver invocation. Install before loading IFUNC
+ * objects; finalize only after their dependency graph is mapped. */
+extern int (*elf_dyn_ifunc_invoke)(uintptr_t resolver,uint64_t *result);
+int elf_dyn_finalize_ifunc(void);
 
 #endif
