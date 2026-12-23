@@ -223,7 +223,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | **JIT / x18** | |
 | `EOM_X18_REWRITE=1` | Seleciona a estratégia de reescrita (igual a `--x18=rewrite`) |
 | `EOM_X18_SHADOW=0` | Desativa os trampolins de shadow de x18 dentro da estratégia de reescrita |
-| `EOM_X18_MODE=MODE` | Estratégia x18: `auto` (custom, legado, reescrita), `custom`, `legado`, `reescrita`, `off`; igual a `--x18` (veja [ARM64 x18](arm64-x18.pt-BR.md)) |
+| `EOM_X18_MODE=MODE` | Estratégia x18: `auto` (rewrite, custom, legacy), `custom`, `legado`, `reescrita`, `off`; igual a `--x18` (veja [ARM64 x18](arm64-x18.pt-BR.md)) |
 | `EOM_X18_REWRITE_LIBS=1` | Aplica o rewriter às bibliotecas |
 | `EOM_X18_REWRITE_DEBUG=1` | Rastros do rewriter |
 | `EOM_X18_NO_CACHE=1` | Desativa o cache da lista de patches do rewriter |
