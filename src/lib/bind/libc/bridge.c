@@ -3494,7 +3494,6 @@ static void *guest_dlopen(const char *filename,int flags) {
   LIBC_HOST_TLS_GUARD;
   (void)flags;
   if(!filename)return GUEST_SELF_HANDLE;
-  if(!filename)return GUEST_SELF_HANDLE;
   if(eom_openal_soname(filename) && eom_openal_available())return GUEST_OPENAL_HANDLE;
   {
     extern int eom_libc_dlopen(const char *name);
@@ -3573,6 +3572,13 @@ static void *guest_dlsym(void *handle,const char *symbol) {
 static int guest_dlclose(void *handle) {
   LIBC_HOST_TLS_GUARD;
   if(handle==GUEST_SELF_HANDLE||handle==GUEST_OPENAL_HANDLE)return 0;
+  if (((uintptr_t)handle & ~(uintptr_t)0x00ffffffu) == 0x45000000u) {
+    extern uintptr_t elf_dyn_object_base(int);
+    int idx=(int)((uintptr_t)handle & 0xffffffu)-1;
+    /* Objects are retained because dependent relocations/TLS may reference
+     * them. This is NODELETE-style close, not destructor/unload support. */
+    if (idx>=0 && elf_dyn_object_base(idx)) return 0;
+  }
   guest_dl_error_pending=1;
   return -1;
 }
