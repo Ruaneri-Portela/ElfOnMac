@@ -16147,60 +16147,65 @@ struct eom_futex_waitv {
   uint32_t flags;
   uint32_t reserved;
 };
-long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags, const struct timespec *timeout,
-                      int clkid) {
-  (void)clkid;
-  if (!waiters || !nr || nr > 128)
-    return fail(22);
-  struct eom_futex_waitv *w = waiters;
-  uint64_t deadline = 0;
-  int has = timeout != NULL;
-  clockid_t hc = (flags & 256) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
-  if (has) {
-    if (timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
-      return fail(22);
-    deadline = (uint64_t)timeout->tv_sec * 1000000000ull + (uint64_t)timeout->tv_nsec;
-    struct timespec now;
-    clock_gettime(hc, &now);
-    if ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec >= deadline)
-      return fail(11); /* ETIMEDOUT */
-  }
-  /* Checagem inicial atomica: qualquer valor diferente -> EAGAIN. */
+/* Only the Linux 32-bit futex size is implemented by the backends. */
+static int futex2_flags_ok(unsigned flags) {
+  return (flags & ~128u) == 2u;
+}
+static int futex2_clock(int clkid, clockid_t *host) {
+  if (clkid == 0) { *host = CLOCK_REALTIME; return 1; }
+  if (clkid == 1) { *host = CLOCK_MONOTONIC; return 1; }
+  return 0;
+}
+static int futex2_word_ok(uint64_t addr) {
+  return addr && !(addr & 3) && eom_proc_vm_addr_ok((uintptr_t)addr, 4, 0);
+}
+static int futex2_copy_vector(void *waiters, unsigned nr, struct eom_futex_waitv *out) {
+  if (!waiters || !nr || nr > 128) return -22;
+  if (!eom_proc_vm_addr_ok((uintptr_t)waiters, nr * sizeof(*out), 0)) return -14;
+  memcpy(out, waiters, nr * sizeof(*out));
   for (unsigned i = 0; i < nr; i++) {
-    uint32_t cur = 0;
-    memcpy(&cur, (void *)(uintptr_t)w[i].uaddr, 4);
-    if (cur != (uint32_t)w[i].val)
-      return fail(11);
+    if (out[i].reserved || !futex2_flags_ok(out[i].flags) ||
+        out[i].val > UINT32_MAX || (out[i].uaddr & 3)) return -22;
+    if (!futex2_word_ok(out[i].uaddr)) return -14;
   }
-  for (;;) {
-    for (unsigned i = 0; i < nr; i++) {
-      struct timespec slice = {0, 10000000};
-      if (has) {
-        struct timespec now;
-        clock_gettime(hc, &now);
-        uint64_t n = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-        if (n >= deadline)
-          return fail(11);
-        uint64_t rem = deadline - n;
-        if (rem < 10000000) {
-          slice.tv_sec = (time_t)(rem / 1000000000ull);
-          slice.tv_nsec = (long)(rem % 1000000000ull);
-        }
-      }
-      int op = (int)(w[i].flags & 128); /* FUTEX_PRIVATE_FLAG */
-      long r = hook_futex((void *)(uintptr_t)w[i].uaddr, op, (int)w[i].val, &slice, NULL, 0);
-      if (r == 0 || r == -11)
-        return (long)i; /* acordado / valor mudou */
-      if (r != -110 && r != -4)
-        return r;
-      if (r == -110 && has) {
-        struct timespec now;
-        clock_gettime(hc, &now);
-        if ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec >= deadline)
-          return fail(11);
-      }
+  return 0;
+}
+long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
+                      const struct timespec *timeout, int clkid) {
+  if (flags) return -22;
+  struct eom_futex_waitv w[128];
+  int rc = futex2_copy_vector(waiters, nr, w);
+  if (rc) return rc;
+  clockid_t hc = CLOCK_MONOTONIC;
+  struct timespec deadline;
+  if (timeout) {
+    if (!futex2_clock(clkid, &hc)) return -22;
+    if (!eom_proc_vm_addr_ok((uintptr_t)timeout, sizeof(deadline), 0)) return -14;
+    memcpy(&deadline, timeout, sizeof(deadline));
+    if (deadline.tv_sec < 0 || deadline.tv_nsec < 0 ||
+        deadline.tv_nsec >= 1000000000L) return -22;
+  }
+  if (nr == 1) {
+    int op = FUTEX_WAIT_BITSET | (w[0].flags & FUTEX_PRIVATE_FLAG);
+    if (timeout && clkid == 0) op |= FUTEX_CLOCK_REALTIME;
+    return hook_futex((void *)(uintptr_t)w[0].uaddr, op, (int)w[0].val,
+                      timeout ? &deadline : NULL, NULL, -1);
+  }
+  struct eom_futex_vector vec[128];
+  for (unsigned i = 0; i < nr; i++) {
+    /* A process-shared vector needs one atomic registration across broker
+     * slots. Do not fake that guarantee with sequential timed sleeps. */
+    if (!(w[i].flags & FUTEX_PRIVATE_FLAG)) {
+      int shared = eom_vm_futex_shared((void *)(uintptr_t)w[i].uaddr);
+      if (shared < 0) return -14;
+      if (shared) return -38;
     }
+    vec[i] = (struct eom_futex_vector){(uint32_t *)(uintptr_t)w[i].uaddr,
+                                      (uint32_t)w[i].val};
   }
+  tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  elf_futex_set_tid(g_guest_tid ? g_guest_tid : (int)getpid());
+  return elf_futex_waitv(vec, nr, timeout ? &deadline : NULL, hc);
 }
 
 /* ---- rseq: registro por thread --------------------------------------
@@ -18882,26 +18887,44 @@ long hook_bpf(int cmd, void *attr, unsigned int size) {
   }
 }
 
-/* ---- futex_wake/wait/requeue (ABI nova, 454-456) --------------------
- * Mapeiam para o futex(2) classico; a mascara de bitset e ignorada (o
- * conjunto de waiters do host nao filtra por bits). */
-long hook_futex_wake(void *uaddr, unsigned int flags, int nr_wake, unsigned long mask) {
-  (void)mask;
-  int op = 1 | ((flags & 128) ? 128 : 0); /* FUTEX_WAKE[_PRIVATE] */
-  return hook_futex(uaddr, op, nr_wake, NULL, NULL, 0);
+/* Linux futex2 syscalls 454-456. Mask is a 32-bit bitset; timeouts
+ * use the Linux clock number and are absolute, like FUTEX_WAIT_BITSET. */
+long hook_futex_wake(void *uaddr, unsigned long mask, int nr_wake,
+                     unsigned int flags) {
+  if (!futex2_flags_ok(flags) || !mask || mask > UINT32_MAX ||
+      nr_wake < 0 || ((uintptr_t)uaddr & 3)) return -22;
+  if (!futex2_word_ok((uintptr_t)uaddr)) return -14;
+  return hook_futex(uaddr, FUTEX_WAKE_BITSET | (flags & FUTEX_PRIVATE_FLAG),
+                    nr_wake, NULL, NULL, (int)mask);
 }
-long hook_futex_wait(void *uaddr, unsigned long val, unsigned long mask, unsigned int flags,
-                     const struct timespec *timeout, int clockid) {
-  (void)mask;
-  (void)clockid;
-  int op = ((flags & 128) ? 128 : 0); /* FUTEX_WAIT[_PRIVATE] */
-  return hook_futex(uaddr, op, (int)val, (void *)timeout, NULL, 0);
+long hook_futex_wait(void *uaddr, unsigned long val, unsigned long mask,
+                     unsigned int flags, const struct timespec *timeout, int clockid) {
+  if (!futex2_flags_ok(flags) || val > UINT32_MAX || !mask ||
+      mask > UINT32_MAX || ((uintptr_t)uaddr & 3)) return -22;
+  if (!futex2_word_ok((uintptr_t)uaddr)) return -14;
+  struct timespec deadline;
+  clockid_t hc;
+  if (timeout) {
+    if (!futex2_clock(clockid, &hc)) return -22;
+    if (!eom_proc_vm_addr_ok((uintptr_t)timeout, sizeof(deadline), 0)) return -14;
+    memcpy(&deadline, timeout, sizeof(deadline));
+    if (deadline.tv_sec < 0 || deadline.tv_nsec < 0 ||
+        deadline.tv_nsec >= 1000000000L) return -22;
+  }
+  int op = FUTEX_WAIT_BITSET | (flags & FUTEX_PRIVATE_FLAG);
+  if (timeout && clockid == 0) op |= FUTEX_CLOCK_REALTIME;
+  return hook_futex(uaddr, op, (int)val, timeout ? &deadline : NULL, NULL, (int)mask);
 }
-long hook_futex_requeue(void *uaddr, unsigned int flags, int nr_wake, int nr_requeue, void *uaddr2,
-                        unsigned long mask) {
-  (void)mask;
-  int op = 3 | ((flags & 128) ? 128 : 0); /* FUTEX_REQUEUE[_PRIVATE] */
-  return hook_futex(uaddr, op, nr_wake, NULL, uaddr2, nr_requeue);
+long hook_futex_requeue(void *waiters, unsigned int flags, int nr_wake, int nr_requeue) {
+  if (flags || nr_wake < 0 || nr_requeue < 0) return -22;
+  struct eom_futex_waitv w[2];
+  int rc = futex2_copy_vector(waiters, 2, w);
+  if (rc) return rc;
+  if (w[0].flags != w[1].flags || w[0].uaddr == w[1].uaddr) return -22;
+  return hook_futex((void *)(uintptr_t)w[0].uaddr,
+                    FUTEX_CMP_REQUEUE | (w[0].flags & FUTEX_PRIVATE_FLAG),
+                    nr_wake, (void *)(uintptr_t)nr_requeue,
+                    (void *)(uintptr_t)w[1].uaddr, (int)w[0].val);
 }
 
 /* ---- vhangup/restart_syscall/rt_sigqueueinfo ------------------------ */
