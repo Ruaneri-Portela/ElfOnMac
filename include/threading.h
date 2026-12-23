@@ -44,6 +44,12 @@ void elf_futex_set_frame(uintptr_t fp);
 int elf_futex(uint32_t *uaddr, int op, uint32_t val,
               const struct timespec *timeout, uintptr_t val2, int bitset);
 
+/* Atomic local wait on up to 128 addresses; returns the woken index or
+ * a negative Linux errno. The dispatcher validates guest memory first. */
+struct eom_futex_vector { uint32_t *addr; uint32_t val; };
+int elf_futex_waitv(const struct eom_futex_vector *vec, unsigned nr,
+                    const struct timespec *deadline, clockid_t clock);
+
 /* Futex com heranca de prioridade (LOCK_PI/UNLOCK_PI/TRYLOCK_PI): o dono
  * e o tid do convidado gravado na propria palavra. Retorna 0, -EOWNERDEAD,
  * -EDEADLK, -EWOULDBLOCK, -ETIMEDOUT ou -EPERM. */
