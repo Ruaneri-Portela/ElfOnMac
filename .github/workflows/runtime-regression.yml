@@ -17,9 +17,9 @@ jobs:
       - name: Configure portable tests
         run: cmake -S . -B build-ci -DEOM_PORTABLE_TESTS_ONLY=ON -DEOM_TEST_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug
       - name: Build portable runtime regressions
-        run: cmake --build build-ci --parallel 2 --target threading_test elf_reloc_test native_thread_reaper_test
+        run: cmake --build build-ci --parallel 2 --target threading_test elf_reloc_test guest_tls_layout_test native_thread_reaper_test
       - name: Test portable runtime
-        run: ctest --test-dir build-ci --output-on-failure -R '^(threading|elf_reloc|native_thread_reaper)_regression$'
+        run: ctest --test-dir build-ci --output-on-failure -R '^(threading|elf_reloc|guest_tls_layout|native_thread_reaper)_regression$'
 
   darwin-runtime:
     runs-on: macos-latest
@@ -33,6 +33,6 @@ jobs:
       - name: Configure Darwin regressions
         run: cmake -S . -B build-ci -DEOM_PORTABLE_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
       - name: Build Darwin runtime regressions
-        run: cmake --build build-ci --parallel 2 --target threading_test futex_interrupt_test guest_shared_futex_test guest_vm_test subpage_vm_test elf_reloc_test dynload_test native_thread_reaper_test
+        run: cmake --build build-ci --parallel 2 --target threading_test futex_interrupt_test guest_shared_futex_test guest_vm_test subpage_vm_test elf_reloc_test guest_tls_layout_test dynload_test native_thread_reaper_test
       - name: Test Darwin runtime
-        run: ctest --test-dir build-ci --output-on-failure -R '^(threading|futex_interrupt|guest_shared_futex|guest_vm|subpage_vm|elf_reloc|dynload|native_thread_reaper)_regression$'
+        run: ctest --test-dir build-ci --output-on-failure -R '^(threading|futex_interrupt|guest_shared_futex|guest_vm|subpage_vm|elf_reloc|guest_tls_layout|dynload|native_thread_reaper)_regression$'
