@@ -629,6 +629,10 @@ static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
   if (op > EOM_FUTEX_OP_XOR || cmp > EOM_FUTEX_OP_CMP_GE)
     return fail(ENOSYS);
   if (nr_wake2 > INT32_MAX) return fail(EINVAL);
+  struct eom_sf_key key, key2;
+  sf_key(addr, &key);
+  sf_key(addr2, &key2);
+  int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
   sf_lock(r);
   uint32_t old = 0, neu = 0;
   for (;;) {
@@ -657,10 +661,6 @@ static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
   default: sf_unlock(r); return fail(ENOSYS);
   }
   eom_sf_claimed c = {.n = 0};
-  struct eom_sf_key key, key2;
-  sf_key(addr, &key);
-  sf_key(addr2, &key2);
-  int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
   sf_claim_locked(r, b1, key, nr_wake, UINT32_MAX, &c);
   if (cond)
     sf_claim_locked(r, b2, key2, nr_wake2, UINT32_MAX, &c);
