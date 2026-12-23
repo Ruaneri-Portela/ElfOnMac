@@ -264,25 +264,6 @@ static void *fixed_alloc(size_t n,int prot,int flags,int fd,off_t off){
   return MAP_FAILED;
 }
 
-/* True when [addr, addr+len) has no host mapping: the only case where a guest
- * hint can be honoured with MAP_FIXED without replacing anything. */
-static int host_range_free(uintptr_t addr,size_t len){
-  if (len > UINTPTR_MAX - addr)
-    return 0;
-  mach_vm_address_t region = addr;
-  mach_vm_size_t size = 0;
-  vm_region_basic_info_data_64_t info;
-  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-  mach_port_t object = MACH_PORT_NULL;
-  kern_return_t kr = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info, &count, &object);
-  if (object != MACH_PORT_NULL)
-    mach_port_deallocate(mach_task_self(), object);
-  /* The first mapping at or after addr is enough. Advancing past an
-   * overlapping mapping can mistake the following gap for a free range. */
-  return kr == KERN_INVALID_ADDRESS || (kr == KERN_SUCCESS && region >= addr + len);
-}
-
 static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace,
                     size_t padding){
   pthread_once(&once,init_once);
@@ -302,14 +283,10 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     if(!addr||overlap(lo,hi)){errno=EEXIST;goto done;}
     /* Never use destructive MAP_FIXED for a new address. */
     flags&=~MAP_FIXED;fixed=0;honor_hint=1;
-  }else if(!fixed&&addr&&!((uintptr_t)addr%page)&&
-           !overlap((uintptr_t)addr,(uintptr_t)addr+n)&&
-           host_range_free((uintptr_t)addr,n)){
-    /* Honour a plain hint (V8 places its CodeRange relative to the cage and
-     * rejects a far address with OOM). Only when the range is free for this
-     * guest and unmapped on the host, so MAP_FIXED replaces nothing. */
-    flags|=MAP_FIXED;
   }else if(fixed){
+    /* Only explicitly requested MAP_FIXED over guest-owned memory may
+     * replace mappings. A plain hint must remain non-destructive: a host
+     * allocation could occupy a previously free range before mmap. */
     int cov = covered(lo,hi,1,0,0);
     if(getenv("ELFONMAC_DEBUG"))
       fprintf(stderr,"[VM-FIX] pid=%d addr=%#lx len=%#zx prot=%d covered=%d\n",
