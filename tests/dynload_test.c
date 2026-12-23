@@ -28,20 +28,23 @@ static unsigned char bytes[2048];
 #define EOM_TEST_RELATIVE R_AARCH64_RELATIVE
 #define EOM_TEST_JUMP_SLOT R_AARCH64_JUMP_SLOT
 #define EOM_TEST_ABS64 R_AARCH64_ABS64
+#define EOM_TEST_IRELATIVE R_AARCH64_IRELATIVE
 #else
 #define EOM_TEST_MACHINE EM_X86_64
 #define EOM_TEST_WRONG_MACHINE EM_AARCH64
 #define EOM_TEST_RELATIVE R_X86_64_RELATIVE
 #define EOM_TEST_JUMP_SLOT R_X86_64_JUMP_SLOT
 #define EOM_TEST_ABS64 R_X86_64_64
+#define EOM_TEST_IRELATIVE R_X86_64_IRELATIVE
 #endif
 
+static int allow_exec, resolver_calls;
 int arch_machine(void) { return EOM_TEST_MACHINE; }
 void arch_patch_module(void *base, uint64_t lo, size_t size) {
   (void)base;
   (void)lo;
   (void)size;
-  assert(!"data-only test fixture must not be patched");
+  assert(allow_exec && "data-only test fixture must not be patched");
 }
 /* The loader rescans ISA lists of the interpreter on both architectures;
  * this data-only fixture must never reach that code. */
@@ -139,6 +142,48 @@ static void fixture(int bad, int modern) {
   memcpy(bytes + DATA, &data, sizeof(data));
 }
 
+static int fake_ifunc(uintptr_t resolver,uint64_t *result) {
+  resolver_calls++;
+  *result=resolver+8; /* the fixture marks both addresses executable */
+  return 0;
+}
+static void test_ifunc(void) {
+  size_t page=(size_t)sysconf(_SC_PAGESIZE);
+  assert(page>=4096&&page<=VA);
+  fixture(0,0);
+  memcpy(bytes+STR,"\0pick\0func\0plt\0",15);
+  Elf64_Ehdr eh;memcpy(&eh,bytes,sizeof(eh));eh.e_phnum=3;
+  memcpy(bytes,&eh,sizeof(eh));
+  Elf64_Phdr exec={.p_type=PT_LOAD,.p_flags=PF_R|PF_X,.p_offset=page,
+                  .p_vaddr=VA+page,.p_filesz=16,.p_memsz=16,.p_align=page};
+  memcpy(bytes+eh.e_phoff+2*sizeof(exec),&exec,sizeof(exec));
+  Elf64_Sym sym;memcpy(&sym,bytes+SYM+2*sizeof(sym),sizeof(sym));
+  sym.st_info=ELF64_ST_INFO(STB_GLOBAL,STT_GNU_IFUNC);
+  sym.st_value=VA+page;sym.st_size=8;
+  memcpy(bytes+SYM+2*sizeof(sym),&sym,sizeof(sym));
+  Elf64_Rela rel={.r_offset=VA+SLOT,.r_info=ELF64_R_INFO(0,EOM_TEST_IRELATIVE),
+                  .r_addend=VA+page};
+  memcpy(bytes+RELA,&rel,sizeof(rel));
+  char path[]="/tmp/elfonmac-ifunc-shim-XXXXXX";
+  int fd=mkstemp(path);assert(fd>=0);
+  assert(write(fd,bytes,sizeof(bytes))==sizeof(bytes));
+  assert(!ftruncate(fd,(off_t)page+16));
+  close(fd);
+  assert(elf_dyn_load(path)==-1); /* no invoker installed */
+  allow_exec=1;
+  elf_dyn_ifunc_invoke=fake_ifunc;
+  assert(!elf_dyn_load(path)&&resolver_calls==0);
+  assert(!elf_dyn_resolve("func"));
+  assert(!elf_dyn_finalize_ifunc()&&resolver_calls==1);
+  uint64_t pick=elf_dyn_resolve("pick"),fn=elf_dyn_resolve("func"),actual;
+  assert(pick&&fn);
+  memcpy(&actual,(void *)(uintptr_t)pick,8);assert(actual==fn);
+  memcpy(&actual,(void *)(uintptr_t)(pick+PLT-SLOT),8);assert(actual==fn);
+  assert(!elf_dyn_finalize_ifunc()&&resolver_calls==1);
+  elf_dyn_ifunc_invoke=NULL;
+  allow_exec=0;
+  unlink(path);
+}
 int main(void) {
   char path[] = "/tmp/elfonmac-shim-test-XXXXXX";
   int fd = mkstemp(path);
@@ -219,6 +264,7 @@ int main(void) {
   assert(actual == late + 7);
   unlink(waiting);
   unlink(provider);
+  test_ifunc();
   puts("shim loader regression tests passed");
   return 0;
 }
