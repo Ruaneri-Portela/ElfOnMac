@@ -8,12 +8,30 @@ personalities:
 ```text
 MacRuntimeCore (mrc)      shared: address space, threads, signals, thunks, engines
         |
-        +-- ElfOnMac (EOM)   Linux personality  -> ELF i386 / x86-64 / ARM64
-        +-- MachOnMac (MOM)  Darwin personality -> Mach-O i386 / x86-64 / universal
+        +-- ElfOnMac (EOM)   Linux personality  -> ELF64 ARM64 / x86-64
+        +-- MachOnMac (MOM)  Darwin personality -> Mach-O ARM64 / x86-64 / i386
         |
         +-- engines: native ARM64, native AMD64, FEX, Hypervisor.framework
         +-- hardware: OpenGL/Metal/OpenCL/IOSurface/VideoToolbox/CoreAudio
 ```
+
+## Target execution matrix
+
+| Runtime/build | Guest application | Intended engine | Current status |
+| --- | --- | --- | --- |
+| EOM on ARM64 macOS | Linux AArch64 ELF64 | Native ARM64 | Existing native path; broad application compatibility is still partial |
+| EOM x86-64 build on Apple Silicon | Linux x86-64 ELF64 | macOS Rosetta for the EOM process, native x86-64 guest | Existing route; it is not cross-ISA execution inside the ARM64 EOM process |
+| EOM ARM64 build | Linux x86-64 ELF64 | FEX | Goal; FEX is not integrated into EOM yet |
+| EOM ARM64 build | Linux i386 ELF32 | FEX | Goal; EOM currently has an ELF64 loader and no 32-bit Linux syscall ABI |
+| EOM on Intel macOS | Linux x86-64 ELF64 | Native AMD64 | Existing native build path |
+| MOM ARM64 build | macOS ARM64 Mach-O | Native ARM64 | Partial |
+| MOM ARM64 build | macOS x86-64/i386 Mach-O | FEXCore-Darwin | Freestanding fixtures and selected x86-64 shim cases pass; this is not yet general app compatibility |
+
+Rosetta for Linux runs Linux x86-64 binaries inside an ARM Linux VM; it is
+not the in-process, no-VM path for EOM. The ARM64 EOM goal therefore needs a
+Linux-aware FEX engine, while the separate x86-64 EOM build remains the
+Rosetta-based alternative. MOM is built for ARM64 hosts and uses FEXCore-Darwin
+for Intel Mach-O guests.
 
 ## Where the projects live today
 
@@ -38,10 +56,10 @@ not mean the phase is complete.
 | 1. MacRuntimeCore | PARTIAL | C API: status, log, platform, hardware, guest memory v0, engine/personality interfaces; EOM consumes MRC for deadline arithmetic; MRC regressions pass |
 | 2. FEX-Darwin | PARTIAL | FEXCore-Darwin from the `momo5502/FEX` fork builds as `libFEXCore.dylib`; `libmomfex.dylib` adapts it to the `mom_fex_*` ABI and executes a freestanding x86-64 Mach-O |
 | 3. Memory | PARTIAL | `mrc_guest_as`: 4 KiB guest pages over 16 KiB hosts with per-host-page protection tracking and explicit rejection of unsafe partial protect/unmap; JIT invalidation and fault-based software checks are next |
-| 4. FEX in EOM | NOT STARTED | Depends on phase 2 |
-| 5. MOM AMD64 | PARTIAL | Mach-O 32/64 parser, universal slices, loader with per-host-page protection, Darwin initial stack, native ARM64 execution, x86-64 freestanding execution through FEXCore-Darwin, plus the real import-free `/usr/bin/true` and `/bin/echo` with the libSystem shim; Darwin personality (guest fd table, BSD dispatch, virtual Mach ports/messages, named trap table, BRK/SIGTRAP syscall bridge, native/FEX engine ABI); real libSystem and commpage are not implemented |
+| 4. FEX in EOM | NOT STARTED | MOM's FEX adapter dispatches Darwin syscalls; EOM needs its own Linux syscall bridge. Linux x86-64 is the first target; i386 also requires ELF32 loading and the 32-bit Linux syscall ABI |
+| 5. MOM AMD64 | PARTIAL | ARM64-hosted FEX execution for x86-64 freestanding Mach-O, explicit `mom run --cpu x86_64` slice selection, and selected real command-line binaries with a minimal libSystem shim; general dyld/libSystem and frameworks remain incomplete |
 | 6. MOM i386 | PARTIAL | 32-bit Mach-O parsing, `LC_UNIXTHREAD` i386 entry decode and freestanding i386 execution through the 4 GiB guest rebase window; full i386 dyld/libSystem ABI is still incomplete |
-| 7. Dynamic linking | PARTIAL | Minimal dyld: one guest dylib loaded, indirect symbol pointers bound, chained fixups walked for DYLD_CHAINED_PTR_64/64_OFFSET; real libSystem, multiple dylibs and lazy binding are missing |
+| 7. Dynamic linking | PARTIAL | Minimal dyld links explicitly supplied shim dylibs, binds indirect symbol pointers and walks DYLD_CHAINED_PTR_64/64_OFFSET fixups; general dependency discovery, real libSystem and lazy binding are missing |
 | 8. Frameworks | NOT STARTED | Personality ABIs exist; no Objective-C/CoreFoundation bridge |
 | 9. Hardware | NOT STARTED | Shared backends still live only in EOM's graphics/audio code |
 | 10. Legacy | NOT STARTED | No Carbon/QuickTime profiles |

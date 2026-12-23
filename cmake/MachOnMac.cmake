@@ -4,11 +4,12 @@ if(NOT APPLE)
   return()
 endif()
 
-if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
-  set(MOM_ENTER_SOURCE src/lib/mom/enter_arm64.s)
-else()
-  set(MOM_ENTER_SOURCE src/lib/mom/enter_x86_64.s)
+if(NOT EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+  message(STATUS "MachOnMac: MOM is built for ARM64 hosts only")
+  return()
 endif()
+
+set(MOM_ENTER_SOURCE src/lib/mom/enter_arm64.s)
 
 # libmom: Mach-O loader, Darwin personality and execution engines.
 add_library(mom SHARED

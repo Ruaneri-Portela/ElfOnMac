@@ -424,6 +424,9 @@ mrc_status_t mom_macho_parse(const void *data, size_t size,
                               &image->slice_size);
     }
     if (status == MRC_OK) status = parse_thin(image);
+    if (status == MRC_OK && options && options->required_cpu_type &&
+        image->cpu_type != options->required_cpu_type)
+        status = MRC_ERR_NOT_FOUND;
     if (status != MRC_OK) {
         mom_macho_close(image);
         return status;

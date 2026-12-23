@@ -4,6 +4,10 @@
 # source checkout and MOM_FEXCORE_BUILD at its build tree containing
 # FEXCore/Source/libFEXCore.dylib. Without them MOM still builds and reports
 # the FEX engine as unsupported.
+if(NOT APPLE OR NOT TARGET mom)
+  return()
+endif()
+
 set(MOM_FEXCORE_ROOT "" CACHE PATH "FEX-Darwin source tree")
 set(MOM_FEXCORE_BUILD "" CACHE PATH "FEX-Darwin build tree")
 set(MOM_FEXCORE_LIBRARY "" CACHE FILEPATH "libFEXCore.dylib")

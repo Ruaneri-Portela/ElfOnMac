@@ -21,7 +21,7 @@ static void usage(FILE *out) {
             "mom %s - MachOnMac Mach-O compatibility layer (seed)\n"
             "usage:\n"
             "  mom inspect [--cpu CPU] <macho>\n"
-            "  mom run     [--slide N] [--dry-run] <macho>\n"
+            "  mom run     [--cpu CPU] [--slide N] [--dry-run] <macho>\n"
             "  mom version\n"
             "CPU: x86_64, i386, arm64 (default: x86_64 slice when present)\n",
             MRC_VERSION_STRING);
@@ -56,7 +56,7 @@ static int parse_cpu(const char *name, uint32_t *out) {
 static int open_image(const char *path, const char *cpu,
                       mom_macho_t **image) {
     mom_macho_options_t options = {0};
-    if (cpu && parse_cpu(cpu, &options.preferred_cpu_type) != 0) {
+    if (cpu && parse_cpu(cpu, &options.required_cpu_type) != 0) {
         fprintf(stderr, "mom: unknown cpu '%s'\n", cpu);
         return 2;
     }
@@ -168,15 +168,23 @@ static int command_cache(int argc, char **argv) {
     return 0;
 }
 
-static int command_run(int argc, char **argv) {    mom_process_options_t options = {0};
+static int command_run(int argc, char **argv) {
+    mom_process_options_t options = {0};
     options.apply_protections = 1;
     int dry_run = 0;
+    const char *cpu = NULL;
     const char *path = NULL;
     const char *guest_argv[256];
     int guest_argc = 0;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--dry-run")) dry_run = 1;
-        else if (!strcmp(argv[i], "--slide") && i + 1 < argc)
+        else if (!strcmp(argv[i], "--cpu")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "mom: --cpu requires a CPU name\n");
+                return 2;
+            }
+            cpu = argv[++i];
+        } else if (!strcmp(argv[i], "--slide") && i + 1 < argc)
             options.slide = strtoull(argv[++i], NULL, 0);
         else if (!path) {
             path = argv[i];
@@ -193,7 +201,7 @@ static int command_run(int argc, char **argv) {    mom_process_options_t options
         return 2;
     }
     mom_macho_t *image = NULL;
-    int rc = open_image(path, NULL, &image);
+    int rc = open_image(path, cpu, &image);
     if (rc) return rc;
     options.patch_syscalls = !dry_run;
     options.use_window = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;

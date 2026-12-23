@@ -25,6 +25,14 @@ static void test_fat(const char *path, uint32_t cpu_type) {
     assert(fread(thin, 1, (size_t)thin_size, file) == (size_t)thin_size);
     fclose(file);
 
+    mom_macho_options_t wrong_thin = {
+        .required_cpu_type = cpu_type ^ 0x01000000u,
+    };
+    mom_macho_t *image = NULL;
+    assert(mom_macho_parse(thin, (size_t)thin_size, &wrong_thin, &image) ==
+           MRC_ERR_NOT_FOUND);
+    assert(image == NULL);
+
     enum { SLICE_OFFSET = 4096 };
     size_t total = SLICE_OFFSET + (size_t)thin_size;
     uint8_t *fat = calloc(1, total);
@@ -39,7 +47,6 @@ static void test_fat(const char *path, uint32_t cpu_type) {
     memcpy(fat + SLICE_OFFSET, thin, (size_t)thin_size);
     free(thin);
 
-    mom_macho_t *image = NULL;
     assert(mom_macho_parse(fat, total, NULL, &image) == MRC_OK);
     assert(mom_macho_is_fat(image));
     assert(mom_macho_cpu_type(image) == cpu_type);

@@ -97,11 +97,16 @@ if(APPLE AND TARGET mom)
       ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_hello_x86_64_fixture)
     set_tests_properties(mom_hello_x86_64_build PROPERTIES
       FIXTURES_SETUP mom_hello_x86_64 TIMEOUT 120)
-    add_test(NAME mom_exec_x86_64 COMMAND mom_cli run "${MOM_HELLO_X64}")
+    add_test(NAME mom_exec_x86_64
+      COMMAND mom_cli run --cpu x86_64 "${MOM_HELLO_X64}")
     set_tests_properties(mom_exec_x86_64 PROPERTIES
       FIXTURES_REQUIRED mom_hello_x86_64 TIMEOUT 60
       ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib"
       PASS_REGULAR_EXPRESSION "MOM-X86")
+    add_test(NAME mom_exec_x86_64_wrong_cpu
+      COMMAND mom_cli run --cpu i386 "${MOM_HELLO_X64}")
+    set_tests_properties(mom_exec_x86_64_wrong_cpu PROPERTIES
+      FIXTURES_REQUIRED mom_hello_x86_64 TIMEOUT 30 WILL_FAIL TRUE)
 
     # Real Intel macOS binary: /usr/bin/true imports nothing, so it runs
     # without dyld through the leaf-entry path.
@@ -208,7 +213,7 @@ if(APPLE AND TARGET mom)
           ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_i386_fixture)
         set_tests_properties(mom_i386_build PROPERTIES
           FIXTURES_SETUP mom_i386 TIMEOUT 120)
-        add_test(NAME mom_exec_i386 COMMAND mom_cli run "${MOM_I386}")
+        add_test(NAME mom_exec_i386 COMMAND mom_cli run --cpu i386 "${MOM_I386}")
         set_tests_properties(mom_exec_i386 PROPERTIES
           FIXTURES_REQUIRED mom_i386 TIMEOUT 60
           ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib"
