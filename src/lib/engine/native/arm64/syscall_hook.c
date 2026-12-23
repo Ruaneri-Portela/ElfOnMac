@@ -1,3 +1,4 @@
+#include "aot_cache.h"
 #include "elf.h"
 #include "elfonmac.h"
 #include "guest_vm.h"
@@ -2730,12 +2731,97 @@ static int in_function(const uint8_t *seg, size_t size, const int32_t *h, size_t
          off - (size_t)start < (size_t)fde[3];
 }
 
+/* Store offsets only, not relocated pointers or executable trampolines.
+ * The candidate set is independent of the current x18 policy and FDE
+ * filters; all normal runtime checks still execute on both cold/warm runs. */
+#define EOM_ARM64_SCAN_CACHE_ISA 183u
+#define EOM_ARM64_SCAN_LIMIT (64u << 20)
+static int arm64_scan_candidate(uint32_t instr) {
+  if ((instr & 0xffdfffe0) == 0xd51bd040 ||
+      (instr & 0xFFE0001F) == 0xD4000001)
+    return 1;
+  unsigned fields = x18_fields(instr) | x18_branch_fields(instr);
+  for (unsigned bits = fields; bits; bits &= bits - 1)
+    if (((instr >> __builtin_ctz(bits)) & 31) == 18)
+      return 1;
+  return 0;
+}
+
+/* Return 1 for a usable candidate list (including an empty one).
+ * On allocation or cache errors, fall back to the original full scan. */
+static int arm64_scan_sites(const uint8_t *seg, size_t size,
+                            uint64_t **sites, size_t *count) {
+  *sites = NULL;
+  *count = 0;
+  if (!eom_aot_enabled() || size < 4)
+    return 0;
+  size &= ~(size_t)3;
+  uint8_t digest[EOM_AOT_DIGEST_LEN];
+  eom_sha256(seg, size, digest);
+  void *blob = NULL;
+  size_t len = 0;
+  if (!eom_aot_load(digest, EOM_ARM64_SCAN_CACHE_ISA, &blob, &len)) {
+    uint64_t *cached = blob;
+    size_t n = len / sizeof(*cached);
+    int ok = len % sizeof(*cached) == 0 && n <= size / 4;
+    for (size_t i = 0; ok && i < n; i++) {
+      uint32_t word;
+      if ((cached[i] & 3) || cached[i] > size - 4 ||
+          (i && cached[i] <= cached[i - 1])) {
+        ok = 0;
+        break;
+      }
+      memcpy(&word, seg + cached[i], sizeof(word));
+      ok = arm64_scan_candidate(word);
+    }
+    if (ok) {
+      *sites = cached;
+      *count = n;
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[AOT-ARM64] hit candidates=%zu\n", n);
+      return 1;
+    }
+    free(blob);
+  }
+  uint64_t *list = NULL;
+  size_t n = 0, cap = 0;
+  for (size_t off = 0; off < size; off += 4) {
+    uint32_t word;
+    memcpy(&word, seg + off, sizeof(word));
+    if (!arm64_scan_candidate(word))
+      continue;
+    if (n == cap) {
+      size_t next = cap ? 2 * cap : 256;
+      if (next > EOM_ARM64_SCAN_LIMIT / sizeof(*list)) {
+        free(list);
+        return 0;
+      }
+      uint64_t *grown = realloc(list, next * sizeof(*list));
+      if (!grown) {
+        free(list);
+        return 0;
+      }
+      list = grown;
+      cap = next;
+    }
+    list[n++] = off;
+  }
+  (void)eom_aot_store(digest, EOM_ARM64_SCAN_CACHE_ISA, list, n * sizeof(*list));
+  *sites = list;
+  *count = n;
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[AOT-ARM64] discovered candidates=%zu\n", n);
+  return 1;
+}
+
 void scan_for_syscalls(void *seg, size_t size, void *stack) {
   init_jit_region(0x1000 * 16); // 64KB JIT region
   unsigned tp_seen = 0, tp_ok = 0;
 
   uint8_t *p = seg;
-  uint8_t *end = p + size;
+  uint64_t *sites = NULL;
+  size_t site_count = 0;
+  int use_sites = arm64_scan_sites(seg, size, &sites, &site_count);
   const int32_t *index = unwind_index(seg, size);
   /* Read once: getenv in this loop costs a full environment walk per word. */
   const int force_brk = getenv("EOM_FORCE_BRK_TRAP") != NULL;
@@ -2745,7 +2831,9 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
   const int debug = getenv("ELFONMAC_DEBUG") != NULL;
   const int branch_x18 = getenv("EOM_X18_BRANCH") != NULL;
 
-  for (; p + 4 <= end; p += 4) {
+  size_t scan_count = use_sites ? site_count : size / 4;
+  for (size_t i = 0; i < scan_count; i++) {
+    p = (uint8_t *)seg + (use_sites ? sites[i] : i * 4);
     uint32_t instr;
     memcpy(&instr, p, 4);
 
@@ -2941,6 +3029,7 @@ void scan_for_syscalls(void *seg, size_t size, void *stack) {
         break;
       }
   }
+  free(sites);
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[TP-COVER] pid=%d seg=%p size=%#zx tp_seen=%u tp_patched=%u\n",
             (int)getpid(), seg, size, tp_seen, tp_ok);
