@@ -213,6 +213,7 @@ static void futex_wait_cleanup(void *arg) {
       p = &(*p)->next;
     if (*p == w)
       *p = w->next;
+    if (current_waiter == w) current_waiter = NULL;
   }
   queue_depth = 0;
   queue_physical = 0;
@@ -802,8 +803,10 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     if (queue_depth)
       return -11;
     pthread_mutex_lock(&queue_lock);
+    queue_depth = 1;
     if (base == FUTEX_CMP_REQUEUE &&
         atomic_load((_Atomic uint32_t *)uaddr) != (uint32_t)bitset) {
+      queue_depth = 0;
       pthread_mutex_unlock(&queue_lock);
       return -11;
     }
@@ -815,6 +818,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
         n++;
       }
     }
+    queue_depth = 0;
     pthread_mutex_unlock(&queue_lock);
     return n;
   }
@@ -846,6 +850,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     if (queue_depth)
       return -11;
     pthread_mutex_lock(&queue_lock);
+    queue_depth = 1;
     uint32_t oldval = __atomic_load_n(uaddr2, __ATOMIC_ACQUIRE);
     uint32_t newval;
     do {
@@ -855,7 +860,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     case 2: newval = oldval | (uint32_t)oparg; break;     /* OR */
     case 3: newval = oldval & ~(uint32_t)oparg; break;    /* ANDN */
     case 4: newval = oldval ^ (uint32_t)oparg; break;     /* XOR */
-    default: pthread_mutex_unlock(&queue_lock); return -38;
+    default: queue_depth = 0; pthread_mutex_unlock(&queue_lock); return -38;
     }
     } while (!__atomic_compare_exchange_n(uaddr2, &oldval, newval, 1,
                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
@@ -875,6 +880,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
     }
     if (cmp_ok && nr_wake2 > 0)
       n += wake_locked(uaddr2, nr_wake2, UINT32_MAX);
+    queue_depth = 0;
     pthread_mutex_unlock(&queue_lock);
     return n;
   }
@@ -884,7 +890,7 @@ int elf_futex(uint32_t *uaddr, int op, uint32_t val,
 /* A vector wait is one logical waiter with multiple queue registrations.
  * The first matching wake selects one index; other entries stop matching
  * immediately, even before the waiting pthread has regained queue_lock. */
-struct waitv_scope { waiter_t *entries; unsigned count; waiter_t *previous; };
+struct waitv_scope { waiter_t *entries; waiter_t *previous; };
 static void waitv_cleanup(void *arg) {
   struct waitv_scope *scope = arg;
   if (!queue_physical)
@@ -919,7 +925,7 @@ int elf_futex_waitv(const struct eom_futex_vector *vec, unsigned nr,
   if (!entries) return -12;
   waiter_t *leader = entries;
   if (pthread_cond_init(&leader->cond, NULL)) { free(entries); return -12; }
-  struct waitv_scope scope = {entries, nr, current_waiter};
+  struct waitv_scope scope = {entries, current_waiter};
   int result = 0;
   pthread_mutex_lock(&queue_lock);
   queue_depth = queue_physical = 1;
