@@ -176,10 +176,7 @@ int main(int argc, const char **argv)
 #if defined(__arm64__) || defined(__aarch64__)
         const char *request = x18_request(x18);
         int rc = eom_x18_configure(request);
-        int automatic = !*request || !strcmp(request, "auto");
-        if ((automatic && rc == 0 &&
-             eom_x18_strategy() == EOM_X18_STRATEGY_REWRITE) ||
-            (!strcmp(request, "legacy") && rc != 0)) {
+        if (!strcmp(request, "legacy") && rc != 0) {
             char sibling[PATH_MAX];
             if (legacy_launcher(sibling)) {
                 execv(sibling, (char *const *)argv);
