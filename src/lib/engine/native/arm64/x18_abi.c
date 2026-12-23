@@ -142,16 +142,16 @@ static int probe_abi(int custom) {
       if (!x18_enabled())
         x18_set(1);
       if (!x18_enabled())
-        _exit(1);
+        _exit(0);
     }
     int ok = 3;
     for (unsigned i = 0; i < 3 && ok; ++i)
       ok &= probe_register();
     if (custom && x18_enabled())
       x18_set(0);
-    _exit(ok ? 0 : 1);
+    _exit(ok & 3);
   }
-  int status;
+  int status = 0;
   pid_t waited;
   do {
     waited = waitpid(pid, &status, 0);
@@ -166,12 +166,10 @@ static int probe_abi(int custom) {
 static int custom_available(void) {
   static int result = -1;
   if (result < 0) {
-    /* The raw thread_switch probe is not representative of ordinary
-     * preemption; a preserved BSD syscall return is the practical gate.
-     * EOM_X18_STRICT_PROBE=1 restores the strict scheduling check. */
+    /* Both syscall return and a scheduling boundary must preserve x18.
+     * A partial pass is not a safe basis for native guest execution. */
     int mask = EOM_X18_ENABLE_CUSTOM && custom_api() ? probe_abi(1) : 0;
-    int strict = getenv("EOM_X18_STRICT_PROBE") != NULL;
-    result = (mask & 1) && (!strict || (mask & 2));
+    result = (mask & 3) == 3;
   }
   return result;
 }
