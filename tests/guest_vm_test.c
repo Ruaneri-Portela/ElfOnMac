@@ -63,6 +63,15 @@ int main(void){
   assert(!eom_vm_init(8*p,4*p));
   unsigned char *host=mmap(NULL,p,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
   assert(host!=MAP_FAILED);host[0]=77;
+  /* An ordinary hint at an occupied host address may be relocated but
+   * must not replace the host page. Exact no-replace must fail. */
+  unsigned char *hint=eom_vm_map(host,p,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0,0);
+  assert(hint!=MAP_FAILED&&hint!=host&&host[0]==77);
+  hint[0]=88;
+  assert(host[0]==77);
+  assert(!eom_vm_unmap(hint,p));
+  assert(eom_vm_map(host,p,PROT_READ,MAP_PRIVATE|MAP_ANON,-1,0,1)==MAP_FAILED&&errno==EEXIST);
+  assert(host[0]==77);
   assert(eom_vm_map(host,p,PROT_READ,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==EPERM);
   assert(eom_vm_unmap(host,p)==-1&&errno==EPERM);
   assert(eom_vm_protect(host,p,PROT_NONE)==-1&&errno==EPERM);
