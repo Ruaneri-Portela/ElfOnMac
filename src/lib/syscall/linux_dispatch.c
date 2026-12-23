@@ -11,6 +11,7 @@
 #include "guest_paths.h"
 #include "guest_drm.h"
 #include "guest_vm.h"
+#include "native_thread_reaper.h"
 #include "guest_limits.h"
 #include "guest_exec.h"
 #include "guest_process.h"
@@ -6691,13 +6692,17 @@ static void *thread_starter(void *arg) {
     (void)eom_hw_watch(g_watch_slot);
   {
     /* Host altstack for the crash handler (see install_crash_handler). */
-    void *alt = malloc(1 << 16);
-    if (alt) {
+    void *alt = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (alt != MAP_FAILED) {
       stack_t ss;
       memset(&ss, 0, sizeof(ss));
       ss.ss_sp = alt;
       ss.ss_size = 1 << 16;
-      sigaltstack(&ss, NULL);
+      if (sigaltstack(&ss, NULL) == 0)
+        eom_native_thread_track_mapping(alt, 1 << 16);
+      else
+        munmap(alt, 1 << 16);
     }
   }
   /* The JIT stack slice is created lazily by eom_jit_stack_top() on the
@@ -6862,7 +6867,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, 
       return fail(11);
     }
     eom_register_guest_tid(child_tid, th);
-    pthread_detach(th);
+    /* Leave joinable for the native mapping reaper. */
     if ((flags & EOM_CLONE_PARENT_SETTID) && ptid)
       __atomic_store_n(ptid, child_tid, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&t->gate);
