@@ -4,6 +4,8 @@
 #include "src/lib/bind/audio/openal_bridge.h"
 #include "src/lib/core/elf/dynamic_loader.h"
 #include "elf_reloc.h"
+#include "guest_tls_layout.h"
+#include <pthread.h>
 #include "elf.h"
 #include "elfonmac.h"
 #include "guest_paths.h"
@@ -13,7 +15,7 @@
 typedef struct {
   uint64_t sym, str, strsz, syment, rela, relasz, relaent, plt, pltsz, pltrel;
   uint64_t init, ia, iasz, fini, fa, fasz;
-  uint64_t relr,relrsz,relrent;
+  uint64_t relr,relrsz,relrent,hash,gnu_hash;
   int unsupported;
 } dynamic_t;
 typedef struct {
@@ -305,19 +307,33 @@ static struct {
   uint64_t offset, size, filesz;
   const uint8_t *image, *sym, *str;
   uint64_t strsz, nsym;
+  int active;
 } eom_tls_mods[EOM_TLS_MAX];
 static unsigned eom_tls_count;
 /* The executable's baked TPREL immediates assume it starts at GAP_ABOVE_TP,
  * independent of load order (musl installs the main app first). Reserve that
  * window so dependencies loaded before it cannot shift its offset. */
-#define EOM_TLS_RESERVE (64 * 1024)
 static uint64_t eom_tls_used = EOM_TLS_GAP;
-static int eom_tls_dep_started;
+static pthread_mutex_t tls_layout_lock=PTHREAD_MUTEX_INITIALIZER;
+static int tls_layout_frozen;
+#if defined(__x86_64__)
+#define EOM_TLS_VARIANT2 1
+#else
+#define EOM_TLS_VARIANT2 0
+#endif
+/* Static TLS must be initialized before creating a worker. Later modules
+ * requiring new static slots are rejected rather than exposing uninitialized
+ * TLS in already-running threads. */
+void eom_tls_freeze_layout(void) {
+  pthread_mutex_lock(&tls_layout_lock);
+  tls_layout_frozen=1;
+  pthread_mutex_unlock(&tls_layout_lock);
+}
 static int tls_find_by_name(const char *name, unsigned *module, uint64_t *value);
 extern uintptr_t g_guest_tp;
 
 uint64_t eom_tls_module_offset(unsigned module) {
-  if (!module || module > eom_tls_count)
+  if (!module || module > eom_tls_count || !eom_tls_mods[module-1].active)
     return 0;
   return eom_tls_mods[module - 1].offset;
 }
@@ -339,10 +355,13 @@ __attribute__((naked)) uint64_t eom_tlsdesc_static(uint64_t *desc) {
                    "1: mov x0, #0\n"
                    "ret\n");
 }
-#else
-uint64_t eom_tlsdesc_static(uint64_t *desc) {
-  return desc ? desc[1] : 0;
+#elif defined(__x86_64__)
+/* x86-64 TLSDESC receives the descriptor in RAX, not RDI. */
+__attribute__((naked)) uint64_t eom_tlsdesc_static(void) {
+  __asm__ volatile("movq 8(%rax), %rax\nretq");
 }
+#else
+#error Unsupported native TLS ABI
 #endif
 static int tls_register(const uint8_t *, size_t, size_t, size_t, int, unsigned *);
 
@@ -350,19 +369,21 @@ static int tls_register(const uint8_t *, size_t, size_t, size_t, int, unsigned *
 static int tls_find_by_name(const char *name, unsigned *module, uint64_t *value) {
   for (unsigned mi = 0; mi < eom_tls_count; mi++) {
     const uint8_t *msym = eom_tls_mods[mi].sym, *mstr = eom_tls_mods[mi].str;
-    if (!msym || !mstr || !eom_tls_mods[mi].nsym)
+    if (!eom_tls_mods[mi].active || !msym || !mstr || !eom_tls_mods[mi].nsym)
       continue;
     for (unsigned si = 1; si < eom_tls_mods[mi].nsym; si++) {
       Elf64_Sym cand;
       memcpy(&cand, msym + si * sizeof(Elf64_Sym), sizeof(cand));
       if (cand.st_name >= eom_tls_mods[mi].strsz)
         break;
-      if (strcmp((const char *)mstr + cand.st_name, name))
-        continue;
-      if (cand.st_shndx == SHN_UNDEF)
-        continue;
-      if (ELF64_ST_TYPE(cand.st_info) != STT_TLS)
-        continue;
+      if (!memchr(mstr+cand.st_name,0,eom_tls_mods[mi].strsz-cand.st_name) ||
+          strcmp((const char *)mstr+cand.st_name,name)) continue;
+      unsigned bind=ELF64_ST_BIND(cand.st_info),vis=ELF64_ST_VISIBILITY(cand.st_other);
+      if (cand.st_shndx==SHN_UNDEF || ELF64_ST_TYPE(cand.st_info)!=STT_TLS ||
+          (bind!=STB_GLOBAL && bind!=STB_WEAK) ||
+          (vis!=STV_DEFAULT && vis!=STV_PROTECTED) ||
+          cand.st_value>eom_tls_mods[mi].size ||
+          cand.st_size>eom_tls_mods[mi].size-cand.st_value) continue;
       *module = mi + 1;
       *value = cand.st_value;
       return 1;
@@ -448,85 +469,100 @@ int eom_tls_relocate(uint32_t type, uint64_t *site, unsigned self_id,
   uint64_t val = st_value;
   if (!sym_defined && !tls_find_by_name(sym_name, &module, &val))
     return -1;
-  if (!module)
+  if (!module || module>eom_tls_count || !eom_tls_mods[module-1].active)
     return -1;
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[TLSREL] type=%u self=%u name=%s def=%d val=%llu addend=%lld module=%u\n",
             type, self_id, sym_name ? sym_name : "?", sym_defined,
             (unsigned long long)st_value, (long long)addend, module);
-  if (type == R_AARCH64_TLS_DTPMOD64)
-    *site = module;
-  else if (type == R_AARCH64_TLS_DTPREL64)
-    *site = eom_tls_module_offset(module) + val + addend;
-  else if (type == R_AARCH64_TLS_TPREL64)
-    *site = eom_tls_module_offset(module) + val + addend;
-  else if (type == R_AARCH64_TLSDESC) {
-    site[0] = (uint64_t)(uintptr_t)&eom_tlsdesc_static;
-    site[1] = eom_tls_module_offset(module) + val + addend;
-  } else
-    return -1;
+  uint64_t words[2];
+  unsigned n=1;
+  if (type==R_AARCH64_TLS_DTPMOD64 || type==R_X86_64_DTPMOD64)
+    words[0]=module;
+  else {
+    uint64_t displacement;
+    if(eom_tls_displacement(val,addend,eom_tls_mods[module-1].size,&displacement))
+      return -1;
+    if(type==R_AARCH64_TLS_DTPREL64 || type==R_X86_64_DTPOFF64)
+      words[0]=displacement;
+    else if(type==R_AARCH64_TLS_TPREL64 || type==R_X86_64_TPOFF64)
+      words[0]=eom_tls_module_offset(module)+displacement;
+    else if(type==R_AARCH64_TLSDESC || type==R_X86_64_TLSDESC) {
+      words[0]=(uint64_t)(uintptr_t)&eom_tlsdesc_static;
+      words[1]=eom_tls_module_offset(module)+displacement;
+      n=2;
+    } else return -1;
+  }
+  memcpy(site,words,n*sizeof(uint64_t));
   return 0;
 }
 
 void eom_tls_module_remove(unsigned module) {
-  if (!module || module > eom_tls_count)
-    return;
-  eom_tls_mods[module - 1].sym = NULL;
-  eom_tls_mods[module - 1].str = NULL;
-  eom_tls_mods[module - 1].nsym = 0;
+  pthread_mutex_lock(&tls_layout_lock);
+  if(module && module<=eom_tls_count && eom_tls_mods[module-1].active) {
+    free((void *)eom_tls_mods[module-1].image);
+    memset(&eom_tls_mods[module-1],0,sizeof(eom_tls_mods[0]));
+    /* Failed tail registrations have never been published. Other IDs
+     * stay stable, even if a hole remains in the registry. */
+    while(eom_tls_count && !eom_tls_mods[eom_tls_count-1].active)
+      eom_tls_count--;
+  }
+  pthread_mutex_unlock(&tls_layout_lock);
 }
 
-uint64_t eom_tls_thread_size(void) { return eom_tls_used + 256; }
+/* Both main and worker TPs are centered in a 1 MiB mapping. Retain the
+ * original base/length in the thread descriptor for exact unmapping. */
+uint64_t eom_tls_thread_size(void) { return 2*EOM_TLS_SIDE; }
+uint64_t eom_tls_thread_tp(void *base) { return (uintptr_t)base+EOM_TLS_SIDE; }
+uintptr_t eom_tls_address(uintptr_t tp,unsigned module,uint64_t displacement) {
+  if(!tp||!module||module>eom_tls_count||!eom_tls_mods[module-1].active||
+     displacement>eom_tls_mods[module-1].size)return 0;
+  return tp+eom_tls_mods[module-1].offset+displacement;
+}
 int eom_tls_copy_thread(uintptr_t tp) {
-  if (!tp)
-    return -1;
-  for (unsigned i = 0; i < eom_tls_count; i++) {
-    memcpy((void *)(tp + eom_tls_mods[i].offset), eom_tls_mods[i].image,
-           eom_tls_mods[i].filesz);
-    memset((void *)(tp + eom_tls_mods[i].offset + eom_tls_mods[i].filesz), 0,
-           eom_tls_mods[i].size - eom_tls_mods[i].filesz);
+  if (!tp) return -1;
+  pthread_mutex_lock(&tls_layout_lock);
+  for (unsigned i=0;i<eom_tls_count;i++) {
+    if(!eom_tls_mods[i].active)continue;
+    if(eom_tls_mods[i].filesz)
+      memcpy((void *)(tp+eom_tls_mods[i].offset),eom_tls_mods[i].image,eom_tls_mods[i].filesz);
+    memset((void *)(tp+eom_tls_mods[i].offset+eom_tls_mods[i].filesz),0,
+           eom_tls_mods[i].size-eom_tls_mods[i].filesz);
   }
+  pthread_mutex_unlock(&tls_layout_lock);
   return 0;
 }
 
-static int tls_register(const uint8_t *image, size_t filesz, size_t memsz,
-                        size_t align, int is_main, unsigned *id) {
-  if (eom_tls_count == EOM_TLS_MAX || !align || (align & (align - 1)))
+static int tls_register(const uint8_t *image,size_t filesz,size_t memsz,
+                        size_t align,int is_main,unsigned *id) {
+  if(!id||!g_guest_tp||filesz>memsz||(filesz&&!image))return -1;
+  if(!align)align=1;
+  /* mmap supplies host-page alignment for every TP. Larger alignment
+   * cannot be promised for all future worker mappings. */
+  if(align>(size_t)sysconf(_SC_PAGESIZE))return -1;
+  pthread_mutex_lock(&tls_layout_lock);
+  uint64_t offset,next;
+  if(tls_layout_frozen||eom_tls_count==EOM_TLS_MAX||
+     eom_tls_place(EOM_TLS_VARIANT2,is_main,eom_tls_used,(uintptr_t)image,
+                   memsz,align,&offset,&next)) {
+    pthread_mutex_unlock(&tls_layout_lock);
     return -1;
-  uint64_t offset;
-  if (is_main) {
-    /* app.tls.offset = GAP_ABOVE_TP + (-GAP + image) & (align-1) */
-    offset = EOM_TLS_GAP + ((uint64_t)((int64_t)(uintptr_t)image - EOM_TLS_GAP) &
-                            (uint64_t)(align - 1));
-    if (offset + memsz > EOM_TLS_RESERVE)
-      return -1;
-  } else {
-    if (!eom_tls_dep_started) {
-      eom_tls_dep_started = 1;
-      if (eom_tls_used < EOM_TLS_RESERVE)
-        eom_tls_used = EOM_TLS_RESERVE;
-    }
-    offset = eom_tls_used +
-             ((uint64_t)((int64_t)(uintptr_t)image - (int64_t)eom_tls_used) &
-              (uint64_t)(align - 1));
   }
-  if (!g_guest_tp || offset + memsz > (1u << 19))
-    return -1;
-  if (filesz)
-    memcpy((void *)(g_guest_tp + offset), image, filesz);
-  memset((void *)(g_guest_tp + offset + filesz), 0, memsz - filesz);
-  eom_tls_mods[eom_tls_count].offset = offset;
-  eom_tls_mods[eom_tls_count].size = memsz;
-  eom_tls_mods[eom_tls_count].filesz = filesz;
-  eom_tls_mods[eom_tls_count].image = image;
-  eom_tls_count++;
-  if (!is_main || offset + memsz > eom_tls_used)
-    eom_tls_used = offset + memsz;
-  *id = eom_tls_count;
-  if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[TLS] module %u offset=%#llx size=%llu align=%zu image=%p\n",
-            *id, (unsigned long long)offset, (unsigned long long)memsz, align,
-            (const void *)image);
+  uint8_t *initial=filesz?malloc(filesz):NULL;
+  if(filesz&&!initial){pthread_mutex_unlock(&tls_layout_lock);return -1;}
+  if(filesz) {
+    memcpy(initial,image,filesz);
+    memcpy((void *)(g_guest_tp+offset),initial,filesz);
+  }
+  memset((void *)(g_guest_tp+offset+filesz),0,memsz-filesz);
+  eom_tls_mods[eom_tls_count].offset=offset;
+  eom_tls_mods[eom_tls_count].size=memsz;
+  eom_tls_mods[eom_tls_count].filesz=filesz;
+  eom_tls_mods[eom_tls_count].image=initial;
+  eom_tls_mods[eom_tls_count].active=1;
+  *id=++eom_tls_count;
+  eom_tls_used=next;
+  pthread_mutex_unlock(&tls_layout_lock);
   return 0;
 }
 
@@ -566,30 +602,25 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
       eom_libc_note_copy(name,dst);
       continue;
     }
-    if(arm&&type==R_AARCH64_TLSDESC){
-      /* Two-word descriptor {resolver, offset}: the resolver returns the
-       * offset to add to the guest TP. */
+    int tls_desc=type==(arm?R_AARCH64_TLSDESC:R_X86_64_TLSDESC);
+    int tls_reloc=tls_desc||type==(arm?R_AARCH64_TLS_DTPMOD64:R_X86_64_DTPMOD64)||
+      type==(arm?R_AARCH64_TLS_DTPREL64:R_X86_64_DTPOFF64)||
+      type==(arm?R_AARCH64_TLS_TPREL64:R_X86_64_TPOFF64);
+    if(tls_reloc) {
       uint64_t idx=ELF64_R_SYM(r.r_info);
-      if(!str||d->syment!=sizeof(Elf64_Sym)||idx>(UINT64_MAX-d->sym)/sizeof(Elf64_Sym))return -1;
-      const void *sp=ptr(im,d->sym+idx*sizeof(Elf64_Sym),sizeof(Elf64_Sym),PF_R);
-      if(!sp)return -1;
-      Elf64_Sym s;memcpy(&s,sp,sizeof(s));
-      unsigned module=tls_id;
-      if(s.st_shndx==SHN_UNDEF){
-        if(s.st_name>=d->strsz)return -1;
-        const char *tname=(const char *)str+s.st_name;
-        unsigned found=0;uint64_t fval=0;
-        if(!tls_find_by_name(tname,&found,&fval))return -1;
-        module=found;s.st_value=fval;
+      Elf64_Sym sym={0};
+      if(idx) {
+        if(!str||d->syment!=sizeof(Elf64_Sym)||idx>(UINT64_MAX-d->sym)/sizeof(Elf64_Sym))return -1;
+        const void *sp=ptr(im,d->sym+idx*sizeof(Elf64_Sym),sizeof(Elf64_Sym),PF_R);
+        if(!sp)return -1;
+        memcpy(&sym,sp,sizeof(sym));
+        if(sym.st_name>=d->strsz||!memchr(str+sym.st_name,0,d->strsz-sym.st_name)||
+           ELF64_ST_TYPE(sym.st_info)!=STT_TLS)return -1;
       }
-      if(!module)return -1;
-      uint64_t *tslot=(uint64_t *)ptr(im,r.r_offset,16,PF_W);
-      if(!tslot)return -1;
-      if(getenv("ELFONMAC_DEBUG"))
-        fprintf(stderr,"[TLSDESC] module=%u val=%llu addend=%lld\n",module,
-                (unsigned long long)s.st_value,(long long)r.r_addend);
-      tslot[0]=(uint64_t)(uintptr_t)&eom_tlsdesc_static;
-      tslot[1]=eom_tls_module_offset(module)+s.st_value+(uint64_t)r.r_addend;
+      void *target=ptr(im,r.r_offset,tls_desc?16:8,PF_W);
+      if(!target||eom_tls_relocate(type,target,tls_id,sym.st_value,
+         idx?str+sym.st_name:"",!idx||sym.st_shndx!=SHN_UNDEF,(uint64_t)r.r_addend))
+        return -1;
       continue;
     }
     void *slot=ptr(im,r.r_offset,8,PF_W);
@@ -597,43 +628,6 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
     uint64_t value=0;
     if(type==(arm?R_AARCH64_RELATIVE:R_X86_64_RELATIVE)){
       value=bias+(uint64_t)r.r_addend;
-    }else if(arm&&(type==R_AARCH64_TLS_TPREL64||type==R_AARCH64_TLS_DTPMOD64||
-                  type==R_AARCH64_TLS_DTPREL64)){
-      uint64_t idx=ELF64_R_SYM(r.r_info);
-      if(!str||d->syment!=sizeof(Elf64_Sym)||idx>(UINT64_MAX-d->sym)/sizeof(Elf64_Sym))return -1;
-      const void *sp=ptr(im,d->sym+idx*sizeof(Elf64_Sym),sizeof(Elf64_Sym),PF_R);
-      if(!sp)return -1;
-      Elf64_Sym s;memcpy(&s,sp,sizeof(s));
-      if(s.st_shndx==SHN_UNDEF){
-        /* Cross-module TLS: find the module that defines the name. */
-        if(s.st_name>=d->strsz)return -1;
-        const char *tname=(const char *)str+s.st_name;
-        unsigned found=0;
-        Elf64_Sym fs;memset(&fs,0,sizeof(fs));
-        for(unsigned mi=0;mi<eom_tls_count&&!found;mi++){
-          const uint8_t *msym=eom_tls_mods[mi].sym,*mstr=eom_tls_mods[mi].str;
-          if(!msym||!mstr)continue;
-          for(unsigned si=1;;si++){
-            Elf64_Sym cand;
-            memcpy(&cand,msym+si*sizeof(Elf64_Sym),sizeof(cand));
-            if(cand.st_name==0&&cand.st_info==0&&cand.st_shndx==0)break;
-            if(cand.st_name>=eom_tls_mods[mi].strsz)break;
-            if(strcmp((const char *)mstr+cand.st_name,tname))continue;
-            if(cand.st_shndx==SHN_UNDEF)continue;
-            if(ELF64_ST_TYPE(cand.st_info)!=STT_TLS)continue;
-            found=mi+1;fs=cand;break;
-          }
-        }
-        if(!found)return -1;
-        tls_id=found;s=fs;
-      }
-      if(!tls_id)return -1;
-      if(type==R_AARCH64_TLS_DTPMOD64)
-        value=tls_id;
-      else if(type==R_AARCH64_TLS_DTPREL64)
-        value=eom_tls_module_offset(tls_id)+s.st_value+(uint64_t)r.r_addend;
-      else
-        value=eom_tls_module_offset(tls_id)+s.st_value+(uint64_t)r.r_addend;
     }else if(type==(arm?R_AARCH64_ABS64:R_X86_64_64)||
              type==(arm?R_AARCH64_GLOB_DAT:R_X86_64_GLOB_DAT)||
              type==(arm?R_AARCH64_JUMP_SLOT:R_X86_64_JUMP_SLOT)){
@@ -872,11 +866,9 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
   dynamic_t d={.syment=sizeof(Elf64_Sym),.relaent=sizeof(Elf64_Rela),.relrent=8};
   Elf64_Phdr *tls_ph=NULL;
   unsigned tls_id=0;
-  int main_image=0;
   const uint8_t *dyn=NULL;uint64_t dynsz=0;
   for(unsigned i=0;i<im.eh->e_phnum;i++){
     Elf64_Phdr *p=&im.ph[i];
-    if(p->p_type==PT_INTERP)main_image=1;
     if(p->p_type==PT_TLS && p->p_memsz){tls_ph=p;continue;}
     if(p->p_type==PT_DYNAMIC){
       if(dyn||p->p_memsz%sizeof(Elf64_Dyn)){
@@ -894,8 +886,8 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     if(tls_ph->p_filesz)
       tls_image=ptr(&im,tls_ph->p_vaddr,tls_ph->p_filesz,PF_R);
     if((tls_ph->p_filesz&&!tls_image) ||
-       tls_register(tls_image,tls_ph->p_filesz,tls_ph->p_memsz,
-                    tls_ph->p_align,main_image,&tls_id)){
+       tls_register(tls_ph->p_filesz?tls_image:(const uint8_t *)(uintptr_t)tls_ph->p_vaddr,
+                    tls_ph->p_filesz,tls_ph->p_memsz,tls_ph->p_align,1,&tls_id)){
       failure="unsupported TLS segment";
       goto done;
     }
@@ -908,6 +900,7 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     switch(e.d_tag){
     case DT_SYMTAB:d.sym=v;break;case DT_STRTAB:d.str=v;break;
     case DT_STRSZ:d.strsz=v;break;case DT_SYMENT:d.syment=v;break;
+    case DT_HASH:d.hash=v;break;case DT_GNU_HASH:d.gnu_hash=v;break;
     case DT_RELA:d.rela=v;break;case DT_RELASZ:d.relasz=v;break;
     case DT_RELAENT:d.relaent=v;break;case DT_JMPREL:d.plt=v;break;
     case DT_PLTRELSZ:d.pltsz=v;break;case DT_PLTREL:d.pltrel=v;break;
@@ -933,6 +926,8 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
   d.fini=unbias_dynamic(d.fini,im.lo,map_bias);
   d.fa=unbias_dynamic(d.fa,im.lo,map_bias);
   d.relr=unbias_dynamic(d.relr,im.lo,map_bias);
+  d.hash=unbias_dynamic(d.hash,im.lo,map_bias);
+  d.gnu_hash=unbias_dynamic(d.gnu_hash,im.lo,map_bias);
   if(!terminated||d.unsupported||d.relaent!=sizeof(Elf64_Rela)||
      (d.pltsz&&d.pltrel!=DT_RELA)){
     failure="unsupported or unterminated dynamic table";
@@ -942,9 +937,42 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
   char retry_names[32][256];
   int retry_count=0;
   if(tls_id&&tls_id<=eom_tls_count){
-    eom_tls_mods[tls_id-1].sym=ptr(&im,d.sym,1,PF_R);
-    eom_tls_mods[tls_id-1].str=ptr(&im,d.str,1,PF_R);
-    eom_tls_mods[tls_id-1].strsz=d.strsz;
+    /* Never scan the main image's symbol table without a validated count. */
+    size_t nsym=0;
+    if(d.hash) {
+      uint32_t hdr[2];const void *hp=ptr(&im,d.hash,sizeof(hdr),PF_R);
+      if(!hp){failure="invalid TLS DT_HASH";goto done;}
+      memcpy(hdr,hp,sizeof(hdr));
+      if(!hdr[0]||hdr[1]>(1u<<20)||
+         !ptr(&im,d.hash,(2ULL+hdr[0]+hdr[1])*4,PF_R)){
+        failure="invalid TLS DT_HASH";goto done;
+      }
+      nsym=hdr[1];
+    } else if(d.gnu_hash) {
+      size_t hs=0,ss=0;
+      for(unsigned i=0;i<im.eh->e_phnum;i++){
+        Elf64_Phdr *p=&im.ph[i];
+        if(p->p_type!=PT_LOAD||!(p->p_flags&PF_R))continue;
+        if(d.gnu_hash>=p->p_vaddr&&d.gnu_hash-p->p_vaddr<p->p_memsz)
+          hs=p->p_memsz-(d.gnu_hash-p->p_vaddr);
+        if(d.sym>=p->p_vaddr&&d.sym-p->p_vaddr<p->p_memsz)
+          ss=p->p_memsz-(d.sym-p->p_vaddr);
+      }
+      const void *hp=ptr(&im,d.gnu_hash,hs,PF_R);
+      if(!hp||eom_gnu_hash_count(hp,hs,ss/sizeof(Elf64_Sym),&nsym)){
+        failure="invalid TLS DT_GNU_HASH";goto done;
+      }
+    }
+    if(nsym) {
+      const void *sym=ptr(&im,d.sym,nsym*sizeof(Elf64_Sym),PF_R);
+      if(!sym||!str||d.syment!=sizeof(Elf64_Sym)){
+        failure="invalid TLS symbol table";goto done;
+      }
+      eom_tls_mods[tls_id-1].sym=sym;
+      eom_tls_mods[tls_id-1].str=(const uint8_t *)str;
+      eom_tls_mods[tls_id-1].strsz=d.strsz;
+      eom_tls_mods[tls_id-1].nsym=nsym;
+    }
   }
   for(uint64_t off=0;off<dynsz;off+=sizeof(Elf64_Dyn)){
     Elf64_Dyn e;memcpy(&e,dyn+off,sizeof(e));
@@ -1102,6 +1130,7 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
                        (char **)g_guest_envp);
   rc=0;
 done:
+  if(rc&&tls_id)eom_tls_module_remove(tls_id);
   free(im.ph);
   if(rc)fprintf(stderr,"[-] libc stub: cannot link this ELF (%s); install its Linux runtime or use a supported subset\n",failure);
   return rc;
