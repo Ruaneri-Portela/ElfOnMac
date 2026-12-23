@@ -14,6 +14,7 @@ again from inside it, including:
 import argparse
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,10 +26,20 @@ def main():
     parser.add_argument('--launcher', required=True, type=Path)
     parser.add_argument('--guest', required=True, type=Path,
                         help='statically linked BusyBox ELF for the host ISA')
+    parser.add_argument('--machine', type=int, choices=(62, 183),
+                        help='expected ELF e_machine (62=x86-64, 183=AArch64)')
     parser.add_argument('--timeout', type=float, default=30)
     args = parser.parse_args()
-    if not args.launcher.is_file() or not args.guest.is_file():
-        parser.error('launcher and guest must be files')
+    if not args.launcher.is_file():
+        parser.error('launcher must be a file')
+    if not args.guest.is_file():
+        print(f'SKIP: missing static BusyBox fixture: {args.guest}')
+        return 77
+    with args.guest.open('rb') as f:
+        header = f.read(64)
+    if (len(header) != 64 or header[:6] != b'\x7fELF\x02\x01' or
+            (args.machine is not None and struct.unpack_from('<H', header, 18)[0] != args.machine)):
+        parser.error(f'not a matching little-endian ELF64 guest: {args.guest}')
 
     launcher = str(args.launcher.resolve())
     guest = args.guest.resolve()
