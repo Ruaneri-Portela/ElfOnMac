@@ -5,12 +5,21 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 static _Thread_local _Alignas(16) unsigned char host_stack[131072];
 static _Atomic int arrived;
 static int avx;
-static uintptr_t getter(void){return (uintptr_t)(host_stack+sizeof(host_stack));}
+/* A real Darwin TLV getter can consume substantial stack before the
+ * trampoline has switched to the private hook stack. Exercise this path
+ * rather than testing only a leaf getter. */
+__attribute__((noinline)) static uintptr_t getter(void){
+  volatile unsigned char scratch[576];
+  for (size_t i=0;i<sizeof(scratch);i++) scratch[i]=(unsigned char)i;
+  if (scratch[575]!=(unsigned char)575) abort();
+  return (uintptr_t)(host_stack+sizeof(host_stack));
+}
 static uint64_t dispatch(uint64_t *r,uint64_t context){
   assert(context==99&&r[17]&&r[7]);
   atomic_fetch_add(&arrived,1);
@@ -33,11 +42,19 @@ static void *worker(void *arg){
 extern uint64_t eom_probe(void *fn);
 __asm__(".text\n.globl " PROBE "\n" PROBE ":\n"
         "push %r12\nmov %rdi,%r12\nsub $256,%rsp\n"
-        "movabs $0x1122334455667788,%r10\nmov %r10,-16(%rsp)\n"
+        "movabs $0x1122334455667788,%r10\n"
+        /* CALL consumes eight bytes: fill the entire 128-byte guest red
+         * zone relative to the callee RSP, as well as live caller locals. */
+        "lea -136(%rsp),%rcx\nmov $16,%r8d\n"
+        "3: mov %r10,(%rcx)\nadd $8,%rcx\ndec %r8d\njnz 3b\n"
+        "mov %r10,0(%rsp)\nmov %r10,248(%rsp)\n"
         "movq %r10,%xmm0\nmov $10,%edi\nmov $20,%esi\nstc\ncall *%r12\n"
         "setc %dl\nmovq %xmm0,%rcx\ncmp %r10,%rcx\njne 1f\n"
         "movabs $0x1122334455667788,%rcx\ncmp %rcx,%r10\njne 1f\n"
-        "cmp %rcx,-16(%rsp)\njne 1f\ntest %dl,%dl\njz 1f\n"
+        "cmp %rcx,0(%rsp)\njne 1f\ncmp %rcx,248(%rsp)\njne 1f\n"
+        "lea -136(%rsp),%rcx\nmov $16,%r8d\n"
+        "4: cmp %r10,(%rcx)\njne 1f\nadd $8,%rcx\ndec %r8d\njnz 4b\n"
+        "test %dl,%dl\njz 1f\n"
         "jmp 2f\n1: xor %rax,%rax\n2: add $256,%rsp\npop %r12\nret\n");
 extern uint64_t eom_avx_probe(void *fn);
 __asm__(".text\n.globl " AVX_PROBE "\n" AVX_PROBE ":\n"
