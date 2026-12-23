@@ -157,6 +157,13 @@ if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
 endif()
 
 find_program(EOM_PYTHON3 python3)
+if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3 AND EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
+  add_test(NAME amd64_direct_syscall_regression
+    COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/loader_regression.py"
+      $<TARGET_FILE:ElfOnMac> --direct-syscall)
+  set_tests_properties(amd64_direct_syscall_regression PROPERTIES TIMEOUT 60)
+endif()
+
 if(EOM_PYTHON3)
   add_test(NAME guest_supervisor_regression
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/supervisor_test.py")
