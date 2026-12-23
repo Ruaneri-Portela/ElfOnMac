@@ -2,6 +2,7 @@
 #include "elf.h"
 #include "elfonmac.h"
 #include "guest_vm.h"
+#include "native_thread_reaper.h"
 #include "opencl_bridge.h"
 #include "openal_bridge.h"
 #include "vulkan_bridge.h"
@@ -53,25 +54,44 @@ __thread uintptr_t g_thread_guest_tp_good;
 static pthread_key_t eom_jit_key;
 static pthread_once_t eom_jit_once = PTHREAD_ONCE_INIT;
 static void eom_jit_make_key(void) {
-  /* No destructor: the slice is the stack the thread is running on when
-   * pthread_exit unwinds it (guest thread exit via os_exit), so unmapping
-   * it from a key destructor would destroy the active stack. Slices leak
-   * 1 MiB of VM per host thread ever created (untouched pages stay lazy),
-   * which is bounded by the thread count of a single guest process. */
-  pthread_key_create(&eom_jit_key, NULL);
+  /* No TLS destructor: a join-based reaper releases the slice after the
+   * host thread has actually exited. The main thread retains its slice
+   * until process termination. */
+  if (pthread_key_create(&eom_jit_key, NULL) != 0)
+    _exit(127);
 }
 void *eom_jit_stack_top(void) {
   pthread_once(&eom_jit_once, eom_jit_make_key);
   void *top = pthread_getspecific(eom_jit_key);
-  if (top)
+  if (top) {
+    uintptr_t limit = (uintptr_t)top;
+    uintptr_t cursor = *(uintptr_t *)(limit - 16);
+    /* Reserve the final 64 KiB for the C stack. Never clamp an exhausted
+     * cursor back into a live frame. */
+    if ((cursor & 15) || cursor > limit - 16 ||
+        cursor < limit - 0xF0000)
+      _exit(127);
     return top;
-  void *base =
-      mmap(NULL, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  }
+  long host_page = sysconf(_SC_PAGESIZE);
+  if (host_page <= 0 || (size_t)host_page > EOM_JIT_SLICE_SIZE)
+    _exit(127);
+  size_t guard = (size_t)host_page;
+  size_t total = EOM_JIT_SLICE_SIZE + guard;
+  void *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (base == MAP_FAILED)
-    abort();
-  top = (char *)base + EOM_JIT_SLICE_SIZE;
+    _exit(127);
+  if (mprotect((char *)base + guard, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE) != 0) {
+    munmap(base, total);
+    _exit(127);
+  }
+  top = (char *)base + total;
   *(void **)((char *)top - 16) = (char *)top - 16; /* cursor = free top */
-  pthread_setspecific(eom_jit_key, top);
+  if (pthread_setspecific(eom_jit_key, top) != 0) {
+    munmap(base, total);
+    _exit(127);
+  }
+  eom_native_thread_track_mapping(base, total);
   return top;
 }
 /* Host-call entry used by the trampoline: the guest x18 is already saved in
@@ -80,6 +100,14 @@ void *eom_jit_stack_top(void) {
 void *eom_jit_stack_top_from_guest(void) {
   eom_x18_guest_leave();
   return eom_jit_stack_top();
+}
+
+/* Signal scopes need the cursor itself, not the current frame: a nested
+ * scope may have temporarily reserved space below an interrupted C stack. */
+uintptr_t *eom_jit_existing_cursor(void) {
+  pthread_once(&eom_jit_once, eom_jit_make_key);
+  void *top = pthread_getspecific(eom_jit_key);
+  return top ? (uintptr_t *)((char *)top - 16) : NULL;
 }
 
 /* Base of the innermost live save frame on this host thread, or NULL when

@@ -6,6 +6,7 @@ set(COMMON_SOURCES
   src/lib/fs/virtual_fs.c
   src/lib/fs/drm_device.c
   src/lib/proc/threading.c
+  src/lib/proc/native_thread_reaper.c
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
   src/lib/bind/graphics/x11_present.c
@@ -64,6 +65,7 @@ if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
   set(ARCH_SOURCES src/lib/engine/native/amd64/syscall_hook.c
                    src/lib/engine/native/amd64/emitter.c
+                   src/lib/engine/native/amd64/hook_stack.c
                    src/lib/engine/native/amd64/fs_ldt.c
                    src/lib/engine/native/amd64/guest_image.s
                    src/lib/engine/native/amd64/libc_jump.s)

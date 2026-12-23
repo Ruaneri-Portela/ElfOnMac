@@ -10,4 +10,10 @@ int eom_x86_avx_enabled(void);
 size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
                     uint64_t context,unsigned result_slot,uintptr_t ret,
                     const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc);
+/* The leaf getter may clobber caller-saved GPRs, but must not touch
+ * FP/SIMD state or call another function. It allows the FP save area
+ * and all C calls to live on the private host stack. */
+size_t eom_x86_emit_leaf(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                         uint64_t context,unsigned result_slot,uintptr_t ret,
+                         const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc);
 #endif

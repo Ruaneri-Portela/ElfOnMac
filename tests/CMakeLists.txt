@@ -23,6 +23,7 @@ set(EOM_ROOT "${PROJECT_SOURCE_DIR}")
 set(EOM_CORE "${EOM_ROOT}/src/lib/core")
 
 eom_regression(threading threading_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
+eom_regression(native_thread_reaper native_thread_reaper_test.c ${EOM_ROOT}/src/lib/proc/native_thread_reaper.c)
 eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
 set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
@@ -154,7 +155,9 @@ if(APPLE)
 endif()
 
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
-  eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/emitter.c)
+  eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/emitter.c ${EOM_ROOT}/src/lib/engine/native/amd64/hook_stack.c)
+  eom_regression(guest_x86_hook_stack guest_x86_hook_stack_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/hook_stack.c)
+  set_tests_properties(guest_x86_hook_stack_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 find_program(EOM_PYTHON3 python3)

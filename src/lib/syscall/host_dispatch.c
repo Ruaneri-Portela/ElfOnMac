@@ -10,6 +10,7 @@
 #include "elfonmac.h"
 #include "guest_vm.h"
 #include "guest_limits.h"
+#include "native_thread_reaper.h"
 #include "threading.h"
 #include <pthread.h>
 #include "linuxfs.h"
@@ -498,7 +499,14 @@ void os_exit(int code) {
       extern void eom_unregister_tp(void);
       eom_unregister_tp();
     }
+#else
+    /* ARM64 refunds through the pthread cleanup handler; AMD64 enters
+     * guest code directly and has no equivalent cleanup registration. */
+    eom_thread_refund();
+    extern void eom_x86_hook_stack_unregister(void);
+    eom_x86_hook_stack_unregister();
 #endif
+    (void)eom_native_thread_schedule_reap();
     pthread_exit((void *)(long)code);
   }
   {

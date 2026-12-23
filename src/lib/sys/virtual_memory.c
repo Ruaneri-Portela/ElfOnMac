@@ -73,16 +73,17 @@ static void init_once(void){
   pthread_atfork(prepare_fork,after_fork_parent,after_fork_child);
 }
 static int err(int e){errno=e;return -1;}
-/* Bounded wait for the registry lock from a fault context: another thread
- * normally releases it at once, while the interrupted thread may hold it. */
-static int lock_try_spin(void) {
-  int locked = -1;
-  for (int i = 0; i < 200000 && locked; i++) {
-    locked = pthread_mutex_trylock(&lock);
-    if (locked && (i & 0xfff) == 0)
-      sched_yield();
-  }
-  return locked;
+/* Fault-context callers must not inspect a partially updated registry,
+ * recursively acquire its mutex, or wait for another thread. Keep depth
+ * accounting identical to vm_lock()/vm_unlock(). This is a best-effort
+ * guard, not a claim that pthread mutexes are async-signal-safe. */
+static int vm_try_lock(void) {
+  if (vm_lock_depth != 0)
+    return EBUSY;
+  int rc = pthread_mutex_trylock(&lock);
+  if (!rc)
+    vm_lock_depth++;
+  return rc;
 }
 static int bounds(void *addr,size_t len,uintptr_t *lo,uintptr_t *hi){
   uintptr_t a=(uintptr_t)addr;
@@ -236,11 +237,10 @@ int eom_vm_register_image(void *addr,size_t len){
   int rc=0;
   if(vmdbg())fprintf(stderr,"[VM] register_image %#lx-%#lx\n",(unsigned long)lo,(unsigned long)hi);
   if(count>=MAX_REGIONS||overlap(lo,hi))rc=err(EINVAL);
-  /* O intervalo registrado cobre segmentos R-X e R-W da imagem (e a heap):
-   * representa memoria possuida pelo convidado, com as permissoes finas
-   * aplicadas nos mapeamentos reais. So READ fazia rseq/ptrace-POKE
-   * recusarem enderecos estaticos (.bss) validos. */
-  else insert((region){lo,hi,1 /*image*/,PROT_READ|PROT_WRITE|PROT_EXEC,0,0,0});
+  /* Loader images and the guest heap are registered while writable.
+   * Final segment/RELRO protections must go through eom_vm_protect so
+   * ownership and permissions agree with the real mappings. */
+  else insert((region){lo,hi,1 /*image*/,PROT_READ|PROT_WRITE,0,0,0});
   vm_unlock();return rc;
 }
 /* Deterministic bump allocator for debugging (EOM_FIXED_LAYOUT=1): mmap at
@@ -264,25 +264,6 @@ static void *fixed_alloc(size_t n,int prot,int flags,int fd,off_t off){
   return MAP_FAILED;
 }
 
-/* True when [addr, addr+len) has no host mapping: the only case where a guest
- * hint can be honoured with MAP_FIXED without replacing anything. */
-static int host_range_free(uintptr_t addr,size_t len){
-  if (len > UINTPTR_MAX - addr)
-    return 0;
-  mach_vm_address_t region = addr;
-  mach_vm_size_t size = 0;
-  vm_region_basic_info_data_64_t info;
-  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-  mach_port_t object = MACH_PORT_NULL;
-  kern_return_t kr = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info, &count, &object);
-  if (object != MACH_PORT_NULL)
-    mach_port_deallocate(mach_task_self(), object);
-  /* The first mapping at or after addr is enough. Advancing past an
-   * overlapping mapping can mistake the following gap for a free range. */
-  return kr == KERN_INVALID_ADDRESS || (kr == KERN_SUCCESS && region >= addr + len);
-}
-
 static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,off_t off,int noreplace,
                     size_t padding){
   pthread_once(&once,init_once);
@@ -302,14 +283,10 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     if(!addr||overlap(lo,hi)){errno=EEXIST;goto done;}
     /* Never use destructive MAP_FIXED for a new address. */
     flags&=~MAP_FIXED;fixed=0;honor_hint=1;
-  }else if(!fixed&&addr&&!((uintptr_t)addr%page)&&
-           !overlap((uintptr_t)addr,(uintptr_t)addr+n)&&
-           host_range_free((uintptr_t)addr,n)){
-    /* Honour a plain hint (V8 places its CodeRange relative to the cage and
-     * rejects a far address with OOM). Only when the range is free for this
-     * guest and unmapped on the host, so MAP_FIXED replaces nothing. */
-    flags|=MAP_FIXED;
   }else if(fixed){
+    /* Only explicitly requested MAP_FIXED over guest-owned memory may
+     * replace mappings. A plain hint must remain non-destructive: a host
+     * allocation could occupy a previously free range before mmap. */
     int cov = covered(lo,hi,1,0,0);
     if(getenv("ELFONMAC_DEBUG"))
       fprintf(stderr,"[VM-FIX] pid=%d addr=%#lx len=%#zx prot=%d covered=%d\n",
@@ -886,7 +863,7 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
    * so the target cannot be unmapped or replaced after validation. */
   if (size == 0 || size > 1024)
     return 0;
-  int locked = lock_try_spin();
+  int locked = vm_try_lock();
   if (locked) {
     if (getenv("EOM_DEBUG_ABORT"))
       fprintf(stderr, "[JITSTORE] vm lock busy pc=%#lx addr=%#lx\n", (unsigned long)pc,
@@ -895,7 +872,6 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
   }
   int done = 0;
   const char *why = "no-region";
-  const int nested = vm_lock_depth > 0;
   if (getenv("EOM_DEBUG_ABORT")) {
     mach_vm_address_t ma = addr;
     mach_vm_size_t ms = 0;
@@ -968,7 +944,7 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
   if (!pc_exec && mach_pc_executable(pc)) {
     pc_exec = 1;
     if (getenv("EOM_DEBUG_ABORT"))
-      fprintf(stderr, "[JITSTORE] mach pc fallback pc=%#lx nested=%d\n", (unsigned long)pc, nested);
+      fprintf(stderr, "[JITSTORE] mach pc fallback pc=%#lx\n", (unsigned long)pc);
   }
   if (pc_exec) {
     for (size_t i = 0; i < count; i++) {
@@ -1144,7 +1120,7 @@ int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *sha
  * the registry lock, so never wait for it. 0 also covers contention. */
 int eom_vm_query_try(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
   pthread_once(&once,init_once);
-  if (lock_try_spin())
+  if (vm_try_lock())
     return 0;
   int r=query_locked((uintptr_t)addr,lo,hi,prot,shared,anon);
   vm_unlock();

@@ -63,6 +63,15 @@ int main(void){
   assert(!eom_vm_init(8*p,4*p));
   unsigned char *host=mmap(NULL,p,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
   assert(host!=MAP_FAILED);host[0]=77;
+  /* An ordinary hint at an occupied host address may be relocated but
+   * must not replace the host page. Exact no-replace must fail. */
+  unsigned char *hint=eom_vm_map(host,p,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0,0);
+  assert(hint!=MAP_FAILED&&hint!=host&&host[0]==77);
+  hint[0]=88;
+  assert(host[0]==77);
+  assert(!eom_vm_unmap(hint,p));
+  assert(eom_vm_map(host,p,PROT_READ,MAP_PRIVATE|MAP_ANON,-1,0,1)==MAP_FAILED&&errno==EEXIST);
+  assert(host[0]==77);
   assert(eom_vm_map(host,p,PROT_READ,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==EPERM);
   assert(eom_vm_unmap(host,p)==-1&&errno==EPERM);
   assert(eom_vm_protect(host,p,PROT_NONE)==-1&&errno==EPERM);
@@ -71,6 +80,12 @@ int main(void){
   unsigned char *a=eom_vm_map(NULL,4*p,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0,0);
   assert(a!=MAP_FAILED&&eom_vm_bytes()==4*p);
   a[0]=9;a[p]=10;a[2*p]=11;
+  for (int i=0;i<32;i++) {
+    uintptr_t lo=0,hi=0;
+    int prot=0;
+    assert(eom_vm_query_try(a,&lo,&hi,&prot,NULL,NULL));
+    assert(lo<=(uintptr_t)a&&hi>(uintptr_t)a&&(prot&PROT_WRITE));
+  }
   assert(eom_vm_map(a,p,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0,1)==MAP_FAILED&&errno==EEXIST);
   assert(!eom_vm_protect(a+p,p,PROT_READ));
   assert(!eom_vm_advise(a,2*p,4)&&a[0]==0&&a[p]==0&&a[2*p]==11);
@@ -103,6 +118,12 @@ int main(void){
   assert(!eom_vm_unmap(sa,2*p)&&!eom_vm_unmap(sb,2*p));
   close(fd);
   assert(!eom_vm_register_image(host,p));
+  int image_prot=0;
+  assert(eom_vm_query(host,NULL,NULL,&image_prot,NULL,NULL));
+  assert(image_prot==(PROT_READ|PROT_WRITE));
+  assert(!eom_vm_protect(host,p,PROT_READ));
+  assert(eom_vm_query(host,NULL,NULL,&image_prot,NULL,NULL));
+  assert(image_prot==PROT_READ);
   assert(eom_vm_unmap(host,p)==-1&&errno==EPERM);
   assert(eom_vm_map(host,p,PROT_NONE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==EPERM);
   assert(host[0]==77);

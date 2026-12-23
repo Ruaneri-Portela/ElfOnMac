@@ -4347,7 +4347,7 @@ int eom_main(int argc, const char **argv) {
       if (iph[i].p_flags & PF_X) prot |= PROT_EXEC;
       uint64_t ms = align_down((uint64_t)seg);
       uint64_t me = align_up((uint64_t)seg + iph[i].p_memsz);
-      if (mprotect((void *)ms, me - ms, prot) < 0)
+      if (eom_vm_protect((void *)ms, me - ms, prot) < 0)
         die("mprotect interp");
     }
 #if defined(__aarch64__) || defined(__arm64__)
@@ -5493,7 +5493,7 @@ int eom_main(int argc, const char **argv) {
     if (ph.p_flags & PF_X) prot |= PROT_EXEC;
     uint64_t s = align_down((uint64_t)seg);
     uint64_t e = align_up((uint64_t)seg + ph.p_memsz);
-    if (mprotect((void *)s, e - s, prot) < 0)
+    if (eom_vm_protect((void *)s, e - s, prot) < 0)
       die("mprotect segment");
   }
   /* PT_GNU_RELRO is applied by the guest runtime itself (the dynamic
@@ -5508,9 +5508,8 @@ int eom_main(int argc, const char **argv) {
     uintptr_t pg = (uintptr_t)(hp > 0 ? hp : 4096);
     uintptr_t ps = (uintptr_t)g_gnu_relro_lo & ~(pg - 1);
     uintptr_t pe = ((uintptr_t)g_gnu_relro_hi + pg - 1) & ~(pg - 1);
-    if (mprotect((void *)ps, pe - ps, PROT_READ) < 0)
-      fprintf(stderr, "[-] libc stub: RELRO mprotect %p-%p: %s\n", (void *)ps,
-              (void *)pe, strerror(errno));
+    if (eom_vm_protect((void *)ps, pe - ps, PROT_READ) < 0)
+      die("libc stub RELRO mprotect");
   }
   int guest_argc = argc - 1;
   const char **guest_argv = argv + 1;
