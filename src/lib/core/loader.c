@@ -1230,11 +1230,11 @@ static void install_crash_handler(void) {
   sigaction(SIGFPE, &sa, NULL);
   sigaction(SIGABRT, &sa, NULL);
 #if defined(__x86_64__)
-  /* The x86-64 JIT turns patched syscall sites into int3 and owns SIGTRAP.
-   * On an in-process execve this function runs again: keep the dispatcher. */
+  /* Preserve the x86-64 TLS breakpoint handler across in-process exec.
+   * Syscalls use direct JIT jumps and do not reserve a signal. */
   {
-    extern int eom_x86_trap_handler_active(void);
-    if (!eom_x86_trap_handler_active())
+    extern int eom_x86_tls_trap_handler_active(void);
+    if (!eom_x86_tls_trap_handler_active())
       sigaction(SIGTRAP, &sa, NULL);
   }
 #else
@@ -2946,8 +2946,6 @@ static void print_help(const char *prog) {
 "  EOM_JIT_WRITE_OPEN=1       keep the JIT writable\n"
 "  ELFONMAC_NOBRK=1          disable heap growth via brk\n"
 "  ELFONMAC_FIXADDR=ADDR     force the guest image base\n"
-"  ELFONMAC_DIRECT_PATCH=0   AMD64: disable direct syscall jumps\n"
-"  ELFONMAC_SYSCALL_TRAP=MODE AMD64: force int3 or ud2 traps\n"
 "  ELFONMAC_NO_IMM=1         skip absolute-address fixups\n"
 "  ELFONMAC_IMM_ADDRS=LIST   extra absolute-address sites\n"
 "  EOM_SCAN_DATA_ALL=1       scan all data segments for pointer fixups\n"
