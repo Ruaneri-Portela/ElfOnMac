@@ -3968,7 +3968,19 @@ static void eom_apply_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc) {
  * locals: the save-frame cursor and the C stack share the per-thread JIT
  * slice. A bridged handler that makes syscalls would otherwise allocate a
  * nested frame right on top of the interrupted hook's variables. */
-static void jit_reserve_below_sp(uintptr_t isp) {
+struct bridge_scope {
+  int *depth;
+  void *previous_lu;
+  uintptr_t *jit_cursor;
+  uintptr_t old_cursor;
+};
+static void bridge_scope_restore(struct bridge_scope *scope) {
+  if (scope->jit_cursor)
+    *scope->jit_cursor = scope->old_cursor;
+  g_bridge_lu_cur = scope->previous_lu;
+  --*scope->depth;
+}
+static void jit_reserve_below_sp(uintptr_t isp, struct bridge_scope *scope) {
 #if defined(__aarch64__) || defined(__arm64__)
   void *fr = eom_cur_frame();
   if (!fr || isp < 0x10000)
@@ -3980,8 +3992,11 @@ static void jit_reserve_below_sp(uintptr_t isp) {
   uintptr_t *cursor = (uintptr_t *)(top - 16);
   uintptr_t old = *cursor;
   uintptr_t want = (isp - 0x8000) & ~(uintptr_t)0xf;
-  if (old > want)
+  if (old > want) {
+    scope->jit_cursor = cursor;
+    scope->old_cursor = old;
     *cursor = want;
+  }
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[BRIDGE] reserve cursor %#llx -> %#llx (isp=%#llx)\n", (unsigned long long)old,
             (unsigned long long)*cursor, (unsigned long long)isp);
@@ -3989,6 +4004,7 @@ static void jit_reserve_below_sp(uintptr_t isp) {
   /* x86-64 has no JIT-slice cursor; nested handler hooks are separated by
    * elfonmac_enter_hook_scope() instead. */
   (void)isp;
+  (void)scope;
 #endif
 }
 
@@ -4018,8 +4034,12 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   static __thread int bridge_depth;
   static __thread uintptr_t bridge_uctx[8];
   uint64_t interrupted_pc = 0;
-  if (sig < 0 || sig > 64)
+  if (sig <= 0 || sig > 64)
     return;
+  /* Four private Linux contexts are available. Never wrap into an
+   * active frame, even when a synchronous fault interrupts a handler. */
+  if (bridge_depth >= 4)
+    _exit(128 + sig);
 #if defined(__aarch64__) || defined(__arm64__)
   /* Diagnostic brk from EOM_PATCH_FDCHECK: the dump is done, resume so the
    * restored original call runs and crashes as usual. */
@@ -4123,23 +4143,22 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
   }
   bridge_depth++;
+  struct bridge_scope scope __attribute__((cleanup(bridge_scope_restore))) = {
+      .depth = &bridge_depth, .previous_lu = g_bridge_lu_cur};
   /* A corrupt signal frame cannot be interpreted as a ucontext: bail out
    * instead of faulting again inside the bridge. */
-  if (!valid_uctx((ucontext_t *)uctx)) {
-    bridge_depth--;
-    return;
-  }
+  if (!valid_uctx((ucontext_t *)uctx))
+    _exit(128 + sig);
 #if defined(__aarch64__) || defined(__arm64__)
   if (eom_guest_jit_write_fault(sig, info, uctx)) {
-    bridge_depth--;
     eom_resume_guest(uctx);
     return;
   }
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc);
-  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp);
+  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp, &scope);
 #else
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rip);
-  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp);
+  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp, &scope);
 #endif
   /* rseq: sinal entregue dentro de uma secao critica desvia para abort_ip. */
   rseq_abort_pc(uctx);
@@ -4655,7 +4674,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     /* Heap-free per-depth storage: the Linux ucontext is ~4.4 KB and
      * nested signal invocations would otherwise multiply it on the stack. */
     static __thread eom_linux_ucontext_t bridge_lu[4];
-    eom_linux_ucontext_t *lu = &bridge_lu[(unsigned)bridge_depth & 3];
+    eom_linux_ucontext_t *lu = &bridge_lu[bridge_depth - 1];
     g_bridge_lu_cur = lu;
 #if defined(__aarch64__) || defined(__arm64__)
     __asm__ volatile("stp q0, q1, [%0]; stp q2, q3, [%0, #32]; stp q4, q5, [%0, #64];"
@@ -4759,7 +4778,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       uint64_t rt_mask_saved = tls_guest_sig_blocked;
       if (rt_delivering && lsig >= 32 && lsig <= 64)
         tls_guest_sig_blocked |= 1ULL << (lsig - 1);
-      eom_linux_ucontext_t *prev_lu = g_bridge_lu_cur;
+      eom_linux_ucontext_t *prev_lu = scope.previous_lu;
       if (g_sig_skip_handler) {
         /* Diagnostic: does the frame corruption need the handler at all? */
       } else if (s.flags & 0x4UL) {
@@ -4857,14 +4876,11 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       sigdelset(&rs, SIGSTOP);
       ((ucontext_t *)uctx)->uc_sigmask = rs;
     }
-    /* Prefer resuming the private context over returning to the sigtramp:
-     * the kernel may have rewritten the frame during the handler. */
-#if defined(__aarch64__) || defined(__arm64__)
-    if (!eom_guest_resume_ctx(lu, 0))
-      eom_apply_linux_ucontext(lu, (ucontext_t *)uctx);
-#else
+    /* Return through the host signal frame so the kernel restores its
+     * signal-stack state and the bridge releases its own scope. Direct
+     * resumption abandons active C frames and does not restore all SIMD
+     * state; it must not be the normal signal delivery path. */
     eom_apply_linux_ucontext(lu, (ucontext_t *)uctx);
-#endif
     if (g_sig_debug) {
       uintptr_t cursp = 0;
       EOM_READ_SP(cursp);
@@ -4928,7 +4944,6 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     EOM_WRITE_TP(old_tp ? old_tp : g_host_tp);
 
   g_sig_bridge_seq++;
-  bridge_depth--;
 }
 
 static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
@@ -5219,54 +5234,16 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
   }
   return 0;
 }
-/* Linux sigreturn restores the mask saved in the frame. The bridge gets
- * that for free from the kernel on a normal handler return, but the ARM64
- * direct-resume path never returns through the kernel: apply it here. */
-static void eom_apply_sigreturn_mask(uint64_t lm) {
-  guest_mask_from_linux(lm);
-  uint32_t hb = linux_sigset_to_mac(&lm);
-  sigset_t rs;
-  sigemptyset(&rs);
-  for (int s = 1; s <= 32; s++)
-    if (hb & (1U << (s - 1)))
-      sigaddset(&rs, s);
-  sigdelset(&rs, SIGTRAP);
-  sigdelset(&rs, SIGKILL);
-  sigdelset(&rs, SIGSTOP);
-  sigprocmask(SIG_SETMASK, &rs, NULL);
-}
-
+/* Leave the active guest handler through its bridge on both native ISAs.
+ * This lets the bridge restore masks, vector state, x18 and nested stack
+ * cursors, rather than abandoning the host frames via a direct jump. */
 long hook_rt_sigreturn(void) {
-#if defined(__x86_64__)
-  /* No direct guest resume exists on this engine: leave the handler and let
-   * the bridge apply the edited frame before the host sigreturn. */
   if (g_sigret_jmp) {
     jmp_buf *jb = g_sigret_jmp;
     g_sigret_jmp = NULL;
     longjmp(*jb, 1);
   }
-#elif defined(__aarch64__) || defined(__arm64__)
-  /* The Linux kernel never returns from rt_sigreturn: it resumes the saved
-   * context. A guest handler that calls it explicitly gets the same here -
-   * the frame is the one the bridge already built for this handler. */
-  if (g_bridge_lu_cur) {
-    eom_linux_ucontext_t *lu = g_bridge_lu_cur;
-    g_bridge_lu_cur = NULL;
-    /* The resume never returns through the kernel sigreturn, so the handler
-     * mask would otherwise stay installed (a raised signal would remain
-     * blocked forever). */
-    eom_apply_sigreturn_mask(lu->uc_sigmask[0]);
-    int resumed = eom_guest_resume_ctx(lu, 1); /* full state restore: x16 is free */
-    if (getenv("ELFONMAC_DEBUG"))
-      fprintf(stderr, "[RTSIGRET] pc=%#llx resumed=%d\n",
-              (unsigned long long)lu->uc_mcontext.pc, resumed);
-    if (resumed)
-      __builtin_unreachable();
-  } else if (getenv("ELFONMAC_DEBUG")) {
-    fprintf(stderr, "[RTSIGRET] no bridge frame on this thread\n");
-  }
-#endif
-  return 0;
+  return -22; /* No active guest signal frame. */
 }
 /* Linux stack_t: { ss_sp; int ss_flags; pad; size_t ss_size; }
  * Darwin stack_t: { ss_sp; size_t ss_size; int ss_flags; }
