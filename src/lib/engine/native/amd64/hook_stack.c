@@ -31,6 +31,11 @@ static uintptr_t host_key(void) {
   return key;
 }
 
+int eom_x86_hook_stack_supported(void) {
+  uintptr_t key = host_key();
+  return key > 1 && key == (uintptr_t)pthread_self();
+}
+
 static unsigned slot_hash(uintptr_t key) {
   return (unsigned)((key >> 4) ^ (key >> 16)) & (EOM_STACK_SLOTS - 1);
 }
