@@ -6691,14 +6691,7 @@ static void *thread_starter(void *arg) {
     (void)eom_hw_watch(g_watch_slot);
   {
     /* Host altstack for the crash handler (see install_crash_handler). */
-    void *alt = malloc(1 << 16);
-    if (alt) {
-      stack_t ss;
-      memset(&ss, 0, sizeof(ss));
-      ss.ss_sp = alt;
-      ss.ss_size = 1 << 16;
-      sigaltstack(&ss, NULL);
-    }
+    eom_crash_altstack_install();
   }
   /* The JIT stack slice is created lazily by eom_jit_stack_top() on the
    * first trampoline entry of this host thread. */
@@ -6891,6 +6884,7 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, 
     }
     EOM_WRITE_TP(g_host_tp);
     eom_x18_fork_child();
+    eom_watch_parent();
     /* The child returns through the same executable trampoline as the
      * parent. JIT write mode disables instruction fetch on those pages, and
      * the fork inherits the forking thread's per-thread W^X state, so reset

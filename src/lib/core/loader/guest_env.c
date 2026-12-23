@@ -1,0 +1,239 @@
+/* Guest environment construction, extracted from loader.c. */
+#include "guest_env.h"
+
+#include "elfonmac.h"
+#include "guest_paths.h"
+
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+const char **g_guest_envp;
+int g_guest_envc;
+/* Owned copy of the environment handed to the next guest image. environ can
+ * be reallocated by setenv/unsetenv between image setup and arch_enter (apk
+ * triggers do exactly that), so a borrowed pointer is not safe. */
+const char **eom_env_snapshot(const char *const *src, int count) {
+  static const char *snap[4096];
+  static char *owned[4096];
+  static int owned_n;
+  for (int i = 0; i < owned_n; i++)
+    free(owned[i]);
+  owned_n = 0;
+  if (count > 4095)
+    count = 4095;
+  for (int i = 0; i < count; i++) {
+    char *copy = src && src[i] ? strdup(src[i]) : NULL;
+    snap[i] = copy ? copy : "";
+    if (copy)
+      owned[owned_n++] = copy;
+  }
+  snap[count] = NULL;
+  return snap;
+}
+
+/* No chroot o ambiente do macOS nao atravessa para o Linux: so variaveis
+ * neutras sobrevivem, listas de caminhos sao filtradas pela visao do convidado
+ * e identidade/navegacao sao reconstruidas. */
+static int guest_env_keep(const char *name) {
+  static const char *const keep[] = {
+      "TERM", "COLORTERM", "LANG", "LANGUAGE", "TZ", "LESS", "PAGER",
+      "EDITOR", "VISUAL", "LP_NUM_THREADS",
+      "http_proxy", "https_proxy", "ftp_proxy", "no_proxy", "all_proxy",
+      "HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY",
+      "LD_PRELOAD",
+      NULL};
+  for (int i = 0; keep[i]; i++)
+    if (!strcmp(name, keep[i]))
+      return 1;
+  if (!strncmp(name, "LC_", 3))
+    return 1;
+  /* ElfOnMac service markers must survive exec. */
+  if (!strncmp(name, "EOM_", 4))
+    return 1;
+  /* Graphics debugging knobs (Mesa/Zink/GLX) requested by the user. */
+  if (!strncmp(name, "MESA_", 5) || !strncmp(name, "GALLIUM_", 8) ||
+      !strncmp(name, "ZINK_", 5) || !strncmp(name, "LIBGL_", 6) ||
+      !strncmp(name, "EGL_", 4) || !strncmp(name, "SDL_", 4))
+    return 1;
+  return 0;
+}
+static int guest_env_path_visible(const char *path, size_t len) {
+  char p[EOM_PATH_CAP];
+  if (!len || len >= sizeof(p))
+    return 0;
+  memcpy(p, path, len);
+  p[len] = 0;
+  if (p[0] != '/')
+    return 0;
+  for (size_t i = 0; i < eom_bind_count(); i++) {
+    const char *t = eom_bind_target(i);
+    size_t l = t ? strlen(t) : 0;
+    if (l && !strncmp(p, t, l) && (p[l] == '/' || p[l] == 0))
+      return 1;
+  }
+  char host[EOM_PATH_CAP];
+  const char *m = map_guest_path(p, host, sizeof(host));
+  struct stat st;
+  return m && stat(m, &st) == 0;
+}
+static int guest_env_path_list(const char *value, char *out, size_t cap) {
+  size_t k = 0;
+  for (const char *p = value; p && *p;) {
+    const char *end = strchr(p, ':');
+    size_t l = end ? (size_t)(end - p) : strlen(p);
+    if (guest_env_path_visible(p, l)) {
+      if (k && k + 1 < cap)
+        out[k++] = ':';
+      size_t c = l < cap - k - 1 ? l : cap - k - 1;
+      memcpy(out + k, p, c);
+      k += c;
+    }
+    p = end ? end + 1 : NULL;
+  }
+  out[k] = 0;
+  return (int)k;
+}
+static int guest_env_add(char **items, int *n, int max, const char *name,
+                         const char *value) {
+  if (!value || !*value || *n >= max)
+    return 0;
+  size_t l = strlen(name) + strlen(value) + 2;
+  char *s = malloc(l);
+  if (!s)
+    return -1;
+  snprintf(s, l, "%s=%s", name, value);
+  items[(*n)++] = s;
+  return 0;
+}
+const char **eom_chroot_env_snapshot(int *count, int x11, int pulse,
+                                        int wayland, int vaapi, int gpu) {
+  extern char **environ;
+  enum { ENV_MAX = 4096 };
+  static char *items[ENV_MAX];
+  int n = 0;
+  char path_list[EOM_PATH_CAP] = "", ld_list[EOM_PATH_CAP] = "";
+  for (int i = 0; environ && environ[i] && n < ENV_MAX - 16; i++) {
+    const char *e = environ[i];
+    const char *eq = strchr(e, '=');
+    if (!eq)
+      continue;
+    size_t nl = (size_t)(eq - e);
+    char name[64];
+    if (nl >= sizeof(name))
+      continue;
+    memcpy(name, e, nl);
+    name[nl] = 0;
+    if (!strcmp(name, "PATH"))
+      guest_env_path_list(eq + 1, path_list, sizeof(path_list));
+    else if (!strcmp(name, "LD_LIBRARY_PATH"))
+      guest_env_path_list(eq + 1, ld_list, sizeof(ld_list));
+    else if (guest_env_keep(name))
+      items[n++] = strdup(e);
+  }
+  if (!path_list[0])
+    snprintf(path_list, sizeof(path_list),
+             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+  guest_env_add(items, &n, ENV_MAX, "PATH", path_list);
+  guest_env_add(items, &n, ENV_MAX, "LD_LIBRARY_PATH", ld_list);
+  guest_env_add(items, &n, ENV_MAX, "TMPDIR", "/tmp");
+  const char *home = getenv("HOME");
+  if (eom_guest_uid() == 0) {
+    guest_env_add(items, &n, ENV_MAX, "HOME", "/root");
+  } else {
+    char hv[EOM_PATH_CAP] = "";
+    if (home && !strncmp(home, "/Users", 6) && (!home[6] || home[6] == '/'))
+      snprintf(hv, sizeof(hv), "/home%s", home + 6);
+    else if (home && !eom_path_guest_view(g_chroot_dir, home, hv, sizeof(hv)) &&
+             strcmp(hv, "/dev/eom")) {
+      /* ja e um caminho visivel do convidado */
+    } else {
+      struct passwd *pw = getpwuid((uid_t)eom_guest_uid());
+      if (pw && pw->pw_name)
+        snprintf(hv, sizeof(hv), "/home/%s", pw->pw_name);
+      else
+        snprintf(hv, sizeof(hv), "/");
+    }
+    guest_env_add(items, &n, ENV_MAX, "HOME", hv);
+  }
+  {
+    char cwd[EOM_PATH_CAP], pwd[EOM_PATH_CAP];
+    if (getcwd(cwd, sizeof(cwd)) &&
+        !eom_path_reverse(g_chroot_dir, NULL, cwd, pwd, sizeof(pwd)))
+      guest_env_add(items, &n, ENV_MAX, "PWD", pwd);
+    else
+      guest_env_add(items, &n, ENV_MAX, "PWD", "/");
+  }
+  {
+    struct passwd *pw = getpwuid((uid_t)eom_guest_uid());
+    const char *name = pw ? pw->pw_name : (eom_guest_uid() == 0 ? "root" : "user");
+    guest_env_add(items, &n, ENV_MAX, "USER", name);
+    guest_env_add(items, &n, ENV_MAX, "LOGNAME", name);
+  }
+  if (x11) {
+    const char *d = eom_x11_display();
+    if (!d || !*d)
+      d = eom_x11_socket();
+    /* TCP displays (e.g. MacXServer on 127.0.0.1:0) have no unix socket:
+     * eom_x11_enable() forwards the host display string unchanged. */
+    if (!d || !*d)
+      d = getenv("DISPLAY");
+    guest_env_add(items, &n, ENV_MAX, "DISPLAY", d);
+    const char *auth = getenv("XAUTHORITY");
+    if (auth && *auth) {
+      char view[EOM_PATH_CAP];
+      if (!eom_path_guest_view(g_chroot_dir, auth, view, sizeof(view)) &&
+          strcmp(view, "/dev/eom"))
+        guest_env_add(items, &n, ENV_MAX, "XAUTHORITY", view);
+    }
+  }
+  if (pulse) {
+    guest_env_add(items, &n, ENV_MAX, "PULSE_SERVER", getenv("PULSE_SERVER"));
+    guest_env_add(items, &n, ENV_MAX, "PULSE_COOKIE", getenv("PULSE_COOKIE"));
+    guest_env_add(items, &n, ENV_MAX, "PULSE_CLIENTCONFIG", getenv("PULSE_CLIENTCONFIG"));
+  }
+  if (wayland)
+    guest_env_add(items, &n, ENV_MAX, "WAYLAND_DISPLAY", getenv("WAYLAND_DISPLAY"));
+  if (vaapi) {
+    guest_env_add(items, &n, ENV_MAX, "LIBVA_DRIVERS_PATH", getenv("LIBVA_DRIVERS_PATH"));
+    guest_env_add(items, &n, ENV_MAX, "LIBVA_DRIVER_NAME", getenv("LIBVA_DRIVER_NAME"));
+  }
+  if (gpu) {
+    guest_env_add(items, &n, ENV_MAX, "ELFONMAC_VULKAN_LIBRARY",
+                  getenv("ELFONMAC_VULKAN_LIBRARY"));
+    /* Explicit ICD choice (MoltenVK or KosmicKrisp manifests) reaches the
+     * Vulkan shim inside the guest. */
+    guest_env_add(items, &n, ENV_MAX, "VK_ICD_FILENAMES", getenv("VK_ICD_FILENAMES"));
+    guest_env_add(items, &n, ENV_MAX, "VK_DRIVER_FILES", getenv("VK_DRIVER_FILES"));
+    guest_env_add(items, &n, ENV_MAX, "SDL_VIDEO_FORCE_EGL", getenv("SDL_VIDEO_FORCE_EGL"));
+    guest_env_add(items, &n, ENV_MAX, "SDL_VIDEO_DRIVER", getenv("SDL_VIDEO_DRIVER"));
+    guest_env_add(items, &n, ENV_MAX, "SDL_VIDEODRIVER", getenv("SDL_VIDEODRIVER"));
+  }
+  const char **snap = eom_env_snapshot((const char *const *)items, n);
+  for (int i = 0; i < n; i++)
+    free(items[i]);
+  *count = n;
+  return snap;
+}
+
+/* Reentrada de exec num chroot: environ ja e o ambiente do convidado (o
+ * adaptador de exec acrescentou so os controles EOM_* internos). Preserva o
+ * que o proprio convidado definiu, sem reintroduzir variaveis do macOS. */
+const char **eom_guest_env_reentry(int *count) {
+  extern char **environ;
+  const char *keep[4096];
+  int n = 0;
+  for (int i = 0; environ && environ[i] && n < 4095; i++) {
+    const char *e = environ[i];
+    if (!strncmp(e, "EOM_", 4) || !strncmp(e, "ELFONMAC_", 9) ||
+        !strncmp(e, "DYLD_", 5))
+      continue;
+    keep[n++] = e;
+  }
+  const char **snap = eom_env_snapshot(keep, n);
+  *count = n;
+  return snap;
+}

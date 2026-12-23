@@ -1,5 +1,11 @@
 set(COMMON_SOURCES
   src/lib/core/loader.c
+  src/lib/core/crash_output.c
+  src/lib/core/loader/elf_image.c
+  src/lib/core/loader/image_map.c
+  src/lib/core/loader/relocations.c
+  src/lib/core/loader/cli.c
+  src/lib/core/loader/guest_env.c
   src/lib/syscall/host_dispatch.c
   src/lib/syscall/linux_dispatch.c
   src/lib/syscall/vectored_io.c

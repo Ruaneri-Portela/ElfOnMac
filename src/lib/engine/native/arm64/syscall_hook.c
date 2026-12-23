@@ -1,4 +1,5 @@
 #include "aot_cache.h"
+#include "crash_output.h"
 #include "elf.h"
 #include "elfonmac.h"
 #include "guest_vm.h"
@@ -52,24 +53,79 @@ extern uintptr_t g_guest_tp;
 __thread uintptr_t g_thread_guest_tp_good;
 static pthread_key_t eom_jit_key;
 static pthread_once_t eom_jit_once = PTHREAD_ONCE_INIT;
+
+/* Retired slices are quarantined instead of unmapped: the thread that owned
+ * one is running on it while pthread_exit unwinds, so a key destructor must
+ * not free it. Another thread later reuses the slice only after the Mach
+ * thread port of the donor is dead, which proves the stack is no longer in
+ * use. Untouched pages stay lazy either way. */
+typedef struct eom_jit_retired {
+  void *top;
+  mach_port_t thread;
+  struct eom_jit_retired *next;
+} eom_jit_retired;
+static pthread_mutex_t eom_jit_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static eom_jit_retired *eom_jit_retired_list;
+
+static void eom_jit_retire(void *top) {
+  if (!top)
+    return;
+  eom_jit_retired *r = malloc(sizeof(*r));
+  if (!r)
+    return; /* keep the leak rather than risk the live stack */
+  r->top = top;
+  r->thread = mach_thread_self();
+  pthread_mutex_lock(&eom_jit_pool_lock);
+  r->next = eom_jit_retired_list;
+  eom_jit_retired_list = r;
+  pthread_mutex_unlock(&eom_jit_pool_lock);
+  if (getenv("EOM_DEBUG_JIT_STACKS"))
+    fprintf(stderr, "[JIT-STACK] retire top=%p\n", top);
+}
+
+static void *eom_jit_reclaim(void) {
+  void *top = NULL;
+  pthread_mutex_lock(&eom_jit_pool_lock);
+  for (eom_jit_retired **pp = &eom_jit_retired_list; *pp;) {
+    eom_jit_retired *r = *pp;
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    kern_return_t kr =
+        thread_info(r->thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count);
+    if (kr != MACH_SEND_INVALID_DEST && kr != KERN_INVALID_ARGUMENT) {
+      pp = &r->next; /* donor alive (or the port is merely unreadable) */
+      continue;
+    }
+    *pp = r->next;
+    mach_port_deallocate(mach_task_self(), r->thread);
+    top = r->top;
+    free(r);
+    break;
+  }
+  pthread_mutex_unlock(&eom_jit_pool_lock);
+  if (top && getenv("EOM_DEBUG_JIT_STACKS"))
+    fprintf(stderr, "[JIT-STACK] reuse top=%p\n", top);
+  return top;
+}
+
 static void eom_jit_make_key(void) {
-  /* No destructor: the slice is the stack the thread is running on when
-   * pthread_exit unwinds it (guest thread exit via os_exit), so unmapping
-   * it from a key destructor would destroy the active stack. Slices leak
-   * 1 MiB of VM per host thread ever created (untouched pages stay lazy),
-   * which is bounded by the thread count of a single guest process. */
-  pthread_key_create(&eom_jit_key, NULL);
+  pthread_key_create(&eom_jit_key, eom_jit_retire);
 }
 void *eom_jit_stack_top(void) {
   pthread_once(&eom_jit_once, eom_jit_make_key);
   void *top = pthread_getspecific(eom_jit_key);
   if (top)
     return top;
-  void *base =
-      mmap(NULL, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (base == MAP_FAILED)
-    abort();
-  top = (char *)base + EOM_JIT_SLICE_SIZE;
+  top = eom_jit_reclaim();
+  if (!top) {
+    void *base =
+        mmap(NULL, EOM_JIT_SLICE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED)
+      abort();
+    top = (char *)base + EOM_JIT_SLICE_SIZE;
+    if (getenv("EOM_DEBUG_JIT_STACKS"))
+      fprintf(stderr, "[JIT-STACK] alloc top=%p\n", top);
+  }
   *(void **)((char *)top - 16) = (char *)top - 16; /* cursor = free top */
   pthread_setspecific(eom_jit_key, top);
   return top;
@@ -832,15 +888,15 @@ static void syscall_ring_record(int nr) {
 void eom_syscall_ring_dump(void) {
   if (!g_syscall_ring_count)
     return;
-  fprintf(stderr, "[RING] last %u syscalls, oldest first\n", g_syscall_ring_count);
+  eom_crash_write("[RING] last %u syscalls, oldest first\n", g_syscall_ring_count);
   unsigned start = (g_syscall_ring_pos + EOM_SYSCALL_RING_N - g_syscall_ring_count) % EOM_SYSCALL_RING_N;
   for (unsigned i = 0; i < g_syscall_ring_count; i++) {
     eom_syscall_ring_entry *e = &g_syscall_ring[(start + i) % EOM_SYSCALL_RING_N];
     uintptr_t off = 0;
     const char *mod = e->pc ? eom_module_name(e->pc, &off) : NULL;
-    fprintf(stderr, "[RING] nr=%llu %s+%#llx x1=%#llx x18=%#llx\n",
-            (unsigned long long)e->nr, mod ? mod : "?", (unsigned long long)off,
-            (unsigned long long)e->x1, (unsigned long long)e->x18);
+    eom_crash_write("[RING] nr=%llu %s+%#llx x1=%#llx x18=%#llx\n",
+                    (unsigned long long)e->nr, mod ? mod : "?", (unsigned long long)off,
+                    (unsigned long long)e->x1, (unsigned long long)e->x18);
   }
 }
 
@@ -1686,13 +1742,12 @@ void eom_tp_slots_dump(void) {
   for (size_t i = 0; i < 1025; i++) {
     guest_tp_slot *s = &guest_tp_slots[i];
     if (s->id || s->tp || s->x18)
-      fprintf(stderr,
-              "[TP-SLOT] %zu id=%#lx tp=%#lx x18=%#lx scratch=%#lx,%#lx,%#lx,"
-              "%#lx reserved=%#lx\n",
-              i, (unsigned long)s->id, (unsigned long)s->tp,
-              (unsigned long)s->x18, (unsigned long)s->scratch[0],
-              (unsigned long)s->scratch[1], (unsigned long)s->scratch[2],
-              (unsigned long)s->scratch[3], (unsigned long)s->reserved);
+      eom_crash_write("[TP-SLOT] %zu id=%#lx tp=%#lx x18=%#lx scratch=%#lx,%#lx,%#lx,"
+                      "%#lx reserved=%#lx\n",
+                      i, (unsigned long)s->id, (unsigned long)s->tp,
+                      (unsigned long)s->x18, (unsigned long)s->scratch[0],
+                      (unsigned long)s->scratch[1], (unsigned long)s->scratch[2],
+                      (unsigned long)s->scratch[3], (unsigned long)s->reserved);
   }
 }
 /* True when [lo,hi) overlaps any JIT pool. Diagnostics only. */
@@ -1718,21 +1773,21 @@ void eom_jit_pool_dump(uintptr_t addr) {
   extern const char *eom_module_name(uintptr_t, uintptr_t *);
   uintptr_t off = 0;
   const char *mod = eom_module_name(addr, &off);
-  fprintf(stderr, "[SCAN] jit cur=%p+%zu ext=%p+%zu near_n=%d plain=%d ext_plain=%d\n",
-          jit_region, jit_region_size, jit_region_external,
-          jit_region_external_size, near_pool_n, jit_region_plain,
-          jit_region_external_plain);
-  fprintf(stderr, "[SCAN] addr=%#lx in module %s+%#lx\n", (unsigned long)addr,
-          mod ? mod : "?", (unsigned long)off);
+  eom_crash_write("[SCAN] jit cur=%p+%zu ext=%p+%zu near_n=%d plain=%d ext_plain=%d\n",
+                  jit_region, jit_region_size, jit_region_external,
+                  jit_region_external_size, near_pool_n, jit_region_plain,
+                  jit_region_external_plain);
+  eom_crash_write("[SCAN] addr=%#lx in module %s+%#lx\n", (unsigned long)addr,
+                  mod ? mod : "?", (unsigned long)off);
   for (int i = 0; i <= near_pool_n; i++) {
     uintptr_t lo = (uintptr_t)near_pool[i].region;
     uintptr_t hi = lo + near_pool[i].size;
     uintptr_t moff = 0;
     const char *mn = eom_module_name(lo, &moff);
-    fprintf(stderr,
-            "[SCAN] near[%d]=%#lx-%#lx used=%zu contains=%d start_mod=%s+%#lx\n",
-            i, (unsigned long)lo, (unsigned long)hi, near_pool[i].used,
-            addr >= lo && addr < hi, mn ? mn : "?", (unsigned long)moff);
+    eom_crash_write(
+        "[SCAN] near[%d]=%#lx-%#lx used=%zu contains=%d start_mod=%s+%#lx\n",
+        i, (unsigned long)lo, (unsigned long)hi, near_pool[i].used,
+        addr >= lo && addr < hi, mn ? mn : "?", (unsigned long)moff);
   }
 }
 uintptr_t eom_shadow_tp(uint64_t *last_msr_lr) {

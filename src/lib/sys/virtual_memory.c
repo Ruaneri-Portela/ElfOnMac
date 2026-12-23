@@ -297,7 +297,7 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
     if(vmdbg())fprintf(stderr,"[VM] reject len=%#zx single=%#zx count=%zu\n",n,single,count);
     errno=ENOMEM;goto done;
   }
-  int honor_hint=0,fixed_hint=0;
+  int honor_hint=0,fixed_hint=0,exact_hint=0;
   if(noreplace){
     if(!addr||overlap(lo,hi)){errno=EEXIST;goto done;}
     /* Never use destructive MAP_FIXED for a new address. */
@@ -306,9 +306,13 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
            !overlap((uintptr_t)addr,(uintptr_t)addr+n)&&
            host_range_free((uintptr_t)addr,n)){
     /* Honour a plain hint (V8 places its CodeRange relative to the cage and
-     * rejects a far address with OOM). Only when the range is free for this
-     * guest and unmapped on the host, so MAP_FIXED replaces nothing. */
-    flags|=MAP_FIXED;
+     * rejects a far address with OOM), but never with MAP_FIXED: another
+     * thread or a Darwin library can map into the range between the check
+     * and mmap, and MAP_FIXED would silently replace it. For anonymous
+     * private memory ask mach_vm_map for the exact range (VM_FLAGS_FIXED
+     * without VM_FLAGS_OVERWRITE fails if it is occupied); otherwise keep
+     * addr as a non-binding mmap hint. */
+    exact_hint = !padding && fd < 0 && (flags & MAP_ANON) && !(flags & MAP_JIT);
   }else if(fixed){
     int cov = covered(lo,hi,1,0,0);
     if(getenv("ELFONMAC_DEBUG"))
@@ -341,9 +345,23 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
   int map_prot = prot;
   if ((prot & PROT_EXEC) && !(flags & MAP_JIT))
     map_prot = (prot & ~PROT_EXEC) | PROT_READ;
-  if(!fixed&&!honor_hint&&fixed_layout())
+  if(!fixed&&!honor_hint&&!exact_hint&&fixed_layout())
     p=fixed_alloc(n,map_prot,flags,fd,off);
-  else if (padding) {
+  else if (exact_hint) {
+    mach_vm_address_t target=(mach_vm_address_t)addr;
+    kern_return_t kr=mach_vm_map(mach_task_self(),&target,n,0,VM_FLAGS_FIXED,
+                                 MACH_PORT_NULL,0,FALSE,map_prot,map_prot,
+                                 VM_INHERIT_DEFAULT);
+    if(kr==KERN_SUCCESS)
+      p=(void *)target;
+    else {
+      /* The range was taken after host_range_free(): fall back to a plain
+       * mapping instead of replacing somebody else's. */
+      p=mmap(NULL,n,map_prot,flags,fd,off);
+      if(p==MAP_FAILED)
+        errno=(kr==KERN_NO_SPACE||kr==KERN_RESOURCE_SHORTAGE)?ENOMEM:EINVAL;
+    }
+  } else if (padding) {
     /* Leave gaps on both sides for ARM64 branch trampolines. One end
      * of a large image can be outside branch range of the other. */
     p = mmap(NULL, n + 2 * padding, map_prot, flags, fd, off);

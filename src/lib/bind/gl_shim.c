@@ -914,9 +914,12 @@ static unsigned long g_egl_window;
 static void *g_egl_xdisplay;
 static EGLint g_egl_error = 0x3000; /* EGL_SUCCESS */
 
-/* In a Wayland session libEGL.so.1 (the complete EGL shim) owns the display:
- * the GLX-oriented fallback below would treat the wl_display as an X11
- * Display. Reuse the real libEGL when it is present. */
+/* libEGL.so.1 is the complete EGL shim; the GLX-oriented fallback below is
+ * only for apps that never load it (it has no window/display bookkeeping).
+ * When both objects are in the process the app's EGL symbols may bind to
+ * this file first (libGL usually loads before libEGL), so delegate every
+ * overlapping entry point to libEGL: mixing the two left eglQuerySurface
+ * without the display/window and broke es2tri's geometry assert. */
 static int eom_wayland_session(void) {
   return getenv("WAYLAND_DISPLAY") != 0 && getenv("DISPLAY") == 0;
 }
@@ -928,11 +931,9 @@ static void *egl_real(const char *name) {
 }
 #define EOM_EGL_FORWARD(name, ...) \
   do { \
-    if (eom_wayland_session()) { \
-      void *fn_ = egl_real(#name); \
-      if (fn_) \
-        return ((__typeof__(&name))fn_)(__VA_ARGS__); \
-    } \
+    void *fn_ = egl_real(#name); \
+    if (fn_ && fn_ != (void *)&name) \
+      return ((__typeof__(&name))fn_)(__VA_ARGS__); \
   } while (0)
 
 EGLint eglGetError(void) {

@@ -168,10 +168,17 @@ static int custom_available(void) {
   if (result < 0) {
     /* The raw thread_switch probe is not representative of ordinary
      * preemption; a preserved BSD syscall return is the practical gate.
-     * EOM_X18_STRICT_PROBE=1 restores the strict scheduling check. */
+     * EOM_X18_STRICT_PROBE=1 restores the strict scheduling check.
+     * Rejecting custom by default was measured to be harmful: on macOS 27
+     * auto then falls back to rewrite and VLC 3.0 crashes during shutdown
+     * (tests/vlc_shutdown_guest.py), while custom passes. */
     int mask = EOM_X18_ENABLE_CUSTOM && custom_api() ? probe_abi(1) : 0;
     int strict = getenv("EOM_X18_STRICT_PROBE") != NULL;
     result = (mask & 1) && (!strict || (mask & 2));
+    if (result && !(mask & 2) && getenv("ELFONMAC_VERBOSE"))
+      fprintf(stderr,
+              "[X18] warning: x18 not preserved across a context switch; "
+              "the custom ABI is accepted on the syscall probe only\n");
   }
   return result;
 }
@@ -332,8 +339,13 @@ int eom_x18_brk_recover(uint64_t pc, uint64_t lr) {
   uintptr_t off = (uintptr_t)lr - base;
   /* Bound is a window, not the exact function size: x18_set has grown past
    * the old 0x140 constant and the optimizer is free to inline helpers.
-   * Only x18_set calls the toggle API, so a wider window is safe. */
-  return off < 0x1000 ? 1 : 0;
+   * Only x18_set calls the toggle API, but also require the faulting brk to
+   * be inside the API itself, so an unrelated trap that happens to return
+   * near x18_set is not mistaken for a recoverable toggle race. */
+  uintptr_t api = (uintptr_t)&os_set_custom_x18_abi_enabled;
+  if (lr < base || off >= 0x1000 || pc < api || pc - api >= 0x1000)
+    return 0;
+  return 1;
 #else
   (void)pc;
   (void)lr;

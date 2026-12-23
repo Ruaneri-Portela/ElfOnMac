@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -109,7 +110,7 @@ int eom_session_init(void){
   if(env){
     unsigned fd;
     if(setting("EOM_SESSION_FD",0,INT_MAX,&fd))return -1;
-    if(!inherit((int)fd))return 0;
+    if(!inherit((int)fd)){eom_watch_parent();return 0;}
     /* The inherited fd is unusable (closed or reused by the program we
      * exec'd, or the shared counters are exhausted): run with a fresh
      * local session instead of refusing to start. The process still
@@ -135,6 +136,40 @@ int eom_session_init(void){
   backing_fd=fd;session=s;return 0;
 }
 int eom_session_fd(void){return backing_fd;}
+/* Morte em cascata: quando o pai deste processo morre - inclusive por
+ * SIGKILL, quando nada pode rodar no pai - este processo tambem termina.
+ * Sem isso um pai morto deixa os filhos orfaos rodando (e zumbis) fora da
+ * arvore do launchd. Consistente com a saida normal, que ja chama
+ * kill_descendants() em hook_exit_group. O watch so e armado quando o pai
+ * pertence a esta sessao, para que um shell do usuario nao derrube o
+ * convidado. */
+static void *parent_watch_thread(void *arg){
+  pid_t parent=(pid_t)(intptr_t)arg;
+  int kq=kqueue();
+  if(kq<0)_exit(0);
+  struct kevent ev;
+  EV_SET(&ev,(uintptr_t)parent,EVFILT_PROC,EV_ADD|EV_ENABLE|EV_ONESHOT,NOTE_EXIT,0,0);
+  if(kevent(kq,&ev,1,NULL,0,NULL)!=0)_exit(0); /* pai ja saiu */
+  struct kevent out;
+  while(kevent(kq,NULL,0,&out,1,NULL)<0&&errno==EINTR);
+  _exit(0);
+}
+void eom_watch_parent(void){
+  if(!session)return;
+  pid_t parent=getppid();
+  if(parent<=1)return;
+  int known=0;
+  for(size_t i=0;i<MAX_CHILDREN+1;i++)
+    if(__atomic_load_n(&session->guest_pids[i],__ATOMIC_ACQUIRE)==parent){known=1;break;}
+  if(!known)return;
+  pthread_attr_t attr;
+  if(pthread_attr_init(&attr))return;
+  (void)pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+  (void)pthread_attr_setstacksize(&attr,64*1024);
+  pthread_t th;
+  (void)pthread_create(&th,&attr,parent_watch_thread,(void *)(intptr_t)parent);
+  pthread_attr_destroy(&attr);
+}
 /* Slot deste processo na sessao (pid -> indice). Reivindica um slot livre
  * quando o pai ainda nao registrou o pid do filho. */
 static unsigned *own_thread_slot(void){
@@ -203,6 +238,7 @@ pid_t eom_guest_fork(void){
     /* Pos-fork, apenas estado local: o pai ja registrou este pid no guest e
      * na sessao. Evite locks/alocacao aqui (outra thread pode tê-los). */
     memset(children,0,sizeof(children));
+    eom_watch_parent();
   }
   else if(pid>0){
     children[slot]=pid;

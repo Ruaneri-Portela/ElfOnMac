@@ -26,6 +26,7 @@ eom_regression(threading threading_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
 eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
 set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
+eom_regression(crash_output crash_output_test.c ${EOM_ROOT}/src/lib/core/crash_output.c)
 eom_regression(libc_stat_abi libc_stat_abi_test.c)
 eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/bind/libc/allocator.c)
 eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/proc/shared_futex.c
@@ -414,6 +415,29 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
     $<TARGET_FILE:ElfOnMac> "${EOM_CANCEL_GUEST}")
   set_tests_properties(cancel_guest_regression PROPERTIES
     FIXTURES_REQUIRED cancel_guest TIMEOUT 90)
+
+  # Per-thread JIT stack slices are retired at thread exit and reused only
+  # after the donor Mach thread is dead (ARM64 backend).
+  if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+    set(EOM_JIT_STACK_GUEST "${CMAKE_CURRENT_BINARY_DIR}/jit_stack_churn_guest.elf")
+    add_custom_command(
+      OUTPUT "${EOM_JIT_STACK_GUEST}"
+      COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -O1 -pthread
+              -o "${EOM_JIT_STACK_GUEST}" "${CMAKE_CURRENT_SOURCE_DIR}/jit_stack_churn_guest.c"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/jit_stack_churn_guest.c"
+      COMMENT "Building the guest JIT stack churn probe"
+      VERBATIM)
+    add_custom_target(jit_stack_churn_guest_elf DEPENDS "${EOM_JIT_STACK_GUEST}")
+    add_test(NAME jit_stack_churn_build
+      COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target jit_stack_churn_guest_elf)
+    set_tests_properties(jit_stack_churn_build PROPERTIES
+      FIXTURES_SETUP jit_stack_churn TIMEOUT 300)
+    add_test(NAME jit_stack_reuse_regression COMMAND
+      /usr/bin/python3 "${CMAKE_CURRENT_SOURCE_DIR}/jit_stack_reuse.py"
+      $<TARGET_FILE:ElfOnMac> "${EOM_JIT_STACK_GUEST}")
+    set_tests_properties(jit_stack_reuse_regression PROPERTIES
+      FIXTURES_REQUIRED jit_stack_churn TIMEOUT 60)
+  endif()
 
   # chroot(2) nao muda o cwd: depois de um chroot aninhado, caminhos
   # relativos continuam resolvendo a partir do cwd antigo enquanto "/" ja

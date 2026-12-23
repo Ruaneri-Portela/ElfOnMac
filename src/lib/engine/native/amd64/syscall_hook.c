@@ -375,22 +375,44 @@ uint64_t elfonmac_get_hook_stack(void) { return tls_hook_stack; }
 /* A bridged guest signal handler can run while hook_syscall_dispatch owns a
  * frame on the hook stack; its nested trampolines need another stack or they
  * overwrite that frame. A SA_NODEFER handler can nest, so each scope gets a
- * slice of the thread's 1 MiB alternate region. */
-static __thread uint64_t *tls_hook_alt;
+ * 128 KiB slice. Regions of eight slices are added on demand: clamping to the
+ * last slice used to overwrite a live frame once nesting passed eight. */
+#define HOOK_ALT_REGION_SIZE (1024 * 1024)
+#define HOOK_ALT_SLICE_SIZE (128 * 1024)
+#define HOOK_ALT_SLICES 8
+typedef struct hook_alt_region { struct hook_alt_region *prev; } hook_alt_region;
+static __thread hook_alt_region *tls_hook_alt;
+static __thread int tls_hook_alt_regions;
 static __thread int tls_hook_scope_depth;
+
+static void hook_alt_fatal(const char *what) {
+  static const char prefix[] = "[EOM] fatal: nested hook stack: ";
+  (void)!write(2, prefix, sizeof(prefix) - 1);
+  (void)!write(2, what, strlen(what));
+  (void)!write(2, "\n", 1);
+  abort();
+}
+
 uint64_t elfonmac_enter_hook_scope(void) {
   uint64_t saved = tls_hook_stack;
-  if (!tls_hook_alt) {
-    void *p = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
+  int depth = tls_hook_scope_depth++;
+  int need = depth / HOOK_ALT_SLICES;
+  while (tls_hook_alt_regions <= need) {
+    void *p = mmap(NULL, HOOK_ALT_REGION_SIZE, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED)
-      return saved;
-    tls_hook_alt = (uint64_t *)((uint8_t *)p + 1024 * 1024 - 256);
+      hook_alt_fatal("mmap failed");
+    hook_alt_region *r = p;
+    r->prev = tls_hook_alt;
+    tls_hook_alt = r;
+    tls_hook_alt_regions++;
   }
-  int depth = tls_hook_scope_depth++;
-  if (depth > 7)
-    depth = 7;
-  tls_hook_stack = (uint64_t)tls_hook_alt - (uint64_t)depth * (128 * 1024);
+  hook_alt_region *r = tls_hook_alt;
+  for (int i = tls_hook_alt_regions - 1; i > need; i--)
+    r = r->prev;
+  uint8_t *top = (uint8_t *)r + HOOK_ALT_REGION_SIZE - 256;
+  tls_hook_stack =
+      (uint64_t)(top - (size_t)(depth % HOOK_ALT_SLICES) * HOOK_ALT_SLICE_SIZE);
   return saved;
 }
 void elfonmac_leave_hook_scope(uint64_t saved) {
@@ -538,19 +560,32 @@ void arch_add_imm_addr(uint64_t vaddr) {
     imm_addrs[n_imm_addrs++] = vaddr;
 }
 
-#define MAX_FS_ADDRS 32768
-static uint64_t fs_addrs[MAX_FS_ADDRS];
-static int n_fs_addrs;
-static uint64_t gs_addrs[MAX_FS_ADDRS];
-static int n_gs_addrs;
+static uint64_t *fs_addrs, *gs_addrs;
+static int n_fs_addrs, fs_addrs_cap;
+static int n_gs_addrs, gs_addrs_cap;
+static uintptr_t g_trace_fs_desc; /* EOM_FS_TRACE: descriptor of 0x1f6f14 */
+
+/* Grow instead of dropping TLS patch sites at a fixed limit: a dropped %fs
+ * access keeps pointing at the Darwin base and corrupts the guest. */
+static void push_tls_addr(uint64_t **v, int *n, int *cap, uint64_t vaddr) {
+  if (*n == *cap) {
+    int next = *cap ? *cap * 2 : 4096;
+    uint64_t *q = realloc(*v, (size_t)next * sizeof(*q));
+    if (!q) {
+      fprintf(stderr, "[EOM] out of memory growing TLS address table\n");
+      abort();
+    }
+    *v = q;
+    *cap = next;
+  }
+  (*v)[(*n)++] = vaddr;
+}
 
 void arch_add_fs_addr(uint64_t vaddr) {
-  if (n_fs_addrs < MAX_FS_ADDRS)
-    fs_addrs[n_fs_addrs++] = vaddr;
+  push_tls_addr(&fs_addrs, &n_fs_addrs, &fs_addrs_cap, vaddr);
 }
 void arch_add_gs_addr(uint64_t vaddr) {
-  if (n_gs_addrs < MAX_FS_ADDRS)
-    gs_addrs[n_gs_addrs++] = vaddr;
+  push_tls_addr(&gs_addrs, &n_gs_addrs, &gs_addrs_cap, vaddr);
 }
 
 void arch_reset_isa_lists(void) {
@@ -645,11 +680,17 @@ static void *clone_child(void *arg) {
             (unsigned long long)c->stack, (unsigned long long)c->tls,
             c->flags);
   g_in_guest_thread=1;g_guest_tid=c->tid;
+  /* Private altstack for SA_ONSTACK crash delivery on this host thread. */
+  eom_crash_altstack_install();
   if(c->flags&0x00200000UL)g_clear_child_tid=c->ctid;
   if((c->flags&0x01000000UL)&&c->ctid)
     __atomic_store_n(c->ctid,c->tid,__ATOMIC_RELEASE);
   guest_fs_base=c->tls;
   guest_gs_base=c->gs;
+  if (getenv("EOM_FS_TRACE"))
+    fprintf(stderr, "[FSTRACE] clone child tid=%d fs=%#llx gs=%#llx\n", c->tid,
+            (unsigned long long)guest_fs_base,
+            (unsigned long long)guest_gs_base);
   /* cada thread convidada tem a sua propria hook stack */
   void *hs = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1161,6 +1202,10 @@ case 204: return hook_sched_getaffinity((int)a0, (size_t)a1, (void *)(uintptr_t)
   case 158: /* arch_prctl */
     if (a0 == 0x1002) { /* ARCH_SET_FS */
       guest_fs_base = guest_to_host((uint64_t)a1);
+      if (getenv("EOM_FS_TRACE"))
+        fprintf(stderr, "[FSTRACE] ARCH_SET_FS arg=%#llx stored=%#llx\n",
+                (unsigned long long)a1,
+                (unsigned long long)guest_fs_base);
       return 0;
     }
     if (a0 == 0x1001) { /* ARCH_SET_GS: virtual, the host %gs is the TSD */
@@ -1673,6 +1718,32 @@ static uint64_t fs_access(amd64_regs_t *r, uint64_t context) {
   const fs_access_t *a = (const fs_access_t *)(uintptr_t)context;
   uint64_t *regs = (uint64_t *)r;
   uintptr_t address = fs_address(r, a);
+  if (getenv("EOM_FS_TRACE") && a->base == 5 && a->index < 0 && a->disp == 0 &&
+      a->width == 4) {
+    static int trace_count;
+    if (trace_count < 20) {
+      trace_count++;
+      uint64_t mem = 0, resume = 0;
+      memcpy(&mem, (void *)address, a->width);
+      uint8_t *q = (uint8_t *)(uintptr_t)r->rip;
+      for (int k = 0; k + 14 <= 32; k++)
+        if (q[k] == 0xff && q[k + 1] == 0x25 && !q[k + 2] && !q[k + 3] &&
+            !q[k + 4] && !q[k + 5]) {
+          memcpy(&resume, q + k + 6, 8);
+          break;
+        }
+      fprintf(stderr,
+              "[FSTRACE] pid=%d desc=%p reg=%d resume=%#llx rip=%#llx "
+              "guest_fs=%#llx addr=%#llx "
+              "width=%u base=%d index=%d disp=%#llx mem=%#llx\n",
+              getpid(), (void *)a, a->reg, (unsigned long long)resume,
+              (unsigned long long)r->rip,
+              (unsigned long long)guest_fs_base,
+              (unsigned long long)address,
+              a->width, a->base, a->index, (unsigned long long)a->disp,
+              (unsigned long long)mem);
+    }
+  }
   uint64_t mask = a->width == 8 ? UINT64_MAX : (UINT64_C(1) << (a->width * 8)) - 1;
   uint64_t mem = 0;
   memcpy(&mem, (void *)address, a->width);
@@ -1969,6 +2040,16 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
               n_syscall_prefixes < sizeof(syscall_prefixes) / sizeof(syscall_prefixes[0]))
             syscall_prefixes[n_syscall_prefixes++] = (uint64_t)(uintptr_t)p;
           fs_access_t *access = describe_fs(h, sins);
+          if (getenv("EOM_FS_TRACE") &&
+              vaddr + (uint64_t)(ip - start) == 0x1f6f14) {
+            g_trace_fs_desc = (uintptr_t)access;
+            fprintf(stderr,
+                    "[FSTRACE] pid=%d scan va=%#llx id=%d size=%u desc=%p "
+                    "nfs=%zu seg=%p\n",
+                    getpid(),
+                    (unsigned long long)(vaddr + (uint64_t)(ip - start)),
+                    sins->id, sins->size, (void *)access, *nfs, (void *)seg);
+          }
           if (access && nfs && fsout && *nfs < fsmax) {
             fsout[*nfs] = (imm_patch_t){.off = (size_t)(ip-seg), .len = sins->size,
                                       .op = 9, .addr = (uintptr_t)access};
@@ -2627,6 +2708,12 @@ static int window_insn_ok(csh h, const cs_insn *in, uint8_t *dst,
     return 1;
   if (!in->detail)
     return 0;
+  /* A %fs/%gs access replayed in the JIT would use the host segment base,
+   * not the guest TLS: never relocate it. */
+  for (unsigned k = 0; k < in->detail->x86.op_count; ++k)
+    if (in->detail->x86.operands[k].type == X86_OP_MEM &&
+        seg_of(in->detail->x86.operands[k].mem.segment) >= 0)
+      return 0;
   switch (in->id) {
   case X86_INS_SYSCALL: case X86_INS_SYSENTER: case X86_INS_SYSEXIT:
   case X86_INS_SYSRET: case X86_INS_INT: case X86_INS_INT1:
@@ -2707,7 +2794,7 @@ static void relocate_window(uint8_t *dst, uint8_t *src, size_t len) {
  * boundaries, relocation safety and branch entries (a target inside the
  * window rules out this start and every earlier one). */
 static uint8_t *find_backward_window(uint8_t *seg, uint8_t *site, uint8_t *dst,
-                                    size_t site_len) {
+                                    size_t site_len, int strict_targets) {
   uint64_t cand;
   const char *why = "no boundary before site";
   if (!insn_start_before((uint64_t)(uintptr_t)site, &cand)) {
@@ -2744,6 +2831,16 @@ static uint8_t *find_backward_window(uint8_t *seg, uint8_t *site, uint8_t *dst,
           continue;
         }
         why = "real branch target inside window";
+        break;
+      }
+      /* The raw byte scan also sees short jumps the linear decode missed
+       * after a desync. Rejecting such a window is safe: the caller falls
+       * back to a trap.
+       */
+      if (strict_targets &&
+          has_incoming_branch((uint64_t)(uintptr_t)b + 1,
+                              (uint64_t)(uintptr_t)site + site_len)) {
+        why = "incoming branch target inside window";
         break;
       }
       uint8_t *q = b;
@@ -3164,7 +3261,7 @@ void arch_patch_segment(void *seg, size_t size) {
     }
     /* No room after the syscall: steal whole instructions before it and
      * replay them in the JIT before entering the trampoline. */
-    uint8_t *b = find_backward_window((uint8_t *)seg, p, jit_cur, 2);
+    uint8_t *b = find_backward_window((uint8_t *)seg, p, jit_cur, 2, 0);
     if (!b && getenv("ELFONMAC_VERBOSE"))
       fprintf(stderr, "[STEAL] no window for %p (boundaries=%zu)\n",
               (void *)p, n_insn_starts);
@@ -3247,7 +3344,7 @@ void arch_patch_segment(void *seg, size_t size) {
       uint8_t *b = NULL;
       int trap = 0;
       if (m->len < 5) {
-        b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
+        b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len, 1);
         if (b) {
           size_t boff = (size_t)(b - (uint8_t *)seg);
           /* No instruction boundary can exist inside this decoded
@@ -3349,7 +3446,7 @@ void arch_patch_segment(void *seg, size_t size) {
           fsteal = st;
           tret = cand;
         } else {
-          b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
+          b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len, 1);
           if (b) {
             size_t boff = (size_t)(b - (uint8_t *)seg);
             if (patch_overlaps(boff, m->off + m->len, imms, nimms) ||
@@ -3372,6 +3469,14 @@ void arch_patch_segment(void *seg, size_t size) {
                               m->addr, 0, tret, ftail, ftail_len, NULL);
       if (!n)
         die("FS trampoline capacity");
+      if (getenv("EOM_FS_TRACE") &&
+          (m->addr == g_trace_fs_desc ||
+           (m->off >= 0x1f0000 && m->off <= 0x200000)))
+        fprintf(stderr,
+                "[FSTRACE] pid=%d apply off=%#zx desc=%p tramp=%p tret=%#llx "
+                "tail=%zu\n",
+                getpid(), (size_t)m->off, (void *)(uintptr_t)m->addr,
+                (void *)tramp, (unsigned long long)tret, ftail_len);
       jit_cur += n;
       size_t cover = m->len + fsteal;
       if (!b && trap) {
@@ -3422,7 +3527,7 @@ void arch_patch_segment(void *seg, size_t size) {
         fsteal = st;
         tret = cand;
       } else {
-        b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
+        b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len, 1);
         if (b) {
           size_t boff = (size_t)(b - (uint8_t *)seg);
           if (patch_overlaps(boff, m->off + m->len, imms, nimms) ||
