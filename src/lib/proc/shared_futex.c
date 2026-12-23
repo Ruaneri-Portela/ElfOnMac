@@ -52,7 +52,7 @@ extern int __ulock_wake(uint32_t, void *, uint64_t);
 #endif
 
 #define EOM_SF_MAGIC 0x454f4d53u /* "EOMS" */
-#define EOM_SF_VERSION 1u
+#define EOM_SF_VERSION 2u
 #define EOM_SF_BUCKETS 256
 #define EOM_SF_SLOTS 512
 
@@ -69,7 +69,7 @@ extern int __ulock_wake(uint32_t, void *, uint64_t);
 enum { EOM_SF_FREE = 0, EOM_SF_QUEUED = 1, EOM_SF_CLAIMED = 2 };
 
 typedef struct {
-  _Atomic uint64_t key; /* stable identity: file+offset or virtual address */
+  struct eom_sf_key key; /* protected by registry lock */
   _Atomic uint32_t next; /* next slot + 1, 0 = end */
   _Atomic uint32_t state;
   _Atomic uint32_t wake; /* __ulock word for this waiter */
@@ -91,6 +91,12 @@ typedef struct {
   eom_sf_slot slots[EOM_SF_SLOTS];
 } eom_sf_registry;
 
+#if defined(__APPLE__)
+extern int eom_vm_futex_key(const void *, struct eom_sf_key *) __attribute__((weak_import));
+#else
+extern int eom_vm_futex_key(const void *, struct eom_sf_key *) __attribute__((weak));
+#endif
+int (*eom_sf_key_resolver)(const void *, struct eom_sf_key *);
 static eom_sf_registry *g_reg;
 static int g_reg_state; /* 0 unknown, 1 mapped, -1 unavailable */
 static char g_dir[1024] = "/tmp";
@@ -138,7 +144,7 @@ static eom_sf_registry *sf_registry(void) {
   if (g_reg_state)
     return g_reg_state > 0 ? g_reg : NULL;
   char path[1200];
-  snprintf(path, sizeof(path), "%s/eom-shared-futex-%u.shm", g_dir,
+  snprintf(path, sizeof(path), "%s/eom-shared-futex-v2-%u.shm", g_dir,
            (unsigned)getuid());
   int fd = open(path, O_RDWR | O_CREAT, 0600);
   if (fd < 0) {
@@ -189,19 +195,24 @@ static eom_sf_registry *sf_registry(void) {
   return r;
 }
 
-/* Identity of a shared futex word. Darwin does not expose a reliable
- * backing-object identity for the guest's synthetic mappings
- * (proc_regionfilename returns unrelated vnode names), so the virtual
- * address is used: it is identical for threads and forked children, which
- * is what MAP_SHARED inheritance gives us. Independent processes that map
- * the same file at different addresses are not matched; that would need a
- * file identity threaded through the VM registry. */
-static int sf_key(uint32_t *addr, uint64_t *out) {
-  *out = (uint64_t)(uintptr_t)addr;
-  return 0;
+/* VM-backed callers use an exact object identity and byte offset.
+ * Standalone callers retain virtual-address matching for inherited maps. */
+static void sf_key(uint32_t *addr, struct eom_sf_key *out) {
+  *out = (struct eom_sf_key){0, (uint64_t)(uintptr_t)addr, 0, 0};
+  if (eom_sf_key_resolver)
+    (void)eom_sf_key_resolver(addr, out);
+  else if (eom_vm_futex_key)
+    (void)eom_vm_futex_key(addr, out);
 }
-static uint32_t sf_hash(uint64_t key) {
-  return (uint32_t)(((key >> 2) * 2654435761u) % EOM_SF_BUCKETS);
+static int sf_key_eq(const struct eom_sf_key *a, const struct eom_sf_key *b) {
+  return a->kind==b->kind && a->object==b->object &&
+         a->device==b->device && a->offset==b->offset;
+}
+static uint32_t sf_hash(struct eom_sf_key key) {
+  uint64_t h = key.object ^ (key.device * 0x9e3779b97f4a7c15ull) ^
+               (key.offset * 0xbf58476d1ce4e5b9ull) ^ key.kind;
+  h ^= h >> 32;
+  return (uint32_t)(h % EOM_SF_BUCKETS);
 }
 
 /* The registry lock must be held. */
@@ -300,7 +311,7 @@ static int sf_wait(uint32_t *addr, uint32_t val, const struct timespec *timeout,
   int has_deadline = timeout != NULL;
   if (has_deadline && deadline_from(timeout, absolute, realtime, &deadline))
     return fail(EINVAL);
-  uint64_t key = 0;
+  struct eom_sf_key key;
   sf_key(addr, &key);
   int bucket = (int)sf_hash(key);
   int idx = -1;
@@ -312,7 +323,7 @@ static int sf_wait(uint32_t *addr, uint32_t val, const struct timespec *timeout,
   idx = sf_alloc(r);
   if (idx >= 0) {
     eom_sf_slot *s = &r->slots[idx];
-    atomic_store_explicit(&s->key, key, memory_order_relaxed);
+    s->key = key;
     atomic_store_explicit(&s->bitset, bitset, memory_order_relaxed);
     sf_push(r, bucket, idx);
   }
@@ -385,7 +396,7 @@ typedef struct {
 } eom_sf_claimed;
 
 /* Registry lock held: claim up to nr matching waiters. */
-static void sf_claim_locked(eom_sf_registry *r, int bucket, uint64_t addr,
+static void sf_claim_locked(eom_sf_registry *r, int bucket, struct eom_sf_key addr,
                             uint32_t nr, uint32_t bitset, eom_sf_claimed *out) {
   _Atomic uint32_t *link = &r->buckets[bucket].head;
   int initial = out->n;
@@ -394,7 +405,7 @@ static void sf_claim_locked(eom_sf_registry *r, int bucket, uint64_t addr,
     if (!cur)
       break;
     eom_sf_slot *s = &r->slots[cur - 1];
-    int match = atomic_load_explicit(&s->key, memory_order_relaxed) == addr &&
+    int match = sf_key_eq(&s->key, &addr) &&
                 (atomic_load_explicit(&s->bitset, memory_order_relaxed) & bitset) &&
                 atomic_load_explicit(&s->state, memory_order_relaxed) == EOM_SF_QUEUED;
     if (!match) {
@@ -409,13 +420,13 @@ static void sf_claim_locked(eom_sf_registry *r, int bucket, uint64_t addr,
     out->idx[out->n++] = (int)(cur - 1);
   }
 }
-static void sf_wake_claimed(eom_sf_claimed *c) {
+static void sf_wake_claimed(eom_sf_registry *r, eom_sf_claimed *c) {
 #if defined(__APPLE__)
   for (int i = 0; i < c->n; i++)
-    (void)__ulock_wake(EOM_UL_SHARED, (void *)&g_reg->slots[c->idx[i]].wake, 0);
+    (void)__ulock_wake(EOM_UL_SHARED, (void *)&r->slots[c->idx[i]].wake, 0);
 #elif defined(__linux__)
   for (int i = 0; i < c->n; i++)
-    (void)syscall(SYS_futex, (uint32_t *)&g_reg->slots[c->idx[i]].wake,
+    (void)syscall(SYS_futex, (uint32_t *)&r->slots[c->idx[i]].wake,
                   EOM_FUTEX_WAKE, 1, NULL, NULL, 0);
 #endif
   c->n = 0;
@@ -428,13 +439,13 @@ static int sf_wake(uint32_t *addr, uint32_t nr, uint32_t bitset) {
   if (!nr)
     return 0;
   eom_sf_claimed c = {.n = 0};
-  uint64_t key = 0;
+  struct eom_sf_key key;
   sf_key(addr, &key);
   int bucket = (int)sf_hash(key);
   sf_lock(r);
   sf_claim_locked(r, bucket, key, nr, bitset, &c);
   int woken = c.n;
-  sf_wake_claimed(&c);
+  sf_wake_claimed(r, &c);
   sf_unlock(r);
   return woken;
 }
@@ -447,7 +458,7 @@ static int sf_requeue(uint32_t *addr, uint32_t nr_wake, uint32_t nr_requeue,
   if (!addr2)
     return fail(EINVAL);
   eom_sf_claimed c = {.n = 0};
-  uint64_t key = 0, key2 = 0;
+  struct eom_sf_key key, key2;
   sf_key(addr, &key);
   sf_key(addr2, &key2);
   int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
@@ -459,13 +470,13 @@ static int sf_requeue(uint32_t *addr, uint32_t nr_wake, uint32_t nr_requeue,
   }
   sf_claim_locked(r, b1, key, nr_wake, UINT32_MAX, &c);
   _Atomic uint32_t *link = &r->buckets[b1].head;
-  while (addr != addr2 && *link &&
+  while (!sf_key_eq(&key, &key2) && *link &&
          (nr_requeue == UINT32_MAX || (uint32_t)moved < nr_requeue)) {
     uint32_t cur = atomic_load_explicit(link, memory_order_relaxed);
     if (!cur)
       break;
     eom_sf_slot *s = &r->slots[cur - 1];
-    if (atomic_load_explicit(&s->key, memory_order_relaxed) != key ||
+    if (!sf_key_eq(&s->key, &key) ||
         atomic_load_explicit(&s->state, memory_order_relaxed) != EOM_SF_QUEUED) {
       link = &s->next;
       continue;
@@ -473,14 +484,14 @@ static int sf_requeue(uint32_t *addr, uint32_t nr_wake, uint32_t nr_requeue,
     atomic_store_explicit(link,
                           atomic_load_explicit(&s->next, memory_order_relaxed),
                           memory_order_release);
-    atomic_store_explicit(&s->key, key2, memory_order_relaxed);
+    s->key = key2;
     sf_push(r, b2, (int)(cur - 1));
     moved++;
     /* sf_push relinked this slot; restart the walk from the bucket head. */
     link = &r->buckets[b1].head;
   }
   int woken = c.n;
-  sf_wake_claimed(&c);
+  sf_wake_claimed(r, &c);
   sf_unlock(r);
   return woken + moved;
 }
@@ -548,7 +559,7 @@ static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
   default: sf_unlock(r); return fail(ENOSYS);
   }
   eom_sf_claimed c = {.n = 0};
-  uint64_t key = 0, key2 = 0;
+  struct eom_sf_key key, key2;
   sf_key(addr, &key);
   sf_key(addr2, &key2);
   int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
@@ -556,7 +567,7 @@ static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
   if (cond)
     sf_claim_locked(r, b2, key2, nr_wake2, UINT32_MAX, &c);
   int woken = c.n;
-  sf_wake_claimed(&c);
+  sf_wake_claimed(r, &c);
   sf_unlock(r);
   return woken;
 }
