@@ -4,6 +4,7 @@
 #include "libc_stub.h"
 #include "src/lib/bind/audio/openal_bridge.h"
 #include "stub_alloc.h"
+#include "native_thread_reaper.h"
 #include "libc_stub_pure.h"
 #include "libc_stat_abi.h"
 #include <sys/time.h>
@@ -1065,6 +1066,9 @@ typedef struct guest_thread {
   void *arg;
   void *retval;
   uintptr_t tls_tp;
+  void *tls_map;
+  size_t tls_size;
+  struct eom_native_mapping_set private_mappings;
   int detached, joined, is_main;
 } guest_thread;
 static _Thread_local guest_thread *g_guest_self;
@@ -1122,19 +1126,28 @@ static long eom_call_guest_fn(long (*fn)(long, long, long), long a, long b,
 }
 extern uint64_t eom_tls_thread_size(void);
 extern int eom_tls_copy_thread(uintptr_t tp);
+extern uint64_t eom_tls_thread_tp(void *base);
+extern void eom_tls_freeze_layout(void);
+static void guest_thread_cleanup(void *p) {
+  guest_thread *t=p;
+  extern void arch_unregister_tp(void);
+  arch_unregister_tp();
+  eom_native_thread_take_mappings(&t->private_mappings);
+}
 
 static void guest_thread_keys_run(void);
 static void *guest_thread_main(void *p) {
   guest_thread *t = p;
   g_guest_self = t;
   g_thread_tls_base = t->tls_tp;
-#if defined(__arm64__) || defined(__aarch64__)
   extern void arch_register_tp(uintptr_t tp);
   arch_register_tp(t->tls_tp);
-#endif
-  void *r = t->start(t->arg);
+  void *r=NULL;
+  pthread_cleanup_push(guest_thread_cleanup,t);
+  r=t->start(t->arg);
   guest_thread_keys_run();
-  t->retval = r;
+  t->retval=r;
+  pthread_cleanup_pop(1);
   return r;
 }
 
@@ -1161,6 +1174,7 @@ static int guest_pthread_create(uint64_t *thread, const void *attributes,
   memset(t, 0, sizeof(*t));
   t->start = start;
   t->arg = argument;
+  eom_tls_freeze_layout();
   size_t tls_size = (size_t)eom_tls_thread_size();
   void *tls = mmap(NULL, tls_size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1168,8 +1182,14 @@ static int guest_pthread_create(uint64_t *thread, const void *attributes,
     eom_stub_free(t);
     return 11;
   }
-  t->tls_tp = (uintptr_t)tls;
-  eom_tls_copy_thread(t->tls_tp);
+  t->tls_map=tls;
+  t->tls_size=tls_size;
+  t->tls_tp=(uintptr_t)eom_tls_thread_tp(tls);
+  if(eom_tls_copy_thread(t->tls_tp)) {
+    munmap(tls,tls_size);
+    eom_stub_free(t);
+    return 12;
+  }
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   size_t stack_size = attributes && *(const size_t *)attributes
@@ -1189,16 +1209,22 @@ static int guest_pthread_create(uint64_t *thread, const void *attributes,
   return 0;
 }
 
-static int guest_pthread_join(uint64_t thread, void **retval) {
-  guest_thread *t = (guest_thread *)(uintptr_t)thread;
-  if (!t || t->is_main || t->joined || t->detached)
-    return 22;
-  t->joined = 1;
-  pthread_join(t->host, NULL);
-  if (retval)
-    *retval = t->retval;
-  munmap((void *)t->tls_tp, (size_t)eom_tls_thread_size());
+static void guest_thread_release(guest_thread *t) {
+  eom_native_thread_release_mappings(&t->private_mappings);
+  munmap(t->tls_map,t->tls_size);
   eom_stub_free(t);
+}
+static int guest_pthread_join(uint64_t thread, void **retval) {
+  guest_thread *t=(guest_thread *)(uintptr_t)thread;
+  if(!t||t->is_main)return 22;
+  int expected=0;
+  if(!__atomic_compare_exchange_n(&t->joined,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+    return 22;
+  void *result=NULL;
+  int rc=pthread_join(t->host,&result);
+  if(rc){__atomic_store_n(&t->joined,0,__ATOMIC_RELEASE);return to_linux_errno(rc);}
+  if(retval)*retval=result;
+  guest_thread_release(t);
   return 0;
 }
 /* ---- guest pthread synchronisation ----------------------------------
@@ -1481,12 +1507,28 @@ static uint64_t guest_pthread_self(void) {
   return (uint64_t)(uintptr_t)guest_thread_self();
 }
 static int guest_pthread_equal(uint64_t a, uint64_t b) { return a == b; }
+static void *guest_detached_reap(void *opaque) {
+  guest_thread *t=opaque;
+  if(!pthread_join(t->host,NULL))guest_thread_release(t);
+  return NULL;
+}
 static int guest_pthread_detach(uint64_t thread) {
-  guest_thread *t = (guest_thread *)(uintptr_t)thread;
-  if (!t) return 22;
-  if (t->is_main) return 0;
-  t->detached = 1;
-  return pthread_detach(t->host);
+  guest_thread *t=(guest_thread *)(uintptr_t)thread;
+  if(!t)return 22;
+  if(t->is_main)return 0;
+  int expected=0;
+  if(!__atomic_compare_exchange_n(&t->joined,&expected,2,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+    return 22;
+  pthread_attr_t attr;
+  int rc=pthread_attr_init(&attr);
+  if(!rc) {
+    rc=pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+    pthread_t reaper;
+    if(!rc)rc=pthread_create(&reaper,&attr,guest_detached_reap,t);
+    pthread_attr_destroy(&attr);
+  }
+  if(rc)__atomic_store_n(&t->joined,0,__ATOMIC_RELEASE);
+  return rc?to_linux_errno(rc):0;
 }
 static void guest_pthread_exit(void *retval) {
   guest_thread *t = guest_thread_self();
@@ -9243,14 +9285,11 @@ static void guest_siglongjmp(void *j, int v) { eom_guest_longjmp(j, v); }
 /* General-dynamic TLS: the DTV is implicit -- the module offset assigned by
  * the stub linker plus the per-thread TLS base. */
 typedef struct { unsigned long ti_module; unsigned long ti_offset; } guest_tls_index;
-extern uint64_t eom_tls_module_offset(unsigned module);
+extern uintptr_t eom_tls_address(uintptr_t tp,unsigned module,uint64_t displacement);
 extern uintptr_t g_guest_tp;
 static void *guest_tls_get_addr(guest_tls_index *ti) {
-  if (!ti)
-    return NULL;
-  return (void *)(uintptr_t)(guest_tls_base() +
-                             eom_tls_module_offset((unsigned)ti->ti_module) +
-                             ti->ti_offset);
+  if(!ti||ti->ti_module>UINT_MAX)return NULL;
+  return (void *)eom_tls_address(guest_tls_base(),(unsigned)ti->ti_module,ti->ti_offset);
 }
 /* dlsym(RTLD_NEXT, "secure_getenv") must find the stub entry point: glibc
  * exports it and Firefox aborts when the lookup fails. */
