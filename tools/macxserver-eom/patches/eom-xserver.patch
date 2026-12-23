@@ -277,6 +277,108 @@ index 0000000..8667808
 +}
 +
 +runEOMXServer()
+diff --git a/Sources/Framer/Replies/XkbReplies.swift b/Sources/Framer/Replies/XkbReplies.swift
+index 7862f7c..5b35728 100644
+--- a/Sources/Framer/Replies/XkbReplies.swift
++++ b/Sources/Framer/Replies/XkbReplies.swift
+@@ -298,20 +298,36 @@ public struct XkbGetMapReply: Equatable, Sendable {
+ 
+     public func encode(byteOrder: ByteOrder) -> [UInt8] {
+         let trailerBytes = payload.encode(byteOrder: byteOrder)
+-        let lenIn4 = UInt32(trailerBytes.count / 4)
++        // xkbGetMapReply is 40 bytes: the length covers the 8 bytes beyond
++        // the generic 32-byte reply header plus the payload.
++        let lenIn4 = UInt32((trailerBytes.count + 8) / 4)
+         var w = ByteWriter(byteOrder: byteOrder)
+         w.writeUInt8(1); w.writeUInt8(deviceID); w.writeUInt16(sequenceNumber)
+         w.writeUInt32(lenIn4)
++        w.writeUInt16(0)  // pad1
+         w.writeUInt8(minKeyCode); w.writeUInt8(maxKeyCode)
+         w.writeUInt16(present)
+         w.writeUInt8(firstType); w.writeUInt8(nTypes); w.writeUInt8(totalTypes)
+-        w.writeUInt8(firstKeySym); w.writeUInt8(nKeySyms)
+-        w.writeUInt8(firstKeyAction); w.writeUInt8(nKeyActions)
++        w.writeUInt8(firstKeySym)
++        w.writeUInt16(totalSyms)
++        w.writeUInt8(nKeySyms)
++        w.writeUInt8(firstKeyAction)
++        w.writeUInt16(totalActions)
++        w.writeUInt8(nKeyActions)
++        w.writeUInt8(0)  // firstKeyBehavior
++        w.writeUInt8(0)  // nKeyBehaviors
+         w.writeUInt8(totalKeyBehaviors)
++        w.writeUInt8(0)  // firstKeyExplicit
++        w.writeUInt8(0)  // nKeyExplicit
++        w.writeUInt8(totalKeyExplicit)
++        w.writeUInt8(0)  // firstModMapKey
++        w.writeUInt8(0)  // nModMapKeys
++        w.writeUInt8(0)  // totalModMapKeys
++        w.writeUInt8(0)  // firstVModMapKey
++        w.writeUInt8(0)  // nVModMapKeys
++        w.writeUInt8(0)  // totalVModMapKeys
++        w.writeUInt8(0)  // pad2
+         w.writeUInt16(virtualMods)
+-        w.writeUInt16(totalSyms); w.writeUInt16(totalActions)
+-        w.writeUInt8(totalKeyExplicit); w.writeUInt8(0)
+-        w.writeUInt32(0)
+         w.writeBytes(trailerBytes)
+         return w.bytes
+     }
+@@ -860,3 +876,54 @@ public struct XkbSetDebuggingFlagsReply: Equatable, Sendable {
+         )
+     }
+ }
++
++// MARK: - XkbPerClientFlags (minor 21)
++
++public struct XkbPerClientFlagsReply: Equatable, Sendable {
++    public var sequenceNumber: UInt16
++    public var supported: UInt32
++    public var value: UInt32
++    public var autoCtrls: UInt32
++    public var autoCtrlValues: UInt32
++
++    public init(sequenceNumber: UInt16, supported: UInt32, value: UInt32,
++                autoCtrls: UInt32, autoCtrlValues: UInt32) {
++        self.sequenceNumber = sequenceNumber
++        self.supported = supported
++        self.value = value
++        self.autoCtrls = autoCtrls
++        self.autoCtrlValues = autoCtrlValues
++    }
++
++    public func encode(byteOrder: ByteOrder) -> [UInt8] {
++        var w = ByteWriter(byteOrder: byteOrder)
++        w.writeUInt8(1); w.writeUInt8(0)
++        w.writeUInt16(sequenceNumber)
++        w.writeUInt32(0)
++        w.writeUInt32(supported)
++        w.writeUInt32(value)
++        w.writeUInt32(autoCtrls)
++        w.writeUInt32(autoCtrlValues)
++        w.writeUInt32(0)
++        w.writeUInt32(0)
++        return w.bytes
++    }
++
++    public static func decode(from bytes: [UInt8], byteOrder: ByteOrder) throws -> XkbPerClientFlagsReply {
++        guard bytes.count >= 32 else {
++            throw FramerError.truncated(needed: 32, available: bytes.count)
++        }
++        var r = ByteReader(bytes: bytes, byteOrder: byteOrder)
++        _ = try r.readUInt8(); _ = try r.readUInt8()
++        let seq = try r.readUInt16()
++        _ = try r.readUInt32()
++        let supported = try r.readUInt32()
++        let value = try r.readUInt32()
++        let autoCtrls = try r.readUInt32()
++        let autoCtrlValues = try r.readUInt32()
++        return XkbPerClientFlagsReply(
++            sequenceNumber: seq, supported: supported, value: value,
++            autoCtrls: autoCtrls, autoCtrlValues: autoCtrlValues
++        )
++    }
++}
 diff --git a/Sources/Framer/Requests/PutImage.swift b/Sources/Framer/Requests/PutImage.swift
 index a267f54..07240f8 100644
 --- a/Sources/Framer/Requests/PutImage.swift
@@ -306,6 +408,238 @@ index af599d7..e6ceb34 100644
      }
  }
 +
+diff --git a/Sources/Framer/Requests/XkbMapPayload.swift b/Sources/Framer/Requests/XkbMapPayload.swift
+index 8cb69e6..efabfc0 100644
+--- a/Sources/Framer/Requests/XkbMapPayload.swift
++++ b/Sources/Framer/Requests/XkbMapPayload.swift
+@@ -141,14 +141,20 @@ public struct XkbSymMap: Equatable, Sendable {
+     }
+ 
+     fileprivate func write(into w: inout ByteWriter) {
+-        w.writeUInt8(ktIndex); w.writeUInt8(groupInfo)
++        // xkbSymMapWireDesc: ktIndex[4], groupInfo, width, nSyms.
++        w.writeUInt8(ktIndex)
++        w.writeUInt8(0); w.writeUInt8(0); w.writeUInt8(0)
++        w.writeUInt8(groupInfo)
++        w.writeUInt8(UInt8(truncatingIfNeeded: syms.count))
+         w.writeUInt16(UInt16(syms.count))
+         for s in syms { w.writeUInt32(s) }
+     }
+ 
+     fileprivate static func read(from r: inout ByteReader) throws -> XkbSymMap {
+         let ktIndex = try r.readUInt8()
++        try r.skip(3)
+         let groupInfo = try r.readUInt8()
++        _ = try r.readUInt8()  // width
+         let nSyms = Int(try r.readUInt16())
+         var syms: [UInt32] = []
+         syms.reserveCapacity(nSyms)
+diff --git a/Sources/Framer/Requests/XkbRequests.swift b/Sources/Framer/Requests/XkbRequests.swift
+index eeb0240..dd6dbc8 100644
+--- a/Sources/Framer/Requests/XkbRequests.swift
++++ b/Sources/Framer/Requests/XkbRequests.swift
+@@ -25,13 +25,17 @@ public enum XkbMinor {
+     public static let getIndicatorState: UInt8 = 12
+     public static let getIndicatorMap: UInt8 = 13
+     public static let setIndicatorMap: UInt8 = 14
+-    public static let getNames: UInt8 = 15
+-    public static let setNames: UInt8 = 16
+-    public static let listAlternateSyms: UInt8 = 17
+-    public static let getAlternateSyms: UInt8 = 18
+-    public static let setAlternateSyms: UInt8 = 19
+-    public static let getGeometry: UInt8 = 20
+-    public static let setGeometry: UInt8 = 21
++    public static let getNamedIndicator: UInt8 = 15
++    public static let setNamedIndicator: UInt8 = 16
++    public static let getNames: UInt8 = 17
++    public static let setNames: UInt8 = 18
++    public static let getGeometry: UInt8 = 19
++    public static let setGeometry: UInt8 = 20
++    public static let perClientFlags: UInt8 = 21
++    public static let listComponents: UInt8 = 22
++    public static let getKbdByName: UInt8 = 23
++    public static let getDeviceInfo: UInt8 = 24
++    public static let setDeviceInfo: UInt8 = 25
+     public static let setDebuggingFlags: UInt8 = 101
+ }
+ 
+@@ -1030,142 +1034,7 @@ public struct XkbSetNames: Equatable, Sendable {
+     }
+ }
+ 
+-// MARK: - Tier C: XkbListAlternateSyms (minor 17)
+-
+-public struct XkbListAlternateSyms: Equatable, Sendable {
+-    public static let minor: UInt8 = XkbMinor.listAlternateSyms
+-
+-    public var deviceSpec: UInt16
+-    public var name: UInt32       // Atom
+-    public var charset: UInt32    // Atom
+-
+-    public init(deviceSpec: UInt16, name: UInt32, charset: UInt32) {
+-        self.deviceSpec = deviceSpec; self.name = name; self.charset = charset
+-    }
+-
+-    public func encode(majorOpcode: UInt8, byteOrder: ByteOrder) -> [UInt8] {
+-        var w = ByteWriter(byteOrder: byteOrder)
+-        w.writeUInt8(majorOpcode); w.writeUInt8(Self.minor); w.writeUInt16(4)
+-        w.writeUInt16(deviceSpec); w.writePadding(2)
+-        w.writeUInt32(name); w.writeUInt32(charset)
+-        return w.bytes
+-    }
+-
+-    public static func decode(from bytes: [UInt8], byteOrder: ByteOrder) throws -> XkbListAlternateSyms {
+-        var r = ByteReader(bytes: bytes, byteOrder: byteOrder)
+-        _ = try r.readUInt8(); _ = try r.readUInt8(); _ = try r.readUInt16()
+-        let deviceSpec = try r.readUInt16(); try r.skip(2)
+-        let name = try r.readUInt32()
+-        let charset = try r.readUInt32()
+-        return XkbListAlternateSyms(deviceSpec: deviceSpec, name: name, charset: charset)
+-    }
+-}
+-
+-// MARK: - XkbGetAlternateSyms (minor 18)
+-
+-public struct XkbGetAlternateSyms: Equatable, Sendable {
+-    public static let minor: UInt8 = XkbMinor.getAlternateSyms
+-
+-    public var deviceSpec: UInt16
+-    public var index: UInt8
+-    public var firstKey: UInt8
+-    public var nKeys: UInt8
+-
+-    public init(deviceSpec: UInt16, index: UInt8, firstKey: UInt8, nKeys: UInt8) {
+-        self.deviceSpec = deviceSpec
+-        self.index = index; self.firstKey = firstKey; self.nKeys = nKeys
+-    }
+-
+-    public func encode(majorOpcode: UInt8, byteOrder: ByteOrder) -> [UInt8] {
+-        var w = ByteWriter(byteOrder: byteOrder)
+-        w.writeUInt8(majorOpcode); w.writeUInt8(Self.minor); w.writeUInt16(3)
+-        w.writeUInt16(deviceSpec)
+-        w.writeUInt8(index); w.writeUInt8(firstKey); w.writeUInt8(nKeys); w.writePadding(1)
+-        w.writePadding(2)
+-        return w.bytes
+-    }
+-
+-    public static func decode(from bytes: [UInt8], byteOrder: ByteOrder) throws -> XkbGetAlternateSyms {
+-        var r = ByteReader(bytes: bytes, byteOrder: byteOrder)
+-        _ = try r.readUInt8(); _ = try r.readUInt8(); _ = try r.readUInt16()
+-        let deviceSpec = try r.readUInt16()
+-        let index = try r.readUInt8()
+-        let firstKey = try r.readUInt8()
+-        let nKeys = try r.readUInt8()
+-        try r.skip(1)
+-        try r.skip(2)
+-        return XkbGetAlternateSyms(deviceSpec: deviceSpec, index: index,
+-                                   firstKey: firstKey, nKeys: nKeys)
+-    }
+-}
+-
+-// MARK: - XkbSetAlternateSyms (minor 19)
+-
+-public struct XkbSetAlternateSyms: Equatable, Sendable {
+-    public static let minor: UInt8 = XkbMinor.setAlternateSyms
+-
+-    public var deviceSpec: UInt16
+-    public var create: Bool
+-    public var replace: UInt8
+-    public var present: UInt16
+-    public var name: UInt32   // Atom
+-    public var nCharSets: UInt8
+-    public var firstKey: UInt8
+-    public var nKeys: UInt8
+-    /// CARD32 syms trailing payload. Count is (lenIn4 - 5) words / 1 per sym.
+-    public var syms: [UInt32]
+-
+-    public init(deviceSpec: UInt16, create: Bool, replace: UInt8,
+-                present: UInt16, name: UInt32,
+-                nCharSets: UInt8, firstKey: UInt8, nKeys: UInt8,
+-                syms: [UInt32] = []) {
+-        self.deviceSpec = deviceSpec; self.create = create; self.replace = replace
+-        self.present = present; self.name = name
+-        self.nCharSets = nCharSets; self.firstKey = firstKey; self.nKeys = nKeys
+-        self.syms = syms
+-    }
+-
+-    public func encode(majorOpcode: UInt8, byteOrder: ByteOrder) -> [UInt8] {
+-        let lenIn4 = UInt16(5 + syms.count)
+-        var w = ByteWriter(byteOrder: byteOrder)
+-        w.writeUInt8(majorOpcode); w.writeUInt8(Self.minor); w.writeUInt16(lenIn4)
+-        w.writeUInt16(deviceSpec)
+-        w.writeUInt8(create ? 1 : 0); w.writeUInt8(replace)
+-        w.writeUInt16(present); w.writePadding(2)
+-        w.writeUInt32(name)
+-        w.writeUInt8(nCharSets); w.writeUInt8(firstKey); w.writeUInt8(nKeys); w.writePadding(1)
+-        for s in syms { w.writeUInt32(s) }
+-        return w.bytes
+-    }
+-
+-    public static func decode(from bytes: [UInt8], byteOrder: ByteOrder) throws -> XkbSetAlternateSyms {
+-        var r = ByteReader(bytes: bytes, byteOrder: byteOrder)
+-        _ = try r.readUInt8(); _ = try r.readUInt8()
+-        let lenIn4 = Int(try r.readUInt16())
+-        let deviceSpec = try r.readUInt16()
+-        let create = try r.readUInt8() != 0
+-        let replace = try r.readUInt8()
+-        let present = try r.readUInt16()
+-        try r.skip(2)
+-        let name = try r.readUInt32()
+-        let nCharSets = try r.readUInt8()
+-        let firstKey = try r.readUInt8()
+-        let nKeys = try r.readUInt8()
+-        try r.skip(1)
+-        let nSyms = lenIn4 - 5
+-        var syms: [UInt32] = []
+-        syms.reserveCapacity(nSyms)
+-        for _ in 0..<nSyms { syms.append(try r.readUInt32()) }
+-        return XkbSetAlternateSyms(
+-            deviceSpec: deviceSpec, create: create, replace: replace,
+-            present: present, name: name,
+-            nCharSets: nCharSets, firstKey: firstKey, nKeys: nKeys,
+-            syms: syms
+-        )
+-    }
+-}
+-
+-// MARK: - XkbGetGeometry (minor 20)
++// MARK: - XkbGetGeometry (minor 19)
+ 
+ public struct XkbGetGeometry: Equatable, Sendable {
+     public static let minor: UInt8 = XkbMinor.getGeometry
+@@ -1194,7 +1063,7 @@ public struct XkbGetGeometry: Equatable, Sendable {
+     }
+ }
+ 
+-// MARK: - XkbSetGeometry (minor 21)
++// MARK: - XkbSetGeometry (minor 20)
+ 
+ /// 16-byte header + the geometry tree trailer (Shape → Outline → Point;
+ /// Section → Row → Key; Doodad; Label; Font lists). The tree is kept
+diff --git a/Sources/SwiftXCaptureCore/Extensions/XkbDumper.swift b/Sources/SwiftXCaptureCore/Extensions/XkbDumper.swift
+index 6ba1549..4b7875e 100644
+--- a/Sources/SwiftXCaptureCore/Extensions/XkbDumper.swift
++++ b/Sources/SwiftXCaptureCore/Extensions/XkbDumper.swift
+@@ -103,19 +103,6 @@ public enum XkbDumper: ExtensionDumper {
+                 return "XkbSetNames              dev=\(r.deviceSpec) which=\(hx(r.which)) types=\(r.firstType)+\(r.nTypes) keys=\(r.firstKey)+\(r.nKeys) trailer=\(r.trailer.count)b"
+             }
+ 
+-        // Session 3 (Tier C)
+-        case XkbMinor.listAlternateSyms:
+-            if let r = try? XkbListAlternateSyms.decode(from: bytes, byteOrder: byteOrder) {
+-                return "XkbListAlternateSyms     dev=\(r.deviceSpec) name=\(hx(r.name)) charset=\(hx(r.charset))"
+-            }
+-        case XkbMinor.getAlternateSyms:
+-            if let r = try? XkbGetAlternateSyms.decode(from: bytes, byteOrder: byteOrder) {
+-                return "XkbGetAlternateSyms      dev=\(r.deviceSpec) index=\(r.index) keys=\(r.firstKey)+\(r.nKeys)"
+-            }
+-        case XkbMinor.setAlternateSyms:
+-            if let r = try? XkbSetAlternateSyms.decode(from: bytes, byteOrder: byteOrder) {
+-                return "XkbSetAlternateSyms      dev=\(r.deviceSpec) create=\(r.create) replace=\(r.replace) present=\(hx(r.present)) name=\(hx(r.name)) syms=\(r.syms.count)"
+-            }
+         case XkbMinor.getGeometry:
+             if let r = try? XkbGetGeometry.decode(from: bytes, byteOrder: byteOrder) {
+                 return "XkbGetGeometry           dev=\(r.deviceSpec) name=\(hx(r.name))"
 diff --git a/Sources/SwiftXServerCore/CocoaWindowBridge.swift b/Sources/SwiftXServerCore/CocoaWindowBridge.swift
 index bdb4c38..3fa3533 100644
 --- a/Sources/SwiftXServerCore/CocoaWindowBridge.swift
@@ -1103,7 +1437,7 @@ index 4eb8224..ea660df 100644
      /// `lock`. PRIMARY (atom 1) is the only selection that matters in the
      /// xterm-on-u5 era; all selections are tracked anyway.
 diff --git a/Sources/SwiftXServerCore/ServerSession.swift b/Sources/SwiftXServerCore/ServerSession.swift
-index 96b1634..4046329 100644
+index 96b1634..18ba0ff 100644
 --- a/Sources/SwiftXServerCore/ServerSession.swift
 +++ b/Sources/SwiftXServerCore/ServerSession.swift
 @@ -1,4 +1,5 @@
@@ -1449,8 +1783,8 @@ index 96b1634..4046329 100644
 +    static let glxMajorOpcode: UInt8 = 139
 +    static let glxEventBase: UInt8 = 74
 +
-+    // XKEYBOARD: a minimal 1.0 server. Clients get a valid (empty) keymap and
-+    // state, which is enough for toolkits that refuse to start without XKB.
++    // XKEYBOARD 1.0: the GetMap reply (key types + core key syms) is accepted
++    // by libX11's XkbGetMap. Names/controls/compat/indicators are minimal.
 +    static let xkbMajorOpcode: UInt8 = 140
 +    static let xkbEventBase: UInt8 = 76
 +
@@ -1517,10 +1851,31 @@ index 96b1634..4046329 100644
          }
          // Per X spec § 11.4 + R6 dix/events.c:761 (ActivatePointerGrab),
          // emit crossing chain with mode=Grab from current pointer window
-@@ -2875,6 +3195,32 @@ public final class ServerSession: @unchecked Sendable {
+@@ -2875,6 +3195,53 @@ public final class ServerSession: @unchecked Sendable {
          return argb
      }
  
++    /// Expand a ZPixmap depth=8 source (1 byte/pixel, scanlines padded to
++    /// 32 bits) into premultiplied BGRA with alpha = value. Cairo/GTK use A8
++    /// pixmaps as RENDER masks, where only the alpha channel is sampled.
++    func expandZPixmapDepth8Alpha(data: [UInt8], width w: Int, height h: Int) -> [UInt8]? {
++        guard w > 0, h > 0 else { return nil }
++        let rowStride = (w + 3) & ~3
++        guard data.count >= rowStride * h else {
++            log?.log("    zPixmap-d8 short-data: have \(data.count)b, need \(rowStride * h)b — drop")
++            return nil
++        }
++        var argb = [UInt8](repeating: 0, count: w * h * 4)
++        for y in 0..<h {
++            let srcRow = y * rowStride
++            let dstRow = y * w * 4
++            for x in 0..<w {
++                argb[dstRow + x * 4 + 3] = data[srcRow + x]
++            }
++        }
++        return argb
++    }
++
 +    /// Expand a ZPixmap depth=32 source (bpp=32, MSB-first [A,R,G,B]) into
 +    /// BGRA bytes for the bridge. ARGB32 clients (Cairo/GTK) already send
 +    /// premultiplied values, which is what the bitmap backing expects.
@@ -1550,7 +1905,7 @@ index 96b1634..4046329 100644
      /// Expand a ZPixmap depth=8 source (bpp=8, scanlines padded to 32 bits)
      /// into row-major BGRA bytes. Each source byte is a colormap index
      /// resolved by `resolve`. Returns nil if the source is too short.
-@@ -3530,6 +3876,17 @@ public final class ServerSession: @unchecked Sendable {
+@@ -3530,6 +3897,17 @@ public final class ServerSession: @unchecked Sendable {
          guard let target = validateDrawTarget(r.drawable, majorOpcode: PolyFillRectangle.opcode) else { return }
          guard validateGC(r.gc, majorOpcode: PolyFillRectangle.opcode) != nil else { return }
          guard let bridge = bridge else { return }
@@ -1568,7 +1923,7 @@ index 96b1634..4046329 100644
          // Motif-skin hack: a fill into the xterm scrollbar window is the
          // stippled thumb. Suppress it; record the filled rows and repaint the
          // Motif slider over the reconstructed thumb extent instead.
-@@ -3803,6 +4160,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -3803,6 +4181,8 @@ public final class ServerSession: @unchecked Sendable {
              clipMaskOriginX: clipMaskOriginX,
              clipMaskOriginY: clipMaskOriginY
          )
@@ -1577,7 +1932,7 @@ index 96b1634..4046329 100644
          // X11 spec: when GC has graphics-exposures=True, CopyArea must be
          // followed by GraphicsExpose events (one per obscured source
          // region) OR a single NoExpose if the source had no obscured
-@@ -3986,6 +4345,13 @@ public final class ServerSession: @unchecked Sendable {
+@@ -3986,6 +4366,13 @@ public final class ServerSession: @unchecked Sendable {
      }
  
      private func handleClearArea(_ r: ClearArea, byteOrder: ByteOrder) {
@@ -1591,7 +1946,7 @@ index 96b1634..4046329 100644
          guard let entry = validateWindow(r.window, majorOpcode: ClearArea.opcode) else { return }
          // Motif-skin hack: a clear in the xterm scrollbar window is xterm
          // erasing the vacated part of the thumb. Suppress the normal trough
-@@ -4135,12 +4501,57 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4135,12 +4522,57 @@ public final class ServerSession: @unchecked Sendable {
      /// `protocolQueue` so the bridge's destroyTopLevel runs in the same
      /// thread context as session-state mutation.
      public func cleanupOnDisconnect() {
@@ -1650,7 +2005,7 @@ index 96b1634..4046329 100644
          let revoked = coordinator.revokeSelections(ownedBy: allIds)
          if !revoked.isEmpty {
              log?.log("disconnect: revoked ownership of \(revoked.count) selection(s)")
-@@ -4161,7 +4572,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4161,7 +4593,7 @@ public final class ServerSession: @unchecked Sendable {
          // Snapshot top-level ids first (mutating windows during walk would
          // be a bug). Top-levels = direct children of the root window.
          let topLevels = windows.windows
@@ -1659,7 +2014,7 @@ index 96b1634..4046329 100644
              .map { $0.key }
          log?.log("disconnect: destroying \(topLevels.count) top-level window(s)")
          for id in topLevels {
-@@ -4169,7 +4580,12 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4169,7 +4601,12 @@ public final class ServerSession: @unchecked Sendable {
                  id: id, byteOrder: bo,
                  sequence: sequenceNumber, outbound: outbound
              )
@@ -1673,7 +2028,7 @@ index 96b1634..4046329 100644
          }
      }
  
-@@ -4297,7 +4713,30 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4297,7 +4734,30 @@ public final class ServerSession: @unchecked Sendable {
          case .lsbFirst: lenIn4 = UInt16(inbound[2]) | (UInt16(inbound[3]) << 8)
          case .msbFirst: lenIn4 = (UInt16(inbound[2]) << 8) | UInt16(inbound[3])
          }
@@ -1705,7 +2060,7 @@ index 96b1634..4046329 100644
          guard totalSize >= 4 else {
              // length=0 leaves us unable to advance the stream — we don't
              // know how many bytes to skip. Per spec we may emit BadLength
-@@ -4313,10 +4752,24 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4313,10 +4773,24 @@ public final class ServerSession: @unchecked Sendable {
          }
          guard inbound.count >= totalSize else { return nil }
  
@@ -1731,7 +2086,7 @@ index 96b1634..4046329 100644
          do {
              let request = try Request.decode(from: bytes, byteOrder: byteOrder)
              log?.log("req[\(sequenceNumber)] \(opcodeName(request))")
-@@ -4366,72 +4819,3492 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4366,167 +4840,3676 @@ public final class ServerSession: @unchecked Sendable {
          emitError(.request, majorOpcode: op)
      }
  
@@ -1753,64 +2108,7 @@ index 96b1634..4046329 100644
 -            let mask = r.valueMask
 -            let read = { (bit: UInt32) -> UInt32? in
 -                ValueListReader.read(valueList: r.valueList, mask: mask, bit: bit, byteOrder: byteOrder)
-+    private func emitShmError(_ code: XErrorCode, minor: UInt8, badResourceId: UInt32 = 0) {
-+        emitError(code, majorOpcode: Self.shmMajorOpcode,
-+                  badResourceId: badResourceId, minorOpcode: UInt16(minor))
-+    }
-+
-+    private func handleShmRequest(bytes: [UInt8], byteOrder: ByteOrder) {
-+        guard bytes.count >= 4 else {
-+            emitError(.length, majorOpcode: Self.shmMajorOpcode)
-+            return
-+        }
-+        let minor = bytes[1]
-+        do {
-+            switch minor {
-+            case ShmMinor.queryVersion:
-+                _ = try ShmQueryVersion.decode(from: bytes, byteOrder: byteOrder)
-+                let reply = ShmQueryVersionReply(
-+                    sequenceNumber: sequenceNumber,
-+                    sharedPixmaps: true,
-+                    majorVersion: 1,
-+                    // 1.1, not 1.2: 1.2 is the fd-passing protocol
-+                    // (AttachFd/ShmCreateSegment), which this server does
-+                    // not implement. Clients then use the classic
-+                    // shmget+Attach path we do support.
-+                    minorVersion: 1,
-+                    uid: UInt16(truncatingIfNeeded: getuid()),
-+                    gid: UInt16(truncatingIfNeeded: getgid()),
-+                    pixmapFormat: 24
-+                )
-+                outbound.append(reply.encode(byteOrder: byteOrder))
-+
-+            case ShmMinor.attach:
-+                let r = try ShmAttach.decode(from: bytes, byteOrder: byteOrder)
-+                handleShmAttach(r)
-+
-+            case ShmMinor.detach:
-+                let r = try ShmDetach.decode(from: bytes, byteOrder: byteOrder)
-+                if shmSegments[r.shmseg] != nil {
-+                    detachShmSegment(r.shmseg)
-+                } else {
-+                    emitShmError(.value, minor: minor, badResourceId: r.shmseg)
-+                }
-+
-+            case ShmMinor.putImage:
-+                let r = try ShmPutImage.decode(from: bytes, byteOrder: byteOrder)
-+                handleShmPutImage(r, byteOrder: byteOrder)
-+
-+            case ShmMinor.getImage:
-+                let r = try ShmGetImage.decode(from: bytes, byteOrder: byteOrder)
-+                handleShmGetImage(r)
-+
-+            case ShmMinor.createPixmap:
-+                let r = try ShmCreatePixmap.decode(from: bytes, byteOrder: byteOrder)
-+                handleShmCreatePixmap(r)
-+
-+            default:
-+                emitError(.request, majorOpcode: Self.shmMajorOpcode,
-+                          minorOpcode: UInt16(minor))
-             }
+-            }
 -            let eventMask = read(CW.eventMask) ?? 0
 -            // CWBackPixmap and CWBackPixel are alternatives; the reference
 -            // X server applies value-mask bits in ascending order, so
@@ -1840,6 +2138,173 @@ index 96b1634..4046329 100644
 -                        bgValidationError = .pixmap
 -                        bgValidationBadId = pmRaw
 -                    }
+-                }
+-                // CWBackPixel in the same call overrides pixmap state.
+-                if backPixel != nil {
+-                    backPixmapId = nil
+-                    backPixmapParentRelative = false
+-                }
+-            }
+-            if let code = bgValidationError {
+-                emitError(code, majorOpcode: CreateWindow.opcode, badResourceId: bgValidationBadId)
+-                break
+-            }
+-            let borderPixel = read(CW.borderPixel)
+-            let cursor = read(CW.cursor)
+-            let overrideRedirect = (read(CW.overrideRedirect) ?? 0) != 0
+-            // All the other CW* fields (synthesis #6 "ChangeWindowAttributes
+-            // attribute drops"). Default values per X11 spec.
+-            let bitGravity = UInt8(truncatingIfNeeded: read(CW.bitGravity) ?? 0)        // Forget
+-            let winGravity = UInt8(truncatingIfNeeded: read(CW.winGravity) ?? 1)        // NorthWest
+-            let backingStore = UInt8(truncatingIfNeeded: read(CW.backingStore) ?? 0)    // NotUseful
+-            let backingPlanes = read(CW.backingPlanes) ?? ~UInt32(0)
+-            let backingPixel = read(CW.backingPixel) ?? 0
+-            let saveUnder = (read(CW.saveUnder) ?? 0) != 0
+-            let colormapRaw = read(CW.colormap)
+-            // CWColormap value 0 = CopyFromParent — store nil so the read
+-            // path can fall back to the inherited / default cmap.
+-            let colormap: UInt32? = (colormapRaw == 0) ? nil : colormapRaw
+-            let doNotPropagateMask = UInt16(truncatingIfNeeded: read(CW.dontPropagate) ?? 0)
+-            let entry = WindowEntry(
+-                id: r.wid, parent: r.parent, depth: r.depth,
+-                x: r.x, y: r.y, width: r.width, height: r.height,
+-                borderWidth: r.borderWidth, windowClass: r.windowClass, visual: r.visual,
+-                valueMask: mask, valueList: r.valueList,
+-                mapped: false, eventMask: eventMask,
+-                backPixel: backPixel,
+-                backPixmapId: backPixmapId,
+-                backPixmapParentRelative: backPixmapParentRelative,
+-                borderPixel: borderPixel,
+-                cursor: (cursor == 0) ? nil : cursor,
+-                overrideRedirect: overrideRedirect,
+-                bitGravity: bitGravity,
+-                winGravity: winGravity,
+-                backingStore: backingStore,
+-                backingPlanes: backingPlanes,
+-                backingPixel: backingPixel,
+-                saveUnder: saveUnder,
+-                colormap: colormap,
+-                doNotPropagateMask: doNotPropagateMask
+-            )
+-            windows.insert(entry)
+-            // Link into parent's sibling chain at the TOP — newly created
+-            // windows go above all existing siblings per X spec
+-            // ("MapWindow with no sibling specified, default Above"). No-op
+-            // for top-levels (root has no WindowEntry to anchor on);
+-            // AppKit handles inter-top-level stacking.
+-            SiblingChain.linkAtTop(r.wid, parent: r.parent, in: windows)
+-            let isTop = r.parent == config.rootWindowId
+-            log?.log("  CreateWindow wid=0x\(String(r.wid, radix: 16)) parent=0x\(String(r.parent, radix: 16)) \(r.width)x\(r.height) at (\(r.x),\(r.y)) bw=\(r.borderWidth) eventMask=0x\(String(eventMask, radix: 16)) topLevel=\(isTop) override=\(overrideRedirect)")
+-            // Register top-levels with the bridge. Both regular and
+-            // override-redirect get a slot — the override-redirect path
+-            // skips NSWindow chrome but the bridge still needs the slot
+-            // to (a) attach a backing context and view, (b) honor unmap
+-            // / orderOut later, (c) route drawing requests targeting the
+-            // popup's drawable id. Skipping registerTopLevel for
+-            // override-redirect previously meant slot(id) returned nil
+-            // and the popup never received drawings or its unmap.
+-            // Quickplot helper windows (1x1 / 5x5) are excluded by their
+-            // small size / non-mapping path; popups (real menus) come
+-            // up via MapWindow with override=true and DO need a slot.
+-            if isTop {
+-                bridge?.registerTopLevel(
+-                    id: r.wid,
+-                    geometry: TopLevelGeometry(
+-                        x: r.x, y: r.y, width: r.width, height: r.height,
+-                        borderWidth: r.borderWidth
+-                    ),
+-                    eventMask: eventMask
++    private func emitShmError(_ code: XErrorCode, minor: UInt8, badResourceId: UInt32 = 0) {
++        emitError(code, majorOpcode: Self.shmMajorOpcode,
++                  badResourceId: badResourceId, minorOpcode: UInt16(minor))
++    }
++
++    private func handleShmRequest(bytes: [UInt8], byteOrder: ByteOrder) {
++        guard bytes.count >= 4 else {
++            emitError(.length, majorOpcode: Self.shmMajorOpcode)
++            return
++        }
++        let minor = bytes[1]
++        do {
++            switch minor {
++            case ShmMinor.queryVersion:
++                _ = try ShmQueryVersion.decode(from: bytes, byteOrder: byteOrder)
++                let reply = ShmQueryVersionReply(
++                    sequenceNumber: sequenceNumber,
++                    sharedPixmaps: true,
++                    majorVersion: 1,
++                    // 1.1, not 1.2: 1.2 is the fd-passing protocol
++                    // (AttachFd/ShmCreateSegment), which this server does
++                    // not implement. Clients then use the classic
++                    // shmget+Attach path we do support.
++                    minorVersion: 1,
++                    uid: UInt16(truncatingIfNeeded: getuid()),
++                    gid: UInt16(truncatingIfNeeded: getgid()),
++                    pixmapFormat: 24
+                 )
+-            }
+-            // Per X11 spec section 10.5: CreateNotify is emitted to clients
+-            // with SubstructureNotifyMask on the parent. WMs use this to
+-            // notice new top-levels; deep-widget toolkits use it to track
+-            // children. Parent=root case is skipped because root isn't in
+-            // our windows table.
+-            let seq = sequenceNumber
+-            let parent = r.parent
+-            let wid = r.wid
+-            let cx = r.x, cy = r.y, cw = r.width, ch = r.height
+-            let cbw = r.borderWidth
+-            let cOR = overrideRedirect
+-            notifySubstructure(parent: parent) { eventTarget in
+-                CreateNotifyEvent(
+-                    sequenceNumber: seq, parent: eventTarget, window: wid,
+-                    x: cx, y: cy, width: cw, height: ch,
+-                    borderWidth: cbw, overrideRedirect: cOR
+-                ).encode(byteOrder: byteOrder)
+-            }
++                outbound.append(reply.encode(byteOrder: byteOrder))
+ 
+-        case .changeWindowAttributes(let r):
+-            guard validateWindowOrRoot(r.window, majorOpcode: ChangeWindowAttributes.opcode) else { break }
+-            if let newMask = ValueListReader.read(valueList: r.valueList, mask: r.valueMask, bit: CW.eventMask, byteOrder: byteOrder) {
+-                if r.window == config.rootWindowId {
+-                    // Root has no WindowEntry; track its event mask
+-                    // separately so SubstructureNotify-on-root works.
+-                    rootEventMask = newMask
++            case ShmMinor.attach:
++                let r = try ShmAttach.decode(from: bytes, byteOrder: byteOrder)
++                handleShmAttach(r)
++
++            case ShmMinor.detach:
++                let r = try ShmDetach.decode(from: bytes, byteOrder: byteOrder)
++                if shmSegments[r.shmseg] != nil {
++                    detachShmSegment(r.shmseg)
+                 } else {
+-                    windows.setEventMask(r.window, newMask)
++                    emitShmError(.value, minor: minor, badResourceId: r.shmseg)
+                 }
++
++            case ShmMinor.putImage:
++                let r = try ShmPutImage.decode(from: bytes, byteOrder: byteOrder)
++                handleShmPutImage(r, byteOrder: byteOrder)
++
++            case ShmMinor.getImage:
++                let r = try ShmGetImage.decode(from: bytes, byteOrder: byteOrder)
++                handleShmGetImage(r)
++
++            case ShmMinor.createPixmap:
++                let r = try ShmCreatePixmap.decode(from: bytes, byteOrder: byteOrder)
++                handleShmCreatePixmap(r)
++
++            default:
++                emitError(.request, majorOpcode: Self.shmMajorOpcode,
++                          minorOpcode: UInt16(minor))
+             }
+-            // CWBackPixmap is bit 0 — applied BEFORE CWBackPixel (bit 1) so
+-            // a CWBackPixel in the same call wins per the reference X server's
+-            // ascending-bit dispatch order. None of these are paint triggers
+-            // per spec — the new bg only fires on next Expose/ClearArea.
+-            var bgPmError: XErrorCode? = nil
+-            var bgPmBadId: UInt32 = 0
 +        } catch {
 +            emitError(.length, majorOpcode: Self.shmMajorOpcode,
 +                      minorOpcode: UInt16(minor))
@@ -1894,11 +2359,7 @@ index 96b1634..4046329 100644
 +                if sized {
 +                    let prot = PROT_READ | (r.readOnly ? 0 : PROT_WRITE)
 +                    mapped = mmap(nil, size, prot, MAP_SHARED, fd, 0)
-                 }
--                // CWBackPixel in the same call overrides pixmap state.
--                if backPixel != nil {
--                    backPixmapId = nil
--                    backPixmapParentRelative = false
++                }
 +                close(fd)
 +                if let address = mapped, address != MAP_FAILED {
 +                    shmSegments[r.shmseg] = ShmSegment(address: address, length: size,
@@ -1906,10 +2367,8 @@ index 96b1634..4046329 100644
 +                                                       writable: !r.readOnly)
 +                    log?.log("SHM attached seg=0x\(String(r.shmseg, radix: 16)) guest shmid=\(r.shmid) size=\(size) ro=\(r.readOnly)")
 +                    return
-                 }
-             }
--            if let code = bgValidationError {
--                emitError(code, majorOpcode: CreateWindow.opcode, badResourceId: bgValidationBadId)
++                }
++            }
 +        }
 +        // Host-created segment: the ElfOnMac presenter runs on the host and
 +        // calls the real shmget, so the segment lives in the macOS kernel.
@@ -2020,13 +2479,16 @@ index 96b1634..4046329 100644
 +        if ProcessInfo.processInfo.environment["EOM_XSERVER_VERBOSE"] != nil {
 +            log?.log("SHM PutImage seg=0x\(String(r.shmseg, radix: 16)) depth=\(r.depth) format=\(r.format) total=\(r.totalWidth)x\(r.totalHeight) src=(\(r.srcX),\(r.srcY)) \(r.srcWidth)x\(r.srcHeight) dst=(\(r.dstX),\(r.dstY)) off=\(r.offset)")
 +        }
-+        guard r.depth == 24 || r.depth == 32,
++        guard r.depth == 8 || r.depth == 24 || r.depth == 32,
 +              let format = ImageFormat(rawValue: r.format) else {
 +            emitError(.match, majorOpcode: Self.shmMajorOpcode, minorOpcode: UInt16(minor))
 +            return
 +        }
-+        let bytesPerPixel = 4
-+        let rowBytes = Int(r.totalWidth) * bytesPerPixel
++        // depth 8 (A8 masks) is 1 byte per pixel; everything else is 4.
++        let bytesPerPixel = r.depth == 8 ? 1 : 4
++        let rowBytes = r.depth == 8
++            ? (Int(r.totalWidth) + 3) & ~3
++            : Int(r.totalWidth) * bytesPerPixel
 +        guard r.srcWidth > 0, r.srcHeight > 0,
 +              Int(r.srcX) + Int(r.srcWidth) <= Int(r.totalWidth),
 +              Int(r.srcY) + Int(r.srcHeight) <= Int(r.totalHeight) else {
@@ -2040,13 +2502,16 @@ index 96b1634..4046329 100644
 +            emitError(.value, majorOpcode: Self.shmMajorOpcode, minorOpcode: UInt16(minor))
 +            return
 +        }
-+        var data = [UInt8](repeating: 0, count: width * height * bytesPerPixel)
++        // Keep the wire scanline stride for depth 8 so the PutImage A8
++        // expander sees the same padding the client sent.
++        let dstRowBytes = r.depth == 8 ? rowBytes : width * bytesPerPixel
++        var data = [UInt8](repeating: 0, count: dstRowBytes * height)
 +        data.withUnsafeMutableBytes { dst in
 +            guard let base = dst.baseAddress else { return }
 +            for row in 0..<height {
 +                let src = seg.address + Int(r.offset)
 +                    + (Int(r.srcY) + row) * rowBytes + Int(r.srcX) * bytesPerPixel
-+                memcpy(base.advanced(by: row * width * bytesPerPixel), src, width * bytesPerPixel)
++                memcpy(base.advanced(by: row * dstRowBytes), src, width * bytesPerPixel)
 +            }
 +        }
 +        dispatch(.putImage(PutImage(
@@ -2218,16 +2683,8 @@ index 96b1634..4046329 100644
 +                // implemented; leave the picture unclipped and say so.
 +                log?.log("RENDER: CPClipMask picture 0x\(String(v, radix: 16)) ignored")
 +            default:
-                 break
-             }
--            let borderPixel = read(CW.borderPixel)
--            let cursor = read(CW.cursor)
--            let overrideRedirect = (read(CW.overrideRedirect) ?? 0) != 0
--            // All the other CW* fields (synthesis #6 "ChangeWindowAttributes
--            // attribute drops"). Default values per X11 spec.
--            let bitGravity = UInt8(truncatingIfNeeded: read(CW.bitGravity) ?? 0)        // Forget
--            let winGravity = UInt8(truncatingIfNeeded: read(CW.winGravity) ?? 1)        // NorthWest
--            let backingStore = UInt8(truncatingIfNeeded: read(CW.backingStore) ?? 0)    // NotUseful
++                break
++            }
 +        }
 +        renderPictures[id] = pic
 +        if ProcessInfo.processInfo.environment["EOM_XSERVER_VERBOSE"] != nil {
@@ -4675,6 +5132,12 @@ index 96b1634..4046329 100644
 +
 +    // MARK: - XKEYBOARD handlers
 +
++    /// Per-client XKB flags, as set by XkbPerClientFlags (minor 21).
++    /// Only DetectableAutoRepeat is honored: our key delivery already sends
++    /// a KeyRelease/KeyPress pair for autorepeat.
++    private var xkbPerClientFlags: UInt32 = 0
++    private static let xkbPCFDetectableAutoRepeat: UInt32 = 1 << 0
++
 +    private func handleXkbRequest(bytes: [UInt8], byteOrder: ByteOrder) {
 +        guard bytes.count >= 4 else {
 +            emitError(.length, majorOpcode: Self.xkbMajorOpcode)
@@ -4698,6 +5161,30 @@ index 96b1634..4046329 100644
 +
 +        case XkbMinor.selectEvents, XkbMinor.bell:
 +            break
++
++        case XkbMinor.perClientFlags:
++            // deviceSpec(2) on(1) pad(1) change value ctrlsToChange
++            // autoCtrls autoCtrlValues (5 x CARD32).
++            _ = try? r.readUInt16()
++            _ = try? r.readUInt8()
++            _ = try? r.readUInt8()
++            let change = (try? r.readUInt32()) ?? 0
++            let value = (try? r.readUInt32()) ?? 0
++            _ = try? r.readUInt32()
++            _ = try? r.readUInt32()
++            _ = try? r.readUInt32()
++            if change & Self.xkbPCFDetectableAutoRepeat != 0 {
++                xkbPerClientFlags =
++                    (xkbPerClientFlags & ~Self.xkbPCFDetectableAutoRepeat)
++                    | (value & Self.xkbPCFDetectableAutoRepeat)
++            }
++            let reply = XkbPerClientFlagsReply(
++                sequenceNumber: sequenceNumber,
++                supported: Self.xkbPCFDetectableAutoRepeat,
++                value: xkbPerClientFlags,
++                autoCtrls: 0, autoCtrlValues: 0
++            )
++            outbound.append(reply.encode(byteOrder: byteOrder))
 +
 +        case XkbMinor.getState:
 +            let deviceID = UInt8(truncatingIfNeeded: ((try? r.readUInt16()) ?? 0) >> 8)
@@ -4728,14 +5215,58 @@ index 96b1634..4046329 100644
 +            outbound.append(reply.encode(byteOrder: byteOrder))
 +
 +        case XkbMinor.getMap:
++            let firstKey: UInt8 = 8
++            let lastKey: UInt8 = 255
++            let coreSyms = DefaultKeyboardMap.keysyms(firstKeycode: firstKey, count: lastKey)
++            let perKey = Int(DefaultKeyboardMap.keysymsPerKeycode)
++            let keyCount = Int(lastKey - firstKey) + 1
++            var symMaps: [XkbSymMap] = []
++            symMaps.reserveCapacity(keyCount)
++            for i in 0..<keyCount {
++                let base = i * perKey
++                let syms = base + perKey <= coreSyms.count
++                    ? Array(coreSyms[base..<(base + perKey)]) : [0]
++                symMaps.append(XkbSymMap(ktIndex: 1, groupInfo: 0, syms: syms))
++            }
++            // libX11 requires at least XkbNumRequiredTypes (4) types to be
++            // allocated. Type 1 is the two-level type every key references.
++            var types: [XkbKeyType] = []
++            for _ in 0..<2 {
++                types.append(XkbKeyType(
++                    mask: 1, realMods: 1, virtualMods: 0, groupWidth: 2,
++                    mapEntries: [
++                        XkbKTMapEntry(active: true, mask: 0, level: 0, realMods: 0, virtualMods: 0),
++                        XkbKTMapEntry(active: true, mask: 1, level: 1, realMods: 1, virtualMods: 0),
++                    ]
++                ))
++            }
++            types.append(XkbKeyType(
++                mask: 3, realMods: 3, virtualMods: 0, groupWidth: 2,
++                mapEntries: [
++                    XkbKTMapEntry(active: true, mask: 0, level: 0, realMods: 0, virtualMods: 0),
++                    XkbKTMapEntry(active: true, mask: 1, level: 1, realMods: 1, virtualMods: 0),
++                    XkbKTMapEntry(active: true, mask: 2, level: 1, realMods: 2, virtualMods: 0),
++                    XkbKTMapEntry(active: true, mask: 3, level: 0, realMods: 3, virtualMods: 0),
++                ]
++            ))
++            types.append(XkbKeyType(
++                mask: 2, realMods: 2, virtualMods: 0, groupWidth: 2,
++                mapEntries: [
++                    XkbKTMapEntry(active: true, mask: 0, level: 0, realMods: 0, virtualMods: 0),
++                    XkbKTMapEntry(active: true, mask: 2, level: 1, realMods: 2, virtualMods: 0),
++                ]
++            ))
 +            let reply = XkbGetMapReply(
 +                sequenceNumber: sequenceNumber, deviceID: 0,
-+                minKeyCode: 8, maxKeyCode: 255, present: 0,
-+                firstType: 0, nTypes: 0, totalTypes: 0,
-+                firstKeySym: 0, nKeySyms: 0,
++                minKeyCode: firstKey, maxKeyCode: lastKey,
++                present: 1 | 2,
++                firstType: 1, nTypes: 4, totalTypes: 4,
++                firstKeySym: firstKey, nKeySyms: UInt8(keyCount),
 +                firstKeyAction: 0, nKeyActions: 0,
 +                totalKeyBehaviors: 0, virtualMods: 0,
-+                totalSyms: 0, totalActions: 0, totalKeyExplicit: 0
++                totalSyms: UInt16(keyCount * perKey), totalActions: 0,
++                totalKeyExplicit: 0,
++                payload: XkbMapPayload(keyTypes: types, keySyms: symMaps)
 +            )
 +            outbound.append(reply.encode(byteOrder: byteOrder))
 +
@@ -4786,7 +5317,8 @@ index 96b1634..4046329 100644
 +            case XkbMinor.sendEvent, XkbMinor.latchLockState,
 +                 XkbMinor.setControls, XkbMinor.setMap,
 +                 XkbMinor.setCompatMap, XkbMinor.setIndicatorMap,
-+                 XkbMinor.setNames, XkbMinor.setGeometry,
++                 XkbMinor.setNamedIndicator, XkbMinor.setNames,
++                 XkbMinor.setGeometry, XkbMinor.setDeviceInfo,
 +                 XkbMinor.setDebuggingFlags:
 +                break
 +            default:
@@ -5280,13 +5812,36 @@ index 96b1634..4046329 100644
 +            let bitGravity = UInt8(truncatingIfNeeded: read(CW.bitGravity) ?? 0)        // Forget
 +            let winGravity = UInt8(truncatingIfNeeded: read(CW.winGravity) ?? 1)        // NorthWest
 +            let backingStore = UInt8(truncatingIfNeeded: read(CW.backingStore) ?? 0)    // NotUseful
-             let backingPlanes = read(CW.backingPlanes) ?? ~UInt32(0)
-             let backingPixel = read(CW.backingPixel) ?? 0
-             let saveUnder = (read(CW.saveUnder) ?? 0) != 0
-@@ -4462,6 +8335,14 @@ public final class ServerSession: @unchecked Sendable {
-                 doNotPropagateMask: doNotPropagateMask
-             )
-             windows.insert(entry)
++            let backingPlanes = read(CW.backingPlanes) ?? ~UInt32(0)
++            let backingPixel = read(CW.backingPixel) ?? 0
++            let saveUnder = (read(CW.saveUnder) ?? 0) != 0
++            let colormapRaw = read(CW.colormap)
++            // CWColormap value 0 = CopyFromParent — store nil so the read
++            // path can fall back to the inherited / default cmap.
++            let colormap: UInt32? = (colormapRaw == 0) ? nil : colormapRaw
++            let doNotPropagateMask = UInt16(truncatingIfNeeded: read(CW.dontPropagate) ?? 0)
++            let entry = WindowEntry(
++                id: r.wid, parent: r.parent, depth: r.depth,
++                x: r.x, y: r.y, width: r.width, height: r.height,
++                borderWidth: r.borderWidth, windowClass: r.windowClass, visual: r.visual,
++                valueMask: mask, valueList: r.valueList,
++                mapped: false, eventMask: eventMask,
++                backPixel: backPixel,
++                backPixmapId: backPixmapId,
++                backPixmapParentRelative: backPixmapParentRelative,
++                borderPixel: borderPixel,
++                cursor: (cursor == 0) ? nil : cursor,
++                overrideRedirect: overrideRedirect,
++                bitGravity: bitGravity,
++                winGravity: winGravity,
++                backingStore: backingStore,
++                backingPlanes: backingPlanes,
++                backingPixel: backingPixel,
++                saveUnder: saveUnder,
++                colormap: colormap,
++                doNotPropagateMask: doNotPropagateMask
++            )
++            windows.insert(entry)
 +            coordinator.registerWindowOwner(r.wid) { [weak self] event in
 +                guard let self else { return }
 +                self.protocolQueue.async {
@@ -5295,10 +5850,75 @@ index 96b1634..4046329 100644
 +                    self.flushOutbound()
 +                }
 +            }
-             // Link into parent's sibling chain at the TOP — newly created
-             // windows go above all existing siblings per X spec
-             // ("MapWindow with no sibling specified, default Above"). No-op
-@@ -4536,7 +8417,10 @@ public final class ServerSession: @unchecked Sendable {
++            // Link into parent's sibling chain at the TOP — newly created
++            // windows go above all existing siblings per X spec
++            // ("MapWindow with no sibling specified, default Above"). No-op
++            // for top-levels (root has no WindowEntry to anchor on);
++            // AppKit handles inter-top-level stacking.
++            SiblingChain.linkAtTop(r.wid, parent: r.parent, in: windows)
++            let isTop = r.parent == config.rootWindowId
++            log?.log("  CreateWindow wid=0x\(String(r.wid, radix: 16)) parent=0x\(String(r.parent, radix: 16)) \(r.width)x\(r.height) at (\(r.x),\(r.y)) bw=\(r.borderWidth) eventMask=0x\(String(eventMask, radix: 16)) topLevel=\(isTop) override=\(overrideRedirect)")
++            // Register top-levels with the bridge. Both regular and
++            // override-redirect get a slot — the override-redirect path
++            // skips NSWindow chrome but the bridge still needs the slot
++            // to (a) attach a backing context and view, (b) honor unmap
++            // / orderOut later, (c) route drawing requests targeting the
++            // popup's drawable id. Skipping registerTopLevel for
++            // override-redirect previously meant slot(id) returned nil
++            // and the popup never received drawings or its unmap.
++            // Quickplot helper windows (1x1 / 5x5) are excluded by their
++            // small size / non-mapping path; popups (real menus) come
++            // up via MapWindow with override=true and DO need a slot.
++            if isTop {
++                bridge?.registerTopLevel(
++                    id: r.wid,
++                    geometry: TopLevelGeometry(
++                        x: r.x, y: r.y, width: r.width, height: r.height,
++                        borderWidth: r.borderWidth
++                    ),
++                    eventMask: eventMask
++                )
++            }
++            // Per X11 spec section 10.5: CreateNotify is emitted to clients
++            // with SubstructureNotifyMask on the parent. WMs use this to
++            // notice new top-levels; deep-widget toolkits use it to track
++            // children. Parent=root case is skipped because root isn't in
++            // our windows table.
++            let seq = sequenceNumber
++            let parent = r.parent
++            let wid = r.wid
++            let cx = r.x, cy = r.y, cw = r.width, ch = r.height
++            let cbw = r.borderWidth
++            let cOR = overrideRedirect
++            notifySubstructure(parent: parent) { eventTarget in
++                CreateNotifyEvent(
++                    sequenceNumber: seq, parent: eventTarget, window: wid,
++                    x: cx, y: cy, width: cw, height: ch,
++                    borderWidth: cbw, overrideRedirect: cOR
++                ).encode(byteOrder: byteOrder)
++            }
++
++        case .changeWindowAttributes(let r):
++            guard validateWindowOrRoot(r.window, majorOpcode: ChangeWindowAttributes.opcode) else { break }
++            if let newMask = ValueListReader.read(valueList: r.valueList, mask: r.valueMask, bit: CW.eventMask, byteOrder: byteOrder) {
++                if r.window == config.rootWindowId {
++                    // Root has no WindowEntry; track its event mask
++                    // separately so SubstructureNotify-on-root works.
++                    rootEventMask = newMask
++                } else {
++                    windows.setEventMask(r.window, newMask)
++                }
++            }
++            // CWBackPixmap is bit 0 — applied BEFORE CWBackPixel (bit 1) so
++            // a CWBackPixel in the same call wins per the reference X server's
++            // ascending-bit dispatch order. None of these are paint triggers
++            // per spec — the new bg only fires on next Expose/ClearArea.
++            var bgPmError: XErrorCode? = nil
++            var bgPmBadId: UInt32 = 0
+             if let pmRaw = ValueListReader.read(valueList: r.valueList, mask: r.valueMask, bit: CW.backPixmap, byteOrder: byteOrder) {
+                 let isRoot = r.window == config.rootWindowId
+                 switch pmRaw {
+@@ -4536,7 +8519,10 @@ public final class ServerSession: @unchecked Sendable {
                      if !isRoot { windows.setBackPixmapParentRelative(r.window) }
                  default:   // real pixmap id
                      if let pix = pixmaps.get(pmRaw) {
@@ -5310,7 +5930,7 @@ index 96b1634..4046329 100644
                          if pix.depth != winDepth {
                              bgPmError = .match
                          } else if !isRoot {
-@@ -4672,7 +8556,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4672,7 +8658,7 @@ public final class ServerSession: @unchecked Sendable {
                      ).encode(byteOrder: byteOrder)
                  }
                  SiblingChain.unlink(id, in: windows)
@@ -5319,7 +5939,7 @@ index 96b1634..4046329 100644
                  properties.deleteAll(window: id)
              }
  
-@@ -4687,7 +8571,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4687,7 +8673,7 @@ public final class ServerSession: @unchecked Sendable {
              // itself. unlink() handles fixing both ends of every link
              // (firstChild/lastChild, prevSib/nextSib of neighbors).
              SiblingChain.unlink(r.window, in: windows)
@@ -5328,7 +5948,7 @@ index 96b1634..4046329 100644
              properties.deleteAll(window: r.window)
              if wasTopLevel {
                  // destroyTopLevel emits DestroyNotify(event=window). The
-@@ -4725,6 +8609,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4725,6 +8711,8 @@ public final class ServerSession: @unchecked Sendable {
              }
  
          case .mapWindow(let r):
@@ -5337,7 +5957,7 @@ index 96b1634..4046329 100644
              guard let preMapEntry = validateWindow(r.window, majorOpcode: MapWindow.opcode) else { break }
              // Per X11 spec section 10.5: "If the window is already mapped,
              // this request has no effect." Some Motif/Xt apps (quickplot
-@@ -4997,6 +8883,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -4997,6 +8985,7 @@ public final class ServerSession: @unchecked Sendable {
              }
  
          case .unmapWindow(let r):
@@ -5345,7 +5965,7 @@ index 96b1634..4046329 100644
              guard let entry = validateWindow(r.window, majorOpcode: UnmapWindow.opcode) else { break }
              let parentId = entry.parent
              // Capture the soon-to-be-unmapped child's borderClip. After
-@@ -5224,7 +9111,28 @@ public final class ServerSession: @unchecked Sendable {
+@@ -5224,7 +9213,28 @@ public final class ServerSession: @unchecked Sendable {
                              borderWidth: new.borderWidth,
                              overrideRedirect: false
                          )
@@ -5375,7 +5995,7 @@ index 96b1634..4046329 100644
                      }
                      // SubstructureNotify variant on the parent. Athena/Motif
                      // geometry managers use this to know "my child changed
-@@ -5982,6 +9890,10 @@ public final class ServerSession: @unchecked Sendable {
+@@ -5982,6 +9992,10 @@ public final class ServerSession: @unchecked Sendable {
                  break
              }
              pixmaps.remove(r.pixmap)
@@ -5386,7 +6006,7 @@ index 96b1634..4046329 100644
  
          case .createGC(let r):
              // BadDrawable on bad drawable arg (drawable supplies the GC's
-@@ -6017,10 +9929,17 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6017,10 +10031,17 @@ public final class ServerSession: @unchecked Sendable {
          // shouldn't; reference X11R6 returns the same codes we do.)
  
          case .createColormap(let r):
@@ -5408,7 +6028,7 @@ index 96b1634..4046329 100644
  
          case .freeColormap(let r):
              if r.cmap == config.defaultColormapId {
-@@ -6028,10 +9947,11 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6028,10 +10049,11 @@ public final class ServerSession: @unchecked Sendable {
                  emitError(.access, majorOpcode: FreeColormap.opcode, badResourceId: r.cmap)
                  break
              }
@@ -5421,7 +6041,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: CopyColormapAndFree.opcode, badResourceId: r.srcCmap)
                  break
              }
-@@ -6043,12 +9963,12 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6043,12 +10065,12 @@ public final class ServerSession: @unchecked Sendable {
              // BadColor otherwise. Real impl would also emit
              // ColormapNotify(installed=true) when something actually
              // changes. Here nothing changes.
@@ -5436,7 +6056,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: UninstallColormap.opcode, badResourceId: r.cmap)
              }
              // Uninstalling the default is a no-op in our model (it's
-@@ -6079,7 +9999,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6079,7 +10101,7 @@ public final class ServerSession: @unchecked Sendable {
              // reference counting yet. Accepting silently on the default
              // cmap (the client's allocation will eventually be reused
              // because we don't recycle anyway). BadColor otherwise.
@@ -5445,7 +6065,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: FreeColors.opcode, badResourceId: r.cmap)
              }
  
-@@ -6089,14 +10009,14 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6089,14 +10111,14 @@ public final class ServerSession: @unchecked Sendable {
              // via AllocColorCells/AllocColorPlanes — neither of which we
              // honor. Per spec, attempting to store into a cell the client
              // doesn't own r/w is BadAccess. (BadColor on bad cmap.)
@@ -5462,7 +6082,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: StoreNamedColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6105,7 +10025,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6105,7 +10127,7 @@ public final class ServerSession: @unchecked Sendable {
          case .allocColor(let r):
              // BadColor on cmap arg that isn't a known colormap. We only
              // advertise the default colormap; anything else is BadColor.
@@ -5471,7 +6091,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: AllocColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6125,7 +10045,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6125,7 +10147,7 @@ public final class ServerSession: @unchecked Sendable {
              // names fall back to black with a warning — we don't emit XErrors
              // yet (per SHORTCUTS), so this keeps clients moving rather than
              // hanging on a missing reply.
@@ -5480,7 +6100,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: AllocNamedColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6150,7 +10070,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6150,7 +10172,7 @@ public final class ServerSession: @unchecked Sendable {
              // Same name resolution as AllocNamedColor but doesn't allocate a
              // pixel. xterm uses this for `-fg <name>` when it intends to do
              // its own AllocColor on the resolved RGB.
@@ -5489,7 +6109,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: LookupColor.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -6188,8 +10108,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6188,8 +10210,8 @@ public final class ServerSession: @unchecked Sendable {
              outbound.append(reply.encode(byteOrder: byteOrder))
  
          case .queryExtension(let r):
@@ -5500,7 +6120,7 @@ index 96b1634..4046329 100644
              let name = String(decoding: r.name, as: UTF8.self)
              let reply: QueryExtensionReply
              if name == "SHAPE" {
-@@ -6200,6 +10120,118 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6200,6 +10222,118 @@ public final class ServerSession: @unchecked Sendable {
                      firstEvent: Self.shapeEventBase,
                      firstError: Self.shapeFirstError
                  )
@@ -5619,7 +6239,7 @@ index 96b1634..4046329 100644
              } else {
                  reply = QueryExtensionReply(
                      sequenceNumber: sequenceNumber,
-@@ -6343,7 +10375,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6343,7 +10477,7 @@ public final class ServerSession: @unchecked Sendable {
                  )
                  pointerGrab = grab
                  if r.cursor != 0, let topLevel = topLevelAncestor(of: grab.window) {
@@ -5628,7 +6248,7 @@ index 96b1634..4046329 100644
                  }
                  log?.log("  ChangeActivePointerGrab: cursor=0x\(String(r.cursor, radix: 16)) eventMask=0x\(String(r.eventMask, radix: 16))")
              } else {
-@@ -6393,6 +10425,8 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6393,6 +10527,8 @@ public final class ServerSession: @unchecked Sendable {
                  break
              }
              guard validateGC(r.gc, majorOpcode: PutImage.opcode) != nil else { break }
@@ -5637,10 +6257,31 @@ index 96b1634..4046329 100644
  
              // Formats implemented:
              //   - Bitmap (format=0, depth=1): packed 1bpp source, expanded
-@@ -6491,6 +10525,26 @@ public final class ServerSession: @unchecked Sendable {
+@@ -6491,6 +10627,47 @@ public final class ServerSession: @unchecked Sendable {
                      )
                  }
  
++            case (.zPixmap, 8):
++                // A8 alpha masks (Cairo/GTK): 1 byte per pixel, scanlines
++                // padded to 32 bits. Store as premultiplied BGRA with
++                // alpha = value so RENDER masks sample the right alpha.
++                guard targetDepth == 8 else {
++                    log?.log("  PutImage drawable=0x\(String(r.drawable, radix: 16)) zPixmap-d8 into depth-\(targetDepth) drawable → BadMatch")
++                    emitError(.match, majorOpcode: PutImage.opcode)
++                    break
++                }
++                log?.log("  PutImage drawable=0x\(String(r.drawable, radix: 16)) zPixmap-d8 \(r.width)x\(r.height) at (\(r.dstX),\(r.dstY))")
++                if let argb = expandZPixmapDepth8Alpha(data: r.data,
++                                                      width: Int(r.width), height: Int(r.height)) {
++                    bridge?.drawPutImageARGB(
++                        target: target,
++                        argb: argb,
++                        width: r.width, height: r.height,
++                        dstX: r.dstX &+ dx, dstY: r.dstY &+ dy,
++                        clipRectangles: state.clipRectangles
++                    )
++                }
++
 +            case (.zPixmap, 32):
 +                // ARGB32 off-screen pixmaps (Cairo/GTK double buffers). The
 +                // wire is MSB-first [A,R,G,B]; the backing wants BGRA.
@@ -5664,7 +6305,7 @@ index 96b1634..4046329 100644
              case (.zPixmap, _):
                  // Any other ZPixmap depth is spec-illegal: we advertise
                  // exactly one PixmapFormat (depth=24) plus the implicit
-@@ -7117,7 +11171,7 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7117,7 +11294,7 @@ public final class ServerSession: @unchecked Sendable {
          case .queryColors(let r):
              // Look up each requested pixel in our ColorTable; unknown pixels
              // resolve to black (consistent with the dispatch-time fallback).
@@ -5673,7 +6314,7 @@ index 96b1634..4046329 100644
                  emitError(.color, majorOpcode: QueryColors.opcode, badResourceId: r.cmap)
                  break
              }
-@@ -7536,9 +11590,19 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7536,9 +11713,19 @@ public final class ServerSession: @unchecked Sendable {
              outbound.append(reply.encode(byteOrder: byteOrder))
  
          case .listExtensions:
@@ -5690,13 +6331,13 @@ index 96b1634..4046329 100644
 +                        Array("SYNC".utf8), Array("DAMAGE".utf8),
 +                        Array("Composite".utf8), Array("Present".utf8),
 +                        Array("X-Resource".utf8), Array("GLX".utf8),
-+                        Array("XKEYBOARD".utf8), Array("XInputExtension".utf8),
-+                        Array("DRI3".utf8)]
++                        Array("XInputExtension".utf8), Array("DRI3".utf8),
++                        Array("XKEYBOARD".utf8)]
 +            )
              outbound.append(reply.encode(byteOrder: byteOrder))
  
          case .queryKeymap:
-@@ -7560,7 +11624,10 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7560,7 +11747,10 @@ public final class ServerSession: @unchecked Sendable {
          // server still has no handler and emits BadRequest per the
          // XError-honesty policy, just like the .unknown path.
          // Helper inline (file-private nested func not available in a switch).
@@ -5708,7 +6349,7 @@ index 96b1634..4046329 100644
          case .listProperties:          reportUnimplementedOpcode(ListProperties.opcode)
          case .setFontPath:             reportUnimplementedOpcode(SetFontPath.opcode)
          case .getFontPath:             reportUnimplementedOpcode(GetFontPath.opcode)
-@@ -7612,6 +11679,62 @@ public final class ServerSession: @unchecked Sendable {
+@@ -7612,6 +11802,62 @@ public final class ServerSession: @unchecked Sendable {
                  handleShapeRequest(bytes: bytes, byteOrder: byteOrder)
                  break
              }

@@ -964,26 +964,30 @@ int eom_path_reverse(const char *root, const char *proc, const char *host, char 
     return join(out, cap, "/proc", host + strlen(proc));
   if (g_dev_root[0] && prefix(host, g_dev_root))
     return join(out, cap, "/dev", host + strlen(g_dev_root));
-  if (g_tmp_root[0] && prefix(host, g_tmp_root))
-    return join(out, cap, "/tmp", host + strlen(g_tmp_root));
   const binding *best = NULL;
   for (size_t i = 0; i < nbind; i++)
     if (prefix(host, binds[i].source) && (!best || strlen(binds[i].source) > strlen(best->source)))
       best = &binds[i];
   if (best)
     return join(out, cap, best->target, host + strlen(best->source));
+  /* A raiz atual ganha do /tmp sintetico da sessao: um chroot aninhado pode
+   * viver dentro de g_tmp_root, e o cwd deve continuar sendo visto a partir
+   * da raiz em que o convidado esta. */
+  if (root && *root && strcmp(root, "/") && prefix(host, root)) {
+    const char *rest = host + strlen(root);
+    return copy(out, cap, *rest ? rest : "/");
+  }
+  if ((!root || !*root || g_tmp_forced) && g_tmp_root[0] && prefix(host, g_tmp_root))
+    return join(out, cap, "/tmp", host + strlen(g_tmp_root));
 #ifdef __APPLE__
   /* Darwin resolves /tmp through its physical /private/tmp location. Keep
    * guest-visible paths in the conventional Linux namespace. */
-  if (prefix(host, "/private/tmp"))
+  if ((!root || !*root || g_tmp_forced) && prefix(host, "/private/tmp"))
     return join(out, cap, "/tmp", host + strlen("/private/tmp"));
 #endif
   if (!root || !*root || !strcmp(root, "/"))
     return copy(out, cap, host);
-  if (!prefix(host, root))
-    return error(ENOENT);
-  const char *rest = host + strlen(root);
-  return copy(out, cap, *rest ? rest : "/");
+  return error(ENOENT);
 }
 
 /* Visao do convidado sem expor o host: rebaseia a raiz, binds, /dev e /tmp;
@@ -1113,11 +1117,18 @@ int eom_path_map(const char *root, const char *proc, int dirfd, const char *path
   if ((!root || !*root) && !nbind && !g_nmask && !(proc && *proc && prefix(path, "/proc")))
     return copy(out, cap, path); /* preserve native relative-dirfd semantics */
   char pending[EOM_PATH_CAP], cur[EOM_PATH_CAP] = "/", host[EOM_PATH_CAP];
+  int host_base = 0;
   if (*path != '/') {
     if (fd_path(dirfd, host, sizeof(host)))
       return -1;
-    if (eom_path_reverse(root, proc, host, cur, sizeof(cur)))
-      return -1;
+    if (eom_path_reverse(root, proc, host, cur, sizeof(cur))) {
+      /* Base fora da raiz atual: cwd preservado por um chroot(2) anterior
+       * (o Linux nao muda o cwd). Resolve em espaco de host ate um symlink
+       * absoluto reiniciar na raiz do convidado. */
+      if (!host[0] || copy(cur, sizeof(cur), host))
+        return -1;
+      host_base = 1;
+    }
   }
   if (copy(pending, sizeof(pending), path))
     return -1;
@@ -1144,17 +1155,22 @@ int eom_path_map(const char *root, const char *proc, int dirfd, const char *path
     char next[EOM_PATH_CAP];
     if (join(next, sizeof(next), cur, part))
       return -1;
-    if (root && *root)
-      translate_users(next);
-    if (guest_to_host_path(root, proc, next, host, sizeof(host)))
-      return -1;
-    /* Do not resolve host symlinks in an ancestor of a virtual bind target.
-     * For example, macOS /tmp is a symlink to /private/tmp, while the guest
-     * mountpoint remains /tmp/<name>. */
-    if (bind_target_below(next)) {
-      if (copy(cur, sizeof(cur), next))
+    if (host_base) {
+      if (copy(host, sizeof(host), next))
         return -1;
-      continue;
+    } else {
+      if (root && *root)
+        translate_users(next);
+      if (guest_to_host_path(root, proc, next, host, sizeof(host)))
+        return -1;
+      /* Do not resolve host symlinks in an ancestor of a virtual bind target.
+       * For example, macOS /tmp is a symlink to /private/tmp, while the guest
+       * mountpoint remains /tmp/<name>. */
+      if (bind_target_below(next)) {
+        if (copy(cur, sizeof(cur), next))
+          return -1;
+        continue;
+      }
     }
     struct stat st;
     if (lstat(host, &st) < 0) {
@@ -1174,8 +1190,10 @@ int eom_path_map(const char *root, const char *proc, int dirfd, const char *path
       if ((size_t)k >= sizeof(target) - 1)
         return error(ENAMETOOLONG);
       target[k] = 0;
-      if (target[0] == '/')
+      if (target[0] == '/') {
         strcpy(cur, "/");
+        host_base = 0; /* symlink absoluto reinicia na raiz do convidado */
+      }
       if (join(rest, sizeof(rest), target, pending) || copy(pending, sizeof(pending), rest))
         return -1;
       continue;
@@ -1185,5 +1203,67 @@ int eom_path_map(const char *root, const char *proc, int dirfd, const char *path
     if (copy(cur, sizeof(cur), next))
       return -1;
   }
+  if (host_base)
+    return copy(out, cap, cur);
   return guest_to_host_path(root, proc, cur, out, cap);
+}
+
+/* ---- chroot aninhado ---------------------------------------------
+ * chroot(2) dentro de um chroot emulado empilha um namespace: a nova raiz
+ * vira o "/" do convidado e binds/mascaras que vivem abaixo dela sao
+ * rebaseados. O que fica fora deixa de resolver, como no Linux.
+ * /dev, /tmp e /proc sao namespaces sinteticos da sessao e continuam nos
+ * caminhos habituais. */
+static char g_nested_root[EOM_PATH_CAP];
+const char *eom_chroot_enter(const char *host_root, const char *guest_root) {
+  char root[EOM_PATH_CAP], guest[EOM_PATH_CAP];
+  struct stat st;
+  if (!host_root || !*host_root || !guest_root || guest_root[0] != '/') {
+    error(EINVAL);
+    return NULL;
+  }
+  if (!realpath(host_root, root))
+    return NULL;
+  if (stat(root, &st))
+    return NULL;
+  if (!S_ISDIR(st.st_mode)) {
+    error(ENOTDIR);
+    return NULL;
+  }
+  if (normalize(guest_root, guest, sizeof(guest)))
+    return NULL;
+  size_t gl = strlen(guest), out = 0;
+  for (size_t i = 0; i < nbind; i++) {
+    binding b = binds[i];
+    if (!strcmp(b.target, guest) || prefix(guest, b.target))
+      continue; /* a nova raiz e este bind (ou esta dentro dele) */
+    if (!prefix(b.target, guest))
+      continue; /* fora do novo namespace */
+    const char *rest = b.target + gl; /* "" ou "/..." */
+    if (copy(b.target, sizeof(b.target), *rest ? rest : "/") ||
+        snprintf(b.spec, sizeof(b.spec), "%s:%s", b.source, b.target) >= (int)sizeof(b.spec)) {
+      error(ENAMETOOLONG);
+      return NULL;
+    }
+    binds[out++] = b;
+  }
+  nbind = out;
+  out = 0;
+  for (size_t i = 0; i < g_nmask; i++) {
+    mask_entry m = g_masks[i];
+    if (prefix(m.guest, guest)) {
+      const char *rest = m.guest + gl;
+      if (copy(m.guest, sizeof(m.guest), *rest ? rest : "/")) {
+        error(ENAMETOOLONG);
+        return NULL;
+      }
+    } else if (!prefix(m.guest, "/dev") && !prefix(m.guest, "/tmp")) {
+      continue; /* encaminhamento fora do novo namespace */
+    }
+    g_masks[out++] = m;
+  }
+  g_nmask = out;
+  if (copy(g_nested_root, sizeof(g_nested_root), root))
+    return NULL;
+  return g_nested_root;
 }

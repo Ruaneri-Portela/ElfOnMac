@@ -295,6 +295,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     uint64_t sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
     uint64_t far = (uint64_t)uc->uc_mcontext->__es.__far;
     int64_t b = guest_bias();
+    /* pc - bias is only meaningful for code running straight from the
+     * image. A JIT block lives in a separate buffer, so prefer the
+     * module-relative offset from the code map (same meaning as pc - bias
+     * for image code) and keep the subtraction as a last resort. */
+    uint64_t pc_guest = pc - (uint64_t)b, lr_guest = lr - (uint64_t)b;
     /* Racy x18 toggle: the API traps when the thread is already in the
      * requested state, which is harmless. Resume after the call. */
     if (sig == SIGTRAP && eom_x18_brk_recover(pc, lr)) {
@@ -742,11 +747,15 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
       uintptr_t off = 0;
       const char *mn;
       mn = eom_module_name(pc, &off);
-      if (mn) fprintf(stderr, "[CRASH] pc in %s+0x%llx\n", mn,
-                      (unsigned long long)off);
+      if (mn) {
+        fprintf(stderr, "[CRASH] pc in %s+0x%llx\n", mn, (unsigned long long)off);
+        pc_guest = off;
+      }
       mn = eom_module_name(lr, &off);
-      if (mn) fprintf(stderr, "[CRASH] lr in %s+0x%llx\n", mn,
-                      (unsigned long long)off);
+      if (mn) {
+        fprintf(stderr, "[CRASH] lr in %s+0x%llx\n", mn, (unsigned long long)off);
+        lr_guest = off;
+      }
       mn = eom_module_name((uintptr_t)uc->uc_mcontext->__ss.__fp, &off);
       if (mn) fprintf(stderr, "[CRASH] fp in %s+0x%llx\n", mn,
                       (unsigned long long)off);
@@ -757,8 +766,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             "[CRASH] sig=%d addr=%p pc=0x%llx (guest=0x%llx) lr=0x%llx "
             "(guest=0x%llx) sp=0x%llx far=0x%llx\n",
             sig, si->si_addr, (unsigned long long)pc,
-            (unsigned long long)(pc - (uint64_t)b), (unsigned long long)lr,
-            (unsigned long long)(lr - (uint64_t)b), (unsigned long long)sp,
+            (unsigned long long)pc_guest, (unsigned long long)lr,
+            (unsigned long long)lr_guest, (unsigned long long)sp,
             (unsigned long long)far);
     fprintf(stderr,
             "[CRASH] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx "
@@ -2260,6 +2269,12 @@ static int elf_header_ok(const Elf64_Ehdr *eh, uint64_t size) {
 }
 
 static int elf_load_segment_ok(const Elf64_Phdr *ph, uint64_t size) {
+  /* The ELF spec requires p_vaddr == p_offset (mod p_align) for PT_LOAD.
+   * A violating segment cannot be mapped at both its file and virtual
+   * alignment, and the dynamic loader rejects it too. */
+  if (ph->p_align > 1 && (ph->p_align & (ph->p_align - 1)) == 0 &&
+      ((ph->p_vaddr - ph->p_offset) & (ph->p_align - 1)) != 0)
+    return 0;
   return ph->p_filesz <= ph->p_memsz &&
          elf_range_ok(ph->p_offset, ph->p_filesz, size) &&
          ph->p_vaddr <= UINT64_MAX - (page_size - 1) &&
@@ -2302,7 +2317,9 @@ static int elf_metadata_ok(int fd,const Elf64_Ehdr *eh,uint64_t size,
     if(pread(fd,&sh,sizeof(sh),eh->e_shoff+i*sizeof(sh))!=sizeof(sh))return 0;
     if(sh.sh_type!=SHT_NOBITS&&sh.sh_size&&
        !elf_range_ok(sh.sh_offset,sh.sh_size,size))return 0;
-    if((sh.sh_flags&SHF_ALLOC)&&sh.sh_size&&
+    /* TLS NOBITS (.tbss) is allocated per thread, not inside a PT_LOAD:
+     * its address range may sit in a hole or past the last segment. */
+    if((sh.sh_flags&SHF_ALLOC)&&!(sh.sh_flags&SHF_TLS)&&sh.sh_size&&
        (sh.sh_addr<lo||!elf_range_ok(sh.sh_addr-lo,sh.sh_size,hi-lo)))return 0;
     if(sh.sh_type==SHT_DYNSYM&&sh.sh_size>EOM_METADATA_MAX)return 0;
   }

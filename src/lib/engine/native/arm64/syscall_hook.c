@@ -3272,9 +3272,7 @@ void eom_frame_violation(uint64_t frame_top, uint64_t frame) {
 uintptr_t eom_resume_stub(uintptr_t pc, uint64_t x10) {
   if (!pc)
     return 0;
-  int reusable = x18_stub_page && x18_stub_used + 24 <= x18_stub_len &&
-                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc > -(120LL << 20) &&
-                 (int64_t)(uintptr_t)x18_stub_page - (int64_t)pc < (120LL << 20);
+  int reusable = x18_stub_page && x18_stub_used + 24 <= x18_stub_len;
   if (!reusable) {
     /* Never spend a JIT slot on a PC outside the branch range: host code
      * (dyld shared cache, libsystem) can be far beyond +/-128 MiB. */

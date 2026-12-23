@@ -2,6 +2,9 @@
 #include "linuxfs.h"
 #include "pointer_lock.h"
 #include "x18_abi.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +62,50 @@ static const char *x18_request(const char *cli)
 #ifdef EOM_ENABLE_HVF
 #include "src/lib/engine/hvf/arm64/runtime.h"
 #endif
+
+/* Host syscall hooks run in fork() children. libobjc aborts a child that has
+ * to run +initialize for a class that was being initialized by another thread
+ * when fork() happened (performForkChildInitialize). The virtual filesystem
+ * reaches Foundation/CF from such children (/sys, /proc), so initialize the
+ * classes it uses now, while the process is still single-threaded: once a
+ * class is initialized, fork children never take that path again. */
+static void warm_fork_child_classes(void)
+{
+    int zero = 0;
+    CFStringRef key = CFStringCreateWithCString(NULL, "key", kCFStringEncodingUTF8);
+    CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &zero);
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (key && num && dict)
+        CFDictionarySetValue(dict, key, num);
+    /* The immutable classes are the ones IOKit hands back to the VFS. */
+    CFDictionaryRef frozen = dict ? CFDictionaryCreateCopy(NULL, dict) : NULL;
+    if (frozen) {
+        CFArrayRef arr = CFArrayCreate(NULL, (const void **)&frozen, 1,
+                                      &kCFTypeArrayCallBacks);
+        if (arr) {
+            (void)CFArrayGetValueAtIndex(arr, 0);
+            CFRelease(arr);
+        }
+    }
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)"x", 1);
+    if (data)
+        CFRelease(data);
+    if (frozen)
+        CFRelease(frozen);
+    if (dict)
+        CFRelease(dict);
+    if (num)
+        CFRelease(num);
+    if (key)
+        CFRelease(key);
+    (void)CFBooleanGetValue(kCFBooleanTrue);
+    /* The reported abort was +[NSNumber initialize] itself; message the class
+     * so its +initialize is definitely done before any fork. */
+    Class nsnumber = objc_getClass("NSNumber");
+    if (nsnumber)
+        ((id (*)(id, SEL))objc_msgSend)((id)nsnumber, sel_registerName("class"));
+}
 
 static int takes_value(const char *a)
 {
@@ -120,6 +167,7 @@ int main(int argc, const char **argv)
             filt[n++] = argv[i++];
         }
     }
+    warm_fork_child_classes();
     if (!strcmp(eng, "native")) {
         /* Reexec for the process title before probing x18: the reexec replaces
          * the image, so probing first would run the probe twice per launch. */

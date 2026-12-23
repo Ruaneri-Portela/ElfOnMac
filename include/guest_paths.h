@@ -44,6 +44,11 @@ int eom_path_reverse(const char *root, const char *proc, const char *host,
 /* Visao do convidado de um caminho do host. Dentro do chroot a raiz, binds,
  * /dev e /tmp sao rebaseados; o que ficou de fora vira /dev/eom/<nome>. */
 int eom_path_guest_view(const char *root, const char *host, char *out, size_t cap);
+/* Entra num chroot aninhado: host_root vira a nova raiz do convidado.
+ * guest_root e a visao do convidado dessa raiz no namespace atual, usada
+ * para rebasear binds e mascaras que vivem abaixo dela. Devolve a nova raiz
+ * (valida ate o proximo chroot) ou NULL com errno. */
+const char *eom_chroot_enter(const char *host_root, const char *guest_root);
 /* Arvore sintetica de /dev para o chroot (devices do host com nomes Linux). */
 int eom_dev_init(const char *root);
 const char *eom_dev_root(void);

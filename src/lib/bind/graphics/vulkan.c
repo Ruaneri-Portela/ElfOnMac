@@ -7692,6 +7692,22 @@ int64_t eom_vulkan_dispatch(uint64_t request_address) {
           result = EOM_VK_ERROR_INVALID_EXTERNAL_HANDLE;
           break;
         }
+        /* The image extent must match the plane it aliases: R8 is the luma
+         * plane (full size), RG8 the interleaved chroma plane (half size,
+         * rounded up). A mismatch would silently import the wrong plane. */
+        if (record->width && record->height) {
+          uint32_t pw = 0, ph = 0;
+          nv12_plane_extent(record->width, record->height, plane, &pw, &ph);
+          if (plane_info->extent.width != pw || plane_info->extent.height != ph) {
+            if (getenv("EOM_VULKAN_TRACE"))
+              fprintf(stderr,
+                      "[VULKAN] NV12 import rejected: image extent %ux%u != plane %u "
+                      "%ux%u\n",
+                      plane_info->extent.width, plane_info->extent.height, plane, pw, ph);
+            result = EOM_VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            break;
+          }
+        }
       } else if (plane_info->format != EOM_VK_FORMAT_B8G8R8A8_UNORM) {
         if (getenv("EOM_VULKAN_TRACE"))
           fprintf(stderr, "[VULKAN] token import rejected: image format=%u\n",

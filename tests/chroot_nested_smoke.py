@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Nested chroot smoke test.
+
+Runs a BusyBox guest inside an emulated ``--root`` and calls ``chroot(2)``
+again from inside it, including:
+
+- a plain nested chroot (two and three levels);
+- a bind mount inside the new root (it must be rebased on it);
+- ``chroot`` into the bind mount itself;
+- ``/dev/eom`` exec after the nested chroot;
+- isolation of files that stayed outside the new root;
+- the real-exec path (``EOM_NO_INPROC_EXEC=1``) keeping the rebased binds.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--launcher', required=True, type=Path)
+    parser.add_argument('--guest', required=True, type=Path,
+                        help='statically linked BusyBox ELF for the host ISA')
+    parser.add_argument('--timeout', type=float, default=30)
+    args = parser.parse_args()
+    if not args.launcher.is_file() or not args.guest.is_file():
+        parser.error('launcher and guest must be files')
+
+    launcher = str(args.launcher.resolve())
+    guest = args.guest.resolve()
+    base = Path(tempfile.mkdtemp(prefix='eom-chroot-nested.'))
+    root = base / 'root'
+    bind = base / 'bind'
+    try:
+        for d in (root / 'sub' / 'sub2', root / 'tmp', bind / 'deep'):
+            d.mkdir(parents=True)
+        for p in (root / 'busybox', root / 'sub' / 'busybox',
+                  root / 'sub' / 'sub2' / 'busybox',
+                  bind / 'busybox', bind / 'deep' / 'busybox'):
+            shutil.copyfile(guest, p)
+            p.chmod(0o755)
+        (root / 'outer-marker').write_text('outer\n')
+        (bind / 'marker').write_text('from-bind\n')
+
+        def run(script, extra=(), env=None, expect=0):
+            cmd = [launcher, '--root', str(root)]
+            cmd += list(extra)
+            cmd += ['/busybox', 'sh', '-c', script]
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=args.timeout,
+                                  env={**os.environ, **(env or {})})
+            if proc.returncode != expect:
+                raise SystemExit(
+                    f'{script!r} exited {proc.returncode} (want {expect})\n'
+                    f'stdout={proc.stdout!r}\nstderr={proc.stderr!r}')
+            return proc.stdout.strip()
+
+        out = run('/busybox chroot /sub /busybox echo nested-ok')
+        assert out == 'nested-ok', out
+
+        out = run('/busybox chroot /sub /busybox chroot /sub2 /busybox echo third-level')
+        assert out == 'third-level', out
+
+        bind_extra = ['--bind', f'{bind}:/sub/data']
+        out = run('/busybox chroot /sub /busybox cat /data/marker', bind_extra)
+        assert out == 'from-bind', out
+
+        out = run('/busybox chroot /sub/data /busybox echo inside-bind-root',
+                  bind_extra)
+        assert out == 'inside-bind-root', out
+
+        out = run('/busybox chroot /sub/data /busybox chroot /deep '
+                  '/busybox echo deep-ok', bind_extra)
+        assert out == 'deep-ok', out
+
+        out = run('/busybox chroot /sub /dev/eom /busybox echo via-eom')
+        assert out == 'via-eom', out
+
+        # /dev/eom dispatches only guest ELF programs: a Mach-O target (the
+        # host shell, used as a canary) must never be executed, directly or
+        # through /dev/eom, and /dev/eom itself is not a re-exec target.
+        macho = root / 'macho'
+        shutil.copyfile('/bin/sh', macho)
+        macho.chmod(0o755)
+        for script in ('/macho -c "echo MACHO-RAN"',
+                       '/dev/eom /macho -c "echo MACHO-RAN"',
+                       '/dev/eom /dev/eom /busybox echo MACHO-RAN'):
+            out = run(script + '; echo rc=$?')
+            assert 'MACHO-RAN' not in out, (script, out)
+            assert out.strip() == 'rc=127', (script, out)
+
+        out = run('/busybox chroot /sub /busybox readlink /proc/self/root')
+        assert out == '/', out
+
+        # The outer marker is outside the new root: the inner namespace must
+        # not resolve it.
+        run('/busybox chroot /sub /busybox cat /outer-marker',
+            expect=1)
+
+        # A real re-exec keeps the rebased bind namespace.
+        out = run('/busybox chroot /sub /busybox cat /data/marker',
+                  bind_extra, env={'EOM_NO_INPROC_EXEC': '1'})
+        assert out == 'from-bind', out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    print('nested chroot: all scenarios passed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

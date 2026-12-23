@@ -256,6 +256,45 @@ static void handle_request(exc_state_request_t *req, exc_state_reply_t *rep) {
       }
     }
   }
+  if (rc != KERN_SUCCESS && getenv("EOM_DEMAND_DEBUG") &&
+      req->flavor == ARM_THREAD_STATE64 &&
+      req->old_stateCnt >= ARM_THREAD_STATE64_COUNT &&
+      (req->exception == EXC_BAD_INSTRUCTION || code1 < 0x10000)) {
+    uint64_t pc = 0, lr = 0, sp = 0;
+    memcpy(&pc, &req->old_state[64], sizeof(pc));
+    memcpy(&lr, &req->old_state[30 * 2], sizeof(lr));
+    memcpy(&sp, &req->old_state[31 * 2], sizeof(sp));
+    uintptr_t poff = 0, loff = 0;
+    const char *pm = eom_module_name((uintptr_t)pc, &poff);
+    const char *lm = lr ? eom_module_name((uintptr_t)lr, &loff) : NULL;
+    fprintf(stderr,
+            "[DEMAND-UNHANDLED] pid=%d exc=%d code=%d/%#llx pc=%#llx %s+%#llx "
+            "lr=%#llx %s+%#llx x0=%#llx x19=%#llx x20=%#llx x29=%#llx sp=%#llx\n",
+            (int)getpid(), req->exception, (int)code0, (unsigned long long)code1,
+            (unsigned long long)pc, pm ? pm : "?", (unsigned long long)poff,
+            (unsigned long long)lr, lm ? lm : "?", (unsigned long long)loff,
+            (unsigned long long)req->old_state[0], (unsigned long long)req->old_state[19 * 2],
+            (unsigned long long)req->old_state[20 * 2], (unsigned long long)req->old_state[29 * 2],
+            (unsigned long long)sp);
+    uint64_t words[192];
+    mach_vm_size_t got = 0;
+    mach_port_t ft = req->task.name ? req->task.name : mach_task_self();
+    if (sp > 4096 && mach_vm_read_overwrite(ft, (mach_vm_address_t)sp, sizeof(words),
+                                           (mach_vm_address_t)(uintptr_t)words, &got) == KERN_SUCCESS) {
+      fprintf(stderr, "[DEMAND-UNHANDLED] stack:");
+      for (size_t i = 0, shown = 0; i < got / 8 && shown < 12; i++) {
+        uintptr_t o = 0;
+        if (words[i] < 0x10000)
+          continue;
+        const char *m = eom_module_name((uintptr_t)words[i] - 4, &o);
+        if (m) {
+          fprintf(stderr, " %s+%#lx", m, (unsigned long)o);
+          shown++;
+        }
+      }
+      fprintf(stderr, "\n");
+    }
+  }
   rep->RetCode = rc;
   if (rc == KERN_SUCCESS && !mrs_done) {
     rep->flavor = ARM_THREAD_STATE64;

@@ -240,6 +240,36 @@ int main(void) {
     assert(eom_hard_enter(root) == -1 && errno == EPERM);
     assert(!eom_hard_entered());
   }
+  /* chroot aninhado: entrar num bind vira a nova raiz e rebaseia os binds
+   * que vivem abaixo dela. O que fica fora deixa de resolver; mascaras de
+   * servico (/dev, /tmp) continuam valendo. */
+  {
+    const char *nroot = eom_chroot_enter(src, "/mnt");
+    assert(nroot && !strcmp(nroot, src));
+    assert(!eom_path_map(src, NULL, -100, "/deep", 1, out, sizeof(out)) &&
+           !strcmp(out, nested));
+    assert(!eom_path_map(src, NULL, -100, "/eom-paths-bind/probe", 1, out, sizeof(out)) &&
+           !strcmp(out, probe));
+    assert(!eom_path_map(src, NULL, -100, "/dev/x11/X11:0", 1, out, sizeof(out)) &&
+           !strcmp(out, x11socket));
+    /* O bind em /mnt foi consumido pela nova raiz: /mnt volta a ser um
+     * diretorio comum dentro dela, sem a sombra do bind antigo. */
+    assert(!eom_path_map(src, NULL, -100, "/mnt", 1, out, sizeof(out)));
+    {
+      char expect[EOM_PATH_CAP];
+      snprintf(expect, sizeof(expect), "%s/mnt", src);
+      assert(!strcmp(out, expect));
+    }
+    /* Segundo nivel: a raiz agora e o antigo /mnt/deep. */
+    const char *nroot2 = eom_chroot_enter(nested, "/deep");
+    assert(nroot2 && !strcmp(nroot2, nested));
+    assert(eom_bind_count() == 0);
+    errno = 0;
+    assert(eom_path_map(nested, NULL, -100, "/eom-paths-bind/probe", 1, out, sizeof(out)) == -1);
+    /* chroot("/") e idempotente. */
+    const char *same = eom_chroot_enter(nested, "/");
+    assert(same && !strcmp(same, nested));
+  }
   unlink(probe);
   unlink(link);
   rmdir(mount);

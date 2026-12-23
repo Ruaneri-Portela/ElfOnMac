@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach_vm.h>
@@ -1471,6 +1472,33 @@ static int g_egl_age_invalid = 1;
 static void egl_buffer_age_invalidate(void) {
   g_egl_buffer_age = 0;
   g_egl_age_invalid = 1;
+}
+
+/* Swap interval explicitly requested by the app via eglSwapInterval. The
+ * CGL present is a blit, not a buffer swap, so kCGLCPSwapInterval alone
+ * cannot pace it; when the app asks for vsync we throttle the present loop
+ * at 60 Hz ourselves. Unset (-1) keeps the default unpaced behavior. */
+static int g_swap_interval_requested = -1;
+static uint64_t g_next_present_ns;
+static uint64_t present_clock_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static void pace_present(void) {
+  if (g_swap_interval_requested != 1)
+    return;
+  const uint64_t period = 1000000000ull / 60;
+  uint64_t now = present_clock_ns();
+  if (!g_next_present_ns || now > g_next_present_ns + period)
+    g_next_present_ns = now + period;
+  while (now < g_next_present_ns) {
+    uint64_t left = g_next_present_ns - now;
+    struct timespec ts = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+    nanosleep(&ts, NULL);
+    now = present_clock_ns();
+  }
+  g_next_present_ns += period;
 }
 
 /* Emulation state that belongs to the current GL context: buffer bindings,
@@ -4399,6 +4427,8 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
         core_resize((int)bw, (int)bh);
     }
     *result = hw_present();
+    if (*result)
+      pace_present();
     /* Age 1 means the back buffer still holds the last presented frame; a
      * resize during this swap (or a failed present) invalidates it. */
     g_egl_buffer_age = (!g_egl_age_invalid && *result) ? 1 : 0;
@@ -4436,6 +4466,7 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     return 1;
   case GL_OP_EGL_SWAP_INTERVAL: {
     int interval = (int)i[0];
+    g_swap_interval_requested = interval;
     if (eom_glx_is_current()) {
       *result = eom_glx_swap_interval(interval);
     } else {
@@ -4448,8 +4479,11 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
   case GL_OP_EGL_BUFFER_AGE:
     /* The GLX window back buffer is undefined after a swap; the CGL FBO is
      * preserved by the presenter (1 after a present, 0 after an
-     * invalidation). */
-    *result = eom_glx_is_current() ? 0 : (int64_t)g_egl_buffer_age;
+     * invalidation). When GLX was requested but the shim had to fall back to
+     * CGL, keep the requested GLX contract (undefined age) so apps written
+     * for the GLX path stay conservative instead of relying on preservation
+     * that would not exist on the real backend. */
+    *result = glx_wanted() ? 0 : (int64_t)g_egl_buffer_age;
     return 1;
   default:
     if (getenv("GLPROCDBG"))

@@ -37,9 +37,9 @@ def make_header(machine, phnum=1, phentsize=56, phoff=64, endian=1):
                        64, 0, 0)
 
 
-def segment(filesz, memsz, vaddr=0x400000, offset=120):
+def segment(filesz, memsz, vaddr=0x400000, offset=120, align=1):
     return struct.pack("<IIQQQQQQ", 1, 5, offset, vaddr, vaddr,
-                       filesz, memsz, 4096)
+                       filesz, memsz, align)
 
 
 def malformed(executable):
@@ -59,6 +59,9 @@ def malformed(executable):
             make_header(machine) + segment(0, 1024**3), "image span"),
         "overflowing address": (
             make_header(machine) + segment(0, 4096, vaddr=(1 << 64) - 16),
+            "load segment"),
+        "misaligned segment": (
+            make_header(machine) + segment(1, 1, vaddr=0x401000, align=4096),
             "load segment"),
     }
     with tempfile.TemporaryDirectory(prefix="elfonmac-regression-") as tmp:

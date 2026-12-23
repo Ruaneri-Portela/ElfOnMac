@@ -12,7 +12,7 @@ esac
 profile=$(mktemp -d "$root/tmp/eom-$browser.XXXXXXXX")
 trap 'rm -rf "$profile"' EXIT
 guest_profile=/tmp/${profile##*/}
-set -- timeout -k 2 3600 ./build/ElfOnMac --root "$root" --net all --x11
+set -- timeout -k 2 3600 ./build/ElfOnMac --root "$root" --net all --x11 --vaapi --pulseaudio
 url=https://www.google.com/
 
 if [ "$browser" != firefox ]; then

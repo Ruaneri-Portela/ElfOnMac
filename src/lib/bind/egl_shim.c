@@ -24,6 +24,7 @@ typedef void *EGLNativeDisplayType;
 typedef unsigned long EGLNativeWindowType;
 typedef unsigned long EGLNativePixmapType;
 typedef void *EGLImageKHR;
+typedef void *EGLDeviceEXT;
 
 #define EGL_SUCCESS 0x3000
 #define EGL_NOT_INITIALIZED 0x3001
@@ -33,6 +34,8 @@ typedef void *EGLImageKHR;
 #define EGL_VENDOR 0x3053
 #define EGL_VERSION 0x3054
 #define EGL_EXTENSIONS 0x3055
+#define EGL_DRM_DEVICE_FILE_EXT 0x3233
+#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
 #define EGL_CLIENT_APIS 0x308D
 #define EGL_OPENGL_ES_API 0x30A0
 #define EGL_OPENGL_API 0x30A2
@@ -683,7 +686,9 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
      * without a display. libplacebo checks these before initializing. */
     if (name == EGL_EXTENSIONS)
       return "EGL_EXT_platform_base EGL_EXT_platform_x11 EGL_KHR_platform_x11 "
-             "EGL_EXT_platform_wayland EGL_KHR_platform_wayland";
+             "EGL_EXT_platform_wayland EGL_KHR_platform_wayland "
+             "EGL_EXT_device_base EGL_EXT_device_enumeration EGL_EXT_device_query "
+             "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
     if (name == EGL_VERSION)
       return "1.5";
     return "";
@@ -702,8 +707,30 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
      * the XID itself to eglCreatePlatformWindowSurfaceEXT. */
     return "EGL_KHR_create_context EGL_KHR_surfaceless_context "
            "EGL_EXT_platform_base EGL_KHR_image_base EGL_EXT_image_dma_buf_import "
-           "EGL_KHR_buffer_age";
+           "EGL_KHR_buffer_age EGL_EXT_device_base EGL_EXT_device_enumeration "
+           "EGL_EXT_device_query EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
   case EGL_CLIENT_APIS: return "OpenGL_ES OpenGL";
+  default: return "";
+  }
+}
+/* Device enumeration over the virtual DRM device: Firefox's glxtest takes the
+ * render node from here and hands it to its VA-API probe. */
+static int g_egl_device;
+EGLBoolean eglQueryDevicesEXT(EGLint max_devices, EGLDeviceEXT *devices,
+                             EGLint *num_devices) {
+  trace("queryDevicesEXT", max_devices, 0);
+  if (num_devices)
+    *num_devices = 1;
+  if (devices && max_devices > 0)
+    devices[0] = (EGLDeviceEXT)&g_egl_device;
+  return 1;
+}
+const char *eglQueryDeviceStringEXT(EGLDeviceEXT device, EGLint name) {
+  (void)device;
+  switch (name) {
+  case EGL_EXTENSIONS: return "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
+  case EGL_DRM_DEVICE_FILE_EXT: return "/dev/dri/card0";
+  case EGL_DRM_RENDER_NODE_FILE_EXT: return "/dev/dri/renderD128";
   default: return "";
   }
 }
@@ -923,6 +950,21 @@ EGLSurface eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativePixmap
   (void)dpy; (void)cfg; (void)pixmap; (void)attrib;
   return 0;
 }
+/* Client-buffer pbuffers (OpenVG/ES images) are not backed by this shim: the
+ * GL bridge works on X11 windows. The entry point exists so EGL 1.2 clients
+ * relocate and can fall back. */
+EGLSurface eglCreatePbufferFromClientBuffer(EGLDisplay dpy, EGLenum buftype, void *buffer,
+                                           EGLConfig cfg, const EGLint *attrib) {
+  (void)buftype; (void)buffer; (void)attrib;
+  if (dpy != (EGLDisplay)1 || !config_from_handle(cfg))
+    return 0;
+  return 0;
+}
+/* No native pixmap presentation: the surface is an X11 window. */
+EGLBoolean eglCopyBuffers(EGLDisplay dpy, EGLSurface surface, EGLNativePixmapType target) {
+  (void)dpy; (void)surface; (void)target;
+  return 0;
+}
 static EGLint context_client_version = 2;
 static uintptr_t next_context_handle = 1;
 EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig cfg, EGLContext share,
@@ -1112,13 +1154,15 @@ EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image);
   X(eglQueryString) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
   X(eglGetConfigs) X(eglGetConfigAttrib) X(eglCreateWindowSurface) \
   X(eglCreatePlatformWindowSurface) X(eglCreatePlatformWindowSurfaceEXT) \
-  X(eglCreatePbufferSurface) X(eglCreatePixmapSurface) X(eglCreateContext) X(eglMakeCurrent) \
+  X(eglCreatePbufferSurface) X(eglCreatePixmapSurface) X(eglCreatePbufferFromClientBuffer) \
+  X(eglCopyBuffers) X(eglCreateContext) X(eglMakeCurrent) \
   X(eglQueryContext) X(eglQuerySurface) X(eglSwapBuffers) X(eglSwapInterval) \
   X(eglDestroySurface) X(eglDestroyContext) X(eglReleaseThread) \
   X(eglWaitGL) X(eglWaitClient) X(eglWaitNative) X(eglGetCurrentContext) \
   X(eglGetCurrentDisplay) X(eglGetCurrentSurface) X(eglCreateImageKHR) \
   X(eglDestroyImageKHR) X(eglBindTexImage) X(eglReleaseTexImage) \
-  X(eglSurfaceAttrib) X(eglGetProcAddress)
+  X(eglSurfaceAttrib) X(eglGetProcAddress) X(eglQueryDevicesEXT) \
+  X(eglQueryDeviceStringEXT)
 void *eglGetProcAddress(const char *name) {
   trace_str("getProcAddress", name);
   if (!name)

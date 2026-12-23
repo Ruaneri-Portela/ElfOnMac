@@ -1285,6 +1285,13 @@ static tls_guard_t tls_guard_enter(void) {
  * while its thread is in Darwin's execute mode. */
 int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
   ucontext_t *uc = ctx;
+  if (getenv("EOM_DEBUG_ABORT")) {
+    fprintf(stderr, "[JITENTRY] sig=%d addr=%p esr=%#x mc=%p depth=%d supp=%d\n", sig,
+            info ? info->si_addr : 0,
+            (uc && uc->uc_mcontext) ? (unsigned)uc->uc_mcontext->__es.__esr : 0,
+            (void *)(uc ? uc->uc_mcontext : 0), g_jit_wp_depth,
+            pthread_jit_write_protect_supported_np());
+  }
   if ((sig != SIGBUS && sig != SIGSEGV) || !info || !uc || !uc->uc_mcontext)
     return 0;
   const uint32_t esr = uc->uc_mcontext->__es.__esr;
@@ -1323,17 +1330,19 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
     return 0;
   }
   if (getenv("EOM_DEBUG_ABORT")) {
-    uintptr_t moff = 0;
+    uintptr_t moff = 0, lroff = 0;
     const char *mname = eom_module_name(pc, &moff);
     fprintf(stderr,
             "[JITFAULT] enter sig=%d pc=%#lx mod=%s+%#lx addr=%#lx esr=%#x "
-            "x0=%#llx x1=%#llx x2=%#llx x3=%#llx\n",
+            "x0=%#llx x1=%#llx x2=%#llx x3=%#llx lrmod=%s+%#lx\n",
             sig, (unsigned long)pc, mname ? mname : "?", (unsigned long)moff,
             info ? (unsigned long)(uintptr_t)info->si_addr : 0UL, esr,
             (unsigned long long)uc->uc_mcontext->__ss.__x[0],
             (unsigned long long)uc->uc_mcontext->__ss.__x[1],
             (unsigned long long)uc->uc_mcontext->__ss.__x[2],
-            (unsigned long long)uc->uc_mcontext->__ss.__x[3]);
+            (unsigned long long)uc->uc_mcontext->__ss.__x[3],
+            eom_module_name(uc->uc_mcontext->__ss.__lr, &lroff) ? eom_module_name(uc->uc_mcontext->__ss.__lr, &lroff) : "?",
+            (unsigned long)lroff);
   }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (g_jit_wp_depth || !pthread_jit_write_protect_supported_np()) {
@@ -3684,14 +3693,6 @@ static void eom_fill_linux_ucontext(eom_linux_ucontext_t *lu, ucontext_t *uc, si
     lu->uc_stack.ss_sp = (uint64_t)(uintptr_t)sp;
     lu->uc_stack.ss_size = (uint64_t)size;
     lu->uc_stack.ss_flags = flags;
-    if (getenv("EOM_DEBUG_ABORT")) {
-      uint64_t val = 0;
-      int rd = sp && eom_vm_can_read((char *)sp - 8, 8);
-      if (rd)
-        memcpy(&val, (char *)sp - 8, 8);
-      fprintf(stderr, "[ALTSTACK] tid=%d sp=%p size=%#llx flags=%d rd=%d val=%#llx\n",
-              g_guest_tid, sp, (unsigned long long)size, flags, rd, (unsigned long long)val);
-    }
   }
 }
 
@@ -4656,7 +4657,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     pthread_sigmask(SIG_SETMASK, NULL, &oldmask);
     uint64_t interrupted_mask = guest_mask_to_linux(&oldmask);
     interrupted_mask &=
-        ~(s.mask | ((s.flags & 0x40000000UL) ? 0 : (1ULL << (lsig - 1))));
+        ~(s.mask | ((s.flags & 0xc0000000UL) ? 0 : (1ULL << (lsig - 1))));
     /* Run the handler with the Linux handler mask (interrupted | sa_mask |
      * delivered, unless SA_NODEFER), so nested delivery observes the same
      * mask a Linux handler would and restores it afterwards. The JIT's own
@@ -4664,7 +4665,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
      * the per-depth frames (bridge_lu[4], bridge_uctx[8]). */
     if (bridge_depth < 4) {
       uint64_t hmask = interrupted_mask | s.mask;
-      if (!(s.flags & 0x40000000UL))
+      if (!(s.flags & 0xc0000000UL))
         hmask |= 1ULL << (lsig - 1);
       uint32_t hb = linux_sigset_to_mac(&hmask);
       sigemptyset(&allsig);
@@ -4708,6 +4709,13 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       guard_len = 3 * pg;
       if (mprotect(guard_page, guard_len, PROT_READ))
         guard_page = NULL;
+    }
+    /* Linux resets a SA_RESETHAND disposition to SIG_DFL before running
+     * the handler, so a second delivery takes the default action. */
+    if (s.flags & 0x80000000UL) {
+      g_sigslots[lsig].handler = (void *)0;
+      g_sigslots[lsig].flags = 0;
+      g_sigslots[lsig].mask = 0;
     }
     {
       eom_fill_linux_ucontext(lu, (ucontext_t *)uctx, info);
@@ -5200,6 +5208,23 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
   }
   return 0;
 }
+/* Linux sigreturn restores the mask saved in the frame. The bridge gets
+ * that for free from the kernel on a normal handler return, but the ARM64
+ * direct-resume path never returns through the kernel: apply it here. */
+static void eom_apply_sigreturn_mask(uint64_t lm) {
+  guest_mask_from_linux(lm);
+  uint32_t hb = linux_sigset_to_mac(&lm);
+  sigset_t rs;
+  sigemptyset(&rs);
+  for (int s = 1; s <= 32; s++)
+    if (hb & (1U << (s - 1)))
+      sigaddset(&rs, s);
+  sigdelset(&rs, SIGTRAP);
+  sigdelset(&rs, SIGKILL);
+  sigdelset(&rs, SIGSTOP);
+  sigprocmask(SIG_SETMASK, &rs, NULL);
+}
+
 long hook_rt_sigreturn(void) {
 #if defined(__x86_64__)
   /* No direct guest resume exists on this engine: leave the handler and let
@@ -5216,6 +5241,10 @@ long hook_rt_sigreturn(void) {
   if (g_bridge_lu_cur) {
     eom_linux_ucontext_t *lu = g_bridge_lu_cur;
     g_bridge_lu_cur = NULL;
+    /* The resume never returns through the kernel sigreturn, so the handler
+     * mask would otherwise stay installed (a raised signal would remain
+     * blocked forever). */
+    eom_apply_sigreturn_mask(lu->uc_sigmask[0]);
     int resumed = eom_guest_resume_ctx(lu, 1); /* full state restore: x16 is free */
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[RTSIGRET] pc=%#llx resumed=%d\n",
@@ -6206,7 +6235,9 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   /* /dev/eom is the launcher node in the guest. Running it with a guest
    * program must stay in the same session (root, binds, credentials), so it
    * behaves like a plain exec of that program. The old re-exec passed argv
-   * through without --root, letting /dev/eom /bin/sh start the macOS shell. */
+   * through without --root, letting /dev/eom /bin/sh start the macOS shell.
+   * The target is still inspected like any exec (ELF or shebang), so this
+   * node never runs a host Mach-O. */
   if (g_chroot_dir && *g_chroot_dir && path && !strcmp(path, "/dev/eom")) {
     if (!argv || !argv[1])
       return RET(fail(22));
@@ -11486,7 +11517,8 @@ long hook_chdir(const char *path) {
 }
 long hook_chroot(const char *path) {
   char mapped[EOM_PATH_CAP];
-  char real[PATH_MAX];
+  char real[EOM_PATH_CAP];
+  char guest[EOM_PATH_CAP];
   if (eom_hard_mode() == EOM_HARD_MACOS) {
     /* Ja estamos num chroot(2) nativo: o pedido do convidado vira um
      * chroot real relativo a raiz atual (o processo roda como root). */
@@ -11496,26 +11528,24 @@ long hook_chroot(const char *path) {
       return RET(-1);
     return RET(chdir("/"));
   }
+  if (!path)
+    return fail(14);
   const char *p = map_guest_path(path, mapped, sizeof(mapped));
   if (!p)
     return RET(-1);
   if (!realpath(p, real))
     return fail(2); /* ENOENT */
-  /* Binds are anchored to the old root. A nested chroot inside the current
-   * root is allowed (sshd's privilege-separation chroot("/var/empty") does
-   * this); binds outside the new root simply stop resolving there. Rebasing
-   * arbitrary bind trees is not attempted. */
-  if (eom_bind_count() && (!g_chroot_dir || !*g_chroot_dir ||
-                           strncmp(real, g_chroot_dir, strlen(g_chroot_dir))))
-    return fail(16); /* do not silently remap existing binds */
-  struct stat st;
-  if (stat(real, &st) < 0)
+  /* Visao do convidado da nova raiz no namespace atual: e por ela que
+   * binds e mascaras ancorados na raiz antiga sao rebaseados. */
+  if (eom_path_reverse(g_chroot_dir, g_proc_root, real, guest, sizeof(guest)))
     return fail(2);
-  if (!S_ISDIR(st.st_mode))
-    return fail(20); /* ENOTDIR */
   /* Emulacao: nao mudamos a raiz do processo host, so a traducao de
-   * caminhos do convidado. */
-  g_chroot_dir = strdup(real);
+   * caminhos do convidado (chroot aninhado permitido, inclusive dentro de
+   * bind mounts). */
+  const char *newroot = eom_chroot_enter(real, guest);
+  if (!newroot)
+    return RET(-1);
+  g_chroot_dir = newroot;
   return 0;
 }
 long hook_fchdir(int fd) {
@@ -13870,7 +13900,14 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
     return (void *)(long)-22;
   uintptr_t end = (a + len + hpage - 1) & ~(uintptr_t)(hpage - 1);
   size_t total = end - base;
-  const size_t gp = g_guest_page_size ? (size_t)g_guest_page_size : 4096;
+  if (getenv("EOM_DEBUG_MMAP"))
+    fprintf(stderr, "[MMAP-FIXU] enter a=%#lx len=%#zx prot=%d fd=%d off=%#llx base=%#lx end=%#lx\n",
+            (unsigned long)a, len, prot, fd, (unsigned long long)off, (unsigned long)base,
+            (unsigned long)end);
+  /* Capture neighbours at 4 KiB granularity: that is the Linux guest page
+   * and the granularity of the protection requests, regardless of what
+   * AT_PAGESZ advertises. */
+  const size_t gp = hpage > 4096 ? 4096 : hpage;
   const size_t nslots = total / gp;
   unsigned char *save = calloc(1, total);
   unsigned char *have = calloc(1, total);
@@ -13884,17 +13921,22 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
   for (size_t k = 0; k < nslots; k++) {
     uintptr_t q = base + k * gp;
     nprot[k] = -1;
-    if (q >= a && q + gp <= a + len)
-      continue;
+    if (q + gp > a && q < a + len)
+      continue; /* overlaps the request: prot applies, do not restore */
     uintptr_t rlo = 0, rhi = 0;
     int rprot = 0, rsh = 0, ran = 0;
     if (eom_vm_query_try((void *)q, &rlo, &rhi, &rprot, &rsh, &ran))
       nprot[k] = rprot;
   }
-  for (uintptr_t p = base; p < end; p += hpage) {
-    if (p >= a && p + hpage <= a + len)
-      continue;
-    mach_vm_address_t reg = p;
+  for (size_t k = 0; k < nslots; k++) {
+    uintptr_t q = base + k * gp;
+    if (q + gp > a && q < a + len)
+      continue; /* overlaps the request: prot applies, no contents to keep */
+    /* Capture per 4 KiB slot: one host page can be split into several Mach
+     * regions with different protections (ELF text RX beside a BRK RW
+     * range), and only slots that are fully readable hold contents worth
+     * preserving across the anonymous remap below. */
+    mach_vm_address_t reg = q;
     mach_vm_size_t sz = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
@@ -13903,12 +13945,19 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
                                       (vm_region_info_t)&info, &cnt, &obj);
     if (obj != MACH_PORT_NULL)
       mach_port_deallocate(mach_task_self(), obj);
-    if (kr != KERN_SUCCESS || reg > p || reg + sz < p + hpage)
+    if (kr != KERN_SUCCESS || reg > q || reg + sz < q + gp)
       continue;
     if (!(info.protection & VM_PROT_READ))
       continue;
-    memcpy(save + (p - base), (void *)p, hpage);
-    have[p - base] = 1;
+    mach_vm_size_t got = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)q, gp,
+                               (mach_vm_address_t)(save + k * gp), &got) != KERN_SUCCESS ||
+        got != gp)
+      continue;
+    have[k] = 1;
+    if (getenv("EOM_DEBUG_MMAP") && q < base + 0x4000)
+      fprintf(stderr, "[MMAP-FIXU] cap k=%zu q=%#lx prot=%x\n", k, (unsigned long)q,
+              (unsigned)info.protection);
   }
   void *r = eom_vm_map((void *)base, total, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0, 0);
@@ -13922,9 +13971,14 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
     free(nprot);
     return (void *)(long)-to_linux_errno(saved);
   }
-  for (uintptr_t p = base; p < end; p += hpage)
-    if (have[p - base])
-      memcpy((void *)p, save + (p - base), hpage);
+  for (size_t k = 0; k < nslots; k++)
+    if (have[k])
+      memcpy((void *)(base + k * gp), save + k * gp, gp);
+  if (getenv("EOM_DEBUG_MMAP")) {
+    unsigned char *e = (unsigned char *)(base + 0x1210);
+    fprintf(stderr, "[MMAP-FIXU] after-restore entry=%02x %02x %02x %02x have0=%d have1=%d\n", e[0],
+            e[1], e[2], e[3], have[0], have[1]);
+  }
   memset((void *)a, 0, len);
   size_t done = 0;
   while (fd >= 0 && done < len) {
@@ -13934,6 +13988,16 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
     if (n <= 0)
       break;
     done += (size_t)n;
+  }
+  if (getenv("EOM_DEBUG_MMAP")) {
+    unsigned char *b = (unsigned char *)a;
+    fprintf(stderr,
+            "[MMAP-FIXU] post a=%#lx len=%#zx fd=%d off=%#llx done=%#zx errno=%d"
+            " first=%02x %02x %02x %02x",
+            (unsigned long)a, len, fd, (unsigned long long)off, done, errno, b[0], b[1], b[2], b[3]);
+    if (len > 0x220)
+      fprintf(stderr, " mid210=%02x %02x %02x %02x", b[0x210], b[0x211], b[0x212], b[0x213]);
+    fprintf(stderr, "\n");
   }
   free(save);
   free(have);
@@ -13952,9 +14016,10 @@ static void *eom_mmap_fixed_unaligned(void *addr, size_t len, int prot, int fd, 
     if (nprot[k] < 0)
       continue;
     uintptr_t q = base + k * gp;
-    if (eom_vm_protect((void *)q, gp, nprot[k]) && getenv("EOM_DEBUG_MMAP"))
-      fprintf(stderr, "[MMAP-FIXU] restore %#lx prot=%d failed errno=%d\n", (unsigned long)q,
-              nprot[k], errno);
+    int rr = eom_vm_protect((void *)q, gp, nprot[k]);
+    if (getenv("EOM_DEBUG_MMAP"))
+      fprintf(stderr, "[MMAP-FIXU] restore %#lx prot=%d -> %d errno=%d\n", (unsigned long)q,
+              nprot[k], rr, rr ? errno : 0);
   }
   free(nprot);
   return addr;

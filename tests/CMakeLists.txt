@@ -43,6 +43,7 @@ eom_regression(guest_root_session guest_root_session_test.c
   ${EOM_ROOT}/src/lib/sys/resource_limits.c
   ${EOM_ROOT}/src/lib/proc/root_session.c)
 eom_regression(guest_vm guest_vm_test.c ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
+eom_regression(subpage_vm subpage_vm_test.c ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
 eom_regression(lfs_cursor lfs_cursor_test.c)
 eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/fs/path_resolver.c
   ${EOM_ROOT}/src/lib/fs/drm_device.c)
@@ -406,6 +407,27 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
     $<TARGET_FILE:ElfOnMac> "${EOM_CANCEL_GUEST}")
   set_tests_properties(cancel_guest_regression PROPERTIES
     FIXTURES_REQUIRED cancel_guest TIMEOUT 90)
+
+  # chroot(2) nao muda o cwd: depois de um chroot aninhado, caminhos
+  # relativos continuam resolvendo a partir do cwd antigo enquanto "/" ja
+  # aponta para a nova raiz.
+  set(EOM_NESTED_CWD_GUEST "${CMAKE_CURRENT_BINARY_DIR}/chroot_nested_cwd_guest.elf")
+  add_custom_command(
+    OUTPUT "${EOM_NESTED_CWD_GUEST}"
+    COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -O1
+            -o "${EOM_NESTED_CWD_GUEST}" "${CMAKE_CURRENT_SOURCE_DIR}/chroot_nested_cwd_guest.c"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/chroot_nested_cwd_guest.c"
+    COMMENT "Building the nested chroot cwd probe"
+    VERBATIM)
+  add_custom_target(chroot_nested_cwd_guest_elf DEPENDS "${EOM_NESTED_CWD_GUEST}")
+  add_test(NAME chroot_nested_cwd_build
+    COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target chroot_nested_cwd_guest_elf)
+  set_tests_properties(chroot_nested_cwd_build PROPERTIES
+    FIXTURES_SETUP chroot_nested_cwd TIMEOUT 300)
+  add_test(NAME chroot_nested_cwd_regression COMMAND
+    $<TARGET_FILE:ElfOnMac> "${EOM_NESTED_CWD_GUEST}")
+  set_tests_properties(chroot_nested_cwd_regression PROPERTIES
+    FIXTURES_REQUIRED chroot_nested_cwd TIMEOUT 60)
 endif()
 
 # VLC 3.0 shutdown: after EOF the player must exit on its own. The decoder
@@ -417,6 +439,19 @@ if(APPLE AND TARGET ElfOnMac AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     $<TARGET_FILE:ElfOnMac>)
   set_tests_properties(vlc_shutdown_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77)
+endif()
+
+# Chroot aninhado no backend nativo: chroot(2) dentro do chroot emulado,
+# inclusive para dentro de bind mounts (binds abaixo da nova raiz sao
+# rebaseados e o que fica fora deixa de resolver).
+if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3 AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/assets/busybox.elf")
+  add_test(NAME chroot_nested_smoke COMMAND
+    "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/chroot_nested_smoke.py"
+    --launcher $<TARGET_FILE:ElfOnMac>
+    --guest "${PROJECT_SOURCE_DIR}/assets/busybox.elf")
+  set_tests_properties(chroot_nested_smoke PROPERTIES TIMEOUT 120)
 endif()
 
 # Guest OpenCL kernel execution: clBuildProgram + NDRange + buffer

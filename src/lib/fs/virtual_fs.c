@@ -2820,26 +2820,29 @@ static int generate(const char *p, char **out, size_t *len, int *is_dir) {
     return 0;
   }
   if (!strcmp(p, "/sys/class/drm")) {
-    /* One synthetic Apple GPU. The device-tree modalias is the format
-     * fastfetch and other sysfs consumers parse on non-PCI platforms. */
+    /* One synthetic Apple GPU plus the render node exposed in /dev/dri.
+     * The device-tree modalias is the format fastfetch and other sysfs
+     * consumers parse on non-PCI platforms. */
     *is_dir = 1;
-    *out = strdup("card0\n");
+    *out = strdup("card0\nrenderD128\n");
     *len = strlen(*out);
     return 0;
   }
-  if (!strcmp(p, "/sys/class/drm/card0")) {
+  if (!strcmp(p, "/sys/class/drm/card0") || !strcmp(p, "/sys/class/drm/renderD128")) {
     *is_dir = 1;
     *out = strdup("device\n");
     *len = strlen(*out);
     return 0;
   }
-  if (!strcmp(p, "/sys/class/drm/card0/device")) {
+  if (!strcmp(p, "/sys/class/drm/card0/device") ||
+      !strcmp(p, "/sys/class/drm/renderD128/device")) {
     *is_dir = 1;
     *out = strdup("modalias\n");
     *len = strlen(*out);
     return 0;
   }
-  if (!strcmp(p, "/sys/class/drm/card0/device/modalias")) {
+  if (!strcmp(p, "/sys/class/drm/card0/device/modalias") ||
+      !strcmp(p, "/sys/class/drm/renderD128/device/modalias")) {
     char *brand = read_sysctl_str("machdep.cpu.brand_string", "Apple Silicon");
     *out = xasprintf("of:NgpuT1Capple,%s\n", brand);
     free(brand);

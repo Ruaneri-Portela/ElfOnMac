@@ -47,14 +47,14 @@ NAT amd64 agree unless stated.
 | PT_INTERP: real guest ld.so from rootfs | `elftrans.c` | `src/lib/core/loader.c:3281-3566` | implemented + tested (manual) | implemented but unverified | implemented but unverified | shared loader | Audit done; no CI coverage |
 | Initial auxv (AT_PHDR/BASE/ENTRY/RANDOM/EXECFN) | `elftrans.c` | `loader.c` auxv block, `stack.c:15-53`, ARM64 top reserve in `trampoline.s` | implemented + tested | implemented but unverified | implemented + tested | implemented via `stack.c` | Tested with `tests/auxv_guest.c` |
 | Custom linker / libc fallback | `stage_glibc.py` | `src/lib/bind/libc/linker.c`, `core/elf/dynamic_loader.c`, `bridge.c` | implemented + tested | implemented + tested | implemented + tested | shared | Opt-in; `v*`, frame variadics and x64 FP varargs covered |
-| PT_LOAD offsets, BSS, bounds | `elftrans.c` | `loader.c:3162-3174`, `3453-3462`, `4621-4631` | implemented + tested | implemented + tested | implemented + tested | shared | `p_align` congruence not checked |
+| PT_LOAD offsets, BSS, bounds | `elftrans.c` | `loader.c:3162-3174`, `3453-3462`, `4621-4631` | implemented + tested | implemented + tested | implemented + tested | shared | `p_align` congruence now rejected (with `loader_regression.py` coverage) |
 | PT_GNU_RELRO | `elftrans.c` | `loader.c` (RELRO after relocation) | implemented + tested | implemented but unverified | implemented but unverified | shared loader | With a guest interpreter it is delegated to ld.so and verified by the fixture |
 | PT_GNU_STACK | `elftrans.c` | `loader.c` `eom_guest_stack_*`, amd64 `syscall_hook.c` | partial (size honored; PF_X blocked) | partial | partial | partial | macOS denies RWX anonymous memory |
 | `dlopen`/`dlsym`/`dlclose` | `elftrans.c` | `bind/libc/bridge.c:3493-3578`, `linker.c:704-723` | partial (dlclose never unloads) | partial | partial | shared | Test with real ld.so |
 | AMD64 `ARCH_SET_FS`/`GET_FS` | `syscalls.c:2381` | `engine/native/amd64/syscall_hook.c:971-980` | not applicable | implemented + tested (manual) | implemented + tested (manual) | not applicable | Reject TLS base 0 |
 | AMD64 `ARCH_SET_GS`/`GET_GS` | `syscalls.c` | `syscall_hook.c` arch_prctl `0x1001/0x1004`, per-thread `guest_gs_base`, `%gs:` patching (linear scan and objdump address list) | not applicable | implemented but unverified | implemented + tested | not applicable | Real GS keeps the pthread TSD; other instruction forms still fall back |
 | AMD64 LDT/native FS path | `syscalls.c:791-820` (`i386_set_ldt`) | `include/fs_ldt.h`, `amd64/fs_ldt.c`, logged by `amd64/syscall_hook.c` | not applicable | probe only (blocked: no Intel host) | probe denies (Rosetta aborts) | not applicable | Integration not justified |
-| AMD64 FS instruction coverage | `syscalls.c` | `syscall_hook.c:1362-1368`, `1846-1854`, `1960-1979` | not applicable | partial | partial | not applicable | 32-bit FS forms, negative displacement |
+| AMD64 FS instruction coverage | `syscalls.c` | `syscall_hook.c:1362-1368`, `1846-1854`, `1960-1979` | not applicable | partial | partial | not applicable | 32-bit address-size and negative-displacement forms covered by `tests/fs_forms_guest.c` (passes on the x64 build under Rosetta); other instruction forms still fall back |
 | TLS base above 4 GiB | `build-macos.sh` | 64-bit `guest_fs_base` | not applicable | implemented | implemented | not applicable | Add regression |
 | ARM64 TPIDR_EL0 guest TLS | `syscalls.c` | `arm64/syscall_hook.c:1667-1736`, `trampoline.s` | implemented + tested | not applicable | not applicable | implemented (separate semantics) | Heuristic TP recovery remains |
 | ARM64 x18 ABI | `build-macos.sh` | `arm64/x18_abi.c`, `x18_rewrite.c` | implemented + tested | not applicable | not applicable | implemented | Custom-ABI DSOs not revalidated |
@@ -71,7 +71,7 @@ NAT amd64 agree unless stated.
 | Private vs shared futex | `syscalls.c` | `src/lib/proc/shared_futex.c` (shared-memory broker), `linux_dispatch.c` `hook_futex` | implemented + tested | implemented + tested | implemented + tested | shared | WAIT/WAKE, bitsets, REQUEUE/CMP_REQUEUE and WAKE_OP across processes |
 | Robust futex list | `syscalls.c` | `hook_set/get_robust_list`, `elf_robust_list_exit` (`threading.c`), called from `os_exit`/`exit_group` | implemented + tested | implemented but unverified | implemented + tested | ignored (separate address space) | Deadlock-chain detection still missing |
 | clone / clone3 | `syscalls.c` | `linux_dispatch.c` `hook_clone3`, `amd64/syscall_hook.c` `do_clone3` | implemented + tested (arg validation) | implemented + tested (arg validation) | implemented + tested (arg validation) | checkpoint fork | `set_tid` now refused with EPERM instead of ignored |
-| CLONE_CHILD_CLEARTID | `syscalls.c` | `host_dispatch.c:478-497` | partial | partial | partial | shared | Cover thread kill/cancel |
+| CLONE_CHILD_CLEARTID | `syscalls.c` | `host_dispatch.c:478-497` | partial | partial | partial | shared | Cancel path covered by `tests/clear_child_tid_guest.c` (join returns PTHREAD_CANCELED) |
 | eventfd | `events.c` | `linux_dispatch.c` eventfd hooks, FIFO-backed shared state | implemented + tested | implemented but unverified | implemented + tested | shared | dup/fork/SCM_RIGHTS share the counter (`eventfd_scm_guest`) |
 | epoll | `events.c` | `linux_dispatch.c` epoll hooks | implemented + tested | implemented but unverified | implemented + tested | shared | EPOLLEXCLUSIVE validated and cross-process arbitrated (`epoll_exclusive_guest`, `epoll_exclusive_xproc_guest`) |
 | timerfd | `events.c` | `linux_dispatch.c` timerfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | flags/timespec validated and `CANCEL_ON_SET` cancels on a guest clock step (`timerfd_cancel_guest`) |
@@ -1052,13 +1052,18 @@ Ordered by expected value, from the audits above:
    must not do it earlier). ET_EXEC coverage is now the RELRO fixture.
 3. The signal frames carry FP/SIMD state, the Linux handler mask and
    handler edits; guest `rt_sigreturn` works, `SA_NODEFER` nests and
-   `SA_RESTART` is honored for read/recvfrom/futex. Remaining: restartable
-   syscalls beyond that set, `FUTEX_WAIT_BITSET` remaining-time accounting
-   (absolute timeout is passed through), `SA_RESETHAND` bookkeeping in the
-   bridge, and mask edits with a real interpreter on x86-64 are applied by
-   the bridge but then overridden by the kernel sigreturn. HVF delivers
-   normal and real-time signals; its remaining limits are in the blocker
-   section.
+   `SA_RESTART` is honored for read/recvfrom/futex. `SA_RESETHAND` now resets
+   the disposition to `SIG_DFL` (and implies `SA_NODEFER`) before the handler
+   runs, matching Linux. `FUTEX_WAIT_BITSET` reuses the absolute deadline
+   across a restart, verified with `tests/futex_wait_bitset_guest.c` (EINTR
+   at ~110 ms, then ETIMEDOUT ~390 ms later for a 500 ms deadline), and a
+   forwarded `readv` restarts under `SA_RESTART` while returning `EINTR`
+   without it (`tests/sa_restart_readv_guest.c`); `poll`/`select`/`epoll_wait`
+   are never restarted, as on Linux. Remaining: mask edits with a real
+   interpreter on x86-64 are applied by the bridge but then overridden by
+   the kernel sigreturn, and the delivered signal can stay blocked in the
+   host mask after a handler returns through the bridge. HVF delivers normal and real-time signals; its remaining
+   limits are in the blocker section.
 4. Shared (process-shared) futexes are broker-backed for WAIT/WAKE,
    bitsets, requeue and WAKE_OP, keyed by virtual address (fork-inherited
    mappings). Still open: matching independent processes that map the same

@@ -731,6 +731,9 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         }
         r = hvf_string(m, a0, path, sizeof(path));
         return r < 0 ? r : hook_chdir(path);
+    case 51: /* chroot */
+        r = hvf_string(m, a0, path, sizeof(path));
+        return r < 0 ? r : hook_chroot(path);
     case 57:
         if (a0 >= HVF_FD_MAX) return -9;
         hvf_fd_lock();

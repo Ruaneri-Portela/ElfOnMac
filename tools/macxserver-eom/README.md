@@ -142,9 +142,14 @@ now; server-side GLX contexts are not planned in this architecture.
 
 - GLX is query-only: no server-side contexts or indirect rendering.
   GLX/EGL/Vulkan clients work through ElfOnMac's client-side shims.
-- No DRI3, XKB or XInput extension.
+- XKEYBOARD 1.0 is advertised: GetMap returns the core US keymap,
+  PerClientFlags tracks DetectableAutoRepeat, and the remaining queries
+  (state, controls, names, compat, indicators, geometry) return minimal
+  replies. DRI3 covers fd passing plus PixmapFromBuffer/BufferFromPixmap;
+  XInput is query-level (XI1/XI2 version, device and event queries).
 - MIT-SHM `CreatePixmap` is limited to depth 24/32; exotic RENDER filters
-  and operators are incomplete.
+  and operators are incomplete. Depth-8 (A8) pixmaps are supported through
+  PutImage/ShmPutImage so Cairo/GTK alpha masks render.
 - HiDPI is configurable (`--hidpi`), but the default stays at the 3x
   logical scale.
 
@@ -162,9 +167,12 @@ resize programático não vaza mais), adiciona listener Unix, MIT-SHM
 BIG-REQUESTS (BigReqEnable + PutImage/ChangeProperty estendidos), RENDER
 (formatos ARGB32/RGB24/A8/A1, pictures, Composite, FillRectangles,
 gradientes, glifos), RANDR 1.5, XFIXES, SYNC, DAMAGE, Composite, Present,
-X-Resource e GLX apenas de consulta. Mantém o X autoritativo sobre o
-tamanho da janela. GLX/EGL/Vulkan/OpenGL/VAAPI continuam no lado do
-convidado (shims do ElfOnMac + DRM virtual).
+X-Resource, XKB 1.0 (GetMap com o teclado core, PerClientFlags e respostas
+mínimas para o resto) e GLX apenas de consulta. Mantém o X autoritativo
+sobre o tamanho da janela. Pixmaps depth-8 (A8) funcionam via
+PutImage/ShmPutImage para as máscaras alfa do Cairo/GTK.
+GLX/EGL/Vulkan/OpenGL/VAAPI continuam no lado do convidado (shims do
+ElfOnMac + DRM virtual).
 Pendências: operadores RENDER exóticos e HiDPI nativo por padrão.
 
 ### GLX e composição
