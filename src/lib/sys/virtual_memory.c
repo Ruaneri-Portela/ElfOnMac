@@ -390,7 +390,7 @@ static void *eom_vm_map_region(void *addr,size_t len,int prot,int flags,int fd,o
    * executable pages are moved to MAP_JIT. Writes to RWX pages are replayed
    * by the JIT store handler. */
   if(map_prot!=prot){
-    if((prot & PROT_WRITE) && rwx_elf_split_locked(lo,hi)==0) {
+    if((prot & PROT_WRITE) && rwx_elf_split_locked(lo,hi-lo)==0) {
       /* split already updated the registry */
     } else {
       int jit = remap_jit_preserve(lo,hi-lo,prot)==0;
@@ -596,8 +596,10 @@ static int protect_subpage(uintptr_t lo, uintptr_t hi, int prot) {
       region *r = &regions[i];
       if (r->hi <= p || r->lo >= p + page)
         continue;
-      if (r->lo >= lo && r->hi <= hi)
-        continue; /* fully inside the request: represented by prot */
+      uintptr_t a = r->lo > p ? r->lo : p;
+      uintptr_t b = r->hi < p + page ? r->hi : p + page;
+      if (a >= lo && b <= hi)
+        continue; /* this page intersection is fully inside the request */
       eff |= r->prot;
     }
     /* A host page cannot be RWX on ordinary memory. Prefer the requested
@@ -670,7 +672,9 @@ int eom_vm_protect(void *addr,size_t len,int prot){
   const size_t gp = page > 4096 ? 4096 : page;
   uintptr_t a = (uintptr_t)addr;
   if((a & (gp - 1)) || len > SIZE_MAX - (page - 1))return err(EINVAL);
-  uintptr_t lo = a, hi = a + ((len + gp - 1) & ~(uintptr_t)(gp - 1));
+  size_t rounded = (len + gp - 1) & ~(size_t)(gp - 1);
+  if (rounded > UINTPTR_MAX - a) return err(EINVAL);
+  uintptr_t lo = a, hi = a + rounded;
   if(prot&~(PROT_READ|PROT_WRITE|PROT_EXEC))return err(EINVAL);
   vm_lock();int rc;
   int jit_ok = 0;
@@ -693,7 +697,12 @@ int eom_vm_protect(void *addr,size_t len,int prot){
             (int)getpid(),(unsigned long)lo,(unsigned long)hi-(unsigned long)lo,prot,cov);
   if(!cov)rc=err(EPERM);
   else if(count>MAX_REGIONS-2)rc=err(ENOMEM);
-  else if((rc=partial?protect_subpage(lo,hi,prot):mprotect(addr,hi-lo,prot))){
+  else if (partial) {
+    /* Never fall through to whole-host-page remap helpers with a subpage
+     * address: Mach rounds the range and can replace adjacent JIT/data. */
+    rc = protect_subpage(lo,hi,prot);
+  }
+  else if((rc=mprotect(addr,hi-lo,prot))){
     /* macOS arm64 refuses to add PROT_EXEC to ordinary anonymous memory
      * (W^X). MAP_JIT memory can be made executable, and a PROT_NONE
      * reservation has no contents to preserve, so replace it in place. This
