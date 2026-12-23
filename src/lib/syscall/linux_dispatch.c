@@ -4154,12 +4154,15 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
   if (!valid_uctx((ucontext_t *)uctx))
     _exit(128 + sig);
 #if defined(__aarch64__) || defined(__arm64__)
+  /* Snapshot the interrupted cursor before any successful early return.
+   * Otherwise cleanup can mistake an already active stack for a newly
+   * created one and reset its cursor over a live trampoline frame. */
+  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp, &scope);
   if (eom_guest_jit_write_fault(sig, info, uctx)) {
     eom_resume_guest(uctx);
     return;
   }
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__pc);
-  jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__sp, &scope);
 #else
   eom_note_fault((uint64_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rip);
   jit_reserve_below_sp((uintptr_t)((ucontext_t *)uctx)->uc_mcontext->__ss.__rsp, &scope);
