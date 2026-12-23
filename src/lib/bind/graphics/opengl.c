@@ -2324,6 +2324,8 @@ static void eom_pending_attach_add(GLuint fb, GLuint rb, GLuint attach, GLuint r
   g_pending_attach[slot].attach = attach;
   g_pending_attach[slot].rbtarget = rbtarget;
   g_pending_attach[slot].used = 1;
+  if (getenv("EOM_FBO_DEBUG"))
+    fprintf(stderr, "[FBO] pending attach fb=%u rb=%u attach=%#x\n", fb, rb, attach);
 }
 
 /* Called after glFramebufferRenderbuffer(EXT): if the driver ignored the
@@ -2360,6 +2362,13 @@ static void eom_pending_attach_replay_for(GLuint fb, GLuint rb) {
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, p->fb);
     glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, p->rb);
     glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, p->attach, GL_RENDERBUFFER_EXT, p->rb);
+    if (getenv("EOM_FBO_DEBUG")) {
+      void *q = eom_gl_query_proc();
+      fprintf(stderr, "[FBO] replay fb=%u rb=%u attach=%#x -> status=%#x name=%d\n", p->fb,
+              p->rb, p->attach,
+              (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT),
+              (int)eom_fb_attachment_name(q, GL_FRAMEBUFFER_EXT, p->attach));
+    }
     p->used = 0;
     glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, (GLuint)saved_rb);
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)saved_fb);
