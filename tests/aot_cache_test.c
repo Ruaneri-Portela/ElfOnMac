@@ -76,6 +76,14 @@ int main(void) {
   blob = NULL;
   assert(eom_aot_load(d2, 62, &blob, &n) != 0 && blob == NULL && n == 0);
   assert(eom_aot_load(d1, 183, &blob, &n) != 0);
+  /* ARM64 candidate metadata has its own ISA key and never overwrites x64. */
+  uint64_t arm_offsets[] = {0, 4, 4096};
+  assert(eom_aot_store(d1, 183, arm_offsets, sizeof(arm_offsets)) == 0);
+  assert(eom_aot_load(d1, 183, &blob, &n) == 0 && n == sizeof(arm_offsets) &&
+         !memcmp(blob, arm_offsets, n));
+  free(blob);
+  assert(eom_aot_load(d1, 62, &blob, &n) == 0 && !memcmp(blob, sites, n));
+  free(blob);
 
   /* Corrupt entries fall back to discovery. */
   corrupt_byte(g_path, 0, 'X'); /* magic */
