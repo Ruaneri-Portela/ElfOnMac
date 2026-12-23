@@ -3690,6 +3690,20 @@ void arch_set_arena_range(uint64_t base, uint64_t size) {
 }
 void arch_set_arena_floor(uintptr_t floor) { (void)floor; }
 
-/* x86-64 keeps the guest thread pointer in %fs; there is no ARM64 guest-TP
- * shadow to register, but the shared libc/linker code calls this. */
-void arch_register_tp(uintptr_t tp) { (void)tp; }
+/* The libc stub's Variant II TLS uses the same virtual FS base as
+ * ARCH_SET_FS. Never change Darwin's actual segment registers. */
+void arch_register_tp(uintptr_t tp) {
+  guest_fs_base=tp;
+  if (tp) *(uintptr_t *)tp=tp;
+  if(hook_stack_top&&!tls_hook_stack) {
+    void *p=mmap(NULL,1024*1024,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    if(p==MAP_FAILED)_exit(127);
+    eom_native_thread_track_mapping(p,1024*1024);
+    publish_hook_stack((uintptr_t)p+1024*1024-256);
+  }
+}
+void arch_unregister_tp(void) {
+  eom_x86_hook_stack_unregister();
+  guest_fs_base=0;
+  tls_hook_stack=0;
+}
