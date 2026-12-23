@@ -11,7 +11,7 @@ flowchart TD
     C --> D[Stack e TLS do convidado]
     D --> E[Execução ELF nativa]
     E --> F{Fronteira de syscall JIT}
-    F --> G[Trampoline ARM64 e troca de TP]
+    F --> G[Trampoline ARM64 e TP virtual]
     F --> H[Frame gerado Intel e helpers FS]
     G --> I[Hooks compartilhados da ABI Linux]
     H --> I
@@ -34,7 +34,7 @@ flowchart TD
 | Processo e credenciais | `src/lib/proc/process.c`, `src/lib/proc/credentials.c`, `src/lib/proc/credentials_wire.c`, `src/lib/sys/resource_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |
 | Memória | `src/lib/sys/virtual_memory.c`, `src/lib/sys/mach_demand.c` | Registro de propriedade, orçamento de mapeamentos, proteções, paginação sob demanda e flags compartilhadas |
 | JIT Intel | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` | Capstone, branches diretos para syscall (relocação de cauda/prefixo/janela para trás), frames locais e loads FS suportados; INT3 só para fixups de TLS |
-| JIT ARM64 | `src/lib/engine/native/arm64/syscall_hook.c`, `src/lib/engine/native/arm64/trampoline.s` | Slots por ponto, registradores salvos e troca de TP host/convidado |
+| JIT ARM64 | `src/lib/engine/native/arm64/syscall_hook.c`, `src/lib/engine/native/arm64/trampoline.s` | Slots por ponto, registradores salvos e TP convidado virtual |
 | Sincronização | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
 | Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Tradução root/bind e filesystem Linux sintético |
 | Linkagem dinâmica | `src/lib/core/elf/` and `src/lib/bind/libc/` | Shims x86-64 confiáveis, símbolos, RELR/GNU hash e fallback libc limitado |
@@ -45,9 +45,9 @@ Interfaces compartilhadas ficam em `include/`; implementações ficam nos subsis
 
 ## Fronteiras específicas por arquitetura
 
-**ARM64:** `svc #0` desvia para um slot JIT por ponto. O trampoline em assembly prepara o frame, usa uma stack JIT por thread host e troca TPIDR_EL0 para chamadas host. Clone retoma em svc+4 com x0=0. Recuperação de TP inválido ou ponteiros absolutos com bias é heurística e pode falhar.
+**ARM64:** `svc #0` desvia para um slot JIT por ponto. O trampoline em assembly prepara o frame, usa uma stack JIT por thread host com guard page. TPIDR_EL0 permanece associado ao host; MRS/MSR do convidado acessam um estado virtual por thread. Cursores esgotados encerram a execução sem reutilizar frames ativos. O modo X18 automático prefere reescrita; modos nativos explícitos exigem preservação em syscall e escalonamento. Clone retoma em svc+4 com x0=0. Recuperação de TP inválido ou ponteiros absolutos com bias é heurística e pode falhar.
 
-**Intel:** todo ponto de syscall recebe um branch direto de cinco bytes para um trampoline gerado. Ele é colocado no syscall quando a cauda deslocada pode ser realocada, num `mov eax,imm32` anterior, ou numa janela de instruções roubadas antes do ponto (operandos RIP-relativos e saltos condicionais são redirecionados). Sem janela segura ou alvo alcançável, o carregamento falha explicitamente; não há fallback por sinal para syscalls (fixups de TLS ainda podem usar). O emissor usa frames abaixo da red zone, stack de hook por thread e preserva GPRs, RFLAGS e x87/MMX/SSE (FXSAVE64). Loads FS absolutos de 64 bits suportados usam base FS convidada por thread. Não é emulação completa de FS ou AVX. Threads do convidado usam o caminho pthread compartilhado; `EOM_NO_THREADS=1` faz a criação de thread falhar com `EAGAIN`.
+**Intel:** todo ponto de syscall recebe um branch direto de cinco bytes para um trampoline gerado. Ele é colocado no syscall quando a cauda deslocada pode ser realocada, num `mov eax,imm32` anterior, ou numa janela de instruções roubadas antes do ponto (operandos RIP-relativos e saltos condicionais são redirecionados). Sem janela segura ou alvo alcançável, o carregamento falha explicitamente; não há fallback por sinal para syscalls (fixups de TLS ainda podem usar). O emissor usa frames abaixo da red zone, stack de hook por thread e preserva GPRs, RFLAGS e x87/MMX/SSE (FXSAVE64), além do estado AVX YMM com XSAVE64 quando CPUID/XCR0 permitem. Esgotamento de scopes de hook ou tabelas de patches encerra a execução em vez de reutilizar frames ativos ou executar instruções sem mediação. Loads FS absolutos de 64 bits suportados usam base FS convidada por thread. Cobertura de instruções FS/GS e preservação de estado estendido durante sinais continuam incompletas. Threads do convidado usam o caminho pthread compartilhado; `EOM_NO_THREADS=1` faz a criação de thread falhar com `EAGAIN`.
 
 Ambos compartilham adaptadores ABI Linux, em vez de encaminhar números Linux diretamente ao Darwin. Operações ausentes devem retornar erro traduzido, não sucesso fictício.
 
@@ -55,6 +55,6 @@ Ambos compartilham adaptadores ABI Linux, em vez de encaminhar números Linux di
 
 Fork convidado usa orçamento de sessão; TIDs são atribuídos antes da entrada do filho. Fork reinicia fila futex local e registro de TIDs. Exec reentra no loader com root, binds, argumentos/ambiente solicitados; credenciais virtuais têm transporte interno versionado. Identidades convidadas não mudam permissões Darwin reais.
 
-O registro VM rastreia mapeamentos e restringe hooks destrutivos. Futex local usa fila pthread intraprocesso; MAP_SHARED registrado tem adaptador de kernel limitado. Máscaras seletivas compartilhadas, contagens exatas de wake e requeue são incompletos. O supervisor é opcional e independente; amostra um grupo de processos, não um sandbox rígido.
+O registro VM rastreia mapeamentos e restringe hooks destrutivos. Futex local usa fila pthread intraprocesso; MAP_SHARED registrado usa um broker com wait/wake, bitsets, requeue e WAKE_OP; a validação nativa de conformidade Linux continua pendente. Dicas comuns de mmap não são destrutivas; consultas ao registro durante falhas são recusadas em caso de contenção ou reentrada. O supervisor é opcional e independente; amostra um grupo de processos, não um sandbox rígido.
 
 Consulte [Inicialização](PROCESS_STARTUP.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md).
