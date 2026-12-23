@@ -102,6 +102,14 @@ void *eom_jit_stack_top_from_guest(void) {
   return eom_jit_stack_top();
 }
 
+/* Signal scopes need the cursor itself, not the current frame: a nested
+ * scope may have temporarily reserved space below an interrupted C stack. */
+uintptr_t *eom_jit_existing_cursor(void) {
+  pthread_once(&eom_jit_once, eom_jit_make_key);
+  void *top = pthread_getspecific(eom_jit_key);
+  return top ? (uintptr_t *)((char *)top - 16) : NULL;
+}
+
 /* Base of the innermost live save frame on this host thread, or NULL when
  * no trampoline frame is active. */
 void *eom_cur_frame(void) {
