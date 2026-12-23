@@ -68,7 +68,7 @@ def main():
         assert result.returncode == 0, (result.returncode, result.stderr)
         selected = re.findall(r"\[X18\] requested=\S+ effective=(\w+)",
                               result.stderr)
-        assert selected and selected[-1] == available[0], (
+        assert selected and selected[-1] == "rewrite", (
             available, result.stderr)
         print(f"PASS auto: selected {selected[-1]}", flush=True)
 
