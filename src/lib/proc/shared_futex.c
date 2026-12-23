@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -100,14 +101,32 @@ int (*eom_sf_key_resolver)(const void *, struct eom_sf_key *);
 static eom_sf_registry *g_reg;
 static int g_reg_state; /* 0 unknown, 1 mapped, -1 unavailable */
 static char g_dir[1024] = "/tmp";
+static pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t reg_once = PTHREAD_ONCE_INIT;
+static void reg_fork_prepare(void) { pthread_mutex_lock(&reg_lock); }
+static void reg_fork_parent(void) { pthread_mutex_unlock(&reg_lock); }
+static void reg_fork_child(void) {
+  pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
+  reg_lock = fresh;
+}
+static void reg_init(void) {
+  pthread_atfork(reg_fork_prepare, reg_fork_parent, reg_fork_child);
+}
 
 void eom_shared_futex_set_dir(const char *dir) {
-  if (!dir || !*dir || !strcmp(g_dir, dir))
+  if (!dir || !*dir || strlen(dir) >= sizeof(g_dir))
     return;
+  pthread_once(&reg_once, reg_init);
+  pthread_mutex_lock(&reg_lock);
+  if (!strcmp(g_dir, dir)) {
+    pthread_mutex_unlock(&reg_lock);
+    return;
+  }
   snprintf(g_dir, sizeof(g_dir), "%s", dir);
   /* A different session directory means a different registry. */
   g_reg = NULL;
   g_reg_state = 0;
+  pthread_mutex_unlock(&reg_lock);
 }
 
 static int fail(int e) {
@@ -140,7 +159,7 @@ static void sf_unlock(eom_sf_registry *r) {
 }
 
 /* ---- mapping ------------------------------------------------------- */
-static eom_sf_registry *sf_registry(void) {
+static eom_sf_registry *sf_registry_locked(void) {
   if (g_reg_state)
     return g_reg_state > 0 ? g_reg : NULL;
   char path[1200];
@@ -192,6 +211,14 @@ static eom_sf_registry *sf_registry(void) {
   close(fd);
   g_reg = r;
   g_reg_state = 1;
+  return r;
+}
+
+static eom_sf_registry *sf_registry(void) {
+  pthread_once(&reg_once, reg_init);
+  pthread_mutex_lock(&reg_lock);
+  eom_sf_registry *r = sf_registry_locked();
+  pthread_mutex_unlock(&reg_lock);
   return r;
 }
 
