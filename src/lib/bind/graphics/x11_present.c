@@ -16,6 +16,7 @@
  * os numeros de sequencia de requests feitos por XCB na mesma conexao.
  */
 #include "x11_present.h"
+#include "x11_error_scope.h"
 
 #include "gpu_caps.h"
 
@@ -154,15 +155,6 @@ void eom_x11_present_configure(int mode, int buffers) {
     g_mode = mode;
   if (buffers >= 1 && buffers <= PRESENT_MAX_SLOTS)
     g_buffers = buffers;
-}
-
-/* XSetErrorHandler e global: as chamadas de setup ficam serializadas pelo
- * mutex do presenter e o handler anterior e restaurado em seguida. */
-static int g_xerror;
-static int present_error_handler(Display *dpy, XErrorEvent *ev) {
-  (void)dpy;
-  g_xerror = ev->error_code;
-  return 0;
 }
 
 static int present_size_ok(uint32_t width, uint32_t height) {
@@ -323,12 +315,10 @@ static int shm_setup_locked(Display *dpy, present_window *w, int slots) {
     }
     si->readOnly = False;
     s->image->data = si->shmaddr;
-    XErrorHandler old = XSetErrorHandler(present_error_handler);
-    g_xerror = 0;
-    XShmAttach(dpy, si);
-    XSync(dpy, False);
-    XSetErrorHandler(old);
-    if (g_xerror) {
+    eom_x11_error_scope trap;
+    eom_x11_error_begin(&trap,dpy,NULL);
+    Status attached_ok=XShmAttach(dpy,si);
+    if (eom_x11_error_end(&trap)||!attached_ok) {
       why = "XShmAttach";
       goto fail;
     }
@@ -590,12 +580,11 @@ static present_xcb_slot *xcb_slot_acquire_locked(present_xcb *t) {
 
 static int window_setup_locked(Display *dpy, Window win, present_window *w) {
   XWindowAttributes attr;
-  XErrorHandler old = XSetErrorHandler(present_error_handler);
-  g_xerror = 0;
-  Status ok = XGetWindowAttributes(dpy, win, &attr);
-  XSync(dpy, False);
-  XSetErrorHandler(old);
-  if (!ok || g_xerror || attr.width <= 0 || attr.height <= 0)
+  eom_x11_error_scope trap;
+  eom_x11_error_begin(&trap,dpy,NULL);
+  Status ok = XGetWindowAttributes(dpy,win,&attr);
+  int xerror=eom_x11_error_end(&trap);
+  if (!ok || xerror || attr.width <= 0 || attr.height <= 0)
     return 0;
   w->dpy = dpy;
   w->win = win;
@@ -607,12 +596,10 @@ static int window_setup_locked(Display *dpy, Window win, present_window *w) {
     window_destroy(w);
     return 0;
   }
-  old = XSetErrorHandler(present_error_handler);
-  g_xerror = 0;
-  w->gc = XCreateGC(dpy, win, 0, NULL);
-  XSync(dpy, False);
-  XSetErrorHandler(old);
-  if (!w->gc || g_xerror) {
+  eom_x11_error_begin(&trap,dpy,NULL);
+  w->gc = XCreateGC(dpy,win,0,NULL);
+  xerror=eom_x11_error_end(&trap);
+  if (!w->gc || xerror) {
     window_destroy(w);
     return 0;
   }
