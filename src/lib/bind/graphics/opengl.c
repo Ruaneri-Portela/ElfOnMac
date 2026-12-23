@@ -1226,6 +1226,14 @@ static void shader_store_source(GLuint id, const char *source) {
   pthread_mutex_unlock(&eom_shader_lock);
 }
 
+static void gl_err_trace(const char *where) {
+  if (!getenv("EOM_GL_ERRTRACE"))
+    return;
+  GLenum e = glGetError();
+  if (e)
+    fprintf(stderr, "[GL-ERR] %s -> %#x\n", where, (unsigned)e);
+}
+
 static void shader_report(GLuint id) {
   GLint ok = 1;
   void (*getiv)(GLuint, GLenum, GLint *) =
@@ -1234,6 +1242,7 @@ static void shader_report(GLuint id) {
       (void (*)(GLuint, GLsizei, GLsizei *, char *))resolve_gl_proc("glGetShaderInfoLog");
   if (getiv)
     getiv(id, GL_COMPILE_STATUS, &ok);
+  gl_err_trace("shader_report glGetShaderiv");
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[GL-SH] report id=%u ok=%d err=%#x\n", id, ok,
             (unsigned)glGetError());
@@ -1275,7 +1284,9 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
     name = "glDeleteShader";
   if (!strcmp(name, "glCreateShader")) {
     GLenum type = (GLenum)blk[0];
+    gl_err_trace("before glCreateShader");
     eom_gl_invoke(fn, blk);
+    gl_err_trace("glCreateShader");
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-SH] create %s type=%#x ctx=%p core=%d -> %lu\n", orig_name,
               type, (void *)CGLGetCurrentContext(), g_core_mode, (unsigned long)blk[0]);
@@ -1330,6 +1341,7 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
       free(translated);
       free(joined);
       eom_gl_invoke(fn, blk);
+      gl_err_trace("glShaderSource(original)");
       return 1;
     }
     free(joined);
@@ -1344,6 +1356,7 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
     blk[2] = (uint64_t)(uintptr_t)&p;
     blk[3] = (uint64_t)(uintptr_t)&len;
     eom_gl_invoke(fn, blk);
+    gl_err_trace("glShaderSource(translated)");
     free(translated);
     return 1;
   }
@@ -1352,6 +1365,7 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
      * shader name before the call (glCompileShader returns void). */
     GLuint id = (GLuint)blk[0];
     eom_gl_invoke(fn, blk);
+    gl_err_trace("glCompileShader");
     shader_report(id);
     return 1;
   }
@@ -1361,12 +1375,15 @@ static int shader_call(const char *name, void *fn, uint64_t *blk) {
 /* Executable stub for one GL entry point: x16 = name, x17 = shim
  * trampoline, br x17. The same page can already be executing on another
  * guest thread while this thread creates a new stub. */
+/* Engines such as Irrlicht enumerate every extension entry point, so the
+ * table must hold far more than a few hundred names. */
+#define EOM_GL_MAX_STUBS 8192
 static unsigned char *g_stub_mem;
 static pthread_mutex_t g_stub_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
   char *name;
   void *trampoline;
-} g_stubs[512];
+} g_stubs[EOM_GL_MAX_STUBS];
 static unsigned g_stub_count;
 
 #if defined(__aarch64__) || defined(__arm64__)
@@ -1381,11 +1398,9 @@ static void emit_imm(uint32_t *p, uint32_t rd, uint64_t v) {
 static void *make_stub(const char *name, void *trampoline) {
   if (!name || !trampoline)
     return NULL;
-  /* Only advertise entry points the host really has: apps probe optional
-   * extensions through glXGetProcAddress and a non-NULL stub would make
-   * them believe an unsupported extension exists. */
-  if (!resolve_gl_proc(name))
-    return NULL;
+  /* Always hand out a stub: resolve_gl_proc() is checked again when the
+   * stub is called, and returning NULL makes apps that don't probe crash.
+   * A missing host entry point becomes a logged no-op, not a jump to 0. */
 #if defined(__aarch64__) || defined(__arm64__)
   const size_t stub_size = 9 * sizeof(uint32_t);
 #else
@@ -1402,7 +1417,7 @@ static void *make_stub(const char *name, void *trampoline) {
   if (g_stub_count == sizeof(g_stubs) / sizeof(g_stubs[0]))
     goto done;
   if (!g_stub_mem) {
-    g_stub_mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC,
+    g_stub_mem = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (g_stub_mem == MAP_FAILED) {
       g_stub_mem = NULL;
@@ -2231,10 +2246,18 @@ static int upload_client_indices(GLenum type, GLsizei count, const void *indices
 }
 
 #if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+static const char *g_err_last_name;
 static int64_t gl_generic_call(uint64_t *blk) {
   const char *name = (const char *)(uintptr_t)blk[17];
   if (!name || !*name)
     return 0;
+  if (getenv("EOM_GL_ERRTRACE")) {
+    GLenum pe = glGetError();
+    if (pe)
+      fprintf(stderr, "[GL-ERR] after %s -> %#x\n",
+              g_err_last_name ? g_err_last_name : "(start)", (unsigned)pe);
+    g_err_last_name = name;
+  }
   gl_emu_context_sync();
   note_core_evidence(name);
   /* The app's default framebuffer is the bridge FBO. */
@@ -2432,17 +2455,56 @@ static int64_t gl_generic_call(uint64_t *blk) {
     }
   }
   void *fn = resolve_gl_proc(name);
-  if (fn && !strcmp(name, "glGetIntegerv") && (GLenum)blk[0] == GL_NUM_EXTENSIONS) {
+  if (!fn) {
+    if (getenv("EOM_GL_CALLS"))
+      fprintf(stderr, "[GL-CALL] %s unresolved (no host entry point)\n", name);
+    return 0;
+  }
+  if (!strcmp(name, "glGetIntegerv") && (GLenum)blk[0] == GL_NUM_EXTENSIONS) {
     GLint *out = (GLint *)(uintptr_t)blk[1];
-    eom_gl_invoke(fn, blk);
-    if (out)
-      *out += 3;
+    if (g_core_mode) {
+      eom_gl_invoke(fn, blk);
+      if (out)
+        *out += 3;
+    } else {
+      /* GL_NUM_EXTENSIONS is a 3.0 query: the 2.1 context raises
+       * GL_INVALID_ENUM for it and callers then abort on glGetError. */
+      const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+      int n = 0;
+      if (ext) {
+        n = 1;
+        for (const char *p = ext; *p; p++)
+          if (*p == ' ')
+            n++;
+      }
+      if (out)
+        *out = n;
+    }
     return (int64_t)blk[0];
   }
   if (fn && !strcmp(name, "glGetStringi") && (GLenum)blk[0] == GL_EXTENSIONS) {
+    GLuint index = (GLuint)blk[1];
+    if (!g_core_mode) {
+      /* glGetStringi is a 3.0 entry point: slice GL_EXTENSIONS instead of
+       * raising GL_INVALID_ENUM in the 2.1 context. */
+      static char extbuf[256];
+      const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+      const char *p = ext ? ext : "";
+      for (GLuint k = 0; k < index && *p; k++) {
+        p += strcspn(p, " ");
+        while (*p == ' ')
+          p++;
+      }
+      size_t n = strcspn(p, " ");
+      if (n >= sizeof(extbuf))
+        n = sizeof(extbuf) - 1;
+      memcpy(extbuf, p, n);
+      extbuf[n] = 0;
+      blk[0] = (uint64_t)(uintptr_t)extbuf;
+      return (int64_t)blk[0];
+    }
     GLint count = 0;
     glGetIntegerv(GL_NUM_EXTENSIONS, &count);
-    GLuint index = (GLuint)blk[1];
     if (index >= (GLuint)count) {
       static const char *extra[] = {"GL_OES_EGL_image", "GL_EXT_EGL_image_storage",
                                     "GL_ARB_texture_rg", "GL_ARB_texture_non_power_of_two"};
@@ -2623,8 +2685,88 @@ static int64_t gl_generic_call(uint64_t *blk) {
       fprintf(stderr, "[GL-CALL]   -> info=%s\n", logbuf ? logbuf : "(null)");
     return (int64_t)blk[0];
   }
-  uint64_t a0 = blk[0], a1 = blk[1];
+  uint64_t a0 = blk[0], a1 = blk[1], a2 = blk[2], a3 = blk[3];
   eom_gl_invoke(fn, blk);
+  if (getenv("EOM_FBO_DEBUG")) {
+    if (!strcmp(name, "glGenFramebuffersEXT") || !strcmp(name, "glGenFramebuffers"))
+      fprintf(stderr, "[FBO] gen framebuffer -> %u\n", a1 ? *(GLuint *)(uintptr_t)a1 : 0);
+    else if (!strcmp(name, "glGenRenderbuffersEXT") || !strcmp(name, "glGenRenderbuffers"))
+      fprintf(stderr, "[FBO] gen renderbuffer -> %u\n", a1 ? *(GLuint *)(uintptr_t)a1 : 0);
+    else if (!strcmp(name, "glBindFramebufferEXT") || !strcmp(name, "glBindFramebuffer")) {
+      GLint rb = -1, at = -1, an = -1, rw = -1, rh = -1;
+      void *ga = resolve_gl_proc("glGetFramebufferAttachmentParameterivEXT");
+      void *gr = resolve_gl_proc("glGetRenderbufferParameterivEXT");
+      if (ga && a1) {
+        ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+            GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD0 /* OBJECT_TYPE */, &at);
+        ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+            GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD1 /* OBJECT_NAME */, &an);
+      }
+      glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &rb);
+      if (gr && rb > 0) {
+        ((void (*)(GLenum, GLenum, GLint *))gr)(GL_RENDERBUFFER_EXT, 0x8D42 /* WIDTH */, &rw);
+        ((void (*)(GLenum, GLenum, GLint *))gr)(GL_RENDERBUFFER_EXT, 0x8D43 /* HEIGHT */, &rh);
+      }
+      fprintf(stderr, "[FBO] bind fb=%llu status=%#x rb_bound=%d attach_type=%#x attach_name=%d rb_size=%dx%d err=%#x\n",
+              (unsigned long long)a1,
+              (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT), (int)rb, (unsigned)at,
+              (int)an, (int)rw, (int)rh, (unsigned)glGetError());
+      if (getenv("EOM_FBO_REATTACH") && a1 && (GLuint)a1 != hw_fbo && at == 0 && rb > 0 &&
+          rw > 0 && rh > 0) {
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+                                     GL_RENDERBUFFER_EXT, (GLuint)rb);
+        GLint at2 = -1, an2 = -1;
+        if (ga) {
+          ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+              GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD0, &at2);
+          ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+              GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD1, &an2);
+        }
+        fprintf(stderr, "[FBO] reattach fb=%llu rb=%d status=%#x type=%#x name=%d err=%#x\n",
+                (unsigned long long)a1, (int)rb,
+                (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT), (unsigned)at2,
+                (int)an2, (unsigned)glGetError());
+      }
+    }
+    else if (!strcmp(name, "glRenderbufferStorageEXT") || !strcmp(name, "glRenderbufferStorage")) {
+      GLint bound = -1;
+      glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &bound);
+      fprintf(stderr, "[FBO] rb storage target=%#llx format=%#llx %llux%llu bound=%d err=%#x\n",
+              (unsigned long long)a0, (unsigned long long)a1,
+              (unsigned long long)a2, (unsigned long long)a3, (int)bound,
+              (unsigned)glGetError());
+    }
+    else if (!strcmp(name, "glFramebufferRenderbufferEXT") || !strcmp(name, "glFramebufferRenderbuffer")) {
+      GLint at = -1, an = -1;
+      void *ga = resolve_gl_proc("glGetFramebufferAttachmentParameterivEXT");
+      if (ga) {
+        ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+            GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD0, &at);
+        ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+            GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD1, &an);
+      }
+      Dl_info di = {0};
+      GLint fbb = -1, rbb = -1;
+      dladdr((void *)fn, &di);
+      glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &fbb);
+      glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &rbb);
+      fprintf(stderr, "[FBO] fb rb attach fn=%p lib=%s sym=%s ctx=%p target=%#llx attach=%#llx rb=%llu fb_bound=%d rb_bound=%d status=%#x attach_type=%#x attach_name=%d err=%#x\n",
+              fn, di.dli_fname ? di.dli_fname : "?",
+              di.dli_sname ? di.dli_sname : "?", (void *)CGLGetCurrentContext(),
+              (unsigned long long)a0, (unsigned long long)a1,
+              (unsigned long long)a3, (int)fbb, (int)rbb,
+              (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT), (unsigned)at, (int)an,
+              (unsigned)glGetError());
+    }
+    else if (!strcmp(name, "glCheckFramebufferStatusEXT") || !strcmp(name, "glCheckFramebufferStatus"))
+      fprintf(stderr, "[FBO] check status=%#x\n", (unsigned)blk[0]);
+  }
+  if (getenv("EOM_GL_ERRTRACE")) {
+    GLenum e = glGetError();
+    if (e)
+      fprintf(stderr, "[GL-ERR] %s a0=%#llx a1=%#llx -> %#x\n", name,
+              (unsigned long long)a0, (unsigned long long)a1, (unsigned)e);
+  }
   if (converted || uploaded_indices)
     restore_client_buffers();
   if (getenv("ELFONMAC_DEBUG")) {
@@ -3261,8 +3403,11 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       return 1;
     }
     /* A legacy context request after a failed GL3+ attempt: go back to the
-     * legacy CGL context (and its own FBO). */
-    if (g_core_mode) {
+     * legacy CGL context (and its own FBO).  Once an app has shown it needs
+     * fixed-function semantics, a later core context must not steal the
+     * current context back: its 3.x queries (e.g. glGetString) then fail
+     * with GL_INVALID_ENUM. */
+    if (g_legacy_demoted || g_core_mode) {
       g_core_mode = 0;
       hw_state = 0;
       hw_fbo = 0;
@@ -3444,17 +3589,21 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       return 0;
     /* A core profile rejects glGetString(GL_EXTENSIONS) with GL_INVALID_ENUM;
      * the list is rebuilt from glGetStringi below instead. */
-    const GLubyte *s = ((GLenum)i[0] == GL_EXTENSIONS && g_core_mode)
-                           ? (const GLubyte *)""
-                           : glGetString((GLenum)i[0]);
+    const GLubyte *s;
 #if defined(__x86_64__)
-    /* The generic entry-point bridge is ARM64-only here: advertising the
-     * compat context's extension list makes legacy apps fetch entry points
-     * the shim cannot provide (glActiveTextureARB, ...) and call NULL.
-     * Keep the fixed-function path, which is fully bridged. */
-    if ((GLenum)i[0] == GL_EXTENSIONS)
+    /* In a core context the extension list is 3.x-only and the legacy
+     * consumers here would fetch entry points the shim cannot provide.
+     * Do not even issue the query: it raises GL_INVALID_ENUM, which the
+     * app then reports as a fatal glGetError() failure.  The 2.1 context
+     * has a real list (GL_ARB_fragment_program, ...) which GLUT-style apps
+     * use to decide whether to initialize their function tables. */
+    if ((GLenum)i[0] == GL_EXTENSIONS && g_core_mode)
       s = (const GLubyte *)"";
+    else
 #endif
+      s = ((GLenum)i[0] == GL_EXTENSIONS && g_core_mode)
+              ? (const GLubyte *)""
+              : glGetString((GLenum)i[0]);
     if (!s)
       s = (const GLubyte *)"";
     if ((GLenum)i[0] == GL_EXTENSIONS) {
@@ -3464,10 +3613,11 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       size_t used = 0;
       if (s[0])
         used = (size_t)snprintf(extensions, sizeof(extensions), "%s", (const char *)s);
-      else {
+      else if (g_core_mode) {
         /* A core profile has no legacy GL_EXTENSIONS string: rebuild it from
          * glGetStringi so legacy consumers (VLC) still see capabilities such
-         * as GL_ARB_texture_rg and pick matching texture formats. */
+         * as GL_ARB_texture_rg and pick matching texture formats.  The 2.1
+         * context has neither query (both raise GL_INVALID_ENUM). */
         GLint count = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &count);
         const GLubyte *(*get_string_i)(GLenum, GLuint) =
@@ -4337,7 +4487,24 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
       *result = 1; /* created per drawable at make-current time */
       return 1;
     }
+    extern int eom_module_loaded(const char *name);
+    if ((!i[0] && eom_module_loaded("libglut")) ||
+        getenv("EOM_FORCE_LEGACY")) {
+      /* Classic GLUT apps are fixed-function/GLSL 1.20 and compile shaders
+       * before any fixed-function call could demote a core context, so
+       * start them in the 2.1 compatibility context.  Modern apps (SDL/EGL
+       * toolkits) keep the core context even when they use glXCreateContext. */
+      g_legacy_demoted = 1;
+      g_core_mode = 0;
+      hw_init(win_w > 0 ? win_w : 640, win_h > 0 ? win_h : 480);
+      gl_err_trace("after hw_init");
+      *result = hw_state == 1;
+      if (getenv("ELFONMAC_DEBUG"))
+        fprintf(stderr, "[GL-CORE] legacy context -> %lld\n", (long long)*result);
+      return 1;
+    }
     *result = core_create_context();
+    gl_err_trace("after core_create_context");
     if (getenv("ELFONMAC_DEBUG"))
       fprintf(stderr, "[GL-CORE] create context -> %lld\n", (long long)*result);
     return 1;
@@ -4461,6 +4628,21 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     *result = 1;
     return 1;
   }
+  case GL_OP_TEXGENI:
+    if (hw_state != 1)
+      return 0;
+    glTexGeni((GLenum)i[0], (GLenum)i[1], (GLint)i[2]);
+    break;
+  case GL_OP_LIGHTMODELI:
+    if (hw_state != 1)
+      return 0;
+    glLightModeli((GLenum)i[0], (GLint)i[1]);
+    break;
+  case GL_OP_CLIPPLANE:
+    if (hw_state != 1)
+      return 0;
+    glClipPlane((GLenum)i[0], (const GLdouble *)(uintptr_t)i[1]);
+    break;
   case GL_OP_EGL_IMAGE_TEXTURE:
     *result = (int64_t)egl_image_texture((GLenum)i[0], (uint64_t)i[1]);
     return 1;
@@ -4528,6 +4710,13 @@ int64_t elf_gl_dispatch(elf_gl_call_t *c) {
     static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&gl_lock);
     int handled = hw_dispatch(c, &result);
+    if (getenv("EOM_GL_ERRTRACE")) {
+      GLenum e = glGetError();
+      if (e)
+        fprintf(stderr, "[GL-ERR] op=%u a0=%#llx a1=%#llx -> %#x\n", c->op,
+                (unsigned long long)c->i[0], (unsigned long long)c->i[1],
+                (unsigned)e);
+    }
     pthread_mutex_unlock(&gl_lock);
     if (handled) {
       if (getenv("EOM_GL_CALLS"))

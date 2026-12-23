@@ -112,8 +112,13 @@ static int verify(Window win, int w, int h, const uint8_t *rgba, const char *tag
 }
 
 static Window make_window(int w, int h) {
-  Window win = XCreateSimpleWindow(dpy, DefaultRootWindow(dpy), 0, 0, (unsigned)w,
-                                   (unsigned)h, 0, 0, 0);
+  /* Unredirected test windows: the XQuartz window manager leaves a black
+   * 15x15 resize corner inside the drawable, which corrupts pixel reads. */
+  XSetWindowAttributes ova;
+  ova.override_redirect = True;
+  Window win = XCreateWindow(dpy, DefaultRootWindow(dpy), 0, 0, (unsigned)w,
+                             (unsigned)h, 0, CopyFromParent, InputOutput,
+                             CopyFromParent, CWOverrideRedirect, &ova);
   XMapWindow(dpy, win);
   XSync(dpy, False);
   /* XQuartz maps through the WindowServer asynchronously: wait until the

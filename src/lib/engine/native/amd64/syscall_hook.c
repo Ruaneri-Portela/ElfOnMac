@@ -77,35 +77,157 @@ typedef struct {
 } amd64_regs_t;
 
 /* ------------------------------------------------------------------ */
-/*  INT3 fallback for sites without a validated direct jump.          */
-/*  The signal handler redirects the guest PC to the JIT trampoline.   */
+/*  Syscalls use direct jumps only.  INT3 remains solely for TLS       */
+/*  fixups that have no safe direct window, never for a syscall.       */
 /* ------------------------------------------------------------------ */
-static uint64_t rsp_get(void) { uint64_t v; __asm__ volatile("mov %%rsp,%0":"=r"(v)); return v; }
 static long hook_syscall_dispatch(amd64_regs_t *r);
 static uint8_t *build_trampoline(uint64_t hook_stack, uint64_t ret,
                                  const uint8_t *tail, size_t tail_len);
 
-/* tabela site -> trampoline JIT (usada pelo handler de int3) */
+static uintptr_t g_hw_watch_addr; /* watchpoint de debug (EOM_HW_WATCH) */
+static uintptr_t g_hw_watch_addr2; /* segundo slot (DR1) */
+
+/* TLS-only site registry.  Syscall rewriting never publishes entries. */
 #define MAX_TRAP_SITES 262144
 static struct eom_trap_site trap_sites[MAX_TRAP_SITES];
 static int n_trap_sites;
-static struct sigaction prior_ill_action;
-static int ud2_enabled;
 
-int eom_x86_uses_ud2(void) {
-  const char *mode = getenv("ELFONMAC_SYSCALL_TRAP");
-  return mode && !strcmp(mode, "ud2");
+/* Step-guard diagnostic: a read-only page is made writable for one
+ * instruction at a time so every writer and the written value are logged. */
+uintptr_t eom_step_guard_slot;
+uintptr_t eom_step_writer_pc;
+int eom_step_guard_active;
+
+/* Debug-trap diagnostic: an int3 at a guest instruction logs the saved
+ * registers, then single-steps the original instruction and re-arms. */
+#define EOM_DBG_MAX 4
+static uintptr_t g_dbg_site[EOM_DBG_MAX];
+static uint8_t g_dbg_orig[EOM_DBG_MAX][8];
+static int g_dbg_active[EOM_DBG_MAX];
+static int g_dbg_mode[EOM_DBG_MAX];
+static int g_dbg_step = -1;
+void eom_x86_debug_trap(uintptr_t site, int id, int mode) {
+  if (!site || id < 0 || id >= EOM_DBG_MAX || g_dbg_active[id])
+    return;
+  size_t pg = (size_t)getpagesize();
+  if (mprotect((void *)(site & ~(uintptr_t)(pg - 1)), pg,
+               PROT_READ | PROT_WRITE | PROT_EXEC)) {
+    fprintf(stderr, "[DBGTRAP] mprotect: %s\n", strerror(errno));
+    return;
+  }
+  memcpy(g_dbg_orig[id], (void *)site, 8);
+  g_dbg_site[id] = site;
+  g_dbg_mode[id] = mode;
+  g_dbg_active[id] = 1;
+  ((uint8_t *)site)[0] = 0xCC;
+  __builtin___clear_cache((char *)site, (char *)site + 1);
+  fprintf(stderr, "[DBGTRAP] armed id=%d site=%#lx orig=%02x\n", id,
+          (unsigned long)site, g_dbg_orig[id][0]);
 }
-static uintptr_t g_hw_watch_addr; /* watchpoint de debug (EOM_HW_WATCH) */
-static uintptr_t g_hw_watch_addr2; /* segundo slot (DR1) */
+
+/* Diagnostic: break at one musl relocation store and log/write it in C. */
+static uintptr_t g_got_trace_site, g_got_trace_slot;
+static int g_got_trace_on;
+void eom_x86_trace_got(uintptr_t site, uintptr_t slot) {
+  if (!site || !slot)
+    return;
+  size_t pg = (size_t)getpagesize();
+  uintptr_t page = site & ~(uintptr_t)(pg - 1);
+  if (mprotect((void *)page, pg, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+    fprintf(stderr, "[GOT-TRACE] mprotect %#lx: %s\n", (unsigned long)page,
+            strerror(errno));
+    return;
+  }
+  g_got_trace_site = site;
+  g_got_trace_slot = slot;
+  uint8_t *p = (uint8_t *)site;
+  p[0] = 0xCC;
+  p[1] = p[2] = p[3] = p[4] = 0x90;
+  __builtin___clear_cache((char *)p, (char *)p + 5);
+  g_got_trace_on = 1;
+  fprintf(stderr, "[GOT-TRACE] armed site=%#lx slot=%#lx\n", (unsigned long)site,
+          (unsigned long)slot);
+}
 
 static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
   x86_thread_state64_t *sc = uc && uc->uc_mcontext ? &uc->uc_mcontext->__ss : NULL;
-  enum eom_trap_kind kind = sig == SIGILL ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3;
-  int synchronous = si && ((sig == SIGTRAP && si->si_code == TRAP_BRKPT) ||
-                            (sig == SIGILL && (si->si_code == ILL_ILLOPC ||
-                                               si->si_code == ILL_ILLOPN)));
+  const enum eom_trap_kind kind = EOM_TRAP_X86_INT3;
+  int synchronous = sig == SIGTRAP && si && si->si_code == TRAP_BRKPT;
+  if (sc && g_dbg_step >= 0 && (sc->__rflags & 0x100)) {
+    int id = g_dbg_step;
+    ((uint8_t *)g_dbg_site[id])[0] = 0xCC;
+    __builtin___clear_cache((char *)g_dbg_site[id], (char *)g_dbg_site[id] + 1);
+    sc->__rflags &= ~UINT64_C(0x100);
+    g_dbg_step = -1;
+    return;
+  }
+  for (int id = 0; sc && id < EOM_DBG_MAX; id++) {
+    if (!g_dbg_active[id] || sc->__rip != g_dbg_site[id] + 1)
+      continue;
+    static int hits;
+    if (g_dbg_mode[id] == 1) {
+      /* getopt_long entry: rdi=argc, rsi=argv, rdx=optstring, rcx=longopts. */
+      uintptr_t opts = (uintptr_t)sc->__rcx;
+      fprintf(stderr, "[LONGOPTS] ptr=%#llx argc=%lld argv=%#llx optstring=%#llx\n",
+              (unsigned long)opts, (long long)sc->__rdi,
+              (unsigned long long)sc->__rsi, (unsigned long long)sc->__rdx);
+      if (opts > 0x10000) {
+        for (int k = 0; k < 12; k++) {
+          uint64_t e[4] = {0};
+          mach_vm_size_t got = 0;
+          if (mach_vm_read_overwrite(mach_task_self(), opts + (uintptr_t)k * 32, 32,
+                                     (mach_vm_address_t)(uintptr_t)e,
+                                     &got) != KERN_SUCCESS || got != 32)
+            break;
+          fprintf(stderr,
+                  "[LONGOPTS] [%d] name=%#llx has_arg=%lld flag=%#llx val=%lld\n",
+                  k, (unsigned long long)e[0], (long long)(int)e[1],
+                  (unsigned long long)e[2], (long long)(int)e[3]);
+        }
+      }
+    } else if (hits++ < 300) {
+      fprintf(stderr, "[DBGTRAP] id=%d r12=%#llx r15=%#llx rsp=%#llx\n", id,
+              (unsigned long long)sc->__r12, (unsigned long long)sc->__r15,
+              (unsigned long long)sc->__rsp);
+    }
+    ((uint8_t *)g_dbg_site[id])[0] = g_dbg_orig[id][0];
+    __builtin___clear_cache((char *)g_dbg_site[id], (char *)g_dbg_site[id] + 1);
+    /* Re-execute the whole original instruction, not its second byte. */
+    sc->__rip = g_dbg_site[id];
+    sc->__rflags |= UINT64_C(0x100);
+    g_dbg_step = id;
+    return;
+  }
+  if (sc && eom_step_guard_active && (sc->__rflags & 0x100)) {
+    uint64_t val = 0;
+    memcpy(&val, (void *)eom_step_guard_slot, sizeof(val));
+    fprintf(stderr, "[STEP-GUARD] writer=%#llx addr=%#lx value=%#llx\n",
+            (unsigned long long)eom_step_writer_pc,
+            (unsigned long)eom_step_guard_slot, (unsigned long long)val);
+    sc->__rflags &= ~UINT64_C(0x100);
+    size_t pg = (size_t)getpagesize();
+    mprotect((void *)(eom_step_guard_slot & ~(uintptr_t)(pg - 1)), pg, PROT_READ);
+    eom_step_guard_active = 0;
+    return;
+  }
+  if (sc && g_got_trace_on && sc->__rip == g_got_trace_site + 1) {
+    /* Emulates the musl store `mov %rcx,0x8(%rax,%r13)'. */
+    uintptr_t dest = (uintptr_t)sc->__rax + (uintptr_t)sc->__r13 + 8;
+    static int hits;
+    if (dest == g_got_trace_slot)
+      fprintf(stderr,
+              "[GOT-TRACE] slot write value=%#llx rax=%#llx r13=%#llx rcx=%#llx\n",
+              (unsigned long long)sc->__rcx, (unsigned long long)sc->__rax,
+              (unsigned long long)sc->__r13, (unsigned long long)sc->__rcx);
+    else if (hits < 8)
+      fprintf(stderr, "[GOT-TRACE] hit dest=%#lx value=%#llx\n",
+              (unsigned long)dest, (unsigned long long)sc->__rcx);
+    hits++;
+    memcpy((void *)dest, &sc->__rcx, sizeof(sc->__rcx));
+    sc->__rip = g_got_trace_site + 5;
+    return;
+  }
   if (sc && synchronous) {
     int n = __atomic_load_n(&n_trap_sites, __ATOMIC_ACQUIRE);
     uintptr_t target = eom_trap_lookup(trap_sites, (size_t)n, kind, sc->__rip);
@@ -113,39 +235,8 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
       sc->__rip = target;
       return;
     }
-    if (getenv("ELFONMAC_DEBUG")) {
-      uintptr_t site = 0, nearest = 0, delta = ~(uintptr_t)0;
-      eom_trap_site_address(kind, sc->__rip, &site);
-      for (int k = 0; k < n; k++) {
-        uintptr_t a = trap_sites[k].address;
-        uintptr_t d = a > site ? a - site : site - a;
-        if (d < delta) { delta = d; nearest = a; }
-      }
-      fprintf(stderr,
-              "[TRAP-MISS] rip=%#llx site=%#llx kind=%d nsites=%d nearest=%#llx delta=%#llx\n",
-              (unsigned long long)sc->__rip, (unsigned long long)site, (int)kind, n,
-              (unsigned long long)nearest, (unsigned long long)delta);
-    }
   }
-  /* A delayed SIGTRAP cannot reconstruct the original syscall registers.
-   * Do not skip the call or rewind a thread which has already advanced. */
-  if (sig == SIGILL) {
-    if (prior_ill_action.sa_handler != SIG_DFL &&
-        prior_ill_action.sa_handler != SIG_IGN) {
-      if (prior_ill_action.sa_flags & SA_SIGINFO)
-        prior_ill_action.sa_sigaction(sig, si, ctx);
-      else
-        prior_ill_action.sa_handler(sig);
-      return;
-    }
-    struct sigaction sa = {0};
-    sa.sa_handler = SIG_DFL;
-    sigemptyset(&sa.sa_mask);
-    sigaction(sig, &sa, NULL);
-    raise(sig);
-    return;
-  }
-  /* Unknown traps must not become guest syscalls or skip instructions. */
+  /* Unknown breakpoints are not TLS operations. Preserve debug handling. */
   if (sc && g_hw_watch_addr) {
     static int whits;
     uintptr_t hoff = 0;
@@ -175,54 +266,47 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
     whits++;
     return;
   }
-  struct sigaction sa={0};
-  sa.sa_handler=SIG_DFL;
+  struct sigaction sa = {0};
+  sa.sa_handler = SIG_DFL;
   sigemptyset(&sa.sa_mask);
-  sigaction(SIGTRAP,&sa,NULL);
+  sigaction(SIGTRAP, &sa, NULL);
   raise(SIGTRAP);
 }
 
-/* True when the JIT int3 dispatcher owns SIGTRAP. The crash handler must
- * not replace it: an in-process execve re-enters eom_main and would install
- * itself over the dispatcher, so the next patched syscall would look like a
- * crash. */
-int eom_x86_trap_handler_active(void) {
+/* Preserve the TLS breakpoint handler across in-process exec. */
+int eom_x86_tls_trap_handler_active(void) {
   struct sigaction cur;
   if (sigaction(SIGTRAP, NULL, &cur))
     return 0;
   return (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == trap_handler;
 }
 
-static void install_trap_handler(void *stack_top) {
-  (void)stack_top;
-  /* SIGTRAP pertence ao JIT. A mascara de sinais e preservada pelo
-   * execve: se o pai (shell) bloqueou tudo em volta do fork, o int3 do
-   * loader executaria com SIGTRAP bloqueado e o trap chegaria depois,
-   * com RIP ja fora do site patcheado. Garanta-o desbloqueado. */
+static void install_tls_trap_handler(void) {
+  /* TLS fixups still require synchronous breakpoints. */
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, SIGTRAP);
-  ud2_enabled = eom_x86_uses_ud2();
-  if (ud2_enabled)
-    sigaddset(&set, SIGILL);
   if (sigprocmask(SIG_UNBLOCK, &set, NULL))
-    die("unblock JIT trap signals");
+    die("unblock TLS breakpoint signal");
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = trap_handler;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   if (sigaction(SIGTRAP, &sa, NULL))
     die("install SIGTRAP handler");
-  if (ud2_enabled) {
-    struct sigaction old;
-    if (sigaction(SIGILL, NULL, &old))
-      die("query SIGILL handler");
-    if (!(old.sa_flags & SA_SIGINFO) || old.sa_sigaction != trap_handler) {
-      prior_ill_action = old;
-      if (sigaction(SIGILL, &sa, NULL))
-        die("install SIGILL handler");
-    }
-  }
+}
+
+/* Publish a TLS site that will be entered through INT3. */
+static size_t g_tls_traps;
+static void register_tls_trap(uint8_t *site, uint8_t *entry) {
+  if (n_trap_sites >= MAX_TRAP_SITES)
+    die("TLS trap capacity exhausted");
+  trap_sites[n_trap_sites] = (struct eom_trap_site){
+      (uintptr_t)site, (uintptr_t)entry, EOM_TRAP_X86_INT3};
+  __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
+  g_tls_traps++;
+  site[0] = 0xCC;
+  site[1] = 0x90;
 }
 
 /* ------------------------------------------------------------------ */
@@ -237,6 +321,34 @@ static void die(const char *msg) {
 }
 
 static uint64_t g_last_tail_addr; /* cauda copiada dentro da trampoline */
+
+/* Instruction boundaries of the current segment, recorded by the linear
+ * scan in collect_code_info().  A backward patch may only start on one of
+ * these (or it would overwrite half of an instruction).  NULL when the scan
+ * did not run (AOT cache hit). */
+static uint64_t *insn_starts;
+static size_t n_insn_starts, insn_starts_cap;
+
+static int cmp_u64(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return x < y ? -1 : x > y;
+}
+static void insn_starts_reset(void) {
+  free(insn_starts);
+  insn_starts = NULL;
+  n_insn_starts = insn_starts_cap = 0;
+}
+static void insn_starts_add(uint64_t addr) {
+  if (n_insn_starts == insn_starts_cap) {
+    size_t cap = insn_starts_cap ? insn_starts_cap * 2 : 8192;
+    uint64_t *q = realloc(insn_starts, cap * sizeof(*q));
+    if (!q)
+      return;
+    insn_starts = q;
+    insn_starts_cap = cap;
+  }
+  insn_starts[n_insn_starts++] = addr;
+}
 
 typedef struct {
   uint64_t site;
@@ -480,6 +592,9 @@ static void init_jit(void) {
     exit(1);
   }
   jit_cur = jit_base;
+  if (getenv("EOM_DEBUG_SITES"))
+    fprintf(stderr, "[TRAMP] region %p-%p\n", (void *)jit_base,
+            (void *)(jit_base + JIT_SIZE));
 }
 
 /* ------------------------------------------------------------------ */
@@ -582,14 +697,27 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
     int vf_pipe[2] = {-1, -1};
     if (is_vfork && pipe(vf_pipe) != 0)
       vf_pipe[0] = vf_pipe[1] = -1;
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[VFORK] before r12=%#llx rsp=%#llx rip=%#llx vfork=%d\n",
+              (unsigned long long)r->r12, (unsigned long long)r->rsp,
+              (unsigned long long)r->rip, is_vfork);
     long fp = hook_fork_safe();
     if (fp == 0) {
+      /* The kernel would leave the child on the stack musl's __clone set
+       * up (it pops the child argument from there). Our trampoline restores
+       * rsp from the saved slot, so point that slot at the child stack. */
+      if (is_vfork && stack)
+        r->rsp = (uint64_t)stack;
       if (vf_pipe[0] >= 0) {
         close(vf_pipe[0]);
         int high = fcntl(vf_pipe[1], F_DUPFD_CLOEXEC, 900);
         close(vf_pipe[1]);
         (void)high;
       }
+      if (getenv("EOM_DEBUG_EXEC"))
+        fprintf(stderr, "[VFORK] child r12=%#llx rsp=%#llx rip=%#llx\n",
+                (unsigned long long)r->r12, (unsigned long long)r->rsp,
+                (unsigned long long)r->rip);
       return 0;
     }
     if (fp > 0 && vf_pipe[0] >= 0) {
@@ -598,6 +726,9 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
       while (read(vf_pipe[0], &ch, 1) < 0 && errno == EINTR) {}
       close(vf_pipe[0]);
     }
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[VFORK] parent child=%ld r12=%#llx rsp=%#llx\n", fp,
+              (unsigned long long)r->r12, (unsigned long long)r->rsp);
     return fp;
   }
   /* Threads are enabled by default; EOM_NO_THREADS is a diagnostic opt-out
@@ -1356,38 +1487,99 @@ static uint8_t *build_trampoline(uint64_t hook_stack,uint64_t ret,
  * salto para este helper, que carrega os 64 bits no registrador certo e
  * retoma sem usar a stack do convidado.
  */
-/* Only move a single position-independent register comparison or NOP.
- * A longer complete instruction can supply the five-byte jump window.
- * Never copy TLS accesses, memory operands, branches or another syscall. */
-static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
-                           size_t *tail_len, uint64_t *ret_addr) {
-  size_t pos = (size_t)(site - (uint64_t)seg) + 2;
-  if (pos >= size)
+/* True when an instruction can be copied verbatim into the JIT and still
+ * mean the same thing there (no relative target, no RIP-relative operand,
+ * no control transfer). */
+static int insn_is_relocatable(csh h, const cs_insn *in) {
+  if (!in->detail)
+    return 0;
+  switch (in->id) {
+  case X86_INS_SYSCALL: case X86_INS_SYSENTER: case X86_INS_SYSEXIT:
+  case X86_INS_SYSRET: case X86_INS_INT: case X86_INS_INT1:
+  case X86_INS_INT3: case X86_INS_INTO: case X86_INS_IRET:
+  case X86_INS_IRETD: case X86_INS_IRETQ: case X86_INS_HLT:
+  case X86_INS_UD2:
+    return 0;
+  default:
+    break;
+  }
+  if (cs_insn_group(h, in, CS_GRP_JUMP) || cs_insn_group(h, in, CS_GRP_CALL) ||
+      cs_insn_group(h, in, CS_GRP_RET) || cs_insn_group(h, in, CS_GRP_INT) ||
+      cs_insn_group(h, in, CS_GRP_IRET) ||
+      cs_insn_group(h, in, CS_GRP_BRANCH_RELATIVE))
+    return 0;
+  const cs_x86 *x = &in->detail->x86;
+  for (unsigned i = 0; i < x->op_count; ++i)
+    if (x->operands[i].type == X86_OP_MEM &&
+        (x->operands[i].mem.base == X86_REG_RIP ||
+         x->operands[i].mem.index == X86_REG_RIP))
+      return 0;
+  return 1;
+}
+
+/* Bytes starting at `start' that can be moved into the trampoline to make
+ * room for a five-byte jump.  `ret' terminates the replayed tail, and an
+ * unconditional direct jump is not replayed at all: the trampoline
+ * resumes at its target.  Bytes stolen after either are unreachable, and
+ * the caller's branch-target check keeps them from being an entry point. */
+static int steal_tail(uint8_t *seg, size_t size, uint64_t start, size_t need,
+                      size_t *steal_len, size_t *copy_len, uint64_t *ret_addr) {
+  size_t pos = (size_t)(start - (uint64_t)seg);
+  if (pos >= size || !need || need > 5)
     return 0;
   csh h;
   if (cs_open(CS_ARCH_X86, CS_MODE_64, &h) != CS_ERR_OK)
     return 0;
   cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
-  cs_insn *ins = NULL;
-  size_t n = cs_disasm(h, seg + pos, size - pos, (uint64_t)(seg + pos), 1, &ins);
-  int safe = n && ins[0].detail && ins[0].size >= 3 &&
-             (ins[0].id == X86_INS_CMP || ins[0].id == X86_INS_TEST ||
-              ins[0].id == X86_INS_NOP);
-  if (safe && ins[0].id != X86_INS_NOP) {
-    const cs_x86 *x = &ins[0].detail->x86;
-    for (unsigned i = 0; i < x->op_count; ++i)
-      if (x->operands[i].type != X86_OP_REG &&
-          x->operands[i].type != X86_OP_IMM)
-        safe = 0;
-  }
-  if (safe) {
-    *tail_len = ins[0].size;
-    *ret_addr = site + 2 + *tail_len;
-  }
-  if (n)
+  size_t steal = 0, copy = 0;
+  int ended = 0, from_jmp = 0;
+  uint64_t target = 0;
+  while (steal < need && pos + steal < size) {
+    uint8_t *q = seg + pos + steal;
+    cs_insn *ins = NULL;
+    size_t n = cs_disasm(h, q, size - pos - steal, (uint64_t)(uintptr_t)q, 1, &ins);
+    if (!n)
+      break;
+    size_t len = ins[0].size;
+    if (ended) {
+      /* After a terminating instruction only NOP padding may be taken:
+       * anything else can be an entry point reached indirectly. */
+      int padding = ins[0].id == X86_INS_NOP;
+      cs_free(ins, n);
+      if (!padding)
+        break;
+      steal += len;
+      continue;
+    }
+    if (ins[0].id == X86_INS_RET) {
+      ended = 1;
+      copy += len;
+    } else if (ins[0].id == X86_INS_JMP && ins[0].detail &&
+               ins[0].detail->x86.op_count == 1 &&
+               ins[0].detail->x86.operands[0].type == X86_OP_IMM) {
+      ended = 1;
+      from_jmp = 1;
+      target = (uint64_t)ins[0].detail->x86.operands[0].imm;
+    } else if (!insn_is_relocatable(h, &ins[0])) {
+      cs_free(ins, n);
+      break;
+    } else {
+      copy += len;
+    }
     cs_free(ins, n);
+    steal += len;
+  }
   cs_close(&h);
-  return safe;
+  if (steal < need)
+    return 0;
+  if (!from_jmp)
+    target = start + steal;
+  else if (target >= start && target < start + steal)
+    return 0; /* resume inside the stolen bytes */
+  *steal_len = steal;
+  *copy_len = copy;
+  *ret_addr = target;
+  return 1;
 }
 
 #define MAX_BRANCH_TARGETS 200000
@@ -1396,6 +1588,22 @@ static int n_branch_targets;
 static int branch_targets_full;
 static uint64_t syscall_prefixes[16384];
 static size_t n_syscall_prefixes;
+
+/* Targets of branches that the linear decoder actually saw, as opposed to
+ * the raw byte scan above (which also matches immediates and data). */
+static uint64_t real_branch_targets[MAX_BRANCH_TARGETS];
+static int n_real_branch_targets;
+static int real_branch_targets_full;
+static int real_targets_ready;
+static void record_real_branch_target(uint64_t target) {
+  if (real_branch_targets_full)
+    return;
+  if (n_real_branch_targets == MAX_BRANCH_TARGETS) {
+    real_branch_targets_full = 1;
+    return;
+  }
+  real_branch_targets[n_real_branch_targets++] = target;
+}
 
 static void record_branch_target(uint64_t target) {
   if (n_branch_targets == MAX_BRANCH_TARGETS) {
@@ -1530,6 +1738,25 @@ static uint64_t fs_access(amd64_regs_t *r, uint64_t context) {
 
 static fs_access_t *describe_fs(csh h, const cs_insn *ins) {
   const cs_x86 *x = &ins->detail->x86;
+  if (x->op_count == 1) {
+    /* Unary read-modify-write on a TLS slot (inc/dec), used by Rust and C++
+     * runtime guards: model it as add/sub with an immediate one. */
+    const cs_x86_op *m = &x->operands[0];
+    int seg = m->type == X86_OP_MEM ? seg_of(m->mem.segment) : -1;
+    if (m->type != X86_OP_MEM || seg < 0 || !m->size || m->size > 8 ||
+        (ins->id != X86_INS_INC && ins->id != X86_INS_DEC))
+      return NULL;
+    int base = reg_index(h, m->mem.base), index = reg_index(h, m->mem.index);
+    if ((m->mem.base != X86_REG_INVALID && base < 0) ||
+        (m->mem.index != X86_REG_INVALID && index < 0))
+      return NULL;
+    fs_access_t *a = calloc(1, sizeof(*a));
+    if (!a) die("FS descriptor");
+    *a = (fs_access_t){ins->id == X86_INS_INC ? X86_INS_ADD : X86_INS_SUB,
+                       m->size, 0, -1, base, index, m->mem.scale, 1, 1,
+                       m->mem.disp, 1, seg};
+    return a;
+  }
   if (x->op_count != 2) return NULL;
   switch (ins->id) {
   case X86_INS_MOV: case X86_INS_MOVZX: case X86_INS_MOVSX: case X86_INS_MOVSXD:
@@ -1649,7 +1876,9 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           cs_x86 *bx = &ins->detail->x86;
           for (int oi = 0; oi < bx->op_count; oi++)
             if (bx->operands[oi].type == X86_OP_IMM) {
-              record_branch_target((uint64_t)bx->operands[oi].imm + (uint64_t)img_bias);
+              uint64_t t = (uint64_t)bx->operands[oi].imm + (uint64_t)img_bias;
+              record_branch_target(t);
+              record_real_branch_target(t);
               break;
             }
         }
@@ -1657,7 +1886,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
       }
     }
     /* 1b) varredura crua: sobre-aproxima de proposito. Um alvo falso so
-     * custa uma trampoline int3; um alvo perdido corromperia o codigo
+     * custa uma janela recusada; um alvo perdido corromperia o codigo
      * seguinte ao E9. */
     for (size_t k = 0; k + 2 <= rsize; k++) {
       int32_t brel = 0;
@@ -1717,6 +1946,7 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
           p = (uint8_t *)ca;
           rem = crem;
           a = caddr;
+          insn_starts_add((uint64_t)(uintptr_t)ip);
           /* Um 0F 05 dentro do imediato de outra instrucao decodifica como
            * syscall quando lido isolado; descarta candidatos que caem no
            * meio de uma instrucao real da varredura linear. Os candidatos
@@ -2027,7 +2257,8 @@ static uint64_t read_guest_seg(amd64_regs_t *r, uint64_t packed) {
   memcpy(&value,(void *)(uintptr_t)(base+displacement),sizeof(value));
   return value;
 }
-static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret,int seg){
+static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret,int seg,
+                            const uint8_t *tail, size_t tail_len){
   static const unsigned slot[16]={0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
   if(reg<0||reg>=16||reg==4)die("unsupported FS destination");
   uint8_t *start=jit_cur;
@@ -2035,7 +2266,7 @@ static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret,int seg){
                         (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)read_guest_seg,
                         ((uint64_t)disp & ~(UINT64_C(1) << 63)) |
                             ((uint64_t)(seg ? 1 : 0) << 63),
-                        slot[reg],ret,NULL,0,NULL);
+                        slot[reg],ret,tail,tail_len,NULL);
   if(!n)die("FS trampoline capacity");
   jit_cur+=n;return start;
 }
@@ -2098,7 +2329,8 @@ static void emit_fs_sse_spill(uint8_t **pp, unsigned xr, int load, unsigned widt
   *pp = p;
 }
 
-static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret,int seg){
+static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret,int seg,
+                                  const uint8_t *tail, size_t tail_len){
   static const unsigned slot[16]={0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
   if(reg<0||reg>=16||reg==4)die("unsupported FS destination");
   uint64_t ctx=(uint64_t)(uint32_t)disp|((uint64_t)slot[reg]<<32)|
@@ -2107,7 +2339,7 @@ static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret,int s
   size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
                         (uintptr_t)elfonmac_get_hook_stack,
                         (uintptr_t)apply_guest_fs_arith,ctx,slot[reg],ret,
-                        NULL,0,NULL);
+                        tail,tail_len,NULL);
   if(!n)die("FS arith trampoline capacity");
   jit_cur+=n;return start;
 }
@@ -2312,13 +2544,256 @@ static int in_exec_range(uint64_t start, uint64_t end) {
   return 0;
 }
 
+/* Largest recorded instruction start below addr. */
+static int insn_start_before(uint64_t addr, uint64_t *out) {
+  if (!insn_starts || !n_insn_starts)
+    return 0;
+  size_t lo = 0, hi = n_insn_starts;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (insn_starts[mid] < addr)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (!lo)
+    return 0;
+  *out = insn_starts[lo - 1];
+  return 1;
+}
+
+/* Like has_incoming_branch, but a target that is not a decoded
+ * instruction boundary is a false positive from the raw byte scan (an
+ * immediate or data byte that looks like a branch).  The linear scan is
+ * already the authority for syscall and %fs detection.  Without it we
+ * stay conservative. */
+static int has_incoming_real_branch(uint64_t begin, uint64_t end) {
+  if (!real_targets_ready)
+    return has_incoming_branch(begin, end);
+  if (real_branch_targets_full)
+    return 1;
+  for (int i = 0; i < n_real_branch_targets; i++) {
+    uint64_t t = real_branch_targets[i];
+    if (t >= begin && t < end)
+      return 1;
+  }
+  return 0;
+}
+
+/* Highest real branch target in [begin, end). */
+static int last_real_branch(uint64_t begin, uint64_t end, uint64_t *out) {
+  if (!insn_starts || real_branch_targets_full)
+    return 0;
+  int found = 0;
+  uint64_t best = 0;
+  for (int i = 0; i < n_real_branch_targets; i++) {
+    uint64_t t = real_branch_targets[i];
+    if (t >= begin && t < end && (!found || t > best)) {
+      best = t;
+      found = 1;
+    }
+  }
+  if (found)
+    *out = best;
+  return found;
+}
+
+/* A conditional jump is replayable if its target is outside the stolen
+ * bytes (the syscall included) and the retargeted displacement still
+ * fits from dst.  An unconditional jump is not: its fallthrough would
+ * never reach the trampoline. */
+static int window_jcc_ok(csh h, const cs_insn *in, uint8_t *dst,
+                         uint8_t *b, uint8_t *site) {
+  if (in->id == X86_INS_JMP || !cs_insn_group(h, in, CS_GRP_JUMP))
+    return 0;
+  if (!in->detail || in->detail->x86.op_count != 1 ||
+      in->detail->x86.operands[0].type != X86_OP_IMM)
+    return 0;
+  uint64_t target = (uint64_t)in->detail->x86.operands[0].imm;
+  if (target >= (uint64_t)(uintptr_t)b && target < (uint64_t)(uintptr_t)site + 2)
+    return 0;
+  int dlen = in->bytes[0] == 0x0f ? 4 : 1;
+  int64_t nd = (int64_t)target - (int64_t)(uintptr_t)(dst + in->size);
+  return dlen == 1 ? (nd >= -128 && nd <= 127)
+                   : (nd >= INT32_MIN && nd <= INT32_MAX);
+}
+
+/* A window instruction may be replayed if it has no control transfer
+ * (conditional jumps are retargeted), no system instruction, and its
+ * RIP-relative operands can be shifted by relocate_window(). */
+static int window_insn_ok(csh h, const cs_insn *in, uint8_t *dst,
+                          uint8_t *b, uint8_t *site) {
+  if (window_jcc_ok(h, in, dst, b, site))
+    return 1;
+  if (!in->detail)
+    return 0;
+  switch (in->id) {
+  case X86_INS_SYSCALL: case X86_INS_SYSENTER: case X86_INS_SYSEXIT:
+  case X86_INS_SYSRET: case X86_INS_INT: case X86_INS_INT1:
+  case X86_INS_INT3: case X86_INS_INTO: case X86_INS_IRET:
+  case X86_INS_IRETD: case X86_INS_IRETQ: case X86_INS_HLT:
+  case X86_INS_UD2:
+    return 0;
+  default:
+    break;
+  }
+  if (cs_insn_group(h, in, CS_GRP_CALL) && in->detail &&
+      in->detail->x86.op_count == 1 &&
+      in->detail->x86.operands[0].type == X86_OP_IMM) {
+    /* A direct call is retargeted like a jump.  The callee sees the JIT
+     * return address, but execution resumes in the replayed window. */
+    uint64_t target = (uint64_t)in->detail->x86.operands[0].imm;
+    return target < (uint64_t)(uintptr_t)b || target > (uint64_t)(uintptr_t)site;
+  }
+  if (cs_insn_group(h, in, CS_GRP_CALL))
+    return 1; /* indirect call: target comes from registers, unchanged */
+  if (cs_insn_group(h, in, CS_GRP_JUMP) || cs_insn_group(h, in, CS_GRP_RET) ||
+      cs_insn_group(h, in, CS_GRP_INT) || cs_insn_group(h, in, CS_GRP_IRET) ||
+      cs_insn_group(h, in, CS_GRP_BRANCH_RELATIVE))
+    return 0;
+  return 1;
+}
+
+/* Copy a validated window, shifting every relative displacement (branch
+ * targets and RIP-relative operands) by the constant src-dst. */
+static void relocate_window(uint8_t *dst, uint8_t *src, size_t len) {
+  int64_t shift = (int64_t)(uintptr_t)src - (int64_t)(uintptr_t)dst;
+  csh h;
+  if (cs_open(CS_ARCH_X86, CS_MODE_64, &h) != CS_ERR_OK)
+    die("cs_open relocate");
+  cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
+  size_t off = 0;
+  while (off < len) {
+    cs_insn *ins = NULL;
+    size_t n = cs_disasm(h, src + off, len - off,
+                         (uint64_t)(uintptr_t)(src + off), 1, &ins);
+    if (!n)
+      die("relocate window decode");
+    memcpy(dst + off, src + off, ins[0].size);
+    if (ins[0].detail) {
+      const cs_x86 *x = &ins[0].detail->x86;
+      int fix = 0;
+      if (cs_insn_group(h, &ins[0], CS_GRP_JUMP) ||
+          (cs_insn_group(h, &ins[0], CS_GRP_CALL) && x->op_count == 1 &&
+           x->operands[0].type == X86_OP_IMM))
+        fix = 1;
+      for (unsigned k = 0; k < x->op_count; ++k)
+        if (x->operands[k].type == X86_OP_MEM &&
+            (x->operands[k].mem.base == X86_REG_RIP ||
+             x->operands[k].mem.index == X86_REG_RIP))
+          fix = 1;
+      size_t doff = x->encoding.disp_offset, dsz = x->encoding.disp_size;
+      if (fix && doff && dsz == 4) {
+        int32_t d;
+        memcpy(&d, dst + off + doff, 4);
+        d += (int32_t)shift;
+        memcpy(dst + off + doff, &d, 4);
+      } else if (fix && doff && dsz == 1) {
+        int8_t d;
+        memcpy(&d, dst + off + doff, 1);
+        d = (int8_t)(d + shift);
+        memcpy(dst + off + doff, &d, 1);
+      }
+    }
+    off += ins[0].size;
+    cs_free(ins, n);
+  }
+  cs_close(&h);
+}
+
+/* Start of the nearest window [b, site) made of whole instructions,
+ * at least five bytes long, that can be replayed from dst in the JIT.
+ * The caller still validates its own patch lists; this checks
+ * boundaries, relocation safety and branch entries (a target inside the
+ * window rules out this start and every earlier one). */
+static uint8_t *find_backward_window(uint8_t *seg, uint8_t *site, uint8_t *dst,
+                                    size_t site_len) {
+  uint64_t cand;
+  const char *why = "no boundary before site";
+  if (!insn_start_before((uint64_t)(uintptr_t)site, &cand)) {
+    fprintf(stderr, "[STEAL] %p no window: %s (n=%zu)\n", (void *)site, why,
+            n_insn_starts);
+    return NULL;
+  }
+  csh h;
+  if (cs_open(CS_ARCH_X86, CS_MODE_64, &h) != CS_ERR_OK)
+    return NULL;
+  cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
+  uint8_t *best = NULL;
+  uint64_t forced = 0;
+  uint64_t nearest = cand;
+  for (;;) {
+    uint8_t *b = (uint8_t *)(uintptr_t)cand;
+    nearest = cand;
+    if (b < seg || site - b > 128) {
+      why = "window longer than 128 bytes";
+      break;
+    }
+    if (in_exec_range((uint64_t)(uintptr_t)b,
+                      (uint64_t)(uintptr_t)site + site_len)) {
+      uint64_t t, prev;
+      if (last_real_branch((uint64_t)(uintptr_t)b + 1,
+                           (uint64_t)(uintptr_t)site + site_len, &t)) {
+        /* Any earlier start would contain t too.  Start at the target
+         * instead: entries there execute our jump. */
+        if (!forced && t < (uint64_t)(uintptr_t)site &&
+            t + 5 <= (uint64_t)(uintptr_t)site + site_len &&
+            insn_start_before(t + 1, &prev) && prev == t) {
+          forced = t;
+          cand = t;
+          continue;
+        }
+        why = "real branch target inside window";
+        break;
+      }
+      uint8_t *q = b;
+      int ok = 1;
+      while (q < site) {
+        cs_insn *ins = NULL;
+        size_t got = cs_disasm(h, q, (size_t)(site - q),
+                               (uint64_t)(uintptr_t)q, 1, &ins);
+        if (!got) { why = "decode failed"; ok = 0; break; }
+        int reloc = window_insn_ok(h, &ins[0], dst + (q - b), b, site);
+        size_t len = ins[0].size;
+        if (!reloc || q + len > site) {
+          if (getenv("ELFONMAC_VERBOSE"))
+            fprintf(stderr, "[STEAL] %p unrelocatable at %p id=%u %s %s\n",
+                    (void *)site, (void *)q, (unsigned)ins[0].id,
+                    ins[0].mnemonic, ins[0].op_str);
+          why = reloc ? "instruction extends past site"
+                      : "unrelocatable instruction";
+          cs_free(ins, got);
+          ok = 0;
+          break;
+        }
+        cs_free(ins, got);
+        q += len;
+      }
+      if (ok && q == site && b + 5 <= site + site_len) { best = b; break; }
+    }
+    if (forced)
+      break;
+    uint64_t prev;
+    if (!insn_start_before(cand, &prev))
+      break;
+    cand = prev;
+  }
+  cs_close(&h);
+  if (!best && getenv("ELFONMAC_VERBOSE"))
+    fprintf(stderr, "[STEAL] %p no window: %s (nearest=%#llx dist=%lld n=%zu)\n",
+            (void *)site, why, (unsigned long long)nearest,
+            (long long)((int64_t)(uintptr_t)site - (int64_t)nearest),
+            n_insn_starts);
+  return best;
+}
+
 /* ---- persistent AOT metadata -------------------------------------
  * The discovery passes below are the expensive part of loading a large
  * module. Their complete output (syscall sites, %fs/%gs descriptors,
  * prefix candidates, branch targets and immediate patches) is serialized
  * into the cache keyed by the SHA-256 of the segment bytes, and every
  * entry is validated against those bytes before use. */
-#define AOT_META_SCHEMA 1u
+#define AOT_META_SCHEMA 2u
 
 struct aot_w {
   uint8_t *p;
@@ -2368,13 +2843,6 @@ static uint32_t aot_config_word(void) {
   uint32_t f = 0;
   if (getenv("ELFONMAC_NO_IMM"))
     f |= 1;
-  if (getenv("ELFONMAC_DIRECT_PATCH"))
-    f |= 2;
-  const char *tm = getenv("ELFONMAC_SYSCALL_TRAP");
-  if (tm && !strcmp(tm, "int3"))
-    f |= 4;
-  if (tm && !strcmp(tm, "ud2"))
-    f |= 8;
   return f;
 }
 
@@ -2527,8 +2995,65 @@ static int aot_meta_restore(uint8_t *seg, size_t size, uint64_t *sites,
   return 1;
 }
 
+/* Linear decode used when the patch metadata came from the AOT cache:
+ * the window search still needs instruction boundaries and the targets of
+ * real branches.  Runs before anything is patched. */
+static void scan_instruction_boundaries(uint8_t *seg, size_t size) {
+  csh h;
+  if (cs_open(CS_ARCH_X86, CS_MODE_64, &h) != CS_ERR_OK)
+    return;
+  cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
+  int ranges = n_exec_ranges ? n_exec_ranges : 1;
+  for (int ri = 0; ri < ranges; ri++) {
+    uint64_t vaddr = n_exec_ranges ? exec_ranges[ri].addr : img_vmin;
+    size_t rsize = n_exec_ranges ? exec_ranges[ri].size : size;
+    if (vaddr < img_vmin || vaddr + rsize > img_vmax)
+      continue;
+    uint8_t *base = (uint8_t *)(uintptr_t)(img_vmin + (uint64_t)img_bias);
+    uint64_t seg_vaddr = img_vmin + (uint64_t)(seg - base);
+    uint8_t *start = seg + (vaddr - seg_vaddr);
+    if (rsize > size || start < seg || start >= seg + size ||
+        rsize > size - (size_t)(start - seg))
+      continue;
+    cs_insn *ins = cs_malloc(h);
+    if (!ins)
+      continue;
+    uint8_t *p = start;
+    size_t rem = rsize;
+    uint64_t a = vaddr;
+    while (rem) {
+      uint8_t *ip = p;
+      const uint8_t *ca = p;
+      size_t crem = rem;
+      uint64_t caddr = a;
+      if (!cs_disasm_iter(h, &ca, &crem, &caddr, ins)) {
+        p++; rem--; a++;
+        continue;
+      }
+      p = (uint8_t *)ca; rem = crem; a = caddr;
+      insn_starts_add((uint64_t)(uintptr_t)ip);
+      if ((cs_insn_group(h, ins, CS_GRP_JUMP) ||
+           cs_insn_group(h, ins, CS_GRP_CALL)) && ins->detail) {
+        cs_x86 *bx = &ins->detail->x86;
+        for (int oi = 0; oi < bx->op_count; oi++)
+          if (bx->operands[oi].type == X86_OP_IMM) {
+            record_real_branch_target((uint64_t)bx->operands[oi].imm +
+                                      (uint64_t)img_bias);
+            break;
+          }
+      }
+    }
+    cs_free(ins, 1);
+  }
+  cs_close(&h);
+  if (n_insn_starts > 1)
+    qsort(insn_starts, n_insn_starts, sizeof(*insn_starts), cmp_u64);
+  real_targets_ready = 1;
+}
+
 void arch_patch_segment(void *seg, size_t size) {
   init_jit();
+  insn_starts_reset();
   if (!hook_stack_top) {
     void *p = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -2537,11 +3062,8 @@ void arch_patch_segment(void *seg, size_t size) {
     hook_stack_top = ((uint64_t)p + 1024 * 1024 - 16) & ~0xFULL;
     tls_hook_stack = hook_stack_top - 256;
   }
-  /* Handler de SIGTRAP ativo em todo processo que execute codigo
-   * patcheado: hook_stack_top pode ter sido herdado (fork) e entao o
-   * bloco acima nao roda, deixando o crash_handler como handler. */
-  install_trap_handler((void *)(uintptr_t)hook_stack_top);
-
+  /* SIGTRAP remains for TLS fixups only, never for syscalls. */
+  install_tls_trap_handler();
 
   /* Capstone: lista de imediatos absolutos antes de qualquer patch */
   static imm_patch_t imms[16384], fsimms[262144];
@@ -2549,11 +3071,10 @@ void arch_patch_segment(void *seg, size_t size) {
   static uint64_t sites[16384];
   n_branch_targets = 0;
   branch_targets_full = 0;
+  n_real_branch_targets = 0;
+  real_branch_targets_full = 0;
+  real_targets_ready = 0;
   n_syscall_prefixes = 0;
-  const char *direct_mode = getenv("ELFONMAC_DIRECT_PATCH");
-  const char *trap_mode = getenv("ELFONMAC_SYSCALL_TRAP");
-  int direct_enabled = !ud2_enabled && (!direct_mode || strcmp(direct_mode, "0")) &&
-                       (!trap_mode || strcmp(trap_mode, "int3"));
   size_t nsites = 0;
   int aot_hit = aot_meta_restore(seg, size, sites, &nsites, imms, &nimms, fsimms, &nfs);
   if (!aot_hit) {
@@ -2561,90 +3082,135 @@ void arch_patch_segment(void *seg, size_t size) {
     if (getenv("ELFONMAC_NO_IMM"))
       nimms = 0;
     nsites = collect_code_info(seg, size, sites, 16384, fsimms, 262144, &nfs);
+    /* Executable ranges may be visited out of address order. */
+    if (n_insn_starts > 1)
+      qsort(insn_starts, n_insn_starts, sizeof(*insn_starts), cmp_u64);
+    real_targets_ready = 1;
     aot_meta_save(seg, size, sites, nsites, imms, nimms, fsimms, nfs);
+  } else {
+    scan_instruction_boundaries((uint8_t *)seg, size);
   }
   if (nfs == 262144)
     fprintf(stderr, "[JIT] FS patch list full; some %%fs sites left unpatched\n");
-  size_t hooks_here = 0, traps_here = 0, prefix_hooks = 0;
+  size_t hooks_here = 0, stolen_here = 0, prefix_hooks = 0;
+  g_tls_traps = 0;
+  /* Highest guest address already written by a patch in this segment.
+   * A backward window must start at or after it. */
+  uint64_t patched_end = 0;
   for (size_t i = 0; i < nsites; i++) {
     uint8_t *p = seg + (sites[i] - (uint64_t)seg);
-      if (getenv("ELFONMAC_DEBUG") && (p[0] == 0xE9 || p[0] == 0xCC))
-        fprintf(stderr, "[JIT-ODD] site=%p first=%02x second=%02x\n", p, p[0],
-                p[1]);
+    if (getenv("ELFONMAC_DEBUG") && (p[0] == 0xE9 || p[0] == 0xCC))
+      fprintf(stderr, "[JIT-ODD] site=%p first=%02x second=%02x\n", p, p[0],
+              p[1]);
     /* Overlapping executable ranges may report an already patched site. */
     if (p[0] != 0x0F || p[1] != 0x05)
       continue;
-    size_t tlen = 0;
+    size_t tlen = 0, tcopy = 0;
     uint64_t tret = 0;
     int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
     size_t off = (size_t)(p - (uint8_t *)seg);
-    int prefix_ok = direct_enabled && off >= 5 && p[-5] == 0xB8 &&
+    /* Replay a complete `mov eax,imm32' in the trampoline and jump from
+     * the MOV, leaving only NOPs at the syscall. */
+    int prefix_ok = off >= 5 && p[-5] == 0xB8 &&
                     has_syscall_prefix(sites[i]) &&
                     in_exec_range(sites[i] - 5, sites[i] + 2) &&
-                    !has_incoming_branch(sites[i] - 4, sites[i]) &&
-                    !patch_overlaps(off - 5, off, imms, nimms) &&
-                    !patch_overlaps(off - 5, off, fsimms, nfs);
+                    !has_incoming_real_branch(sites[i] - 4, sites[i] + 2) &&
+                    !patch_overlaps(off - 5, off + 2, imms, nimms) &&
+                    !patch_overlaps(off - 5, off + 2, fsimms, nfs);
     int64_t prefix_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)p;
     if (prefix_ok && prefix_delta >= INT32_MIN && prefix_delta <= INT32_MAX) {
-      if (n_trap_sites >= MAX_TRAP_SITES ||
-          (jit_cur - jit_base) + TRAMP_SIZE + 5 > JIT_SIZE)
+      if ((jit_cur - jit_base) + TRAMP_SIZE + 5 > JIT_SIZE)
         die("JIT prefix capacity exhausted");
       uint8_t *prefix = jit_cur;
       memcpy(jit_cur, p - 5, 5); /* mov eax, syscall number */
       jit_cur += 5;
-      uint8_t *tramp = build_trampoline(hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-      trap_sites[n_trap_sites] = (struct eom_trap_site){
-          (uintptr_t)p, (uintptr_t)tramp, EOM_TRAP_X86_INT3};
-      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-      p[0] = 0xCC;
+      build_trampoline(hook_stack_top, (uint64_t)p + 2, p + 2, 0);
+      p[0] = 0x90;
       p[1] = 0x90;
       int32_t rel = (int32_t)((int64_t)(uintptr_t)prefix - (int64_t)(uintptr_t)p);
       p[-5] = 0xE9;
       memcpy(p - 4, &rel, 4);
+      if (sites[i] + 2 > patched_end)
+        patched_end = sites[i] + 2;
       ++prefix_hooks;
       continue;
     }
-    int safe_tail = direct_enabled &&
-                    jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
-                    size - off >= 5 &&
-                    trampoline_tail(seg, size, sites[i], &tlen, &tret) &&
-                    in_exec_range(sites[i], tret) &&
-                    !has_incoming_branch(sites[i] + 2, tret) &&
+    int tail_ok = steal_tail(seg, size, sites[i] + 2, 3, &tlen, &tcopy, &tret);
+    int safe_tail = jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
+                    size - off >= 5 && tail_ok &&
+                    in_exec_range(sites[i], sites[i] + 2 + tlen) &&
+                    (tret == sites[i] + 2 + tlen || in_exec_range(tret, tret + 1)) &&
+                    !has_incoming_real_branch(sites[i] + 2, sites[i] + 2 + tlen) &&
                     !patch_overlaps(off + 2, off + 2 + tlen, imms, nimms) &&
                     !patch_overlaps(off + 2, off + 2 + tlen, fsimms, nfs);
-    if (!safe_tail) {
-      /* binario real: int3 nao sobrescreve instrucoes; o handler entra
-       * numa trampoline JIT gerada para este site. */
-      if (n_trap_sites >= MAX_TRAP_SITES ||
-          (jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
-        die("JIT trap capacity exhausted");
-      uint8_t *tramp = build_trampoline(
-          hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-      trap_sites[n_trap_sites] = (struct eom_trap_site){
-          (uintptr_t)p, (uintptr_t)tramp,
-          ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
-      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-      p[0] = ud2_enabled ? 0x0F : 0xCC;
-      p[1] = ud2_enabled ? 0x0B : 0x90;
-      traps_here++;
+    if (safe_tail) {
+      if ((jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
+        die("JIT region exhausted");
+      uint8_t *tramp = build_trampoline(hook_stack_top, tret, p + 2, tcopy);
+      int32_t rel = (int32_t)((int64_t)tramp - ((int64_t)p + 5));
+      p[0] = 0xE9;
+      memcpy(p + 1, &rel, 4);
+      for (size_t k = 5; k < 2 + tlen; ++k)
+        p[k] = 0x90;
+      if (n_direct_patches < 16384) {
+        direct_patches[n_direct_patches].site = sites[i];
+        direct_patches[n_direct_patches].tail_addr = g_last_tail_addr;
+        n_direct_patches++;
+      }
+      if (sites[i] + 2 + tlen > patched_end)
+        patched_end = sites[i] + 2 + tlen;
+      hooks_here++;
       continue;
     }
-
-    if ((jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
-      die("JIT region exhausted");
-
-    uint8_t *tramp = build_trampoline(hook_stack_top, tret, p + 2, tlen);
-    int32_t rel = (int32_t)((int64_t)tramp - ((int64_t)p + 5));
-    p[0] = 0xE9;
-    memcpy(p + 1, &rel, 4);
-    for (size_t k = 5; k < 2 + tlen; ++k)
-      p[k] = 0x90;
-    if (n_direct_patches < 16384) {
-      direct_patches[n_direct_patches].site = sites[i];
-      direct_patches[n_direct_patches].tail_addr = g_last_tail_addr;
-      n_direct_patches++;
+    /* No room after the syscall: steal whole instructions before it and
+     * replay them in the JIT before entering the trampoline. */
+    uint8_t *b = find_backward_window((uint8_t *)seg, p, jit_cur, 2);
+    if (!b && getenv("ELFONMAC_VERBOSE"))
+      fprintf(stderr, "[STEAL] no window for %p (boundaries=%zu)\n",
+              (void *)p, n_insn_starts);
+    if (b) {
+      size_t boff = (size_t)(b - (uint8_t *)seg);
+      int64_t rel = (int64_t)(uintptr_t)jit_cur - ((int64_t)(uintptr_t)b + 5);
+      int ok = rel >= INT32_MIN && rel <= INT32_MAX &&
+               (jit_cur - jit_base) + TRAMP_SIZE + (size_t)(p - b) + 5 <= JIT_SIZE &&
+               !patch_overlaps(boff, off + 2, imms, nimms) &&
+               !patch_overlaps(boff, off + 2, fsimms, nfs) &&
+               (uint64_t)(uintptr_t)b >= patched_end;
+      if (!ok && getenv("ELFONMAC_VERBOSE"))
+        fprintf(stderr,
+                "[STEAL] %p window %p rejected rel=%lld overlap_imm=%d "
+                "overlap_fs=%d prev=%d\n",
+                (void *)p, (void *)b, (long long)rel,
+                (int)patch_overlaps(boff, off + 2, imms, nimms),
+                (int)patch_overlaps(boff, off + 2, fsimms, nfs),
+                (int)(i != 0 && sites[i - 1] + 5 > (uint64_t)(uintptr_t)b));
+      if (ok) {
+        relocate_window(jit_cur, b, (size_t)(p - b));
+        jit_cur += (size_t)(p - b);
+        build_trampoline(hook_stack_top, (uint64_t)p + 2, p + 2, 0);
+        int32_t rel32 = (int32_t)rel;
+        b[0] = 0xE9;
+        memcpy(b + 1, &rel32, 4);
+        for (size_t k = 5; k < (size_t)(p - b) + 2; ++k)
+          b[k] = 0x90;
+        if (sites[i] + 2 > patched_end)
+          patched_end = sites[i] + 2;
+        stolen_here++;
+        continue;
+      }
     }
-    hooks_here++;
+    fprintf(stderr,
+            "[JIT] unsupported x86 syscall at %p (image offset %#zx): no safe "
+            "direct trampoline window or rel32 range\n",
+            (void *)p, off);
+    if (getenv("ELFONMAC_VERBOSE")) {
+      uint8_t *d = p - 32;
+      fprintf(stderr, "[JIT] bytes:");
+      for (int k = 0; k < 48; k++)
+        fprintf(stderr, "%s%02x", d + k == p ? " |" : " ", d[k]);
+      fprintf(stderr, "\n");
+    }
+    die("unpatchable syscall site");
   }
 
 
@@ -2665,6 +3231,9 @@ void arch_patch_segment(void *seg, size_t size) {
     memcpy(site + 1, &rel, 4);
     for (size_t k = 5; k < m->len; k++)
       site[k] = 0x90; /* nop no espaco restante */
+    uint64_t e = (uint64_t)(uintptr_t)site + (m->len > 5 ? m->len : 5);
+    if (e > patched_end)
+      patched_end = e;
   }
   for (size_t i = 0; i < nfs; i++) {
     imm_patch_t *m = &fsimms[i];
@@ -2675,9 +3244,32 @@ void arch_patch_segment(void *seg, size_t size) {
        * copy the memory side from C, where guest_fs_base is available. */
       const fs_access_t *access = (const fs_access_t *)(uintptr_t)m->addr;
       int load = !access->store;
+      uint8_t *b = NULL;
+      int trap = 0;
+      if (m->len < 5) {
+        b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
+        if (b) {
+          size_t boff = (size_t)(b - (uint8_t *)seg);
+          /* No instruction boundary can exist inside this decoded
+           * instruction, so only the window itself and earlier patches
+           * need checking. */
+          if (patch_overlaps(boff, m->off + m->len, imms, nimms) ||
+              patch_overlaps(boff, m->off, fsimms, nfs) ||
+              (uint64_t)(uintptr_t)b < patched_end)
+            b = NULL;
+        }
+        if (!b)
+          trap = 1;
+      }
       /* Allow the emitter's full capacity plus the SSE spill/restore wrappers. */
-      if ((jit_cur - jit_base) + TRAMP_SIZE + 64 > JIT_SIZE)
+      if ((jit_cur - jit_base) + TRAMP_SIZE + 64 +
+              (b ? (size_t)(site - b) : 0) > JIT_SIZE)
         die("JIT region exhausted (FS SSE)");
+      uint8_t *entry = jit_cur;
+      if (b) {
+        relocate_window(jit_cur, b, (size_t)(site - b));
+        jit_cur += (size_t)(site - b);
+      }
       uint8_t *prefix = jit_cur;
       emit_fs_sse_stack_adjust(&jit_cur, -FS_SSE_STACK_SPACE);
       if (!load)
@@ -2705,75 +3297,186 @@ void arch_patch_segment(void *seg, size_t size) {
       jit_cur += tn;
       int32_t trel = (int32_t)((int64_t)tramp - ((int64_t)to_tramp + 5));
       memcpy(to_tramp + 1, &trel, 4);
-      int64_t rel = (int64_t)prefix - ((int64_t)site + 5);
-      if (m->len >= 5 && rel >= INT32_MIN && rel <= INT32_MAX &&
-          !has_incoming_branch((uintptr_t)site + 1, (uintptr_t)site + m->len)) {
+      if (!b && trap) {
+        register_tls_trap(site, prefix);
+        if ((uint64_t)(uintptr_t)site + 2 > patched_end)
+          patched_end = (uint64_t)(uintptr_t)site + 2;
+        continue;
+      }
+      if (!b) {
+        int64_t rel = (int64_t)prefix - ((int64_t)site + 5);
+        if (rel < INT32_MIN || rel > INT32_MAX)
+          die("FS SSE jump out of range");
         int32_t rel32 = (int32_t)rel;
         site[0] = 0xE9;
         memcpy(site + 1, &rel32, sizeof(rel32));
         for (size_t k = 5; k < m->len; k++)
           site[k] = 0x90;
       } else {
-        if (n_trap_sites >= MAX_TRAP_SITES)
-          die("FS SSE trap capacity");
-        trap_sites[n_trap_sites] = (struct eom_trap_site){
-            (uintptr_t)site, (uintptr_t)prefix,
-            ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
-        __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-        site[0] = ud2_enabled ? 0x0f : 0xcc;
-        site[1] = ud2_enabled ? 0x0b : 0x90;
+        int64_t rel = (int64_t)(uintptr_t)entry - ((int64_t)(uintptr_t)b + 5);
+        if (rel < INT32_MIN || rel > INT32_MAX)
+          die("FS SSE stolen jump out of range");
+        int32_t rel32 = (int32_t)rel;
+        b[0] = 0xE9;
+        memcpy(b + 1, &rel32, sizeof(rel32));
+        for (size_t k = 5; k < (size_t)(site - b) + m->len; k++)
+          b[k] = 0x90;
       }
+      if ((uint64_t)(uintptr_t)site + m->len > patched_end)
+        patched_end = (uint64_t)(uintptr_t)site + m->len;
       continue;
     }
     if (m->op == 9) {
+      uint64_t resume = (uint64_t)(site + m->len);
+      uint64_t tret = resume;
+      const uint8_t *ftail = NULL;
+      size_t ftail_len = 0, fsteal = 0;
+      uint8_t *b = NULL;
+      int trap = 0;
+      if (m->len < 5) {
+        size_t st = 0, cp = 0;
+        uint64_t cand = resume;
+        /* Only adopt the stolen-tail resume address when the tail is really
+         * replayed; a rejected steal must leave tret at the instruction end
+         * or the guest resumes in the middle of the next instruction. */
+        if (steal_tail(seg, size, resume, 5 - m->len, &st, &cp, &cand) &&
+            in_exec_range(resume, resume + st) &&
+            !has_incoming_real_branch(resume, resume + st) &&
+            !patch_overlaps(m->off + m->len, m->off + m->len + st, imms, nimms) &&
+            !patch_overlaps(m->off + m->len, m->off + m->len + st, fsimms, nfs)) {
+          ftail = site + m->len;
+          ftail_len = cp;
+          fsteal = st;
+          tret = cand;
+        } else {
+          b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
+          if (b) {
+            size_t boff = (size_t)(b - (uint8_t *)seg);
+            if (patch_overlaps(boff, m->off + m->len, imms, nimms) ||
+                patch_overlaps(boff, m->off, fsimms, nfs) ||
+                (uint64_t)(uintptr_t)b < patched_end)
+              b = NULL;
+          }
+          if (!b)
+            trap = 1;
+        }
+      }
+      uint8_t *entry = jit_cur;
+      if (b) {
+        relocate_window(jit_cur, b, (size_t)(site - b));
+        jit_cur += (size_t)(site - b);
+      }
       uint8_t *tramp = jit_cur;
       size_t n = eom_x86_emit(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
                               (uintptr_t)elfonmac_get_hook_stack, (uintptr_t)fs_access,
-                              m->addr, 0, ret, NULL, 0, NULL);
+                              m->addr, 0, tret, ftail, ftail_len, NULL);
       if (!n)
         die("FS trampoline capacity");
       jit_cur += n;
-      int64_t delta = (int64_t)tramp - ((int64_t)site + 5);
-      /* Same direct-jump scheme the simple FS helpers use: no signal round
-       * trip per access when the instruction is long enough and nothing
-       * branches into the middle of the instruction. Its first byte
-       * remains a valid entry point for the replacement jump. */
-      if (m->len >= 5 && delta >= INT32_MIN && delta <= INT32_MAX &&
-          !has_incoming_branch((uint64_t)(uintptr_t)site + 1,
-                               (uint64_t)(uintptr_t)site + m->len)) {
+      size_t cover = m->len + fsteal;
+      if (!b && trap) {
+        register_tls_trap(site, tramp);
+        if ((uint64_t)(uintptr_t)site + 2 > patched_end)
+          patched_end = (uint64_t)(uintptr_t)site + 2;
+        continue;
+      }
+      if (!b) {
+        int64_t delta = (int64_t)tramp - ((int64_t)site + 5);
+        if (delta < INT32_MIN || delta > INT32_MAX)
+          die("FS jump out of range");
         int32_t rel = (int32_t)delta;
         site[0] = 0xE9;
         memcpy(site + 1, &rel, 4);
-        for (size_t k = 5; k < m->len; k++)
+        for (size_t k = 5; k < cover; k++)
           site[k] = 0x90;
-        continue;
+      } else {
+        int64_t delta = (int64_t)(uintptr_t)entry - ((int64_t)(uintptr_t)b + 5);
+        if (delta < INT32_MIN || delta > INT32_MAX)
+          die("FS stolen jump out of range");
+        int32_t rel = (int32_t)delta;
+        b[0] = 0xE9;
+        memcpy(b + 1, &rel, 4);
+        for (size_t k = 5; k < (size_t)(site - b) + m->len; k++)
+          b[k] = 0x90;
       }
-      if (n_trap_sites >= MAX_TRAP_SITES) {
-        fprintf(stderr, "[FS] capacity sites=%d used=%zu emitted=%zu\n",
-                n_trap_sites, (size_t)(jit_cur-jit_base), n);
-        die("FS trampoline capacity");
-      }
-      trap_sites[n_trap_sites] = (struct eom_trap_site){
-          (uintptr_t)site, (uintptr_t)tramp,
-          ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
-      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-      site[0] = ud2_enabled ? 0x0f : 0xcc;
-      site[1] = ud2_enabled ? 0x0b : 0x90;
+      if ((uint64_t)(uintptr_t)site + cover > patched_end)
+        patched_end = (uint64_t)(uintptr_t)site + cover;
       continue;
     }
-    void *h = m->op ? emit_fs_arith_helper(m->reg, m->disp, m->op, ret, m->seg)
-                   : emit_fs_helper(m->reg, m->disp, ret, m->seg);
-    int64_t delta=(int64_t)h-((int64_t)site+5);
-    if(delta<INT32_MIN||delta>INT32_MAX)die("x86 FS helper out of range");
-    int32_t rel=(int32_t)delta;
-    site[0] = 0xE9;
-    memcpy(site + 1, &rel, 4);
-    for (size_t k = 5; k < m->len; k++)
-      site[k] = 0x90;
+    uint64_t resume = (uint64_t)(site + m->len);
+    uint64_t tret = resume;
+    const uint8_t *ftail = NULL;
+    size_t ftail_len = 0, fsteal = 0;
+    uint8_t *b = NULL;
+    int trap = 0;
+    if (m->len < 5) {
+      size_t st = 0, cp = 0;
+      uint64_t cand = resume;
+      if (steal_tail(seg, size, resume, 5 - m->len, &st, &cp, &cand) &&
+          in_exec_range(resume, resume + st) &&
+          !has_incoming_real_branch(resume, resume + st) &&
+          !patch_overlaps(m->off + m->len, m->off + m->len + st, imms, nimms) &&
+          !patch_overlaps(m->off + m->len, m->off + m->len + st, fsimms, nfs)) {
+        ftail = site + m->len;
+        ftail_len = cp;
+        fsteal = st;
+        tret = cand;
+      } else {
+        b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
+        if (b) {
+          size_t boff = (size_t)(b - (uint8_t *)seg);
+          if (patch_overlaps(boff, m->off + m->len, imms, nimms) ||
+              patch_overlaps(boff, m->off, fsimms, nfs) ||
+              (uint64_t)(uintptr_t)b < patched_end)
+            b = NULL;
+        }
+        if (!b)
+          trap = 1;
+      }
+    }
+    uint8_t *entry = jit_cur;
+    if (b) {
+      relocate_window(jit_cur, b, (size_t)(site - b));
+      jit_cur += (size_t)(site - b);
+    }
+    void *h = m->op
+                  ? emit_fs_arith_helper(m->reg, m->disp, m->op, tret, m->seg,
+                                         ftail, ftail_len)
+                  : emit_fs_helper(m->reg, m->disp, tret, m->seg, ftail, ftail_len);
+    size_t cover = m->len + fsteal;
+    if (!b && trap) {
+      register_tls_trap(site, h);
+      if ((uint64_t)(uintptr_t)site + 2 > patched_end)
+        patched_end = (uint64_t)(uintptr_t)site + 2;
+      continue;
+    }
+    if (!b) {
+      int64_t delta=(int64_t)h-((int64_t)site+5);
+      if(delta<INT32_MIN||delta>INT32_MAX)die("x86 FS helper out of range");
+      int32_t rel=(int32_t)delta;
+      site[0] = 0xE9;
+      memcpy(site + 1, &rel, 4);
+      for (size_t k = 5; k < cover; k++)
+        site[k] = 0x90;
+    } else {
+      int64_t delta=(int64_t)(uintptr_t)entry-((int64_t)(uintptr_t)b+5);
+      if(delta<INT32_MIN||delta>INT32_MAX)die("x86 FS stolen jump out of range");
+      int32_t rel=(int32_t)delta;
+      b[0] = 0xE9;
+      memcpy(b + 1, &rel, 4);
+      for (size_t k = 5; k < (size_t)(site - b) + m->len; k++)
+        b[k] = 0x90;
+    }
+    uint64_t e = (uint64_t)(uintptr_t)site + cover;
+    if (e > patched_end)
+      patched_end = e;
   }
   if (elfonmac_verbose)
-    fprintf(stderr, "[JIT] %zu direct tail, %zu direct prefix, %zu %s-only, %zu immediates, %zu TLS(FS)\n",
-            hooks_here, prefix_hooks, traps_here, ud2_enabled ? "ud2" : "int3", nimms, nfs);
+    fprintf(stderr,
+            "[JIT] %zu direct tail, %zu direct prefix, %zu stolen, %zu TLS "
+            "breakpoints, %zu immediates, %zu TLS(FS)\n",
+            hooks_here, prefix_hooks, stolen_here, g_tls_traps, nimms, nfs);
+  insn_starts_reset();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2781,7 +3484,7 @@ void arch_patch_segment(void *seg, size_t size) {
 /* ------------------------------------------------------------------ */
 __attribute__((naked, noreturn)) static void enter_linux(uint64_t entry,
                                                          uint64_t rsp) {
-  __asm__ volatile("mov %rsi, %rsp\n\tjmp *%rdi\n\tud2");
+  __asm__ volatile("mov %rsi, %rsp\n\tjmp *%rdi");
 }
 
 void arch_enter(void *entry, int argc, const char **argv) {

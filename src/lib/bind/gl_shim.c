@@ -5,6 +5,18 @@
  */
 #include "common.h"
 
+#ifndef EOM_GL_SHIM_HOST_TEST
+/* Toolkits such as freeglut resolve GL entry points through RTLD_DEFAULT.
+ * If this shim was mapped outside the global scope those lookups return
+ * NULL and the app jumps to address zero.  Promote the already-loaded
+ * object once at load time.  musl: RTLD_LAZY=1, RTLD_NOLOAD=4,
+ * RTLD_GLOBAL=0x100. */
+extern void *dlopen(const char *, int);
+__attribute__((constructor)) static void eom_gl_promote_global(void) {
+  dlopen("libGL.so.1", 1 | 4 | 0x100);
+}
+#endif
+
 typedef float GLfloat;
 typedef double GLdouble;
 typedef int GLint;
@@ -40,7 +52,8 @@ enum {
   MULTMATRIXD,LOADMATRIXD,ORTHO,
   SCALEF,COLOR3D,COLOR3UB,COLOR4UBV,GETTEXIMAGE,TEXCOORD2I,TEXENVFV,VERTEX2D,
   GENERIC=250,GENERIC_STUB,CREATE_CONTEXT,EGL_MAKECURRENT,EGL_SWAP,GLX_CURRENT,GLX_BIND,
-  EGL_IMAGE_TEXTURE
+  EGL_IMAGE_TEXTURE,
+  TEXGENI=263, LIGHTMODELI=264, CLIPPLANE=265
 };
 extern char *getenv(const char *);
 extern int dprintf(int, const char *, ...);
@@ -425,7 +438,7 @@ GLXContext glXCreateContextAttribsARB(void *d,GLXFBConfig c,GLXContext sh,int di
    * version-less request keeps the legacy context. */
   if (major == 0 || major < 3)
     return (GLXContext)1;
-  if (!gl_call(CREATE_CONTEXT,0,0,0,0,0,0))
+  if (!gl_call(CREATE_CONTEXT,1,0,0,0,0,0))
     return 0;
   return EOM_CORE_CONTEXT;
 }
@@ -489,9 +502,25 @@ int glXGetSyncValuesOML(void *d,GLXDrawable w,long long *ust,long long *msc,long
   (void)d;(void)w;if(ust)*ust=0;if(msc)*msc=0;if(sbc)*sbc=0;return 0;
 }
 char *glXGetScreenDriver(void *d,int scr){(void)d;(void)scr;return (char *)"swrast";}
+/* GLX_SGI_video_sync: a monotonic frame counter. There is no host refresh
+ * source to wait on, so the counter advances on each query/wait. */
+static unsigned g_video_sync_count;
+int glXGetVideoSyncSGI(unsigned *count){
+  g_video_sync_count++;
+  if(count)*count=g_video_sync_count;
+  return 0;
+}
+int glXWaitVideoSyncSGI(int divisor,int remainder,unsigned *count){
+  if(divisor>0){
+    unsigned d=(unsigned)divisor, rem=(unsigned)remainder;
+    while((g_video_sync_count%d)!=rem)g_video_sync_count++;
+  }
+  if(count)*count=g_video_sync_count;
+  return 0;
+}
 const char *glXQueryExtensionsString(void *d,int s){
   (void)d;(void)s;
-  return "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile";
+  return "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile GLX_SGI_video_sync";
 }
 int glXQueryDrawable(void *d,GLXDrawable w,int attr,unsigned int *v){
   (void)d;(void)w;(void)attr;if(v)*v=0;return 1;
@@ -519,13 +548,19 @@ GLXContext glXCreateContextAttribsARB(void *, GLXFBConfig, GLXContext, int,
 int glXIsDirect(void *, GLXContext);
 void *glXGetProcAddressARB(const char *);
 void *glXGetProcAddress(const char *);
+int glXGetVideoSyncSGI(unsigned *);
+int glXWaitVideoSyncSGI(int, int, unsigned *);
 int glXGetSwapIntervalMESA(void);
 int glXSwapIntervalMESA(int);
 int glXSwapIntervalSGI(int);
 int glXSwapIntervalEXT(void *, Window, int);
+void glRasterPos2f(GLfloat, GLfloat);
+void glListBase(GLuint);
+void glCallLists(GLsizei, GLenum, const void *);
 #define EOM_GL_PROC(f) {#f,(void *)f}
 static const struct { const char *name; void *fn; } gl_procs[] = {
   EOM_GL_PROC(glBegin), EOM_GL_PROC(glCallList), EOM_GL_PROC(glClear),
+  EOM_GL_PROC(glRasterPos2f), EOM_GL_PROC(glListBase), EOM_GL_PROC(glCallLists),
   EOM_GL_PROC(glColor3f), EOM_GL_PROC(glDeleteLists), EOM_GL_PROC(glDisable),
   EOM_GL_PROC(glDrawBuffer), EOM_GL_PROC(glEnable), EOM_GL_PROC(glEnd),
   EOM_GL_PROC(glEndList), EOM_GL_PROC(glFlush), EOM_GL_PROC(glFrustum),
@@ -578,6 +613,7 @@ static const struct { const char *name; void *fn; } glx_procs[] = {
   EOM_GL_PROC(glXCreatePixmap), EOM_GL_PROC(glXDestroyPixmap),
   EOM_GL_PROC(glXBindTexImageEXT), EOM_GL_PROC(glXReleaseTexImageEXT),
   EOM_GL_PROC(glXGetMscRateOML), EOM_GL_PROC(glXGetSyncValuesOML),
+  EOM_GL_PROC(glXGetVideoSyncSGI), EOM_GL_PROC(glXWaitVideoSyncSGI),
   EOM_GL_PROC(glXGetScreenDriver),
   EOM_GL_PROC(glXQueryExtensionsString),
   EOM_GL_PROC(glXQueryDrawable), EOM_GL_PROC(glXQueryExtension),
@@ -1116,6 +1152,13 @@ void *eglGetProcAddress(const char *name) {
     };
     for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++)
       if (eom_name_eq(name, table[i].name)) { r = table[i].fn; break; }
+    if (!r) {
+      /* Some EGL entry points (eglCreateImageKHR, ...) are implemented by
+       * libEGL, which is a separate guest object; look them up at runtime
+       * instead of failing the query. */
+      extern void *dlsym(void *, const char *);
+      r = dlsym((void *)0, name);
+    }
   }
   if (getenv("GLPROCDBG")) dprintf(2, "[EGL-PROC] %s -> %p\n", name, r);
   return r;
@@ -1233,6 +1276,25 @@ GLES_VOID(glUniformMatrix3fv,
               : 0;                                                                          \
   }
 
+/* Legacy fixed-function entry points that the guest linkers still expect
+ * from libGL.so.1 (xfont and old toolkits).  Forwarded like GLES_FWD. */
+void glRasterPos2f(GLfloat x, GLfloat y) {
+  void *fn = generic_stub("glRasterPos2f");
+  if (fn) ((void (*)(GLfloat, GLfloat))fn)(x, y);
+}
+void glListBase(GLuint base) {
+  void *fn = generic_stub("glListBase");
+  if (fn) ((void (*)(GLuint))fn)(base);
+}
+void glCallLists(GLsizei n, GLenum type, const void *lists) {
+  void *fn = generic_stub("glCallLists");
+  if (fn) ((void (*)(GLsizei, GLenum, const void *))fn)(n, type, lists);
+}
+void glXUseXFont(u64 font, int first, int count, int listBase) {
+  void *fn = generic_stub("glXUseXFont");
+  if (fn) ((void (*)(u64, int, int, int))fn)(font, first, count, listBase);
+}
+
 GLES_FWD(glBeginQuery) GLES_FWD(glBeginTransformFeedback) GLES_FWD(glBindBufferBase)
 GLES_FWD(glBindBufferRange) GLES_FWD(glBindFramebuffer) GLES_FWD(glBindRenderbuffer)
 GLES_FWD(glBindSampler) GLES_FWD(glBindTransformFeedback) GLES_FWD(glBlendEquation)
@@ -1257,7 +1319,16 @@ GLES_FWD(glGetInteger64v) GLES_FWD(glGetIntegeri_v) GLES_FWD(glGetInternalformat
 GLES_FWD(glGetProgramBinary) GLES_FWD(glGetQueryiv) GLES_FWD(glGetQueryObjectuiv)
 GLES_FWD(glGetRenderbufferParameteriv) GLES_FWD(glGetSamplerParameterfv) GLES_FWD(glGetSamplerParameteriv)
 GLES_FWD(glGetShaderPrecisionFormat) GLES_FWD(glGetShaderSource) GLES_FWD(glGetStringi)
-GLES_FWD(glGetSynciv) GLES_FWD(glGetTexParameterfv) GLES_FWD(glGetTexParameteriv)
+GLES_FWD(glGetSynciv) GLES_FWD(glGetTexParameterfv) GLES_FWD(glGetTexParameteriv) GLES_FWD(glTexBuffer)
+GLES_FWD(glProgramEnvParameter4dARB) GLES_FWD(glProgramEnvParameter4dvARB)
+GLES_FWD(glProgramEnvParameter4fARB) GLES_FWD(glProgramEnvParameter4fvARB)
+GLES_FWD(glProgramLocalParameter4dARB) GLES_FWD(glProgramLocalParameter4dvARB)
+GLES_FWD(glProgramLocalParameter4fARB) GLES_FWD(glProgramLocalParameter4fvARB)
+GLES_FWD(glGetProgramEnvParameterdvARB) GLES_FWD(glGetProgramEnvParameterfvARB)
+GLES_FWD(glGetProgramLocalParameterdvARB) GLES_FWD(glGetProgramLocalParameterfvARB)
+GLES_FWD(glProgramStringARB) GLES_FWD(glBindProgramARB) GLES_FWD(glGenProgramsARB)
+GLES_FWD(glDeleteProgramsARB) GLES_FWD(glGetProgramivARB) GLES_FWD(glGetProgramStringARB)
+GLES_FWD(glIsProgramARB)
 GLES_FWD(glGetTransformFeedbackVarying) GLES_FWD(glGetUniformBlockIndex) GLES_FWD(glGetUniformfv)
 GLES_FWD(glGetUniformIndices) GLES_FWD(glGetUniformiv) GLES_FWD(glGetUniformuiv)
 GLES_FWD(glGetVertexAttribfv) GLES_FWD(glGetVertexAttribIiv) GLES_FWD(glGetVertexAttribIuiv)
@@ -1285,6 +1356,64 @@ GLES_FWD(glValidateProgram) GLES_FWD(glVertexAttrib1fv) GLES_FWD(glVertexAttrib2
 GLES_FWD(glVertexAttrib3fv) GLES_FWD(glVertexAttrib4fv) GLES_FWD(glVertexAttribDivisor)
 GLES_FWD(glVertexAttribI4i) GLES_FWD(glVertexAttribI4iv) GLES_FWD(glVertexAttribI4ui)
 GLES_FWD(glVertexAttribI4uiv) GLES_FWD(glVertexAttribIPointer) GLES_FWD(glWaitSync)
+
+/* Legacy fixed-function entry points that old GLUT/Mesa demos and toolkits
+ * still resolve directly from libGL.so.1.  They are forwarded by name; the
+ * host decides whether the call is supported in the current context. */
+GLES_FWD(glAccum) GLES_FWD(glActiveTextureARB) GLES_FWD(glAreTexturesResident) GLES_FWD(glBitmap)
+GLES_FWD(glCheckFramebufferStatusEXT) GLES_FWD(glClearAccum) GLES_FWD(glClearIndex) GLES_FWD(glColor3bv)
+GLES_FWD(glColor3dv) GLES_FWD(glColor3iv) GLES_FWD(glColor3sv) GLES_FWD(glColor3ubv)
+GLES_FWD(glColor3uiv) GLES_FWD(glColor3usv) GLES_FWD(glColor4bv) GLES_FWD(glColor4dv)
+GLES_FWD(glColor4iv) GLES_FWD(glColor4sv) GLES_FWD(glColor4uiv) GLES_FWD(glColor4usv)
+GLES_FWD(glColorSubTable) GLES_FWD(glColorTable) GLES_FWD(glColorTableParameterfv) GLES_FWD(glColorTableParameteriv)
+GLES_FWD(glConvolutionFilter1D) GLES_FWD(glConvolutionFilter2D) GLES_FWD(glConvolutionParameterf) GLES_FWD(glConvolutionParameterfv)
+GLES_FWD(glConvolutionParameteri) GLES_FWD(glConvolutionParameteriv) GLES_FWD(glCopyColorSubTable) GLES_FWD(glCopyColorTable)
+GLES_FWD(glCopyConvolutionFilter1D) GLES_FWD(glCopyConvolutionFilter2D) GLES_FWD(glCopyPixels) GLES_FWD(glCopyTexImage1D)
+GLES_FWD(glCopyTexSubImage1D) GLES_FWD(glDepthRange) GLES_FWD(glDrawPixels) GLES_FWD(glEdgeFlag)
+GLES_FWD(glEdgeFlagPointer) GLES_FWD(glEdgeFlagv) GLES_FWD(glEvalCoord1dv) GLES_FWD(glEvalCoord1f)
+GLES_FWD(glEvalCoord1fv) GLES_FWD(glEvalCoord2dv) GLES_FWD(glEvalCoord2f) GLES_FWD(glEvalCoord2fv)
+GLES_FWD(glEvalMesh1) GLES_FWD(glEvalMesh2) GLES_FWD(glEvalPoint1) GLES_FWD(glEvalPoint2)
+GLES_FWD(glFeedbackBuffer) GLES_FWD(glFogiv) GLES_FWD(glFramebufferRenderbufferEXT) GLES_FWD(glGetClipPlane)
+GLES_FWD(glGetColorTable) GLES_FWD(glGetColorTableParameterfv) GLES_FWD(glGetColorTableParameteriv) GLES_FWD(glGetConvolutionFilter)
+GLES_FWD(glGetConvolutionParameterfv) GLES_FWD(glGetConvolutionParameteriv) GLES_FWD(glGetDoublev) GLES_FWD(glGetHistogram)
+GLES_FWD(glGetHistogramParameterfv) GLES_FWD(glGetHistogramParameteriv) GLES_FWD(glGetLightfv) GLES_FWD(glGetLightiv)
+GLES_FWD(glGetMapdv) GLES_FWD(glGetMapfv) GLES_FWD(glGetMapiv) GLES_FWD(glGetMaterialfv)
+GLES_FWD(glGetMaterialiv) GLES_FWD(glGetMinmax) GLES_FWD(glGetMinmaxParameterfv) GLES_FWD(glGetMinmaxParameteriv)
+GLES_FWD(glGetPixelMapfv) GLES_FWD(glGetPixelMapuiv) GLES_FWD(glGetPixelMapusv) GLES_FWD(glGetPolygonStipple)
+GLES_FWD(glGetSeparableFilter) GLES_FWD(glGetTexEnvfv) GLES_FWD(glGetTexEnviv) GLES_FWD(glGetTexGendv)
+GLES_FWD(glGetTexGenfv) GLES_FWD(glGetTexGeniv) GLES_FWD(glGetTexLevelParameterfv) GLES_FWD(glGetTexLevelParameteriv)
+GLES_FWD(glHistogram) GLES_FWD(glIndexMask) GLES_FWD(glIndexPointer) GLES_FWD(glIndexdv)
+GLES_FWD(glIndexfv) GLES_FWD(glIndexi) GLES_FWD(glIndexiv) GLES_FWD(glIndexsv)
+GLES_FWD(glIndexubv) GLES_FWD(glInitNames) GLES_FWD(glIsList) GLES_FWD(glLightModelf)
+GLES_FWD(glLightModeliv) GLES_FWD(glLighti) GLES_FWD(glLightiv) GLES_FWD(glLineStipple)
+GLES_FWD(glLoadName) GLES_FWD(glLogicOp) GLES_FWD(glMap1d) GLES_FWD(glMap1f)
+GLES_FWD(glMap2d) GLES_FWD(glMap2f) GLES_FWD(glMapGrid1d) GLES_FWD(glMapGrid1f)
+GLES_FWD(glMapGrid2d) GLES_FWD(glMapGrid2f) GLES_FWD(glMateriali) GLES_FWD(glMaterialiv)
+GLES_FWD(glMinmax) GLES_FWD(glMultiTexCoord1dvARB) GLES_FWD(glMultiTexCoord1fvARB) GLES_FWD(glMultiTexCoord1ivARB)
+GLES_FWD(glMultiTexCoord1svARB) GLES_FWD(glMultiTexCoord2dvARB) GLES_FWD(glMultiTexCoord2fvARB) GLES_FWD(glMultiTexCoord2ivARB)
+GLES_FWD(glMultiTexCoord2svARB) GLES_FWD(glMultiTexCoord3dvARB) GLES_FWD(glMultiTexCoord3fvARB) GLES_FWD(glMultiTexCoord3ivARB)
+GLES_FWD(glMultiTexCoord3svARB) GLES_FWD(glMultiTexCoord4dvARB) GLES_FWD(glMultiTexCoord4fvARB) GLES_FWD(glMultiTexCoord4ivARB)
+GLES_FWD(glMultiTexCoord4svARB) GLES_FWD(glNormal3bv) GLES_FWD(glNormal3dv) GLES_FWD(glNormal3iv)
+GLES_FWD(glNormal3sv) GLES_FWD(glPassThrough) GLES_FWD(glPixelMapfv) GLES_FWD(glPixelMapuiv)
+GLES_FWD(glPixelMapusv) GLES_FWD(glPixelStoref) GLES_FWD(glPixelTransferf) GLES_FWD(glPixelTransferi)
+GLES_FWD(glPixelZoom) GLES_FWD(glPolygonStipple) GLES_FWD(glPopClientAttrib) GLES_FWD(glPopName)
+GLES_FWD(glPrioritizeTextures) GLES_FWD(glPushClientAttrib) GLES_FWD(glPushName) GLES_FWD(glRasterPos2dv)
+GLES_FWD(glRasterPos2fv) GLES_FWD(glRasterPos2i) GLES_FWD(glRasterPos2iv) GLES_FWD(glRasterPos2sv)
+GLES_FWD(glRasterPos3dv) GLES_FWD(glRasterPos3f) GLES_FWD(glRasterPos3fv) GLES_FWD(glRasterPos3iv)
+GLES_FWD(glRasterPos3sv) GLES_FWD(glRasterPos4dv) GLES_FWD(glRasterPos4fv) GLES_FWD(glRasterPos4iv)
+GLES_FWD(glRasterPos4sv) GLES_FWD(glRectdv) GLES_FWD(glRectfv) GLES_FWD(glRecti)
+GLES_FWD(glRectiv) GLES_FWD(glRectsv) GLES_FWD(glRenderMode) GLES_FWD(glResetHistogram)
+GLES_FWD(glResetMinmax) GLES_FWD(glRotated) GLES_FWD(glScaled) GLES_FWD(glSelectBuffer)
+GLES_FWD(glSeparableFilter2D) GLES_FWD(glTexCoord1dv) GLES_FWD(glTexCoord1fv) GLES_FWD(glTexCoord1iv)
+GLES_FWD(glTexCoord1sv) GLES_FWD(glTexCoord2d) GLES_FWD(glTexCoord2dv) GLES_FWD(glTexCoord2iv)
+GLES_FWD(glTexCoord2sv) GLES_FWD(glTexCoord3dv) GLES_FWD(glTexCoord3fv) GLES_FWD(glTexCoord3iv)
+GLES_FWD(glTexCoord3sv) GLES_FWD(glTexCoord4dv) GLES_FWD(glTexCoord4fv) GLES_FWD(glTexCoord4iv)
+GLES_FWD(glTexCoord4sv) GLES_FWD(glTexEnviv) GLES_FWD(glTexGend) GLES_FWD(glTexGendv)
+GLES_FWD(glTexGenf) GLES_FWD(glTexGenfv) GLES_FWD(glTexGeniv) GLES_FWD(glTexImage1D)
+GLES_FWD(glTexSubImage1D) GLES_FWD(glVertex2dv) GLES_FWD(glVertex2fv) GLES_FWD(glVertex2i)
+GLES_FWD(glVertex2iv) GLES_FWD(glVertex2sv) GLES_FWD(glVertex3dv) GLES_FWD(glVertex3i)
+GLES_FWD(glVertex3iv) GLES_FWD(glVertex3sv) GLES_FWD(glVertex4dv) GLES_FWD(glVertex4fv)
+GLES_FWD(glVertex4iv) GLES_FWD(glVertex4sv) GLES_FWD(glWindowPos2iARB)
 
 /* Scalar float arguments cannot share the integer forwarding macros. */
 GLES_VOID(glBlendColor, (GLfloat r, GLfloat g, GLfloat b, GLfloat a),
@@ -1316,22 +1445,31 @@ GLES_VOID(glVertexAttrib3f, (GLuint index, GLfloat x, GLfloat y, GLfloat z),
 GLES_VOID(glVertexAttrib4f, (GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w),
           (GLuint, GLfloat, GLfloat, GLfloat, GLfloat), (index, x, y, z, w))
 
-/* Stack arguments of 32-bit parameters: the guest toolchain (zig, aarch64
- * musl) gives each stack argument an 8-byte slot, while the Darwin host packs
- * two 32-bit arguments into one slot. The u64 forwarding macros cannot express
- * that, so these three multi-argument outliers forward through the universal
- * trampoline with the two 32-bit stack arguments pre-packed into one 64-bit
- * slot: the host then reads them at the offsets its own ABI uses. */
+/* Stack arguments of 32-bit parameters. On Darwin arm64 the host packs two
+ * 32-bit stack arguments into one 8-byte slot, while the AArch64 guest gives
+ * each its own slot, so the pair is pre-packed. Darwin x86-64 (Rosetta build)
+ * gives each 32-bit argument its own slot, exactly like the x86-64 guest, so
+ * the arguments are forwarded separately there. */
+#if defined(__aarch64__) || defined(__arm64__)
+#define EOM_PACK_STACK2(a, b) ((u64)(a) | ((u64)(b) << 32))
+#else
+#define EOM_PACK_STACK2(a, b) (u64)(a), (u64)(b)
+#endif
 void glBlitFramebuffer(GLint src_x0, GLint src_y0, GLint src_x1, GLint src_y1,
                       GLint dst_x0, GLint dst_y0, GLint dst_x1, GLint dst_y1,
                       GLbitfield mask, GLenum filter) {
   void *fn = generic_stub("glBlitFramebuffer");
   if (!fn)
     return;
-  u64 packed = (u64)mask | ((u64)filter << 32);
+#if defined(__aarch64__) || defined(__arm64__)
   ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
       (u64)src_x0, (u64)src_y0, (u64)src_x1, (u64)src_y1, (u64)dst_x0, (u64)dst_y0,
-      (u64)dst_x1, (u64)dst_y1, packed);
+      (u64)dst_x1, (u64)dst_y1, EOM_PACK_STACK2(mask, filter));
+#else
+  ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
+      (u64)src_x0, (u64)src_y0, (u64)src_x1, (u64)src_y1, (u64)dst_x0, (u64)dst_y0,
+      (u64)dst_x1, (u64)dst_y1, (u64)mask, (u64)filter);
+#endif
 }
 void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
                      GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
@@ -1339,10 +1477,15 @@ void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
   void *fn = generic_stub("glTexSubImage3D");
   if (!fn)
     return;
-  u64 packed = (u64)format | ((u64)type << 32);
+#if defined(__aarch64__) || defined(__arm64__)
   ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
       (u64)target, (u64)level, (u64)xoffset, (u64)yoffset, (u64)zoffset, (u64)width,
-      (u64)height, (u64)depth, packed, (u64)(unsigned long)pixels);
+      (u64)height, (u64)depth, EOM_PACK_STACK2(format, type), (u64)(unsigned long)pixels);
+#else
+  ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
+      (u64)target, (u64)level, (u64)xoffset, (u64)yoffset, (u64)zoffset, (u64)width,
+      (u64)height, (u64)depth, (u64)format, (u64)type, (u64)(unsigned long)pixels);
+#endif
 }
 void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                               GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
@@ -1350,8 +1493,24 @@ void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint 
   void *fn = generic_stub("glCompressedTexSubImage3D");
   if (!fn)
     return;
-  u64 packed = (u64)format | ((u64)image_size << 32);
+#if defined(__aarch64__) || defined(__arm64__)
   ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
       (u64)target, (u64)level, (u64)xoffset, (u64)yoffset, (u64)zoffset, (u64)width,
-      (u64)height, (u64)depth, packed, (u64)(unsigned long)data);
+      (u64)height, (u64)depth, EOM_PACK_STACK2(format, image_size), (u64)(unsigned long)data);
+#else
+  ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(
+      (u64)target, (u64)level, (u64)xoffset, (u64)yoffset, (u64)zoffset, (u64)width,
+      (u64)height, (u64)depth, (u64)format, (u64)image_size, (u64)(unsigned long)data);
+#endif
+}
+
+/* Legacy fixed-function entry points linked directly by Irrlicht/minetest. */
+void glTexGeni(GLenum coord, GLenum pname, GLint param) {
+  gl_call(TEXGENI, (u64)coord, (u64)pname, (u64)param, 0, 0, 0);
+}
+void glLightModeli(GLenum pname, GLint param) {
+  gl_call(LIGHTMODELI, (u64)pname, (u64)param, 0, 0, 0, 0);
+}
+void glClipPlane(GLenum plane, const GLdouble *equation) {
+  gl_call(CLIPPLANE, (u64)plane, (u64)(unsigned long)equation, 0, 0, 0, 0);
 }

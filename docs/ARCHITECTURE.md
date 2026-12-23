@@ -33,7 +33,7 @@ flowchart TD
 | Guest execution | `src/lib/proc/exec.c`, `src/lib/core/stack.c` | Bounded shebang and argv/envp preparation; Intel ELF64 initial stack |
 | Process and credentials | `src/lib/proc/process.c`, `src/lib/proc/credentials.c`, `src/lib/proc/credentials_wire.c`, `src/lib/sys/resource_limits.c` | Signal/status translation, virtual IDs, exec record and session limits |
 | Memory | `src/lib/sys/virtual_memory.c`, `src/lib/sys/mach_demand.c` | Ownership registry, mapping budget, guest mapping protections, demand paging and shared flags |
-| JIT Intel | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` | Capstone, direct branches or registered SIGTRAP sites, local frames and supported FS loads |
+| JIT Intel | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` | Capstone, direct syscall branches (tail/prefix/backward-window relocation), local frames and supported FS loads; INT3 only for TLS fixups |
 | JIT ARM64 | `src/lib/engine/native/arm64/syscall_hook.c`, `src/lib/engine/native/arm64/trampoline.s` | Per-site branch slots, saved registers and guest/host TP switching |
 | Thread synchronization | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Local wait queues and restricted shared futex adapter |
 | Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Root/bind path translation and synthetic Linux filesystem |
@@ -47,7 +47,7 @@ Shared interfaces live in `include/`; implementation files are grouped by subsys
 
 **ARM64:** `svc #0` branches into a per-site JIT slot. The assembly trampoline stages a register frame, uses a per-host-thread JIT stack slice and switches TPIDR_EL0 for host calls. Clone resumes at svc+4 with x0=0. Recovery from invalid guest TP or biased absolute pointers is heuristic and can fail.
 
-**Intel:** supported syscall sites use a five-byte direct branch when the displaced tail is safe; otherwise a registered int3/SIGTRAP redirects to a generated trampoline. The new emitter keeps spill frames below the guest red zone, uses a thread-local hook stack and preserves GPRs, RFLAGS and x87/MMX/SSE (FXSAVE64). Supported absolute 64-bit FS loads use a thread-local guest FS base. This is not complete FS or AVX emulation. Guest threads use the shared pthread path; `EOM_NO_THREADS=1` forces thread creation to fail with `EAGAIN`.
+**Intel:** every syscall site gets a five-byte direct branch into a generated trampoline. It is placed at the syscall when the displaced tail can be relocated, on a preceding `mov eax,imm32`, or on a stolen instruction window before the site (RIP-relative operands and conditional jumps are retargeted). There is no signal-based trap fallback for syscalls (TLS fixups may still use one). The emitter keeps spill frames below the guest red zone, uses a thread-local hook stack and preserves GPRs, RFLAGS and x87/MMX/SSE (FXSAVE64). Supported absolute 64-bit FS loads use a thread-local guest FS base. This is not complete FS or AVX emulation. Guest threads use the shared pthread path; `EOM_NO_THREADS=1` forces thread creation to fail with `EAGAIN`.
 
 Both paths share the Linux ABI adapters rather than blindly forwarding Linux numeric constants to Darwin. Unsupported operations should fail with a translated error, not fake success.
 

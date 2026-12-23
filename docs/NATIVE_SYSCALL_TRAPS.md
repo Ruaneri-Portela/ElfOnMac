@@ -1,53 +1,47 @@
-# Native syscall traps
+# Native syscall patches
 
-## Implemented behavior
+The AMD64 backend rewrites every syscall site with a direct jump: there is
+no INT3/UD2 trap fallback and no signal round trip per syscall.  INT3 is
+kept only for TLS fixups that have no safe direct window.
 
-- AMD64: direct JIT jumps are preferred. A decoded `mov eax, imm32; syscall`
-  sequence uses an `E9 rel32` at the MOV, with the original MOV replayed in the
-  trampoline prefix. An alternate entry directly at the syscall still uses
-  `INT3 + NOP`. Otherwise a complete register CMP/TEST or NOP after the syscall
-  may be moved into the trampoline to make room for the five-byte jump.
-  Known incoming branches, overlapping fixups, range boundaries and an
-  out-of-range trampoline force a trap-only fallback. Indirect entries into
-  a displaced tail cannot be ruled out for arbitrary ELF code.
-- Set `ELFONMAC_DIRECT_PATCH=0` or `ELFONMAC_SYSCALL_TRAP=int3` to force
-  the original syscall trap path for comparison and compatibility.
-- Experimental AMD64: `ELFONMAC_SYSCALL_TRAP=ud2` selects
-  `SYSCALL -> UD2 (0f 0b)` and routes synchronous SIGILL events at registered
-  sites. It takes precedence over the direct fast path.
-  The runtime reserves SIGILL as well as SIGTRAP in this mode; unrelated
-  SIGILL events are handed to the previously installed host handler.
-- Native ARM64: retain the direct-branch trampoline and x18/TLS rewriting.
-  Retry the correct instruction-specific trampoline instead of treating a
-  TLS/x18 operation as a syscall.
-- HVF: unchanged; exits are handled by the vCPU owner.
+## AMD64
 
-The INT3 PC is the byte after the breakpoint, while UD2 and ARM64 BRK
-report the faulting address. Never use a delayed signal's reported address
-to skip a syscall: its argument registers may already have changed.
-The normal recognized-trap path does not call stdio or getenv.
+Every `0F 05` site is redirected with a five-byte `E9 rel32` into a JIT
+trampoline. The trampoline saves all GPRs, RFLAGS and the FP state, switches
+to a per-thread hook stack, calls the C dispatcher, and restores the guest
+state (RAX carries the result).
 
-## External Mach exception supervisor (not implemented)
+Three placements are tried, in order:
 
-A future opt-in backend may use `SVC #0 -> BRK #0xe0` (0xd4201c00)
-on ARM64 and INT3 or UD2 on AMD64. The XNU exception port must be
-installed before publishing any trap sites. A supervisor should validate
-task identity, exception flavor, PC, mapped image generation, and trap
-opcode; reject unknown traps and forward the saved exception action.
-Use a versioned shared-memory site registry with an explicit lifetime,
-including unmap, fork, exec and dynamic module registration. Avoid task
-port acquisition by arbitrary PID; use a cooperative parent/child
-bootstrap. Test Apple's Mach IPC restrictions, Rosetta, debugger
-coexistence and supervisor death before enabling it.
+1. **Tail relocation** - a jump at the syscall, moving the following bytes
+   into the trampoline. Simple instructions are replayed; a `ret` ends the
+   replay; an unconditional direct jump is not replayed and the trampoline
+   resumes at its target.
+2. **MOV prefix** - a complete `mov eax, imm32` before the syscall is
+   replayed in the trampoline and the jump is placed on the MOV. The
+   two syscall bytes become NOPs.
+3. **Backward steal** - whole instructions before the site are replayed in
+   the JIT and the jump is placed on the first stolen instruction. The
+   window is made of decoded instruction boundaries, never contains an
+   unconditional jump, and never crosses an already patched region or a
+   real branch target. RIP-relative operands and conditional jumps are
+   retargeted to the JIT copy.
 
-Initially the supervisor should only resolve the trap and redirect the
-guest thread to its existing local trampoline. A second phase can broker
-filesystem/network operations through RPC; thread-local operations and
-guest VM changes must retain correct per-task semantics. HVF exit capture
-must stay on the vCPU owner and must not be routed through native traps.
+The same window mechanism handles `%fs`/`%gs` TLS accesses, including the
+SSE spill/restore path.  A TLS access with no safe window (and no safe tail
+after the instruction) still uses a registered INT3 site; it is never used
+for a syscall.
 
-Known limitations: the current registry has a fixed capacity and no
-mapping-generation invalidation; guest signal delivery is incomplete;
-the experimental UD2 backend requires real macOS/Rosetta tests, and
-BRK execution is not enabled on ARM64. The portable regression covers PC
-normalization and table lookup, not actual Mach or signal delivery.
+A branch target that is not a decoded instruction boundary is treated as a
+raw-byte-scan false positive when the linear scan is available; without it
+(e.g. an AOT metadata hit) the conservative raw target list is used.
+
+If no placement is possible for a syscall the loader aborts with a
+diagnostic instead of installing a trap.
+
+## ARM64
+
+Native ARM64 keeps the direct-branch trampoline and the x18/TLS rewriting:
+an instruction that is really a TLS/x18 operation is retried with the
+correct instruction-specific trampoline instead of being treated as a
+syscall.

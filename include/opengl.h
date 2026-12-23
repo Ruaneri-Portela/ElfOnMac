@@ -70,7 +70,11 @@ enum {
   GL_OP_EGL_DESTROY_CONTEXT = 261,
   /* Read the current EGL drawable into guest memory: i[0]=dst, i[1]=w,
    * i[2]=h. Used by the Wayland presenter (wl_shm). */
-  GL_OP_EGL_READ_PIXELS = 262
+  GL_OP_EGL_READ_PIXELS = 262,
+  /* Legacy fixed-function entry points linked directly by Irrlicht. */
+  GL_OP_TEXGENI = 263,
+  GL_OP_LIGHTMODELI = 264,
+  GL_OP_CLIPPLANE = 265
 };
 
 /* Inicializa o modulo (contexto OpenGL + conexao X11). */

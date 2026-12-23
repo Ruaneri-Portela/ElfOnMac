@@ -171,6 +171,26 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     }
 #endif
 #if defined(__x86_64__)
+  {
+    /* Step-guard diagnostic: let the faulting write run alone, then the
+     * SIGTRAP handler logs it and re-protects the page. */
+    extern uintptr_t eom_step_guard_slot, eom_step_writer_pc;
+    extern int eom_step_guard_active;
+    const char *sg = getenv("EOM_STEP_GUARD");
+    if (sg && (sig == SIGSEGV || sig == SIGBUS)) {
+      size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+      uintptr_t ga = (uintptr_t)strtoull(sg, NULL, 0) & ~(uintptr_t)(pg - 1);
+      uintptr_t fa = (uintptr_t)si->si_addr;
+      if (fa >= ga && fa < ga + pg) {
+        eom_step_guard_slot = fa;
+        eom_step_writer_pc = uc->uc_mcontext->__ss.__rip;
+        eom_step_guard_active = 1;
+        mprotect((void *)ga, pg, PROT_READ | PROT_WRITE);
+        uc->uc_mcontext->__ss.__rflags |= 0x100; /* single step */
+        return;
+      }
+    }
+  }
   fprintf(stderr, "[CRASH] sig=%d addr=%p rip=0x%llx rsp=0x%llx\n", sig,
           si->si_addr,
           (unsigned long long)uc->uc_mcontext->__ss.__rip,
@@ -1230,11 +1250,11 @@ static void install_crash_handler(void) {
   sigaction(SIGFPE, &sa, NULL);
   sigaction(SIGABRT, &sa, NULL);
 #if defined(__x86_64__)
-  /* The x86-64 JIT turns patched syscall sites into int3 and owns SIGTRAP.
-   * On an in-process execve this function runs again: keep the dispatcher. */
+  /* The x86-64 TLS breakpoint dispatcher owns SIGTRAP. On an in-process
+   * execve this function runs again: keep the dispatcher. */
   {
-    extern int eom_x86_trap_handler_active(void);
-    if (!eom_x86_trap_handler_active())
+    extern int eom_x86_tls_trap_handler_active(void);
+    if (!eom_x86_tls_trap_handler_active())
       sigaction(SIGTRAP, &sa, NULL);
   }
 #else
@@ -1279,8 +1299,9 @@ static size_t objdump_scan(const char *path, uint64_t vmin, uint64_t vmax,
   err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
   if (!err) err = posix_spawn_file_actions_addclose(&actions, fds[0]);
   if (!err) err = posix_spawn_file_actions_addclose(&actions, fds[1]);
-  if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
-                                                  "/dev/null", O_WRONLY, 0);
+  if (!err)
+    err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
+                                          "/dev/null", O_WRONLY, 0);
   pid_t pid = 0;
   /* Disassemble only the requested virtual range: the parser discards
    * everything outside it, and a whole-module pass over a large library is
@@ -2946,8 +2967,6 @@ static void print_help(const char *prog) {
 "  EOM_JIT_WRITE_OPEN=1       keep the JIT writable\n"
 "  ELFONMAC_NOBRK=1          disable heap growth via brk\n"
 "  ELFONMAC_FIXADDR=ADDR     force the guest image base\n"
-"  ELFONMAC_DIRECT_PATCH=0   AMD64: disable direct syscall jumps\n"
-"  ELFONMAC_SYSCALL_TRAP=MODE AMD64: force int3 or ud2 traps\n"
 "  ELFONMAC_NO_IMM=1         skip absolute-address fixups\n"
 "  ELFONMAC_IMM_ADDRS=LIST   extra absolute-address sites\n"
 "  EOM_SCAN_DATA_ALL=1       scan all data segments for pointer fixups\n"
@@ -3482,11 +3501,12 @@ int eom_main(int argc, const char **argv) {
             eom_gpu_probe_thread(probe_surface, 64, 64));
   }
   if (g_chroot_dir) {
-    char cwd[EOM_PATH_CAP];
-    size_t rl = strlen(g_chroot_dir);
+    char cwd[EOM_PATH_CAP], guest_cwd[EOM_PATH_CAP];
+    /* A cwd inside a bind source is still a guest cwd, so ask the path
+     * resolver instead of comparing against the root prefix only. */
     int inside = getcwd(cwd, sizeof(cwd)) &&
-                 (rl == 1 ? cwd[0] == '/' : (!strncmp(cwd, g_chroot_dir, rl) &&
-                                            (cwd[rl] == 0 || cwd[rl] == '/')));
+                 !eom_path_reverse(g_chroot_dir, NULL, cwd, guest_cwd,
+                                   sizeof(guest_cwd));
     /* Exec preserves the guest cwd, but a host cwd outside the root must not
      * leak (or become a chroot escape): fall back to the guest /. */
     if ((!exec_mode || !inside) && chdir(g_chroot_dir) != 0)
@@ -4348,6 +4368,28 @@ int eom_main(int argc, const char **argv) {
     interp_bias = (int64_t)ib - (int64_t)ilo;
     interp_entry = (uint64_t)ib + (ieh.e_entry - ilo);
     has_interp = 1;
+#if defined(__x86_64__)
+    /* Diagnostic: trap one musl relocation store and log the value it writes
+     * to a chosen guest slot (EOM_TRACE_GOT=<guest vaddr>). */
+    if (getenv("EOM_TRACE_GOT")) {
+      extern void eom_x86_trace_got(uintptr_t site, uintptr_t slot);
+      uint64_t sv = strtoull(getenv("EOM_TRACE_GOT"), NULL, 0);
+      if (sv >= lo && sv < hi)
+        eom_x86_trace_got((uintptr_t)ib + 0x3a094,
+                          (uintptr_t)base + (sv - lo));
+    }
+    if (getenv("EOM_TRACE_R12")) {
+      extern void eom_x86_debug_trap(uintptr_t site, int id, int mode);
+      eom_x86_debug_trap((uintptr_t)ib + 0x3babb, 0, 0);
+      eom_x86_debug_trap((uintptr_t)ib + 0x3baea, 1, 0);
+      eom_x86_debug_trap((uintptr_t)ib + 0x3bb10, 2, 0);
+      eom_x86_debug_trap((uintptr_t)ib + 0x3bb31, 3, 0);
+    }
+    if (getenv("EOM_TRACE_LONGOPTS")) {
+      extern void eom_x86_debug_trap(uintptr_t site, int id, int mode);
+      eom_x86_debug_trap((uintptr_t)ib + 0x56764, 0, 1); /* getopt_long */
+    }
+#endif
     g_prefer_low_mmap = 1; /* bibliotecas junto da imagem para o JIT */
     if (elfonmac_verbose)
       fprintf(stderr,

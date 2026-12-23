@@ -190,6 +190,52 @@ static void test_wake_op(void) {
     fail("WAKE_OP waiter saw an inconsistent word");
 }
 
+/* Two MAP_SHARED views of the same file at different addresses must share
+ * the futex key: a WAIT on one alias is woken by a WAKE on the other. */
+static void test_file_alias(void) {
+  const char *path = "/tmp/eom_sf_alias.dat";
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0 || ftruncate(fd, 4096)) {
+    fail("alias: open/ftruncate");
+    if (fd >= 0)
+      close(fd);
+    return;
+  }
+  uint32_t *a = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  uint32_t *b = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (a == MAP_FAILED || b == MAP_FAILED || a == b) {
+    fail("alias: mmap");
+    return;
+  }
+  fprintf(stderr, "alias addresses a=%p b=%p\n", (void *)a, (void *)b);
+  __atomic_store_n(a, 0, __ATOMIC_RELEASE);
+  int sync[2];
+  pipe(sync);
+  pid_t p = fork();
+  if (!p) {
+    close(sync[0]);
+    ready(sync[1]);
+    _exit(futex(a, FUTEX_WAIT, 0, &(struct timespec){5, 0}, NULL, 0) == 0 ? 0 : 1);
+  }
+  close(sync[1]);
+  wait_ready(sync[0]);
+  close(sync[0]);
+  int w = 0;
+  for (int i = 0; i < 2000 && !w; i++) {
+    w = (int)futex(b, FUTEX_WAKE, 1, NULL, NULL, 0);
+    if (!w)
+      usleep(1000);
+  }
+  if (w != 1)
+    fail("alias: WAKE on the second view did not find the waiter");
+  if (reap(p) != 0)
+    fail("alias: WAIT on the first view did not return 0");
+  munmap(a, 4096);
+  munmap(b, 4096);
+  unlink(path);
+}
+
 int main(void) {
   alarm(30);
   void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
@@ -203,6 +249,7 @@ int main(void) {
   test_bitset();
   test_requeue();
   test_wake_op();
+  test_file_alias();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
   return failures ? 1 : 0;
 }

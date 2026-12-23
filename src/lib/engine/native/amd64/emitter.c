@@ -1,5 +1,7 @@
 #include "guest_x86_emit.h"
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <cpuid.h>
 /* No writable shared slots: each invocation saves state below the Linux
  * red zone. Preserve x87/MMX/SSE and, when the host enables it, AVX YMM. */
@@ -71,10 +73,16 @@ size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
   b(&e,0x4c);b(&e,0x89);b(&e,0xe4); /* rsp = frame */
   b(&e,0xff);b(&e,0xb4);b(&e,0x24);d(&e,128);b(&e,0x9d);
   for(unsigned i=0;i<16;i++)if(i!=7)frame(&e,1,regs[i],i*8);
-  lea_sp(&e,272);
+  /* Restore rsp from the saved slot instead of assuming the frame sits
+   * exactly 272 bytes below it: a clone hook can hand the child its own
+   * stack (musl's __clone pops the child argument from it). */
+  frame(&e,1,4,56);
   uint64_t pc=(uintptr_t)e.p;memcpy(resume,&pc,8);
   if(tail_pc)*tail_pc=(uintptr_t)e.p;
   if(tail_len){memcpy(e.p,tail,tail_len);e.p+=tail_len;}
   b(&e,0xff);b(&e,0x25);d(&e,0);q(&e,ret); /* no clobbered GPR */
+  if (getenv("EOM_DEBUG_SITES"))
+    fprintf(stderr, "[TRAMP] %p-%p ret=%#llx tail=%zu\n", (void *)dst,
+            (void *)e.p, (unsigned long long)ret, tail_len);
   return (size_t)(e.p-dst);
 }

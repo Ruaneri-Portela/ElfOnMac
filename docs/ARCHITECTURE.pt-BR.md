@@ -33,7 +33,7 @@ flowchart TD
 | Execução convidada | `src/lib/proc/exec.c`, `src/lib/core/stack.c` | Shebang e argv/envp limitados; stack ELF64 inicial Intel |
 | Processo e credenciais | `src/lib/proc/process.c`, `src/lib/proc/credentials.c`, `src/lib/proc/credentials_wire.c`, `src/lib/sys/resource_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |
 | Memória | `src/lib/sys/virtual_memory.c`, `src/lib/sys/mach_demand.c` | Registro de propriedade, orçamento de mapeamentos, proteções, paginação sob demanda e flags compartilhadas |
-| JIT Intel | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` | Capstone, branches diretos ou pontos SIGTRAP registrados, frames locais e loads FS suportados |
+| JIT Intel | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` | Capstone, branches diretos para syscall (relocação de cauda/prefixo/janela para trás), frames locais e loads FS suportados; INT3 só para fixups de TLS |
 | JIT ARM64 | `src/lib/engine/native/arm64/syscall_hook.c`, `src/lib/engine/native/arm64/trampoline.s` | Slots por ponto, registradores salvos e troca de TP host/convidado |
 | Sincronização | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
 | Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Tradução root/bind e filesystem Linux sintético |
@@ -47,7 +47,7 @@ Interfaces compartilhadas ficam em `include/`; implementações ficam nos subsis
 
 **ARM64:** `svc #0` desvia para um slot JIT por ponto. O trampoline em assembly prepara o frame, usa uma stack JIT por thread host e troca TPIDR_EL0 para chamadas host. Clone retoma em svc+4 com x0=0. Recuperação de TP inválido ou ponteiros absolutos com bias é heurística e pode falhar.
 
-**Intel:** pontos de syscall suportados usam branch direto de cinco bytes quando a cauda deslocada é segura; caso contrário int3/SIGTRAP registrado redireciona ao trampoline gerado. O novo emissor usa frames abaixo da red zone, stack de hook por thread e preserva GPRs, RFLAGS e x87/MMX/SSE (FXSAVE64). Loads FS absolutos de 64 bits suportados usam base FS convidada por thread. Não é emulação completa de FS ou AVX. Threads do convidado usam o caminho pthread compartilhado; `EOM_NO_THREADS=1` faz a criação de thread falhar com `EAGAIN`.
+**Intel:** todo ponto de syscall recebe um branch direto de cinco bytes para um trampoline gerado. Ele é colocado no syscall quando a cauda deslocada pode ser realocada, num `mov eax,imm32` anterior, ou numa janela de instruções roubadas antes do ponto (operandos RIP-relativos e saltos condicionais são redirecionados). Não há fallback por sinal para syscalls (fixups de TLS ainda podem usar). O emissor usa frames abaixo da red zone, stack de hook por thread e preserva GPRs, RFLAGS e x87/MMX/SSE (FXSAVE64). Loads FS absolutos de 64 bits suportados usam base FS convidada por thread. Não é emulação completa de FS ou AVX. Threads do convidado usam o caminho pthread compartilhado; `EOM_NO_THREADS=1` faz a criação de thread falhar com `EAGAIN`.
 
 Ambos compartilham adaptadores ABI Linux, em vez de encaminhar números Linux diretamente ao Darwin. Operações ausentes devem retornar erro traduzido, não sucesso fictício.
 

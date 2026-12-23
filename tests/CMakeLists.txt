@@ -28,7 +28,8 @@ set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 T
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
 eom_regression(libc_stat_abi libc_stat_abi_test.c)
 eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/bind/libc/allocator.c)
-eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/proc/shared_futex.c)
+eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/proc/shared_futex.c
+  ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
 eom_regression(guest_fcntl guest_fcntl_test.c ${EOM_ROOT}/src/lib/fs/fcntl_flags.c)
 eom_regression(guest_trap guest_trap_test.c)
 eom_regression(guest_stack guest_stack_test.c ${EOM_ROOT}/src/lib/core/stack.c)
@@ -157,6 +158,12 @@ if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
 endif()
 
 find_program(EOM_PYTHON3 python3)
+if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3 AND EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
+  add_test(NAME amd64_direct_syscall_regression
+    COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/loader_regression.py"
+      $<TARGET_FILE:ElfOnMac> --direct-syscall)
+  set_tests_properties(amd64_direct_syscall_regression PROPERTIES TIMEOUT 60)
+endif()
 if(EOM_PYTHON3)
   add_test(NAME guest_supervisor_regression
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/supervisor_test.py")

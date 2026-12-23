@@ -50,12 +50,12 @@ NAT amd64 agree unless stated.
 | PT_LOAD offsets, BSS, bounds | `elftrans.c` | `loader.c:3162-3174`, `3453-3462`, `4621-4631` | implemented + tested | implemented + tested | implemented + tested | shared | `p_align` congruence now rejected (with `loader_regression.py` coverage) |
 | PT_GNU_RELRO | `elftrans.c` | `loader.c` (RELRO after relocation) | implemented + tested | implemented but unverified | implemented but unverified | shared loader | With a guest interpreter it is delegated to ld.so and verified by the fixture |
 | PT_GNU_STACK | `elftrans.c` | `loader.c` `eom_guest_stack_*`, amd64 `syscall_hook.c` | partial (size honored; PF_X blocked) | partial | partial | partial | macOS denies RWX anonymous memory |
-| `dlopen`/`dlsym`/`dlclose` | `elftrans.c` | `bind/libc/bridge.c:3493-3578`, `linker.c:704-723` | partial (dlclose never unloads) | partial | partial | shared | Test with real ld.so |
+| `dlopen`/`dlsym`/`dlclose` | `elftrans.c` | `bind/libc/bridge.c:3493-3578`, `linker.c:704-723` | partial (dlclose never unloads) | partial | partial | shared | Real ld.so covered by `tests/dlopen_real_ldso_guest.c` (dlopen/dlsym work; musl dlclose does not unload) |
 | AMD64 `ARCH_SET_FS`/`GET_FS` | `syscalls.c:2381` | `engine/native/amd64/syscall_hook.c:971-980` | not applicable | implemented + tested (manual) | implemented + tested (manual) | not applicable | Reject TLS base 0 |
-| AMD64 `ARCH_SET_GS`/`GET_GS` | `syscalls.c` | `syscall_hook.c` arch_prctl `0x1001/0x1004`, per-thread `guest_gs_base`, `%gs:` patching (linear scan and objdump address list) | not applicable | implemented but unverified | implemented + tested | not applicable | Real GS keeps the pthread TSD; other instruction forms still fall back |
+| AMD64 `ARCH_SET_GS`/`GET_GS` | `syscalls.c` | `syscall_hook.c` arch_prctl `0x1001/0x1004`, per-thread `guest_gs_base`, `%gs:` patching (linear scan and objdump address list) | not applicable | implemented but unverified | implemented + tested | not applicable | Real GS keeps the pthread TSD; 64-bit, 32-bit address-size and negative-displacement forms covered by `tests/gs_forms_guest.c` (Rosetta) |
 | AMD64 LDT/native FS path | `syscalls.c:791-820` (`i386_set_ldt`) | `include/fs_ldt.h`, `amd64/fs_ldt.c`, logged by `amd64/syscall_hook.c` | not applicable | probe only (blocked: no Intel host) | probe denies (Rosetta aborts) | not applicable | Integration not justified |
 | AMD64 FS instruction coverage | `syscalls.c` | `syscall_hook.c:1362-1368`, `1846-1854`, `1960-1979` | not applicable | partial | partial | not applicable | 32-bit address-size and negative-displacement forms covered by `tests/fs_forms_guest.c` (passes on the x64 build under Rosetta); other instruction forms still fall back |
-| TLS base above 4 GiB | `build-macos.sh` | 64-bit `guest_fs_base` | not applicable | implemented | implemented | not applicable | Add regression |
+| TLS base above 4 GiB | `build-macos.sh` | 64-bit `guest_fs_base` | not applicable | implemented | implemented | not applicable | Regression added: `tests/fs_forms_guest.c` sets FS above 4 GiB and reads through it |
 | ARM64 TPIDR_EL0 guest TLS | `syscalls.c` | `arm64/syscall_hook.c:1667-1736`, `trampoline.s` | implemented + tested | not applicable | not applicable | implemented (separate semantics) | Heuristic TP recovery remains |
 | ARM64 x18 ABI | `build-macos.sh` | `arm64/x18_abi.c`, `x18_rewrite.c` | implemented + tested | not applicable | not applicable | implemented | Custom-ABI DSOs not revalidated |
 | Signal delivery bridge | `signals.c` | `linux_dispatch.c` `eom_sig_bridge`, HVF `runtime.c` | implemented + tested | implemented + tested (Rosetta) | implemented + tested | implemented + tested (static HVF fixture, RT included) | `tests/sa_restart_guest.c`, `sigframe_guest.c`, `hvf_signal_guest.c` |
@@ -1065,11 +1065,15 @@ Ordered by expected value, from the audits above:
    host mask after a handler returns through the bridge. HVF delivers normal and real-time signals; its remaining
    limits are in the blocker section.
 4. Shared (process-shared) futexes are broker-backed for WAIT/WAKE,
-   bitsets, requeue and WAKE_OP, keyed by virtual address (fork-inherited
-   mappings). Still open: matching independent processes that map the same
-   file at different addresses, one global spinlock limits scalability, PI
-   futexes have no real priority inheritance, and the registry file is not
-   garbage-collected after crashes.
+   bitsets, requeue and WAKE_OP, keyed by file identity and offset. Two
+   MAP_SHARED views of one file at different addresses share the key
+   (tests/shared_futex_guest.c), and independent processes coming from a
+   real exec match as well when they share the session directory
+   (EOM_TMP_DIR is exported across execs;
+   tests/shared_futex_independent_guest.c). Still open: processes in
+   different sessions do not share the broker, one global spinlock limits
+   scalability, PI futexes have no real priority inheritance, and the
+   registry file is not garbage-collected after crashes.
 5. The optional libc stub decodes the guest `va_list` on both ABIs, reads
    the argument frame for the frame-constructed cases on both engines and
    carries XMM0-7 for x86-64 floating varargs. Still open:
@@ -1078,7 +1082,9 @@ Ordered by expected value, from the audits above:
    blocked in `epoll_wait` is not woken when ownership moves (it takes over
    on its next call), because a kqueue filter cannot be installed into
    another process's kqueue.
-7. `clone3` refuses `set_tid`; pid selection is unavailable. `/proc/<pid>`
+7. `clone3` refuses `set_tid` with EPERM, matching Linux without
+   `CAP_CHECKPOINT_RESTORE` (verified by `tests/clone3_set_tid_guest.c`); pid
+   selection is unavailable. `/proc/<pid>`
    serves the self task list and peer maps/smaps/status/stat/statm/task,
    per-task stat/status and fdinfo.
 8. The LDT probe is in place but integration is blocked on a native Intel

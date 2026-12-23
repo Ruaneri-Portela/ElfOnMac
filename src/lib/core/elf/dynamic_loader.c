@@ -320,6 +320,7 @@ size_t elf_dyn_object_size(int index) {
     return 0;
   return sos[index].size;
 }
+
 /* The launcher overrides this to also track the current thread's JIT state. */
 __attribute__((weak)) void eom_jit_protect(int enable) {
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
@@ -800,6 +801,11 @@ int elf_dyn_load(const char *path) {
   }
   sos[nso++] = so;
   rc = 0;
+  /* A symbol can live in an object loaded after the one that referenced it
+   * (e.g. dlsym in libc while relocating the main executable). Retry the
+   * deferred GLOB_DAT/TLS sites now that this object is registered, or the
+   * slot stays zero forever outside the libc-stub path. */
+  elf_dyn_resolve_pending();
 done:
   if (rc) pending_purge((uintptr_t)so.base, (uintptr_t)so.base + so.size);
   if (rc && so.tls_id && elf_tls_module_remove) elf_tls_module_remove(so.tls_id);

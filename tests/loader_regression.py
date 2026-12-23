@@ -87,13 +87,36 @@ def smoke(executable, busybox):
         print(f"PASS: {args}")
 
 
+def direct_syscall(executable):
+    """Exercise both direct windows and reject an unpatchable entry."""
+    cases = [
+        ("prefix", bytes.fromhex("bf2a000000 b83c000000 0f05 0f0b"), 42),
+        ("tail", bytes.fromhex(
+            "b827000000 0f05 4885c0 bf2a000000 b83c000000 0f05 0f0b"), 42),
+        ("unsupported", bytes.fromhex("0f05 0f0b"), 1),
+    ]
+    with tempfile.TemporaryDirectory(prefix="elfonmac-direct-syscall-") as tmp:
+        for name, code, expected in cases:
+            path = Path(tmp) / (name + ".elf")
+            path.write_bytes(make_header(62) + segment(len(code), len(code)) + code)
+            path.chmod(0o755)
+            rc, out, err = run(executable, path)
+            assert rc == expected, (name, rc, out, err)
+            if name == "unsupported":
+                assert "no safe direct trampoline window" in err, (name, rc, out, err)
+            print(f"PASS: {name}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
     parser.add_argument("--busybox", type=Path)
+    parser.add_argument("--direct-syscall", action="store_true")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
-    if args.busybox:
+    if args.direct_syscall:
+        direct_syscall(executable)
+    elif args.busybox:
         smoke(executable, args.busybox.resolve(strict=True))
     else:
         malformed(executable)

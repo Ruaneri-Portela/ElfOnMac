@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <netinet/tcp.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -162,6 +163,16 @@ void eom_add_module(uintptr_t base, size_t size, const char *name) {
     }
   }
 #endif
+}
+
+/* 1 when a mapped module's name contains NAME (e.g. "libglut"). */
+int eom_module_loaded(const char *name) {
+  if (!name || !*name)
+    return 0;
+  for (int i = 0; i < g_eom_nmodules; i++)
+    if (strstr(g_eom_modules[i].name, name))
+      return 1;
+  return 0;
 }
 
 const char *eom_module_name(uintptr_t addr, uintptr_t *offset) {
@@ -4685,13 +4696,6 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
       sigfillset(&allsig);
     }
     sigdelset(&allsig, SIGTRAP);
-#if defined(__x86_64__)
-    {
-      extern int eom_x86_uses_ud2(void);
-      if (eom_x86_uses_ud2())
-        sigdelset(&allsig, SIGILL);
-    }
-#endif
     sigdelset(&allsig, SIGKILL);
     sigdelset(&allsig, SIGSTOP);
     sigdelset(&allsig, SIGSEGV);
@@ -4931,24 +4935,29 @@ static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   uint64_t before = uc && uc->uc_mcontext ? uc->uc_mcontext->__ss.__x[18] : 0;
   struct eom_x18_signal_state state = eom_x18_signal_enter();
-  if (getenv("EOM_DEBUG_SIG") && (sig == 11 || sig == 7 || sig == 5)) {
+  if (getenv("EOM_DEBUG_SIG") &&
+      (sig == 11 || sig == 10 || sig == 4 || sig == 5)) { /* Darwin SEGV/BUS/ILL/TRAP */
     uintptr_t hoff = 0, poff = 0;
-    const char *hm =
-        eom_module_name((uintptr_t)g_sigslots[sig].handler, &hoff);
+    /* g_sigslots is indexed by the Linux signal number, but this handler is
+     * entered with the macOS one (e.g. Darwin BUS=10 vs Linux BUS=7). */
+    int lsig = mac_to_lin_sig(sig);
+    void *handler = (lsig > 0 && lsig < 65) ? g_sigslots[lsig].handler : NULL;
+    const char *hm = eom_module_name((uintptr_t)handler, &hoff);
     const char *pm = uc && uc->uc_mcontext
                          ? eom_module_name(
                                (uintptr_t)uc->uc_mcontext->__ss.__pc, &poff)
                          : NULL;
     fprintf(stderr,
             "[SIGBRIDGE] enter sig=%d handler=%p %s+%#llx far=%p pc=%s+%#llx\n",
-            sig, (void *)g_sigslots[sig].handler, hm ? hm : "?",
+            sig, handler, hm ? hm : "?",
             (unsigned long long)hoff, info ? info->si_addr : NULL,
             pm ? pm : "?", (unsigned long long)poff);
   }
 #endif
   eom_sig_bridge(sig, info, uctx);
 #if defined(__aarch64__) || defined(__arm64__)
-  if (getenv("EOM_DEBUG_SIG") && (sig == 11 || sig == 7 || sig == 5)) {
+  if (getenv("EOM_DEBUG_SIG") &&
+      (sig == 11 || sig == 10 || sig == 4 || sig == 5)) { /* Darwin SEGV/BUS/ILL/TRAP */
     uintptr_t poff = 0;
     const char *pm =
         uc && uc->uc_mcontext
@@ -5009,12 +5018,11 @@ long hook_rt_sigaction(int sig, const struct linux_sigaction *act, struct linux_
     return 0;
   }
 #if defined(__x86_64__)
-  /* SIGTRAP belongs to the JIT's int3 dispatcher. Never replace it with
+  /* SIGTRAP is reserved by the host crash handler. Never replace it with
    * a guest handler. Full guest trap delivery needs explicit chaining. */
-  extern int eom_x86_uses_ud2(void);
-  if(sig==5 || (sig==4 && eom_x86_uses_ud2())){
-    if(act)return fail(38);
-    if(old)memset(old,0,sizeof(*old));
+  if (sig == 5) {
+    if (act) return fail(38);
+    if (old) memset(old, 0, sizeof(*old));
     return 0;
   }
 #endif
@@ -5143,10 +5151,8 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
     for (int s = 1; s <= 32; s++)
       if (bits & (1U << (s - 1)))
         sigaddset(&ms, s);
-    /* SIGTRAP pertence ao JIT (int3). Se o convidado o bloqueasse, o trap
-     * ficaria pendente e a execucao seguiria no meio da instrucao
-     * patcheada; mantemos sempre desbloqueado. how: 0=BLOCK 2=SETMASK
-     * na ABI Linux. */
+    /* SIGTRAP is reserved by the host crash handler; keep it unblocked.
+     * how: 0=BLOCK 2=SETMASK na ABI Linux. */
     if (how == 0 || how == 2) {
       sigdelset(&ms, SIGTRAP);
       /* Linux force-delivers synchronous fault signals even when the guest
@@ -5161,11 +5167,6 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
        * sigprocmask aborts the process instead. */
       sigdelset(&ms, SIGKILL);
       sigdelset(&ms, SIGSTOP);
-#if defined(__x86_64__)
-      extern int eom_x86_uses_ud2(void);
-      if (eom_x86_uses_ud2())
-        sigdelset(&ms, SIGILL);
-#endif
     }
   }
   int r = sigprocmask(mh, set ? &ms : NULL, old ? &mold : NULL);
@@ -5204,8 +5205,8 @@ long hook_rt_sigprocmask(int how, const uint64_t *set, uint64_t *old, size_t sig
       tls_guest_sig_blocked &= ~want;
     else
       tls_guest_sig_blocked = want;
-    /* SIGKILL/SIGSTOP are never blockable and the JIT always keeps SIGTRAP
-     * unblocked (int3 sites). */
+    /* SIGKILL/SIGSTOP are never blockable and SIGTRAP stays unblocked for
+     * the host crash handler. */
     tls_guest_sig_blocked &= ~((UINT64_C(1) << (SIGKILL - 1)) |
                                (UINT64_C(1) << (SIGSTOP - 1)) |
                                (UINT64_C(1) << (SIGTRAP - 1)));
@@ -8256,6 +8257,41 @@ long hook_getsockopt(int fd, int level, int opt, void *val, void *lenp) {
       opt = 27;
     else if (opt == 67)
       opt = 36;
+  }
+#ifndef TCP_CONNECTION_INFO
+#define TCP_CONNECTION_INFO 0x106
+#endif
+  if (level == 6 && opt == 11) { /* TCP_INFO: Darwin has no Linux struct */
+    if (!val || !lenp)
+      return fail(14);
+    struct tcp_connection_info ci;
+    socklen_t cl = sizeof(ci);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ci, &cl) < 0)
+      return RET(-1);
+    /* Linux `struct tcp_info' starts with eight u8 fields followed by
+     * u32 fields; the offsets below are the ones callers read (rto, MSS,
+     * rtt, rttvar, snd_ssthresh, snd_cwnd). Darwin reports ms. */
+    uint8_t ti[256];
+    memset(ti, 0, sizeof(ti));
+    ti[0] = ci.tcpi_state;
+    ti[5] = (uint8_t)ci.tcpi_options;
+    ti[6] = (uint8_t)((ci.tcpi_snd_wscale & 0xf) |
+                     ((ci.tcpi_rcv_wscale & 0xf) << 4));
+    uint32_t v;
+#define TI_PUT(off, value) (v = (uint32_t)(value), memcpy(ti + (off), &v, 4))
+    TI_PUT(8, ci.tcpi_rto * 1000);
+    TI_PUT(16, ci.tcpi_maxseg);
+    TI_PUT(68, ci.tcpi_srtt * 1000);
+    TI_PUT(72, ci.tcpi_rttvar * 1000);
+    TI_PUT(76, ci.tcpi_snd_ssthresh);
+    TI_PUT(80, ci.tcpi_snd_cwnd);
+#undef TI_PUT
+    socklen_t want = *(socklen_t *)lenp;
+    if (want > sizeof(ti))
+      want = sizeof(ti);
+    memcpy(val, ti, want);
+    *(socklen_t *)lenp = want;
+    return 0;
   }
   return RET(getsockopt(fd, level, opt, val, (socklen_t *)lenp));
 }
@@ -14400,8 +14436,7 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     if (fcntl(fd, F_GETPATH, mpath) < 0)
       snprintf(mpath, sizeof(mpath), "file@%p", r);
     const char *nm = strrchr(mpath, '/');
-    eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);
-  }
+    eom_add_module((uintptr_t)r, len, nm ? nm + 1 : mpath);  }
   void *res = r == MAP_FAILED ? (void *)(long)-to_linux_errno(saved_errno) : r;
   if (elf_debug() && len > (1ULL << 30)) {
     uintptr_t lr = (uintptr_t)guest_lr(), off = 0;
@@ -14412,6 +14447,12 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
   if (elf_debug())
     fprintf(stderr, "[DBG] mmap(%p,%#zx,prot=%x,flags=%x,fd=%d,off=%#llx) -> %p errno=%d\n", addr,
             len, prot, flags, fd, (unsigned long long)off, res, r == MAP_FAILED ? saved_errno : 0);
+  if (elf_debug() && (prot & 4) && len >= (16ULL << 20)) {
+    uintptr_t lr = (uintptr_t)guest_lr(), moff = 0;
+    const char *mn = lr ? eom_module_name(lr - 4, &moff) : NULL;
+    fprintf(stderr, "[DBG] EXEC mmap len=%#zx -> %p lr=%p %s+%#llx\n", len, res, (void *)lr,
+            mn ? mn : "?", (unsigned long long)moff);
+  }
   return res;
 }
 long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags, void *newaddr) {

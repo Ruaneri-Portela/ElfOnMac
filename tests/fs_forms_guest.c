@@ -11,6 +11,7 @@
 #include <asm/prctl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -39,10 +40,30 @@ int main(void) {
 
   syscall(SYS_arch_prctl, ARCH_SET_FS, old);
 
+  /* A TLS block above 4 GiB must not be truncated to 32 bits. */
+  int high_ok = 0, high_tested = 0;
+  unsigned char *hi = mmap((void *)(0x100000000ULL + 0x1000000), 0x4000,
+                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (hi != MAP_FAILED && (uintptr_t)hi > 0xffffffffULL) {
+    unsigned long long hold = 0;
+    if (syscall(SYS_arch_prctl, ARCH_GET_FS, &hold) == 0 &&
+        syscall(SYS_arch_prctl, ARCH_SET_FS, hi + 0x2000) == 0) {
+      *(volatile uint64_t *)(hi + 0x2000 + 8) = 0xdeadbeefcafef00dULL;
+      uint64_t v = 0;
+      __asm__ volatile("movq %%fs:8, %0" : "=r"(v));
+      syscall(SYS_arch_prctl, ARCH_SET_FS, hold);
+      high_tested = 1;
+      high_ok = v == 0xdeadbeefcafef00dULL;
+    }
+    munmap(hi, 0x4000);
+  }
+
   int ok = a == 0x1122334455667788ULL && b == 0x55667788u &&
-           c == 0xaabbccddeeff0011ULL && d == 0xeeff0011u;
-  fprintf(stderr, "fs64=%#llx fs32=%#x fsneg=%#llx fsneg32=%#x\n",
-          (unsigned long long)a, b, (unsigned long long)c, d);
+           c == 0xaabbccddeeff0011ULL && d == 0xeeff0011u &&
+           (!high_tested || high_ok);
+  fprintf(stderr, "fs64=%#llx fs32=%#x fsneg=%#llx fsneg32=%#x high=%s\n",
+          (unsigned long long)a, b, (unsigned long long)c, d,
+          high_tested ? (high_ok ? "PASS" : "FAIL") : "skipped");
   fprintf(stderr, "%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

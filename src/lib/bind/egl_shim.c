@@ -13,6 +13,16 @@
 #include <stdio.h>
 #include <unistd.h>
 
+#ifndef EOM_GL_SHIM_HOST_TEST
+/* Toolkits resolve eglCreateImageKHR and friends through
+ * dlsym(RTLD_DEFAULT); promote the already-loaded object so those lookups
+ * cannot return NULL.  musl: RTLD_LAZY=1, RTLD_NOLOAD=4, RTLD_GLOBAL=0x100. */
+extern void *dlopen(const char *, int);
+__attribute__((constructor)) static void eom_egl_promote_global(void) {
+  dlopen("libEGL.so.1", 1 | 4 | 0x100);
+}
+#endif
+
 typedef void *EGLDisplay;
 typedef void *EGLConfig;
 typedef void *EGLContext;
@@ -688,7 +698,9 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
       return "EGL_EXT_platform_base EGL_EXT_platform_x11 EGL_KHR_platform_x11 "
              "EGL_EXT_platform_wayland EGL_KHR_platform_wayland "
              "EGL_EXT_device_base EGL_EXT_device_enumeration EGL_EXT_device_query "
-             "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
+             "EGL_EXT_device_drm EGL_EXT_device_drm_render_node "
+             "EGL_KHR_image_base EGL_KHR_image_pixmap "
+             "EGL_EXT_image_dma_buf_import";
     if (name == EGL_VERSION)
       return "1.5";
     return "";
@@ -700,8 +712,8 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
   case EGL_VERSION: return "1.5 ElfOnMac";
   case EGL_EXTENSIONS:
     trace_str("extensions", "EGL_KHR_create_context EGL_KHR_surfaceless_context "
-              "EGL_EXT_platform_base EGL_KHR_image_base EGL_EXT_image_dma_buf_import "
-              "EGL_KHR_buffer_age");
+              "EGL_EXT_platform_base EGL_KHR_image_base EGL_KHR_image_pixmap "
+              "EGL_EXT_image_dma_buf_import EGL_KHR_buffer_age");
     /* EGL_EXT_platform_x11 is a display extension, not a client one: apps that
      * see it in the client string (VLC) pass a pointer to the XID instead of
      * the XID itself to eglCreatePlatformWindowSurfaceEXT. */

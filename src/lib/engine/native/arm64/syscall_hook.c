@@ -512,8 +512,9 @@ static int jit_write_callback(void *context) {
     eom_jit_protect(0);
   }
   if (getenv("ELFONMAC_DEBUG"))
-    fprintf(stderr, "[JIT] slot off=%#zx len=%#zx @%p handler=%p ret=%p\n", code->offset,
-            code->length, dst, (void *)code->patch_handler, (void *)code->patch_retaddr);
+    fprintf(stderr, "[JIT] arena=%p slot off=%#zx len=%#zx @%p handler=%p ret=%p\n",
+            (void *)jit_region, code->offset, code->length, dst,
+            (void *)code->patch_handler, (void *)code->patch_retaddr);
 
   // Copia código para o slot JIT
   memcpy(dst, code->instructions, code->length);
@@ -846,6 +847,8 @@ void eom_syscall_ring_dump(void) {
 void *get_syscall_function(int nr) {
   g_eom_syscalls++;
   syscall_ring_record(nr);
+  if (nr >= 0x1000 && getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[MOD] nr=%#x pid=%d\n", nr, getpid());
   if (nr >= 0x1001 && nr <= 0x1200) {
     g_gl_op = (uint32_t)(nr - 0x1000);
     return (void *)arm64_gl_call;

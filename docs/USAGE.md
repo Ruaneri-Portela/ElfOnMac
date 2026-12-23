@@ -163,8 +163,6 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | `EOM_JIT_WRITE_OPEN=1` | Keep the JIT region writable |
 | `ELFONMAC_NOBRK=1` | Disable heap growth via brk |
 | `ELFONMAC_FIXADDR` | Force the guest image base |
-| `ELFONMAC_DIRECT_PATCH=0` | AMD64: disable direct syscall jumps and use traps only (direct preferred by default) |
-| `ELFONMAC_SYSCALL_TRAP=int3/ud2` | AMD64: force INT3 or experimental UD2 syscall traps |
 | `ELFONMAC_NO_IMM=1` | Skip absolute-address fixups |
 | `ELFONMAC_IMM_ADDRS` | Extra absolute-address sites |
 | `EOM_SCAN_DATA_ALL=1` | Scan all data segments for pointer fixups |
