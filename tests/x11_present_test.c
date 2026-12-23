@@ -237,11 +237,26 @@ int main(void) {
 
   /* ---- second window, independent ring ---- */
   Window win2 = make_window(cw, ch);
+  /* XGetImage on an obscured window has undefined pixels in X11. Keep the
+   * two small test drawables disjoint when the screen permits it. */
+  if (screen_w >= rw + cw + 64) {
+    XMoveWindow(dpy, win, 0, 0);
+    XMoveWindow(dpy, win2, rw + 48, 0);
+    XSync(dpy, False);
+  }
   uint8_t *top2 = malloc((size_t)cw * ch * 4);
   fill_rgba(top2, cw, ch, 9);
   CHECK(present_synced(win, rz, rw, rh, EOM_X11_FMT_RGBA), "window 1");
   CHECK(present_synced(win2, top2, cw, ch, EOM_X11_FMT_RGBA), "window 2");
+  /* A window manager may ignore the placement. Raise and repaint each
+   * drawable before readback; still alternate between independent rings. */
+  XRaiseWindow(dpy, win);
+  XSync(dpy, False);
+  CHECK(present_synced(win, rz, rw, rh, EOM_X11_FMT_RGBA), "window 1 raised");
   verify(win, rw, rh, rz, "multi-window 1");
+  XRaiseWindow(dpy, win2);
+  XSync(dpy, False);
+  CHECK(present_synced(win2, top2, cw, ch, EOM_X11_FMT_RGBA), "window 2 raised");
   verify(win2, cw, ch, top2, "multi-window 2");
 
   /* ---- 1080p: larger than the 4 MiB SysV shmmax ---- */
