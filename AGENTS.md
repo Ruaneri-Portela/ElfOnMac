@@ -69,7 +69,7 @@ Logs are off by default; do not add unconditional `printf`s to hot paths.
 | Syscall hooks (guest ABI → host) | `src/lib/syscall/linux_dispatch.c` (large; shared), `src/lib/syscall/host_dispatch.c` (host-side implementations) |
 | Virtual `/proc` `/sys` `/dev` | `src/lib/fs/virtual_fs.c` / `include/linuxfs.h` |
 | Threads/futex/mutex/condvar | `src/lib/proc/threading.c + threading.h` (x86-64 path), `src/lib/engine/native/arm64/syscall_hook.c` + `src/lib/syscall/linux_dispatch.c:hook_clone/hook_futex` (ARM64: real `__ulock_wait/__ulock_wake`, per-thread JIT slices) |
-| JIT x86-64 | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` — byte-generated trampolines, direct `E9 rel32` patch or `int3`+`SIGTRAP`, Capstone-validated immediate fixups with a single optional objdump pass |
+| JIT x86-64 | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` — byte-generated trampolines, direct `E9 rel32` syscall patch only, Capstone-validated immediate fixups with a single optional objdump pass |
 | JIT ARM64 | `src/lib/engine/native/arm64/trampoline.s` (assembly trampolines) + `src/lib/engine/native/arm64/syscall_hook.c` (slot allocation, patch points). Save frame is staged on the guest stack, copied into a per-host-thread 1 MiB slice from `eom_jit_stack_top()` (pthread-specific storage; cursor at `top-16`). **Do not** reintroduce patched `__thread` TLS offsets (e.g. the removed `g_thread_jit_sp` scheme): on Darwin the `__thread` offset vs `TPIDRRO_EL0` differs between main and pthread-created threads. |
 | Dynamic guests / shims | `src/lib/core/elf/dynamic_loader.c/.h` (`DT_NEEDED`, symbol connector), `src/lib/bind/x11_shim.c`, `src/lib/bind/gl_shim.c`, host `src/lib/bind/graphics/opengl.c` + `src/lib/bind/graphics/software_renderer.c` (software rasterizer) |
 | Networking helpers | `src/lib/net/netlink.c`, `src/lib/net/network_helper.c` (native `/usr/sbin/traceroute` fallback), `src/lib/fs/dump_helper.c` (`hexdump`/`xxd`/`od` native path) |
@@ -87,8 +87,8 @@ Key invariants:
   `CLONE_CHILD_SETTID` writes the child's virtual tid; `gettid` returns
   `g_guest_tid`. Children resume at `svc+4`, **not** at saved `x30`.
 - Signals: guest handlers run through the bridge in `src/lib/syscall/linux_dispatch.c`
-  with the interrupted guest TP; `SIGTRAP` is only for the x86-64 JIT
-  `int3` path (validate the `0xCC` byte).
+  with the interrupted guest TP; `SIGTRAP` must never dispatch an x86-64 syscall;
+  legacy TLS breakpoints and debugging remain separate.
 
 ## Tests
 
@@ -224,7 +224,7 @@ em caminhos quentes.
 | Hooks de syscall (ABI convidado → host) | `src/lib/syscall/linux_dispatch.c` (grande; compartilhado), `src/lib/syscall/host_dispatch.c` (implementações do lado host) |
 | `/proc` `/sys` `/dev` virtuais | `src/lib/fs/virtual_fs.c` / `include/linuxfs.h` |
 | Threads/futex/mutex/condvar | `src/lib/proc/threading.c + threading.h` (caminho x86-64), `src/lib/engine/native/arm64/syscall_hook.c` + `src/lib/syscall/linux_dispatch.c:hook_clone/hook_futex` (ARM64: `__ulock_wait/__ulock_wake` reais, fatias JIT por thread) |
-| JIT x86-64 | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` — trampolines em bytes, patch direto `E9 rel32` ou `int3`+`SIGTRAP`, fixups de imediatos validados com Capstone com uma passagem opcional do objdump |
+| JIT x86-64 | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` — trampolines em bytes, patch de syscall exclusivamente direto `E9 rel32`, fixups de imediatos validados com Capstone com uma passagem opcional do objdump |
 | JIT ARM64 | `src/lib/engine/native/arm64/trampoline.s` (assembly) + `src/lib/engine/native/arm64/syscall_hook.c` (slots, patch points). A save frame é montada na stack do convidado e copiada para a fatia de 1 MiB da thread host via `eom_jit_stack_top()` (storage de pthread; cursor em `top-16`). **Não** reintroduza offsets TLS de `__thread` patcheados (o esquema removido `g_thread_jit_sp`): no Darwin o offset de `__thread` vs `TPIDRRO_EL0` difere entre a thread principal e threads criadas via pthread. |
 | Convidados dinâmicos / shims | `src/lib/core/elf/dynamic_loader.c/.h` (`DT_NEEDED`, conector de símbolos), `src/lib/bind/x11_shim.c`, `src/lib/bind/gl_shim.c`, host `src/lib/bind/graphics/opengl.c` + `src/lib/bind/graphics/software_renderer.c` (rasterizador de software) |
 | Helpers de rede | `src/lib/net/netlink.c`, `src/lib/net/network_helper.c` (fallback nativo `/usr/sbin/traceroute`), `src/lib/fs/dump_helper.c` (caminho nativo de `hexdump`/`xxd`/`od`) |
@@ -244,8 +244,8 @@ Invariantes fundamentais:
   `gettid` devolve `g_guest_tid`. Filhos retomam em `svc+4`, **não** no
   `x30` salvo.
 - Sinais: handlers do convidado rodam pela ponte em `src/lib/syscall/linux_dispatch.c`
-  com o TP do convidado interrompido; `SIGTRAP` é só para o caminho
-  `int3` do JIT x86-64 (valide o byte `0xCC`).
+  com o TP do convidado interrompido; `SIGTRAP` não despacha syscalls x86-64;
+  breakpoints legados de TLS e depuração são separados.
 
 ### Testes
 
