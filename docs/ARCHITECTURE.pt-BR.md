@@ -57,4 +57,12 @@ Fork convidado usa orçamento de sessão; TIDs são atribuídos antes da entrada
 
 O registro VM rastreia mapeamentos e restringe hooks destrutivos. Futex local usa fila pthread intraprocesso; MAP_SHARED registrado usa um broker com wait/wake, bitsets, requeue e WAKE_OP; a validação nativa de conformidade Linux continua pendente. Dicas comuns de mmap não são destrutivas; consultas ao registro durante falhas são recusadas em caso de contenção ou reentrada. O supervisor é opcional e independente; amostra um grupo de processos, não um sandbox rígido.
 
+### Integridade do runtime nativo
+
+- Em hosts Intel compatíveis, a localização da stack de hook ocorre apenas em assembly, antes dos spills SIMD/FP e das chamadas C do host; `EOM_X86_LEGACY_STACK=1` mantém o getter anterior para diagnóstico. O frame de GPRs ainda precisa de espaço válido na stack convidada abaixo da red zone.
+- Os mapeamentos privados das threads nativas são recuperados após o join da pthread host. Escopos de sinais aninhados preservam o cursor JIT anterior mesmo na recuperação antecipada de uma falha de escrita.
+- Os dois caminhos de despacho compartilham a conversão dos números de errno Linux. O arquivo de log de crash é aberto antes de instalar os handlers; falhas recursivas no diagnóstico encerram o processo em vez de reentrar em stdio. O corpo do diagnóstico ainda não é integralmente async-signal-safe.
+- `MADV_DONTNEED` não remapeia uma página parcial do host: subintervalos comuns graváveis são zerados no próprio local; subintervalos somente leitura ou JIT não suportados retornam ENOTSUP. Isso preserva bytes vizinhos, mas não desaloca fisicamente subpáginas. `mincore` devolve um byte de residência por página anunciada ao convidado; a residência não pode ser medida separadamente abaixo da granularidade do host. A paridade de mmap/munmap de subpáginas e de permissões de hardware continua incompleta.
+- O linker dinâmico mínimo valida GNU hash, metadados de dependências e construtores e o destino TLSDESC de duas palavras. Relocações adiadas preservam addends e estado de definição TLS. O registro de PT_TLS não depende mais de uma tabela de relocações não vazia. Resolução geral de IFUNC e TLS dinâmico x86-64 completo não estão implementados.
+
 Consulte [Inicialização](PROCESS_STARTUP.pt-BR.md) e [Compatibilidade](COMPATIBILITY.pt-BR.md).
