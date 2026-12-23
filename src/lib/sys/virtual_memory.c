@@ -73,16 +73,17 @@ static void init_once(void){
   pthread_atfork(prepare_fork,after_fork_parent,after_fork_child);
 }
 static int err(int e){errno=e;return -1;}
-/* Bounded wait for the registry lock from a fault context: another thread
- * normally releases it at once, while the interrupted thread may hold it. */
-static int lock_try_spin(void) {
-  int locked = -1;
-  for (int i = 0; i < 200000 && locked; i++) {
-    locked = pthread_mutex_trylock(&lock);
-    if (locked && (i & 0xfff) == 0)
-      sched_yield();
-  }
-  return locked;
+/* Fault-context callers must not inspect a partially updated registry,
+ * recursively acquire its mutex, or wait for another thread. Keep depth
+ * accounting identical to vm_lock()/vm_unlock(). This is a best-effort
+ * guard, not a claim that pthread mutexes are async-signal-safe. */
+static int vm_try_lock(void) {
+  if (vm_lock_depth != 0)
+    return EBUSY;
+  int rc = pthread_mutex_trylock(&lock);
+  if (!rc)
+    vm_lock_depth++;
+  return rc;
 }
 static int bounds(void *addr,size_t len,uintptr_t *lo,uintptr_t *hi){
   uintptr_t a=(uintptr_t)addr;
@@ -863,7 +864,7 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
    * so the target cannot be unmapped or replaced after validation. */
   if (size == 0 || size > 1024)
     return 0;
-  int locked = lock_try_spin();
+  int locked = vm_try_lock();
   if (locked) {
     if (getenv("EOM_DEBUG_ABORT"))
       fprintf(stderr, "[JITSTORE] vm lock busy pc=%#lx addr=%#lx\n", (unsigned long)pc,
@@ -872,7 +873,6 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
   }
   int done = 0;
   const char *why = "no-region";
-  const int nested = vm_lock_depth > 0;
   if (getenv("EOM_DEBUG_ABORT")) {
     mach_vm_address_t ma = addr;
     mach_vm_size_t ms = 0;
@@ -945,7 +945,7 @@ int eom_vm_jit_store(uintptr_t pc, uintptr_t addr, const void *src, size_t size,
   if (!pc_exec && mach_pc_executable(pc)) {
     pc_exec = 1;
     if (getenv("EOM_DEBUG_ABORT"))
-      fprintf(stderr, "[JITSTORE] mach pc fallback pc=%#lx nested=%d\n", (unsigned long)pc, nested);
+      fprintf(stderr, "[JITSTORE] mach pc fallback pc=%#lx\n", (unsigned long)pc);
   }
   if (pc_exec) {
     for (size_t i = 0; i < count; i++) {
@@ -1121,7 +1121,7 @@ int eom_vm_query(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *sha
  * the registry lock, so never wait for it. 0 also covers contention. */
 int eom_vm_query_try(const void *addr,uintptr_t *lo,uintptr_t *hi,int *prot,int *shared,int *anon){
   pthread_once(&once,init_once);
-  if (lock_try_spin())
+  if (vm_try_lock())
     return 0;
   int r=query_locked((uintptr_t)addr,lo,hi,prot,shared,anon);
   vm_unlock();
