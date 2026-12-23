@@ -503,6 +503,8 @@ void os_exit(int code) {
     /* ARM64 refunds through the pthread cleanup handler; AMD64 enters
      * guest code directly and has no equivalent cleanup registration. */
     eom_thread_refund();
+    extern void eom_x86_hook_stack_unregister(void);
+    eom_x86_hook_stack_unregister();
 #endif
     (void)eom_native_thread_schedule_reap();
     pthread_exit((void *)(long)code);
