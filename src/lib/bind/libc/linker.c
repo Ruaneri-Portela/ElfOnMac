@@ -674,6 +674,16 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
   }
   return 0;
 }
+#if defined(__x86_64__)
+/* Trusted SysV x86-64 shim resolver subset: no glibc loader state or
+ * resolver-to-resolver dependency is supplied. ARM64 needs the Linux
+ * HWCAP resolver argument contract and remains disabled here. */
+static int stub_ifunc_invoke(uintptr_t resolver,uint64_t *result) {
+  if(!resolver||!result)return -1;
+  *result=((uint64_t (*)(void))resolver)();
+  return 0;
+}
+#endif
 static int tls_bridge_active(void) { return 1; }
 static void tls_bridge_install(void) {
   extern int (*elf_tls_active)(void);
@@ -687,6 +697,9 @@ static void tls_bridge_install(void) {
   elf_tls_relocate = eom_tls_relocate;
   extern void (*elf_tls_module_remove)(unsigned);
   elf_tls_module_remove = eom_tls_module_remove;
+#if defined(__x86_64__)
+  if(getenv("EOM_SHIM_IFUNC"))elf_dyn_ifunc_invoke=stub_ifunc_invoke;
+#endif
 }
 static int load_guest_dependency(const char *name, unsigned machine,
                                  const char *origin, char *loaded,
@@ -698,7 +711,8 @@ static int load_guest_dependency_tree(const char *name, unsigned machine,
 int eom_libc_dlopen(const char *name) {
   if (!name || !*name)
     return 0;
-  if (!load_guest_dependency_tree(name, arch_machine(), NULL))
+  if (!load_guest_dependency_tree(name, arch_machine(), NULL) ||
+      elf_dyn_finalize_ifunc())
     return 0;
   extern int elf_dyn_find_object(const char *name);
   int idx = elf_dyn_find_object(name);
@@ -1034,7 +1048,11 @@ int eom_libc_relocate(int fd,const void *header,void *base,uint64_t lo,uint64_t 
     /* Everything is mapped now: fill the deferred relocations. */
     extern int elf_dyn_resolve_pending(void);
     extern const char *elf_dyn_pending_name(void);
-    if(elf_dyn_resolve_pending()){
+    if(elf_dyn_ifunc_invoke) {
+      extern void arch_register_tp(uintptr_t);
+      arch_register_tp(g_guest_tp);
+    }
+    if(elf_dyn_finalize_ifunc()){
       fprintf(stderr,"[-] libc stub: unresolved symbol %s\n",
               elf_dyn_pending_name()?elf_dyn_pending_name():"?");
       failure="unresolved dependency symbol";
