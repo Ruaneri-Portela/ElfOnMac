@@ -23,6 +23,7 @@ set(EOM_ROOT "${PROJECT_SOURCE_DIR}")
 set(EOM_CORE "${EOM_ROOT}/src/lib/core")
 
 eom_regression(threading threading_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
+eom_regression(native_thread_reaper native_thread_reaper_test.c ${EOM_ROOT}/src/lib/proc/native_thread_reaper.c)
 eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
 set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
