@@ -58,6 +58,7 @@ eom_regression(ldt_probe ldt_probe_test.c ${EOM_ROOT}/src/lib/engine/native/amd6
 eom_regression(aot_cache aot_cache_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/aot_cache.c)
 eom_regression(host_compat host_compat_test.c ${EOM_ROOT}/src/lib/sys/host_compat.c)
 eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
+eom_regression(guest_tls_layout guest_tls_layout_test.c)
 eom_regression(dynload dynload_test.c dynload_tls_stub.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
 eom_regression(software_gl software_gl_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
 target_link_libraries(software_gl_test PRIVATE m)
