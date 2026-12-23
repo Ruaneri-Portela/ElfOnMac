@@ -17,12 +17,14 @@
 #define EOM_R_GLOB_DAT R_AARCH64_GLOB_DAT
 #define EOM_R_JUMP_SLOT R_AARCH64_JUMP_SLOT
 #define EOM_R_ABS64 R_AARCH64_ABS64
+#define EOM_R_IRELATIVE R_AARCH64_IRELATIVE
 #else
 #define EOM_R_NONE R_X86_64_NONE
 #define EOM_R_RELATIVE R_X86_64_RELATIVE
 #define EOM_R_GLOB_DAT R_X86_64_GLOB_DAT
 #define EOM_R_JUMP_SLOT R_X86_64_JUMP_SLOT
 #define EOM_R_ABS64 R_X86_64_64
+#define EOM_R_IRELATIVE R_X86_64_IRELATIVE
 #endif
 
 #define MAX_SO 512
@@ -63,9 +65,20 @@ typedef struct pending_reloc {
   unsigned tls_self;
   int tls_defined;
   uint64_t st_value, addend;
+  uintptr_t resolver;
   struct pending_reloc *next;
 } pending_reloc_t;
 static pending_reloc_t *pending_relocs;
+#define EOM_IFUNC_CACHE_MAX 4096
+static struct { uintptr_t resolver; uint64_t value; } ifunc_cache[EOM_IFUNC_CACHE_MAX];
+static unsigned ifunc_count;
+static int ifunc_running;
+int (*elf_dyn_ifunc_invoke)(uintptr_t,uint64_t *);
+static uint64_t ifunc_cached(uintptr_t resolver) {
+  for(unsigned i=0;i<ifunc_count;i++)
+    if(ifunc_cache[i].resolver==resolver)return ifunc_cache[i].value;
+  return 0;
+}
 static int pending_add(uint64_t *site, const char *name, uint32_t tls_type,
                        unsigned tls_self, uint64_t st_value, uint64_t addend, int tls_defined) {
   pending_reloc_t *p = calloc(1, sizeof(*p));
@@ -80,6 +93,11 @@ static int pending_add(uint64_t *site, const char *name, uint32_t tls_type,
   p->addend = addend;
   p->next = pending_relocs;
   pending_relocs = p;
+  return 0;
+}
+static int pending_add_ifunc(uint64_t *site,const char *name,uintptr_t resolver,uint64_t addend) {
+  if(!elf_dyn_ifunc_invoke||!resolver||pending_add(site,name,0,0,0,addend,0))return -1;
+  pending_relocs->resolver=resolver;
   return 0;
 }
 static void pending_purge(uintptr_t lo, uintptr_t hi) {
@@ -123,8 +141,8 @@ int elf_dyn_resolve_pending(void) {
                             p->name, p->tls_defined, p->addend))
         done = 1;
     } else {
-      uint64_t v = elf_dyn_resolve(p->name);
-      if (!v && elf_dyn_extra_resolve)
+      uint64_t v=p->resolver?ifunc_cached(p->resolver):elf_dyn_resolve(p->name);
+      if (!p->resolver && !v && elf_dyn_extra_resolve)
         v = elf_dyn_extra_resolve(p->name);
       if (v) {
         v += p->addend;
@@ -312,9 +330,10 @@ static int load_symbols(so_t *so, const dyn_t *d, FILE *f,
 }
 
 static uint64_t symbol_value(const so_t *so, const Elf64_Sym *s) {
-  if (s->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(s->st_info) == STT_TLS ||
-      ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)
+  if (s->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(s->st_info) == STT_TLS)
     return 0;
+  if(ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)
+    return ifunc_cached((uintptr_t)image_ptr(so,s->st_value,1));
   if (s->st_shndx == SHN_ABS)
     return s->st_value;
   return (uintptr_t)image_ptr(so, s->st_value, s->st_size ? s->st_size : 1);
@@ -462,6 +481,62 @@ static uint64_t elf_dyn_resolve_uncached(const char *name) {
   return 0;
 }
 
+/* Executable mapping validation after patching and final protection. */
+static int ifunc_exec_address(uintptr_t addr) {
+  for(int i=0;i<nso;i++){
+    so_t *so=&sos[i];
+    uintptr_t base=(uintptr_t)so->base;
+    if(addr>=base&&addr-base<so->size&&
+       loaded_range(so->phdr,so->phnum,so->lo+(addr-base),1,PF_X))
+      return 1;
+  }
+  return 0;
+}
+static uintptr_t ifunc_lookup(const char *name) {
+  for(int i=0;i<nso;i++){
+    so_t *so=&sos[i];
+    for(size_t k=0;k<so->nsym;k++){
+      const Elf64_Sym *sym=&so->sym[k];
+      unsigned bind=ELF64_ST_BIND(sym->st_info),vis=ELF64_ST_VISIBILITY(sym->st_other);
+      if(sym->st_shndx==SHN_UNDEF||ELF64_ST_TYPE(sym->st_info)!=STT_GNU_IFUNC||
+         (bind!=STB_GLOBAL&&bind!=STB_WEAK)||(vis!=STV_DEFAULT&&vis!=STV_PROTECTED)||
+         strcmp(so->str+sym->st_name,name))continue;
+      uintptr_t resolver=(uintptr_t)image_ptr(so,sym->st_value,1);
+      if(ifunc_exec_address(resolver))return resolver;
+    }
+  }
+  return 0;
+}
+/* Invoked by an ABI-aware caller only after dependency loading. No resolver
+ * runs while images are writable or ordinary imports remain unresolved.
+ * Resolver-to-resolver dependency cycles and arbitrary host targets are
+ * deliberately outside this trusted-shim subset. */
+int elf_dyn_finalize_ifunc(void) {
+  if(ifunc_running)return -1;
+  if(!elf_dyn_resolve_pending())return 0;
+  if(!elf_dyn_ifunc_invoke)return -1;
+  for(pending_reloc_t *p=pending_relocs;p;p=p->next){
+    if(p->tls_type)return -1;
+    uintptr_t resolver=p->resolver?p->resolver:ifunc_lookup(p->name);
+    if(!resolver||!ifunc_exec_address(resolver))return -1;
+  }
+  ifunc_running=1;
+  int rc=0;
+  for(pending_reloc_t *p=pending_relocs;p;p=p->next){
+    uintptr_t resolver=p->resolver?p->resolver:ifunc_lookup(p->name);
+    if(ifunc_cached(resolver))continue;
+    uint64_t value=0;
+    if(ifunc_count==EOM_IFUNC_CACHE_MAX||
+       elf_dyn_ifunc_invoke(resolver,&value)||!ifunc_exec_address((uintptr_t)value)){
+      rc=-1;break;
+    }
+    ifunc_cache[ifunc_count].resolver=resolver;
+    ifunc_cache[ifunc_count++].value=value;
+  }
+  ifunc_running=0;
+  return rc?rc:elf_dyn_resolve_pending();
+}
+
 static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
                           uint64_t va, uint64_t bytes) {
   if (!bytes) return 0;
@@ -500,6 +575,12 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
     uint64_t value;
     if (type == EOM_R_RELATIVE) {
       value = (uintptr_t)so->base - so->lo + (uint64_t)r.r_addend;
+    } else if(type==EOM_R_IRELATIVE) {
+      uint64_t va=(uint64_t)r.r_addend;
+      if(index||!loaded_range(ph,n,va,1,PF_X)||
+         pending_add_ifunc(site,"<IRELATIVE>",(uintptr_t)image_ptr(so,va,1),0))
+        return -1;
+      continue;
     } else if (type == EOM_R_GLOB_DAT || type == EOM_R_JUMP_SLOT ||
                type == EOM_R_ABS64) {
       if (index >= so->nsym) {
@@ -509,22 +590,30 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
         return -1;
       }
       const Elf64_Sym *s = &so->sym[index];
-      if(ELF64_ST_TYPE(s->st_info)==STT_TLS||ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC){
+      if(ELF64_ST_TYPE(s->st_info)==STT_TLS ||
+         (ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC && !elf_dyn_ifunc_invoke)){
         if(getenv("ELFONMAC_DEBUG"))
           fprintf(stderr,"[DYN] unsupported symbol type: %s type=%u\n",
                   so->str+s->st_name, ELF64_ST_TYPE(s->st_info));
         return -1;
       }
-      value = symbol_value(so, s);
-      if (!value) value = elf_dyn_resolve(so->str + s->st_name);
-      if (!value && elf_dyn_extra_resolve)
-        value = elf_dyn_extra_resolve(so->str + s->st_name);
       uint64_t addend = type == EOM_R_ABS64 ? (uint64_t)r.r_addend : 0;
 #if defined(__arm64__) || defined(__aarch64__)
       /* AArch64 GLOB_DAT/JUMP_SLOT are S+A; x86-64 uses S. */
       addend = (uint64_t)r.r_addend;
 #endif
-      if (!value && ELF64_ST_BIND(s->st_info) != STB_WEAK) {
+      if(ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC && s->st_shndx!=SHN_UNDEF){
+        if(!loaded_range(ph,n,s->st_value,1,PF_X)||
+           pending_add_ifunc(site,so->str+s->st_name,
+                             (uintptr_t)image_ptr(so,s->st_value,1),addend))
+          return -1;
+        continue;
+      }
+      value=symbol_value(so,s);
+      if(!value)value=elf_dyn_resolve(so->str+s->st_name);
+      if(!value&&elf_dyn_extra_resolve)value=elf_dyn_extra_resolve(so->str+s->st_name);
+      if (!value && (ELF64_ST_BIND(s->st_info) != STB_WEAK ||
+                     ELF64_ST_TYPE(s->st_info)==STT_GNU_IFUNC)) {
         if (getenv("ELFONMAC_DEBUG"))
           fprintf(stderr, "[DYN] deferred symbol: %s\n", so->str + s->st_name);
         if (pending_add((uint64_t *)site, so->str + s->st_name, 0, 0, 0, addend, 0))
@@ -578,7 +667,7 @@ int elf_dyn_load(const char *path) {
   if (getenv("ELFONMAC_DEBUG"))
     fprintf(stderr, "[DYN] load request path=%s host-machine=%d nso=%d\n",
             path ? path : "(null)", arch_machine(), nso);
-  if (!path) return -1;
+  if (!path || ifunc_running) return -1;
   for (int i = 0; i < nso; i++)
     if (!strcmp(sos[i].name, path)) return 0;
   if (nso >= MAX_SO) {
