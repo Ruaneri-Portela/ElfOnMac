@@ -56,6 +56,50 @@ static void test_aliases(void) {
   munmap(alias_a, alias_page);
   munmap(alias_b, alias_page);
 }
+static void test_waitv(uint32_t *word) {
+  struct eom_sf_vector v[]={{word,0},{word+1,0},{word+2,0}};
+  struct timespec expired={0,0};
+  v[1].val=1;
+  assert(eom_shared_futex_waitv(v,3,NULL,0)==-1 && errno==EAGAIN);
+  v[1].val=0;
+  assert(eom_shared_futex_waitv(v,3,&expired,0)==-1 && errno==ETIMEDOUT);
+  pid_t child=fork();
+  assert(child>=0);
+  if(!child) {
+    struct timespec dl;
+    clock_gettime(CLOCK_MONOTONIC,&dl);
+    dl.tv_sec+=5;
+    _exit(eom_shared_futex_waitv(v,3,&dl,0)==2?0:1);
+  }
+  int n=0;
+  for(int i=0;i<2000&&!n;i++){
+    n=eom_shared_futex(word+2,1,1,NULL,0);
+    assert(n>=0);
+    if(!n) nanosleep(&(struct timespec){0,1000000},NULL);
+  }
+  assert(n==1);
+  assert(eom_shared_futex(word,1,1,NULL,0)==0);
+  assert(eom_shared_futex(word+1,1,1,NULL,0)==0);
+  int st;
+  assert(waitpid(child,&st,0)==child && WIFEXITED(st) && WEXITSTATUS(st)==0);
+  child=fork();
+  assert(child>=0);
+  if(!child) {
+    struct timespec dl;
+    clock_gettime(CLOCK_MONOTONIC,&dl);dl.tv_sec+=5;
+    v[1].addr=word;
+    int rc=eom_shared_futex_waitv(v,3,&dl,0);
+    _exit(rc==0||rc==1?0:1);
+  }
+  n=0;
+  for(int i=0;i<2000&&!n;i++){
+    n=eom_shared_futex(word,1,100,NULL,0);
+    assert(n>=0);
+    if(!n)nanosleep(&(struct timespec){0,1000000},NULL);
+  }
+  assert(n==1 && eom_shared_futex(word+2,1,1,NULL,0)==0);
+  assert(waitpid(child,&st,0)==child && WIFEXITED(st) && WEXITSTATUS(st)==0);
+}
 int main(void) {
   char dir[] = "/tmp/eom-futex-test.XXXXXX";
   assert(mkdtemp(dir));
@@ -63,6 +107,7 @@ int main(void) {
   uint32_t *word = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
   assert(word != MAP_FAILED);
   uint32_t *word2 = word + 1;
+  test_waitv(word);
   assert(eom_shared_futex(word, 0, 1, NULL, 0) == -1 && errno == EAGAIN);
   assert(eom_shared_futex(word, 0, 0, &(struct timespec){0, 1000000}, 0) == -1 &&
          errno == ETIMEDOUT);
@@ -183,7 +228,7 @@ int main(void) {
   test_aliases();
   munmap(word, 4096);
   char registry[256];
-  snprintf(registry, sizeof(registry), "%s/eom-shared-futex-v2-%u.shm", dir, (unsigned)getuid());
+  snprintf(registry, sizeof(registry), "%s/eom-shared-futex-v3-%u.shm", dir, (unsigned)getuid());
   unlink(registry);
   rmdir(dir);
   puts("shared futex between processes passed");
