@@ -92,6 +92,23 @@ static int bounds(void *addr,size_t len,uintptr_t *lo,uintptr_t *hi){
   if(n>UINTPTR_MAX-a)return err(EINVAL);
   *lo=a;*hi=a+n;return 0;
 }
+/* Linux's advertised page size may differ from Darwin's mapping page.
+ * Keep the requested interval exact; only expand non-destructive host
+ * queries after checking for overflow. */
+static int guest_bounds(void *addr,size_t len,size_t gp,uintptr_t *lo,uintptr_t *hi){
+  uintptr_t a=(uintptr_t)addr;
+  if(gp<4096||gp>65536||(gp&(gp-1))||(a&(gp-1))||
+     len>SIZE_MAX-(gp-1))return err(EINVAL);
+  size_t n=(len+gp-1)&~(gp-1);
+  if(n>UINTPTR_MAX-a)return err(EINVAL);
+  *lo=a;*hi=a+n;return 0;
+}
+static int host_bounds(uintptr_t lo,uintptr_t hi,uintptr_t *a,uintptr_t *b){
+  if(hi>UINTPTR_MAX-(page-1))return err(EINVAL);
+  *a=lo&~(uintptr_t)(page-1);
+  *b=(hi+page-1)&~(uintptr_t)(page-1);
+  return 0;
+}
 static int overlap(uintptr_t lo,uintptr_t hi){
   for(size_t i=0;i<count;i++)if(lo<regions[i].hi&&regions[i].lo<hi)return 1;
   return 0;
@@ -736,34 +753,52 @@ int eom_vm_protect(void *addr,size_t len,int prot){
   int saved=errno;vm_unlock();errno=saved;return rc;
 }
 
-int eom_vm_advise(void *addr,size_t len,int advice){
+int eom_vm_advise_guest(void *addr,size_t len,int advice,size_t gp){
   trace_op("advise",(uintptr_t)addr,len,advice);
   pthread_once(&once,init_once);
+  uintptr_t lo,hi;if(guest_bounds(addr,len,gp,&lo,&hi))return -1;
   if(!len)return 0;
-  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return -1;
   vm_lock();int rc=0;
   if(!covered(lo,hi,1,0,0))rc=err(EPERM);
   else if(advice==4 && covered(lo,hi,1,0,1)){
-    /* Discard anonymous pages without touching every byte. Preserve the
-     * individual protection intervals; unlike memset this works on NONE/RO. */
+    /* MAP_FIXED and Mach remap round to host pages. Preflight all
+     * intersections before modifying anything: a partial writable ordinary
+     * page can be zeroed in place; a read-only or JIT partial page cannot
+     * safely be discarded without changing its neighbours' protections. */
     for(size_t i=0;i<count;i++){
       region r=regions[i];uintptr_t a=r.lo>lo?r.lo:lo,b=r.hi<hi?r.hi:hi;
       if(a>=b)continue;
-      if (r.jit)
-        rc = map_zeroed_jit(a, b - a, r.prot);
-      else if (mmap((void *)a, b - a, r.prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) ==
-               MAP_FAILED)
-        rc = -1;
-      if (rc < 0)
-        break;
+      if(((a|b)&(page-1))&&(r.jit||!(r.prot&PROT_WRITE))){
+        rc=err(ENOTSUP);break;
+      }
+    }
+    for(size_t i=0;!rc&&i<count;i++){
+      region r=regions[i];uintptr_t a=r.lo>lo?r.lo:lo,b=r.hi<hi?r.hi:hi;
+      if(a>=b)continue;
+      if((a|b)&(page-1)){
+        /* Zero only the requested bytes, never replace a neighbouring
+         * Linux page sharing this Darwin page. */
+        memset((void *)a,0,b-a);
+      }else if(r.jit)
+        rc=map_zeroed_jit(a,b-a,r.prot);
+      else if(mmap((void *)a,b-a,r.prot,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0)==MAP_FAILED)
+        rc=-1;
     }
   }else if(advice==4)rc=err(ENOTSUP); /* file-backed discard not emulated */
-  else if(advice==0||advice==1||advice==2||advice==3)
-    rc=madvise(addr,hi-lo,advice==0?MADV_NORMAL:advice==1?MADV_RANDOM:advice==2?MADV_SEQUENTIAL:MADV_WILLNEED);
+  else if(advice==0||advice==1||advice==2||advice==3){
+    uintptr_t a,b;
+    if(host_bounds(lo,hi,&a,&b))rc=-1;
+    else if(!covered(a,b,1,0,0))rc=err(EPERM);
+    else rc=madvise((void *)a,b-a,advice==0?MADV_NORMAL:advice==1?MADV_RANDOM:advice==2?MADV_SEQUENTIAL:MADV_WILLNEED);
+  }
   else if(advice==8)rc=0; /* MADV_FREE: lazy no-op */
   else rc=err(EINVAL);
   vm_verify_locked("advise", lo, hi);
   int saved=errno;vm_unlock();errno=saved;return rc;
+}
+int eom_vm_advise(void *addr,size_t len,int advice){
+  pthread_once(&once,init_once);
+  return eom_vm_advise_guest(addr,len,advice,page);
 }
 int eom_vm_sync(void *addr,size_t len,int flags){
   pthread_once(&once,init_once);
@@ -774,13 +809,35 @@ int eom_vm_sync(void *addr,size_t len,int flags){
   int rc=covered(lo,hi,1,0,0)?msync(addr,hi-lo,mf):err(EPERM);
   int saved=errno;vm_unlock();errno=saved;return rc;
 }
+int eom_vm_mincore_guest(void *addr,size_t len,unsigned char *vec,size_t gp){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi,a,b;
+  if(guest_bounds(addr,len,gp,&lo,&hi))return -1;
+  if(!len)return 0;
+  if(!vec)return err(EFAULT);
+  if(host_bounds(lo,hi,&a,&b))return -1;
+  size_t n=(b-a)/page;
+  unsigned char *hostvec=malloc(n);
+  if(!hostvec)return err(ENOMEM);
+  vm_lock();
+  int rc=covered(lo,hi,0,0,0)&&covered(a,b,0,0,0)?
+         mincore((void *)a,b-a,(void *)hostvec):err(ENOMEM);
+  if(!rc){
+    /* One Linux output byte per advertised guest page. When a guest page
+     * spans several host pages, report it resident only if all are resident. */
+    size_t i=0;
+    for(uintptr_t q=lo;q<hi;q+=gp){
+      size_t first=(q-a)/page,last=(q+gp-1-a)/page;
+      unsigned char resident=1;
+      for(size_t j=first;j<=last;j++)resident&=hostvec[j]&1;
+      vec[i++]=resident;
+    }
+  }
+  int saved=errno;vm_unlock();free(hostvec);errno=saved;return rc;
+}
 int eom_vm_mincore(void *addr,size_t len,unsigned char *vec){
   pthread_once(&once,init_once);
-  uintptr_t lo,hi;if(!vec)return err(EFAULT);
-  if(bounds(addr,len,&lo,&hi))return -1;
-  vm_lock();
-  int rc=covered(lo,hi,0,0,0)?mincore(addr,hi-lo,(void *)vec):err(EPERM);
-  int saved=errno;vm_unlock();errno=saved;return rc;
+  return eom_vm_mincore_guest(addr,len,vec,page);
 }
 /* 1 when [lo,hi) overlaps a registered guest region not contained in the
  * [ex_lo,ex_hi) exception (the loader's own arena). Used before carving JIT
