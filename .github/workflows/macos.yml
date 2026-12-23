@@ -18,7 +18,11 @@ jobs:
           cd "$scratch"
           apt-get download busybox-static:amd64
           dpkg-deb -x busybox-static_*.deb extracted
-          install -m 755 extracted/bin/busybox /tmp/elfonmac-fixtures/x86_64/busybox.elf
+          bb=extracted/bin/busybox
+          if [ ! -f "$bb" ]; then bb=extracted/usr/bin/busybox; fi
+          install -m 755 "$bb" /tmp/elfonmac-fixtures/x86_64/busybox.elf
+          test -x /tmp/elfonmac-fixtures/x86_64/busybox.elf
+          readelf -h /tmp/elfonmac-fixtures/x86_64/busybox.elf
           file /tmp/elfonmac-fixtures/x86_64/busybox.elf
       - uses: actions/upload-artifact@v4
         with:
