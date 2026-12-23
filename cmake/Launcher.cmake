@@ -47,6 +47,7 @@ set(COMMON_SOURCES
   src/lib/proc/credentials_wire.c
   src/lib/core/stack.c
   src/lib/engine/native/arm64/x18_rewrite.c
+  src/lib/engine/native/amd64/aot_cache.c
   src/lib/sys/mach_demand.c
   src/lib/fs/fcntl_flags.c
   src/lib/bind/libc/allocator.c
@@ -64,7 +65,6 @@ if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   set(ARCH_SOURCES src/lib/engine/native/amd64/syscall_hook.c
                    src/lib/engine/native/amd64/emitter.c
                    src/lib/engine/native/amd64/fs_ldt.c
-                   src/lib/engine/native/amd64/aot_cache.c
                    src/lib/engine/native/amd64/guest_image.s
                    src/lib/engine/native/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
