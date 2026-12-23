@@ -80,6 +80,12 @@ int main(void){
   unsigned char *a=eom_vm_map(NULL,4*p,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0,0);
   assert(a!=MAP_FAILED&&eom_vm_bytes()==4*p);
   a[0]=9;a[p]=10;a[2*p]=11;
+  for (int i=0;i<32;i++) {
+    uintptr_t lo=0,hi=0;
+    int prot=0;
+    assert(eom_vm_query_try(a,&lo,&hi,&prot,NULL,NULL));
+    assert(lo<=(uintptr_t)a&&hi>(uintptr_t)a&&(prot&PROT_WRITE));
+  }
   assert(eom_vm_map(a,p,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0,1)==MAP_FAILED&&errno==EEXIST);
   assert(!eom_vm_protect(a+p,p,PROT_READ));
   assert(!eom_vm_advise(a,2*p,4)&&a[0]==0&&a[p]==0&&a[2*p]==11);
