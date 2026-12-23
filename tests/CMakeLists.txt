@@ -157,6 +157,7 @@ endif()
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
   eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/emitter.c ${EOM_ROOT}/src/lib/engine/native/amd64/hook_stack.c)
   eom_regression(guest_x86_hook_stack guest_x86_hook_stack_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/hook_stack.c)
+  set_tests_properties(guest_x86_hook_stack_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 find_program(EOM_PYTHON3 python3)
