@@ -625,6 +625,8 @@ if(EOM_GUEST_ROOT AND EXISTS "${EOM_GUEST_ROOT}/usr/include/dlfcn.h" AND
     set_tests_properties(gpu_modules_build PROPERTIES
       FIXTURES_SETUP gpu_modules TIMEOUT 300)
     add_test(NAME openal_smoke_regression COMMAND
+      ${CMAKE_COMMAND} -E env "ELFONMAC_BIN=$<TARGET_FILE:ElfOnMac>"
+      "ELFONMAC_LIB_PATH=${CMAKE_BINARY_DIR}/modules/gpu" "EOM_GUEST_TARGET=${EOM_GUEST_TARGET}"
       sh "${CMAKE_CURRENT_SOURCE_DIR}/run_openal_smoke.sh" "${EOM_GUEST_ROOT}"
       "${CMAKE_CURRENT_BINARY_DIR}/openal-smoke")
     set_tests_properties(openal_smoke_regression PROPERTIES
