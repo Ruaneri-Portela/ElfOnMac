@@ -23,6 +23,7 @@
 #include "aot_cache.h"
 #include "guest_iov.h"
 #include "guest_limits.h"
+#include "native_thread_reaper.h"
 #include "guest_stack.h"
 #include "guest_x86_emit.h"
 #include "guest_trap.h"
@@ -385,6 +386,7 @@ uint64_t elfonmac_enter_hook_scope(void) {
                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED)
       _exit(127); /* Never reuse an interrupted hook stack. */
+    eom_native_thread_track_mapping(p, 1024 * 1024);
     tls_hook_alt = (uint64_t *)((uint8_t *)p + 1024 * 1024 - 256);
   }
   /* Reusing the last slice would overwrite a still-active signal hook.
@@ -656,6 +658,7 @@ static void *clone_child(void *arg) {
   void *hs = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0);
   if(hs==MAP_FAILED)os_exit(127);
+  eom_native_thread_track_mapping(hs, 1024 * 1024);
   tls_hook_stack = (uint64_t)hs + 1024 * 1024 - 256;
   uint64_t stack = guest_to_host(c->stack);
   /* Linux deixa o filho com rsp = stack (o __clone da musl ja gravou o
@@ -762,7 +765,7 @@ static long do_clone(amd64_regs_t *r,long flags,long stack,long ptid,long ctid,l
   eom_register_guest_tid(guest_tid,tid);
   if(flags&0x00100000UL)
     __atomic_store_n((int *)(uintptr_t)guest_to_host((uint64_t)ptid),guest_tid,__ATOMIC_RELEASE);
-  pthread_detach(tid);
+  /* The exit reaper joins this host worker before freeing its stacks. */
   pthread_mutex_unlock(&c->gate);
   return guest_tid;
 }
