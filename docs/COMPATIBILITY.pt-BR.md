@@ -147,3 +147,8 @@ Mantenha a matriz atualizada com evidências. Recurso não está completo só po
   VideoToolbox, e forçar o SPS/PPS original não muda o resultado. É a
   limitação de B-frames já documentada na linha VA-API; o decode por software
   (`--hwdec=no`) não é afetado, e `--hwdec=vaapi-copy` cai para software.
+
+
+### Atualização de cobertura do runtime
+
+O broker futex v3 implementa `waitv` inteiramente compartilhado; vetores mistos, PI, robustez após morte do proprietário e conformidade de sinais seguem pendentes. A mudança de layout exige a mesma versão do broker entre processos. O stub TLS suporta Variant I/II com layout estático congelado na primeira pthread e IFUNC experimental de shims x86-64 (`EOM_SHIM_IFUNC=1`). OpenGL, GLX e o presenter usam escopos de erro Xlib coordenados; isso não elimina readback. A paridade de subpáginas, TLS dinâmico geral, IFUNC completo, zero-copy e unificação Native/HVF continua incompleta. As novas regressões precisam de validação nativa Darwin.
