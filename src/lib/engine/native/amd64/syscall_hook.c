@@ -1441,9 +1441,9 @@ case 441: return hook_epoll_pwait2((int)a0, (void *)(uintptr_t)a1, (int)a2, (con
   case 451: return hook_cachestat((int)a0, (unsigned long)a1, (unsigned long)a2, (void *)a3, (unsigned)a4);
   case 452: return hook_fchmodat2((int)a0, (const char *)a1, (int)a2, (int)a3);
   case 453: /* map_shadow_stack */ return hook_syscall_enosys();
-  case 454: return hook_futex_wake((void *)guest_to_host(a0), (unsigned)a1, (int)a2, (unsigned long)a3);
+  case 454: return hook_futex_wake((void *)guest_to_host(a0), (unsigned long)a1, (int)a2, (unsigned)a3);
   case 455: return hook_futex_wait((void *)guest_to_host(a0), (unsigned long)a1, (unsigned long)a2, (unsigned)a3, (const struct timespec *)guest_to_host(a4), (int)a5);
-  case 456: return hook_futex_requeue((void *)guest_to_host(a0), (unsigned)a1, (int)a2, (int)a3, (void *)guest_to_host(a4), (unsigned long)a5);
+  case 456: return hook_futex_requeue((void *)guest_to_host(a0), (unsigned)a1, (int)a2, (int)a3);
   case 457: /* statmount */ return hook_syscall_enosys();
   case 458: /* listmount */ return hook_syscall_enosys();
   case 459: /* lsm_get_self_attr */ return hook_syscall_enosys();
