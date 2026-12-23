@@ -88,6 +88,12 @@ int main(void){
   }
   assert(eom_vm_map(a,p,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0,1)==MAP_FAILED&&errno==EEXIST);
   assert(!eom_vm_protect(a+p,p,PROT_READ));
+  assert(eom_vm_can_read(a+7,1));
+  assert(eom_vm_can_write(a+p-1,1));
+  assert(!eom_vm_can_write(a+p-1,2));
+  assert(eom_vm_can_read(a+p-1,2));
+  assert(!eom_vm_can_write(a+p+1,1));
+  assert(!eom_vm_can_read((void *)(UINTPTR_MAX-1),4));
   assert(!eom_vm_advise(a,2*p,4)&&a[0]==0&&a[p]==0&&a[2*p]==11);
   assert(!eom_vm_unmap(a+p,p)&&eom_vm_bytes()==3*p);
   assert(eom_vm_map(a,3*p,PROT_READ,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0,0)==MAP_FAILED&&errno==EPERM);
