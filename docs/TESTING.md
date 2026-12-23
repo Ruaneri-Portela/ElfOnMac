@@ -188,3 +188,36 @@ python3 tests/vaapi_roundtrip.py build/ElfOnMac assets/eom-alpine build/modules/
 ```
 
 The test checks native decode/encode log counts, no guest download during transcode, and the decoded output frame count. `EOM_VAAPI_DEBUG=1` enables bridge diagnostics. Set `EOM_VAAPI_DISABLE_ZERO_COPY=1` in the guest environment to exercise the legacy packed path. Run the existing roundtrip suite on both ARM64 and x86-64 (Rosetta) before merging.
+
+### x86-64 / Rosetta parity regression
+
+Configure an x86-64 slice on Apple Silicon with an **x86-64 static Linux
+BusyBox** (ELF machine 62, no PT_INTERP), and the x86-64 slices of Capstone
+and X11. The guest rootfs must also match the launcher architecture.
+
+```sh
+cmake -S . -B build-x64 -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+  -DEOM_TEST_BUSYBOX="$PWD/tests/linux_amd64/busybox-linux-x64"
+cmake --build build-x64 --parallel 4
+ctest --test-dir build-x64 --output-on-failure
+python3 tests/chroot_nested_smoke.py --launcher build-x64/ElfOnMac \
+  --guest tests/linux_amd64/busybox-linux-x64 --machine 62
+```
+
+The nested chroot test covers two/three levels, rebased binds, chroot into
+a bind, /dev/eom, outside-root visibility and real re-exec. Missing BusyBox
+is reported as CTest skip (77); a mismatched ELF is an error, not a pass.
+Do not count a skip as compatibility evidence.
+
+ARM64 AOT candidate metadata is opt-in via `EOM_AOT_CACHE=1`; test cache
+off, cold and warm with a private `EOM_AOT_CACHE_DIR`. The cache stores
+instruction offsets, not executable host code. No ARM64 speedup is claimed
+until measured on a Mac. Shared futex identity uses backing device/inode
+and file offset or an inherited anonymous mapping nonce; the v2 broker
+requires all participating launchers to use the same registry version.
+
+For the AssaultCube startup check, install it in the matching x86-64 root
+and select its actual desktop entry ID with `tests/alpine_gui_smoke.py --app`.
+Use the native x86-64/Rosetta route first; HVF/FEX is a separate test target.
+A viewable window is only a startup check, not proof of gameplay or
+rendering correctness. No native macOS run was available for this patch.
