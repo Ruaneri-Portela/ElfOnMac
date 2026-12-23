@@ -15798,16 +15798,22 @@ long hook_clone3(void *uargs, size_t size, unsigned long unused_x2, unsigned lon
   /* The kernel requires the extension tail to be zeroed. */
   for (size_t i = sizeof(ca); i < size; i++)
     if (((const unsigned char *)uargs)[i])
-      return fail(22);
+      return fail(7); /* E2BIG: nonzero unknown extension */
   if (ca.flags & EOM_CLONE_NEWTIME)
     return fail(38);
   /* Selecting the child's pid (set_tid) needs CAP_CHECKPOINT_RESTORE and a
    * pid namespace we control. Refuse instead of silently returning a child
    * with a different tid than the caller asked for. */
+  if (ca.set_tid_size > 1 || (!!ca.set_tid != !!ca.set_tid_size))
+    return fail(22); /* one PID namespace; reject inconsistent arguments */
   if (ca.set_tid_size) {
-    if (!ca.set_tid)
+    if (!eom_proc_vm_addr_ok((uintptr_t)ca.set_tid, sizeof(int32_t), 0))
+      return fail(14);
+    int32_t wanted;
+    memcpy(&wanted, (const void *)(uintptr_t)ca.set_tid, sizeof(wanted));
+    if (wanted <= 0 || wanted >= 4194304)
       return fail(22);
-    return fail(1); /* EPERM */
+    return fail(1); /* EPERM: no namespace with selectable process IDs */
   }
   unsigned long flags = (unsigned long)ca.flags | (unsigned long)(ca.exit_signal & 0xff);
   void *stack = ca.stack ? (void *)(uintptr_t)(ca.stack + ca.stack_size) : NULL;
