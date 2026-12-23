@@ -26,6 +26,7 @@
 #include "native_thread_reaper.h"
 #include "guest_stack.h"
 #include "guest_x86_emit.h"
+#include "guest_x86_hook_stack.h"
 #include "guest_trap.h"
 #include "guest_vm.h"
 #include "src/lib/bind/libc/libc_stub.h"
@@ -370,8 +371,27 @@ static __thread uint64_t guest_gs_base;
 uint64_t elfonmac_get_fsbase(void) { return guest_fs_base; }
 uint64_t elfonmac_get_gsbase(void) { return guest_gs_base; }
 static __thread uint64_t tls_hook_stack;
+static int hook_stack_leaf_enabled;
+
+static void publish_hook_stack(uint64_t top) {
+  if (hook_stack_leaf_enabled)
+    eom_x86_hook_stack_set(top);
+  tls_hook_stack = top;
+}
 
 uint64_t elfonmac_get_hook_stack(void) { return tls_hook_stack; }
+
+static size_t emit_hook_trampoline(uint8_t *dst, size_t cap, uintptr_t getter,
+                                   uintptr_t dispatch, uint64_t context,
+                                   unsigned result_slot, uintptr_t ret,
+                                   const uint8_t *tail, size_t tail_len,
+                                   uintptr_t *tail_pc) {
+  if (hook_stack_leaf_enabled)
+    return eom_x86_emit_leaf(dst, cap, (uintptr_t)eom_x86_hook_stack_leaf,
+                             dispatch, context, result_slot, ret, tail, tail_len, tail_pc);
+  return eom_x86_emit(dst, cap, getter, dispatch, context, result_slot, ret,
+                      tail, tail_len, tail_pc);
+}
 
 /* A bridged guest signal handler can run while hook_syscall_dispatch owns a
  * frame on the hook stack; its nested trampolines need another stack or they
@@ -394,13 +414,13 @@ uint64_t elfonmac_enter_hook_scope(void) {
   if (tls_hook_scope_depth >= 8)
     _exit(127);
   int depth = tls_hook_scope_depth++;
-  tls_hook_stack = (uint64_t)tls_hook_alt - (uint64_t)depth * (128 * 1024);
+  publish_hook_stack((uint64_t)tls_hook_alt - (uint64_t)depth * (128 * 1024));
   return saved;
 }
 void elfonmac_leave_hook_scope(uint64_t saved) {
   if (tls_hook_scope_depth > 0)
     tls_hook_scope_depth--;
-  tls_hook_stack = saved;
+  publish_hook_stack(saved);
 }
 
 
@@ -659,7 +679,7 @@ static void *clone_child(void *arg) {
                   MAP_PRIVATE | MAP_ANON, -1, 0);
   if(hs==MAP_FAILED)os_exit(127);
   eom_native_thread_track_mapping(hs, 1024 * 1024);
-  tls_hook_stack = (uint64_t)hs + 1024 * 1024 - 256;
+  publish_hook_stack((uint64_t)hs + 1024 * 1024 - 256);
   uint64_t stack = guest_to_host(c->stack);
   /* Linux deixa o filho com rsp = stack (o __clone da musl ja gravou o
    * argumento no topo). Nao realinhe: o `pop %rdi' seguinte espera esse
@@ -1479,7 +1499,7 @@ static uint8_t *build_trampoline(uint64_t hook_stack,uint64_t ret,
   _Static_assert(offsetof(amd64_regs_t,rip)==136,"x86 resume PC");
   uint8_t *start=jit_cur;
   uintptr_t tail_pc;
-  size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
+  size_t n=emit_hook_trampoline(start,(size_t)(jit_base+JIT_SIZE-start),
                         (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)dispatch_frame,
                         0,0,ret,tail,tail_len,&tail_pc);
   if(!n)die("x86 trampoline capacity");
@@ -2267,7 +2287,7 @@ static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret,int seg,
   static const unsigned slot[16]={0,2,3,1,7,6,4,5,8,9,10,11,12,13,14,15};
   if(reg<0||reg>=16||reg==4)die("unsupported FS destination");
   uint8_t *start=jit_cur;
-  size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
+  size_t n=emit_hook_trampoline(start,(size_t)(jit_base+JIT_SIZE-start),
                         (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)read_guest_seg,
                         ((uint64_t)disp & ~(UINT64_C(1) << 63)) |
                             ((uint64_t)(seg ? 1 : 0) << 63),
@@ -2341,7 +2361,7 @@ static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret,int s
   uint64_t ctx=(uint64_t)(uint32_t)disp|((uint64_t)slot[reg]<<32)|
                ((uint64_t)(op&7)<<40)|((uint64_t)(seg?1:0)<<44);
   uint8_t *start=jit_cur;
-  size_t n=eom_x86_emit(start,(size_t)(jit_base+JIT_SIZE-start),
+  size_t n=emit_hook_trampoline(start,(size_t)(jit_base+JIT_SIZE-start),
                         (uintptr_t)elfonmac_get_hook_stack,
                         (uintptr_t)apply_guest_fs_arith,ctx,slot[reg],ret,
                         tail,tail_len,NULL);
@@ -3065,7 +3085,9 @@ void arch_patch_segment(void *seg, size_t size) {
     if (p == MAP_FAILED)
       die("mmap hook stack");
     hook_stack_top = ((uint64_t)p + 1024 * 1024 - 16) & ~0xFULL;
-    tls_hook_stack = hook_stack_top - 256;
+    hook_stack_leaf_enabled = !getenv("EOM_X86_LEGACY_STACK") &&
+                              eom_x86_hook_stack_supported();
+    publish_hook_stack(hook_stack_top - 256);
   }
   /* SIGTRAP remains for TLS fixups only, never for syscalls. */
   install_tls_trap_handler();
@@ -3297,7 +3319,7 @@ void arch_patch_segment(void *seg, size_t size) {
       memcpy(jit_cur, &ret, sizeof(ret));
       jit_cur += sizeof(ret);
       uint8_t *tramp = jit_cur;
-      size_t tn = eom_x86_emit(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
+      size_t tn = emit_hook_trampoline(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
                               (uintptr_t)elfonmac_get_hook_stack,
                                (uintptr_t)apply_guest_fs_sse, m->addr, 0,
                               (uintptr_t)suffix, NULL, 0, NULL);
@@ -3376,7 +3398,7 @@ void arch_patch_segment(void *seg, size_t size) {
         jit_cur += (size_t)(site - b);
       }
       uint8_t *tramp = jit_cur;
-      size_t n = eom_x86_emit(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
+      size_t n = emit_hook_trampoline(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
                               (uintptr_t)elfonmac_get_hook_stack, (uintptr_t)fs_access,
                               m->addr, 0, tret, ftail, ftail_len, NULL);
       if (!n)
