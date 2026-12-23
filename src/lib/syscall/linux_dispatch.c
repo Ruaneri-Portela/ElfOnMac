@@ -16275,7 +16275,39 @@ long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
                                       (uint32_t)w[i].val};
     shared_vec[i]=(struct eom_sf_vector){vec[i].addr,vec[i].val};
   }
-  if (shared_count && shared_count != nr) return -38;
+  if (shared_count && shared_count != nr) {
+    /* Mixed vector: no single mechanism covers both the local queue and the
+     * shared broker, and a thread cannot park on two words at once. Wait in
+     * short slices on the first address and recheck every value: a futex
+     * wake is only meaningful together with a value change, so no wake is
+     * lost, at most one slice of latency is added. */
+    struct timespec slice = {0, 10 * 1000 * 1000};
+    for (;;) {
+      for (unsigned i = 0; i < nr; i++)
+        if (__atomic_load_n((uint32_t *)(uintptr_t)w[i].uaddr, __ATOMIC_ACQUIRE) !=
+            (uint32_t)w[i].val)
+          return (long)i;
+      struct timespec step = slice;
+      if (timeout) {
+        struct timespec now, left;
+        clock_gettime(hc, &now);
+        left.tv_sec = deadline.tv_sec - now.tv_sec;
+        left.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+        if (left.tv_nsec < 0) { left.tv_nsec += 1000000000L; left.tv_sec--; }
+        if (left.tv_sec < 0 || (left.tv_sec == 0 && left.tv_nsec <= 0))
+          return -110; /* ETIMEDOUT */
+        if (left.tv_sec < step.tv_sec ||
+            (left.tv_sec == step.tv_sec && left.tv_nsec < step.tv_nsec))
+          step = left;
+      }
+      long r = hook_futex((void *)(uintptr_t)w[0].uaddr, FUTEX_WAIT,
+                          (int)w[0].val, &step, NULL, 0);
+      if (r == -4 /* EINTR */)
+        return -4;
+      if (r != 0 && r != -11 /* EAGAIN */ && r != -110 /* slice timeout */)
+        return r;
+    }
+  }
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   elf_futex_set_tid(g_guest_tid ? g_guest_tid : (int)getpid());
   if (shared_count) {

@@ -373,9 +373,53 @@ uint64_t elfonmac_get_gsbase(void) { return guest_gs_base; }
 static __thread uint64_t tls_hook_stack;
 static int hook_stack_leaf_enabled;
 
+/* The trampoline cannot call C for the hook stack (the Mach-O TLV accessor
+ * alone needs 576 bytes of stack and would clobber the interrupted code), so
+ * it switches stacks with two moves through pthread TSD slots located once at
+ * startup: `mov %rsp,%gs:save' / `mov %gs:hook,%rsp'.  On Darwin x86-64 the
+ * TSD values live inline in the struct addressed by %gs:0; the %gs base is
+ * not pthread_self() itself, so the scan is gs-relative. */
+static pthread_key_t g_hook_tsd_key[2];
+static pthread_once_t g_hook_tsd_once = PTHREAD_ONCE_INIT;
+
+static void eom_hook_slot_discover(void) {
+  if (pthread_key_create(&g_hook_tsd_key[0], NULL) ||
+      pthread_key_create(&g_hook_tsd_key[1], NULL))
+    return;
+  uintptr_t s0 = (uintptr_t)0x5EEDF00DCAFEBEEFULL;
+  uintptr_t s1 = (uintptr_t)0x5EEDF00DCAFEBEEEULL;
+  if (pthread_setspecific(g_hook_tsd_key[0], (void *)s0) ||
+      pthread_setspecific(g_hook_tsd_key[1], (void *)s1))
+    return;
+  for (int32_t off = 0; off < 0x8000; off += 8) {
+    uintptr_t v = 0;
+    __asm__ volatile("mov %%gs:(%1), %0" : "=r"(v) : "r"((uintptr_t)off));
+    if (v == s0)
+      eom_x86_hook_gs_hook = off;
+    else if (v == s1)
+      eom_x86_hook_gs_save = off;
+  }
+  pthread_setspecific(g_hook_tsd_key[0], NULL);
+  pthread_setspecific(g_hook_tsd_key[1], NULL);
+  if (getenv("ELFONMAC_DEBUG"))
+    fprintf(stderr, "[HOOK] tsd hook=%#x save=%#x\n", eom_x86_hook_gs_hook,
+            eom_x86_hook_gs_save);
+}
+
+static void eom_hook_slot_set(uint64_t stack) {
+  if (eom_x86_hook_gs_hook < 0)
+    return;
+  uintptr_t value = (uintptr_t)stack;
+  __asm__ volatile("mov %1, %%gs:(%0)" ::"r"((uintptr_t)eom_x86_hook_gs_hook),
+                   "r"(value)
+                   : "memory");
+}
+
 static void publish_hook_stack(uint64_t top) {
   if (hook_stack_leaf_enabled)
     eom_x86_hook_stack_set(top);
+  pthread_once(&g_hook_tsd_once, eom_hook_slot_discover);
+  eom_hook_slot_set(top);
   tls_hook_stack = top;
 }
 

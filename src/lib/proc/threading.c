@@ -1167,6 +1167,12 @@ int elf_futex_requeue_pi(uint32_t *uaddr, int nr_wake, int nr_requeue,
   for (waiter_t *w = waiters; w && nr_requeue; w = w->next)
     if (!waiter_woken(w) && w->addr == uaddr) {
       w->addr = uaddr2;
+      /* The waiter sleeps on its private wake word, not on the futex
+       * address, so moving w->addr is not enough: release it now so it runs
+       * LOCK_PI on uaddr2 and becomes visible to PI handoff. */
+      waiter_t *leader = w->group ? w->group : w;
+      __atomic_store_n(&leader->woken, 1, __ATOMIC_RELEASE);
+      waiter_signal(w);
       nr_requeue--;
       n++;
     }

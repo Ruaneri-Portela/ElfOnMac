@@ -72,7 +72,7 @@ if(X11_INCLUDE_DIR AND X11_LIBRARY AND XEXT_LIBRARY)
     ${EOM_ROOT}/src/lib/bind/graphics/x11_error_scope.c
     ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c)
-  set_tests_properties(x11_present_regression PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(x11_present_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
   target_include_directories(x11_present_test PRIVATE
     ${X11_INCLUDE_DIR} ${X11_PROTO_INCLUDE_DIR}
     ${EOM_ROOT}/src/lib/bind/graphics)
@@ -429,7 +429,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
   # Raw Linux futex ABI probes: absolute WAIT_BITSET deadline, PI handoff and
   # robust-list exit after the owner dies. Verified on the ARM64 backend.
   if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
-    set(EOM_FUTEX_GUESTS futex_wait_bitset_guest pi_futex_guest pi_requeue_guest robust_futex_guest robust_pending_guest)
+    set(EOM_FUTEX_GUESTS futex_wait_bitset_guest pi_futex_guest pi_requeue_guest robust_futex_guest robust_pending_guest pi_robust_stress_guest pi_requeue_stress_guest futex_waitv_mixed_guest)
     set(_eom_futex_elfs "")
     foreach(g ${EOM_FUTEX_GUESTS})
       set(_elf "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
@@ -461,7 +461,8 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
   if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
     set(EOM_SIGNAL_GUESTS
         rt_signal_guest rt_sigreturn_guest sigframe_guest sa_restart_guest
-        sa_restart_readv_guest sigset64_guest rt_async_guest fp_signal_guest)
+        sa_restart_readv_guest sigset64_guest rt_async_guest fp_signal_guest
+        sa_nested_guest sigreturn_regs_guest)
     set(_eom_signal_elfs "")
     foreach(g ${EOM_SIGNAL_GUESTS})
       set(_elf "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
@@ -518,6 +519,17 @@ if(APPLE AND TARGET ElfOnMac AND EOM_GUEST_ROOT)
     $<TARGET_FILE:ElfOnMac> "${EOM_GUEST_ROOT}")
   set_tests_properties(vlc_shutdown_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77)
+endif()
+
+# Static TLS after the first thread creation through the libc stub: the
+# frozen layout must reject a new TLS module instead of exposing stale TLS.
+# Skips (77) when ld.lld is unavailable.
+if(APPLE AND TARGET ElfOnMac AND EOM_PYTHON3)
+  add_test(NAME libc_stub_tls_regression COMMAND
+    "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/libc_stub_tls_regression.py"
+    $<TARGET_FILE:ElfOnMac>)
+  set_tests_properties(libc_stub_tls_regression PROPERTIES
+    TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
 
 # Chroot aninhado no backend nativo: chroot(2) dentro do chroot emulado,

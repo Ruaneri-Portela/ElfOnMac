@@ -30,7 +30,7 @@ int eom_prepare_libc_stub(int fd, const Elf64_Ehdr *eh, void *base, uint64_t lo,
       fprintf(stderr, "[-] libc stub fallback failed\n");
       return 1;
     }
-    if (eom_libc_relocate(fd, &eh, base, lo, hi)) {
+    if (eom_libc_relocate(fd, eh, base, lo, hi)) {
       fprintf(stderr, "[-] libc stub fallback failed\n");
       return 1;
     }

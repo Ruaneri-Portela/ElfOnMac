@@ -457,3 +457,16 @@ int eom_main_image_load(int argc, const char **argv, int exec_mode,
   }
   return 0;
 }
+
+/* Program headers carry absolute p_vaddr/p_paddr: glibc reads its own table
+ * through AT_PHDR, so both the table and e_entry need the load bias. */
+void eom_main_image_bias_headers(uint8_t *base, const Elf64_Ehdr *eh,
+                                 int64_t bias) {
+  uint64_t *e = (uint64_t *)base;
+  e[3] += (uint64_t)bias; /* e_entry */
+  Elf64_Phdr *ph = (Elf64_Phdr *)(base + eh->e_phoff);
+  for (int i = 0; i < eh->e_phnum; i++) {
+    ph[i].p_vaddr += (uint64_t)bias;
+    ph[i].p_paddr += (uint64_t)bias;
+  }
+}

@@ -28,7 +28,7 @@ flowchart TD
 
 | Camada | Fonte | Papel |
 | --- | --- | --- |
-| Entrada e mapeamento ELF | `src/lib/core/loader.c` | Metadados ELF, bias, escolha do interpretador, stack e diagnóstico de falhas |
+| Entrada e mapeamento ELF | `src/lib/core/loader.c`, `src/lib/core/loader/` | Metadados ELF, bias, escolha do interpretador, stack e diagnóstico de falhas; mapeamento da imagem, relocações, permissões, ambiente e bootstrap em unidades separadas |
 | Fronteira ABI | `src/lib/syscall/linux_dispatch.c`, `src/lib/syscall/host_dispatch.c` | Números, erros, structs e flags Linux para APIs host |
 | Execução convidada | `src/lib/proc/exec.c`, `src/lib/core/stack.c` | Shebang e argv/envp limitados; stack ELF64 inicial Intel |
 | Processo e credenciais | `src/lib/proc/process.c`, `src/lib/proc/credentials.c`, `src/lib/proc/credentials_wire.c`, `src/lib/sys/resource_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |

@@ -465,7 +465,9 @@ static int hw_init(int width, int height) {
             (int)depth_bits, (int)glGetError());
   }
   glViewport(0, 0, width, height);
-  glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)saved_fb);
+  /* The guest's default framebuffer (0) is the bridge FBO: restoring a raw 0
+   * would leave an incomplete drawable-less default framebuffer bound. */
+  glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, saved_fb ? (GLuint)saved_fb : hw_fbo);
   glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, (GLuint)saved_rb);
   glBindTexture(GL_TEXTURE_2D, (GLuint)saved_tex);
   hw_w = width;
@@ -1873,8 +1875,8 @@ static int core_fbo_ensure(int width, int height, int samples) {
             (int)tex_h, (int)depth_type, samples, core_msaa_fbo,
             (int)glGetError());
   }
-  bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)saved_draw);
-  bind_fb(GL_READ_FRAMEBUFFER, (GLuint)saved_read);
+  bind_fb(GL_DRAW_FRAMEBUFFER, saved_draw ? (GLuint)saved_draw : core_fbo);
+  bind_fb(GL_READ_FRAMEBUFFER, saved_read ? (GLuint)saved_read : core_fbo);
   if (bind_rb)
     bind_rb(GL_RENDERBUFFER, (GLuint)saved_rb);
   bind_tex(GL_TEXTURE_2D, (GLuint)saved_tex);
@@ -4480,8 +4482,9 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
     glFinish();
     /* Rendering to a GLXPixmap never swaps: flush the bridge FBO into the
      * X pixmap so the app's XCopyArea to the window shows the frame.  A
-     * real window presents on swap only. */
-    if (xwindow) {
+     * real window presents on swap only.  Apps using the real libX11 never
+     * open the host connection here, and Xlib would lock a NULL display. */
+    if (xwindow && ensure_xdisplay()) {
       XWindowAttributes attr;
       if (!x11_window_attributes_quiet(xdisplay, (Window)xwindow, &attr))
         hw_present();

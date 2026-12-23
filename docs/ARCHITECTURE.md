@@ -28,7 +28,7 @@ flowchart TD
 
 | Layer | Source | Role |
 | --- | --- | --- |
-| Entry and ELF mapping | `src/lib/core/loader.c` | ELF metadata checks, load bias, interpreter selection, stack setup, crash diagnostics |
+| Entry and ELF mapping | `src/lib/core/loader.c`, `src/lib/core/loader/` | ELF metadata checks, load bias, interpreter selection, stack setup, crash diagnostics; image mapping, relocations, permissions, environment and bootstrap are per-concern units |
 | ABI boundary | `src/lib/syscall/linux_dispatch.c`, `src/lib/syscall/host_dispatch.c` | Linux numbers, errors, structs and flags translated to host APIs |
 | Guest execution | `src/lib/proc/exec.c`, `src/lib/core/stack.c` | Bounded shebang and argv/envp preparation; Intel ELF64 initial stack |
 | Process and credentials | `src/lib/proc/process.c`, `src/lib/proc/credentials.c`, `src/lib/proc/credentials_wire.c`, `src/lib/sys/resource_limits.c` | Signal/status translation, virtual IDs, exec record and session limits |

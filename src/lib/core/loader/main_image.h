@@ -32,4 +32,6 @@ typedef struct {
 int eom_main_image_load(int argc, const char **argv, int exec_mode,
                         uint64_t page, eom_main_image *image);
 
+void eom_main_image_bias_headers(uint8_t *base, const Elf64_Ehdr *eh, int64_t bias);
+
 #endif

@@ -19,6 +19,14 @@ set(COMMON_SOURCES
   src/lib/core/loader/main_relocs.c
   src/lib/core/loader/libc_stub_setup.c
   src/lib/core/loader/dyn_shims.c
+  src/lib/core/loader/image_permissions.c
+  src/lib/core/loader/jit_scan.c
+  src/lib/core/loader/main_fixups.c
+  src/lib/core/loader/thread_pointer.c
+  src/lib/core/loader/startup_services.c
+  src/lib/core/loader/root_setup.c
+  src/lib/core/loader/service_setup.c
+  src/lib/core/loader/launch_pipeline.c
   src/lib/syscall/host_dispatch.c
   src/lib/syscall/linux_dispatch.c
   src/lib/syscall/vectored_io.c

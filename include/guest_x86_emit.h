@@ -24,4 +24,9 @@ size_t eom_x86_emit_int(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispa
 size_t eom_x86_emit_leaf_int(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
                              uint64_t context,unsigned result_slot,uintptr_t ret,
                              const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc);
+/* %gs-relative offsets of the pthread TSD slots holding this thread's hook
+ * stack and the guest rsp saved at entry.  Negative until located at startup:
+ * the legacy entry then builds the frame on the guest stack. */
+extern int32_t eom_x86_hook_gs_hook;
+extern int32_t eom_x86_hook_gs_save;
 #endif

@@ -676,11 +676,53 @@ static int relocs(const image_t *im,const dynamic_t *d,uint64_t va,uint64_t byte
 }
 #if defined(__x86_64__)
 /* Trusted SysV x86-64 shim resolver subset: no glibc loader state or
- * resolver-to-resolver dependency is supplied. ARM64 needs the Linux
- * HWCAP resolver argument contract and remains disabled here. */
+ * resolver-to-resolver dependency is supplied. */
 static int stub_ifunc_invoke(uintptr_t resolver,uint64_t *result) {
   if(!resolver||!result)return -1;
   *result=((uint64_t (*)(void))resolver)();
+  return 0;
+}
+#elif defined(__aarch64__) || defined(__arm64__)
+/* AArch64 resolver contract: the resolver is guest code and receives the
+ * Linux HWCAP in x1. Segments are still RW during relocation, so the
+ * containing region is flipped to RX for the call and restored afterwards;
+ * x18 is switched to the guest ABI around it. */
+#include "x18_abi.h"
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
+static uint64_t ifunc_hwcap(void) {
+  extern const uint64_t *g_guest_auxv;
+  if (g_guest_auxv)
+    for (size_t i = 0; g_guest_auxv[i]; i += 2)
+      if (g_guest_auxv[i] == 16) return g_guest_auxv[i + 1];
+  return 0;
+}
+static int stub_ifunc_invoke(uintptr_t resolver,uint64_t *result) {
+  if(!resolver||!result)return -1;
+  mach_vm_address_t ra=(mach_vm_address_t)resolver;
+  mach_vm_size_t rs=0;
+  vm_region_basic_info_data_64_t ri;
+  mach_msg_type_number_t rc=VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t ro=MACH_PORT_NULL;
+  if(mach_vm_region(mach_task_self(),&ra,&rs,VM_REGION_BASIC_INFO_64,
+                    (vm_region_info_t)&ri,&rc,&ro)!=KERN_SUCCESS)
+    return -1;
+  if(ro!=MACH_PORT_NULL)mach_port_deallocate(mach_task_self(),ro);
+  int orig=0;
+  if(ri.protection&VM_PROT_READ)orig|=PROT_READ;
+  if(ri.protection&VM_PROT_WRITE)orig|=PROT_WRITE;
+  if(ri.protection&VM_PROT_EXECUTE)orig|=PROT_EXEC;
+  int flipped=!(orig&PROT_EXEC);
+  if(flipped&&mprotect((void*)(uintptr_t)ra,(size_t)rs,(orig&~PROT_WRITE)|PROT_EXEC))
+    return -1;
+  eom_x18_guest_enter();
+  register uint64_t reg_x1 __asm__("x1")=ifunc_hwcap();
+  uint64_t v=((uint64_t (*)(void))resolver)();
+  (void)reg_x1;
+  eom_x18_guest_leave();
+  if(flipped)(void)mprotect((void*)(uintptr_t)ra,(size_t)rs,orig);
+  *result=v;
   return 0;
 }
 #endif
@@ -697,7 +739,7 @@ static void tls_bridge_install(void) {
   elf_tls_relocate = eom_tls_relocate;
   extern void (*elf_tls_module_remove)(unsigned);
   elf_tls_module_remove = eom_tls_module_remove;
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)
   if(getenv("EOM_SHIM_IFUNC"))elf_dyn_ifunc_invoke=stub_ifunc_invoke;
 #endif
 }

@@ -11,11 +11,11 @@
 | Dynamic Intel | Minimal x86-64 shims and libc fallback | General PT_INTERP, dependency graph and symbol versions |
 | libc binding | Partial in-process libc fallback for selected missing symbols | Full libc ABI, symbol/version coverage and conformance against real applications |
 | RELR / GNU hash | Checked RELR in minimal linkers; sectionless GNU hash in shim loader | Native integration and wider real binaries |
-| IFUNC / dynamic TLS | IRELATIVE and `STT_GNU_IFUNC` references resolved through the launcher hook; `dlsym` returns the resolved implementation | Resolver execution for arbitrary libraries, dynamic TLS module lifecycle |
+| IFUNC / dynamic TLS | Experimental shim IFUNC/IRELATIVE resolution (`EOM_SHIM_IFUNC=1`); stub TLS Variant I/II | Full IFUNC (main executable, every glibc resolver), TLS after thread creation |
 | Intel JIT / FS | Invocation-local spill frames and supported absolute 64-bit FS loads; isolated emitter tested on Linux | Complete FS instructions, AVX upper halves, nested signals and Darwin joins |
 | ARM64 JIT / TP | Per-thread stack slices and TP switching | Eliminate heuristic TLS/pointer repairs; stress safe native guests |
 | Threads | Guest threads over host pthreads on ARM64 and Intel; `EOM_NO_THREADS=1` forces `EAGAIN` | Native clone/join, main-thread exit, robust lists and clone3 |
-| Futex | Local WAIT/WAKE, bitsets, requeue, atomic WAKE_OP and local atomic waitv; 32-bit futex2 wait/wake/requeue; MAP_SHARED broker for classic operations | Native XNU verification, shared multi-address waitv, signal interruption |
+| Futex | Local WAIT/WAKE, bitsets, requeue, atomic WAKE_OP and local atomic waitv; 32-bit futex2 wait/wake/requeue; MAP_SHARED broker for classic operations and all-shared waitv (v3) | Native XNU verification, mixed shared/local waitv, PI and robust-list stress, signal interruption |
 | Process execution | Bounded exec/shebang, argv/envp, root/binds, credential record, shared `/proc` PID visibility, signal/pidfd scope, guest-scoped process-group signals and session/terminal-group scoping for sessions using the same root (PIDs outside the root are rejected); pty terminal handoff and stop/continue statuses validated | Native process pipeline, exec errors and interactive shell job-control flows |
 | Credentials | Real/effective/saved/fs IDs; up to 256 supplementary groups | Permission semantics and set-ID transitions not equivalent to Linux |
 | Signals | Standard number mapping and wait status; real-time signals 32-64 are queued for signalfd/sigtimedwait (`tests/rt_signal_guest.c`) | Async delivery of real-time signals to handlers, full siginfo/ucontext/sigreturn and nesting |
