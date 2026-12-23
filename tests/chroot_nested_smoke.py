@@ -40,6 +40,15 @@ def main():
     if (len(header) != 64 or header[:6] != b'\x7fELF\x02\x01' or
             (args.machine is not None and struct.unpack_from('<H', header, 18)[0] != args.machine)):
         parser.error(f'not a matching little-endian ELF64 guest: {args.guest}')
+    phoff = struct.unpack_from('<Q', header, 32)[0]
+    phentsize, phnum = struct.unpack_from('<HH', header, 54)
+    if phentsize < 56 or not phnum or phoff + phentsize * phnum > args.guest.stat().st_size:
+        parser.error('BusyBox has an invalid program header table')
+    with args.guest.open('rb') as f:
+        for i in range(phnum):
+            f.seek(phoff + i * phentsize)
+            if struct.unpack('<I', f.read(4))[0] == 3:  # PT_INTERP
+                parser.error('nested chroot requires a statically linked BusyBox')
 
     launcher = str(args.launcher.resolve())
     guest = args.guest.resolve()
