@@ -2504,6 +2504,7 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
       }
     }
   }
+  int broker_shared = 0;
   if (!(op & FUTEX_WAIT_PRIVATE)) {
     int shared = eom_vm_futex_shared(uaddr);
     if (getenv("EOM_SF_DEBUG"))
@@ -2516,13 +2517,14 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
       if ((!session || !*session) && eom_tmp_init(NULL) == 0)
         session = eom_tmp_root();
       eom_shared_futex_set_dir(session && *session ? session : "/tmp");
-      struct eom_shared_futex_args sfa = {uaddr, op, (uint32_t)val, timeout,
-                                          uaddr2, (uint32_t)val3};
-      int rc = eom_shared_futex_ex(&sfa);
-      return RET(rc);
+      broker_shared = 1;
     }
     int cmd = op & 127;
-    if ((cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) && eom_vm_futex_shared(uaddr2))
+    if (!broker_shared && (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP) &&
+        eom_vm_futex_shared(uaddr2))
+      return fail(38);
+    if (broker_shared && (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP) &&
+        eom_vm_futex_shared(uaddr2) != 1)
       return fail(38);
   }
   /* SA_RESTART: a wait interrupted by a restartable handler is retried with
@@ -2565,7 +2567,14 @@ long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int v
       }
       tsp = &rem;
     }
-    long fr = elf_futex(uaddr, op, (uint32_t)val, tsp, (uintptr_t)uaddr2, val3);
+    long fr;
+    if (broker_shared) {
+      struct eom_shared_futex_args sfa = {uaddr, op, (uint32_t)val, tsp,
+                                          uaddr2, (uint32_t)val3};
+      fr = RET(eom_shared_futex_ex(&sfa));
+    } else {
+      fr = elf_futex(uaddr, op, (uint32_t)val, tsp, (uintptr_t)uaddr2, val3);
+    }
     if (elf_debug())
       fprintf(stderr, "[DBG] futex result addr=%p op=%d val=%d -> %ld\n", uaddr, op, val, fr);
     if (!waiting || fr != -4 /* EINTR */ || g_sig_bridge_stop != futex_stop)
