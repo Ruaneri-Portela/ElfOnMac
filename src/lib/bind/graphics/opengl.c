@@ -429,6 +429,12 @@ static int hw_init(int width, int height) {
     g_host_gl_used = 1;
   }
   CGLSetCurrentContext(gl_ctx);
+  /* Internal FBO setup must not leak bindings into the guest's GL state:
+   * the guest may have an FBO/RB/texture bound across a make-current. */
+  GLint saved_fb = 0, saved_rb = 0, saved_tex = 0;
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING_EXT, &saved_fb);
+  glGetIntegerv(GL_RENDERBUFFER_BINDING_EXT, &saved_rb);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &saved_tex);
   if (hw_fbo) {
     glDeleteFramebuffersEXT(1, &hw_fbo);
     glDeleteTextures(1, &hw_color);
@@ -453,6 +459,9 @@ static int hw_init(int width, int height) {
                               hw_depth);
   if (glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT) {
     fprintf(stderr, "[GL-HW] incomplete FBO\n");
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)saved_fb);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, (GLuint)saved_rb);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)saved_tex);
     hw_state = -1;
     return 0;
   }
@@ -463,6 +472,9 @@ static int hw_init(int width, int height) {
             (int)depth_bits, (int)glGetError());
   }
   glViewport(0, 0, width, height);
+  glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)saved_fb);
+  glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, (GLuint)saved_rb);
+  glBindTexture(GL_TEXTURE_2D, (GLuint)saved_tex);
   hw_w = width;
   hw_h = height;
   hw_state = 1;
@@ -1770,6 +1782,13 @@ static int core_fbo_ensure(int width, int height, int samples) {
   if (!gen_fb || !bind_fb || !gen_tex || !bind_tex || !tex2d || !texpar ||
       !fbtex || !check)
     return 0;
+  /* The internal bridge FBOs are invisible to the guest: preserve its
+   * draw/read framebuffer, renderbuffer and texture bindings. */
+  GLint saved_draw = 0, saved_read = 0, saved_rb = 0, saved_tex = 0;
+  glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &saved_draw);
+  glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &saved_read);
+  glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &saved_rb);
+  glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &saved_tex);
   void (*del_fb)(GLsizei, const GLuint *) =
       (void (*)(GLsizei, const GLuint *))resolve_gl_proc("glDeleteFramebuffers");
   void (*del_tex)(GLsizei, const GLuint *) =
@@ -1802,6 +1821,11 @@ static int core_fbo_ensure(int width, int height, int samples) {
   }
   if (check(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
     fprintf(stderr, "[GL-EGL] incomplete FBO\n");
+    bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)saved_draw);
+    bind_fb(GL_READ_FRAMEBUFFER, (GLuint)saved_read);
+    if (bind_rb)
+      bind_rb(GL_RENDERBUFFER, (GLuint)saved_rb);
+    bind_tex(GL_TEXTURE_2D, (GLuint)saved_tex);
     return 0;
   }
   if (core_msaa_fbo) {
@@ -1856,6 +1880,11 @@ static int core_fbo_ensure(int width, int height, int samples) {
             (int)tex_h, (int)depth_type, samples, core_msaa_fbo,
             (int)glGetError());
   }
+  bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)saved_draw);
+  bind_fb(GL_READ_FRAMEBUFFER, (GLuint)saved_read);
+  if (bind_rb)
+    bind_rb(GL_RENDERBUFFER, (GLuint)saved_rb);
+  bind_tex(GL_TEXTURE_2D, (GLuint)saved_tex);
   core_samples = samples;
   core_w = width;
   core_h = height;
@@ -2246,6 +2275,104 @@ static int upload_client_indices(GLenum type, GLsizei count, const void *indices
 }
 
 #if defined(__aarch64__) || defined(__arm64__) || defined(__x86_64__)
+/* Apple's legacy driver silently drops glFramebufferRenderbuffer when the
+ * renderbuffer has no storage yet: the FBO keeps reporting "missing
+ * attachment" even after glRenderbufferStorage.  Remember such attachments
+ * and replay them once the storage exists (or when the FBO is bound). */
+#define EOM_PENDING_ATTACH_MAX 32
+typedef struct {
+  GLuint fb, rb, attach, rbtarget;
+  int used;
+} eom_pending_attach_t;
+static eom_pending_attach_t g_pending_attach[EOM_PENDING_ATTACH_MAX];
+
+static GLint eom_gl_int(GLenum pname) {
+  GLint v = 0;
+  glGetIntegerv(pname, &v);
+  return v;
+}
+
+static void *eom_gl_query_proc(void) {
+  void *fn = resolve_gl_proc("glGetFramebufferAttachmentParameterivEXT");
+  if (!fn)
+    fn = resolve_gl_proc("glGetFramebufferAttachmentParameteriv");
+  return fn;
+}
+
+static GLint eom_fb_attachment_name(void *query, GLenum target, GLenum attachment) {
+  GLint name = 0;
+  if (query)
+    ((void (*)(GLenum, GLenum, GLenum, GLint *))query)(target, attachment, 0x8CD1, &name);
+  return name;
+}
+
+static void eom_pending_attach_add(GLuint fb, GLuint rb, GLuint attach, GLuint rbtarget) {
+  int slot = -1;
+  for (int k = 0; k < EOM_PENDING_ATTACH_MAX; k++) {
+    if (g_pending_attach[k].used && g_pending_attach[k].fb == fb &&
+        g_pending_attach[k].attach == attach) {
+      slot = k;
+      break;
+    }
+    if (!g_pending_attach[k].used && slot < 0)
+      slot = k;
+  }
+  if (slot < 0)
+    return;
+  g_pending_attach[slot].fb = fb;
+  g_pending_attach[slot].rb = rb;
+  g_pending_attach[slot].attach = attach;
+  g_pending_attach[slot].rbtarget = rbtarget;
+  g_pending_attach[slot].used = 1;
+}
+
+/* Called after glFramebufferRenderbuffer(EXT): if the driver ignored the
+ * attachment, queue it for a later replay. */
+static void eom_pending_attach_track(const char *name, uint64_t target,
+                                     uint64_t attachment, uint64_t rbtarget, uint64_t rb) {
+  if (strcmp(name, "glFramebufferRenderbufferEXT") &&
+      strcmp(name, "glFramebufferRenderbuffer"))
+    return;
+  if (!rb)
+    return;
+  GLint fb = eom_gl_int(0x8CA6);
+  if (fb <= 0)
+    return;
+  void *query = eom_gl_query_proc();
+  if (!query)
+    return;
+  if (eom_fb_attachment_name(query, (GLenum)target, (GLenum)attachment) != 0)
+    return;
+  eom_pending_attach_add((GLuint)fb, (GLuint)rb, (GLuint)attachment, (GLuint)rbtarget);
+}
+
+static void eom_pending_attach_replay_for(GLuint fb, GLuint rb) {
+  for (int k = 0; k < EOM_PENDING_ATTACH_MAX; k++) {
+    eom_pending_attach_t *p = &g_pending_attach[k];
+    if (!p->used)
+      continue;
+    if (fb && p->fb != fb)
+      continue;
+    if (rb && p->rb != rb)
+      continue;
+    GLint saved_fb = eom_gl_int(0x8CA6);
+    GLint saved_rb = eom_gl_int(0x8CA7);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, p->fb);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, p->rb);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, p->attach, GL_RENDERBUFFER_EXT, p->rb);
+    p->used = 0;
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, (GLuint)saved_rb);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)saved_fb);
+  }
+}
+
+/* A deleted object may have its name reused: dropping every pending entry is
+ * conservative and cheap (deletes are rare). */
+static void eom_pending_attach_forget_all(void) {
+  for (int k = 0; k < EOM_PENDING_ATTACH_MAX; k++)
+    g_pending_attach[k].used = 0;
+}
+
 static const char *g_err_last_name;
 static int64_t gl_generic_call(uint64_t *blk) {
   const char *name = (const char *)(uintptr_t)blk[17];
@@ -2687,6 +2814,19 @@ static int64_t gl_generic_call(uint64_t *blk) {
   }
   uint64_t a0 = blk[0], a1 = blk[1], a2 = blk[2], a3 = blk[3];
   eom_gl_invoke(fn, blk);
+  eom_pending_attach_track(name, a0, a1, a2, a3);
+  if (!strcmp(name, "glRenderbufferStorageEXT") || !strcmp(name, "glRenderbufferStorage")) {
+    GLint rb = eom_gl_int(0x8CA7);
+    if (rb > 0)
+      eom_pending_attach_replay_for(0, (GLuint)rb);
+  } else if (!strcmp(name, "glBindFramebufferEXT") || !strcmp(name, "glBindFramebuffer")) {
+    GLint fb = eom_gl_int(0x8CA6);
+    if (fb > 0)
+      eom_pending_attach_replay_for((GLuint)fb, 0);
+  } else if (!strncmp(name, "glDeleteFramebuffers", 20) ||
+             !strncmp(name, "glDeleteRenderbuffers", 21)) {
+    eom_pending_attach_forget_all();
+  }
   if (getenv("EOM_FBO_DEBUG")) {
     if (!strcmp(name, "glGenFramebuffersEXT") || !strcmp(name, "glGenFramebuffers"))
       fprintf(stderr, "[FBO] gen framebuffer -> %u\n", a1 ? *(GLuint *)(uintptr_t)a1 : 0);
@@ -2735,6 +2875,26 @@ static int64_t gl_generic_call(uint64_t *blk) {
               (unsigned long long)a0, (unsigned long long)a1,
               (unsigned long long)a2, (unsigned long long)a3, (int)bound,
               (unsigned)glGetError());
+      if (getenv("EOM_FBO_REATTACH") && bound > 0) {
+        GLint fbb = -1;
+        glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &fbb);
+        if (fbb > 0 && (GLuint)fbb != hw_fbo) {
+          glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+                                       GL_RENDERBUFFER_EXT, (GLuint)bound);
+          GLint at4 = -1, an4 = -1;
+          void *ga4 = resolve_gl_proc("glGetFramebufferAttachmentParameterivEXT");
+          if (ga4) {
+            ((void (*)(GLenum, GLenum, GLenum, GLint *))ga4)(
+                GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD0, &at4);
+            ((void (*)(GLenum, GLenum, GLenum, GLint *))ga4)(
+                GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD1, &an4);
+          }
+          fprintf(stderr, "[FBO] storage-then-attach fb=%d rb=%d status=%#x type=%#x name=%d err=%#x\n",
+                  (int)fbb, (int)bound,
+                  (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT), (unsigned)at4,
+                  (int)an4, (unsigned)glGetError());
+        }
+      }
     }
     else if (!strcmp(name, "glFramebufferRenderbufferEXT") || !strcmp(name, "glFramebufferRenderbuffer")) {
       GLint at = -1, an = -1;
