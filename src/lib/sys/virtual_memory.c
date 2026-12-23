@@ -190,6 +190,13 @@ static void vm_verify_locked(const char *op, uintptr_t lo, uintptr_t hi) {
   }
 }
 static void insert(region r){
+  /* Multiple page splits can consume more entries than an operation's
+   * initial estimate. A full table must never overwrite adjacent globals. */
+  if(count>=MAX_REGIONS){
+    static const char msg[]="[VM] region registry exhausted\n";
+    (void)write(STDERR_FILENO,msg,sizeof(msg)-1);
+    _exit(127);
+  }
   if(vmdbg())fprintf(stderr,"[VM] pid=%d insert %#lx-%#lx prot=%d jit=%d\n",(int)getpid(),(unsigned long)r.lo,(unsigned long)r.hi,r.prot,r.jit);
   if(vmcheck()){
     /* The table feeds every guest address translation: an overlap means two
