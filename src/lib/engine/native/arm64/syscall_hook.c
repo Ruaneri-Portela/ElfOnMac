@@ -2,6 +2,7 @@
 #include "elf.h"
 #include "elfonmac.h"
 #include "guest_vm.h"
+#include "native_thread_reaper.h"
 #include "opencl_bridge.h"
 #include "openal_bridge.h"
 #include "vulkan_bridge.h"
@@ -53,11 +54,9 @@ __thread uintptr_t g_thread_guest_tp_good;
 static pthread_key_t eom_jit_key;
 static pthread_once_t eom_jit_once = PTHREAD_ONCE_INIT;
 static void eom_jit_make_key(void) {
-  /* No destructor: the slice is the stack the thread is running on when
-   * pthread_exit unwinds it (guest thread exit via os_exit), so unmapping
-   * it from a key destructor would destroy the active stack. Slices leak
-   * 1 MiB of VM per host thread ever created (untouched pages stay lazy),
-   * which is bounded by the thread count of a single guest process. */
+  /* No TLS destructor: a join-based reaper releases the slice after the
+   * host thread has actually exited. The main thread retains its slice
+   * until process termination. */
   if (pthread_key_create(&eom_jit_key, NULL) != 0)
     _exit(127);
 }
@@ -92,6 +91,7 @@ void *eom_jit_stack_top(void) {
     munmap(base, total);
     _exit(127);
   }
+  eom_native_thread_track_mapping(base, total);
   return top;
 }
 /* Host-call entry used by the trampoline: the guest x18 is already saved in
