@@ -39,9 +39,27 @@ raw-byte-scan false positive when the linear scan is available; without it
 If no placement is possible for a syscall the loader aborts with a
 diagnostic instead of installing a trap.
 
+The former INT3/SIGTRAP and UD2/SIGILL syscall dispatch backends and their
+environment switches have been removed. The AOT discovery schema has been
+bumped so stale prefix metadata cannot be reused.
+
+Legacy FS/GS instruction rewriting still has its own breakpoint registry;
+it never receives syscall sites. Hardware watchpoints, ordinary guest
+signals, and unsupported instruction diagnostics are not syscall backends.
+
 ## ARM64
 
 Native ARM64 keeps the direct-branch trampoline and the x18/TLS rewriting:
 an instruction that is really a TLS/x18 operation is retried with the
 correct instruction-specific trampoline instead of being treated as a
 syscall.
+
+## HVF
+
+HVF is unchanged; guest exits are handled by the vCPU owner.
+
+The current AMD64 policy deliberately rejects binaries with unsupported
+rewrite layouts instead of executing a Linux syscall on Darwin or
+falling back to an exception. Real macOS Intel and Rosetta execution
+must be validated; direct-only interception does not imply full binary
+compatibility.

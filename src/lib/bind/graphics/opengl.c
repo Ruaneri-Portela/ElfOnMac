@@ -2757,6 +2757,39 @@ static int64_t gl_generic_call(uint64_t *blk) {
               (unsigned long long)a3, (int)fbb, (int)rbb,
               (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT), (unsigned)at, (int)an,
               (unsigned)glGetError());
+      if (getenv("EOM_FBO_REATTACH")) {
+        for (GLuint n = 1; n <= 4; n++) {
+          glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, n);
+          GLint mx = -1, mn = -1;
+          if (ga) {
+            ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+                GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD0, &mx);
+            ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+                GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD1, &mn);
+          }
+          fprintf(stderr, "[FBO] map fb=%u status=%#x type=%#x name=%d err=%#x\n", n,
+                  (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT), (unsigned)mx,
+                  (int)mn, (unsigned)glGetError());
+        }
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)fbb);
+      }
+      if (getenv("EOM_FBO_REATTACH") && fbb != (GLint)hw_fbo) {
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, hw_fbo);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+                                     GL_RENDERBUFFER_EXT, (GLuint)a3);
+        GLint at3 = -1, an3 = -1;
+        if (ga) {
+          ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+              GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD0, &at3);
+          ((void (*)(GLenum, GLenum, GLenum, GLint *))ga)(
+              GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x8CD1, &an3);
+        }
+        fprintf(stderr, "[FBO] attach rb=%llu to hw_fbo=%u: type=%#x name=%d status=%#x err=%#x\n",
+                (unsigned long long)a3, hw_fbo, (unsigned)at3, (int)an3,
+                (unsigned)glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT),
+                (unsigned)glGetError());
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, (GLuint)fbb);
+      }
     }
     else if (!strcmp(name, "glCheckFramebufferStatusEXT") || !strcmp(name, "glCheckFramebufferStatus"))
       fprintf(stderr, "[FBO] check status=%#x\n", (unsigned)blk[0]);

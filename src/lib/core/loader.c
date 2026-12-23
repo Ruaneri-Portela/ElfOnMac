@@ -1250,8 +1250,8 @@ static void install_crash_handler(void) {
   sigaction(SIGFPE, &sa, NULL);
   sigaction(SIGABRT, &sa, NULL);
 #if defined(__x86_64__)
-  /* The x86-64 TLS breakpoint dispatcher owns SIGTRAP. On an in-process
-   * execve this function runs again: keep the dispatcher. */
+  /* Preserve the x86-64 TLS breakpoint handler across in-process exec.
+   * Syscalls use direct JIT jumps and do not reserve a signal. */
   {
     extern int eom_x86_tls_trap_handler_active(void);
     if (!eom_x86_tls_trap_handler_active())
