@@ -14469,7 +14469,7 @@ long hook_mremap(void *oldaddr, size_t oldsize, size_t newsize, int flags, void 
   return fail(38);
 }
 long hook_madvise(void *addr, size_t len, int advice) {
-  long result = RET(eom_vm_advise(addr, len, advice));
+  long result = RET(eom_vm_advise_guest(addr, len, advice, g_guest_page_size));
   if (result < 0 && getenv("EOM_DEBUG_ABORT"))
     fprintf(stderr, "[ABORT] madvise pid=%d addr=%p len=%#zx advice=%d -> %ld\n",
             getpid(), addr, len, advice, result);
@@ -14477,7 +14477,14 @@ long hook_madvise(void *addr, size_t len, int advice) {
 }
 long hook_msync(void *addr, size_t len, int flags) { return RET(eom_vm_sync(addr, len, flags)); }
 long hook_mincore(void *addr, size_t len, unsigned char *vec) {
-  return RET(eom_vm_mincore(addr, len, vec));
+  size_t gp = g_guest_page_size;
+  if (gp < 4096 || gp > 65536 || (gp & (gp - 1)) ||
+      ((uintptr_t)addr & (gp - 1)) || len > SIZE_MAX - (gp - 1))
+    return -22;
+  size_t bytes = (len + gp - 1) / gp;
+  if (bytes && (!vec || !eom_proc_vm_addr_ok((uintptr_t)vec, bytes, 1)))
+    return -14;
+  return RET(eom_vm_mincore_guest(addr, len, vec, gp));
 }
 
 static int linux_resource(int r) {
