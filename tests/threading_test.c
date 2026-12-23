@@ -137,8 +137,41 @@ static void pause_briefly(void) {
   nanosleep(&ts, NULL);
 }
 
+static uint32_t vector_words[3];
+static void *vector_waiter(void *arg) {
+  (void)arg;
+  struct eom_futex_vector vec[] = {{&vector_words[0],0},
+                                   {&vector_words[1],0},
+                                   {&vector_words[2],0}};
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += 5;
+  return (void *)(intptr_t)elf_futex_waitv(vec, 3, &deadline, CLOCK_MONOTONIC);
+}
+static void test_waitv(void) {
+  pthread_t t;
+  assert(!pthread_create(&t,NULL,vector_waiter,NULL));
+  for (int i=0;i<2000&&!elf_futex_waiters(&vector_words[2]);i++)
+    usleep(1000);
+  for (int i=0;i<3;i++) assert(elf_futex_waiters(&vector_words[i]));
+  assert(elf_futex(&vector_words[2],FUTEX_WAKE_PRIVATE,1,NULL,0,0)==1);
+  assert(elf_futex(&vector_words[0],FUTEX_WAKE_PRIVATE,1,NULL,0,0)==0);
+  void *result=NULL;
+  assert(!pthread_join(t,&result) && (intptr_t)result==2);
+  for (int i=0;i<3;i++) assert(!elf_futex_waiters(&vector_words[i]));
+  struct eom_futex_vector vec[] = {{&vector_words[0],0},{&vector_words[1],1}};
+  assert(elf_futex_waitv(vec,2,NULL,CLOCK_MONOTONIC)==-11);
+  vec[1].val=0;
+  struct timespec expired={0,0};
+  assert(elf_futex_waitv(vec,2,&expired,CLOCK_MONOTONIC)==-110);
+  for (int i=0;i<2;i++) assert(!elf_futex_waiters(&vector_words[i]));
+  /* Duplicate addresses still represent just one logical waiter. */
+  vec[1].addr=vec[0].addr;
+  assert(elf_futex_waitv(vec,2,&expired,CLOCK_MONOTONIC)==-110);
+}
 int main(void) {
   elf_threading_init();
+  test_waitv();
   assert(elf_futex(words, FUTEX_WAKE_PRIVATE, 1, NULL, 0, 0) == 0);
   assert(elf_futex(words, FUTEX_WAIT_PRIVATE, 1, NULL, 0, 0) == -11);
   assert(elf_futex(words, FUTEX_WAIT_PRIVATE, 0,
