@@ -14,28 +14,31 @@
 
 int main(void) {
   size_t p = (size_t)sysconf(_SC_PAGESIZE);
-  size_t sub = p / 4;
-  assert(!eom_vm_init(8 * p, 4 * p));
+  /* Exercise a real Linux guest page, never a fraction of a 4 KiB page.
+   * On hosts exposing 4 KiB pages this checks adjacent host pages instead. */
+  size_t sub = 4096;
+  size_t span = p > 4 * sub ? p : 4 * sub;
+  assert(!eom_vm_init(8 * span, 4 * span));
   unsigned char *m =
-    eom_vm_map(NULL, p, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0, 0);
+    eom_vm_map(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0, 0);
   assert(m != MAP_FAILED);
   m[0] = 1;
   m[sub] = 2;
-  m[p - 1] = 3;
+  m[span - 1] = 3;
   assert(!eom_vm_protect(m, sub, PROT_NONE));
   /* The neighbour sub-ranges must still be writable. */
   m[sub] = 4;
   m[2 * sub] = 5;
-  m[p - 1] = 6;
+  m[span - 1] = 6;
   uintptr_t lo = 0, hi = 0;
   int prot = -1, sh = 0, an = 0;
   assert(eom_vm_query(m, &lo, &hi, &prot, &sh, &an) && prot == PROT_NONE);
   assert(eom_vm_query(m + sub, &lo, &hi, &prot, &sh, &an) &&
          prot == (PROT_READ | PROT_WRITE));
   /* Giving the whole page back its permissions keeps the contents. */
-  assert(!eom_vm_protect(m, p, PROT_READ | PROT_WRITE));
-  assert(m[0] == 1 && m[sub] == 4 && m[p - 1] == 6);
-  assert(!eom_vm_unmap(m, p));
+  assert(!eom_vm_protect(m, span, PROT_READ | PROT_WRITE));
+  assert(m[0] == 1 && m[sub] == 4 && m[span - 1] == 6);
+  assert(!eom_vm_unmap(m, span));
   puts("sub-page protection keeps neighbours accessible");
   return 0;
 }
