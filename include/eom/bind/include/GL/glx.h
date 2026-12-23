@@ -1,6 +1,6 @@
 #ifndef FAKE_GLX_H
 #define FAKE_GLX_H
-#include "gl.h"
+#include "eom/bind/include/GL/gl.h"
 typedef unsigned char GLubyte;
 #include <X11/Xlib.h>
 typedef void *GLXContext; typedef unsigned long GLXDrawable;

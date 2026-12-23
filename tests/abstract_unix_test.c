@@ -1,6 +1,6 @@
 /* Host unit test for the abstract AF_UNIX name mapping. */
-#include "abstract_unix.h"
-#include "guest_paths.h"
+#include "eom/abstract_unix.h"
+#include "eom/guest_paths.h"
 
 #include <errno.h>
 #include <fcntl.h>

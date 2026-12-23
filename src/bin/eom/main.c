@@ -1,7 +1,7 @@
-#include "elfonmac.h"
-#include "linuxfs.h"
-#include "pointer_lock.h"
-#include "x18_abi.h"
+#include "eom/elfonmac.h"
+#include "eom/linuxfs.h"
+#include "eom/pointer_lock.h"
+#include "eom/x18_abi.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -60,7 +60,7 @@ static const char *x18_request(const char *cli)
 #endif
 
 #ifdef EOM_ENABLE_HVF
-#include "src/lib/engine/hvf/arm64/runtime.h"
+#include "eom/engine/hvf/arm64/runtime.h"
 #endif
 
 /* Host syscall hooks run in fork() children. libobjc aborts a child that has

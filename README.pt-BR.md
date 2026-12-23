@@ -115,18 +115,25 @@ No arm64, carregue antes o [shim Mesa x18](docs/USAGE.pt-BR.md#alpine-arm64-glxg
 
 | Caminho | Responsabilidade |
 | --- | --- |
-| `src/lib/core/` | Loader ELF, relocação, JIT, trampolins e reescrita ASM |
-| `src/lib/bind/` | Libc substituta, shims X11/GL e bibliotecas de compatibilidade |
-| `src/lib/syscall/` | Tradução de syscalls independente da arquitetura |
-| `src/lib/fs/` | VFS, caminhos, root/bind e descritores |
-| `src/lib/net/` | Rede e netlink |
-| `src/lib/sys/` | Memória, limites e serviços Mach/Darwin |
-| `src/lib/proc/` | Processos, credenciais, threads e futex |
-| `src/lib/engine/` | Engines JIT nativas (ARM64, x86-64) e o backend HVF experimental |
-| `include/` | Interfaces compartilhadas |
+| `src/lib/mrc/` | MacRuntimeCore: plataforma compartilhada, diagnóstico, espaço de endereçamento guest, ABIs de motor e personalidade |
+| `src/lib/eom/core/` | Loader ELF, relocação, JIT, trampolins e reescrita ASM |
+| `src/lib/eom/bind/` | Libc substituta, shims X11/GL e bibliotecas de compatibilidade |
+| `src/lib/eom/syscall/` | Tradução de syscalls independente da arquitetura |
+| `src/lib/eom/fs/` | VFS, caminhos, root/bind e descritores |
+| `src/lib/eom/net/` | Rede e netlink |
+| `src/lib/eom/sys/` | Memória, limites e serviços Mach/Darwin |
+| `src/lib/eom/proc/` | Processos, credenciais, threads e futex |
+| `src/lib/eom/engine/` | Engines JIT nativas (ARM64, x86-64) e o backend HVF experimental |
+| `src/lib/mom/` | MachOnMac: loader Mach-O, personalidade Darwin e motores de execução |
+| `src/bin/eom/`, `src/bin/mom/` | Launchers das personalidades Linux e Darwin |
+| `include/mrc/`, `include/eom/`, `include/mom/` | Headers públicos das três bibliotecas |
 | `cmake/`, `scripts/` | Build do launcher, empacotamento e supervisão |
 | `tests/`, `assets/` | Regressões, fixtures e resultados históricos de sweeps |
 | `docs/` | Documentação técnica bilíngue |
+
+As três bibliotecas são objetos compartilhados (`libmrc.dylib`, `libeom.dylib`,
+`libmom.dylib`) em `build/lib`; `ElfOnMac` e `mom` são executáveis launchers
+separados.
 
 ## Documentação
 
@@ -138,7 +145,7 @@ No arm64, carregue antes o [shim Mesa x18](docs/USAGE.pt-BR.md#alpine-arm64-glxg
 | Suporte e limitações | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) | [Compatibility](docs/COMPATIBILITY.md) |
 | Testes host e convidados | [Testes](docs/TESTING.pt-BR.md) | [Testing](docs/TESTING.md) |
 | Encaminhamento de display e áudio | [X11 e PulseAudio](docs/X11_PULSEAUDIO.pt-BR.md) | [X11 and PulseAudio](docs/X11_PULSEAUDIO.md) |
-| Implementação do linker | [Loader ELF](src/lib/core/elf/README.pt-BR.md) | [ELF loader](src/lib/core/elf/README.md) |
+| Implementação do linker | [Loader ELF](src/lib/eom/core/elf/README.pt-BR.md) | [ELF loader](src/lib/eom/core/elf/README.md) |
 | Desenvolvimento e contribuição | [Contribuição](CONTRIBUTING.pt-BR.md) | [Contributing](CONTRIBUTING.md) |
 
 [Índice da documentação](docs/README.pt-BR.md) · [Instruções para agentes](AGENTS.md)
@@ -146,7 +153,3 @@ No arm64, carregue antes o [shim Mesa x18](docs/USAGE.pt-BR.md#alpine-arm64-glxg
 ## Licença
 
 [MIT](LICENSE).
-
-### Ponte OpenAL nativa (experimental)
-
-O linker ELF interno suporta `libopenal.so` e `libopenal.so.1` (inclusive `dlopen`/`dlsym` do fallback de libc). Instale OpenAL Soft com `brew install openal-soft`; o framework descontinuado da Apple é o fallback. Selecione `EOM_OPENAL_BACKEND=auto|soft|apple|off` ou defina `EOM_OPENAL_LIBRARY=/caminho/host/biblioteca.dylib`. Para convidados compatíveis com runtime Linux completo, use `ELFONMAC_LIBC_STUB=1`. OpenAL 1.1 AL/ALC, EFX, contexto por thread e loopback são encaminhados conforme o backend. Integração arbitrária com ld.so Linux, HVF, extensões com callbacks e ALSA/PulseAudio/PipeWire não são suportados. Veja [ponte OpenAL](src/lib/bind/audio/README.pt-BR.md).

@@ -1,4 +1,4 @@
-#include "src/lib/engine/hvf/arm64/trap.h"
+#include "eom/engine/hvf/arm64/trap.h"
 #include <assert.h>
 
 int main(void)

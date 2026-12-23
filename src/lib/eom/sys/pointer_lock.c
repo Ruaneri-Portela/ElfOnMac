@@ -20,7 +20,7 @@
  *
  * Starts only with EOM_POINTER_LOCK=1; EOM_POINTER_LOCK_DEBUG=1 logs.
  */
-#include "pointer_lock.h"
+#include "eom/pointer_lock.h"
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <X11/Xlib.h>

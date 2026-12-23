@@ -1,8 +1,8 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "descriptors.h"
-#include "host_compat.h"
-#include "guest_fcntl.h"
+#include "eom/engine/hvf/arm64/descriptors.h"
+#include "eom/host_compat.h"
+#include "eom/guest_fcntl.h"
 #include <limits.h>
 #include <pthread.h>
 #include <poll.h>

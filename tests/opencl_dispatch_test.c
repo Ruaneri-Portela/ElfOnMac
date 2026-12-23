@@ -1,6 +1,6 @@
 #define CL_SILENCE_DEPRECATION
-#include "../include/opencl_bridge.h"
-#include "../include/opencl_handles.h"
+#include "eom/opencl_bridge.h"
+#include "eom/opencl_handles.h"
 #include <OpenCL/opencl.h>
 
 #include <assert.h>

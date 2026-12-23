@@ -5,7 +5,7 @@
  * linker): R_AARCH64_RELATIVE of static-PIE images and absolute GOT pointers
  * of ET_EXEC images loaded at a bias. Split out of loader.c. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stdint.h>
 
 /* The loader owns the fatal-error policy; the unit reports it through this

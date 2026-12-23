@@ -1,4 +1,4 @@
-#include "../src/lib/bind/graphics/opencl_memory.h"
+#include "eom/bind/graphics/opencl_memory.h"
 
 #include <assert.h>
 #include <stdint.h>

@@ -2,7 +2,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 
-#include "macos_window.h"
+#include "eom/macos_window.h"
 
 static NSWindow *eom_vulkan_window;
 static NSView *eom_vulkan_view;

@@ -1,6 +1,6 @@
 /* Host regression for the crash handler's async-signal-safe formatter: its
  * output must match snprintf for the conversions the handler uses. */
-#include "crash_output.h"
+#include "eom/crash_output.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

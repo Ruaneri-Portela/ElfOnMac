@@ -1,7 +1,7 @@
 #define CL_SILENCE_DEPRECATION
-#include "opencl_bridge.h"
-#include "opencl_handles.h"
-#include "opencl_memory.h"
+#include "eom/opencl_bridge.h"
+#include "eom/opencl_handles.h"
+#include "eom/bind/graphics/opencl_memory.h"
 
 #include <OpenCL/opencl.h>
 #include <pthread.h>

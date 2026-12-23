@@ -2,7 +2,7 @@
 #define EOM_VAAPI_H264_H
 
 #include <va/va.h>
-#include "video_bridge.h"
+#include "eom/video_bridge.h"
 
 struct vaapi_h264_decoder;
 struct vaapi_h264_decoder *vaapi_h264_create(enum eom_video_profile profile);

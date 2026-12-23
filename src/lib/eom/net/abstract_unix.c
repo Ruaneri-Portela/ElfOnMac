@@ -1,7 +1,7 @@
 /* Linux abstract AF_UNIX namespace -> filesystem sockets. See the header. */
-#include "abstract_unix.h"
+#include "eom/abstract_unix.h"
 
-#include "guest_paths.h"
+#include "eom/guest_paths.h"
 
 #include <errno.h>
 #include <fcntl.h>

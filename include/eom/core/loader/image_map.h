@@ -5,7 +5,7 @@
  * PT_LOAD contents into the reserved mapping. Split out of loader.c; no
  * loader-global state is touched. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stdint.h>
 
 #define EOM_ELF_MAX_SEGS 64

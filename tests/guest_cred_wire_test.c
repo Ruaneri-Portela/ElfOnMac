@@ -1,4 +1,4 @@
-#include "guest_cred_wire.h"
+#include "eom/guest_cred_wire.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>

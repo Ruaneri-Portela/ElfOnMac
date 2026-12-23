@@ -1,5 +1,5 @@
 /* Native OpenAL bridge for the built-in eager ELF linker. */
-#include "openal_bridge.h"
+#include "eom/bind/audio/openal_bridge.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>

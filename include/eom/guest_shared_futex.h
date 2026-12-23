@@ -4,7 +4,7 @@
 #include <time.h>
 /* Process-shared futex operations: WAIT/WAKE, WAIT/WAKE_BITSET with masks,
  * REQUEUE/CMP_REQUEUE and WAKE_OP. Waiters are brokered through a shared
- * registry (see src/lib/proc/shared_futex.c); return -1 with host errno. */
+ * registry (see src/lib/eom/proc/shared_futex.c); return -1 with host errno. */
 struct eom_shared_futex_args {
   uint32_t *addr;
   int op;

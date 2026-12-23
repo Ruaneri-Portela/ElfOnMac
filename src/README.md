@@ -2,21 +2,47 @@
 
 **English** · [Português (BR)](README.pt-BR.md)
 
-The tree is split between the emulation library and the executable entry:
+The tree is split into three libraries and two launchers:
 
 | Directory | Responsibility |
 | --- | --- |
-| `bin/` | Executable entry (`main.c` only forwards to the public `eom_main` API) |
-| `lib/` | Everything else, built as `ElfOnMacCore` |
-| `lib/core/` | ELF loader, dynamic linking, relocations, initial stack, JIT, trampolines and instruction rewriting (`../engine/native/arm64`, `../engine/native/amd64`) |
-| `lib/engine/` | Native execution engines: ARM64/x86-64 JIT and the experimental HVF runner |
-| `lib/bind/` | Linux library ABI bridges, fallback libc, X11/GL shims and host graphics |
-| `lib/syscall/` | Shared Linux syscall translation and Darwin dispatch |
-| `lib/fs/` | Virtual filesystem, path resolution and descriptor flags |
-| `lib/net/` | Netlink and networking helpers |
-| `lib/sys/` | Memory, resource limits and Mach services |
-| `lib/proc/` | Credentials, process lifecycle, threads and futex |
+| `lib/mrc/` | MacRuntimeCore: shared platform, diagnostics, guest address space, engine and personality ABIs (shared library `libmrc.dylib`) |
+| `lib/eom/` | ElfOnMac Linux personality (shared library `libeom.dylib`) |
+| `lib/mom/` | MachOnMac Darwin personality (shared library `libmom.dylib`) |
+| `bin/eom/main.c` | ElfOnMac launcher (`ElfOnMac`) |
+| `bin/mom/main.c` | MachOnMac launcher (`mom`) |
+| `../include/mrc/`, `../include/eom/`, `../include/mom/` | Public headers for the three libraries |
 
-Shared headers remain in `../include/`; the public launcher API (`eom_main`) is declared in `../include/elfonmac.h`. Private headers live with their implementation. Descriptive English `snake_case` filenames are required for new runtime files. Preserve exported guest ABI names and library SONAMEs.
+Inside `lib/eom/`:
 
-Use the root `.clang-format` and `.editorconfig`. Format touched C files or selected ranges; avoid mixing wholesale formatting with behavioral changes. Do not indiscriminately reformat imported ELF definitions or assembly. The shared `lib/syscall/linux_dispatch.c` and `lib/fs/virtual_fs.c` remain large translation units: extract subsystem implementations incrementally, with tests, without breaking shared state. This layout does not imply a full Linux kernel or ld.so replacement; the existing dynamic loader is in `lib/core/elf/`.
+| Directory | Responsibility |
+| --- | --- |
+| `core/` | ELF loader, dynamic linking, relocations, initial stack, JIT patching and the crash handler |
+| `engine/` | Native ARM64/x86-64 backends and the experimental HVF runner |
+| `bind/` | Linux library ABI bridges, fallback libc, X11/GL shims and host graphics |
+| `syscall/` | Shared Linux syscall translation and Darwin dispatch |
+| `fs/` | Virtual filesystem, path resolution and descriptor flags |
+| `net/` | Netlink and networking helpers |
+| `sys/` | Memory, resource limits and Mach services |
+| `proc/` | Credentials, process lifecycle, threads and futex |
+
+Headers live under `../include/` only: `include/mrc`, `include/eom` and
+`include/mom`. `include/eom/bind/include` holds the guest-facing shadow
+headers (`GL/`, `X11/`, `unistd.h`, ...). The launcher API (`eom_main`) is
+declared in `../include/eom/elfonmac.h`.
+
+Guest modules (`modules/gpu`, `modules/va`, `modules/libc`) are separate
+shared objects built from `lib/eom/bind` sources; they are loaded by the
+ElfOnMac launcher, not linked into `libeom`.
+
+Descriptive English `snake_case` filenames are required for new runtime files.
+Preserve exported guest ABI names and library SONAMEs.
+
+Use the root `.clang-format` and `.editorconfig`. Format touched C files or
+selected ranges; avoid mixing wholesale formatting with behavioral changes.
+Do not indiscriminately reformat imported ELF definitions or assembly. The
+shared `lib/eom/syscall/linux_dispatch.c` and `lib/eom/fs/virtual_fs.c` remain
+large translation units: extract subsystem implementations incrementally, with
+tests, without breaking shared state. This layout does not imply a full Linux
+kernel or ld.so replacement; the existing dynamic loader is in
+`lib/eom/core/elf/`.

@@ -6,7 +6,7 @@
  * Apple GPU object is exposed to the guest: objects[] are opaque tokens that
  * the host graphics bridges resolve in-process.
  */
-#include "guest_drm.h"
+#include "eom/guest_drm.h"
 
 #include <errno.h>
 #include <fcntl.h>

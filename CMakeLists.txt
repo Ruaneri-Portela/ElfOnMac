@@ -15,6 +15,8 @@ if(CMAKE_OSX_ARCHITECTURES)
   set(EOM_ARCH "${CMAKE_OSX_ARCHITECTURES}")
 endif()
 
+include(cmake/RuntimeCore.cmake)
+
 if(EOM_PORTABLE_TESTS_ONLY)
   if(NOT BUILD_TESTING)
     message(FATAL_ERROR "EOM_PORTABLE_TESTS_ONLY requires BUILD_TESTING=ON")
@@ -24,11 +26,14 @@ else()
     message(FATAL_ERROR "The launcher requires macOS. Use -DEOM_PORTABLE_TESTS_ONLY=ON for Linux host tests.")
   endif()
   enable_language(OBJC)
-  include(cmake/Launcher.cmake)
+  include(cmake/ElfOnMac.cmake)
   # Guest modules (modules/{gpu,va,libc}); opt-in targets, see
   # cmake/GuestModules.cmake.
   include(cmake/GuestModules.cmake)
 endif()
+
+include(cmake/MachOnMac.cmake)
+include(cmake/FexBackend.cmake)
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

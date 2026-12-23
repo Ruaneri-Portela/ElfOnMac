@@ -1,8 +1,8 @@
-#include "video_bridge.h"
-#include "opencl_memory.h"
-#include "video_toolbox.h"
-#include "x11_window.h"
-#include "x18_abi.h"
+#include "eom/video_bridge.h"
+#include "eom/bind/graphics/opencl_memory.h"
+#include "eom/bind/graphics/video_toolbox.h"
+#include "eom/x11_window.h"
+#include "eom/x18_abi.h"
 #include <CoreVideo/CVPixelBufferIOSurface.h>
 
 #include <pthread.h>

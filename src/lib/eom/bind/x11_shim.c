@@ -3,7 +3,7 @@
  * As operacoes X basics sao encaminhadas ao Xlib do host via syscall 0x1001
  * (ver opengl.c :: elf_x11_call), evitando protocolo X11 cru no convidado.
  */
-#include "common.h"
+#include "eom/bind/common.h"
 #include <stddef.h>
 
 typedef struct { int dummy; } Display;

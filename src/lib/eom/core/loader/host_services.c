@@ -1,12 +1,12 @@
 /* Host service bring-up (X11, audio, Wayland, GPU, VA-API), extracted
  * from loader.c. */
-#include "host_services.h"
+#include "eom/core/loader/host_services.h"
 
-#include "elfonmac.h"
-#include "guest_paths.h"
-#include "gpu_interop.h"
-#include "opengl.h"
-#include "x11_window.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_paths.h"
+#include "eom/gpu_interop.h"
+#include "eom/opengl.h"
+#include "eom/x11_window.h"
 
 #include <OpenGL/OpenGL.h>
 #include <X11/Xlib.h>

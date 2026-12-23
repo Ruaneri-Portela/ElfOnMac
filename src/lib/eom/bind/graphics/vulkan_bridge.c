@@ -1,6 +1,6 @@
 /* Native Vulkan bridge: loader discovery, instance/device lifecycle and queries.
  * This is intentionally not an ICD or a complete Vulkan implementation. */
-#include "vulkan_native_bridge.h"
+#include "eom/bind/graphics/vulkan_native_bridge.h"
 #ifndef EOM_HAVE_VULKAN_HEADERS
 long eom_vk_dispatch(long op, long a, long b, long c, long d, long e) {
   (void)op; (void)a; (void)b; (void)c; (void)d; (void)e;

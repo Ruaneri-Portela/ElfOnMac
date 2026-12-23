@@ -5,7 +5,7 @@
  * requested inside each page while the registry keeps the exact intent. */
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "guest_vm.h"
+#include "eom/guest_vm.h"
 #include <assert.h>
 #include <errno.h>
 #include <string.h>

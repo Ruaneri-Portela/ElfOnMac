@@ -3,7 +3,7 @@
  * Only the conversions used by the handler are implemented: %s %c %d %i %u
  * %x %X %p %%, with the '#', '0', '-' flags, a decimal width and the l/ll/z
  * length modifiers. No stdio, locale, malloc or locks. */
-#include "crash_output.h"
+#include "eom/crash_output.h"
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>

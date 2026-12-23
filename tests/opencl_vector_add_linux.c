@@ -1,4 +1,4 @@
-#include "opencl_guest.h"
+#include "eom/opencl_guest.h"
 
 typedef long linux_long;
 

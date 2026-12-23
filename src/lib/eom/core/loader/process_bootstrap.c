@@ -1,7 +1,7 @@
 /* Guest process bootstrap (auxv and stack strings), extracted from loader.c. */
-#include "process_bootstrap.h"
+#include "eom/core/loader/process_bootstrap.h"
 
-#include "elfonmac.h"
+#include "eom/elfonmac.h"
 
 #include <stdio.h>
 #include <stdlib.h>

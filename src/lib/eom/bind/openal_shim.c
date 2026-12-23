@@ -6,8 +6,8 @@
  * host OpenAL module through EOM_OPENAL_SYSCALL. Return values come back in
  * the same block (i[0] = x0, f[0] = d0).
  */
-#include "common.h"
-#include "openal_bridge.h"
+#include "eom/bind/common.h"
+#include "eom/openal_bridge.h"
 
 typedef char ALboolean;
 typedef char ALchar;

@@ -5,10 +5,10 @@
  * Esta camada intercepta aberturas desses caminhos e devolve "arquivos"
  * virtuais em memoria, no formato que o Linux usaria.
  */
-#include "linuxfs.h"
-#include "guest_paths.h"
-#include "lfs_cursor.h"
-#include "peer_channel.h"
+#include "eom/linuxfs.h"
+#include "eom/guest_paths.h"
+#include "eom/lfs_cursor.h"
+#include "eom/peer_channel.h"
 #include <pthread.h>
 
 /* Raiz do chroot emulado (definida em linux_syscalls.c): quando presente,

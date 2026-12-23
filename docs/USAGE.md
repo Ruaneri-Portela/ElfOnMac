@@ -109,7 +109,7 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
   ./build/ElfOnMac --libc-stub ./program.elf
 ```
 
-The runtime probe considers standard library directories, `LD_LIBRARY_PATH` and RPATH/RUNPATH with `$ORIGIN`; unknown tokens and loader-cache-only paths are not fully modeled. Prefer a matching Linux interpreter/libc for broader support. See [ELF internals](../src/lib/core/elf/README.md).
+The runtime probe considers standard library directories, `LD_LIBRARY_PATH` and RPATH/RUNPATH with `$ORIGIN`; unknown tokens and loader-cache-only paths are not fully modeled. Prefer a matching Linux interpreter/libc for broader support. See [ELF internals](../src/lib/eom/core/elf/README.md).
 
 ## Chroot isolation
 

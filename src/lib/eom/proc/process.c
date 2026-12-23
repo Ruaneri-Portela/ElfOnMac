@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "guest_process.h"
+#include "eom/guest_process.h"
 #include <errno.h>
 #include <signal.h>
 #include <sys/wait.h>

@@ -1,6 +1,6 @@
 #ifndef EOM_HVF_IMAGE_H
 #define EOM_HVF_IMAGE_H
-#include "memory.h"
+#include "eom/engine/hvf/arm64/memory.h"
 struct hvf_image {
     uint64_t entry, phdr, phnum, bias, end;
     char interpreter[4096];

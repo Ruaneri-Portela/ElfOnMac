@@ -10,7 +10,7 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 
-#include "guest_probe_io.h"
+#include "eom/tests/guest_probe_io.h"
 
 
 static const char vertex_source[] =

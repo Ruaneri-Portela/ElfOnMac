@@ -1,117 +1,119 @@
 set(COMMON_SOURCES
-  src/lib/core/loader.c
-  src/lib/core/crash_output.c
-  src/lib/core/loader/elf_image.c
-  src/lib/core/loader/image_map.c
-  src/lib/core/loader/relocations.c
-  src/lib/core/loader/cli.c
-  src/lib/core/loader/guest_env.c
-  src/lib/core/loader/process_title.c
-  src/lib/core/loader/objdump_scan.c
-  src/lib/core/loader/process_bootstrap.c
-  src/lib/core/loader/host_services.c
-  src/lib/core/loader/runtime_diag.c
-  src/lib/core/loader/crash_handler.c
-  src/lib/core/loader/options.c
-  src/lib/core/loader/interp_loader.c
-  src/lib/core/loader/main_image.c
-  src/lib/core/loader/runtime_entry.c
-  src/lib/core/loader/main_relocs.c
-  src/lib/core/loader/libc_stub_setup.c
-  src/lib/core/loader/dyn_shims.c
-  src/lib/core/loader/image_permissions.c
-  src/lib/core/loader/jit_scan.c
-  src/lib/core/loader/main_fixups.c
-  src/lib/core/loader/thread_pointer.c
-  src/lib/core/loader/startup_services.c
-  src/lib/core/loader/root_setup.c
-  src/lib/core/loader/service_setup.c
-  src/lib/core/loader/launch_pipeline.c
-  src/lib/syscall/host_dispatch.c
-  src/lib/syscall/linux_dispatch.c
-  src/lib/syscall/vectored_io.c
-  src/lib/fs/virtual_fs.c
-  src/lib/fs/drm_device.c
-  src/lib/proc/threading.c
-  src/lib/proc/native_thread_reaper.c
-  src/lib/proc/shared_futex.c
-  src/lib/bind/graphics/opengl.c
-  src/lib/bind/graphics/x11_present.c
-  src/lib/bind/graphics/x11_error_scope.c
-  src/lib/bind/graphics/gpu_caps.c
-  src/lib/bind/graphics/glx_backend.c
+  src/lib/eom/core/loader.c
+  src/lib/eom/core/crash_output.c
+  src/lib/eom/core/loader/elf_image.c
+  src/lib/eom/core/loader/image_map.c
+  src/lib/eom/core/loader/relocations.c
+  src/lib/eom/core/loader/cli.c
+  src/lib/eom/core/loader/guest_env.c
+  src/lib/eom/core/loader/process_title.c
+  src/lib/eom/core/loader/objdump_scan.c
+  src/lib/eom/core/loader/process_bootstrap.c
+  src/lib/eom/core/loader/host_services.c
+  src/lib/eom/core/loader/runtime_diag.c
+  src/lib/eom/core/loader/crash_handler.c
+  src/lib/eom/core/loader/options.c
+  src/lib/eom/core/loader/interp_loader.c
+  src/lib/eom/core/loader/main_image.c
+  src/lib/eom/core/loader/runtime_entry.c
+  src/lib/eom/core/loader/main_relocs.c
+  src/lib/eom/core/loader/libc_stub_setup.c
+  src/lib/eom/core/loader/dyn_shims.c
+  src/lib/eom/core/loader/image_permissions.c
+  src/lib/eom/core/loader/jit_scan.c
+  src/lib/eom/core/loader/main_fixups.c
+  src/lib/eom/core/loader/thread_pointer.c
+  src/lib/eom/core/loader/startup_services.c
+  src/lib/eom/core/loader/root_setup.c
+  src/lib/eom/core/loader/service_setup.c
+  src/lib/eom/core/loader/process_init.c
+  src/lib/eom/core/loader/launch_pipeline.c
+  src/lib/eom/syscall/host_dispatch.c
+  src/lib/eom/syscall/linux_dispatch.c
+  src/lib/eom/syscall/vectored_io.c
+  src/lib/eom/fs/virtual_fs.c
+  src/lib/eom/fs/drm_device.c
+  src/lib/eom/proc/threading.c
+  src/lib/eom/proc/native_thread_reaper.c
+  src/lib/eom/proc/shared_futex.c
+  src/lib/eom/bind/graphics/opengl.c
+  src/lib/eom/bind/graphics/x11_present.c
+  src/lib/eom/bind/graphics/x11_error_scope.c
+  src/lib/eom/bind/graphics/gpu_caps.c
+  src/lib/eom/bind/graphics/glx_backend.c
 
-  src/lib/bind/audio/openal.c
-  src/lib/bind/graphics/opencl.c
-  src/lib/bind/graphics/opencl_handles.c
-  src/lib/bind/graphics/opencl_memory.c
-  src/lib/bind/graphics/vulkan.c
-  src/lib/bind/graphics/video_bridge.c
-  src/lib/bind/graphics/video_toolbox.c
-  src/lib/bind/graphics/macos_window.m
-  src/lib/bind/graphics/gpu_interop.m
-  src/lib/bind/graphics/vulkan_bridge.c
-  src/lib/bind/audio/openal_bridge.c
-  src/lib/core/elf/dynamic_loader.c
-  src/lib/core/elf/relocation.c
-  src/lib/bind/graphics/software_renderer.c
-  src/lib/net/network_helper.c
-  src/lib/fs/dump_helper.c
-  src/lib/net/netlink.c
-  src/lib/net/interface_policy.c
-  src/lib/net/abstract_unix.c
-  src/lib/proc/peer_channel.c
+  src/lib/eom/bind/audio/openal.c
+  src/lib/eom/bind/graphics/opencl.c
+  src/lib/eom/bind/graphics/opencl_handles.c
+  src/lib/eom/bind/graphics/opencl_memory.c
+  src/lib/eom/bind/graphics/vulkan.c
+  src/lib/eom/bind/graphics/video_bridge.c
+  src/lib/eom/bind/graphics/video_toolbox.c
+  src/lib/eom/bind/graphics/macos_window.m
+  src/lib/eom/bind/graphics/gpu_interop.m
+  src/lib/eom/bind/graphics/vulkan_bridge.c
+  src/lib/eom/bind/audio/openal_bridge.c
+  src/lib/eom/core/elf/dynamic_loader.c
+  src/lib/eom/core/elf/relocation.c
+  src/lib/eom/bind/graphics/software_renderer.c
+  src/lib/eom/net/network_helper.c
+  src/lib/eom/fs/dump_helper.c
+  src/lib/eom/net/netlink.c
+  src/lib/eom/net/interface_policy.c
+  src/lib/eom/net/abstract_unix.c
+  src/lib/eom/proc/peer_channel.c
 
-  src/lib/sys/host_compat.c
-  src/lib/sys/pointer_lock.c
-  src/lib/fs/path_resolver.c
-  src/lib/bind/libc/bridge.c
-  src/lib/bind/libc/startup.S
-  src/lib/sys/virtual_memory.c
-  src/lib/sys/resource_limits.c
-  src/lib/proc/root_session.c
-  src/lib/proc/exec.c
-  src/lib/proc/process.c
-  src/lib/proc/credentials.c
-  src/lib/proc/credentials_wire.c
-  src/lib/core/stack.c
-  src/lib/engine/native/arm64/x18_rewrite.c
-  src/lib/engine/native/amd64/aot_cache.c
-  src/lib/sys/mach_demand.c
-  src/lib/fs/fcntl_flags.c
-  src/lib/bind/libc/allocator.c
-  src/lib/bind/libc/linker.c
+  src/lib/eom/sys/host_compat.c
+  src/lib/eom/sys/pointer_lock.c
+  src/lib/eom/fs/path_resolver.c
+  src/lib/eom/bind/libc/bridge.c
+  src/lib/eom/bind/libc/startup.S
+  src/lib/eom/sys/virtual_memory.c
+  src/lib/eom/sys/resource_limits.c
+  src/lib/eom/proc/root_session.c
+  src/lib/eom/proc/exec.c
+  src/lib/eom/proc/process.c
+  src/lib/eom/proc/credentials.c
+  src/lib/eom/proc/credentials_wire.c
+  src/lib/eom/core/stack.c
+  src/lib/eom/engine/native/arm64/x18_rewrite.c
+  src/lib/eom/engine/native/amd64/aot_cache.c
+  src/lib/eom/sys/mach_demand.c
+  src/lib/eom/fs/fcntl_flags.c
+  src/lib/eom/bind/libc/allocator.c
+  src/lib/eom/bind/libc/linker.c
 )
 
 # Keep bundled dylibs beside the executable in build/lib.
 set(CMAKE_MACOSX_RPATH ON)
-set(CMAKE_INSTALL_RPATH "@loader_path/lib")
-set(CMAKE_BUILD_RPATH "@loader_path/lib")
+set(CMAKE_INSTALL_RPATH "@loader_path/lib;@loader_path/../lib")
+set(CMAKE_BUILD_RPATH "@loader_path/lib;@loader_path/../lib")
 set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   message(STATUS "ElfOnMac: x86-64 target (C JIT, minimal assembly)")
-  set(ARCH_SOURCES src/lib/engine/native/amd64/syscall_hook.c
-                   src/lib/engine/native/amd64/emitter.c
-                   src/lib/engine/native/amd64/hook_stack.c
-                   src/lib/engine/native/amd64/fs_ldt.c
-                   src/lib/engine/native/amd64/guest_image.s
-                   src/lib/engine/native/amd64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/eom/engine/native/amd64/syscall_hook.c
+                   src/lib/eom/engine/native/amd64/emitter.c
+                   src/lib/eom/engine/native/amd64/hook_stack.c
+                   src/lib/eom/engine/native/amd64/fs_ldt.c
+                   src/lib/eom/engine/native/amd64/guest_image.s
+                   src/lib/eom/engine/native/amd64/libc_jump.s)
 elseif(EOM_ARCH MATCHES "arm64|aarch64|AARCH64")
   message(STATUS "ElfOnMac: ARM64 target (assembly trampolines)")
   enable_language(ASM)
-  set(ARCH_SOURCES src/lib/engine/native/arm64/syscall_hook.c
-                   src/lib/engine/native/arm64/trampoline.s
-                   src/lib/engine/native/arm64/x18_abi.c
-                   src/lib/engine/native/arm64/libc_jump.s)
+  set(ARCH_SOURCES src/lib/eom/engine/native/arm64/syscall_hook.c
+                   src/lib/eom/engine/native/arm64/trampoline.s
+                   src/lib/eom/engine/native/arm64/x18_abi.c
+                   src/lib/eom/engine/native/arm64/libc_jump.s)
 else()
   message(FATAL_ERROR "Unsupported architecture: ${EOM_ARCH}")
 endif()
 
 # A biblioteca concentra toda a emulacao; o executavel e so a entrada.
-add_library(ElfOnMacCore STATIC ${COMMON_SOURCES} ${ARCH_SOURCES})
-add_executable(ElfOnMac src/bin/main.c)
-target_link_libraries(ElfOnMac PRIVATE ElfOnMacCore)
+add_library(eom SHARED ${COMMON_SOURCES} ${ARCH_SOURCES})
+eom_shared_library(eom)
+add_executable(ElfOnMac src/bin/eom/main.c)
+target_link_libraries(ElfOnMac PRIVATE eom "-framework CoreFoundation" "-lobjc")
 if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
   # Leave Linux ET_EXEC addresses available, including under Rosetta.
   target_link_options(ElfOnMac PRIVATE
@@ -120,12 +122,12 @@ if(EOM_ARCH MATCHES "x86_64|AMD64|amd64")
     -Wl,-segprot,__GUEST,rwx,rw)
 endif()
 
-target_compile_definitions(ElfOnMacCore PRIVATE EOM_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(eom PRIVATE EOM_VERSION="${PROJECT_VERSION}")
 
 include(CheckSymbolExists)
 check_symbol_exists(pipe2 "unistd.h;fcntl.h" EOM_HAVE_PIPE2)
 if(EOM_HAVE_PIPE2)
-  target_compile_definitions(ElfOnMacCore PRIVATE EOM_HAVE_PIPE2=1)
+  target_compile_definitions(eom PRIVATE EOM_HAVE_PIPE2=1)
 endif()
 
 # Capstone is used by the x86-64 JIT and by the arm64 x18 rewriter.
@@ -134,17 +136,17 @@ find_library(CAPSTONE_LIBRARY capstone PATHS /opt/local/lib /opt/homebrew/lib /u
 if(NOT CAPSTONE_INCLUDE_DIR OR NOT CAPSTONE_LIBRARY)
   message(FATAL_ERROR "Capstone not found (brew install capstone or sudo port install capstone)")
 endif()
-target_include_directories(ElfOnMacCore PRIVATE ${CAPSTONE_INCLUDE_DIR})
-target_link_libraries(ElfOnMacCore PRIVATE ${CAPSTONE_LIBRARY})
+target_include_directories(eom PRIVATE ${CAPSTONE_INCLUDE_DIR})
+target_link_libraries(eom PRIVATE ${CAPSTONE_LIBRARY})
 
-target_compile_options(ElfOnMacCore PRIVATE
+target_compile_options(eom PRIVATE
   -Wall -Wextra -g
   -Wno-deprecated-declarations
   -Wno-int-conversion
 )
 
 # include/ e a API publica (propaga para o executavel); o resto e interno.
-target_include_directories(ElfOnMacCore
+target_include_directories(eom
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} /opt/local/include)
 
@@ -185,15 +187,15 @@ find_path(XCB_INCLUDE_DIR xcb/xcb.h HINTS ${X11_INCLUDE_DIR} /opt/X11/include
 find_library(XCB_LIBRARY xcb HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib)
 find_library(XCB_SHM_LIBRARY xcb-shm HINTS /opt/X11/lib /opt/local/lib /opt/homebrew/lib /usr/local/lib)
 if(XCB_INCLUDE_DIR AND XCB_LIBRARY AND XCB_SHM_LIBRARY)
-  target_compile_definitions(ElfOnMacCore PRIVATE EOM_HAVE_XCB_SHM=1)
-  target_include_directories(ElfOnMacCore PRIVATE ${XCB_INCLUDE_DIR})
-  target_link_libraries(ElfOnMacCore PRIVATE ${XCB_LIBRARY} ${XCB_SHM_LIBRARY})
+  target_compile_definitions(eom PRIVATE EOM_HAVE_XCB_SHM=1)
+  target_include_directories(eom PRIVATE ${XCB_INCLUDE_DIR})
+  target_link_libraries(eom PRIVATE ${XCB_LIBRARY} ${XCB_SHM_LIBRARY})
   message(STATUS "ElfOnMac: MIT-SHM fd transport (XCB) enabled")
 else()
   message(STATUS "ElfOnMac: XCB not found; MIT-SHM fd transport disabled")
 endif()
 if(X11_INCLUDE_DIR)
-  target_include_directories(ElfOnMacCore PRIVATE ${X11_INCLUDE_DIR})
+  target_include_directories(eom PRIVATE ${X11_INCLUDE_DIR})
 endif()
 find_path(X11_PROTO_INCLUDE_DIR X11/X.h
   PATHS /opt/homebrew/opt/xorgproto/include /usr/local/opt/xorgproto/include
@@ -202,7 +204,7 @@ find_path(X11_PROTO_INCLUDE_DIR X11/X.h
 if(NOT X11_PROTO_INCLUDE_DIR)
   message(FATAL_ERROR "X11 protocol headers missing (install xorgproto)")
 endif()
-target_include_directories(ElfOnMacCore PRIVATE ${X11_PROTO_INCLUDE_DIR})
+target_include_directories(eom PRIVATE ${X11_PROTO_INCLUDE_DIR})
 
 # x18 compatibility strategies for the ARM64 native backend. Each strategy
 # is compiled in only when the SDK/host provides it; EOM_X18_SUPPORT=OFF
@@ -214,9 +216,9 @@ if(EOM_X18_SUPPORT AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
   check_c_source_compiles(
     "#include <os/arch/arm64.h>\nint main(void){ return 0; }"
     EOM_X18_HAVE_CUSTOM_HEADER)
-  target_compile_definitions(ElfOnMacCore PRIVATE EOM_X18_ENABLE_REWRITE=1 EOM_X18_ENABLE_LEGACY=1)
+  target_compile_definitions(eom PRIVATE EOM_X18_ENABLE_REWRITE=1 EOM_X18_ENABLE_LEGACY=1)
   if(EOM_X18_HAVE_CUSTOM_HEADER)
-    target_compile_definitions(ElfOnMacCore PRIVATE EOM_X18_ENABLE_CUSTOM=1)
+    target_compile_definitions(eom PRIVATE EOM_X18_ENABLE_CUSTOM=1)
     message(STATUS "ElfOnMac: custom x18 ABI available")
   else()
     message(STATUS "ElfOnMac: SDK has no custom x18 ABI header")
@@ -224,22 +226,23 @@ if(EOM_X18_SUPPORT AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
 endif()
 # Expose guest GL headers to host graphics code, but never shadow real X11 headers.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/hostinclude)
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
-target_include_directories(ElfOnMacCore PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
-target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenGL" "-framework IOSurface")
-target_link_libraries(ElfOnMacCore PRIVATE "-framework OpenCL")
-target_link_libraries(ElfOnMacCore PRIVATE
+file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/include/eom/bind/include/GL DESTINATION ${CMAKE_BINARY_DIR}/hostinclude)
+target_include_directories(eom PRIVATE ${CMAKE_BINARY_DIR}/hostinclude)
+target_link_libraries(eom PRIVATE mrc)
+target_link_libraries(eom PRIVATE "-framework OpenGL" "-framework IOSurface")
+target_link_libraries(eom PRIVATE "-framework OpenCL")
+target_link_libraries(eom PRIVATE
   "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
-target_link_libraries(ElfOnMacCore PRIVATE "-framework IOKit" "-framework CoreFoundation")
-target_link_libraries(ElfOnMacCore PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework Metal")
-target_link_libraries(ElfOnMacCore PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY})
+target_link_libraries(eom PRIVATE "-framework IOKit" "-framework CoreFoundation")
+target_link_libraries(eom PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework Metal")
+target_link_libraries(eom PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY})
 
 # Vulkan is optional and resolved dynamically at runtime.
 find_path(EOM_VULKAN_HEADERS vulkan/vulkan.h
   HINTS "$ENV{VULKAN_SDK}/include" /opt/homebrew/include /opt/local/include /usr/local/include)
 if(EOM_VULKAN_HEADERS)
-  target_include_directories(ElfOnMacCore PRIVATE ${EOM_VULKAN_HEADERS})
-  target_compile_definitions(ElfOnMacCore PRIVATE EOM_HAVE_VULKAN_HEADERS=1)
+  target_include_directories(eom PRIVATE ${EOM_VULKAN_HEADERS})
+  target_compile_definitions(eom PRIVATE EOM_HAVE_VULKAN_HEADERS=1)
   message(STATUS "ElfOnMac: experimental native Vulkan bridge enabled")
 else()
   message(STATUS "ElfOnMac: Vulkan-Headers not found; Vulkan bridge disabled")
@@ -259,13 +262,13 @@ if(EOM_ENABLE_HVF AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
   if(NOT EOM_HYPERVISOR_FRAMEWORK)
     message(FATAL_ERROR "Hypervisor.framework not found")
   endif()
-  target_sources(ElfOnMacCore PRIVATE src/lib/engine/hvf/arm64/runtime.c
-    src/lib/engine/hvf/arm64/memory.c
-    src/lib/engine/hvf/arm64/descriptors.c
-    src/lib/engine/hvf/arm64/image.c)
+  target_sources(eom PRIVATE src/lib/eom/engine/hvf/arm64/runtime.c
+    src/lib/eom/engine/hvf/arm64/memory.c
+    src/lib/eom/engine/hvf/arm64/descriptors.c
+    src/lib/eom/engine/hvf/arm64/image.c)
   target_compile_definitions(ElfOnMac PRIVATE EOM_ENABLE_HVF=1)
   target_include_directories(ElfOnMac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-  target_link_libraries(ElfOnMacCore PRIVATE ${EOM_HYPERVISOR_FRAMEWORK})
+  target_link_libraries(eom PRIVATE ${EOM_HYPERVISOR_FRAMEWORK})
 endif()
 
 # Entitlements for the executable that runs guest code: hypervisor (HVF) and
@@ -286,8 +289,8 @@ if(EOM_X18_SUPPORT AND EOM_X18_LEGACY_LAUNCHER AND EOM_ARCH MATCHES "^(arm64|aar
   check_c_source_compiles("int main(void){ return 0; }" EOM_X18_LEGACY_LINK_SUPPORTED)
   set(CMAKE_REQUIRED_LINK_OPTIONS "${_eom_saved_required_link_options}")
   if(EOM_X18_LEGACY_LINK_SUPPORTED)
-    add_executable(ElfOnMac-legacy src/bin/main.c)
-    target_link_libraries(ElfOnMac-legacy PRIVATE ElfOnMacCore)
+    add_executable(ElfOnMac-legacy src/bin/eom/main.c)
+    target_link_libraries(ElfOnMac-legacy PRIVATE eom "-framework CoreFoundation" "-lobjc")
     target_link_options(ElfOnMac-legacy PRIVATE "-Wl,-platform_version,macos,11.0,12.3")
     if(EOM_ENABLE_HVF)
       target_compile_definitions(ElfOnMac-legacy PRIVATE EOM_ENABLE_HVF=1)

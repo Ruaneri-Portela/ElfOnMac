@@ -1,6 +1,6 @@
 /* ELF validation helpers extracted from loader.c. They only inspect the
  * file descriptor and headers: no loader state, no mapping side effects. */
-#include "elf_image.h"
+#include "eom/core/loader/elf_image.h"
 
 #include <string.h>
 #include <sys/stat.h>

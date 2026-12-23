@@ -5,7 +5,7 @@
  * guest ld.so does not own them (no interpreter, no libc stub). Split out of
  * loader.c. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stdint.h>
 
 /* Returns 0 on success, 1 after a diagnostic was printed. */

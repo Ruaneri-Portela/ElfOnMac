@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
-#include "guest_x86_hook_stack.h"
+#include "eom/guest_x86_hook_stack.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>

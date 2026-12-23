@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "guest_limits.h"
+#include "eom/guest_limits.h"
 #include <assert.h>
 #include <errno.h>
 #include <signal.h>

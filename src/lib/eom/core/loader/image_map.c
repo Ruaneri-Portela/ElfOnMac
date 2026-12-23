@@ -1,6 +1,6 @@
 /* ELF image layout and segment copy, extracted from loader.c. */
-#include "image_map.h"
-#include "elf_image.h"
+#include "eom/core/loader/image_map.h"
+#include "eom/core/loader/elf_image.h"
 
 #include <stdlib.h>
 #include <string.h>

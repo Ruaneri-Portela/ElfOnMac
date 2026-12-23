@@ -23,7 +23,7 @@ to; it has no Machines / VM / launcher UI.
 - The graphics stack stays client-side in ElfOnMac: GLX, EGL/OpenGL ES,
   Vulkan (MoltenVK) and OpenGL are served by the guest modules in
   `modules/gpu`; VAAPI by `modules/va` + the virtual DRM device in
-  `src/lib/fs/drm_device.c`. The X server speaks core X11 plus SHAPE,
+  `src/lib/eom/fs/drm_device.c`. The X server speaks core X11 plus SHAPE,
   MIT-SHM, BIG-REQUESTS, RENDER, RANDR, XFIXES, SYNC, DAMAGE, Composite,
   Present, X-Resource and a query-only GLX bridge (see below).
 

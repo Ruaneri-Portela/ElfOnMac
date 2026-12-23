@@ -15,10 +15,10 @@
  *    aberta pela Xlib do proprio XQuartz; os XIDs sao globais no servidor e a
  *    janela do convidado continua valida nessa conexao.
  */
-#include "glx_backend.h"
-#include "x11_error_scope.h"
+#include "eom/bind/graphics/glx_backend.h"
+#include "eom/bind/graphics/x11_error_scope.h"
 
-#include "gpu_caps.h"
+#include "eom/bind/graphics/gpu_caps.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>

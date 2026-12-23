@@ -1,5 +1,5 @@
 /* Device-free deterministic mock. Never installed. */
-#include "src/lib/bind/audio/openal_bridge.h"
+#include "eom/bind/audio/openal_bridge.h"
 static float last_value;
 static int device_token;
 void alEnable(int cap) { (void)cap; }

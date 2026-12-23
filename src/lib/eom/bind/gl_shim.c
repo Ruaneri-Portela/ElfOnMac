@@ -3,7 +3,7 @@
  * Cada chamada GL e enviada ao modulo OpenGL do host com os argumentos
  * diretamente nos registradores da syscall (0x1000 + opcode).
  */
-#include "common.h"
+#include "eom/bind/common.h"
 
 #ifndef EOM_GL_SHIM_HOST_TEST
 /* Toolkits such as freeglut resolve GL entry points through RTLD_DEFAULT.

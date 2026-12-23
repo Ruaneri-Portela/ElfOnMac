@@ -1,6 +1,6 @@
 /* Host test for the authorized peer channel: credentials, bounded messages,
  * timeouts and socket cleanup. */
-#include "peer_channel.h"
+#include "eom/peer_channel.h"
 
 #include <assert.h>
 #include <errno.h>

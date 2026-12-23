@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "guest_fcntl.h"
+#include "eom/guest_fcntl.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>

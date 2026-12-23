@@ -1,18 +1,18 @@
 /* Guest launch pipeline, extracted from loader.c. */
-#include "launch_pipeline.h"
+#include "eom/core/loader/launch_pipeline.h"
 
-#include "dyn_shims.h"
-#include "elfonmac.h"
-#include "guest_env.h"
-#include "guest_paths.h"
-#include "image_permissions.h"
-#include "interp_loader.h"
-#include "jit_scan.h"
-#include "libc_stub_setup.h"
-#include "main_fixups.h"
-#include "main_image.h"
-#include "main_relocs.h"
-#include "runtime_entry.h"
+#include "eom/core/loader/dyn_shims.h"
+#include "eom/elfonmac.h"
+#include "eom/core/loader/guest_env.h"
+#include "eom/guest_paths.h"
+#include "eom/core/loader/image_permissions.h"
+#include "eom/core/loader/interp_loader.h"
+#include "eom/core/loader/jit_scan.h"
+#include "eom/core/loader/libc_stub_setup.h"
+#include "eom/core/loader/main_fixups.h"
+#include "eom/core/loader/main_image.h"
+#include "eom/core/loader/main_relocs.h"
+#include "eom/core/loader/runtime_entry.h"
 
 #include <stdio.h>
 #include <string.h>

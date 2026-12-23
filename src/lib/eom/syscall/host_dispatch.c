@@ -7,13 +7,13 @@
  */
 #define _DARWIN_C_SOURCE
 
-#include "elfonmac.h"
-#include "guest_vm.h"
-#include "guest_limits.h"
-#include "native_thread_reaper.h"
-#include "threading.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_vm.h"
+#include "eom/guest_limits.h"
+#include "eom/native_thread_reaper.h"
+#include "eom/threading.h"
 #include <pthread.h>
-#include "linuxfs.h"
+#include "eom/linuxfs.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>

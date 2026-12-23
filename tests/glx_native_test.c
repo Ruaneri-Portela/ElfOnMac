@@ -13,8 +13,8 @@
  * Skips (exit 77) when DISPLAY is unusable, which is the normal headless CI
  * case. XQuartz is used only as a client library; nothing is modified.
  */
-#include "glx_backend.h"
-#include "gpu_caps.h"
+#include "eom/bind/graphics/glx_backend.h"
+#include "eom/bind/graphics/gpu_caps.h"
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <ImageIO/ImageIO.h>

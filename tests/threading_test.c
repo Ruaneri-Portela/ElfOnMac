@@ -1,5 +1,5 @@
 /* Host regression tests for the x86-64 futex compatibility layer. */
-#include "threading.h"
+#include "eom/threading.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>

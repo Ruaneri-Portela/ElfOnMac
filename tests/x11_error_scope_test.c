@@ -1,4 +1,4 @@
-#include "src/lib/bind/graphics/x11_error_scope.h"
+#include "eom/bind/graphics/x11_error_scope.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

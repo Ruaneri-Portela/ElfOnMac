@@ -1,5 +1,5 @@
 /* Version/help text extracted from loader.c. */
-#include "cli.h"
+#include "eom/core/loader/cli.h"
 
 #include <stdio.h>
 

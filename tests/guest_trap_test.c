@@ -1,4 +1,4 @@
-#include "guest_trap.h"
+#include "eom/guest_trap.h"
 #include <assert.h>
 #include <stdio.h>
 

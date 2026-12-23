@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "elf.h"
+#include "eom/elf.h"
 
 /* Rewrite uses of x18 in an already-mapped AArch64 image.
  *

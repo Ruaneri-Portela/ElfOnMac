@@ -1,0 +1,71 @@
+# MacRuntimeCore (MRC)
+
+[English](MRC.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
+
+O MacRuntimeCore é a infraestrutura compartilhada de compatibilidade binária
+consumida pela personalidade Linux (ElfOnMac, EOM) e pela personalidade Darwin
+(MachOnMac, MOM). É compilado como a shared library `libmrc.dylib`, incubado
+neste repositório em `src/lib/mrc/` com a API pública em C em `include/mrc/`; o
+plano é separá-lo em um repositório próprio quando a API estabilizar.
+
+## Regras
+
+- Nenhuma política de personalidade: o MRC não conhece ELF nem Mach-O.
+- API pública em C (as personalidades podem ser implementadas internamente em
+  C/C++).
+- Diferenças entre hosts Darwin e Linux ficam atrás de `mrc/platform.h`.
+- Um componente só sai do EOM quando os testes do EOM continuam passando.
+
+## Componentes atuais
+
+| Componente | Arquivos | Estado |
+| --- | --- | --- |
+| Versão e códigos de status | `mrc/version.h`, `mrc/status.h`, `src/lib/mrc/version.c`, `status.c` | Implementado e testado |
+| Diagnóstico/log | `mrc/log.h`, `src/lib/mrc/log.c` | Implementado: níveis, categorias, sink, configuração por ambiente, thread-safe |
+| Plataforma host | `mrc/platform.h`, `src/lib/mrc/platform.c` | Implementado: SO/ISA/tamanho de página, relógio monotônico, deadlines saturantes |
+| Descoberta de hardware | `mrc/hardware.h`, `src/lib/mrc/hardware.c` | Implementado: recursos ARM64/x86 no Darwin, fallback genérico no Linux |
+| Espaço de endereçamento guest | `mrc/guest_memory.h`, `src/lib/mrc/guest_memory.c` | v0: mapeamentos guest de 4 KiB em hosts de 16 KiB, posse exclusiva de páginas host, proteção por página host; protect/unmap parciais inseguros rejeitados |
+| ABI de motor de execução | `mrc/engine.h` | Somente interface (backends native/FEX/HVF implementam) |
+| ABI de personalidade guest | `mrc/personality.h` | Somente interface (personalidades Linux e Darwin implementam) |
+
+## Granularidade de página do guest
+
+O Apple Silicon usa páginas host de 16 KiB enquanto as ABIs guest Linux e
+Darwin usam 4 KiB. A primeira implementação do espaço de endereçamento é
+deliberadamente conservadora:
+
+- cada mapeamento possui páginas host inteiras com exclusividade;
+- um mapeamento guest pode ser menor que seu intervalo host, mas nenhum outro
+  mapeamento pode compartilhar essas páginas;
+- a proteção é rastreada por página host, então um intervalo que cobre todos
+  os bytes guest de um mapeamento em uma página pode mudar de forma
+  independente;
+- mudar proteção ou desmapear um intervalo que cobre apenas parte de uma
+  página host falha com `MRC_ERR_UNSUPPORTED` quando afetaria vizinhos;
+- endereços fixos precisam estar alinhados à página host em hosts de 16 KiB.
+
+Verificações de software no JIT (proteção por página guest) são a próxima
+camada; o comportamento atual nunca altera silenciosamente a proteção de
+páginas vizinhas.
+
+## Consumidores
+
+- **EOM**: `src/lib/eom/sys/host_compat.c` mantém os nomes históricos
+  `eom_deadline_*` e o contrato de errno, delegando a aritmética para funções
+  `mrc_*`.
+- **MOM**: `momcore` liga `mrc` e usa seus códigos de status, log e consultas de
+  plataforma.
+
+## Build e testes
+
+```sh
+cmake -S . -B build && cmake --build build -j4
+ctest --test-dir build -R 'mrc_' --output-on-failure
+```
+
+## Próximos marcos
+
+1. Rastreamento de proteção por página guest com hooks de invalidação do JIT.
+2. Extração de thread manager, signal engine e resource manager do EOM.
+3. Thunk engine e interfaces de backend de hardware.
+4. Migrar para um repositório `MacRuntimeCore` próprio com ABI versionada.

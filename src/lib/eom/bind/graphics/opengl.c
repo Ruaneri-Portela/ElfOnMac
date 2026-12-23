@@ -6,19 +6,19 @@
  * calls are handled by the limited software renderer and presented via XPutImage.
  * This is not a complete GL implementation or a native CGL backend.
  */
-#include "opengl.h"
-#include "elfonmac.h"
-#include "x11_window.h"
-#include "x11_present.h"
-#include "x11_error_scope.h"
-#include "gpu_caps.h"
-#include "glx_backend.h"
-#include "opencl_memory.h"
-#include "guest_paths.h"
-#include "guest_drm.h"
-#include "gpu_interop.h"
+#include "eom/opengl.h"
+#include "eom/elfonmac.h"
+#include "eom/x11_window.h"
+#include "eom/x11_present.h"
+#include "eom/bind/graphics/x11_error_scope.h"
+#include "eom/bind/graphics/gpu_caps.h"
+#include "eom/bind/graphics/glx_backend.h"
+#include "eom/bind/graphics/opencl_memory.h"
+#include "eom/guest_paths.h"
+#include "eom/guest_drm.h"
+#include "eom/gpu_interop.h"
 #include <IOSurface/IOSurface.h>
-#include "video_bridge.h"
+#include "eom/video_bridge.h"
 #include <CoreVideo/CoreVideo.h>
 #ifndef GL_NUM_EXTENSIONS
 #define GL_NUM_EXTENSIONS 0x821D
@@ -70,7 +70,7 @@
 /* Every GL entry point used below goes through a refreshable pointer so a
  * native GLX context can be served by the XQuartz libGL dispatch (which does
  * not share dispatch with OpenGL.framework). Generated from this file. */
-#include "gl_dispatch_aliases.h"
+#include "eom/bind/graphics/gl_dispatch_aliases.h"
 
 /* rasterizador de software */
 extern int glsw_init(int, int);

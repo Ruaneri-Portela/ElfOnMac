@@ -3,7 +3,7 @@
  * subprocesso e devolve a saida no descritor fornecido. Usado quando o
  * kernel do macOS recusa as operacoes raw do convidado (traceroute).
  */
-#include "nethelper.h"
+#include "eom/nethelper.h"
 
 #include <stdio.h>
 #include <stdlib.h>

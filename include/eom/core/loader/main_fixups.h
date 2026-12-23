@@ -4,7 +4,7 @@
 /* Absolute-pointer fixups of the main image (ET_EXEC loaded at a bias, GOT
  * slots, non-PIE heuristics). Split out of loader.c. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stddef.h>
 #include <stdint.h>
 

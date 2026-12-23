@@ -44,16 +44,16 @@ NAT amd64 agree unless stated.
 
 | Capability | elftrans reference | ElfOnMac source | NAT arm64 | NAT amd64 | ROS | HVF | Action |
 |---|---|---|---|---|---|---|---|
-| PT_INTERP: real guest ld.so from rootfs | `elftrans.c` | `src/lib/core/loader.c:3281-3566` | implemented + tested (manual) | implemented but unverified | implemented but unverified | shared loader | Audit done; no CI coverage |
+| PT_INTERP: real guest ld.so from rootfs | `elftrans.c` | `src/lib/eom/core/loader.c:3281-3566` | implemented + tested (manual) | implemented but unverified | implemented but unverified | shared loader | Audit done; no CI coverage |
 | Initial auxv (AT_PHDR/BASE/ENTRY/RANDOM/EXECFN) | `elftrans.c` | `loader.c` auxv block, `stack.c:15-53`, ARM64 top reserve in `trampoline.s` | implemented + tested | implemented but unverified | implemented + tested | implemented via `stack.c` | Tested with `tests/auxv_guest.c` |
-| Custom linker / libc fallback | `stage_glibc.py` | `src/lib/bind/libc/linker.c`, `core/elf/dynamic_loader.c`, `bridge.c` | implemented + tested | implemented + tested | implemented + tested | shared | Opt-in; `v*`, frame variadics and x64 FP varargs covered |
+| Custom linker / libc fallback | `stage_glibc.py` | `src/lib/eom/bind/libc/linker.c`, `core/elf/dynamic_loader.c`, `bridge.c` | implemented + tested | implemented + tested | implemented + tested | shared | Opt-in; `v*`, frame variadics and x64 FP varargs covered |
 | PT_LOAD offsets, BSS, bounds | `elftrans.c` | `loader.c:3162-3174`, `3453-3462`, `4621-4631` | implemented + tested | implemented + tested | implemented + tested | shared | `p_align` congruence now rejected (with `loader_regression.py` coverage) |
 | PT_GNU_RELRO | `elftrans.c` | `loader.c` (RELRO after relocation) | implemented + tested | implemented but unverified | implemented but unverified | shared loader | With a guest interpreter it is delegated to ld.so and verified by the fixture |
 | PT_GNU_STACK | `elftrans.c` | `loader.c` `eom_guest_stack_*`, amd64 `syscall_hook.c` | partial (size honored; PF_X blocked) | partial | partial | partial | macOS denies RWX anonymous memory |
 | `dlopen`/`dlsym`/`dlclose` | `elftrans.c` | `bind/libc/bridge.c:3493-3578`, `linker.c:704-723` | partial (dlclose never unloads) | partial | partial | shared | Real ld.so covered by `tests/dlopen_real_ldso_guest.c` (dlopen/dlsym work; musl dlclose does not unload) |
 | AMD64 `ARCH_SET_FS`/`GET_FS` | `syscalls.c:2381` | `engine/native/amd64/syscall_hook.c:971-980` | not applicable | implemented + tested (manual) | implemented + tested (manual) | not applicable | Reject TLS base 0 |
 | AMD64 `ARCH_SET_GS`/`GET_GS` | `syscalls.c` | `syscall_hook.c` arch_prctl `0x1001/0x1004`, per-thread `guest_gs_base`, `%gs:` patching (linear scan and objdump address list) | not applicable | implemented but unverified | implemented + tested | not applicable | Real GS keeps the pthread TSD; 64-bit, 32-bit address-size and negative-displacement forms covered by `tests/gs_forms_guest.c` (Rosetta) |
-| AMD64 LDT/native FS path | `syscalls.c:791-820` (`i386_set_ldt`) | `include/fs_ldt.h`, `amd64/fs_ldt.c`, logged by `amd64/syscall_hook.c` | not applicable | probe only (blocked: no Intel host) | probe denies (Rosetta aborts) | not applicable | Integration not justified |
+| AMD64 LDT/native FS path | `syscalls.c:791-820` (`i386_set_ldt`) | `include/eom/fs_ldt.h`, `amd64/fs_ldt.c`, logged by `amd64/syscall_hook.c` | not applicable | probe only (blocked: no Intel host) | probe denies (Rosetta aborts) | not applicable | Integration not justified |
 | AMD64 FS instruction coverage | `syscalls.c` | `syscall_hook.c:1362-1368`, `1846-1854`, `1960-1979` | not applicable | partial | partial | not applicable | 32-bit address-size and negative-displacement forms covered by `tests/fs_forms_guest.c` (passes on the x64 build under Rosetta); other instruction forms still fall back |
 | TLS base above 4 GiB | `build-macos.sh` | 64-bit `guest_fs_base` | not applicable | implemented | implemented | not applicable | Regression added: `tests/fs_forms_guest.c` sets FS above 4 GiB and reads through it |
 | ARM64 TPIDR_EL0 guest TLS | `syscalls.c` | `arm64/syscall_hook.c:1667-1736`, `trampoline.s` | implemented + tested | not applicable | not applicable | implemented (separate semantics) | Heuristic TP recovery remains |
@@ -65,10 +65,10 @@ NAT amd64 agree unless stated.
 | SA_SIGINFO / ONSTACK / NODEFER / RESETHAND / RESTART | `signals.c` | `linux_dispatch.c` bridge mask + handler call | partial | partial | partial | partial | NODEFER nesting and RESTART for read/recvfrom/futex done; RESETHAND and remaining-time gaps |
 | Real-time signals 32-64 | `signals.c` | RT queue in `linux_dispatch.c` (`rt_enqueue/rt_take/rt_pending_mask`), consumed by signalfd/sigtimedwait and delivered to handlers through the SIGEMT mux | implemented + tested | implemented but unverified | implemented + tested | shared | Queue and handler delivery |
 | FP/SIMD in signal frames | `signals.c` | arm64 q-reg save + FPCR/FPSR; x86 `uc_mcontext.fpregs` (fxsave image) filled and applied | implemented + tested | implemented + tested | implemented + tested | partial (HVF) | ARM64 fpsimd_context missing |
-| Futex WAIT/WAKE/BITSET/REQUEUE | `syscalls.c` | `src/lib/proc/threading.c:227-546` | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Add guest-level test |
-| Futex WAKE_OP | `syscalls.c` | `src/lib/proc/threading.c` (WAKE_OP branch) | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Guest-level wiring unverified |
+| Futex WAIT/WAKE/BITSET/REQUEUE | `syscalls.c` | `src/lib/eom/proc/threading.c:227-546` | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Add guest-level test |
+| Futex WAKE_OP | `syscalls.c` | `src/lib/eom/proc/threading.c` (WAKE_OP branch) | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Guest-level wiring unverified |
 | PI futexes / owner death | `syscalls.c` | `elf_futex_pi` (wait graph + cycle detection), `elf_futex_wait_requeue_pi`, `elf_futex_requeue_pi` (`threading.c`), routed by `hook_futex` | implemented + tested | implemented but unverified | implemented + tested | shared | No real priority boost |
-| Private vs shared futex | `syscalls.c` | `src/lib/proc/shared_futex.c` (shared-memory broker), `linux_dispatch.c` `hook_futex` | implemented + tested | implemented + tested | implemented + tested | shared | WAIT/WAKE, bitsets, REQUEUE/CMP_REQUEUE and WAKE_OP across processes |
+| Private vs shared futex | `syscalls.c` | `src/lib/eom/proc/shared_futex.c` (shared-memory broker), `linux_dispatch.c` `hook_futex` | implemented + tested | implemented + tested | implemented + tested | shared | WAIT/WAKE, bitsets, REQUEUE/CMP_REQUEUE and WAKE_OP across processes |
 | Robust futex list | `syscalls.c` | `hook_set/get_robust_list`, `elf_robust_list_exit` (`threading.c`), called from `os_exit`/`exit_group` | implemented + tested | implemented but unverified | implemented + tested | ignored (separate address space) | Deadlock-chain detection still missing |
 | clone / clone3 | `syscalls.c` | `linux_dispatch.c` `hook_clone3`, `amd64/syscall_hook.c` `do_clone3` | implemented + tested (arg validation) | implemented + tested (arg validation) | implemented + tested (arg validation) | checkpoint fork | `set_tid` now refused with EPERM instead of ignored |
 | CLONE_CHILD_CLEARTID | `syscalls.c` | `host_dispatch.c:478-497` | partial | partial | partial | shared | Cancel path covered by `tests/clear_child_tid_guest.c` (join returns PTHREAD_CANCELED) |
@@ -76,28 +76,28 @@ NAT amd64 agree unless stated.
 | epoll | `events.c` | `linux_dispatch.c` epoll hooks | implemented + tested | implemented but unverified | implemented + tested | shared | EPOLLEXCLUSIVE validated and cross-process arbitrated (`epoll_exclusive_guest`, `epoll_exclusive_xproc_guest`) |
 | timerfd | `events.c` | `linux_dispatch.c` timerfd hooks | implemented + tested | implemented but unverified | implemented + tested | shared | flags/timespec validated and `CANCEL_ON_SET` cancels on a guest clock step (`timerfd_cancel_guest`) |
 | signalfd | `events.c` | `linux_dispatch.c` signalfd hooks | implemented + tested (1-31 and RT 40) | implemented but unverified | implemented + tested (1-31 and RT 40) | shared | RT queue is bounded to 128 entries |
-| procfs `/proc/self` and `/proc/<pid>` | `procfs.c` | `src/lib/fs/virtual_fs.c` `generate()` | partial | partial | partial | shared | auxv, fdinfo, task list and peer maps/smaps/status/stat/statm/task/per-task stat+status/fdinfo |
+| procfs `/proc/self` and `/proc/<pid>` | `procfs.c` | `src/lib/eom/fs/virtual_fs.c` `generate()` | partial | partial | partial | shared | auxv, fdinfo, task list and peer maps/smaps/status/stat/statm/task/per-task stat+status/fdinfo |
 | `/proc/<pid>/maps` | `procfs.c` | `virtual_fs.c` `proc_maps_string`, `peer_channel.c` | implemented + tested | implemented + tested | implemented + tested | shared | Self ranges (`stack_relro_guest`) and peer maps/smaps/status through the authorized channel (`peer_maps_guest`) |
 | `/proc/self/auxv` | `procfs.c` | `virtual_fs.c` (auxv handler) | implemented + tested | implemented but unverified | implemented + tested | shared | Guest fixture `tests/procfs_guest.c` |
-| process_vm_readv/writev | `procpeer.c` | `linux_dispatch.c` (`process_vm_copy`, peer server/client), `src/lib/proc/peer_channel.c` | implemented + tested | implemented but unverified | implemented + tested | shared (client only) | Same-session peers via the authorized channel; unrelated pid is EPERM, missing pid ESRCH; the same channel now serves peer maps |
+| process_vm_readv/writev | `procpeer.c` | `linux_dispatch.c` (`process_vm_copy`, peer server/client), `src/lib/eom/proc/peer_channel.c` | implemented + tested | implemented but unverified | implemented + tested | shared (client only) | Same-session peers via the authorized channel; unrelated pid is EPERM, missing pid ESRCH; the same channel now serves peer maps |
 | AF_UNIX pathname | `net.c` | `linux_dispatch.c` socket hooks | implemented but unverified | implemented but unverified | implemented but unverified | shared | Now covered by the guest fixture |
-| AF_UNIX abstract namespace | `net.c:28-53` | `src/lib/net/abstract_unix.c`, `linux_dispatch.c` | implemented + tested | implemented but unverified | implemented + tested | shared | Session-scoped mapping (this change) |
+| AF_UNIX abstract namespace | `net.c:28-53` | `src/lib/eom/net/abstract_unix.c`, `linux_dispatch.c` | implemented + tested | implemented but unverified | implemented + tested | shared | Session-scoped mapping (this change) |
 | SCM_RIGHTS | `net.c` | `linux_dispatch.c` cmsg translation | implemented + tested | implemented but unverified | implemented + tested | shared | Covered by the guest fixture |
-| netlink / network policy | `net.c` | `src/lib/net/netlink.c`, `interface_policy.c` | implemented + tested | implemented + tested | implemented + tested | shared | Preserve policy |
-| Persistent AOT metadata/cache | `elfaot.c`, `elfaot_format.h`, `macho.c` | `include/aot_cache.h`, `amd64/aot_cache.c`, serialization in `amd64/syscall_hook.c`, `x18_rewrite.c:378-440` (arm64 patch-list cache) | partial (x86 engine only) | partial (x86 engine only) | implemented + tested (opt-in) | missing | Opt-in via `EOM_AOT_CACHE=1` |
+| netlink / network policy | `net.c` | `src/lib/eom/net/netlink.c`, `interface_policy.c` | implemented + tested | implemented + tested | implemented + tested | shared | Preserve policy |
+| Persistent AOT metadata/cache | `elfaot.c`, `elfaot_format.h`, `macho.c` | `include/eom/aot_cache.h`, `amd64/aot_cache.c`, serialization in `amd64/syscall_hook.c`, `x18_rewrite.c:378-440` (arm64 patch-list cache) | partial (x86 engine only) | partial (x86 engine only) | implemented + tested (opt-in) | missing | Opt-in via `EOM_AOT_CACHE=1` |
 | Capstone-confirmed patch planning | `elfaot.c` | `amd64/emitter.c`, `arm64` rewriter | implemented | implemented | implemented | n/a | Already stronger than byte patterns |
-| HVF backend | `build-macos.sh` | `src/lib/engine/hvf/arm64/*` | n/a | n/a | n/a | experimental | Static guests only (no `--bind`); signals including RT 32-64 delivered |
+| HVF backend | `build-macos.sh` | `src/lib/eom/engine/hvf/arm64/*` | n/a | n/a | n/a | experimental | Static guests only (no `--bind`); signals including RT 32-64 delivered |
 
 ## What changed in this review
 
 ### FUTEX_WAKE_OP (P0.4)
 
-`src/lib/proc/threading.c` now implements `FUTEX_WAKE_OP` instead of
+`src/lib/eom/proc/threading.c` now implements `FUTEX_WAKE_OP` instead of
 returning `ENOSYS`: the encoded operation (SET/ADD/OR/ANDN/XOR, with the
 optional shift form of the argument) is applied to `uaddr2`, the waiters
 on `uaddr` are woken, and the waiters on `uaddr2` are woken only when the
 old value satisfies the encoded comparison (signed, as in the kernel).
-`include/threading.h` gained `FUTEX_WAKE_OP` and `FUTEX_PRIVATE_FLAG`.
+`include/eom/threading.h` gained `FUTEX_WAKE_OP` and `FUTEX_PRIVATE_FLAG`.
 `tests/threading_test.c` covers the operation result, the conditional
 second wake (both branches), the invalid shift (`EINVAL`) and an unknown
 operation (`ENOSYS`).
@@ -106,16 +106,16 @@ operation (`ENOSYS`).
 
 The ARM64 entry path copied auxv pairs verbatim, so `AT_RANDOM` pointed at
 a host static array and `AT_EXECFN` at a host string; a guest that reads
-them faults. `_run_linux_entry` (`src/lib/engine/native/arm64/trampoline.s`)
+them faults. `_run_linux_entry` (`src/lib/eom/engine/native/arm64/trampoline.s`)
 now reserves 512 bytes at the top of the initial stack and
-`src/lib/core/loader.c` writes the 16 random bytes and the execfn string
+`src/lib/eom/core/loader.c` writes the 16 random bytes and the execfn string
 there, repointing the auxv entries. The AMD64 path already did this in
-`eom_stack_build_at()` (`src/lib/core/stack.c:41-49`).
+`eom_stack_build_at()` (`src/lib/eom/core/stack.c:41-49`).
 `tests/auxv_guest.c` dereferences both pointers and checks `AT_PAGESZ`.
 
 ### LDT/native-FS capability probe (P0.2)
 
-`eom_ldt_probe()` (`include/fs_ldt.h`, `src/lib/engine/native/amd64/fs_ldt.c`)
+`eom_ldt_probe()` (`include/eom/fs_ldt.h`, `src/lib/eom/engine/native/amd64/fs_ldt.c`)
 installs a 32-bit data descriptor with base `0x12345000` through
 `i386_set_ldt(LDT_AUTO_ALLOC)`, reads it back with `i386_get_ldt`, and
 releases it. It is cached, returns `-1` on ARM64 (not applicable) and is
@@ -136,7 +136,7 @@ result.
 
 ### Persistent AOT metadata cache component (P1.2)
 
-`include/aot_cache.h` and `src/lib/engine/native/amd64/aot_cache.c` add the
+`include/eom/aot_cache.h` and `src/lib/eom/engine/native/amd64/aot_cache.c` add the
 persistent cache primitives:
 
 - Content key: SHA-256 of the whole ELF file (`eom_sha256_fd`, FIPS
@@ -256,7 +256,7 @@ thread is enough.
 
 ### Authorized peer channel for cross-process operations (P1.3)
 
-`include/peer_channel.h` and `src/lib/proc/peer_channel.c` implement the
+`include/eom/peer_channel.h` and `src/lib/eom/proc/peer_channel.c` implement the
 transport the brief asks for before any cross-process memory access:
 a UNIX socket endpoint created 0600 (stale endpoints removed on bind and
 on close), peer authentication through `getpeereid` and `LOCAL_PEERPID`,
@@ -306,7 +306,7 @@ iovec counts and the unrelated-pid refusal.
 
 ### PI futexes: LOCK_PI / UNLOCK_PI / TRYLOCK_PI (P0.4)
 
-`elf_futex_pi()` in `src/lib/proc/threading.c` implements the Linux word
+`elf_futex_pi()` in `src/lib/eom/proc/threading.c` implements the Linux word
 layout (owner TID, `FUTEX_WAITERS`, `FUTEX_OWNER_DIED`) on top of the
 existing waiter queue: uncontended acquire, `EDEADLK` for a direct
 self-lock, `EWOULDBLOCK` for `TRYLOCK_PI`, absolute `CLOCK_REALTIME`
@@ -357,7 +357,7 @@ overflow `EAGAIN`, poll readiness, short-read `EINVAL`), epoll (LT vs ET,
 `EPOLLONESHOT` plus rearm, `EPOLLOUT`, timeout, user data, and
 `ADD/MOD/DEL` errors) and timerfd (one-shot, periodic accumulation,
 disarm, `TFD_TIMER_ABSTIME` and timerfd inside epoll). It found four
-implementation bugs, now fixed in `src/lib/syscall/linux_dispatch.c`:
+implementation bugs, now fixed in `src/lib/eom/syscall/linux_dispatch.c`:
 
 - `epoll_ctl(EPOLL_CTL_DEL)` always succeeded; it now returns `ENOENT`
   when neither the registration list nor a kqueue filter delete matched.
@@ -484,7 +484,7 @@ handler actually ran, so a missing delivery cannot pass silently).
 
 ### `PT_GNU_RELRO`, `PT_GNU_STACK` and `AT_PHDR` for static guests (P0.1/P0.2)
 
-- `src/lib/core/loader.c` now reads `PT_GNU_STACK` and `PT_GNU_RELRO`.
+- `src/lib/eom/core/loader.c` now reads `PT_GNU_STACK` and `PT_GNU_RELRO`.
   `PT_GNU_RELRO` is made read-only after relocation on the paths where
   ElfOnMac performed every relocation (`!has_interp`); a real guest
   interpreter applies its own RELRO after lazy binding.
@@ -505,7 +505,7 @@ handler actually ran, so a missing delivery cannot pass silently).
 
 ### `/proc/self/auxv` (P1.3)
 
-`src/lib/fs/virtual_fs.c` exposes the auxv pairs the guest stack carries
+`src/lib/eom/fs/virtual_fs.c` exposes the auxv pairs the guest stack carries
 as 64-bit native-endian values terminated by `AT_NULL`, matching the Linux
 kernel format. `tests/procfs_guest.c` cross-checks `AT_PAGESZ`,
 `AT_PHENT`, `AT_PHNUM` and `AT_ENTRY` against `getauxval()` and also
@@ -520,12 +520,12 @@ socket files in a per-session directory under `/tmp`, keyed by a hash of
 the session temp root, with reverse translation for
 `getsockname`/`getpeername`/`accept`/`recvfrom`/`recvmsg`:
 
-- `include/abstract_unix.h`, `src/lib/net/abstract_unix.c` - name mapping
+- `include/eom/abstract_unix.h`, `src/lib/eom/net/abstract_unix.c` - name mapping
   (hex when it fits in `sun_path`, otherwise a hash plus a sidecar file
   holding the raw name, so binary names with embedded NULs round-trip),
   ownership tracking so `close()` removes the file while `dup()` aliases
   keep it alive.
-- `src/lib/syscall/linux_dispatch.c` - `map_unix_sockaddr_ex()` for
+- `src/lib/eom/syscall/linux_dispatch.c` - `map_unix_sockaddr_ex()` for
   bind/connect/sendto/sendmsg, reverse mapping in
   `mac_to_lin_sockaddr()`, exact length preservation for abstract names,
   `ENOENT` -> `ECONNREFUSED` on connect, guest-path reversal for pathname
@@ -614,7 +614,7 @@ socket and left an unauthorized caller with a truncated reply (`EPROTO`).
 Linux distinguishes a pid that does not exist (`ESRCH`) from one that exists
 but may not be inspected (`EPERM`). `process_vm_peer()` now probes the pid and
 returns `EPERM` when it exists, and the peer server writes an `EPERM` status
-word before closing an unauthorized connection (`include/peer_channel.h`,
+word before closing an unauthorized connection (`include/eom/peer_channel.h`,
 `EOM_PEER_VM_EPERM`). `tests/process_vm_guest.c` and
 `tests/process_vm_peer_guest.c` pass on both engines, the latter reporting
 `unrelated peer denied (errno=1)`.
@@ -666,7 +666,7 @@ longer only covered by `rt_signal_guest`.
 The loader deliberately leaves `PT_GNU_RELRO` to the guest runtime, but the
 built-in libc stub has no guest runtime after `eom_libc_relocate()`. When the
 stub is in use, the loader now enforces RELRO after the `PT_LOAD` permission
-loop (`src/lib/core/loader.c`); interpreter and static-glibc paths are
+loop (`src/lib/eom/core/loader.c`); interpreter and static-glibc paths are
 untouched. `tests/stack_relro_guest.c` now parses `/proc/self/maps` with
 `strtoul` instead of `sscanf` (the stub's variadic ABI on x86-64 is not
 implemented, which hid the result), and passes on both engines with
@@ -752,7 +752,7 @@ skipped).
 Darwin's `__ulock_wait2`/`__ulock_wake` can only wait on and wake one
 address; they have no requeue or combined op+wake primitive. Process-shared
 futexes are now brokered through a file-backed `MAP_SHARED` registry
-(`src/lib/proc/shared_futex.c`; one file per session directory and uid, so
+(`src/lib/eom/proc/shared_futex.c`; one file per session directory and uid, so
 every guest process of a session maps the same table):
 
 - a waiter allocates a slot, checks the futex word and enqueues it under the

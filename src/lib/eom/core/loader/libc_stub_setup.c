@@ -1,8 +1,8 @@
 /* Libc stub bring-up, extracted from loader.c. */
-#include "libc_stub_setup.h"
+#include "eom/core/loader/libc_stub_setup.h"
 
-#include "elfonmac.h"
-#include "src/lib/bind/libc/libc_stub.h"
+#include "eom/elfonmac.h"
+#include "eom/bind/libc/libc_stub.h"
 
 #include <errno.h>
 #include <stdio.h>

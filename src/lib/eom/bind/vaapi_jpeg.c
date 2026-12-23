@@ -3,14 +3,14 @@
  * VA-API splits a JPEG into picture parameters, Huffman tables, quantisation
  * matrices and the entropy-coded scan. VideoToolbox consumes a complete JPEG
  * image, so the markers are rebuilt around the scan before decoding. */
-#include "vaapi_jpeg.h"
+#include "eom/bind/vaapi_jpeg.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <va/va_dec_jpeg.h>
 
-#include "video_bridge.h"
+#include "eom/video_bridge.h"
 
 static int debug_enabled(void) {
   static int enabled = -1;

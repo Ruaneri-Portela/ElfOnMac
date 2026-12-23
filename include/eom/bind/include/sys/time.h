@@ -1,1 +1,1 @@
-#include "glcompat.h"
+#include "eom/bind/include/glcompat.h"

@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE
 #define _XOPEN_SOURCE 700
-#include "guest_paths.h"
+#include "eom/guest_paths.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>

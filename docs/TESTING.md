@@ -121,7 +121,7 @@ python3 tests/hvf_smoke.py build-hvf/ElfOnMac build-hvf/fixtures/hvf_guest.elf
 ```
 
 HVF also needs a signed binary with the hypervisor entitlement; see the
-[HVF engine README](../src/lib/engine/hvf/arm64/README.md) for the measured
+[HVF engine README](../src/lib/eom/engine/hvf/arm64/README.md) for the measured
 hardware results and limits.
 
 ### Alpine desktop and VA-API

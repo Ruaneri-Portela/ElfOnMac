@@ -1,8 +1,8 @@
 /* Process title and launcher re-exec, extracted from loader.c. */
-#include "process_title.h"
+#include "eom/core/loader/process_title.h"
 
-#include "elfonmac.h"
-#include "guest_paths.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_paths.h"
 
 #include <mach-o/dyld.h>
 #include <pthread.h>

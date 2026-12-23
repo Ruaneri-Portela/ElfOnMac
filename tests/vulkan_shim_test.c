@@ -1,5 +1,5 @@
 #include <vulkan/vulkan.h>
-#include "src/lib/bind/graphics/vulkan_native_bridge.h"
+#include "eom/bind/graphics/vulkan_native_bridge.h"
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>

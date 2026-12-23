@@ -15,15 +15,15 @@
 #include <va/va_enc_av1.h>
 #include <va/va_enc_jpeg.h>
 
-#include "common.h"
-#include "guest_drm.h"
-#include "vaapi_av1.h"
-#include "vaapi_h264.h"
-#include "vaapi_hevc.h"
-#include "vaapi_jpeg.h"
-#include "vaapi_vp9.h"
-#include "video_bridge.h"
-#include "x11_present.h"
+#include "eom/bind/common.h"
+#include "eom/guest_drm.h"
+#include "eom/bind/vaapi_av1.h"
+#include "eom/bind/vaapi_h264.h"
+#include "eom/bind/vaapi_hevc.h"
+#include "eom/bind/vaapi_jpeg.h"
+#include "eom/bind/vaapi_vp9.h"
+#include "eom/video_bridge.h"
+#include "eom/x11_present.h"
 #include <X11/Xutil.h>
 
 static int shim_debug(void) { return getenv("EOM_VAAPI_SHIM_DEBUG") != NULL; }

@@ -1,5 +1,5 @@
 /* Probe for a native 32-bit FS base via the LDT. See include/fs_ldt.h. */
-#include "fs_ldt.h"
+#include "eom/fs_ldt.h"
 
 #if defined(__x86_64__) && defined(__APPLE__)
 #include <architecture/i386/desc.h>

@@ -4,7 +4,7 @@
 /* Final PT_LOAD protections, PT_GNU_STACK policy and PT_GNU_RELRO handling
  * for the main image. Split out of loader.c. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stdint.h>
 
 void eom_apply_image_permissions(int fd, const Elf64_Ehdr *eh, uint8_t *base,

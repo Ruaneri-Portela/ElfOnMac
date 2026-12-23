@@ -1,4 +1,4 @@
-#include "elf_reloc.h"
+#include "eom/elf_reloc.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

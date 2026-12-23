@@ -12,7 +12,7 @@
 #import <CoreVideo/CVMetalTextureCache.h>
 #import <IOSurface/IOSurface.h>
 
-#include "gpu_interop.h"
+#include "eom/gpu_interop.h"
 
 #include <pthread.h>
 #include <stdio.h>

@@ -18,7 +18,7 @@
  * Regions containing unfollowed indirect branches are skipped: the traversal
  * cannot prove the register footprint there. */
 #define _DARWIN_C_SOURCE
-#include "x18_rewrite.h"
+#include "eom/x18_rewrite.h"
 
 #include <capstone/capstone.h>
 #include <libkern/OSCacheControl.h>

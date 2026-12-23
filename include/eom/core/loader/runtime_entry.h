@@ -4,8 +4,8 @@
 /* Final handoff to the guest: guest argv, emulated heap/TLS mappings, auxv,
    guest stack, and arch_enter(). Split out of loader.c. */
 
-#include "elf.h"
-#include "guest_exec.h"
+#include "eom/elf.h"
+#include "eom/guest_exec.h"
 
 #include <stdint.h>
 

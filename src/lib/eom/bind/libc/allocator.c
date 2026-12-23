@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "stub_alloc.h"
+#include "eom/bind/libc/stub_alloc.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>

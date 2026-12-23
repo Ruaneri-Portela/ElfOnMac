@@ -17,9 +17,12 @@ Leia [Uso](USAGE.pt-BR.md) primeiro para compilar e executar um convidado. A mat
 | Revisão de paridade com o elftrans e matriz de lacunas | [Paridade elftrans](ELFTRANS_PARITY.md) |
 | Estado e limites da vinculação OpenCL | [OpenCL](OPENCL.pt-BR.md) |
 | Notas e acompanhamentos da auditoria do runtime | [Auditoria do runtime](RUNTIME_AUDIT.pt-BR.md) |
+| Núcleo compartilhado do runtime (MRC) | [MacRuntimeCore](MRC.pt-BR.md) |
+| Personalidade Darwin e loader Mach-O (MOM) | [MachOnMac](MOM.pt-BR.md) |
+| Arquitetura dos três projetos e tracker de fases | [Ecossistema do runtime](ECOSYSTEM.pt-BR.md) |
 | Trabalho em aberto e pendências | [TODO](TODO.pt-BR.md) |
 | Testes portáveis e integração macOS | [Testes](TESTING.pt-BR.md) |
-| Linker dinâmico e ponte libc | [Internals ELF](../src/lib/core/elf/README.pt-BR.md) |
+| Linker dinâmico e ponte libc | [Internals ELF](../src/lib/eom/core/elf/README.pt-BR.md) |
 | Layout do código e donos de subsistema | [Arquitetura do código](../src/README.pt-BR.md) |
 | Regras de contribuição | [Contribuição](../CONTRIBUTING.pt-BR.md) |
 

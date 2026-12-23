@@ -1,7 +1,7 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "guest_vm.h"
-#include "guest_shared_futex.h"
+#include "eom/guest_vm.h"
+#include "eom/guest_shared_futex.h"
 #include <sys/stat.h>
 #include <errno.h>
 #include <pthread.h>

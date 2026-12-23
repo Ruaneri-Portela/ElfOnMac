@@ -3,11 +3,11 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
-#include "crash_handler.h"
+#include "eom/core/loader/crash_handler.h"
 
-#include "crash_output.h"
-#include "elfonmac.h"
-#include "x18_abi.h"
+#include "eom/crash_output.h"
+#include "eom/elfonmac.h"
+#include "eom/x18_abi.h"
 
 #include <dlfcn.h>
 #include <errno.h>

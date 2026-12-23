@@ -7,7 +7,7 @@
  * SysV limit, ring reuse and teardown. Also prints real transport
  * benchmarks (never asserted, no invented numbers).
  */
-#include "x11_present.h"
+#include "eom/x11_present.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>

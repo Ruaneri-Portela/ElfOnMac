@@ -1,7 +1,7 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
-#include "image.h"
-#include "elf.h"
+#include "eom/engine/hvf/arm64/image.h"
+#include "eom/elf.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>

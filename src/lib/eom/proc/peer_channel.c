@@ -1,5 +1,5 @@
 /* Authorized peer channel. See include/peer_channel.h. */
-#include "peer_channel.h"
+#include "eom/peer_channel.h"
 
 #include <errno.h>
 #include <poll.h>

@@ -17,10 +17,10 @@
  *
  * Exits 77 when no Vulkan ICD is available.
  */
-#include "vulkan_guest.h"
-#include "vulkan_bridge.h"
-#include "guest_drm.h"
-#include "gpu_interop.h"
+#include "eom/vulkan_guest.h"
+#include "eom/vulkan_bridge.h"
+#include "eom/guest_drm.h"
+#include "eom/gpu_interop.h"
 
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>

@@ -7,7 +7,7 @@
  * restores the guest argument registers, calls it with the native ABI and
  * hands the return registers back to the shim.
  */
-#include "openal_bridge.h"
+#include "eom/bind/audio/openal_bridge.h"
 
 #include <dlfcn.h>
 #include <pthread.h>

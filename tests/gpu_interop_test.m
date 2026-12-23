@@ -27,7 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "gpu_interop.h"
+#include "eom/gpu_interop.h"
 
 #define W 64
 #define H 64

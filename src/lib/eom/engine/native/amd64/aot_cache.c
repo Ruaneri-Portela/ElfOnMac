@@ -1,5 +1,5 @@
 /* Persistent AOT metadata cache. See include/aot_cache.h. */
-#include "aot_cache.h"
+#include "eom/aot_cache.h"
 
 #include <errno.h>
 #include <fcntl.h>

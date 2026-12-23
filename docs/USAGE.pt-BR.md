@@ -109,7 +109,7 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
   ./build/ElfOnMac --libc-stub ./program.elf
 ```
 
-A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../src/lib/core/elf/README.pt-BR.md).
+A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../src/lib/eom/core/elf/README.pt-BR.md).
 
 ## Isolamento do chroot
 

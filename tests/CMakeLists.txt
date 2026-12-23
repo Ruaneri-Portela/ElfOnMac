@@ -20,62 +20,284 @@ function(eom_regression name)
 endfunction()
 
 set(EOM_ROOT "${PROJECT_SOURCE_DIR}")
-set(EOM_CORE "${EOM_ROOT}/src/lib/core")
+set(EOM_CORE "${EOM_ROOT}/src/lib/eom/core")
 
-eom_regression(threading threading_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
-eom_regression(native_thread_reaper native_thread_reaper_test.c ${EOM_ROOT}/src/lib/proc/native_thread_reaper.c)
-eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/proc/threading.c)
+eom_regression(threading threading_test.c ${EOM_ROOT}/src/lib/eom/proc/threading.c)
+eom_regression(native_thread_reaper native_thread_reaper_test.c ${EOM_ROOT}/src/lib/eom/proc/native_thread_reaper.c)
+eom_regression(mrc_core mrc_core_test.c)
+target_link_libraries(mrc_core_test PRIVATE mrc)
+eom_regression(mrc_guest_memory mrc_guest_memory_test.c)
+target_link_libraries(mrc_guest_memory_test PRIVATE mrc)
+
+if(APPLE AND TARGET mom)
+  eom_regression(mom_macho mom_macho_test.c)
+  target_link_libraries(mom_macho_test PRIVATE mom mrc)
+  eom_regression(mom_process mom_process_test.c)
+  target_link_libraries(mom_process_test PRIVATE mom mrc)
+  eom_regression(mom_fd_table mom_fd_table_test.c)
+  target_link_libraries(mom_fd_table_test PRIVATE mom mrc)
+  eom_regression(mom_darwin mom_darwin_test.c)
+  target_link_libraries(mom_darwin_test PRIVATE mom mrc)
+  eom_regression(mom_mach mom_mach_test.c)
+  target_link_libraries(mom_mach_test PRIVATE mom mrc)
+  eom_regression(mom_engine mom_engine_test.c)
+  target_link_libraries(mom_engine_test PRIVATE mom mrc)
+  eom_regression(mom_commpage mom_commpage_test.c)
+  target_link_libraries(mom_commpage_test PRIVATE mom mrc)
+  eom_regression(mom_shared_cache mom_shared_cache_test.c)
+  target_link_libraries(mom_shared_cache_test PRIVATE mom mrc)
+  set_tests_properties(mom_shared_cache_regression PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 60)
+  eom_regression(mom_dyld_env mom_dyld_env_test.c)
+  target_link_libraries(mom_dyld_env_test PRIVATE mom mrc)
+  set_tests_properties(mom_dyld_env_regression PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 60)
+  add_library(fex_mock SHARED mom_fex_mock.c)
+  target_include_directories(fex_mock PRIVATE "${PROJECT_SOURCE_DIR}/include")
+  add_executable(mom_fex_backend_test mom_fex_backend_test.c)
+  target_include_directories(mom_fex_backend_test PRIVATE "${PROJECT_SOURCE_DIR}/include")
+  target_compile_features(mom_fex_backend_test PRIVATE c_std_11)
+  target_compile_options(mom_fex_backend_test PRIVATE -UNDEBUG)
+  target_link_libraries(mom_fex_backend_test PRIVATE mom mrc Threads::Threads)
+  add_dependencies(mom_fex_backend_test fex_mock)
+  add_test(NAME mom_fex_backend_regression
+    COMMAND mom_fex_backend_test $<TARGET_FILE:fex_mock>)
+  set_tests_properties(mom_fex_backend_regression PROPERTIES TIMEOUT 30)
+  if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+    set(MOM_HELLO "${CMAKE_CURRENT_BINARY_DIR}/mom_hello")
+    add_custom_command(OUTPUT "${MOM_HELLO}"
+      COMMAND ${CMAKE_C_COMPILER} -nostdlib -static -Wl,-e,_start
+              -o "${MOM_HELLO}" "${CMAKE_CURRENT_SOURCE_DIR}/mom_hello_arm64.s"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_hello_arm64.s"
+      COMMENT "Building the freestanding Mach-O fixture"
+      VERBATIM)
+    add_custom_target(mom_hello_fixture DEPENDS "${MOM_HELLO}")
+    add_test(NAME mom_hello_build COMMAND
+      ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_hello_fixture)
+    set_tests_properties(mom_hello_build PROPERTIES
+      FIXTURES_SETUP mom_hello TIMEOUT 120)
+    add_test(NAME mom_exec_hello COMMAND mom_cli run "${MOM_HELLO}")
+    set_tests_properties(mom_exec_hello PROPERTIES
+      FIXTURES_REQUIRED mom_hello TIMEOUT 30
+      PASS_REGULAR_EXPRESSION "MOM-OK")
+  endif()
+
+  # Intel guest fixture: executes only when the FEXCore-Darwin adapter is built.
+  set(MOM_HELLO_X64 "${CMAKE_CURRENT_BINARY_DIR}/mom_hello_x86_64")
+  add_custom_command(OUTPUT "${MOM_HELLO_X64}"
+    COMMAND ${CMAKE_C_COMPILER} -target x86_64-apple-macos11 -nostdlib -static
+            -Wl,-e,_start -o "${MOM_HELLO_X64}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/mom_hello_x86_64.s"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_hello_x86_64.s"
+    COMMENT "Building the freestanding x86-64 Mach-O fixture"
+    VERBATIM)
+  add_custom_target(mom_hello_x86_64_fixture DEPENDS "${MOM_HELLO_X64}")
+  if(TARGET momfex)
+    add_test(NAME mom_hello_x86_64_build COMMAND
+      ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_hello_x86_64_fixture)
+    set_tests_properties(mom_hello_x86_64_build PROPERTIES
+      FIXTURES_SETUP mom_hello_x86_64 TIMEOUT 120)
+    add_test(NAME mom_exec_x86_64 COMMAND mom_cli run "${MOM_HELLO_X64}")
+    set_tests_properties(mom_exec_x86_64 PROPERTIES
+      FIXTURES_REQUIRED mom_hello_x86_64 TIMEOUT 60
+      ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib"
+      PASS_REGULAR_EXPRESSION "MOM-X86")
+
+    # Real Intel macOS binary: /usr/bin/true imports nothing, so it runs
+    # without dyld through the leaf-entry path.
+    if(EXISTS "/usr/bin/true")
+      add_test(NAME mom_exec_true COMMAND mom_cli run /usr/bin/true)
+      set_tests_properties(mom_exec_true PROPERTIES
+        TIMEOUT 30
+        ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib")
+    endif()
+
+    # Minimal dyld regression: an x86-64 fixture imports shim_write from a
+    # freestanding libSystem shim built for x86-64.
+    if(TARGET momfex)
+      set(MOM_SHIM_DIR "${CMAKE_CURRENT_BINARY_DIR}/shim")
+      set(MOM_SHIM "${MOM_SHIM_DIR}/libSystem.dylib")
+      add_custom_command(OUTPUT "${MOM_SHIM}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${MOM_SHIM_DIR}"
+        COMMAND ${CMAKE_C_COMPILER} -target x86_64-apple-macos11 -dynamiclib
+                -nostdlib -fno-builtin -fno-stack-protector -O2 -o "${MOM_SHIM}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/mom_libsystem_shim.c"
+                -Wl,-install_name,@rpath/libSystemShim.dylib -lSystem
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_libsystem_shim.c"
+        COMMENT "Building the x86-64 libSystem shim"
+        VERBATIM)
+      add_custom_target(mom_libsystem_shim DEPENDS "${MOM_SHIM}")
+
+      set(MOM_SHIM_HELLO "${CMAKE_CURRENT_BINARY_DIR}/mom_shim_hello_x86_64")
+      add_custom_command(OUTPUT "${MOM_SHIM_HELLO}"
+        COMMAND ${CMAKE_C_COMPILER} -target x86_64-apple-macos11 -nostdlib
+                -Wl,-e,_start -Wl,-undefined,dynamic_lookup
+                -o "${MOM_SHIM_HELLO}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/mom_shim_hello_x86_64.s" -lSystem
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_shim_hello_x86_64.s"
+        COMMENT "Building the x86-64 dyld fixture"
+        VERBATIM)
+      add_custom_target(mom_shim_hello_fixture DEPENDS "${MOM_SHIM_HELLO}")
+      add_dependencies(mom_shim_hello_fixture mom_libsystem_shim)
+
+      add_test(NAME mom_shim_hello_build COMMAND
+        ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_shim_hello_fixture)
+      set_tests_properties(mom_shim_hello_build PROPERTIES
+        FIXTURES_SETUP mom_shim_hello TIMEOUT 180)
+      add_test(NAME mom_exec_shim COMMAND mom_cli run "${MOM_SHIM_HELLO}")
+      set_tests_properties(mom_exec_shim PROPERTIES
+        FIXTURES_REQUIRED mom_shim_hello TIMEOUT 60
+        ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=${MOM_SHIM}"
+        PASS_REGULAR_EXPRESSION "SHIM-OK")
+      add_test(NAME mom_exec_echo COMMAND mom_cli run /bin/echo hello-from-mom)
+      set_tests_properties(mom_exec_echo PROPERTIES
+        FIXTURES_REQUIRED mom_shim_hello TIMEOUT 60
+        ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=${MOM_SHIM}"
+        PASS_REGULAR_EXPRESSION "hello-from-mom")
+
+      # Two guest dylibs: each fixture import must resolve in a different shim.
+      set(MOM_SHIM2 "${MOM_SHIM_DIR}/libSystem2.dylib")
+      add_custom_command(OUTPUT "${MOM_SHIM2}"
+        COMMAND ${CMAKE_C_COMPILER} -target x86_64-apple-macos11 -dynamiclib
+                -nostdlib -fno-builtin -fno-stack-protector -O2 -o "${MOM_SHIM2}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/mom_libsystem_shim2.c"
+                -Wl,-install_name,@rpath/libSystemShim2.dylib -lSystem
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_libsystem_shim2.c"
+        COMMENT "Building the second x86-64 libSystem shim"
+        VERBATIM)
+      add_custom_target(mom_libsystem_shim2 DEPENDS "${MOM_SHIM2}")
+
+      set(MOM_SHIM_MULTI "${CMAKE_CURRENT_BINARY_DIR}/mom_shim_multi_x86_64")
+      add_custom_command(OUTPUT "${MOM_SHIM_MULTI}"
+        COMMAND ${CMAKE_C_COMPILER} -target x86_64-apple-macos11 -nostdlib
+                -Wl,-e,_start -Wl,-undefined,dynamic_lookup
+                -o "${MOM_SHIM_MULTI}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/mom_shim_multi_x86_64.s" -lSystem
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_shim_multi_x86_64.s"
+        COMMENT "Building the multi-dylib x86-64 fixture"
+        VERBATIM)
+      add_custom_target(mom_shim_multi_fixture DEPENDS "${MOM_SHIM_MULTI}")
+      add_dependencies(mom_shim_multi_fixture mom_libsystem_shim
+                       mom_libsystem_shim2)
+
+      add_test(NAME mom_shim_multi_build COMMAND
+        ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_shim_multi_fixture)
+      set_tests_properties(mom_shim_multi_build PROPERTIES
+        FIXTURES_SETUP mom_shim_multi TIMEOUT 180)
+      add_test(NAME mom_exec_multi_shim COMMAND mom_cli run "${MOM_SHIM_MULTI}")
+      set_tests_properties(mom_exec_multi_shim PROPERTIES
+        FIXTURES_REQUIRED mom_shim_multi TIMEOUT 60
+        ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=${MOM_SHIM}:${MOM_SHIM2}"
+        PASS_REGULAR_EXPRESSION "TWO!")
+
+      # i386 ABI fixture. ld64 no longer links i386, so a script wraps the
+      # assembled __text in a minimal 32-bit Mach-O executable.
+      find_program(MOM_PYTHON3 python3)
+      if(MOM_PYTHON3)
+        set(MOM_I386 "${CMAKE_CURRENT_BINARY_DIR}/mom_hello_i386")
+        add_custom_command(OUTPUT "${MOM_I386}"
+          COMMAND ${MOM_PYTHON3} "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
+                  ${CMAKE_C_COMPILER} "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_hello.s"
+                  "${MOM_I386}"
+          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_hello.s"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
+          COMMENT "Building the i386 Mach-O fixture"
+          VERBATIM)
+        add_custom_target(mom_i386_fixture DEPENDS "${MOM_I386}")
+        add_test(NAME mom_i386_build COMMAND
+          ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_i386_fixture)
+        set_tests_properties(mom_i386_build PROPERTIES
+          FIXTURES_SETUP mom_i386 TIMEOUT 120)
+        add_test(NAME mom_exec_i386 COMMAND mom_cli run "${MOM_I386}")
+        set_tests_properties(mom_exec_i386 PROPERTIES
+          FIXTURES_REQUIRED mom_i386 TIMEOUT 60
+          ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib"
+          PASS_REGULAR_EXPRESSION "MOM-386")
+      endif()
+
+      # Initializer traversal: two guest functions run in order on one FEX
+      # thread and increment a shared counter.
+      set(MOM_INIT_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/mom_init_fixture_x86_64")
+      add_custom_command(OUTPUT "${MOM_INIT_FIXTURE}"
+        COMMAND ${CMAKE_C_COMPILER} -target x86_64-apple-macos11 -nostdlib
+                -static -Wl,-e,_start -o "${MOM_INIT_FIXTURE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/mom_init_fixture_x86_64.s"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_init_fixture_x86_64.s"
+        COMMENT "Building the initializer traversal fixture"
+        VERBATIM)
+      add_custom_target(mom_init_fixture DEPENDS "${MOM_INIT_FIXTURE}")
+      add_test(NAME mom_init_fixture_build COMMAND
+        ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_init_fixture)
+      set_tests_properties(mom_init_fixture_build PROPERTIES
+        FIXTURES_SETUP mom_init_fixture TIMEOUT 120)
+      add_executable(mom_initializers_test mom_initializers_test.c)
+      target_include_directories(mom_initializers_test PRIVATE
+        "${PROJECT_SOURCE_DIR}/include")
+      target_compile_features(mom_initializers_test PRIVATE c_std_11)
+      target_compile_options(mom_initializers_test PRIVATE -UNDEBUG)
+      target_link_libraries(mom_initializers_test PRIVATE
+        mom mrc Threads::Threads)
+      add_test(NAME mom_initializers_regression COMMAND
+        mom_initializers_test "${MOM_INIT_FIXTURE}"
+        "${CMAKE_BINARY_DIR}/lib/libmomfex.dylib")
+      set_tests_properties(mom_initializers_regression PROPERTIES
+        FIXTURES_REQUIRED mom_init_fixture TIMEOUT 60)
+    endif()
+  endif()
+endif()
+eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/eom/proc/threading.c)
 set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 eom_regression(libc_stub_pure libc_stub_pure_test.c)
-eom_regression(crash_output crash_output_test.c ${EOM_ROOT}/src/lib/core/crash_output.c)
+eom_regression(crash_output crash_output_test.c ${EOM_ROOT}/src/lib/eom/core/crash_output.c)
 eom_regression(libc_stat_abi libc_stat_abi_test.c)
-eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/bind/libc/allocator.c)
-eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/proc/shared_futex.c
-  ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
-eom_regression(guest_fcntl guest_fcntl_test.c ${EOM_ROOT}/src/lib/fs/fcntl_flags.c)
+eom_regression(stub_alloc stub_alloc_test.c ${EOM_ROOT}/src/lib/eom/bind/libc/allocator.c)
+eom_regression(guest_shared_futex guest_shared_futex_test.c ${EOM_ROOT}/src/lib/eom/proc/shared_futex.c
+  ${EOM_ROOT}/src/lib/eom/sys/virtual_memory.c)
+eom_regression(guest_fcntl guest_fcntl_test.c ${EOM_ROOT}/src/lib/eom/fs/fcntl_flags.c)
 eom_regression(guest_trap guest_trap_test.c)
-eom_regression(guest_stack guest_stack_test.c ${EOM_ROOT}/src/lib/core/stack.c)
-eom_regression(guest_cred_exec guest_cred_wire_test.c ${EOM_ROOT}/src/lib/proc/credentials_wire.c)
-eom_regression(guest_cred guest_cred_test.c ${EOM_ROOT}/src/lib/proc/credentials.c)
-eom_regression(guest_process guest_process_test.c ${EOM_ROOT}/src/lib/proc/process.c)
-eom_regression(guest_exec guest_exec_test.c ${EOM_ROOT}/src/lib/proc/exec.c)
+eom_regression(guest_stack guest_stack_test.c ${EOM_ROOT}/src/lib/eom/core/stack.c)
+eom_regression(guest_cred_exec guest_cred_wire_test.c ${EOM_ROOT}/src/lib/eom/proc/credentials_wire.c)
+eom_regression(guest_cred guest_cred_test.c ${EOM_ROOT}/src/lib/eom/proc/credentials.c)
+eom_regression(guest_process guest_process_test.c ${EOM_ROOT}/src/lib/eom/proc/process.c)
+eom_regression(guest_exec guest_exec_test.c ${EOM_ROOT}/src/lib/eom/proc/exec.c)
 eom_regression(guest_limits guest_limits_test.c
-  ${EOM_ROOT}/src/lib/sys/resource_limits.c
-  ${EOM_ROOT}/src/lib/proc/root_session.c)
+  ${EOM_ROOT}/src/lib/eom/sys/resource_limits.c
+  ${EOM_ROOT}/src/lib/eom/proc/root_session.c)
 eom_regression(guest_root_session guest_root_session_test.c
-  ${EOM_ROOT}/src/lib/sys/resource_limits.c
-  ${EOM_ROOT}/src/lib/proc/root_session.c)
-eom_regression(guest_vm guest_vm_test.c ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
-eom_regression(subpage_vm subpage_vm_test.c ${EOM_ROOT}/src/lib/sys/virtual_memory.c)
+  ${EOM_ROOT}/src/lib/eom/sys/resource_limits.c
+  ${EOM_ROOT}/src/lib/eom/proc/root_session.c)
+eom_regression(guest_vm guest_vm_test.c ${EOM_ROOT}/src/lib/eom/sys/virtual_memory.c)
+eom_regression(subpage_vm subpage_vm_test.c ${EOM_ROOT}/src/lib/eom/sys/virtual_memory.c)
 eom_regression(lfs_cursor lfs_cursor_test.c)
-eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/fs/path_resolver.c
-  ${EOM_ROOT}/src/lib/fs/drm_device.c)
-eom_regression(drm_device drm_device_test.c ${EOM_ROOT}/src/lib/fs/drm_device.c)
+eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/eom/fs/path_resolver.c
+  ${EOM_ROOT}/src/lib/eom/fs/drm_device.c)
+eom_regression(drm_device drm_device_test.c ${EOM_ROOT}/src/lib/eom/fs/drm_device.c)
 eom_regression(network_policy network_policy_test.c
-  ${EOM_ROOT}/src/lib/net/interface_policy.c)
-eom_regression(abstract_unix abstract_unix_test.c ${EOM_ROOT}/src/lib/net/abstract_unix.c)
-eom_regression(peer_channel peer_channel_test.c ${EOM_ROOT}/src/lib/proc/peer_channel.c)
-eom_regression(ldt_probe ldt_probe_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/fs_ldt.c)
-eom_regression(aot_cache aot_cache_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/aot_cache.c)
-eom_regression(host_compat host_compat_test.c ${EOM_ROOT}/src/lib/sys/host_compat.c)
-eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
+  ${EOM_ROOT}/src/lib/eom/net/interface_policy.c)
+eom_regression(abstract_unix abstract_unix_test.c ${EOM_ROOT}/src/lib/eom/net/abstract_unix.c)
+eom_regression(peer_channel peer_channel_test.c ${EOM_ROOT}/src/lib/eom/proc/peer_channel.c)
+eom_regression(ldt_probe ldt_probe_test.c ${EOM_ROOT}/src/lib/eom/engine/native/amd64/fs_ldt.c)
+eom_regression(aot_cache aot_cache_test.c ${EOM_ROOT}/src/lib/eom/engine/native/amd64/aot_cache.c)
+eom_regression(host_compat host_compat_test.c ${EOM_ROOT}/src/lib/eom/sys/host_compat.c)
+target_link_libraries(host_compat_test PRIVATE mrc)
+eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/eom/core/elf/relocation.c)
 eom_regression(guest_tls_layout guest_tls_layout_test.c)
-eom_regression(dynload dynload_test.c dynload_tls_stub.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
-eom_regression(software_gl software_gl_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
+eom_regression(dynload dynload_test.c dynload_tls_stub.c ${EOM_ROOT}/src/lib/eom/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/eom/core/elf/relocation.c)
+eom_regression(software_gl software_gl_test.c ${EOM_ROOT}/src/lib/eom/bind/graphics/software_renderer.c)
 target_link_libraries(software_gl_test PRIVATE m)
 if(X11_INCLUDE_DIR AND X11_LIBRARY AND XEXT_LIBRARY)
   eom_regression(x11_error_scope x11_error_scope_test.c
-    ${EOM_ROOT}/src/lib/bind/graphics/x11_error_scope.c)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/x11_error_scope.c)
   target_include_directories(x11_error_scope_test PRIVATE ${X11_INCLUDE_DIR} ${X11_PROTO_INCLUDE_DIR})
   target_link_libraries(x11_error_scope_test PRIVATE ${X11_LIBRARY})
   eom_regression(x11_present x11_present_test.c
-    ${EOM_ROOT}/src/lib/bind/graphics/x11_error_scope.c
-    ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c
-    ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/x11_error_scope.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/x11_present.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/gpu_caps.c)
   set_tests_properties(x11_present_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
   target_include_directories(x11_present_test PRIVATE
     ${X11_INCLUDE_DIR} ${X11_PROTO_INCLUDE_DIR}
-    ${EOM_ROOT}/src/lib/bind/graphics)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics)
   target_link_libraries(x11_present_test PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY})
   if(XCB_INCLUDE_DIR AND XCB_LIBRARY AND XCB_SHM_LIBRARY)
     target_compile_definitions(x11_present_test PRIVATE EOM_HAVE_XCB_SHM=1)
@@ -84,7 +306,7 @@ if(X11_INCLUDE_DIR AND X11_LIBRARY AND XEXT_LIBRARY)
   endif()
 endif()
 eom_regression(opencl_handles opencl_handles_test.c
-  ${EOM_ROOT}/src/lib/bind/graphics/opencl_handles.c)
+  ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl_handles.c)
 if(APPLE)
   find_package(Vulkan QUIET)
   if(Vulkan_FOUND)
@@ -94,11 +316,11 @@ if(APPLE)
       SKIP_RETURN_CODE 77)
   endif()
   eom_regression(vulkan_dispatch vulkan_dispatch_test.c
-    ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
-    ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
-    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
-    ${EOM_ROOT}/src/lib/fs/drm_device.c)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/vulkan.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/macos_window.m
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/gpu_interop.m
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl_memory.c
+    ${EOM_ROOT}/src/lib/eom/fs/drm_device.c)
   target_link_libraries(vulkan_dispatch_test PRIVATE
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
     "-framework OpenGL" "-framework CoreVideo" "-framework IOSurface"
@@ -106,15 +328,16 @@ if(APPLE)
   # Guest Vulkan shim -> host bridge -> MoltenVK, importing a DRM PRIME
   # descriptor (VA-API export) as VkDeviceMemory. Skips (77) without an ICD.
   eom_regression(vulkan_import vulkan_import_test.c
-    ${EOM_ROOT}/src/lib/bind/vulkan_shim.c
-    ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
-    ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
-    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
-    ${EOM_ROOT}/src/lib/fs/drm_device.c
-    ${EOM_ROOT}/src/lib/sys/host_compat.c)
+    ${EOM_ROOT}/src/lib/eom/bind/vulkan_shim.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/vulkan.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/macos_window.m
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/gpu_interop.m
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl_memory.c
+    ${EOM_ROOT}/src/lib/eom/fs/drm_device.c
+    ${EOM_ROOT}/src/lib/eom/sys/host_compat.c)
   target_compile_definitions(vulkan_import_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
   target_link_libraries(vulkan_import_test PRIVATE
+    mrc
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
     "-framework OpenGL"
     "-framework CoreVideo" "-framework IOSurface" "-framework CoreFoundation")
@@ -124,15 +347,16 @@ if(APPLE)
   # pNext hint validation, OUT_OF_DATE/resize and teardown with pending work.
   # Skips (77) without an ICD / Metal device; no window or X server.
   eom_regression(vulkan_present vulkan_present_test.c
-    ${EOM_ROOT}/src/lib/bind/vulkan_shim.c
-    ${EOM_ROOT}/src/lib/bind/graphics/vulkan.c
-    ${EOM_ROOT}/src/lib/bind/graphics/macos_window.m
-    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c
-    ${EOM_ROOT}/src/lib/fs/drm_device.c
-    ${EOM_ROOT}/src/lib/sys/host_compat.c)
+    ${EOM_ROOT}/src/lib/eom/bind/vulkan_shim.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/vulkan.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/macos_window.m
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/gpu_interop.m
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl_memory.c
+    ${EOM_ROOT}/src/lib/eom/fs/drm_device.c
+    ${EOM_ROOT}/src/lib/eom/sys/host_compat.c)
   target_compile_definitions(vulkan_present_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
   target_link_libraries(vulkan_present_test PRIVATE
+    mrc
     "-framework AppKit" "-framework QuartzCore" "-framework Metal"
     "-framework OpenGL"
     "-framework CoreVideo" "-framework IOSurface" "-framework CoreFoundation")
@@ -149,21 +373,21 @@ if(APPLE)
   set_tests_properties(vulkan_native_present_regression PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "EOM_VK_NATIVE_TEST=1")
   eom_regression(opencl_memory opencl_memory_test.c
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl_memory.c)
   eom_regression(opencl_dispatch opencl_dispatch_test.c
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl.c
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_handles.c
-    ${EOM_ROOT}/src/lib/bind/graphics/opencl_memory.c)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl_handles.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/opencl_memory.c)
   target_link_libraries(opencl_dispatch_test PRIVATE "-framework OpenCL")
-  eom_regression(video_toolbox video_toolbox_test.c ${EOM_ROOT}/src/lib/bind/graphics/video_toolbox.c)
+  eom_regression(video_toolbox video_toolbox_test.c ${EOM_ROOT}/src/lib/eom/bind/graphics/video_toolbox.c)
   target_link_libraries(video_toolbox_test PRIVATE
     "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
   set_tests_properties(video_toolbox_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
-  eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/emitter.c ${EOM_ROOT}/src/lib/engine/native/amd64/hook_stack.c)
-  eom_regression(guest_x86_hook_stack guest_x86_hook_stack_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/hook_stack.c)
+  eom_regression(guest_x86_emit guest_x86_emit_test.c ${EOM_ROOT}/src/lib/eom/engine/native/amd64/emitter.c ${EOM_ROOT}/src/lib/eom/engine/native/amd64/hook_stack.c)
+  eom_regression(guest_x86_hook_stack guest_x86_hook_stack_test.c ${EOM_ROOT}/src/lib/eom/engine/native/amd64/hook_stack.c)
   set_tests_properties(guest_x86_hook_stack_regression PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
@@ -183,19 +407,20 @@ if(EOM_PYTHON3)
   set_tests_properties(guest_service_regression PROPERTIES TIMEOUT 30)
 endif()
 
-eom_regression(hvf_memory hvf_memory_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/memory.c)
+eom_regression(hvf_memory hvf_memory_test.c ${EOM_ROOT}/src/lib/eom/engine/hvf/arm64/memory.c)
 
-eom_regression(hvf_descriptors hvf_descriptors_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/descriptors.c ${EOM_ROOT}/src/lib/sys/host_compat.c ${EOM_ROOT}/src/lib/fs/fcntl_flags.c)
+eom_regression(hvf_descriptors hvf_descriptors_test.c ${EOM_ROOT}/src/lib/eom/engine/hvf/arm64/descriptors.c ${EOM_ROOT}/src/lib/eom/sys/host_compat.c ${EOM_ROOT}/src/lib/eom/fs/fcntl_flags.c)
+target_link_libraries(hvf_descriptors_test PRIVATE mrc)
 
-eom_regression(hvf_image hvf_image_test.c ${EOM_ROOT}/src/lib/engine/hvf/arm64/image.c)
+eom_regression(hvf_image hvf_image_test.c ${EOM_ROOT}/src/lib/eom/engine/hvf/arm64/image.c)
 
 
-eom_regression(guest_iov guest_iov_test.c ${EOM_ROOT}/src/lib/syscall/vectored_io.c)
+eom_regression(guest_iov guest_iov_test.c ${EOM_ROOT}/src/lib/eom/syscall/vectored_io.c)
 
 eom_regression(hvf_trap hvf_trap_test.c)
 
 # The legacy software GL renderer is portable and does not require X11.
-eom_regression(gl_software gl_software_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
+eom_regression(gl_software gl_software_test.c ${EOM_ROOT}/src/lib/eom/bind/graphics/software_renderer.c)
 if(NOT APPLE)
   target_link_libraries(gl_software_test PRIVATE m)
 endif()
@@ -204,12 +429,12 @@ endif()
 # display is available; CI without XQuartz therefore stays green.
 if(APPLE AND X11_LIBRARY)
   eom_regression(glx_native glx_native_test.c
-    ${EOM_ROOT}/src/lib/bind/graphics/glx_backend.c
-    ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c
-    ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c
-    ${EOM_ROOT}/src/lib/bind/graphics/x11_error_scope.c)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/glx_backend.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/gpu_caps.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/x11_present.c
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/x11_error_scope.c)
   target_include_directories(glx_native_test PRIVATE ${X11_INCLUDE_DIR}
-    ${EOM_ROOT}/src/lib/bind/graphics ${CMAKE_BINARY_DIR}/hostinclude)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics ${CMAKE_BINARY_DIR}/hostinclude)
   target_link_libraries(glx_native_test PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY}
     "-framework OpenGL" "-framework IOSurface" "-framework CoreFoundation"
     "-framework ApplicationServices" "-framework ImageIO")
@@ -220,7 +445,7 @@ endif()
 # not an X server. Skips (77) where the frameworks are unavailable.
 if(APPLE)
   eom_regression(gpu_interop gpu_interop_test.m
-    ${EOM_ROOT}/src/lib/bind/graphics/gpu_interop.m)
+    ${EOM_ROOT}/src/lib/eom/bind/graphics/gpu_interop.m)
   target_link_libraries(gpu_interop_test PRIVATE
     "-framework OpenGL" "-framework IOSurface" "-framework Metal"
     "-framework CoreVideo" "-framework Foundation" "-framework CoreFoundation")
@@ -243,17 +468,17 @@ endif()
 
 # The legacy syscall shim currently targets Linux amd64 only.
 if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
-  eom_regression(glx_abi glx_abi_test.c ${EOM_ROOT}/src/lib/bind/gl_shim.c)
-  target_include_directories(glx_abi_test PRIVATE "${EOM_ROOT}/src/lib/bind/include")
+  eom_regression(glx_abi glx_abi_test.c ${EOM_ROOT}/src/lib/eom/bind/gl_shim.c)
+  target_include_directories(glx_abi_test PRIVATE "${EOM_ROOT}/include/eom/bind/include")
   # Host-side ABI test: the guest syscall transport cannot run on macOS.
   target_compile_definitions(glx_abi_test PRIVATE EOM_GL_SHIM_HOST_TEST)
 endif()
 
 # Device-free OpenAL ABI and extension allowlist regression.
 add_library(openal_mock SHARED openal_mock.c)
-target_include_directories(openal_mock PRIVATE "${PROJECT_SOURCE_DIR}")
-add_executable(openal_bridge_test openal_bridge_test.c ${EOM_ROOT}/src/lib/bind/audio/openal_bridge.c)
-target_include_directories(openal_bridge_test PRIVATE "${PROJECT_SOURCE_DIR}")
+target_include_directories(openal_mock PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/include")
+add_executable(openal_bridge_test openal_bridge_test.c ${EOM_ROOT}/src/lib/eom/bind/audio/openal_bridge.c)
+target_include_directories(openal_bridge_test PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/include")
 target_compile_features(openal_bridge_test PRIVATE c_std_11)
 target_compile_options(openal_bridge_test PRIVATE -UNDEBUG)
 target_link_libraries(openal_bridge_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
@@ -265,7 +490,7 @@ find_path(EOM_VULKAN_HEADERS vulkan/vulkan.h
   HINTS "$ENV{VULKAN_SDK}/include" /opt/homebrew/include /opt/local/include /usr/local/include)
 if(EOM_VULKAN_HEADERS)
   eom_regression(vulkan_shim vulkan_shim_test.c
-    ${EOM_ROOT}/src/lib/bind/vulkan_native_shim.c)
+    ${EOM_ROOT}/src/lib/eom/bind/vulkan_native_shim.c)
   target_include_directories(vulkan_shim_test PRIVATE ${EOM_VULKAN_HEADERS})
   target_compile_definitions(vulkan_shim_test PRIVATE EOM_VK_TEST_TRANSPORT=1)
   # Vulkan -> IOSurface -> Metal import (VK_EXT_metal_objects). Skips (77)
@@ -462,7 +687,8 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
     set(EOM_SIGNAL_GUESTS
         rt_signal_guest rt_sigreturn_guest sigframe_guest sa_restart_guest
         sa_restart_readv_guest sigset64_guest rt_async_guest fp_signal_guest
-        sa_nested_guest sigreturn_regs_guest)
+        sa_nested_guest sigreturn_regs_guest sa_resethand_guest
+        sigreturn_mask_guest signalfd_guest)
     set(_eom_signal_elfs "")
     foreach(g ${EOM_SIGNAL_GUESTS})
       set(_elf "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
@@ -609,7 +835,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
   set(EOM_GLES_RESIZE_ELF "${EOM_GLES_GUEST_DIR}/gles_resize_probe.elf")
   set(EOM_GLES_COMMON
       -target "${EOM_GUEST_TARGET}" -nostdlib -O1 -fno-builtin
-      -I "${EOM_GUEST_ROOT}/usr/include"
+      -I "${EOM_GUEST_ROOT}/usr/include" -I "${PROJECT_SOURCE_DIR}/include"
       -L "${CMAKE_BINARY_DIR}/modules/gpu" -L "${EOM_GUEST_ROOT}/usr/lib"
       -Wl,-e,main -Wl,--allow-shlib-undefined -Wl,--no-as-needed)
   add_custom_command(
@@ -619,7 +845,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
             "${CMAKE_CURRENT_SOURCE_DIR}/gles_depth_probe.c"
             -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libc.so
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles_depth_probe.c"
-            "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+            "${PROJECT_SOURCE_DIR}/include/eom/tests/guest_probe_io.h" modules-gpu
     COMMENT "Building the guest EGL/GLES2 depth probe"
     VERBATIM)
   add_custom_target(gles_depth_guest DEPENDS "${EOM_GLES_DEPTH_ELF}")
@@ -641,7 +867,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
               "${CMAKE_CURRENT_SOURCE_DIR}/gles_resize_probe.c"
               -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libX11.so.6 -l:libc.so
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles_resize_probe.c"
-              "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+              "${PROJECT_SOURCE_DIR}/include/eom/tests/guest_probe_io.h" modules-gpu
       COMMENT "Building the guest EGL/GLES2 resize probe"
       VERBATIM)
     add_custom_target(gles_resize_guest DEPENDS "${EOM_GLES_RESIZE_ELF}")
@@ -665,7 +891,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
               "${CMAKE_CURRENT_SOURCE_DIR}/gles_msaa_present_probe.c"
               -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libX11.so.6 -l:libc.so
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles_msaa_present_probe.c"
-              "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+              "${PROJECT_SOURCE_DIR}/include/eom/tests/guest_probe_io.h" modules-gpu
       COMMENT "Building the guest EGL/GLES3 MSAA present probe"
       VERBATIM)
     add_custom_target(gles_msaa_present_guest DEPENDS "${EOM_GLES_MSAA_ELF}")
@@ -690,7 +916,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET AND EOM_GUEST_ROOT AND
             "${CMAKE_CURRENT_SOURCE_DIR}/gles3_probe.c"
             -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libc.so
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles3_probe.c"
-            "${CMAKE_CURRENT_SOURCE_DIR}/guest_probe_io.h" modules-gpu
+            "${PROJECT_SOURCE_DIR}/include/eom/tests/guest_probe_io.h" modules-gpu
     COMMENT "Building the guest EGL/GLES3 probe"
     VERBATIM)
   add_custom_target(gles3_guest DEPENDS "${EOM_GLES3_ELF}")

@@ -19,10 +19,10 @@
  *
  * Exits 77 when no Vulkan ICD / Metal device is available.
  */
-#include "vulkan_guest.h"
-#include "vulkan_bridge.h"
-#include "gpu_interop.h"
-#include "macos_window.h"
+#include "eom/vulkan_guest.h"
+#include "eom/vulkan_bridge.h"
+#include "eom/gpu_interop.h"
+#include "eom/macos_window.h"
 
 #include <stdint.h>
 #include <stdio.h>

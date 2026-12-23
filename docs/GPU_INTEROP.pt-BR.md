@@ -28,7 +28,7 @@ bem-sucedido em ARM64 não prova paridade AMD64.
 
 ## 2. O que está implementado
 
-### 2.1 Registro de capacidades (`src/lib/bind/graphics/gpu_caps.{c,h}`)
+### 2.1 Registro de capacidades (`src/lib/eom/bind/graphics/gpu_caps.{c,h}`)
 
 Um registro por processo daquilo que foi realmente sondado (X11, MIT-SHM e
 ShmCompletion, GLX direto/hardware, IOSurface, Metal, Vulkan Metal objects) e da
@@ -37,7 +37,7 @@ estruturada; cada campo é preenchido pelo módulo que fez a sondagem, então "n
 significa "não sondado" ou "sondado e indisponível" conforme a origem
 documentada de cada campo.
 
-### 2.2 Presenter X11 compartilhado (`src/lib/bind/graphics/x11_present.c`)
+### 2.2 Presenter X11 compartilhado (`src/lib/eom/bind/graphics/x11_present.c`)
 
 O presenter usado pelos bridges OpenGL, Vulkan e OpenCL:
 
@@ -71,7 +71,7 @@ requisições X11 e o custo de enfileiramento por frame cai de 0,22 ms para abai
 da resolução do timer. XPutImage copia o frame inteiro para o buffer de saída da
 Xlib; XShmPutImage apenas enfileira uma requisição.
 
-### 2.3 Backend GLX nativo (`src/lib/bind/graphics/glx_backend.{c,h}`)
+### 2.3 Backend GLX nativo (`src/lib/eom/bind/graphics/glx_backend.{c,h}`)
 
 - Carrega o `libGL.1.dylib` oficial do XQuartz (override explícito por
   `EOM_GLX_LIBRARY`) e resolve entry points GLX com
@@ -639,14 +639,14 @@ tokens opacos de `VkDeviceMemory`/`VkImage`.
 
 Implementado:
 
-- Shim do convidado (`src/lib/bind/vulkan_shim.c`): `vkGetMemoryFdPropertiesKHR`
+- Shim do convidado (`src/lib/eom/bind/vulkan_shim.c`): `vkGetMemoryFdPropertiesKHR`
   e `VkImportMemoryFdInfoKHR` (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`) na
   cadeia pNext de `vkAllocateMemory`. Antes de encaminhar, o shim lê o descritor
   e rejeita magic/ABI errados, kind que não é superfície, pid estrangeiro,
   índices de objeto/plano inválidos, pitch zero e extensões zero/grandes
   demais. As rejeições retornam `VK_ERROR_INVALID_EXTERNAL_HANDLE`; nenhum
   ponteiro nativo é desreferenciado.
-- Ponte do host (`src/lib/bind/graphics/vulkan.c`): revalida o descritor,
+- Ponte do host (`src/lib/eom/bind/graphics/vulkan.c`): revalida o descritor,
   resolve `objects[0]` no registro de tokens de vídeo
   (`eom_video_token_retain_iosurface`), retém o `CVPixelBuffer` até o
   convidado destruir o objeto de memória e consome o nó de import em vez de
@@ -915,10 +915,10 @@ para o app rodar.
 
 | Item | Estado | Evidência |
 |---|---|---|
-| Readback PBO assíncrono | Implementado, ligado por padrão | `src/lib/bind/graphics/opengl.c:459-466` (anel de dois slots), `:499-539` (sondagem), `:639-666` (fence + map), `:710-745` (usado por `hw_present`). Medido `[GL-PBO] enabled fence=glFenceSync` no es2gears_x11; `EOM_PBO=0` cai no caminho bloqueante (sem linha `[GL-PBO]`) e ainda apresentou 5.400 quadros em 8 s (~675 FPS) por `xshm-fd` com 0 erros. |
-| Presenter MIT-SHM / XCB fd | Implementado e testado | `src/lib/bind/graphics/x11_present.c:420-461` (`xcb_shm_create_segment` / `xcb_shm_attach_fd`), `:535-557` (drenagem de completion, reuso ritmado por sync), `:806-851` (present). O `x11_present_regression` verifica 1080p pelo transporte fd e agora também o caminho SysV forçado (`EOM_SHMFD=0` -> `backend=xshm` em 320x240). O estado de completion do XCB agora é registrado a partir da primeira completion real (`:104-110`, `:535-556`); antes era assumido no setup enquanto as métricas mostravam `completion=-1`. |
-| Confiabilidade do GLX nativo | Opt-in; determinístico no display principal, dependente do ambiente nos demais | `src/lib/bind/graphics/glx_backend.c` (overlay + espera limitada por `IsViewable`, trace por swap, `XSync` depois do swap). A medição é a captura do WindowServer, não o back buffer do GL: um frame magenta estava na tela enquanto `glReadPixels` do drawable de janela visível devolvia `0x000000`. O glxgears exibiu em 12/12 execuções com a janela no display Retina principal, 6/12 no posicionamento padrão da raiz X (0,0) no display secundário 1x (3/8 e 1/8 em duas outras séries lá). `glx_native_regression` afirma o caminho do overlay por captura (>=500 pixels magenta) e sai 77 sem display/captura; ele posiciona a janela de teste no display principal (calculado da união de displays do CoreGraphics, com override por `EOM_GLX_TEST_X/Y`) e passou 5/5 execuções CTest consecutivas com `magenta=0->49152 gained=49152`. A perda no display secundário continua sendo comportamento do WindowServer/XQuartz: o overlay está viewable e o swap termina sem erro X, então o código de dimensionamento/posicionamento do overlay não pode corrigir isso; remedido em 2026-12-22 (8.13) com o hint de posição: 12/12 em um display secundário 1x virtual, os 6/12 físicos não foram reproduzidos. |
-| WSI virtual do Vulkan | Implementado e testado no que a ponte consegue honrar | `src/lib/bind/graphics/vulkan.c`: anel de staging por swapchain (um fence por slot); o caminho X11 lê a imagem de volta e entrega ao presenter X11. Uma única swapchain X11 anexa os waits do present à cópia (sem submissão vazia extra) e o readback BGRA vai ao presenter como ARGB32 sem conversão RGBA; `EOM_PRESENT_METRICS=1` reporta a divisão. Lotes de present consomem cada semáforo de espera exatamente uma vez (deduplicados), preenchem `pResults` por swapchain, agregam com a precedência do Vulkan, validam cadeias pNext limitadas e filtram/rejeitam modos shared-presentable-image. O `vulkan_present_regression` (CTest de host, shim + ponte + MoltenVK reais, 77 sem ICD/Metal) passa 21 verificações: filtragem e rejeição de modos shared, acquire, present com semáforo de espera, um semáforo compartilhado por duas swapchains, dois semáforos, `pResults`, aceitação de hints pNext e rejeição de arrays aninhados para as quatro estruturas modeladas, feature bits de present wait/id mascarados, entry points `vkGetSwapchainStatusKHR`/`vkWaitForPresentKHR` ausentes, índices de imagem, acquire com timeout zero, OUT_OF_DATE no resize, aposentadoria da swapchain antiga e teardown sem `vkDeviceWaitIdle`. Ainda não suportado: imagens shared-presentable, present wait/id e repasse de hints de timing ao host (as extensões nunca são anunciadas, nem pelo hook de debug `EOM_VULKAN_EXTRA_EXTENSIONS`). O MoltenVK entrega drawables extras além das imagens enumeradas, então um timeout determinístico de acquire não é testável. Medido com `EOM_PRESENT_METRICS=1`: execução estrita `frames=11 ring=11/11 fold_waits=7 consume_waits=2 copy_wait_ms=0.50 present_ms=0.02 x11_ms=0.00 total_ms=0.56 pixel_mb=0.2`; execução de resize `frames=12 ring=12/12 fold_waits=8 consume_waits=2 copy_wait_ms=0.35 present_ms=0.01 x11_ms=0.00 total_ms=0.38`. O caminho com staging espera só o fence da própria submissão; o `vkQueueWaitIdle` restante é o fallback de alocação sem anel, e o readback imagem->buffer é exigido pelo presenter X11. |
+| Readback PBO assíncrono | Implementado, ligado por padrão | `src/lib/eom/bind/graphics/opengl.c:459-466` (anel de dois slots), `:499-539` (sondagem), `:639-666` (fence + map), `:710-745` (usado por `hw_present`). Medido `[GL-PBO] enabled fence=glFenceSync` no es2gears_x11; `EOM_PBO=0` cai no caminho bloqueante (sem linha `[GL-PBO]`) e ainda apresentou 5.400 quadros em 8 s (~675 FPS) por `xshm-fd` com 0 erros. |
+| Presenter MIT-SHM / XCB fd | Implementado e testado | `src/lib/eom/bind/graphics/x11_present.c:420-461` (`xcb_shm_create_segment` / `xcb_shm_attach_fd`), `:535-557` (drenagem de completion, reuso ritmado por sync), `:806-851` (present). O `x11_present_regression` verifica 1080p pelo transporte fd e agora também o caminho SysV forçado (`EOM_SHMFD=0` -> `backend=xshm` em 320x240). O estado de completion do XCB agora é registrado a partir da primeira completion real (`:104-110`, `:535-556`); antes era assumido no setup enquanto as métricas mostravam `completion=-1`. |
+| Confiabilidade do GLX nativo | Opt-in; determinístico no display principal, dependente do ambiente nos demais | `src/lib/eom/bind/graphics/glx_backend.c` (overlay + espera limitada por `IsViewable`, trace por swap, `XSync` depois do swap). A medição é a captura do WindowServer, não o back buffer do GL: um frame magenta estava na tela enquanto `glReadPixels` do drawable de janela visível devolvia `0x000000`. O glxgears exibiu em 12/12 execuções com a janela no display Retina principal, 6/12 no posicionamento padrão da raiz X (0,0) no display secundário 1x (3/8 e 1/8 em duas outras séries lá). `glx_native_regression` afirma o caminho do overlay por captura (>=500 pixels magenta) e sai 77 sem display/captura; ele posiciona a janela de teste no display principal (calculado da união de displays do CoreGraphics, com override por `EOM_GLX_TEST_X/Y`) e passou 5/5 execuções CTest consecutivas com `magenta=0->49152 gained=49152`. A perda no display secundário continua sendo comportamento do WindowServer/XQuartz: o overlay está viewable e o swap termina sem erro X, então o código de dimensionamento/posicionamento do overlay não pode corrigir isso; remedido em 2026-12-22 (8.13) com o hint de posição: 12/12 em um display secundário 1x virtual, os 6/12 físicos não foram reproduzidos. |
+| WSI virtual do Vulkan | Implementado e testado no que a ponte consegue honrar | `src/lib/eom/bind/graphics/vulkan.c`: anel de staging por swapchain (um fence por slot); o caminho X11 lê a imagem de volta e entrega ao presenter X11. Uma única swapchain X11 anexa os waits do present à cópia (sem submissão vazia extra) e o readback BGRA vai ao presenter como ARGB32 sem conversão RGBA; `EOM_PRESENT_METRICS=1` reporta a divisão. Lotes de present consomem cada semáforo de espera exatamente uma vez (deduplicados), preenchem `pResults` por swapchain, agregam com a precedência do Vulkan, validam cadeias pNext limitadas e filtram/rejeitam modos shared-presentable-image. O `vulkan_present_regression` (CTest de host, shim + ponte + MoltenVK reais, 77 sem ICD/Metal) passa 21 verificações: filtragem e rejeição de modos shared, acquire, present com semáforo de espera, um semáforo compartilhado por duas swapchains, dois semáforos, `pResults`, aceitação de hints pNext e rejeição de arrays aninhados para as quatro estruturas modeladas, feature bits de present wait/id mascarados, entry points `vkGetSwapchainStatusKHR`/`vkWaitForPresentKHR` ausentes, índices de imagem, acquire com timeout zero, OUT_OF_DATE no resize, aposentadoria da swapchain antiga e teardown sem `vkDeviceWaitIdle`. Ainda não suportado: imagens shared-presentable, present wait/id e repasse de hints de timing ao host (as extensões nunca são anunciadas, nem pelo hook de debug `EOM_VULKAN_EXTRA_EXTENSIONS`). O MoltenVK entrega drawables extras além das imagens enumeradas, então um timeout determinístico de acquire não é testável. Medido com `EOM_PRESENT_METRICS=1`: execução estrita `frames=11 ring=11/11 fold_waits=7 consume_waits=2 copy_wait_ms=0.50 present_ms=0.02 x11_ms=0.00 total_ms=0.56 pixel_mb=0.2`; execução de resize `frames=12 ring=12/12 fold_waits=8 consume_waits=2 copy_wait_ms=0.35 present_ms=0.01 x11_ms=0.00 total_ms=0.38`. O caminho com staging espera só o fence da própria submissão; o `vkQueueWaitIdle` restante é o fallback de alocação sem anel, e o readback imagem->buffer é exigido pelo presenter X11. |
 
 ### 8.9 hwdec VA-API Vulkan nos dois ICDs, tempo de vida do fd de import e resize da WSI
 
@@ -1198,7 +1198,7 @@ seu tratamento de cancelamento e o `vlc_testcancel()` depois do
 (`EOM_COND_POLL_MS`) escondia o defeito deixando a espera retornar;
 restringi-lo a `libvlccore.so.9.0.1+0x4cab8` identificou essa espera.
 
-Correções na camada de futex (`src/lib/proc/threading.c`):
+Correções na camada de futex (`src/lib/eom/proc/threading.c`):
 
 - o tid Linux da thread que espera é gravado no waiter, e um `SIGCANCEL`
   enviado a outra thread interrompe diretamente a sua espera de futex mais

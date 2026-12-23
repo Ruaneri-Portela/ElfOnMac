@@ -12,8 +12,8 @@
  * exception is replied with KERN_FAILURE so the kernel raises the usual
  * signal and the existing crash handler still sees it. */
 #define _DARWIN_C_SOURCE
-#include "mach_demand.h"
-#include "elfonmac.h"
+#include "eom/mach_demand.h"
+#include "eom/elfonmac.h"
 #include <errno.h>
 #include <stdio.h>
 #include <mach/mach.h>

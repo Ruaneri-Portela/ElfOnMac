@@ -3,7 +3,7 @@
  * Interpreta os comandos GL do convidado (subset usado pelo glxgears) e
  * produz uma imagem RGBA que e apresentada na janela X via XPutImage.
  */
-#include "opengl.h"
+#include "eom/opengl.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>

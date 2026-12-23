@@ -98,7 +98,7 @@ struct eom_egl_image {
 };
 
 #ifdef __APPLE__
-/* Host runtime side (src/lib/fs/drm_device.c). Guest shims never link these:
+/* Host runtime side (src/lib/eom/fs/drm_device.c). Guest shims never link these:
  * they only read/write the descriptor through ordinary file descriptors. */
 struct eom_drm_descriptor;
 int eom_drm_init(const char *dev_root);

@@ -1,13 +1,13 @@
 /* PT_INTERP loading, extracted from loader.c. */
-#include "interp_loader.h"
+#include "eom/core/loader/interp_loader.h"
 
-#include "elf_image.h"
-#include "elfonmac.h"
-#include "guest_paths.h"
-#include "guest_vm.h"
-#include "x18_abi.h"
-#include "x18_rewrite.h"
-#include "src/lib/bind/libc/libc_stub.h"
+#include "eom/core/loader/elf_image.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_paths.h"
+#include "eom/guest_vm.h"
+#include "eom/x18_abi.h"
+#include "eom/x18_rewrite.h"
+#include "eom/bind/libc/libc_stub.h"
 
 #include <errno.h>
 #include <fcntl.h>

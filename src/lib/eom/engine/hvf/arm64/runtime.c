@@ -1,19 +1,19 @@
 /* Experimental hardware-trap runner for bounded, static ARM64 ELF files.
  * No guest instruction rewriting. Not yet a general Linux ABI backend. */
-#include "runtime.h"
-#include "trap.h"
-#include "memory.h"
-#include "image.h"
-#include "descriptors.h"
-#include "guest_limits.h"
-#include "guest_root_session.h"
-#include "guest_paths.h"
-#include "guest_process.h"
-#include "linuxfs.h"
-#include "elfonmac.h"
+#include "eom/engine/hvf/arm64/runtime.h"
+#include "eom/engine/hvf/arm64/trap.h"
+#include "eom/engine/hvf/arm64/memory.h"
+#include "eom/engine/hvf/arm64/image.h"
+#include "eom/engine/hvf/arm64/descriptors.h"
+#include "eom/guest_limits.h"
+#include "eom/guest_root_session.h"
+#include "eom/guest_paths.h"
+#include "eom/guest_process.h"
+#include "eom/linuxfs.h"
+#include "eom/elfonmac.h"
 #include <time.h>
-#include "elf.h"
-#include "guest_stack.h"
+#include "eom/elf.h"
+#include "eom/guest_stack.h"
 #include <Hypervisor/Hypervisor.h>
 #include <errno.h>
 #include <fcntl.h>

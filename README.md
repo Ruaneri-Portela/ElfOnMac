@@ -111,18 +111,25 @@ preload the [Mesa x18 shim](docs/USAGE.md#alpine-arm64-glxgears-with-mesa).
 
 | Path | Responsibility |
 | --- | --- |
-| `src/lib/core/` | ELF loader, relocations, JIT, trampolines and instruction rewriting |
-| `src/lib/bind/` | Libc fallback, X11/GL shims and compatibility libraries |
-| `src/lib/syscall/` | Architecture-independent syscall translation |
-| `src/lib/fs/` | VFS, paths, root/bind and descriptors |
-| `src/lib/net/` | Networking and netlink |
-| `src/lib/sys/` | Memory, resource limits and Mach/Darwin services |
-| `src/lib/proc/` | Processes, credentials, threads and futex |
-| `src/lib/engine/` | Native JIT engines (ARM64, x86-64) and the experimental HVF backend |
-| `include/` | Shared interfaces |
+| `src/lib/mrc/` | MacRuntimeCore: shared platform, diagnostics, guest address space, engine and personality ABIs |
+| `src/lib/eom/core/` | ELF loader, relocations, JIT, trampolines and instruction rewriting |
+| `src/lib/eom/bind/` | Libc fallback, X11/GL shims and compatibility libraries |
+| `src/lib/eom/syscall/` | Architecture-independent syscall translation |
+| `src/lib/eom/fs/` | VFS, paths, root/bind and descriptors |
+| `src/lib/eom/net/` | Networking and netlink |
+| `src/lib/eom/sys/` | Memory, resource limits and Mach/Darwin services |
+| `src/lib/eom/proc/` | Processes, credentials, threads and futex |
+| `src/lib/eom/engine/` | Native JIT engines (ARM64, x86-64) and the experimental HVF backend |
+| `src/lib/mom/` | MachOnMac: Mach-O loader, Darwin personality and execution engines |
+| `src/bin/eom/`, `src/bin/mom/` | Launchers for the Linux and Darwin personalities |
+| `include/mrc/`, `include/eom/`, `include/mom/` | Public headers of the three libraries |
 | `cmake/`, `scripts/` | Launcher build, bundling and supervision |
 | `tests/`, `assets/` | Regression tests, guest fixtures and historical sweep outputs |
 | `docs/` | Bilingual technical documentation |
+
+The three libraries are shared objects (`libmrc.dylib`, `libeom.dylib`,
+`libmom.dylib`) under `build/lib`; `ElfOnMac` and `mom` are separate launcher
+executables.
 
 ## Documentation
 
@@ -134,7 +141,7 @@ preload the [Mesa x18 shim](docs/USAGE.md#alpine-arm64-glxgears-with-mesa).
 | Support and limitations | [Compatibility](docs/COMPATIBILITY.md) | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) |
 | Host and native guest tests | [Testing](docs/TESTING.md) | [Testes](docs/TESTING.pt-BR.md) |
 | Display and audio forwarding | [X11 and PulseAudio](docs/X11_PULSEAUDIO.md) | [X11 e PulseAudio](docs/X11_PULSEAUDIO.pt-BR.md) |
-| Linker implementation | [ELF loader](src/lib/core/elf/README.md) | [Loader ELF](src/lib/core/elf/README.pt-BR.md) |
+| Linker implementation | [ELF loader](src/lib/eom/core/elf/README.md) | [Loader ELF](src/lib/eom/core/elf/README.pt-BR.md) |
 | Development and contribution | [Contributing](CONTRIBUTING.md) | [Contribuição](CONTRIBUTING.pt-BR.md) |
 
 [Documentation index](docs/README.md) · [Agent instructions](AGENTS.md)

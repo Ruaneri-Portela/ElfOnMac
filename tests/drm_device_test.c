@@ -3,9 +3,9 @@
  * DRM PRIME descriptor transport used by vaExportSurfaceHandle.
  *
  * No guest ELF and no GPU: the descriptor is a regular file and the ioctls
- * are served by src/lib/fs/drm_device.c.
+ * are served by src/lib/eom/fs/drm_device.c.
  */
-#include "guest_drm.h"
+#include "eom/guest_drm.h"
 
 #include <errno.h>
 #include <fcntl.h>

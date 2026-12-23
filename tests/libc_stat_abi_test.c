@@ -1,4 +1,4 @@
-#include "src/lib/bind/libc/libc_stat_abi.h"
+#include "eom/bind/libc/libc_stat_abi.h"
 #include <assert.h>
 #include <stdio.h>
 int main(void){

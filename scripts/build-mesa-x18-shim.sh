@@ -18,7 +18,7 @@ trap 'rm -f "$WORK/shim.o" "$WORK/mesa_x18_shim.so"; rmdir "$WORK"' EXIT
 
 xcrun clang -target aarch64-linux-musl -fPIC -ffreestanding -O2 \
   -isystem "$GUEST_ROOT/usr/include" \
-  -c "$ROOT/src/lib/bind/graphics/mesa_x18_shim.c" -o "$WORK/shim.o"
+  -c "$ROOT/src/lib/eom/bind/graphics/mesa_x18_shim.c" -o "$WORK/shim.o"
 timeout -k 1 20 "$BIN" --root "$GUEST_ROOT" --bind "$WORK:/mnt/mesa-x18-build" \
   /usr/bin/ld.bfd -shared -z max-page-size=16384 \
   -o /mnt/mesa-x18-build/mesa_x18_shim.so /mnt/mesa-x18-build/shim.o

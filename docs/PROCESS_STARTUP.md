@@ -20,7 +20,7 @@ Linux ELF64 entry stack (low to high):
 argc | argv pointers | NULL | envp pointers | NULL | auxv key/value pairs | AT_NULL
 ```
 
-Stack alignment is 16 bytes. Intel's `src/lib/core/stack.c` constructs the initial vectors with checked sizes, an 8 MiB guest stack and a guard page; it copies the actual argv/envp and provides AT_RANDOM, AT_EXECFN, page size, program headers, entry and virtual IDs. ARM64 has an assembly entry path with a guest stack and auxv prepared by main. Both obtain AT_RANDOM from arc4random_buf. Guest-reported page size is not the same as Darwin mapping granularity. CPU capabilities and all auxv entries are not yet fully validated.
+Stack alignment is 16 bytes. Intel's `src/lib/eom/core/stack.c` constructs the initial vectors with checked sizes, an 8 MiB guest stack and a guard page; it copies the actual argv/envp and provides AT_RANDOM, AT_EXECFN, page size, program headers, entry and virtual IDs. ARM64 has an assembly entry path with a guest stack and auxv prepared by main. Both obtain AT_RANDOM from arc4random_buf. Guest-reported page size is not the same as Darwin mapping granularity. CPU capabilities and all auxv entries are not yet fully validated.
 
 ## 3. Syscall conventions
 

@@ -1,4 +1,4 @@
-#include "guest_cred.h"
+#include "eom/guest_cred.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>

@@ -1,4 +1,4 @@
-#include "opencl_memory.h"
+#include "eom/bind/graphics/opencl_memory.h"
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>

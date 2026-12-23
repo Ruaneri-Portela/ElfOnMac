@@ -1,5 +1,5 @@
 /* Minimal freestanding Vulkan probe against the guest shim ABI. */
-#include "vulkan_guest.h"
+#include "eom/vulkan_guest.h"
 
 static long raw_write(int fd, const char *s, unsigned long n) {
   register long rax __asm__("rax") = 1;

@@ -1,11 +1,11 @@
 /* Host service orchestration, extracted from loader.c. */
-#include "service_setup.h"
+#include "eom/core/loader/service_setup.h"
 
-#include "elfonmac.h"
-#include "gpu_interop.h"
-#include "guest_paths.h"
-#include "host_services.h"
-#include "peer_channel.h"
+#include "eom/elfonmac.h"
+#include "eom/gpu_interop.h"
+#include "eom/guest_paths.h"
+#include "eom/core/loader/host_services.h"
+#include "eom/peer_channel.h"
 
 #include <errno.h>
 #include <stdio.h>

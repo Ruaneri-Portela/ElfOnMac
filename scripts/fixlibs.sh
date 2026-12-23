@@ -45,7 +45,13 @@ if [ -e "$BIN" ]; then
 fi
 for f in "$DIR"/lib/*.dylib; do
   [ -e "$f" ] || continue
-  install_name_tool -id "@loader_path/$(basename "$f")" "$f" 2>/dev/null
+  name=$(basename "$f")
+  # The runtime's own shared libraries keep their @rpath install name so both
+  # launchers and the test binaries can resolve them from different dirs.
+  case "$name" in
+    libmrc.dylib|libeom.dylib|libmom.dylib) ;;
+    *) install_name_tool -id "@loader_path/$name" "$f" 2>/dev/null ;;
+  esac
   for dep in $(deps_of "$f"); do
     is_external "$dep" || continue
     install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$f" 2>/dev/null

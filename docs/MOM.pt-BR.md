@@ -1,0 +1,141 @@
+# MachOnMac (MOM)
+
+[English](MOM.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
+
+O MachOnMac é a personalidade de compatibilidade com o macOS Intel. Seu núcleo
+independente de kernel é a shared library `libmom.dylib` (incubada em
+`src/lib/mom/`) e o executável `mom` é um launcher separado. O MOM carrega
+imagens Mach-O e as executa em um motor de execução fornecido pelo
+MacRuntimeCore; em um host Apple Silicon, um convidado x86-64 precisa do
+backend FEX, que ainda não foi portado.
+
+## O que funciona hoje
+
+| Área | Estado |
+| --- | --- |
+| Parsing Mach-O thin | 32 e 64 bits, little endian, com checagem de limites e overflow |
+| Binários universais | `FAT_MAGIC` e `FAT_MAGIC_64`, seleção de slice por tipo de CPU |
+| Load commands | Segmentos/seções, dylibs, dylinker, `LC_MAIN`, `LC_UNIXTHREAD` (x86-64, i386, ARM64), `LC_BUILD_VERSION` |
+| Mapeamento da imagem | Reserva da imagem inteira, cópia dos segmentos, proteção unida por página host |
+| Execução | Apenas backend nativo da mesma ISA: um Mach-O ARM64 freestanding roda de ponta a ponta via `mom run` |
+| Stack do convidado | Stack dedicada de 1 MiB com layout inicial Darwin e handoff em assembly |
+| Tabela de fds do convidado | Posse de descritores host, menor fd guest livre, dup/dup2, flags, stdio |
+| Dispatch de syscalls BSD | `read`, `write`, `open`, `close`, `lseek`, `access`, `mkdir`, `unlink`, `chdir`, `rmdir`, `getpid`, `getppid`, `getuid`, `geteuid`, `exit`; o resto falha com `ENOSYS` em vez de ser encaminhado |
+| Portas e mensagens Mach | Namespace virtual de portas com direitos contados (send/receive/send-once/dead name), pool limitado de mensagens, traps de porta (-16..-32) e `mach_msg` não bloqueante; portas Mach do host nunca são expostas |
+| Ponte de syscalls | Sites ARM64 `svc #0x80` são reescritos para `BRK`; o handler de SIGTRAP despacha e restaura a convenção de carry do BSD |
+| Motores de execução | ABI `mrc/engine.h`: o motor nativo executa imagens da mesma ISA; o motor `fex-darwin` carrega `libmomfex.dylib` em runtime, que liga o FEXCore-Darwin |
+| ABI do backend FEX | `include/mom/fex_backend.h`: contrato versionado com callbacks de memória e syscall do convidado; adaptador real quando `MOM_FEXCORE_ROOT` é configurado, coberto por mock nos demais casos |
+| TLS do convidado | Bloco FS por thread com alocador bump; shims carregados recebem descritores TLV alocados, dados iniciais de `__thread_data` e thunk resolvido para `__tls_get_addr`. O bootstrap TLV da própria libSystem ainda está incompleto |
+| Ambiente dyld | `dyld_all_image_infos` (versão 18) publicado para todas as imagens mapeadas do cache, com tabela de imagens e base do shared cache |
+| Execução x86-64/i386 | x86-64: freestanding, folhas sem imports (`/usr/bin/true`) e `/bin/echo` com o shim de libSystem; i386: um fixture Mach-O de 32 bits executa através de uma janela de rebase de 4 GiB (o host reserva os 4 GiB baixos). Convidados i386 completos com dyld/libSystem ainda precisam de trabalho |
+| dyld, dylibs, libSystem | dyld mínimo: carrega múltiplas dylibs guest, faz binding dos indirect symbol pointers e percorre chained fixups (`PTR_64`/`PTR_64_OFFSET`); um shim freestanding de libSystem cobre imports comuns. libSystem real e lazy binding não implementados |
+| Commpage | Layout da página de dados x86-64 (assinatura, versão 14, CPU/memória/tamanho de página, base de tempo monotônica) implementado e testado; o endereço ABI `0x7fffffe00000` é reservado pelo macOS arm64, então o MOM mapeia uma janela em endereço alto e reescreve referências absolutas do convidado para ela (verificado com fixture). Bootstrap da libSystem real não implementado |
+| dyld shared cache | Endereçamento somente-leitura do cache x86_64 da Rosetta (arquivo principal + subcaches, tabela de imagens, leitura entre mapeamentos). Extração de imagens e carregamento da libSystem real não implementados |
+| Proteção de página host | Proteção guest de 4 KiB rastreada por página host de 16 KiB; conflitos RWX são mapeados executáveis e temporariamente graváveis durante o binding |
+
+## Uso
+
+```sh
+./build/mom inspect /usr/bin/true          # resumo de um Mach-O real
+./build/mom inspect --cpu i386 <file>      # escolhe um slice universal
+./build/mom run --dry-run <file>           # mapeia, mostra entry/engine
+./build/mom run <macho-freestanding>       # executa em host de ISA compatível
+```
+
+`inspect` e o loader não precisam de motor de execução. `run` executa imagens
+freestanding, executáveis dinâmicos sem imports e, quando `MOM_LIBSYSTEM_SHIM`
+aponta para uma dylib guest de libSystem, binários Intel ligados dinamicamente
+como `/bin/echo` (ARM64 nativo, x86-64 pelo FEXCore-Darwin). Imagens com imports
+não resolvidos são recusadas sem shim.
+
+## Compilando o backend FEXCore-Darwin
+
+O FEX é um projeto MIT separado e não é vendorizado aqui. Com um checkout
+FEX-Darwin e sua árvore de build:
+
+```sh
+git clone --depth 1 https://github.com/momo5502/FEX.git /caminho/FEX
+git -C /caminho/FEX submodule update --init --depth 1
+cmake -S /caminho/FEX -B /caminho/FEX-build -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBUILD_FEXCONFIG=OFF -DBUILD_THUNKS=OFF -DBUILD_FEX_LINUX_TESTS=OFF \
+  -DBUILD_TESTING=OFF -DENABLE_OFFLINE_TELEMETRY=OFF \
+  -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON \
+  -DENABLE_FEX_ALLOCATOR=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF
+cmake --build /caminho/FEX-build --target FEXCore_shared
+
+cmake -S . -B build \
+  -DMOM_FEXCORE_ROOT=/caminho/FEX \
+  -DMOM_FEXCORE_BUILD=/caminho/FEX-build
+cmake --build build --target momfex mom_cli
+```
+
+## Notas de projeto
+
+- O loader achata a imagem em uma reserva que cobre todo o intervalo de
+  endereços guest. Em hosts de 16 KiB, segmentos guest de 4 KiB que
+  compartilham uma página host recebem a união das proteções em vez de um
+  segmento ganhar silenciosamente.
+- O espaço de endereçamento é mapeado de forma identidade no processo, em um
+  slide escolhido para evitar a imagem do host, o cache compartilhado do dyld e
+  as bibliotecas.
+- O código convidado só é chamado na ISA do host hoje. As ABIs de motor e de
+  personalidade são separadas para o mesmo loader Mach-O poder usar FEX depois.
+- O dyld atual carrega dylibs guest e faz binding dos indirect symbol
+  pointers e dos chained fixups da imagem principal (`DYLD_CHAINED_PTR_64` e
+  `DYLD_CHAINED_PTR_64_OFFSET`, import formats 1-3, símbolos não comprimidos).
+  Lazy binding e a libSystem real ainda faltam.
+- A página de dados do commpage é montada com os offsets reais do XNU, mas o
+  endereço ABI x86-64 fica numa região reservada pelo macOS arm64; neste host
+  ela só é testável em um endereço alternativo.
+- A personalidade Darwin agora é um dispatcher real: fds do convidado são
+  virtualizados, chamadas BSD são traduzidas com semântica de errno/carry e
+  Mach traps passam por uma tabela nomeada. Operações sem suporte retornam
+  erro; nada é encaminhado cegamente ao host.
+- A ponte de syscalls reescreve instruções do convidado e trata o trap síncrono
+  em uma stack de sinal alternativa. É um primeiro mecanismo, não uma
+  fronteira endurecida: o convidado ainda compartilha o espaço de endereçamento.
+- A personalidade Darwin ainda precisa de dyld/libSystem, commpage e
+  compatibilidade de ABI de pthread/sinais, além de um namespace de portas
+  multi-thread, antes de rodar aplicações macOS Intel reais.
+- O FEXCore-Darwin vem do fork `momo5502/FEX` (MIT) e é compilado como
+  `libFEXCore.dylib`; `libmomfex.dylib` é o nosso adaptador que exporta a ABI
+  `mom_fex_*`. Configure com
+  `-DMOM_FEXCORE_ROOT=<fonte FEX> -DMOM_FEXCORE_BUILD=<build FEX>`.
+  O alocador JIT, o tratamento de x18, o adaptador de sinais e o TSO/atomics
+  ficam nesse fork, não no MOM.
+- Aviso conhecido do FEX-Darwin em hosts de 16 KiB: `Failed to mprotect last
+  page of code buffer`. A execução não é afetada, mas a página de guarda do JIT
+  deve ser corrigida no upstream.
+
+## Testes
+
+```sh
+ctest --test-dir build -R 'mom_' --output-on-failure
+```
+
+- `mom_macho_regression`: faz parsing do próprio binário de teste, de um
+  wrapper universal sintético, de um slice exigido inexistente e de entradas
+  malformadas.
+- `mom_process_regression`: mapeia um Mach-O real e confere entry e engine.
+- `mom_fd_table_regression`: posse de fds guest, dup/dup2, flags e stdio.
+- `mom_darwin_regression`: tradução de read/write/erros BSD, normalização de
+  classes x86-64, tabela de Mach traps, exit e nomes.
+- `mom_mach_regression`: direitos de porta, filas limitadas, send/receive,
+  mensagens grandes demais e movimentação de receive right.
+- `mom_engine_regression`: capacidades do motor nativo e o slot FEX explícito.
+- `mom_fex_backend_regression`: carrega um `libFEXCore.dylib` mock, confere a
+  ABI versionada e exercita memória e syscalls do convidado pelo motor FEX;
+  também confere o caminho `unsupported` quando não há backend.
+- `mom_exec_x86_64`: compila um Mach-O x86-64 freestanding e executa pelo
+  FEXCore-Darwin (registrado apenas quando o adaptador FEX é compilado);
+  confere a saída (`MOM-X86`).
+- `mom_exec_true`: executa o `/usr/bin/true` Intel real pelo loader, FEX e
+  personalidade Darwin; registrado quando o adaptador FEX é compilado.
+- `mom_exec_shim`: resolve um símbolo importado do shim freestanding de
+  libSystem e executa o fixture x86-64 (`SHIM-OK`).
+- `mom_exec_echo`: executa o `/bin/echo hello-from-mom` Intel real pelo loader,
+  dyld mínimo, shim e FEX.
+- `mom_exec_hello`: compila um Mach-O ARM64 freestanding que exercita open,
+  close, um double close que deve falhar, Mach traps, write e exit pela
+  personalidade, e confere a saída (`MOM-OK`).

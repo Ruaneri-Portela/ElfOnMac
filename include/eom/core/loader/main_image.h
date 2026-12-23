@@ -5,9 +5,9 @@
  * detection, header/layout/metadata checks, arena placement and the near-JIT
  * reservation. Split out of loader.c. */
 
-#include "elf.h"
-#include "guest_exec.h"
-#include "guest_paths.h"
+#include "eom/elf.h"
+#include "eom/guest_exec.h"
+#include "eom/guest_paths.h"
 
 #include <stddef.h>
 #include <stdint.h>

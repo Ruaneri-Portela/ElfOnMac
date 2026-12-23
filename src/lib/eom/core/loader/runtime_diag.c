@@ -1,7 +1,7 @@
 /* Runtime diagnostic threads, extracted from loader.c. */
-#include "runtime_diag.h"
+#include "eom/core/loader/runtime_diag.h"
 
-#include "elfonmac.h"
+#include "eom/elfonmac.h"
 
 #include <errno.h>
 #include <limits.h>

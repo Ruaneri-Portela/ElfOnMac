@@ -4,7 +4,7 @@
 /* Libc-stub bring-up: trampoline storage, initialization and relocation of
  * the main image. Split out of loader.c. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stdint.h>
 
 /* Returns 0 on success, 1 after printing the failure diagnostics. */

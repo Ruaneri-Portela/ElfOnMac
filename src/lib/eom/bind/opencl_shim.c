@@ -1,5 +1,5 @@
-#include "opencl_bridge.h"
-#include "opencl_guest.h"
+#include "eom/opencl_bridge.h"
+#include "eom/opencl_guest.h"
 
 static int64_t opencl_call(eom_opencl_request *request) {
 #if defined(__x86_64__)

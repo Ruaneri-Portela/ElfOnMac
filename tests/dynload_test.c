@@ -1,6 +1,6 @@
 /* Synthetic ELF fixture for the shim loader. No guest code is executed. */
-#include "elf.h"
-#include "src/lib/core/elf/dynamic_loader.h"
+#include "eom/elf.h"
+#include "eom/core/elf/dynamic_loader.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

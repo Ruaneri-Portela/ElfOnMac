@@ -1,4 +1,4 @@
-#include "opencl_handles.h"
+#include "eom/opencl_handles.h"
 
 #include <assert.h>
 #include <pthread.h>

@@ -1,8 +1,8 @@
 /* Main image absolute-pointer fixups, extracted from loader.c. */
-#include "main_fixups.h"
+#include "eom/core/loader/main_fixups.h"
 
-#include "elf_image.h"
-#include "elfonmac.h"
+#include "eom/core/loader/elf_image.h"
+#include "eom/elfonmac.h"
 
 #include <stdio.h>
 #include <stdlib.h>

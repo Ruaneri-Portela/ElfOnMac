@@ -14,7 +14,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 
-#include "guest_probe_io.h"
+#include "eom/tests/guest_probe_io.h"
 
 #ifndef EGL_OPENGL_ES3_BIT_KHR
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040

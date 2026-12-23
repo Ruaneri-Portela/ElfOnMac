@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "src/lib/bind/audio/openal_bridge.h"
+#include "eom/bind/audio/openal_bridge.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>

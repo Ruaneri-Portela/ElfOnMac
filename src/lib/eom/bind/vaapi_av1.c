@@ -4,14 +4,14 @@
  * but not the sequence or frame header OBUs. VideoToolbox wants a complete
  * temporal unit, so this file rebuilds both headers from the VA structures
  * and re-emits the tile groups with a known tile-size field width. */
-#include "vaapi_av1.h"
+#include "eom/bind/vaapi_av1.h"
 
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <va/va_dec_av1.h>
 
-#include "video_bridge.h"
+#include "eom/video_bridge.h"
 
 enum {
   MAX_TILE_PARAMS = 4096,

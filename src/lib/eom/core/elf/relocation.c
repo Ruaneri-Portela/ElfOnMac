@@ -1,4 +1,4 @@
-#include "elf_reloc.h"
+#include "eom/elf_reloc.h"
 #include <string.h>
 #define MAX_SYMBOLS (1u<<20)
 #define MAX_RELR_TARGETS (1u<<22)

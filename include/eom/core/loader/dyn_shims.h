@@ -4,7 +4,7 @@
 /* Load the x86-64 shim modules a directly executed dynamic image needs when
  * the guest ld.so is absent. Split out of loader.c. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stdint.h>
 
 /* Returns 0 on success, 1 after a diagnostic (caller returns 1). */

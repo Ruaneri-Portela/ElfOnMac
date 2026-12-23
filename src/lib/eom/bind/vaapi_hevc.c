@@ -1,5 +1,5 @@
-#include "vaapi_hevc.h"
-#include "video_bitstream.h"
+#include "eom/bind/vaapi_hevc.h"
+#include "eom/bind/video_bitstream.h"
 
 #include <stdlib.h>
 #include <va/va_dec_hevc.h>

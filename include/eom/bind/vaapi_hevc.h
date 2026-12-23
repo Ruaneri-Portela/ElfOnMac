@@ -2,7 +2,7 @@
 #define EOM_VAAPI_HEVC_H
 
 #include <va/va.h>
-#include "video_bridge.h"
+#include "eom/video_bridge.h"
 
 struct vaapi_hevc_decoder;
 struct vaapi_hevc_decoder *vaapi_hevc_create(void);

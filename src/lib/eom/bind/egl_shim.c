@@ -6,8 +6,8 @@
  * shim de libGL. Sem pbuffers, imagens ou configs reais: uma unica config
  * artificial basta para SDL/mpv/Irrlicht pedirem uma janela.
  */
-#include "common.h"
-#include "guest_drm.h"
+#include "eom/bind/common.h"
+#include "eom/guest_drm.h"
 
 #include <stdlib.h>
 #include <stdio.h>

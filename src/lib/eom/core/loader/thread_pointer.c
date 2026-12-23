@@ -1,7 +1,7 @@
 /* Thread-pointer and guest TLS setup, extracted from loader.c. */
-#include "thread_pointer.h"
+#include "eom/core/loader/thread_pointer.h"
 
-#include "elfonmac.h"
+#include "eom/elfonmac.h"
 
 extern uintptr_t g_host_tp;
 extern uintptr_t g_guest_tp_good;

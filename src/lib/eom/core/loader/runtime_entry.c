@@ -1,14 +1,14 @@
 /* Heap/TLS setup and Linux entry handoff, extracted from loader.c. */
-#include "runtime_entry.h"
+#include "eom/core/loader/runtime_entry.h"
 
-#include "elfonmac.h"
-#include "guest_paths.h"
-#include "guest_vm.h"
-#include "linuxfs.h"
-#include "mach_demand.h"
-#include "nethelper.h"
-#include "process_bootstrap.h"
-#include "process_title.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_paths.h"
+#include "eom/guest_vm.h"
+#include "eom/linuxfs.h"
+#include "eom/mach_demand.h"
+#include "eom/nethelper.h"
+#include "eom/core/loader/process_bootstrap.h"
+#include "eom/core/loader/process_title.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>

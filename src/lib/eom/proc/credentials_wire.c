@@ -1,4 +1,4 @@
-#include "guest_cred_wire.h"
+#include "eom/guest_cred_wire.h"
 #include <errno.h>
 #include <string.h>
 /* Fixed-width, versioned text; no native padding or host credentials on wire.

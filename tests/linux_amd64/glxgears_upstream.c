@@ -27,13 +27,13 @@
  */
 
 
-#include "glcompat.h"
+#include "eom/bind/include/glcompat.h"
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <GL/glxext.h>
-#include "glcompat.h"
+#include "eom/bind/include/glcompat.h"
 
 #ifndef GLX_MESA_swap_control
 #define GLX_MESA_swap_control 1

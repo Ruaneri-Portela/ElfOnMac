@@ -1,4 +1,4 @@
-#include "x11_error_scope.h"
+#include "eom/bind/graphics/x11_error_scope.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>

@@ -1,8 +1,8 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
-#include "guest_paths.h"
-#include "guest_drm.h"
+#include "eom/guest_paths.h"
+#include "eom/guest_drm.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

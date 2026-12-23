@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <CoreVideo/CoreVideo.h>
-#include "video_bridge.h"
+#include "eom/video_bridge.h"
 
 typedef struct eom_video_session eom_video_session;
 

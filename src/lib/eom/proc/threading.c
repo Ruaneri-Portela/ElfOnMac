@@ -1,5 +1,5 @@
 /* Linux futex emulation on host pthreads. */
-#include "threading.h"
+#include "eom/threading.h"
 
 #include <errno.h>
 #include <pthread.h>

@@ -1,7 +1,7 @@
 /* objdump-based instruction scan, extracted from loader.c. */
-#include "objdump_scan.h"
+#include "eom/core/loader/objdump_scan.h"
 
-#include "elfonmac.h"
+#include "eom/elfonmac.h"
 
 #include <ctype.h>
 #include <errno.h>

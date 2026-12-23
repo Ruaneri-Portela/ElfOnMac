@@ -1,7 +1,7 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "guest_limits.h"
-#include "guest_root_session.h"
+#include "eom/guest_limits.h"
+#include "eom/guest_root_session.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

@@ -1,11 +1,11 @@
-#include "vaapi_vp9.h"
+#include "eom/bind/vaapi_vp9.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <va/va_dec_vp9.h>
 
-#include "video_bridge.h"
+#include "eom/video_bridge.h"
 
 static int debug_enabled(void) {
   static int enabled = -1;

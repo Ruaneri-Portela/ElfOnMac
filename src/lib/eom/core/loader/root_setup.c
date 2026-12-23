@@ -1,10 +1,10 @@
 /* Guest root and cwd preparation, extracted from loader.c. */
-#include "root_setup.h"
+#include "eom/core/loader/root_setup.h"
 
-#include "elf.h"
-#include "elfonmac.h"
-#include "gpu_interop.h"
-#include "guest_paths.h"
+#include "eom/elf.h"
+#include "eom/elfonmac.h"
+#include "eom/gpu_interop.h"
+#include "eom/guest_paths.h"
 
 #include <errno.h>
 #include <stdio.h>

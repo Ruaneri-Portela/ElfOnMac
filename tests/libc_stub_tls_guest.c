@@ -28,6 +28,11 @@ int main(int argc, char **argv) {
   }
   void *h = dlopen("/mnt/shared/libtls.so", 2 /* RTLD_NOW */);
   if (!h) {
+    /* Rejection must leave the process healthy: threads keep running on the
+     * frozen layout. */
+    pthread_t t2;
+    if (pthread_create(&t2, 0, worker, 0) || pthread_join(t2, 0))
+      return 5;
     puts("dlopen-rejected");
     return 0;
   }

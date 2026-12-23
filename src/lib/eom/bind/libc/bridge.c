@@ -1,19 +1,19 @@
 /* Explicit Linux ABI -> Darwin libc bridge. Never resolve arbitrary dlsym
  * names or pass Linux FILE/pthread/stat/va_list structures to Darwin. */
 #define _DARWIN_C_SOURCE
-#include "libc_stub.h"
-#include "src/lib/bind/audio/openal_bridge.h"
-#include "stub_alloc.h"
-#include "native_thread_reaper.h"
-#include "libc_stub_pure.h"
-#include "libc_stat_abi.h"
+#include "eom/bind/libc/libc_stub.h"
+#include "eom/bind/audio/openal_bridge.h"
+#include "eom/bind/libc/stub_alloc.h"
+#include "eom/native_thread_reaper.h"
+#include "eom/bind/libc/libc_stub_pure.h"
+#include "eom/bind/libc/libc_stat_abi.h"
 #include <sys/time.h>
-#include "elfonmac.h"
-#include "elf.h"
-#include "src/lib/core/elf/dynamic_loader.h"
-#include "threading.h"
-#include "guest_process.h"
-#include "linuxfs.h"
+#include "eom/elfonmac.h"
+#include "eom/elf.h"
+#include "eom/core/elf/dynamic_loader.h"
+#include "eom/threading.h"
+#include "eom/guest_process.h"
+#include "eom/linuxfs.h"
 #include <errno.h>
 #include <dirent.h>
 #include <pthread.h>

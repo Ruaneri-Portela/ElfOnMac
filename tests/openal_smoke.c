@@ -1,7 +1,7 @@
 /*
  * tests/openal_smoke.c - guest smoke test for the ElfOnMac OpenAL shim.
  *
- * Built for Linux AArch64 against libopenal.so.1 (src/lib/bind/openal_shim.c)
+ * Built for Linux AArch64 against libopenal.so.1 (src/lib/eom/bind/openal_shim.c)
  * and run under `ElfOnMac --gpu`, which exposes the shim directory through
  * LD_LIBRARY_PATH. No OpenAL headers are needed from the guest rootfs.
  */

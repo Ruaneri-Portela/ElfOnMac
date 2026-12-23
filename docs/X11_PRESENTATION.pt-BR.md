@@ -3,8 +3,8 @@
 [English](X11_PRESENTATION.md) · [Servidores de display](DISPLAY_SERVERS.pt-BR.md)
 
 Este documento descreve o caminho de apresentação implementado em
-`src/lib/bind/graphics/x11_present.c` (interface em
-`include/x11_present.h`) e os limites que foram realmente medidos. Ele não
+`src/lib/eom/bind/graphics/x11_present.c` (interface em
+`include/eom/x11_present.h`) e os limites que foram realmente medidos. Ele não
 declara funcionalidades que não estão implementadas.
 
 ## Escopo
@@ -13,7 +13,7 @@ declara funcionalidades que não estão implementadas.
   públicas Xlib, XCB e MIT-SHM.
 - OpenGL, Vulkan e o renderizador de software chegam ao X11 pelo presenter
   compartilhado. A apresentação GLX nativa é um backend OpenGL separado
-  (`src/lib/bind/graphics/glx_backend.c`).
+  (`src/lib/eom/bind/graphics/glx_backend.c`).
 - Os builds ARM64 e AMD64 compilam o mesmo código C; as chamadas de memória
   compartilhada são as do macOS, nunca IDs emulados do convidado.
 
@@ -118,7 +118,7 @@ XQuartz.
 
 ## Readback OpenGL
 
-`hw_present()` em `src/lib/bind/graphics/opengl.c` lê o FBO CGL por um anel de
+`hw_present()` em `src/lib/eom/bind/graphics/opengl.c` lê o FBO CGL por um anel de
 dois PBOs quando o contexto suporta:
 
 - `glReadPixels` empacota em um `GL_PIXEL_PACK_BUFFER` e insere uma fence

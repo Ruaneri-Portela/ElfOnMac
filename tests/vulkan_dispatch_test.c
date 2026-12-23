@@ -1,5 +1,5 @@
-#include "vulkan_bridge.h"
-#include "vulkan_guest.h"
+#include "eom/vulkan_bridge.h"
+#include "eom/vulkan_guest.h"
 
 #include <assert.h>
 #include <stdint.h>

@@ -1,14 +1,14 @@
 /* Minimal eager ELF linker for executables using the built-in libc bridge. */
 #define _DARWIN_C_SOURCE
-#include "libc_stub.h"
-#include "src/lib/bind/audio/openal_bridge.h"
-#include "src/lib/core/elf/dynamic_loader.h"
-#include "elf_reloc.h"
-#include "guest_tls_layout.h"
+#include "eom/bind/libc/libc_stub.h"
+#include "eom/bind/audio/openal_bridge.h"
+#include "eom/core/elf/dynamic_loader.h"
+#include "eom/elf_reloc.h"
+#include "eom/guest_tls_layout.h"
 #include <pthread.h>
-#include "elf.h"
-#include "elfonmac.h"
-#include "guest_paths.h"
+#include "eom/elf.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_paths.h"
 #include <errno.h>
 #include <sys/stat.h>
 
@@ -399,6 +399,13 @@ unsigned eom_tls_module_add(const uint8_t *image, size_t filesz, size_t memsz,
                             const uint8_t *str, uint64_t strsz,
                             uint64_t nsym) {
   unsigned id = 0;
+  /* Once any pthread exists the layout is frozen. The stub has no per-thread
+   * DTV: offsets are baked into the guest's TP-relative code at relocation
+   * time and every live thread owns a private block. Initializing a new
+   * module in other threads would require stopping all of them at a safe
+   * point; without that stop-the-world, writing their TLS concurrently can
+   * tear a running thread's state. Rejection matches the kernel's failure
+   * when static TLS surplus is exhausted (dlopen returns an error). */
   if (tls_register(image, filesz, memsz, align, 0, &id))
     return 0;
   eom_tls_mods[id - 1].sym = sym;
@@ -687,7 +694,7 @@ static int stub_ifunc_invoke(uintptr_t resolver,uint64_t *result) {
  * Linux HWCAP in x1. Segments are still RW during relocation, so the
  * containing region is flipped to RX for the call and restored afterwards;
  * x18 is switched to the guest ABI around it. */
-#include "x18_abi.h"
+#include "eom/x18_abi.h"
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <sys/mman.h>

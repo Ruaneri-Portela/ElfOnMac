@@ -1,8 +1,8 @@
 /* Guest environment construction, extracted from loader.c. */
-#include "guest_env.h"
+#include "eom/core/loader/guest_env.h"
 
-#include "elfonmac.h"
-#include "guest_paths.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_paths.h"
 
 #include <pwd.h>
 #include <stdio.h>

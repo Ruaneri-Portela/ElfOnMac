@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "guest_root_session.h"
+#include "eom/guest_root_session.h"
 
 #include <dirent.h>
 #include <errno.h>

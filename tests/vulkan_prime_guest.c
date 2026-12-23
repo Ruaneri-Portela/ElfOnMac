@@ -13,7 +13,7 @@
  * The descriptor has to be mapped before the CPU download: downloading the VA
  * surface hands the CPU copy back and drops the native frame.
  */
-#include "vulkan_guest.h"
+#include "eom/vulkan_guest.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>

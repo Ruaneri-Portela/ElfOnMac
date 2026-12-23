@@ -1,11 +1,11 @@
-#include "vulkan_bridge.h"
-#include "vulkan_guest.h"
-#include "opencl_memory.h"
-#include "macos_window.h"
-#include "x11_window.h"
-#include "guest_drm.h"
-#include "video_bridge.h"
-#include "gpu_interop.h"
+#include "eom/vulkan_bridge.h"
+#include "eom/vulkan_guest.h"
+#include "eom/bind/graphics/opencl_memory.h"
+#include "eom/macos_window.h"
+#include "eom/x11_window.h"
+#include "eom/guest_drm.h"
+#include "eom/video_bridge.h"
+#include "eom/gpu_interop.h"
 
 
 #include <dlfcn.h>

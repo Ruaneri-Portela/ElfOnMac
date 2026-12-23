@@ -1,6 +1,6 @@
 /* Host unit test for the persistent AOT metadata cache: digest, roundtrip,
  * corrupt/stale entries and validation against loaded bytes. */
-#include "aot_cache.h"
+#include "eom/aot_cache.h"
 
 #include <assert.h>
 #include <fcntl.h>

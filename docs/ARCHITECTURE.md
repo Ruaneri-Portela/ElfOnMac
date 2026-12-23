@@ -28,17 +28,17 @@ flowchart TD
 
 | Layer | Source | Role |
 | --- | --- | --- |
-| Entry and ELF mapping | `src/lib/core/loader.c`, `src/lib/core/loader/` | ELF metadata checks, load bias, interpreter selection, stack setup, crash diagnostics; image mapping, relocations, permissions, environment and bootstrap are per-concern units |
-| ABI boundary | `src/lib/syscall/linux_dispatch.c`, `src/lib/syscall/host_dispatch.c` | Linux numbers, errors, structs and flags translated to host APIs |
-| Guest execution | `src/lib/proc/exec.c`, `src/lib/core/stack.c` | Bounded shebang and argv/envp preparation; Intel ELF64 initial stack |
-| Process and credentials | `src/lib/proc/process.c`, `src/lib/proc/credentials.c`, `src/lib/proc/credentials_wire.c`, `src/lib/sys/resource_limits.c` | Signal/status translation, virtual IDs, exec record and session limits |
-| Memory | `src/lib/sys/virtual_memory.c`, `src/lib/sys/mach_demand.c` | Ownership registry, mapping budget, guest mapping protections, demand paging and shared flags |
-| JIT Intel | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` | Capstone, direct syscall branches (tail/prefix/backward-window relocation), local frames and supported FS loads; INT3 only for TLS fixups |
-| JIT ARM64 | `src/lib/engine/native/arm64/syscall_hook.c`, `src/lib/engine/native/arm64/trampoline.s` | Per-site branch slots, saved registers and shadow guest TP |
-| Thread synchronization | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Local wait queues and restricted shared futex adapter |
-| Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Root/bind path translation and synthetic Linux filesystem |
-| Dynamic linking | `src/lib/core/elf/` and `src/lib/bind/libc/` | Trusted x86-64 shims, symbol resolution, RELR/GNU hash and limited libc fallback |
-| Graphics/network | `src/lib/bind/graphics/`, `src/lib/net/`, `src/lib/bind/` | X11/GL adapters, software renderer and netlink synthesis |
+| Entry and ELF mapping | `src/lib/eom/core/loader.c`, `src/lib/eom/core/loader/` | ELF metadata checks, load bias, interpreter selection, stack setup, crash diagnostics; image mapping, relocations, permissions, environment and bootstrap are per-concern units |
+| ABI boundary | `src/lib/eom/syscall/linux_dispatch.c`, `src/lib/eom/syscall/host_dispatch.c` | Linux numbers, errors, structs and flags translated to host APIs |
+| Guest execution | `src/lib/eom/proc/exec.c`, `src/lib/eom/core/stack.c` | Bounded shebang and argv/envp preparation; Intel ELF64 initial stack |
+| Process and credentials | `src/lib/eom/proc/process.c`, `src/lib/eom/proc/credentials.c`, `src/lib/eom/proc/credentials_wire.c`, `src/lib/eom/sys/resource_limits.c` | Signal/status translation, virtual IDs, exec record and session limits |
+| Memory | `src/lib/eom/sys/virtual_memory.c`, `src/lib/eom/sys/mach_demand.c` | Ownership registry, mapping budget, guest mapping protections, demand paging and shared flags |
+| JIT Intel | `src/lib/eom/engine/native/amd64/syscall_hook.c`, `src/lib/eom/engine/native/amd64/emitter.c` | Capstone, direct syscall branches (tail/prefix/backward-window relocation), local frames and supported FS loads; INT3 only for TLS fixups |
+| JIT ARM64 | `src/lib/eom/engine/native/arm64/syscall_hook.c`, `src/lib/eom/engine/native/arm64/trampoline.s` | Per-site branch slots, saved registers and shadow guest TP |
+| Thread synchronization | `src/lib/eom/proc/threading.c`, `src/lib/eom/proc/shared_futex.c` | Local wait queues and restricted shared futex adapter |
+| Filesystem | `src/lib/eom/fs/path_resolver.c`, `src/lib/eom/fs/virtual_fs.c` | Root/bind path translation and synthetic Linux filesystem |
+| Dynamic linking | `src/lib/eom/core/elf/` and `src/lib/eom/bind/libc/` | Trusted x86-64 shims, symbol resolution, RELR/GNU hash and limited libc fallback |
+| Graphics/network | `src/lib/eom/bind/graphics/`, `src/lib/eom/net/`, `src/lib/eom/bind/` | X11/GL adapters, software renderer and netlink synthesis |
 | Supervision | `scripts/supervise.py` | Optional sampled limits and process-group cleanup |
 
 Shared interfaces live in `include/`; implementation files are grouped by subsystem under `src/`.

@@ -1,13 +1,13 @@
 /* Early runtime bring-up, extracted from loader.c. */
-#include "startup_services.h"
+#include "eom/core/loader/startup_services.h"
 
-#include "crash_handler.h"
-#include "elfonmac.h"
-#include "gpu_interop.h"
-#include "mach_demand.h"
-#include "process_title.h"
-#include "runtime_diag.h"
-#include "x18_abi.h"
+#include "eom/core/loader/crash_handler.h"
+#include "eom/elfonmac.h"
+#include "eom/gpu_interop.h"
+#include "eom/mach_demand.h"
+#include "eom/core/loader/process_title.h"
+#include "eom/core/loader/runtime_diag.h"
+#include "eom/x18_abi.h"
 
 #include <dlfcn.h>
 #include <errno.h>

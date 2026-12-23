@@ -1,7 +1,7 @@
-#include "vulkan_bridge.h"
-#include "vulkan_guest.h"
-#include "guest_drm.h"
-#include "host_compat.h"
+#include "eom/vulkan_bridge.h"
+#include "eom/vulkan_guest.h"
+#include "eom/guest_drm.h"
+#include "eom/host_compat.h"
 #include <stddef.h>
 #include <unistd.h>
 #ifdef EOM_VK_TEST_TRANSPORT

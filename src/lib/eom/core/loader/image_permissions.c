@@ -1,8 +1,8 @@
 /* Main image permissions and stack/RELRO policy, extracted from loader.c. */
-#include "image_permissions.h"
+#include "eom/core/loader/image_permissions.h"
 
-#include "elfonmac.h"
-#include "guest_vm.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_vm.h"
 
 #include <stdio.h>
 #include <stdlib.h>

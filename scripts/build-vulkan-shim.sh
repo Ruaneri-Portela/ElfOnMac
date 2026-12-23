@@ -24,16 +24,16 @@ mkdir -p "$OUT/lib"
 "$ZIG" cc -target "$TARGET" -nostdlib -shared -fPIC \
   -I "$ROOT/include" -O0 -fno-builtin -fno-sanitize=all \
   -Wl,-soname,libvulkan.so.1 -o "$OUT/lib/libvulkan.so.1" \
-  "$ROOT/src/lib/bind/vulkan_shim.c"
+  "$ROOT/src/lib/eom/bind/vulkan_shim.c"
 ln -sf libvulkan.so.1 "$OUT/lib/libvulkan.so"
 "$ZIG" cc -target "$TARGET" -nostdlib -shared -fPIC \
-  -I "$ROOT/src/lib/bind" -O0 -fno-builtin -fno-sanitize=all \
+  -I "$ROOT/include" -O0 -fno-builtin -fno-sanitize=all \
   -Wl,-soname,libX11.so.6 -o "$OUT/lib/libX11.so.6" \
-  "$ROOT/src/lib/bind/x11_shim.c"
+  "$ROOT/src/lib/eom/bind/x11_shim.c"
 ln -sf libX11.so.6 "$OUT/lib/libX11.so"
 "$ZIG" cc -target "$TARGET" -nostdlib -shared -fPIC \
-  -I "$ROOT/src/lib/bind" -O0 -fno-builtin -fno-sanitize=all \
-  -Wl,-soname,libGL.so.1 -o "$OUT/lib/libGL.so.1" "$ROOT/src/lib/bind/gl_shim.c"
+  -I "$ROOT/include" -O0 -fno-builtin -fno-sanitize=all \
+  -Wl,-soname,libGL.so.1 -o "$OUT/lib/libGL.so.1" "$ROOT/src/lib/eom/bind/gl_shim.c"
 ln -sf libGL.so.1 "$OUT/lib/libGL.so"
 "$ZIG" cc -target "$TARGET" -nostdlib -fno-builtin -fno-sanitize=all \
   -I "$ROOT/include" -L"$OUT/lib" -Wl,-e,main -Wl,-rpath,'$ORIGIN/lib' \

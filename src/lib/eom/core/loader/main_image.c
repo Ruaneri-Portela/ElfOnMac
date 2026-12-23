@@ -1,14 +1,14 @@
 /* Main guest image loading, extracted from loader.c. */
-#include "main_image.h"
+#include "eom/core/loader/main_image.h"
 
-#include "elf_image.h"
-#include "elfonmac.h"
-#include "guest_vm.h"
-#include "image_map.h"
-#include "process_title.h"
-#include "src/lib/core/elf/dynamic_loader.h"
-#include "x18_abi.h"
-#include "x18_rewrite.h"
+#include "eom/core/loader/elf_image.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_vm.h"
+#include "eom/core/loader/image_map.h"
+#include "eom/core/loader/process_title.h"
+#include "eom/core/elf/dynamic_loader.h"
+#include "eom/x18_abi.h"
+#include "eom/x18_rewrite.h"
 
 #include <errno.h>
 #include <fcntl.h>

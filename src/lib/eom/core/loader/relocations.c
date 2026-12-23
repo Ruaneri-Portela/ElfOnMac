@@ -1,6 +1,6 @@
 /* Image relocations extracted from loader.c. */
-#include "relocations.h"
-#include "elfonmac.h"
+#include "eom/core/loader/relocations.h"
+#include "eom/elfonmac.h"
 
 #include <stdio.h>
 #include <stdlib.h>

@@ -5,9 +5,9 @@
  * modulo que realmente fez a sondagem (presenter, GLX, IOSurface, Vulkan) e
  * os relatorios distinguem "nao testado" de "testado e indisponivel".
  */
-#include "gpu_caps.h"
+#include "eom/bind/graphics/gpu_caps.h"
 
-#include "x11_present.h"
+#include "eom/x11_present.h"
 
 #include <stdio.h>
 #include <stdlib.h>

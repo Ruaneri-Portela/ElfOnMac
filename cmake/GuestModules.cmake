@@ -50,7 +50,7 @@ message(STATUS "ElfOnMac: guest modules -> ${EOM_MODULES_DIR} "
 
 set(EOM_GUEST_CFLAGS -target "${EOM_GUEST_TARGET}" -fPIC -ffreestanding -O2
     -isystem "${EOM_GUEST_ROOT}/usr/include"
-    -I "${CMAKE_SOURCE_DIR}/include" -I "${CMAKE_SOURCE_DIR}/src/lib/bind")
+    -I "${CMAKE_SOURCE_DIR}/include")
 set(EOM_GUEST_BIND "${EOM_MODULES_DIR}:/mnt/eom-modules")
 set(EOM_GUEST_LINK
     $<TARGET_FILE:ElfOnMac> --root "${EOM_GUEST_ROOT}" --bind "${EOM_GUEST_BIND}"
@@ -62,11 +62,11 @@ set(EOM_GUEST_LINK
 set(GPU_DIR "${EOM_MODULES_DIR}/gpu")
 set(GPU_OBJ "${GPU_DIR}/.obj")
 set(GPU_SOURCES
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/gl_shim.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vulkan_shim.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/egl_shim.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/openal_shim.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/opencl_shim.c")
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/gl_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vulkan_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/egl_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/openal_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/opencl_shim.c")
 set(GPU_OUTPUTS
     "${GPU_DIR}/libGL.so.1" "${GPU_DIR}/libEGL.so.1" "${GPU_DIR}/libvulkan.so.1"
     "${GPU_DIR}/libopenal.so.1" "${GPU_DIR}/libOpenCL.so.1")
@@ -75,15 +75,15 @@ add_custom_command(
   OUTPUT ${GPU_OUTPUTS}
   COMMAND ${CMAKE_COMMAND} -E make_directory "${GPU_DIR}" "${GPU_OBJ}"
   COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS}
-          -c "${CMAKE_SOURCE_DIR}/src/lib/bind/gl_shim.c" -o "${GPU_OBJ}/gl_shim.o"
+          -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/gl_shim.c" -o "${GPU_OBJ}/gl_shim.o"
   COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS}
-          -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vulkan_shim.c" -o "${GPU_OBJ}/vulkan_shim.o"
+          -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vulkan_shim.c" -o "${GPU_OBJ}/vulkan_shim.o"
   COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS}
-          -c "${CMAKE_SOURCE_DIR}/src/lib/bind/egl_shim.c" -o "${GPU_OBJ}/egl_shim.o"
+          -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/egl_shim.c" -o "${GPU_OBJ}/egl_shim.o"
   COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS}
-          -c "${CMAKE_SOURCE_DIR}/src/lib/bind/openal_shim.c" -o "${GPU_OBJ}/openal_shim.o"
+          -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/openal_shim.c" -o "${GPU_OBJ}/openal_shim.o"
   COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS}
-          -c "${CMAKE_SOURCE_DIR}/src/lib/bind/opencl_shim.c" -o "${GPU_OBJ}/opencl_shim.o"
+          -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/opencl_shim.c" -o "${GPU_OBJ}/opencl_shim.o"
   COMMAND ${EOM_GUEST_LINK} -soname libGL.so.1
           -o /mnt/eom-modules/gpu/libGL.so.1 /mnt/eom-modules/gpu/.obj/gl_shim.o
   COMMAND ${EOM_GUEST_LINK} -soname libEGL.so.1
@@ -116,14 +116,14 @@ add_custom_target(modules-gpu DEPENDS ${GPU_OUTPUTS})
 set(VA_DIR "${EOM_MODULES_DIR}/va")
 set(VA_OBJ "${VA_DIR}/.obj")
 set(VA_SOURCES
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_shim.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_drm_shim.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_wayland_shim.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_h264.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_hevc.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_vp9.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_av1.c"
-    "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_jpeg.c")
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_drm_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_wayland_shim.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_h264.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_hevc.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_vp9.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_av1.c"
+    "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_jpeg.c")
 
 if(EXISTS "${EOM_GUEST_ROOT}/usr/lib/libva.so.2" AND
    EXISTS "${EOM_GUEST_ROOT}/usr/include/va/va_backend.h")
@@ -132,22 +132,22 @@ if(EXISTS "${EOM_GUEST_ROOT}/usr/lib/libva.so.2" AND
            "${VA_DIR}/libva-wayland.so.2"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${VA_DIR}" "${VA_OBJ}"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_shim.c" -o "${VA_OBJ}/vaapi_shim.o"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_shim.c" -o "${VA_OBJ}/vaapi_shim.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_drm_shim.c" -o "${VA_OBJ}/vaapi_drm_shim.o"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_drm_shim.c" -o "${VA_OBJ}/vaapi_drm_shim.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_wayland_shim.c"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_wayland_shim.c"
             -o "${VA_OBJ}/vaapi_wayland_shim.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_h264.c" -o "${VA_OBJ}/vaapi_h264.o"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_h264.c" -o "${VA_OBJ}/vaapi_h264.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_hevc.c" -o "${VA_OBJ}/vaapi_hevc.o"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_hevc.c" -o "${VA_OBJ}/vaapi_hevc.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_vp9.c" -o "${VA_OBJ}/vaapi_vp9.o"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_vp9.c" -o "${VA_OBJ}/vaapi_vp9.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_av1.c" -o "${VA_OBJ}/vaapi_av1.o"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_av1.c" -o "${VA_OBJ}/vaapi_av1.o"
     COMMAND "${EOM_XCRUN}" clang ${EOM_GUEST_CFLAGS} -Wall -Wextra
-            -c "${CMAKE_SOURCE_DIR}/src/lib/bind/vaapi_jpeg.c" -o "${VA_OBJ}/vaapi_jpeg.o"
+            -c "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/vaapi_jpeg.c" -o "${VA_OBJ}/vaapi_jpeg.o"
     COMMAND ${EOM_GUEST_LINK} -o /mnt/eom-modules/va/elfonmac_drv_video.so
             /mnt/eom-modules/va/.obj/vaapi_shim.o /mnt/eom-modules/va/.obj/vaapi_h264.o
             /mnt/eom-modules/va/.obj/vaapi_hevc.o /mnt/eom-modules/va/.obj/vaapi_vp9.o
@@ -175,7 +175,7 @@ endif()
 # The libc bridge lives inside the launcher; the guest-facing module is the
 # link-time provider generated from the same symbol list the bridge serves.
 set(LIBC_DIR "${EOM_MODULES_DIR}/libc")
-set(LIBC_DEF "${CMAKE_SOURCE_DIR}/src/lib/bind/libc/libc_stub_symbols.def")
+set(LIBC_DEF "${CMAKE_SOURCE_DIR}/src/lib/eom/bind/libc/libc_stub_symbols.def")
 file(READ "${LIBC_DEF}" _libc_def)
 string(REGEX MATCHALL "X\\(([A-Za-z_][A-Za-z0-9_]*)\\)" _libc_entries "${_libc_def}")
 set(_libc_source "/* Generated from libc_stub_symbols.def: link-time libc provider. */\n")

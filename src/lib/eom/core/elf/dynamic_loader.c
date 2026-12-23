@@ -1,10 +1,10 @@
 /* Minimal native-ISA ELF64 loader for the project's trusted shim modules.
  * This is not a general-purpose ld.so or a sandbox. */
 #define _GNU_SOURCE
-#include "dynamic_loader.h"
-#include "elf_reloc.h"
-#include "elf.h"
-#include "elfonmac.h"
+#include "eom/core/elf/dynamic_loader.h"
+#include "eom/elf_reloc.h"
+#include "eom/elf.h"
+#include "eom/elfonmac.h"
 
 #include <errno.h>
 #include <limits.h>

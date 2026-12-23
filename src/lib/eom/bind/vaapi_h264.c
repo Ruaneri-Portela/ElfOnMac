@@ -1,5 +1,5 @@
-#include "vaapi_h264.h"
-#include "video_bitstream.h"
+#include "eom/bind/vaapi_h264.h"
+#include "eom/bind/video_bitstream.h"
 
 #include <fcntl.h>
 #include <stdlib.h>

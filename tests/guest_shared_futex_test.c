@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
-#include "guest_shared_futex.h"
+#include "eom/guest_shared_futex.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -264,6 +264,17 @@ int main(void) {
        i++)
     nanosleep(&(struct timespec){0, 1000000}, NULL);
   assert(__atomic_load_n(&counters[0], __ATOMIC_SEQ_CST) == 1);
+  assert(__atomic_load_n(&counters[1], __ATOMIC_SEQ_CST) == 2);
+  /* False comparison: the memory op still runs, addr1 wakes, addr2 does not. */
+  struct eom_shared_futex_args wfalse = {word, 5, 1, (void *)(uintptr_t)1, word2,
+                                         (1u << 28) | 1u}; /* ADD 0, CMP_EQ 1 (false: word2==0) */
+  assert(eom_shared_futex_ex(&wfalse) == 1);
+  for (int i = 0; i < 2000 &&
+                  (__atomic_load_n(&counters[0], __ATOMIC_SEQ_CST) != 2 ||
+                   __atomic_load_n(&counters[1], __ATOMIC_SEQ_CST) != 2);
+       i++)
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  assert(__atomic_load_n(&counters[0], __ATOMIC_SEQ_CST) == 2);
   assert(__atomic_load_n(&counters[1], __ATOMIC_SEQ_CST) == 2);
   assert(eom_shared_futex(word, 1, OP_A + OP_B, NULL, 0) >= 0);
   assert(eom_shared_futex(word2, 1, OP_A + OP_B, NULL, 0) >= 0);

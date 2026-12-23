@@ -1,6 +1,6 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
-#include "native_thread_reaper.h"
+#include "eom/native_thread_reaper.h"
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>

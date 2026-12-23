@@ -26,8 +26,8 @@ ElfOnMac dentro de um convidado:
 
 | Arquivo | Biblioteca | Função |
 |---|---|---|
-| `src/lib/bind/x11_shim.c` | `libX11.so.6` | Xlib mínima sobre protocolo X11 cru |
-| `src/lib/bind/gl_shim.c` | `libGL.so.1` | GL/GLX → módulo OpenGL do host (`src/lib/bind/graphics/opengl.c`) |
+| `src/lib/eom/bind/x11_shim.c` | `libX11.so.6` | Xlib mínima sobre protocolo X11 cru |
+| `src/lib/eom/bind/gl_shim.c` | `libGL.so.1` | GL/GLX → módulo OpenGL do host (`src/lib/eom/bind/graphics/opengl.c`) |
 
 O OpenGL do host fica em `../../bind/graphics/opengl.c` e usa o OpenGL.framework do macOS
 (contexto CGL) com apresentação via `XPutImage` no XQuartz; veja também o
@@ -36,8 +36,8 @@ rasterizador de software em `../../bind/graphics/software_renderer.c`.
 ## Fluxo
 
 ```
-src/lib/core/loader.c  → lê o ELF, mapeia PT_LOAD, aplica o bias
-        → src/lib/core/elf/dynamic_loader.c carrega libGL.so.1 e libX11.so.6 (DT_NEEDED)
+src/lib/eom/core/loader.c  → lê o ELF, mapeia PT_LOAD, aplica o bias
+        → src/lib/eom/core/elf/dynamic_loader.c carrega libGL.so.1 e libX11.so.6 (DT_NEEDED)
         → o conector resolve símbolos GL/X para os shims
         → a syscall 0x1000 encaminha GL ao módulo OpenGL do host
         → arch_enter() entra no entry point do convidado
@@ -49,10 +49,10 @@ Build dos módulos: `cmake --build build --target modules`
 ## Convidados estáticos
 
 Convidados estaticamente linkados (o caso comum hoje — p. ex. os binários
-BusyBox musl) não passam pelo `dynamic_loader.c`: `src/lib/core/loader.c` mapeia seus segmentos
+BusyBox musl) não passam pelo `dynamic_loader.c`: `src/lib/eom/core/loader.c` mapeia seus segmentos
 `PT_LOAD`, aplica relocações, faz patch dos pontos de syscall via
 `arch_patch_segment()` e entra no convidado. Veja o checklist completo em
-[`docs/PROCESS_STARTUP.pt-BR.md`](../../../../docs/PROCESS_STARTUP.pt-BR.md).
+[`docs/PROCESS_STARTUP.pt-BR.md`](../../../../../docs/PROCESS_STARTUP.pt-BR.md).
 
 O loader dos shims valida cabeçalhos ELF, limites dos segmentos, strings de
 símbolos e tabelas de relocação, resolve entradas RELA regulares e PLT, rejeita

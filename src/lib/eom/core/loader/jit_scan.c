@@ -1,8 +1,8 @@
 /* Main-image JIT scan, extracted from loader.c. */
-#include "jit_scan.h"
+#include "eom/core/loader/jit_scan.h"
 
-#include "elfonmac.h"
-#include "objdump_scan.h"
+#include "eom/elfonmac.h"
+#include "eom/core/loader/objdump_scan.h"
 
 #include <stdio.h>
 #include <stdlib.h>

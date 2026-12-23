@@ -12,8 +12,8 @@
 ElfOnMac loads **Linux ELF64 binaries natively on macOS** — no VM, no CPU
 emulation, no recompilation of the guest. Same-architecture only:
 
-- macOS `arm64` host → Linux AArch64 guests (`src/lib/engine/native/arm64/`)
-- macOS `x86_64` host → Linux x86-64 guests (`src/lib/engine/native/amd64/`)
+- macOS `arm64` host → Linux AArch64 guests (`src/lib/eom/engine/native/arm64/`)
+- macOS `x86_64` host → Linux x86-64 guests (`src/lib/eom/engine/native/amd64/`)
 
 Only `syscall` (x86-64) / `svc #0` (ARM64) sites are patched into JIT
 trampolines that switch to the host stack/TLS, call a C hook that
@@ -33,7 +33,7 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A
 - Existing local build dirs (`build2/` etc.) are git-ignored scratch;
   the canonical directory is `build/`. `scripts/bundle.sh` rebuilds into `build/`.
 - **Always wrap guest runs in `timeout`.** A faulting guest can spin
-  forever in the crash-handler recovery path in `src/lib/core/loader.c`
+  forever in the crash-handler recovery path in `src/lib/eom/core/loader.c`
   (pointer-recovery / junk-TP fixups). A bare `./build/ElfOnMac ...`
   with no timeout can hang the session.
 - `tests/linux_arm64/hello.elf` currently faults/hangs in the loader
@@ -41,10 +41,10 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A
   `assets/busybox.elf`. `tests/linux_arm64/test.elf` expects a dynamic loader
   (`/lib/ld-linux-aarch64.so.1`) and fails without the chroot setup.
 - Capstone is required on both hosts (MacPorts on Intel:
-  `sudo port install capstone`; `cmake/Launcher.cmake` searches
+  `sudo port install capstone`; `cmake/ElfOnMac.cmake` searches
   `/opt/local`, `/opt/homebrew` and `/usr/local`, and `tests/linux_amd64/*.sh`
   default `ZIG` to `/opt/local/bin/zig`). Both hosts need real
-  X11 headers to compile `src/lib/bind/graphics/opengl.c` (`brew install libx11` on Apple
+  X11 headers to compile `src/lib/eom/bind/graphics/opengl.c` (`brew install libx11` on Apple
   Silicon, `xorg-libX11` on MacPorts); `CMakeLists.txt` now rejects the
   Tk.framework SDK stub that declares no `XOpenDisplay`.
 
@@ -54,10 +54,10 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A
 |---|---|
 | `ELFONMAC_VERBOSE=1` | loader/JIT progress, unmapped syscalls |
 | `ELFONMAC_DEBUG=1` | per-syscall + subsystem traces (`[DBG]`, `[THR]`, `[RECOVER-TP]`…) |
-| `ELFONMAC_LIB_PATH=<dir>` | guest `.so` shim lookup dir (default: `modules/gpu` beside the launcher; see `cmake/GuestModules.cmake`, `src/lib/core/elf/README.md`) |
-| `EOM_PTR_RECOVER=1` | enable pointer recovery in the `src/lib/core/loader.c` crash handler (off by default) |
-| `EOM_NO_PTR_RECOVER=1` | disable raw image-pointer recovery in `src/lib/syscall/linux_dispatch.c` |
-| `EOM_NO_BRIDGE=1` | disable the guest signal bridge in `src/lib/syscall/linux_dispatch.c` |
+| `ELFONMAC_LIB_PATH=<dir>` | guest `.so` shim lookup dir (default: `modules/gpu` beside the launcher; see `cmake/GuestModules.cmake`, `src/lib/eom/core/elf/README.md`) |
+| `EOM_PTR_RECOVER=1` | enable pointer recovery in the `src/lib/eom/core/loader.c` crash handler (off by default) |
+| `EOM_NO_PTR_RECOVER=1` | disable raw image-pointer recovery in `src/lib/eom/syscall/linux_dispatch.c` |
+| `EOM_NO_BRIDGE=1` | disable the guest signal bridge in `src/lib/eom/syscall/linux_dispatch.c` |
 
 Logs are off by default; do not add unconditional `printf`s to hot paths.
 
@@ -65,14 +65,14 @@ Logs are off by default; do not add unconditional `printf`s to hot paths.
 
 | Concern | Files |
 |---|---|
-| Dispatcher, ELF loading, relocations, initial stack handoff, crash handler | `src/lib/core/loader.c`, `include/elfonmac.h` |
-| Syscall hooks (guest ABI → host) | `src/lib/syscall/linux_dispatch.c` (large; shared), `src/lib/syscall/host_dispatch.c` (host-side implementations) |
-| Virtual `/proc` `/sys` `/dev` | `src/lib/fs/virtual_fs.c` / `include/linuxfs.h` |
-| Threads/futex/mutex/condvar | `src/lib/proc/threading.c + threading.h` (x86-64 path), `src/lib/engine/native/arm64/syscall_hook.c` + `src/lib/syscall/linux_dispatch.c:hook_clone/hook_futex` (ARM64: real `__ulock_wait/__ulock_wake`, per-thread JIT slices) |
-| JIT x86-64 | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` — byte-generated trampolines, direct `E9 rel32` syscall patch only, Capstone-validated immediate fixups with a single optional objdump pass |
-| JIT ARM64 | `src/lib/engine/native/arm64/trampoline.s` (assembly trampolines) + `src/lib/engine/native/arm64/syscall_hook.c` (slot allocation, patch points). Save frame is staged on the guest stack, copied into a per-host-thread 1 MiB slice from `eom_jit_stack_top()` (pthread-specific storage; cursor at `top-16`). **Do not** reintroduce patched `__thread` TLS offsets (e.g. the removed `g_thread_jit_sp` scheme): on Darwin the `__thread` offset vs `TPIDRRO_EL0` differs between main and pthread-created threads. |
-| Dynamic guests / shims | `src/lib/core/elf/dynamic_loader.c/.h` (`DT_NEEDED`, symbol connector), `src/lib/bind/x11_shim.c`, `src/lib/bind/gl_shim.c`, host `src/lib/bind/graphics/opengl.c` + `src/lib/bind/graphics/software_renderer.c` (software rasterizer) |
-| Networking helpers | `src/lib/net/netlink.c`, `src/lib/net/network_helper.c` (native `/usr/sbin/traceroute` fallback), `src/lib/fs/dump_helper.c` (`hexdump`/`xxd`/`od` native path) |
+| Dispatcher, ELF loading, relocations, initial stack handoff, crash handler | `src/lib/eom/core/loader.c`, `include/eom/elfonmac.h` |
+| Syscall hooks (guest ABI → host) | `src/lib/eom/syscall/linux_dispatch.c` (large; shared), `src/lib/eom/syscall/host_dispatch.c` (host-side implementations) |
+| Virtual `/proc` `/sys` `/dev` | `src/lib/eom/fs/virtual_fs.c` / `include/eom/linuxfs.h` |
+| Threads/futex/mutex/condvar | `src/lib/eom/proc/threading.c + threading.h` (x86-64 path), `src/lib/eom/engine/native/arm64/syscall_hook.c` + `src/lib/eom/syscall/linux_dispatch.c:hook_clone/hook_futex` (ARM64: real `__ulock_wait/__ulock_wake`, per-thread JIT slices) |
+| JIT x86-64 | `src/lib/eom/engine/native/amd64/syscall_hook.c`, `src/lib/eom/engine/native/amd64/emitter.c` — byte-generated trampolines, direct `E9 rel32` syscall patch only, Capstone-validated immediate fixups with a single optional objdump pass |
+| JIT ARM64 | `src/lib/eom/engine/native/arm64/trampoline.s` (assembly trampolines) + `src/lib/eom/engine/native/arm64/syscall_hook.c` (slot allocation, patch points). Save frame is staged on the guest stack, copied into a per-host-thread 1 MiB slice from `eom_jit_stack_top()` (pthread-specific storage; cursor at `top-16`). **Do not** reintroduce patched `__thread` TLS offsets (e.g. the removed `g_thread_jit_sp` scheme): on Darwin the `__thread` offset vs `TPIDRRO_EL0` differs between main and pthread-created threads. |
+| Dynamic guests / shims | `src/lib/eom/core/elf/dynamic_loader.c/.h` (`DT_NEEDED`, symbol connector), `src/lib/eom/bind/x11_shim.c`, `src/lib/eom/bind/gl_shim.c`, host `src/lib/eom/bind/graphics/opengl.c` + `src/lib/eom/bind/graphics/software_renderer.c` (software rasterizer) |
+| Networking helpers | `src/lib/eom/net/netlink.c`, `src/lib/eom/net/network_helper.c` (native `/usr/sbin/traceroute` fallback), `src/lib/eom/fs/dump_helper.c` (`hexdump`/`xxd`/`od` native path) |
 
 Key invariants:
 
@@ -86,15 +86,15 @@ Key invariants:
   with two extra trampoline args (resume PC, save-frame pointer).
   `CLONE_CHILD_SETTID` writes the child's virtual tid; `gettid` returns
   `g_guest_tid`. Children resume at `svc+4`, **not** at saved `x30`.
-- Signals: guest handlers run through the bridge in `src/lib/syscall/linux_dispatch.c`
+- Signals: guest handlers run through the bridge in `src/lib/eom/syscall/linux_dispatch.c`
   with the interrupted guest TP; `SIGTRAP` must never dispatch an x86-64 syscall;
   legacy TLS breakpoints and debugging remain separate.
 
 ## Tests
 
 ```sh
-# host unit test (src/lib/proc/threading.c only)
-clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/lib/proc/threading.c -lpthread && /tmp/threading_test
+# host unit test (src/lib/eom/proc/threading.c only)
+clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/lib/eom/proc/threading.c -lpthread && /tmp/threading_test
 
 # x86-64 guests (needs zig cc -target x86_64-linux-musl; see tests/linux_amd64/*.sh)
 cd tests/linux_amd64 && sh build.sh && cd ../..
@@ -118,7 +118,7 @@ the manual commands above. Say so in commit messages/PRs when you could not run 
 - Docs are bilingual by pair: `README.md` ↔ `README.pt-BR.md`,
   `PROCESS_STARTUP.md` ↔ `PROCESS_STARTUP.pt-BR.md`,
   `docs/ARCHITECTURE.md` ↔ `docs/ARCHITECTURE.pt-BR.md`,
-  `src/lib/core/elf/README.md` ↔ `src/lib/core/elf/README.pt-BR.md`. `README-ElfOnMac.md`,
+  `src/lib/eom/core/elf/README.md` ↔ `src/lib/eom/core/elf/README.pt-BR.md`. `README-ElfOnMac.md`,
   `docs/ARQUITETURA.md` and the root `PROCESS_STARTUP*.md` are legacy
   redirects/stubs kept for old links — do not add new content there.
 - Do not commit build outputs (`build/`, `build2/`, `dist/`), guest
@@ -161,8 +161,8 @@ O ElfOnMac carrega **binários ELF64 Linux nativamente no macOS** — sem VM,
 sem emulação de CPU, sem recompilar o convidado. Apenas mesma
 arquitetura:
 
-- host macOS `arm64` → convidados Linux AArch64 (`src/lib/engine/native/arm64/`)
-- host macOS `x86_64` → convidados Linux x86-64 (`src/lib/engine/native/amd64/`)
+- host macOS `arm64` → convidados Linux AArch64 (`src/lib/eom/engine/native/arm64/`)
+- host macOS `x86_64` → convidados Linux x86-64 (`src/lib/eom/engine/native/amd64/`)
 
 Apenas os pontos de `syscall` (x86-64) / `svc #0` (ARM64) são patcheados
 para trampolines JIT que trocam para a stack/TLS do host, chamam um hook
@@ -183,17 +183,17 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A
   git; o canônico é `build/`. O `scripts/bundle.sh` rebuilda em `build/`.
 - **Sempre envolva execuções do convidado em `timeout`.** Um convidado
   com falha pode girar para sempre no caminho de recuperação do crash
-  handler em `src/lib/core/loader.c` (recuperação de ponteiros / TP-lixo). Uma chamada
+  handler em `src/lib/eom/core/loader.c` (recuperação de ponteiros / TP-lixo). Uma chamada
   sem `timeout` pode travar a sessão.
 - `tests/linux_arm64/hello.elf` atualmente falha/trava no caminho de
   recuperação do loader — fixture conhecida-quebrada, **não** é smoke
   test. Use `assets/busybox.elf`. `tests/linux_arm64/test.elf` espera um loader
   dinâmico (`/lib/ld-linux-aarch64.so.1`) e falha sem o setup de chroot.
 - Capstone é necessário nos dois hosts (MacPorts no Intel:
-  `sudo port install capstone`; `cmake/Launcher.cmake` procura em
+  `sudo port install capstone`; `cmake/ElfOnMac.cmake` procura em
   `/opt/local`, `/opt/homebrew` e `/usr/local`, e `tests/linux_amd64/*.sh`
   usam `ZIG=/opt/local/bin/zig` por padrão). Os dois hosts
-  precisam de headers X11 reais para compilar `src/lib/bind/graphics/opengl.c`
+  precisam de headers X11 reais para compilar `src/lib/eom/bind/graphics/opengl.c`
   (`brew install libx11` no Apple Silicon, `xorg-libX11` no MacPorts);
   o `CMakeLists.txt` agora rejeita o stub do Tk.framework do SDK, que
   não declara `XOpenDisplay`.
@@ -204,14 +204,14 @@ timeout -k 1 10 ./build/ElfOnMac ./assets/busybox.elf sh -c 'echo abc | tr a-z A
 |---|---|
 | `ELFONMAC_VERBOSE=1` | progresso do loader/JIT, syscalls não mapeadas |
 | `ELFONMAC_DEBUG=1` | rastros por syscall + subsistemas (`[DBG]`, `[THR]`, `[RECOVER-TP]`…) |
-| `ELFONMAC_LIB_PATH=<dir>` | diretório de shims `.so` do convidado (padrão: `modules/gpu` ao lado do launcher; veja `cmake/GuestModules.cmake`, `src/lib/core/elf/README.pt-BR.md`) |
-| `EOM_PTR_RECOVER=1` | liga a recuperação de ponteiros do crash handler em `src/lib/core/loader.c` (desligada por padrão) |
-| `EOM_NO_PTR_RECOVER=1` | desliga a recuperação de ponteiro de imagem bruta em `src/lib/syscall/linux_dispatch.c` |
-| `EOM_NO_BRIDGE=1` | desliga a ponte de sinais do convidado em `src/lib/syscall/linux_dispatch.c` |
+| `ELFONMAC_LIB_PATH=<dir>` | diretório de shims `.so` do convidado (padrão: `modules/gpu` ao lado do launcher; veja `cmake/GuestModules.cmake`, `src/lib/eom/core/elf/README.pt-BR.md`) |
+| `EOM_PTR_RECOVER=1` | liga a recuperação de ponteiros do crash handler em `src/lib/eom/core/loader.c` (desligada por padrão) |
+| `EOM_NO_PTR_RECOVER=1` | desliga a recuperação de ponteiro de imagem bruta em `src/lib/eom/syscall/linux_dispatch.c` |
+| `EOM_NO_BRIDGE=1` | desliga a ponte de sinais do convidado em `src/lib/eom/syscall/linux_dispatch.c` |
 | `EOM_DEBUG_EXEC=1` | rastreia clone/execve/pipe2/dispatch |
 | `EOM_DEBUG_ABORT=1` | rastreia o caminho `abort()` do convidado |
 | `EOM_CRASH_KEEP_SEGV=1` | mantém o crash handler do ElfOnMac para SIGSEGV/SIGBUS/SIGILL (diagnóstico) |
-| `EOM_NO_TP_RECOVER=1` | desliga a recuperação de TP-lixo em `src/lib/core/loader.c` |
+| `EOM_NO_TP_RECOVER=1` | desliga a recuperação de TP-lixo em `src/lib/eom/core/loader.c` |
 
 Os logs ficam desligados por padrão; não adicione `printf`s incondicionais
 em caminhos quentes.
@@ -220,14 +220,14 @@ em caminhos quentes.
 
 | Assunto | Arquivos |
 |---|---|
-| Dispatcher, carregamento ELF, relocações, entrega da stack inicial, crash handler | `src/lib/core/loader.c`, `include/elfonmac.h` |
-| Hooks de syscall (ABI convidado → host) | `src/lib/syscall/linux_dispatch.c` (grande; compartilhado), `src/lib/syscall/host_dispatch.c` (implementações do lado host) |
-| `/proc` `/sys` `/dev` virtuais | `src/lib/fs/virtual_fs.c` / `include/linuxfs.h` |
-| Threads/futex/mutex/condvar | `src/lib/proc/threading.c + threading.h` (caminho x86-64), `src/lib/engine/native/arm64/syscall_hook.c` + `src/lib/syscall/linux_dispatch.c:hook_clone/hook_futex` (ARM64: `__ulock_wait/__ulock_wake` reais, fatias JIT por thread) |
-| JIT x86-64 | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` — trampolines em bytes, patch de syscall exclusivamente direto `E9 rel32`, fixups de imediatos validados com Capstone com uma passagem opcional do objdump |
-| JIT ARM64 | `src/lib/engine/native/arm64/trampoline.s` (assembly) + `src/lib/engine/native/arm64/syscall_hook.c` (slots, patch points). A save frame é montada na stack do convidado e copiada para a fatia de 1 MiB da thread host via `eom_jit_stack_top()` (storage de pthread; cursor em `top-16`). **Não** reintroduza offsets TLS de `__thread` patcheados (o esquema removido `g_thread_jit_sp`): no Darwin o offset de `__thread` vs `TPIDRRO_EL0` difere entre a thread principal e threads criadas via pthread. |
-| Convidados dinâmicos / shims | `src/lib/core/elf/dynamic_loader.c/.h` (`DT_NEEDED`, conector de símbolos), `src/lib/bind/x11_shim.c`, `src/lib/bind/gl_shim.c`, host `src/lib/bind/graphics/opengl.c` + `src/lib/bind/graphics/software_renderer.c` (rasterizador de software) |
-| Helpers de rede | `src/lib/net/netlink.c`, `src/lib/net/network_helper.c` (fallback nativo `/usr/sbin/traceroute`), `src/lib/fs/dump_helper.c` (caminho nativo de `hexdump`/`xxd`/`od`) |
+| Dispatcher, carregamento ELF, relocações, entrega da stack inicial, crash handler | `src/lib/eom/core/loader.c`, `include/eom/elfonmac.h` |
+| Hooks de syscall (ABI convidado → host) | `src/lib/eom/syscall/linux_dispatch.c` (grande; compartilhado), `src/lib/eom/syscall/host_dispatch.c` (implementações do lado host) |
+| `/proc` `/sys` `/dev` virtuais | `src/lib/eom/fs/virtual_fs.c` / `include/eom/linuxfs.h` |
+| Threads/futex/mutex/condvar | `src/lib/eom/proc/threading.c + threading.h` (caminho x86-64), `src/lib/eom/engine/native/arm64/syscall_hook.c` + `src/lib/eom/syscall/linux_dispatch.c:hook_clone/hook_futex` (ARM64: `__ulock_wait/__ulock_wake` reais, fatias JIT por thread) |
+| JIT x86-64 | `src/lib/eom/engine/native/amd64/syscall_hook.c`, `src/lib/eom/engine/native/amd64/emitter.c` — trampolines em bytes, patch de syscall exclusivamente direto `E9 rel32`, fixups de imediatos validados com Capstone com uma passagem opcional do objdump |
+| JIT ARM64 | `src/lib/eom/engine/native/arm64/trampoline.s` (assembly) + `src/lib/eom/engine/native/arm64/syscall_hook.c` (slots, patch points). A save frame é montada na stack do convidado e copiada para a fatia de 1 MiB da thread host via `eom_jit_stack_top()` (storage de pthread; cursor em `top-16`). **Não** reintroduza offsets TLS de `__thread` patcheados (o esquema removido `g_thread_jit_sp`): no Darwin o offset de `__thread` vs `TPIDRRO_EL0` difere entre a thread principal e threads criadas via pthread. |
+| Convidados dinâmicos / shims | `src/lib/eom/core/elf/dynamic_loader.c/.h` (`DT_NEEDED`, conector de símbolos), `src/lib/eom/bind/x11_shim.c`, `src/lib/eom/bind/gl_shim.c`, host `src/lib/eom/bind/graphics/opengl.c` + `src/lib/eom/bind/graphics/software_renderer.c` (rasterizador de software) |
+| Helpers de rede | `src/lib/eom/net/netlink.c`, `src/lib/eom/net/network_helper.c` (fallback nativo `/usr/sbin/traceroute`), `src/lib/eom/fs/dump_helper.c` (caminho nativo de `hexdump`/`xxd`/`od`) |
 
 Invariantes fundamentais:
 
@@ -243,15 +243,15 @@ Invariantes fundamentais:
   save frame). `CLONE_CHILD_SETTID` escreve o tid virtual do filho;
   `gettid` devolve `g_guest_tid`. Filhos retomam em `svc+4`, **não** no
   `x30` salvo.
-- Sinais: handlers do convidado rodam pela ponte em `src/lib/syscall/linux_dispatch.c`
+- Sinais: handlers do convidado rodam pela ponte em `src/lib/eom/syscall/linux_dispatch.c`
   com o TP do convidado interrompido; `SIGTRAP` não despacha syscalls x86-64;
   breakpoints legados de TLS e depuração são separados.
 
 ### Testes
 
 ```sh
-# teste unitário de host (apenas src/lib/proc/threading.c)
-clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/lib/proc/threading.c -lpthread && /tmp/threading_test
+# teste unitário de host (apenas src/lib/eom/proc/threading.c)
+clang -Iinclude -o /tmp/threading_test tests/threading_test.c src/lib/eom/proc/threading.c -lpthread && /tmp/threading_test
 
 # convidados x86-64 (precisa zig cc -target x86_64-linux-musl; veja tests/linux_amd64/*.sh)
 cd tests/linux_amd64 && sh build.sh && cd ../..
@@ -275,7 +275,7 @@ continua manual. Informe quando não puder executá-los.
 - A documentação é bilíngue por pares: `README.md` ↔ `README.pt-BR.md`,
   `PROCESS_STARTUP.md` ↔ `PROCESS_STARTUP.pt-BR.md`,
   `docs/ARCHITECTURE.md` ↔ `docs/ARCHITECTURE.pt-BR.md`,
-  `src/lib/core/elf/README.md` ↔ `src/lib/core/elf/README.pt-BR.md`. `README-ElfOnMac.md`,
+  `src/lib/eom/core/elf/README.md` ↔ `src/lib/eom/core/elf/README.pt-BR.md`. `README-ElfOnMac.md`,
   `docs/ARQUITETURA.md` e os `PROCESS_STARTUP*.md` da raiz são
   redirecionamentos/stubs legados mantidos para links antigos — não adicione
   conteúdo novo lá.
@@ -305,28 +305,28 @@ git add -A && git commit -m "..." && git push origin main
 
 ### Root/bind and libc fallback
 
-Path translation is in `src/lib/fs/path_resolver.c`; CLI parsing in
-`src/lib/core/loader.c` and `src/bin/main.c`; shared path hooks in
-`src/lib/syscall/linux_dispatch.c`. Keep binds in execve arguments; binds are
-listed in `/proc/mounts` (generated in `src/lib/fs/virtual_fs.c`, because
+Path translation is in `src/lib/eom/fs/path_resolver.c`; CLI parsing in
+`src/lib/eom/core/loader.c` and `src/bin/eom/main.c`; shared path hooks in
+`src/lib/eom/syscall/linux_dispatch.c`. Keep binds in execve arguments; binds are
+listed in `/proc/mounts` (generated in `src/lib/eom/fs/virtual_fs.c`, because
 `proc_refresh` regenerates the file on every open). The libc bridge lives in
-`src/lib/bind/libc/` (`bridge.c`, `linker.c`, `startup.S`, `libc_stub*.h`);
+`src/lib/eom/bind/libc/` (`bridge.c`, `linker.c`, `startup.S`, `libc_stub*.h`);
 never use unrestricted dlsym or Darwin FILE/pthread structures as Linux ABI.
 Native CI builds real ELF fixtures on Linux and runs `tests/libc_stub_regression.py`
 on both macOS architectures.
 
 ### Root/bind e fallback de libc
 
-A tradução de caminhos fica em `src/lib/fs/path_resolver.c`, o parsing de CLI
-em `src/lib/core/loader.c` e `src/bin/main.c`, e os hooks de caminho
-compartilhados em `src/lib/syscall/linux_dispatch.c`. Preserve binds no execve;
-os binds aparecem em `/proc/mounts` (gerado em `src/lib/fs/virtual_fs.c`, pois
+A tradução de caminhos fica em `src/lib/eom/fs/path_resolver.c`, o parsing de CLI
+em `src/lib/eom/core/loader.c` e `src/bin/eom/main.c`, e os hooks de caminho
+compartilhados em `src/lib/eom/syscall/linux_dispatch.c`. Preserve binds no execve;
+os binds aparecem em `/proc/mounts` (gerado em `src/lib/eom/fs/virtual_fs.c`, pois
 `proc_refresh` regenera o arquivo a cada open).
-A ponte de libc fica em `src/lib/bind/libc/` (`bridge.c`, `linker.c`,
+A ponte de libc fica em `src/lib/eom/bind/libc/` (`bridge.c`, `linker.c`,
 `startup.S`, `libc_stub*.h`); não use dlsym sem limites
 nem estruturas FILE/pthread Darwin como ABI Linux. CI nativo testa ELFs reais
 via `tests/libc_stub_regression.py` nas duas arquiteturas.
 
 ## Source naming and formatting
 
-Use descriptive English snake_case filenames, grouping runtime code under `src/lib/core`, `src/lib/bind`, `src/lib/engine`, `src/lib/syscall`, `src/lib/fs`, `src/lib/net`, `src/lib/sys` and `src/lib/proc`. Preserve public ABI names and SONAMEs. Use the root `.clang-format` and `.editorconfig`; format changed C code, not unrelated files or imported headers.
+Use descriptive English snake_case filenames, grouping runtime code under `src/lib/eom/core`, `src/lib/eom/bind`, `src/lib/eom/engine`, `src/lib/eom/syscall`, `src/lib/eom/fs`, `src/lib/eom/net`, `src/lib/eom/sys` and `src/lib/eom/proc`. Preserve public ABI names and SONAMEs. Use the root `.clang-format` and `.editorconfig`; format changed C code, not unrelated files or imported headers.

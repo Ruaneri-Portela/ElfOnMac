@@ -5,8 +5,8 @@
  * resposta rtnetlink equivalente e sintetizada a partir de getifaddrs()
  * e da tabela de rotas do kernel.
  */
-#include "elfonmac.h"
-#include "linuxfs.h"
+#include "eom/elfonmac.h"
+#include "eom/linuxfs.h"
 
 #include <arpa/inet.h>
 #include <errno.h>

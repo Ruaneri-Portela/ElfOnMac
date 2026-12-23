@@ -5,7 +5,7 @@
  * point rejects malformed guest-controlled ranges before anything is mapped
  * or read. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stdint.h>
 
 /* Upper bound for metadata regions read from guest files. */

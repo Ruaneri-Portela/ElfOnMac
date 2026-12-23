@@ -31,9 +31,9 @@ commit message or PR.
 ## Code
 
 - New runtime files use descriptive English `snake_case` names.
-- Group runtime code under `src/lib/core`, `src/lib/engine`, `src/lib/bind`,
-  `src/lib/syscall`, `src/lib/fs`, `src/lib/net`, `src/lib/sys` and
-  `src/lib/proc`; shared interfaces live in `include/`.
+- Group runtime code under `src/lib/eom/core`, `src/lib/eom/engine`, `src/lib/eom/bind`,
+  `src/lib/eom/syscall`, `src/lib/eom/fs`, `src/lib/eom/net`, `src/lib/eom/sys` and
+  `src/lib/eom/proc`; shared interfaces live in `include/`.
 - Preserve exported guest ABI names and library SONAMEs.
 - Use the root `.clang-format` and `.editorconfig`. Format the code you touch,
   not unrelated files or imported headers.

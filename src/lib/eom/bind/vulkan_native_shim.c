@@ -1,6 +1,6 @@
 /* ELF-side Vulkan entry points. All returned function pointers are guest code. */
 #include <vulkan/vulkan.h>
-#include "graphics/vulkan_native_bridge.h"
+#include "eom/bind/graphics/vulkan_native_bridge.h"
 #include <stdint.h>
 
 #ifdef EOM_VK_TEST_TRANSPORT

@@ -33,9 +33,9 @@ testes nativos, diga isso na mensagem de commit ou no PR.
 ## Código
 
 - Arquivos novos do runtime usam nomes descritivos em inglês `snake_case`.
-- Agrupe código de runtime em `src/lib/core`, `src/lib/engine`, `src/lib/bind`,
-  `src/lib/syscall`, `src/lib/fs`, `src/lib/net`, `src/lib/sys` e
-  `src/lib/proc`; interfaces compartilhadas ficam em `include/`.
+- Agrupe código de runtime em `src/lib/eom/core`, `src/lib/eom/engine`, `src/lib/eom/bind`,
+  `src/lib/eom/syscall`, `src/lib/eom/fs`, `src/lib/eom/net`, `src/lib/eom/sys` e
+  `src/lib/eom/proc`; interfaces compartilhadas ficam em `include/`.
 - Preserve nomes exportados da ABI convidada e SONAMEs de bibliotecas.
 - Use o `.clang-format` e o `.editorconfig` da raiz. Formate o código que você
   tocou, não arquivos não relacionados nem headers importados.

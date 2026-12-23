@@ -28,17 +28,17 @@ flowchart TD
 
 | Camada | Fonte | Papel |
 | --- | --- | --- |
-| Entrada e mapeamento ELF | `src/lib/core/loader.c`, `src/lib/core/loader/` | Metadados ELF, bias, escolha do interpretador, stack e diagnóstico de falhas; mapeamento da imagem, relocações, permissões, ambiente e bootstrap em unidades separadas |
-| Fronteira ABI | `src/lib/syscall/linux_dispatch.c`, `src/lib/syscall/host_dispatch.c` | Números, erros, structs e flags Linux para APIs host |
-| Execução convidada | `src/lib/proc/exec.c`, `src/lib/core/stack.c` | Shebang e argv/envp limitados; stack ELF64 inicial Intel |
-| Processo e credenciais | `src/lib/proc/process.c`, `src/lib/proc/credentials.c`, `src/lib/proc/credentials_wire.c`, `src/lib/sys/resource_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |
-| Memória | `src/lib/sys/virtual_memory.c`, `src/lib/sys/mach_demand.c` | Registro de propriedade, orçamento de mapeamentos, proteções, paginação sob demanda e flags compartilhadas |
-| JIT Intel | `src/lib/engine/native/amd64/syscall_hook.c`, `src/lib/engine/native/amd64/emitter.c` | Capstone, branches diretos para syscall (relocação de cauda/prefixo/janela para trás), frames locais e loads FS suportados; INT3 só para fixups de TLS |
-| JIT ARM64 | `src/lib/engine/native/arm64/syscall_hook.c`, `src/lib/engine/native/arm64/trampoline.s` | Slots por ponto, registradores salvos e TP convidado virtual |
-| Sincronização | `src/lib/proc/threading.c`, `src/lib/proc/shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
-| Filesystem | `src/lib/fs/path_resolver.c`, `src/lib/fs/virtual_fs.c` | Tradução root/bind e filesystem Linux sintético |
-| Linkagem dinâmica | `src/lib/core/elf/` and `src/lib/bind/libc/` | Shims x86-64 confiáveis, símbolos, RELR/GNU hash e fallback libc limitado |
-| Gráficos/rede | `src/lib/bind/graphics/`, `src/lib/net/`, `src/lib/bind/` | X11/GL, renderizador em software e netlink sintético |
+| Entrada e mapeamento ELF | `src/lib/eom/core/loader.c`, `src/lib/eom/core/loader/` | Metadados ELF, bias, escolha do interpretador, stack e diagnóstico de falhas; mapeamento da imagem, relocações, permissões, ambiente e bootstrap em unidades separadas |
+| Fronteira ABI | `src/lib/eom/syscall/linux_dispatch.c`, `src/lib/eom/syscall/host_dispatch.c` | Números, erros, structs e flags Linux para APIs host |
+| Execução convidada | `src/lib/eom/proc/exec.c`, `src/lib/eom/core/stack.c` | Shebang e argv/envp limitados; stack ELF64 inicial Intel |
+| Processo e credenciais | `src/lib/eom/proc/process.c`, `src/lib/eom/proc/credentials.c`, `src/lib/eom/proc/credentials_wire.c`, `src/lib/eom/sys/resource_limits.c` | Sinais/estados, IDs virtuais, registro exec e limites de sessão |
+| Memória | `src/lib/eom/sys/virtual_memory.c`, `src/lib/eom/sys/mach_demand.c` | Registro de propriedade, orçamento de mapeamentos, proteções, paginação sob demanda e flags compartilhadas |
+| JIT Intel | `src/lib/eom/engine/native/amd64/syscall_hook.c`, `src/lib/eom/engine/native/amd64/emitter.c` | Capstone, branches diretos para syscall (relocação de cauda/prefixo/janela para trás), frames locais e loads FS suportados; INT3 só para fixups de TLS |
+| JIT ARM64 | `src/lib/eom/engine/native/arm64/syscall_hook.c`, `src/lib/eom/engine/native/arm64/trampoline.s` | Slots por ponto, registradores salvos e TP convidado virtual |
+| Sincronização | `src/lib/eom/proc/threading.c`, `src/lib/eom/proc/shared_futex.c` | Filas locais e adaptador futex compartilhado restrito |
+| Filesystem | `src/lib/eom/fs/path_resolver.c`, `src/lib/eom/fs/virtual_fs.c` | Tradução root/bind e filesystem Linux sintético |
+| Linkagem dinâmica | `src/lib/eom/core/elf/` and `src/lib/eom/bind/libc/` | Shims x86-64 confiáveis, símbolos, RELR/GNU hash e fallback libc limitado |
+| Gráficos/rede | `src/lib/eom/bind/graphics/`, `src/lib/eom/net/`, `src/lib/eom/bind/` | X11/GL, renderizador em software e netlink sintético |
 | Supervisão | `scripts/supervise.py` | Limites opcionais por amostragem e limpeza de grupos de processos |
 
 Interfaces compartilhadas ficam em `include/`; implementações ficam nos subsistemas de `src/`.

@@ -4,7 +4,7 @@
  * waiter parked forever and the alarm kills the test. Only the Darwin ulock
  * wait is race-free, so other hosts skip (77). */
 #define _GNU_SOURCE
-#include "threading.h"
+#include "eom/threading.h"
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>

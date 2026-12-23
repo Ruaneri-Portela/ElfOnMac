@@ -1,7 +1,7 @@
 /* Host test for the LDT capability probe. On x86-64 the answer depends on the
  * host (Rosetta may refuse it), so only the range and its stability are
  * asserted; on ARM64 the probe is not applicable. */
-#include "fs_ldt.h"
+#include "eom/fs_ldt.h"
 
 #include <assert.h>
 #include <stdio.h>

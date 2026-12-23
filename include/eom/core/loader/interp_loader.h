@@ -5,7 +5,7 @@
  * main image, patch its svc sites, and publish its entry/bias. Split out of
  * loader.c. */
 
-#include "elf.h"
+#include "eom/elf.h"
 #include <stddef.h>
 #include <stdint.h>
 

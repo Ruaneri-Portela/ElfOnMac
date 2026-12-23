@@ -1,9 +1,9 @@
 /* Dynamic-linker shim loading, extracted from loader.c. */
-#include "dyn_shims.h"
+#include "eom/core/loader/dyn_shims.h"
 
-#include "elf_image.h"
-#include "elfonmac.h"
-#include "src/lib/core/elf/dynamic_loader.h"
+#include "eom/core/loader/elf_image.h"
+#include "eom/elfonmac.h"
+#include "eom/core/elf/dynamic_loader.h"
 
 #include <stdio.h>
 #include <string.h>

@@ -1,11 +1,11 @@
 /* Loader option parsing, extracted from loader.c. */
-#include "options.h"
+#include "eom/core/loader/options.h"
 
-#include "cli.h"
-#include "elfonmac.h"
-#include "guest_paths.h"
-#include "linuxfs.h"
-#include "x18_abi.h"
+#include "eom/core/loader/cli.h"
+#include "eom/elfonmac.h"
+#include "eom/guest_paths.h"
+#include "eom/linuxfs.h"
+#include "eom/x18_abi.h"
 
 #include <errno.h>
 #include <stdio.h>

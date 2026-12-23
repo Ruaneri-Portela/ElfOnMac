@@ -15,10 +15,10 @@
  * xcb_shm_attach_fd. O XCB usa uma conexao propria: a libX11 nao acompanha
  * os numeros de sequencia de requests feitos por XCB na mesma conexao.
  */
-#include "x11_present.h"
-#include "x11_error_scope.h"
+#include "eom/x11_present.h"
+#include "eom/bind/graphics/x11_error_scope.h"
 
-#include "gpu_caps.h"
+#include "eom/bind/graphics/gpu_caps.h"
 
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
