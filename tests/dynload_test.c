@@ -27,11 +27,13 @@ static unsigned char bytes[2048];
 #define EOM_TEST_WRONG_MACHINE EM_X86_64
 #define EOM_TEST_RELATIVE R_AARCH64_RELATIVE
 #define EOM_TEST_JUMP_SLOT R_AARCH64_JUMP_SLOT
+#define EOM_TEST_ABS64 R_AARCH64_ABS64
 #else
 #define EOM_TEST_MACHINE EM_X86_64
 #define EOM_TEST_WRONG_MACHINE EM_AARCH64
 #define EOM_TEST_RELATIVE R_X86_64_RELATIVE
 #define EOM_TEST_JUMP_SLOT R_X86_64_JUMP_SLOT
+#define EOM_TEST_ABS64 R_X86_64_64
 #endif
 
 int arch_machine(void) { return EOM_TEST_MACHINE; }
@@ -78,7 +80,7 @@ static void fixture(int bad, int modern) {
       {.d_tag = DT_JMPREL, .d_un.d_ptr = VA + JMP},
       {.d_tag = DT_PLTRELSZ, .d_un.d_val = sizeof(Elf64_Rela)},
       {.d_tag = DT_PLTREL, .d_un.d_val = DT_RELA},
-      {.d_tag = modern ? DT_RELR : DT_DEBUG, .d_un.d_ptr = VA + 0x580},
+      {.d_tag = bad == 8 ? DT_NEEDED : modern ? DT_RELR : DT_DEBUG, .d_un.d_ptr = VA + 0x580},
       {.d_tag = modern ? DT_RELRSZ : DT_DEBUG, .d_un.d_val = modern ? 8 : 0},
       {.d_tag = modern ? DT_RELRENT : DT_DEBUG, .d_un.d_val = 8},
       {.d_tag = bad == 3 ? DT_DEBUG : DT_NULL},
@@ -143,7 +145,7 @@ int main(void) {
   assert(fd >= 0);
   FILE *f = fdopen(fd, "wb");
   assert(f);
-  for (int bad = 1; bad <= 7; bad++) {
+  for (int bad = 1; bad <= 8; bad++) {
     fixture(bad, 0);
     rewind(f);
     assert(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
@@ -182,6 +184,41 @@ int main(void) {
   memcpy(&actual, (void *)(uintptr_t)(more + 0x10), 8);
   assert(actual == more);
   unlink(modern);
+  /* A relocation against a not-yet-loaded object must retain its addend
+   * through the pending queue, not silently become a plain symbol value. */
+  char waiting[] = "/tmp/elfonmac-waiting-shim-XXXXXX";
+  char provider[] = "/tmp/elfonmac-provider-shim-XXXXXX";
+  fd = mkstemp(waiting);
+  assert(fd >= 0);
+  fixture(0, 0);
+  memcpy(bytes + STR, "\0wait\0late\0plt\0", 15);
+  Elf64_Sym imported;
+  memcpy(&imported, bytes + SYM + 2 * sizeof(imported), sizeof(imported));
+  imported.st_shndx = SHN_UNDEF;
+  imported.st_value = 0;
+  memcpy(bytes + SYM + 2 * sizeof(imported), &imported, sizeof(imported));
+  Elf64_Rela deferred = {.r_offset = VA + PLT,
+                         .r_info = ELF64_R_INFO(2, EOM_TEST_ABS64),
+                         .r_addend = 7};
+  memcpy(bytes + JMP, &deferred, sizeof(deferred));
+  assert(write(fd, bytes, sizeof(bytes)) == sizeof(bytes));
+  close(fd);
+  assert(elf_dyn_load(waiting) == 0);
+  uint64_t wait_slot = elf_dyn_resolve("wait");
+  assert(wait_slot && !elf_dyn_resolve("late"));
+  fd = mkstemp(provider);
+  assert(fd >= 0);
+  fixture(0, 0);
+  memcpy(bytes + STR, "\0give\0late\0plt\0", 15);
+  assert(write(fd, bytes, sizeof(bytes)) == sizeof(bytes));
+  close(fd);
+  assert(elf_dyn_load(provider) == 0);
+  uint64_t late = elf_dyn_resolve("late");
+  assert(late);
+  memcpy(&actual, (void *)(uintptr_t)(wait_slot + PLT - SLOT), 8);
+  assert(actual == late + 7);
+  unlink(waiting);
+  unlink(provider);
   puts("shim loader regression tests passed");
   return 0;
 }
