@@ -58,7 +58,13 @@ int main(void) {
   unsigned char one[2] = {0xff,0xaa};
   assert(!eom_vm_mincore_guest(m+sub,sub,one,sub));
   assert(one[0] <= 1 && one[1] == 0xaa);
-  assert(!eom_vm_unmap(m, span));
+  if (p > sub) {
+    m[0] = 19; m[sub] = 29;
+    assert(eom_vm_unmap_guest(m,sub,sub) == -1 && errno == ENOTSUP);
+    assert(eom_vm_unmap_guest(m+sub,sub,sub) == -1 && errno == ENOTSUP);
+    assert(m[0] == 19 && m[sub] == 29);
+  }
+  assert(!eom_vm_unmap_guest(m, span, sub));
   puts("sub-page protection keeps neighbours accessible");
   return 0;
 }

@@ -16,6 +16,7 @@ void eom_vm_erase_images(void);
 void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,
                  int noreplace);
 int eom_vm_unmap(void *addr,size_t len);
+int eom_vm_unmap_guest(void *addr,size_t len,size_t guest_page);
 int eom_vm_protect(void *addr,size_t len,int prot);
 int eom_vm_advise(void *addr,size_t len,int advice);
 int eom_vm_advise_guest(void *addr,size_t len,int advice,size_t guest_page);
