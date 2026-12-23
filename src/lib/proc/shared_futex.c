@@ -53,7 +53,7 @@ extern int __ulock_wake(uint32_t, void *, uint64_t);
 #endif
 
 #define EOM_SF_MAGIC 0x454f4d53u /* "EOMS" */
-#define EOM_SF_VERSION 2u
+#define EOM_SF_VERSION 3u
 #define EOM_SF_BUCKETS 256
 #define EOM_SF_SLOTS 512
 
@@ -77,6 +77,9 @@ typedef struct {
   _Atomic uint32_t bitset;
   _Atomic int32_t pid;
   _Atomic uint32_t bucket;
+  uint32_t leader; /* slot index + 1 for a vector, zero for a scalar */
+  uint32_t vector_index;
+  uint32_t selected; /* valid on the leader after claim */
 } eom_sf_slot;
 
 typedef struct {
@@ -163,7 +166,7 @@ static eom_sf_registry *sf_registry_locked(void) {
   if (g_reg_state)
     return g_reg_state > 0 ? g_reg : NULL;
   char path[1200];
-  snprintf(path, sizeof(path), "%s/eom-shared-futex-v2-%u.shm", g_dir,
+  snprintf(path, sizeof(path), "%s/eom-shared-futex-v3-%u.shm", g_dir,
            (unsigned)getuid());
   int fd = open(path, O_RDWR | O_CREAT, 0600);
   if (fd < 0) {
@@ -254,12 +257,14 @@ static int sf_alloc(eom_sf_registry *r) {
                         memory_order_relaxed);
   atomic_store_explicit(&s->next, 0, memory_order_relaxed);
   atomic_store_explicit(&s->wake, 0, memory_order_relaxed);
+  s->leader = s->vector_index = s->selected = 0;
   atomic_store_explicit(&s->state, EOM_SF_QUEUED, memory_order_relaxed);
   atomic_store_explicit(&s->pid, (int32_t)getpid(), memory_order_relaxed);
   return idx;
 }
 static void sf_free(eom_sf_registry *r, int idx) {
   eom_sf_slot *s = &r->slots[idx];
+  s->leader = 0;
   atomic_store_explicit(&s->state, EOM_SF_FREE, memory_order_relaxed);
   atomic_store_explicit(&s->next,
                         atomic_load_explicit(&r->free_head, memory_order_relaxed),
@@ -332,95 +337,132 @@ static int deadline_from(const struct timespec *timeout, int absolute,
 }
 
 /* ---- wait ---------------------------------------------------------- */
-static int sf_wait(uint32_t *addr, uint32_t val, const struct timespec *timeout,
-                   uint32_t bitset, int absolute, int realtime) {
-  eom_sf_registry *r = sf_registry();
-  if (!r)
-    return -2; /* registry unavailable */
+/* A single registration owns all its slots until it returns, including
+ * after a wake. A waker claims the whole group under the registry lock
+ * and publishes a selected index before waking the leader's word. */
+struct sf_wait_scope {
+  eom_sf_registry *r;
+  unsigned count;
+  int slots[128];
+};
+static void sf_release_locked(struct sf_wait_scope *scope) {
+  eom_sf_registry *r = scope->r;
+  for (unsigned i=0;i<scope->count;i++) {
+    int idx=scope->slots[i];
+    eom_sf_slot *s=&r->slots[idx];
+    if (atomic_load_explicit(&s->state,memory_order_relaxed)==EOM_SF_QUEUED)
+      sf_unlink(r,(int)atomic_load_explicit(&s->bucket,memory_order_relaxed),idx);
+    sf_free(r,idx);
+  }
+  scope->count=0;
+}
+static void sf_wait_cleanup(void *opaque) {
+  struct sf_wait_scope *scope=opaque;
+  sf_lock(scope->r);
+  sf_release_locked(scope);
+  sf_unlock(scope->r);
+}
+
+static int sf_wait_group(const struct eom_sf_vector *vec,unsigned nr,
+                         const struct timespec *timeout,uint32_t bitset,
+                         int absolute,int realtime) {
+  if (!vec || !nr || nr>128 || !bitset) return fail(EINVAL);
+  for(unsigned i=0;i<nr;i++) {
+    if (!vec[i].addr) return fail(EFAULT);
+    if ((uintptr_t)vec[i].addr&3) return fail(EINVAL);
+  }
+  eom_sf_registry *r=sf_registry();
+  if (!r) return fail(ENOSYS);
 #if defined(__APPLE__)
-  if (!__ulock_wait2)
-    return fail(ENOSYS);
+  if (!__ulock_wait2) return fail(ENOSYS);
 #endif
-  uint64_t deadline = 0;
-  int has_deadline = timeout != NULL;
-  if (has_deadline && deadline_from(timeout, absolute, realtime, &deadline))
+  uint64_t deadline=0;
+  int has_deadline=timeout!=NULL;
+  if (has_deadline && deadline_from(timeout,absolute,realtime,&deadline))
     return fail(EINVAL);
-  struct eom_sf_key key;
-  sf_key(addr, &key);
-  int bucket = (int)sf_hash(key);
-  int idx = -1;
+  struct eom_sf_key keys[128];
+  for(unsigned i=0;i<nr;i++) sf_key(vec[i].addr,&keys[i]);
+  struct sf_wait_scope scope={.r=r,.count=0};
   sf_lock(r);
-  if (atomic_load_explicit((_Atomic uint32_t *)addr, memory_order_acquire) != val) {
-    sf_unlock(r);
-    return fail(EAGAIN);
+  for(unsigned i=0;i<nr;i++) {
+    if (atomic_load_explicit((_Atomic uint32_t *)vec[i].addr,memory_order_acquire)!=vec[i].val) {
+      sf_unlock(r);
+      return fail(EAGAIN);
+    }
   }
-  idx = sf_alloc(r);
-  if (idx >= 0) {
-    eom_sf_slot *s = &r->slots[idx];
-    s->key = key;
-    atomic_store_explicit(&s->bitset, bitset, memory_order_relaxed);
-    sf_push(r, bucket, idx);
+  for(unsigned i=0;i<nr;i++) {
+    int idx=sf_alloc(r);
+    if(idx<0) {
+      sf_release_locked(&scope);
+      sf_unlock(r);
+      return fail(EAGAIN);
+    }
+    scope.slots[scope.count++]=idx;
+    eom_sf_slot *s=&r->slots[idx];
+    s->key=keys[i];
+    s->leader=nr>1?(uint32_t)scope.slots[0]+1:0;
+    s->vector_index=i;
+    atomic_store_explicit(&s->bitset,bitset,memory_order_relaxed);
+    sf_push(r,(int)sf_hash(keys[i]),idx);
   }
+  eom_sf_slot *leader=&r->slots[scope.slots[0]];
+  int result=-1,error=0;
+  /* No cancellation point occurs between unlock and cleanup registration. */
   sf_unlock(r);
-  if (idx < 0)
-    return fail(EAGAIN);
-  eom_sf_slot *s = &r->slots[idx];
+  pthread_cleanup_push(sf_wait_cleanup,&scope);
   for (;;) {
-    uint64_t rem = UINT64_MAX;
+    uint64_t rem=0;
+    sf_lock(r);
+    if (atomic_load_explicit(&leader->state,memory_order_acquire)==EOM_SF_CLAIMED) {
+      result=(int)leader->selected;
+      sf_unlock(r);
+      break;
+    }
     if (has_deadline) {
-      uint64_t now = mono_ns();
-      if (now >= deadline) {
-        sf_lock(r);
-        if (atomic_load_explicit(&s->state, memory_order_acquire) ==
-            EOM_SF_CLAIMED) {
-          sf_free(r, idx);
-          sf_unlock(r);
-          return 0;
-        }
-        sf_unlink(r, (int)atomic_load_explicit(&s->bucket, memory_order_relaxed), idx);
-        sf_free(r, idx);
+      uint64_t now=mono_ns();
+      if(now>=deadline) {
+        error=ETIMEDOUT;
+        sf_release_locked(&scope);
         sf_unlock(r);
-        return fail(ETIMEDOUT);
+        break;
       }
-      rem = deadline - now;
+      rem=deadline-now;
     }
+    sf_unlock(r);
 #if defined(__APPLE__)
-    int rc = __ulock_wait2(EOM_UL_SHARED, (void *)&s->wake, 0,
-                           has_deadline ? rem : 0, 0);
+    int rc=__ulock_wait2(EOM_UL_SHARED,(void *)&leader->wake,0,rem,0);
+    int saved=rc<0?(rc==-1?errno:-rc):rc;
+    /* Darwin's ulock can return EFAULT/EINTR as either negative errno
+     * or -1/errno. Positive returns are successful waiter counts. */
 #elif defined(__linux__)
-    struct timespec rel = { (time_t)(rem / 1000000000ull),
-                            (long)(rem % 1000000000ull) };
-    int rc = (int)syscall(SYS_futex, (uint32_t *)&s->wake, EOM_FUTEX_WAIT,
-                          0, has_deadline ? &rel : NULL, NULL, 0);
+    struct timespec rel={(time_t)(rem/1000000000ull),(long)(rem%1000000000ull)};
+    int rc=(int)syscall(SYS_futex,(uint32_t *)&leader->wake,EOM_FUTEX_WAIT,
+                        0,has_deadline?&rel:NULL,NULL,0);
+    int saved=errno;
 #else
-    int rc = -1;
-    errno = ENOSYS;
+    int rc=-1,saved=ENOSYS;
 #endif
-    int saved = errno;
+    if (rc>=0 || saved==EAGAIN || saved==ETIMEDOUT) continue;
     sf_lock(r);
-    if (atomic_load_explicit(&s->state, memory_order_acquire) ==
-        EOM_SF_CLAIMED) {
-      sf_free(r, idx);
-      sf_unlock(r);
-      return 0;
-    }
+    if(atomic_load_explicit(&leader->state,memory_order_acquire)==EOM_SF_CLAIMED)
+      result=(int)leader->selected;
+    else error=saved;
+    sf_release_locked(&scope);
     sf_unlock(r);
-    if (rc >= 0 || saved == EAGAIN || saved == ETIMEDOUT)
-      continue;
-    /* Preserve EINTR for the syscall dispatcher, which handles SA_RESTART. */
-    errno = saved;
-    sf_lock(r);
-    if (atomic_load_explicit(&s->state, memory_order_acquire) ==
-        EOM_SF_CLAIMED) {
-      sf_free(r, idx);
-      sf_unlock(r);
-      return 0;
-    }
-    sf_unlink(r, (int)atomic_load_explicit(&s->bucket, memory_order_relaxed), idx);
-    sf_free(r, idx);
-    sf_unlock(r);
-    return fail(saved);
+    break;
   }
+  pthread_cleanup_pop(1);
+  return result>=0?result:fail(error?error:EINTR);
+}
+
+static int sf_wait(uint32_t *addr,uint32_t val,const struct timespec *timeout,
+                   uint32_t bitset,int absolute,int realtime) {
+  const struct eom_sf_vector v={addr,val};
+  return sf_wait_group(&v,1,timeout,bitset,absolute,realtime);
+}
+int eom_shared_futex_waitv(const struct eom_sf_vector *vec,unsigned nr,
+                           const struct timespec *deadline,int realtime) {
+  return sf_wait_group(vec,nr,deadline,UINT32_MAX,1,realtime);
 }
 
 /* ---- wake / requeue ------------------------------------------------ */
@@ -446,12 +488,31 @@ static void sf_claim_locked(eom_sf_registry *r, int bucket, struct eom_sf_key ad
       link = &s->next;
       continue;
     }
-    atomic_store_explicit(link,
-                          atomic_load_explicit(&s->next, memory_order_relaxed),
-                          memory_order_release);
-    atomic_store_explicit(&s->state, EOM_SF_CLAIMED, memory_order_release);
-    atomic_store_explicit(&s->wake, 1, memory_order_release);
-    out->idx[out->n++] = (int)(cur - 1);
+    if (s->leader) {
+      uint32_t group=s->leader;
+      eom_sf_slot *leader=&r->slots[group-1];
+      leader->selected=s->vector_index;
+      /* Remove every registration before exposing the wake. This also
+       * makes duplicate keys count as one logical waiter. */
+      for(int i=0;i<EOM_SF_SLOTS;i++) {
+        eom_sf_slot *member=&r->slots[i];
+        if(member->leader!=group ||
+           atomic_load_explicit(&member->state,memory_order_relaxed)!=EOM_SF_QUEUED)
+          continue;
+        sf_unlink(r,(int)atomic_load_explicit(&member->bucket,memory_order_relaxed),i);
+        atomic_store_explicit(&member->state,EOM_SF_CLAIMED,memory_order_release);
+      }
+      atomic_store_explicit(&leader->wake,1,memory_order_release);
+      out->idx[out->n++]=(int)group-1;
+      link=&r->buckets[bucket].head;
+    } else {
+      atomic_store_explicit(link,
+                            atomic_load_explicit(&s->next, memory_order_relaxed),
+                            memory_order_release);
+      atomic_store_explicit(&s->state, EOM_SF_CLAIMED, memory_order_release);
+      atomic_store_explicit(&s->wake, 1, memory_order_release);
+      out->idx[out->n++] = (int)(cur - 1);
+    }
   }
 }
 static void sf_wake_claimed(eom_sf_registry *r, eom_sf_claimed *c) {
@@ -568,6 +629,10 @@ static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
   if (op > EOM_FUTEX_OP_XOR || cmp > EOM_FUTEX_OP_CMP_GE)
     return fail(ENOSYS);
   if (nr_wake2 > INT32_MAX) return fail(EINVAL);
+  struct eom_sf_key key, key2;
+  sf_key(addr, &key);
+  sf_key(addr2, &key2);
+  int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
   sf_lock(r);
   uint32_t old = 0, neu = 0;
   for (;;) {
@@ -596,10 +661,6 @@ static int sf_wake_op(uint32_t *addr, uint32_t nr_wake, uint32_t nr_wake2,
   default: sf_unlock(r); return fail(ENOSYS);
   }
   eom_sf_claimed c = {.n = 0};
-  struct eom_sf_key key, key2;
-  sf_key(addr, &key);
-  sf_key(addr2, &key2);
-  int b1 = (int)sf_hash(key), b2 = (int)sf_hash(key2);
   sf_claim_locked(r, b1, key, nr_wake, UINT32_MAX, &c);
   if (cond)
     sf_claim_locked(r, b2, key2, nr_wake2, UINT32_MAX, &c);

@@ -7,19 +7,28 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define EOM_THREAD_MAPPINGS 8
-struct mapping { void *base; size_t length; };
 struct reap_record {
   pthread_t thread;
-  unsigned count;
-  struct mapping mappings[EOM_THREAD_MAPPINGS];
+  struct eom_native_mapping_set set;
 };
-static _Thread_local struct reap_record owned;
+static _Thread_local struct eom_native_mapping_set owned;
 
 void eom_native_thread_track_mapping(void *base, size_t length) {
   if (!base || base == MAP_FAILED || !length || owned.count >= EOM_THREAD_MAPPINGS)
     _exit(127);
-  owned.mappings[owned.count++] = (struct mapping){base, length};
+  owned.mappings[owned.count++] = (struct eom_native_mapping){base, length};
+}
+
+void eom_native_thread_take_mappings(struct eom_native_mapping_set *out) {
+  if(!out)return;
+  *out=owned;
+  owned.count=0;
+}
+void eom_native_thread_release_mappings(struct eom_native_mapping_set *set) {
+  if(!set)return;
+  for(unsigned i=0;i<set->count;i++)
+    munmap(set->mappings[i].base,set->mappings[i].length);
+  set->count=0;
 }
 
 static void *reap_main(void *arg) {
@@ -27,8 +36,7 @@ static void *reap_main(void *arg) {
   /* The target may be executing on any of these mappings until its host
    * pthread has exited. Never release them merely on guest CLEARTID. */
   if (pthread_join(record->thread, NULL) == 0) {
-    for (unsigned i = 0; i < record->count; ++i)
-      munmap(record->mappings[i].base, record->mappings[i].length);
+    eom_native_thread_release_mappings(&record->set);
   } else {
     /* Ownership cannot be established; fail safe and retain mappings. */
     (void)pthread_detach(record->thread);
@@ -44,7 +52,7 @@ int eom_native_thread_schedule_reap(void) {
     (void)pthread_detach(self);
     return -1;
   }
-  *record = owned;
+  record->set = owned;
   record->thread = self;
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) != 0) {

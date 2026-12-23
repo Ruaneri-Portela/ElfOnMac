@@ -498,8 +498,9 @@ int eom_main(int argc, const char **argv) {
     EOM_READ_TP(g_host_tp);
 
   }
-  /* TLS emulado do convidado: precisa existir antes de construir os
-   * trampolines, que embutem o TP do host e o ultimo TP valido do convidado. */
+#endif
+  /* AArch64 uses TLS above TP; x86-64 Variant II uses TLS below TP.
+   * Both stub paths share the centered 1 MiB reservation. */
   {
     void *tls = mmap(NULL, 1ULL << 20, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -507,8 +508,10 @@ int eom_main(int argc, const char **argv) {
       die("mmap guest tls");
     g_guest_tp = (uintptr_t)tls + (1ULL << 19);
     g_guest_tp_good = g_guest_tp;
-  }
+#if defined(__x86_64__)
+    *(uintptr_t *)g_guest_tp=g_guest_tp;
 #endif
+  }
   g_loader_path = loader_path_saved;
   if (argc > 1 && !exec_mode)
     g_guest_elf = argv[1];

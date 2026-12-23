@@ -59,11 +59,17 @@ eom_regression(ldt_probe ldt_probe_test.c ${EOM_ROOT}/src/lib/engine/native/amd6
 eom_regression(aot_cache aot_cache_test.c ${EOM_ROOT}/src/lib/engine/native/amd64/aot_cache.c)
 eom_regression(host_compat host_compat_test.c ${EOM_ROOT}/src/lib/sys/host_compat.c)
 eom_regression(elf_reloc elf_reloc_test.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
+eom_regression(guest_tls_layout guest_tls_layout_test.c)
 eom_regression(dynload dynload_test.c dynload_tls_stub.c ${EOM_ROOT}/src/lib/core/elf/dynamic_loader.c ${EOM_ROOT}/src/lib/core/elf/relocation.c)
 eom_regression(software_gl software_gl_test.c ${EOM_ROOT}/src/lib/bind/graphics/software_renderer.c)
 target_link_libraries(software_gl_test PRIVATE m)
 if(X11_INCLUDE_DIR AND X11_LIBRARY AND XEXT_LIBRARY)
+  eom_regression(x11_error_scope x11_error_scope_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/x11_error_scope.c)
+  target_include_directories(x11_error_scope_test PRIVATE ${X11_INCLUDE_DIR} ${X11_PROTO_INCLUDE_DIR})
+  target_link_libraries(x11_error_scope_test PRIVATE ${X11_LIBRARY})
   eom_regression(x11_present x11_present_test.c
+    ${EOM_ROOT}/src/lib/bind/graphics/x11_error_scope.c
     ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c)
   set_tests_properties(x11_present_regression PROPERTIES SKIP_RETURN_CODE 77)

@@ -144,3 +144,8 @@ Do not silently re-enable a disabled workflow.
   original SPS/PPS does not change it. This is the documented B-frame
   limitation of the VA-API row; software decode (`--hwdec=no`) is unaffected,
   and `--hwdec=vaapi-copy` falls back to software.
+
+
+### Runtime coverage update
+
+The v3 futex broker implements all-shared `waitv`; mixed vectors, PI, owner-death robustness and signal conformance remain incomplete. The layout change requires matching broker versions across processes. Stub TLS supports Variant I/II with static layout frozen at first pthread creation and experimental x86-64 shim IFUNC (`EOM_SHIM_IFUNC=1`). OpenGL, GLX and the presenter use coordinated Xlib error scopes; this does not eliminate readback. Subpage parity, general dynamic TLS, full IFUNC, zero-copy and Native/HVF unification remain incomplete. New regressions require native Darwin validation.

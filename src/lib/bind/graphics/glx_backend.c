@@ -16,6 +16,7 @@
  *    janela do convidado continua valida nessa conexao.
  */
 #include "glx_backend.h"
+#include "x11_error_scope.h"
 
 #include "gpu_caps.h"
 
@@ -153,6 +154,7 @@ static Display *(*x_open_display)(const char *);
 static int (*x_close_display)(Display *);
 static XErrorHandler (*x_set_error_handler)(XErrorHandler);
 static int (*x_sync)(Display *, Bool);
+static void (*x_lock_display)(Display *),(*x_unlock_display)(Display *);
 static Status (*x_get_window_attributes)(Display *, Window, XWindowAttributes *);
 static VisualID (*x_visual_id_from_visual)(Visual *);
 static Visual *(*x_default_visual)(Display *, int);
@@ -197,13 +199,11 @@ const char *eom_glx_last_error(void) { return g_last_error; }
 const char *eom_glx_renderer(void) { return g_renderer[0] ? g_renderer : NULL; }
 const char *eom_glx_version(void) { return g_version[0] ? g_version : NULL; }
 
-/* Scoped X error handler on the GLX connection. XSetErrorHandler is global
- * per Xlib image; the backend serializes its GLX calls with g_glx_lock. */
-static int g_probe_xerror;
-static int probe_error_handler(Display *dpy, XErrorEvent *ev) {
-  (void)dpy;
-  g_probe_xerror = ev->error_code;
-  return 0;
+static void glx_error_begin(eom_x11_error_scope *trap,Display *dpy) {
+  if(x_set_error_handler&&x_sync){
+    eom_x11_error_api api={x_set_error_handler,x_sync,x_lock_display,x_unlock_display};
+    eom_x11_error_begin(trap,dpy,&api);
+  }else eom_x11_error_begin(trap,dpy,NULL);
 }
 
 /* GLX loses rendering silently when the drawable was created by a different
@@ -370,6 +370,8 @@ int eom_glx_init(Display *dpy) {
     load_x_symbol((void **)&x_close_display, "XCloseDisplay");
     load_x_symbol((void **)&x_set_error_handler, "XSetErrorHandler");
     load_x_symbol((void **)&x_sync, "XSync");
+    load_x_symbol((void **)&x_lock_display,"XLockDisplay");
+    load_x_symbol((void **)&x_unlock_display,"XUnlockDisplay");
     load_x_symbol((void **)&x_get_window_attributes, "XGetWindowAttributes");
     load_x_symbol((void **)&x_visual_id_from_visual, "XVisualIDFromVisual");
     load_x_symbol((void **)&x_default_visual, "XDefaultVisual");
@@ -432,19 +434,11 @@ int eom_glx_init(Display *dpy) {
  * handler exit the process. */
 static int window_attributes(Display *dpy, Window win, XWindowAttributes *attr) {
   for (int attempt = 0; attempt < 20; attempt++) {
-    g_probe_xerror = 0;
-    XErrorHandler old = x_set_error_handler ? x_set_error_handler(probe_error_handler)
-                                            : XSetErrorHandler(probe_error_handler);
+    eom_x11_error_scope trap;
+    glx_error_begin(&trap,dpy);
     Status ok = x_get_window_attributes ? x_get_window_attributes(dpy, win, attr)
                                         : XGetWindowAttributes(dpy, win, attr);
-    if (x_sync)
-      x_sync(dpy, False);
-    else
-      XSync(dpy, False);
-    if (x_set_error_handler)
-      x_set_error_handler(old);
-    else
-      XSetErrorHandler(old);
+    int g_probe_xerror=eom_x11_error_end(&trap);
     if (ok && !g_probe_xerror && attr->visual)
       return 1;
     usleep(1000);
@@ -527,17 +521,9 @@ static GLXFBConfig choose_config(Display *dpy, Window win, unsigned long visual_
 /* Syncs the GLX connection under the probe handler and returns the X error
  * code seen since the last reset (0 = none). Debug aid for context setup. */
 static int probe_sync(Display *dpy) {
-  g_probe_xerror = 0;
-  XErrorHandler old = x_set_error_handler ? x_set_error_handler(probe_error_handler)
-                                          : XSetErrorHandler(probe_error_handler);
-  if (x_sync)
-    x_sync(dpy, False);
-  else
-    XSync(dpy, False);
-  if (x_set_error_handler)
-    x_set_error_handler(old);
-  else
-    XSetErrorHandler(old);
+  eom_x11_error_scope trap;
+  glx_error_begin(&trap,dpy);
+  int g_probe_xerror=eom_x11_error_end(&trap);
   return g_probe_xerror;
 }
 
@@ -577,18 +563,10 @@ static void capture_strings(void) {
 
 /* Binds the slot's context to a drawable with scoped X error handling. */
 static int bind_drawable(glx_context_slot *slot, GLXDrawable drawable) {
-  g_probe_xerror = 0;
-  XErrorHandler old = x_set_error_handler ? x_set_error_handler(probe_error_handler)
-                                          : XSetErrorHandler(probe_error_handler);
+  eom_x11_error_scope trap;
+  glx_error_begin(&trap,slot->dpy);
   int made = p_make_current(slot->dpy, drawable, slot->ctx);
-  if (x_sync)
-    x_sync(slot->dpy, False);
-  else
-    XSync(slot->dpy, False);
-  if (x_set_error_handler)
-    x_set_error_handler(old);
-  else
-    XSetErrorHandler(old);
+  int g_probe_xerror=eom_x11_error_end(&trap);
   if (!made || g_probe_xerror)
     return 0;
   slot->drawable = drawable;
@@ -795,9 +773,8 @@ int eom_glx_make_current_visual(Display *dpy, Window win, int core_request,
       pthread_mutex_unlock(&g_glx_lock);
       return 0;
     }
-    g_probe_xerror = 0;
-    XErrorHandler old = x_set_error_handler ? x_set_error_handler(probe_error_handler)
-                                            : XSetErrorHandler(probe_error_handler);
+    eom_x11_error_scope trap;
+    glx_error_begin(&trap,gdp);
     if (core_request && p_create_context_attribs) {
       int attribs[] = {GLX_CONTEXT_MAJOR_VERSION_ARB, 4, GLX_CONTEXT_MINOR_VERSION_ARB, 1,
                        GLX_CONTEXT_PROFILE_MASK_ARB, GLX_CONTEXT_CORE_PROFILE_BIT_ARB,
@@ -834,14 +811,7 @@ int eom_glx_make_current_visual(Display *dpy, Window win, int core_request,
         fprintf(stderr, "[EOM-GLX] legacy ctx=%p pre-sync xerror=%d\n", (void *)slot->ctx,
                 probe_sync(gdp));
     }
-    if (x_sync)
-      x_sync(gdp, False);
-    else
-      XSync(gdp, False);
-    if (x_set_error_handler)
-      x_set_error_handler(old);
-    else
-      XSetErrorHandler(old);
+    int g_probe_xerror=eom_x11_error_end(&trap);
     if (!slot->ctx || g_probe_xerror) {
       set_error("GLX context creation failed (ctx=%p xerror=%d core=%d)", (void *)slot->ctx,
                 g_probe_xerror, core_request);
@@ -1006,19 +976,10 @@ int eom_glx_swap(void) {
   }
   int swap_xerror = 0;
   if (g_trace_swaps) {
-    g_probe_xerror = 0;
-    XErrorHandler old = x_set_error_handler ? x_set_error_handler(probe_error_handler)
-                                            : XSetErrorHandler(probe_error_handler);
+    eom_x11_error_scope trap;
+    glx_error_begin(&trap,slot->dpy);
     p_swap_buffers(slot->dpy, slot->drawable);
-    if (x_sync)
-      x_sync(slot->dpy, False);
-    else
-      XSync(slot->dpy, False);
-    swap_xerror = g_probe_xerror;
-    if (x_set_error_handler)
-      x_set_error_handler(old);
-    else
-      XSetErrorHandler(old);
+    swap_xerror=eom_x11_error_end(&trap);
   } else {
     p_swap_buffers(slot->dpy, slot->drawable);
   }
