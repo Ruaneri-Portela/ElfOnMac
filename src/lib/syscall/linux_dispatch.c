@@ -16171,10 +16171,8 @@ long hook_keyctl(int op, unsigned long a2, unsigned long a3, unsigned long a4, u
   }
 }
 
-/* ---- futex_waitv: espera no primeiro futex pronto -------------------
- * struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 reserved; }.
- * O Darwin nao espera em varios enderecos: rodamos em fatias de 10 ms por
- * waiter, rechecando os valores entre elas. O timeout e absoluto. */
+/* ---- futex_waitv: atomic registration of local or shared vectors.
+ * Mixed local/shared vectors require a unified queue and remain unsupported. */
 struct eom_futex_waitv {
   uint64_t val;
   uint64_t uaddr;
@@ -16226,19 +16224,27 @@ long hook_futex_waitv(void *waiters, unsigned nr, unsigned flags,
                       timeout ? &deadline : NULL, NULL, -1);
   }
   struct eom_futex_vector vec[128];
+  struct eom_sf_vector shared_vec[128];
+  unsigned shared_count=0;
   for (unsigned i = 0; i < nr; i++) {
-    /* A process-shared vector needs one atomic registration across broker
-     * slots. Do not fake that guarantee with sequential timed sleeps. */
     if (!(w[i].flags & FUTEX_PRIVATE_FLAG)) {
       int shared = eom_vm_futex_shared((void *)(uintptr_t)w[i].uaddr);
       if (shared < 0) return -14;
-      if (shared) return -38;
+      shared_count += shared != 0;
     }
     vec[i] = (struct eom_futex_vector){(uint32_t *)(uintptr_t)w[i].uaddr,
                                       (uint32_t)w[i].val};
+    shared_vec[i]=(struct eom_sf_vector){vec[i].addr,vec[i].val};
   }
+  if (shared_count && shared_count != nr) return -38;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   elf_futex_set_tid(g_guest_tid ? g_guest_tid : (int)getpid());
+  if (shared_count) {
+    const char *session=eom_tmp_root();
+    if ((!session || !*session) && eom_tmp_init(NULL)==0) session=eom_tmp_root();
+    eom_shared_futex_set_dir(session && *session ? session : "/tmp");
+    return RET(eom_shared_futex_waitv(shared_vec,nr,timeout?&deadline:NULL,clkid==0));
+  }
   return elf_futex_waitv(vec, nr, timeout ? &deadline : NULL, hc);
 }
 
