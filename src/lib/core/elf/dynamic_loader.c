@@ -38,6 +38,11 @@
 #define EOM_R_TLS_DTPREL64 R_AARCH64_TLS_DTPREL64
 #define EOM_R_TLS_TPREL64 R_AARCH64_TLS_TPREL64
 #define EOM_R_TLSDESC R_AARCH64_TLSDESC
+#else
+#define EOM_R_TLS_DTPMOD64 R_X86_64_DTPMOD64
+#define EOM_R_TLS_DTPREL64 R_X86_64_DTPOFF64
+#define EOM_R_TLS_TPREL64 R_X86_64_TPOFF64
+#define EOM_R_TLSDESC R_X86_64_TLSDESC
 #endif
 /* TLS relocations are delegated to the libc stub's module registry when it
  * is active. Installed through pointers: this object must not create a link
@@ -482,10 +487,8 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
     uint64_t index = ELF64_R_SYM(r.r_info);
     if (type == EOM_R_NONE) continue;
     size_t width = sizeof(uint64_t);
-#if defined(__arm64__) || defined(__aarch64__)
     if (type == EOM_R_TLSDESC)
       width = 2 * sizeof(uint64_t);
-#endif
     void *site = image_ptr(so, r.r_offset, width);
     if (!site || !loaded_range(ph, n, r.r_offset, width, PF_W) ||
         (r.r_offset < va + bytes && va < r.r_offset + width)) {
@@ -529,11 +532,11 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
         continue;
       }
       value += addend;
-#if defined(__arm64__) || defined(__aarch64__)
     } else if (type == EOM_R_TLS_TPREL64 || type == EOM_R_TLS_DTPMOD64 ||
                type == EOM_R_TLS_DTPREL64 || type == EOM_R_TLSDESC) {
       if (index >= so->nsym) return -1;
       const Elf64_Sym *s = &so->sym[index];
+      if(index && ELF64_ST_TYPE(s->st_info)!=STT_TLS) return -1;
       /* Symbol index 0 means "no symbol": the TLS offset is in the
        * addend relative to this object's TLS block (TLSDESC local form). */
       int defined = index == 0 ? 1 : (s->st_shndx != SHN_UNDEF);
@@ -548,7 +551,6 @@ static int relocate_table(so_t *so, const Elf64_Phdr *ph, unsigned n,
           return -1;
       }
       continue;
-#endif
     } else {
       if (getenv("ELFONMAC_DEBUG"))
         fprintf(stderr, "[DYN] unsupported relocation: %u\n", type);
@@ -786,10 +788,12 @@ int elf_dyn_load(const char *path) {
       uint64_t align = ph[i].p_align;
       if (so.tls_id || ph[i].p_filesz > ph[i].p_memsz ||
           (align && (align & (align - 1))) ||
-          !loaded_range(ph, eh.e_phnum, ph[i].p_vaddr, ph[i].p_memsz, PF_R))
+          ph[i].p_memsz>UINT64_MAX-ph[i].p_vaddr ||
+          (ph[i].p_filesz&&!loaded_range(ph,eh.e_phnum,ph[i].p_vaddr,ph[i].p_filesz,PF_R)))
         goto done;
-      const uint8_t *img = image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz);
-      if (!img) goto done;
+      const uint8_t *img=ph[i].p_filesz?image_ptr(&so,ph[i].p_vaddr,ph[i].p_filesz):
+          (const uint8_t *)(uintptr_t)ph[i].p_vaddr;
+      if (ph[i].p_filesz&&!img) goto done;
       so.tls_id = elf_tls_module_add(img, ph[i].p_filesz, ph[i].p_memsz,
                                     align, (const uint8_t *)so.sym,
                                     (const uint8_t *)so.str, so.strsz,
