@@ -2344,6 +2344,40 @@ void eom_set_guest_sig_interrupt(int (*fn)(void)) { g_guest_sig_interrupt = fn; 
 long hook_futex(void *uaddr, int op, int val, void *timeout, void *uaddr2, int val3) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   frame_check("futex");
+  /* Reject invalid pointers before debug logging or atomics can fault on
+   * the host. Mach checks cover stack/image addresses outside the dynamic
+   * VM registry; registered byte-range checks avoid a Mach call in the
+   * usual heap case. This is validation, not a concurrent unmap barrier. */
+  int base_op = op & 127;
+  if (!uaddr) return -14;
+  if ((uintptr_t)uaddr & 3) return -22;
+  int needs_write = base_op == FUTEX_LOCK_PI || base_op == FUTEX_UNLOCK_PI ||
+                    base_op == FUTEX_TRYLOCK_PI;
+  if (!(needs_write ? eom_vm_can_write(uaddr, 4) : eom_vm_can_read(uaddr, 4)) &&
+      !eom_proc_vm_addr_ok((uintptr_t)uaddr, 4, needs_write))
+    return -14;
+  if (base_op == FUTEX_REQUEUE || base_op == FUTEX_CMP_REQUEUE ||
+      base_op == FUTEX_WAKE_OP || base_op == FUTEX_WAIT_REQUEUE_PI ||
+      base_op == FUTEX_CMP_REQUEUE_PI) {
+    if (!uaddr2) return -14;
+    if ((uintptr_t)uaddr2 & 3) return -22;
+    int write2 = base_op == FUTEX_WAKE_OP || base_op == FUTEX_WAIT_REQUEUE_PI ||
+                 base_op == FUTEX_CMP_REQUEUE_PI;
+    if (!(write2 ? eom_vm_can_write(uaddr2, 4) : eom_vm_can_read(uaddr2, 4)) &&
+        !eom_proc_vm_addr_ok((uintptr_t)uaddr2, 4, write2))
+      return -14;
+  }
+  struct timespec safe_timeout;
+  if (timeout && (base_op == FUTEX_WAIT || base_op == FUTEX_WAIT_BITSET ||
+                  base_op == FUTEX_LOCK_PI || base_op == FUTEX_WAIT_REQUEUE_PI)) {
+    if (!eom_vm_can_read(timeout, sizeof(safe_timeout)) &&
+        !eom_proc_vm_addr_ok((uintptr_t)timeout, sizeof(safe_timeout), 0))
+      return -14;
+    memcpy(&safe_timeout, timeout, sizeof(safe_timeout));
+    if (safe_timeout.tv_sec < 0 || safe_timeout.tv_nsec < 0 ||
+        safe_timeout.tv_nsec >= 1000000000L) return -22;
+    timeout = &safe_timeout;
+  }
   elf_futex_set_tid(g_guest_tid ? g_guest_tid : (int)getpid());
   /* The futex watchdog reports the guest call site: hand it the saved x30
    * and guest SP of this svc frame. */
@@ -13692,7 +13726,7 @@ long hook_munmap_g(void *addr, size_t len) {
     static __thread _Alignas(16) uint8_t landing[16384];
     uint8_t *marker = landing + sizeof(landing) - 16;
     memcpy(marker, (void *)(uintptr_t)frame[480 / 8], 16);
-    long rc = RET(eom_vm_unmap(addr, len));
+    long rc = RET(eom_vm_unmap_guest(addr, len, g_guest_page_size));
     if (!rc) {
       frame[480 / 8] = (uintptr_t)marker;
       if ((uintptr_t)g_clear_child_tid - (uintptr_t)addr < len)
@@ -13701,7 +13735,7 @@ long hook_munmap_g(void *addr, size_t len) {
     return rc;
   }
 #endif
-  return RET(eom_vm_unmap(addr, len));
+  return RET(eom_vm_unmap_guest(addr, len, g_guest_page_size));
 }
 long hook_mprotect_g(void *addr, size_t len, int prot) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
