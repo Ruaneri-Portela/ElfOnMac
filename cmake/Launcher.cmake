@@ -10,6 +10,7 @@ set(COMMON_SOURCES
   src/lib/proc/shared_futex.c
   src/lib/bind/graphics/opengl.c
   src/lib/bind/graphics/x11_present.c
+  src/lib/bind/graphics/x11_error_scope.c
   src/lib/bind/graphics/gpu_caps.c
   src/lib/bind/graphics/glx_backend.c
 
