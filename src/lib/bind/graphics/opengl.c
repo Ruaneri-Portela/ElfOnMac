@@ -10,6 +10,7 @@
 #include "elfonmac.h"
 #include "x11_window.h"
 #include "x11_present.h"
+#include "x11_error_scope.h"
 #include "gpu_caps.h"
 #include "glx_backend.h"
 #include "opencl_memory.h"
@@ -135,23 +136,15 @@ static unsigned long g_glx_visual_hint;
 static Display *xdisplay;
 static int ensure_xdisplay(void);
 static Window xwindow;
-static int g_x11_quiet_error;
-static int x11_quiet_error(Display *d, XErrorEvent *e) {
-  (void)d;
-  (void)e;
-  g_x11_quiet_error = 1;
-  return 0;
-}
 /* Query attributes of a guest-provided id. A non-XID (EGL pbuffer sentinel,
  * stale surface) would otherwise hit Xlib's default handler and exit. */
 static Status x11_window_attributes_quiet(Display *dpy, Window window,
                                          XWindowAttributes *attr) {
-  XErrorHandler old = XSetErrorHandler(x11_quiet_error);
-  g_x11_quiet_error = 0;
-  Status ok = XGetWindowAttributes(dpy, window, attr);
-  XSync(dpy, False);
-  XSetErrorHandler(old);
-  return ok && !g_x11_quiet_error;
+  eom_x11_error_scope trap;
+  eom_x11_error_begin(&trap,dpy,NULL);
+  Status ok=XGetWindowAttributes(dpy,window,attr);
+  int error=eom_x11_error_end(&trap);
+  return ok&&!error;
 }
 static int win_w = 640, win_h = 480;
 /* Defined with the core FBO helpers below; used by the present path earlier. */
@@ -4984,13 +4977,12 @@ static int window_bounds_query(uint64_t window, uint32_t *width,
   Window root;
   int x, y;
   unsigned int w = 0, h = 0, border = 0, depth = 0;
-  XErrorHandler old_handler = XSetErrorHandler(x11_quiet_error);
-  g_x11_quiet_error = 0;
+  eom_x11_error_scope trap;
+  eom_x11_error_begin(&trap,xdisplay,NULL);
   Status ok = XGetGeometry(xdisplay, (Window)window, &root, &x, &y, &w, &h,
                            &border, &depth);
-  XSync(xdisplay, False);
-  XSetErrorHandler(old_handler);
-  if (!ok || g_x11_quiet_error)
+  int error=eom_x11_error_end(&trap);
+  if (!ok || error)
     return 0;
   if (!w || !h || w > 4096 || h > 4096)
     return 0;
