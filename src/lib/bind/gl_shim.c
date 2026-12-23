@@ -454,8 +454,13 @@ int glXMakeCurrent(void *d,Window w,GLXContext c){
   int sr = -1;
   if (x_sync_fn || load_x_sync())
     sr = x_sync_fn(d, 0);
+  /* EGL_MAKECURRENT carries an offscreen marker in arg 1, not a visual:
+   * passing the visual id there made a windowed GLX drawable look like a
+   * pbuffer and the presenter lost the window. */
   u32 op = c == EOM_CORE_CONTEXT ? EGL_MAKECURRENT : MAKECURRENT;
-  int r1 = (int)gl_call(op, (u64)w, eom_last_visualid, (u64)(long)sr, 0, 0, 0);
+  int r1 = op == EGL_MAKECURRENT
+      ? (int)gl_call(op, (u64)w, 0, 0, 0, 0, 0)
+      : (int)gl_call(op, (u64)w, eom_last_visualid, (u64)(long)sr, 0, 0, 0);
   int r2 = r1 ? (int)gl_call(GLX_BIND, (u64)d, (u64)w, (u64)c, 0, 0, 0) : 0;
   glx_trace("glXMakeCurrent-r", r1, r2);
   return r1 && r2;

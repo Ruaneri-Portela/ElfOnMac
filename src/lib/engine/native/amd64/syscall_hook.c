@@ -385,12 +385,20 @@ static size_t emit_hook_trampoline(uint8_t *dst, size_t cap, uintptr_t getter,
                                    uintptr_t dispatch, uint64_t context,
                                    unsigned result_slot, uintptr_t ret,
                                    const uint8_t *tail, size_t tail_len,
-                                   uintptr_t *tail_pc) {
+                                   uintptr_t *tail_pc, int int_only) {
   if (hook_stack_leaf_enabled)
-    return eom_x86_emit_leaf(dst, cap, (uintptr_t)eom_x86_hook_stack_leaf,
-                             dispatch, context, result_slot, ret, tail, tail_len, tail_pc);
-  return eom_x86_emit(dst, cap, getter, dispatch, context, result_slot, ret,
-                      tail, tail_len, tail_pc);
+    return int_only
+               ? eom_x86_emit_leaf_int(dst, cap, (uintptr_t)eom_x86_hook_stack_leaf,
+                                       dispatch, context, result_slot, ret, tail,
+                                       tail_len, tail_pc)
+               : eom_x86_emit_leaf(dst, cap, (uintptr_t)eom_x86_hook_stack_leaf,
+                                   dispatch, context, result_slot, ret, tail,
+                                   tail_len, tail_pc);
+  return int_only
+             ? eom_x86_emit_int(dst, cap, getter, dispatch, context,
+                                result_slot, ret, tail, tail_len, tail_pc)
+             : eom_x86_emit(dst, cap, getter, dispatch, context, result_slot,
+                            ret, tail, tail_len, tail_pc);
 }
 
 /* A bridged guest signal handler can run while hook_syscall_dispatch owns a
@@ -1501,7 +1509,7 @@ static uint8_t *build_trampoline(uint64_t hook_stack,uint64_t ret,
   uintptr_t tail_pc;
   size_t n=emit_hook_trampoline(start,(size_t)(jit_base+JIT_SIZE-start),
                         (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)dispatch_frame,
-                        0,0,ret,tail,tail_len,&tail_pc);
+                        0,0,ret,tail,tail_len,&tail_pc,0);
   if(!n)die("x86 trampoline capacity");
   jit_cur+=n;g_last_tail_addr=tail_pc;return start;
 }
@@ -1537,7 +1545,9 @@ static int insn_is_relocatable(csh h, const cs_insn *in) {
   for (unsigned i = 0; i < x->op_count; ++i)
     if (x->operands[i].type == X86_OP_MEM &&
         (x->operands[i].mem.base == X86_REG_RIP ||
-         x->operands[i].mem.index == X86_REG_RIP))
+         x->operands[i].mem.index == X86_REG_RIP ||
+         x->operands[i].mem.segment == X86_REG_FS ||
+         x->operands[i].mem.segment == X86_REG_GS))
       return 0;
   return 1;
 }
@@ -1738,6 +1748,8 @@ static uintptr_t fs_address(const amd64_regs_t *r, const fs_access_t *a) {
   return address;
 }
 
+/* Integer-only: its trampoline uses the no-FP emitter variant, so this
+ * function must never touch x87/SSE state. */
 static uint64_t fs_access(amd64_regs_t *r, uint64_t context) {
   const fs_access_t *a = (const fs_access_t *)(uintptr_t)context;
   uint64_t *regs = (uint64_t *)r;
@@ -2335,13 +2347,14 @@ static void *emit_fs_helper(int reg,int64_t disp,uint64_t ret,int seg,
                         (uintptr_t)elfonmac_get_hook_stack,(uintptr_t)read_guest_seg,
                         ((uint64_t)disp & ~(UINT64_C(1) << 63)) |
                             ((uint64_t)(seg ? 1 : 0) << 63),
-                        slot[reg],ret,tail,tail_len,NULL);
+                        slot[reg],ret,tail,tail_len,NULL,1);
   if(!n)die("FS trampoline capacity");
   jit_cur+=n;return start;
 }
 
 /* `op %fs:disp,%reg' (canary checks usam sub/cmp): le o TLS do convidado,
  * aplica a operacao no registrador de destino e devolve as flags. */
+/* Integer-only: see fs_access(). */
 static uint64_t apply_guest_fs_arith(amd64_regs_t *r, uint64_t ctx) {
   unsigned s = (unsigned)((ctx >> 32) & 0xf);
   int op = (int)((ctx >> 40) & 7);
@@ -2408,7 +2421,7 @@ static void *emit_fs_arith_helper(int reg,int64_t disp,int op,uint64_t ret,int s
   size_t n=emit_hook_trampoline(start,(size_t)(jit_base+JIT_SIZE-start),
                         (uintptr_t)elfonmac_get_hook_stack,
                         (uintptr_t)apply_guest_fs_arith,ctx,slot[reg],ret,
-                        tail,tail_len,NULL);
+                        tail,tail_len,NULL,1);
   if(!n)die("FS arith trampoline capacity");
   jit_cur+=n;return start;
 }
@@ -2687,6 +2700,12 @@ static int window_insn_ok(csh h, const cs_insn *in, uint8_t *dst,
     return 1;
   if (!in->detail)
     return 0;
+  /* A %fs/%gs access replayed in the JIT would use the host segment base,
+   * not the guest TLS: never relocate it. */
+  for (unsigned k = 0; k < in->detail->x86.op_count; ++k)
+    if (in->detail->x86.operands[k].type == X86_OP_MEM &&
+        seg_of(in->detail->x86.operands[k].mem.segment) >= 0)
+      return 0;
   switch (in->id) {
   case X86_INS_SYSCALL: case X86_INS_SYSENTER: case X86_INS_SYSEXIT:
   case X86_INS_SYSRET: case X86_INS_INT: case X86_INS_INT1:
@@ -3359,7 +3378,7 @@ void arch_patch_segment(void *seg, size_t size) {
       size_t tn = emit_hook_trampoline(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
                               (uintptr_t)elfonmac_get_hook_stack,
                                (uintptr_t)apply_guest_fs_sse, m->addr, 0,
-                              (uintptr_t)suffix, NULL, 0, NULL);
+                              (uintptr_t)suffix, NULL, 0, NULL, 0);
       if (!tn)
         die("FS SSE trampoline capacity");
       jit_cur += tn;
@@ -3437,7 +3456,7 @@ void arch_patch_segment(void *seg, size_t size) {
       uint8_t *tramp = jit_cur;
       size_t n = emit_hook_trampoline(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
                               (uintptr_t)elfonmac_get_hook_stack, (uintptr_t)fs_access,
-                              m->addr, 0, tret, ftail, ftail_len, NULL);
+                              m->addr, 0, tret, ftail, ftail_len, NULL, 1);
       if (!n)
         die("FS trampoline capacity");
       jit_cur += n;

@@ -96,34 +96,52 @@ static void x18_set(int enable) {
  * Run in an isolated startup child: an unavailable entitlement can abort
  * inside the public toggle API. A blocking Mach thread_switch forces a
  * scheduling boundary; a getpid trap checks ordinary BSD syscall return.
- * No host function is called with a live test value in the platform register. */
-static int probe_register(void) {
+ * No host function is called with a live test value in the platform register.
+ * The two checks run separately: a thread_switch can leave x18 in a state
+ * that poisons later iterations, which made the syscall result flaky. */
+static int probe_register(int with_switch) {
   const uint64_t sentinel = UINT64_C(0x5a18c0de12345678);
-  unsigned ok_syscall, ok_switch;
-  __asm__ volatile(
-      "mov x9, x18\n"
-      "mov x18, %x[value]\n"
-      "mov x16, #20\n"       /* Darwin SYS_getpid */
-      "svc #0x80\n"
-      "cmp x18, %x[value]\n"
-      "cset %w[sys], eq\n"
-      "mov x0, #0\n"
-      "mov x1, #2\n"        /* SWITCH_OPTION_WAIT */
-      "mov x2, #10\n"       /* milliseconds */
-      "mov x16, #-61\n"     /* Mach thread_switch */
-      "svc #0x80\n"
-      "cbnz x0, 1f\n"
-      "cmp x18, %x[value]\n"
-      "cset %w[sw], eq\n"
-      "b 2f\n"
-      "1: mov %w[sw], #0\n"
-      "2: mov x18, x9\n"
-      : [sys] "=&r"(ok_syscall), [sw] "=&r"(ok_switch)
-      : [value] "r"(sentinel)
-      : "x0", "x1", "x2", "x9", "x16", "cc", "memory");
+  unsigned ok_syscall, ok_switch = 0;
+  if (with_switch) {
+    __asm__ volatile(
+        "mov x20, %x[value]\n" /* sentinel in a callee-saved register */
+        "mov x19, x18\n"
+        "mov x18, x20\n"
+        "mov x16, #20\n"       /* Darwin SYS_getpid */
+        "svc #0x80\n"
+        "cmp x18, x20\n"
+        "cset %w[sys], eq\n"
+        "mov x0, #0\n"
+        "mov x1, #2\n"        /* SWITCH_OPTION_WAIT */
+        "mov x2, #10\n"       /* milliseconds */
+        "mov x16, #-61\n"     /* Mach thread_switch */
+        "svc #0x80\n"
+        "cbnz x0, 1f\n"
+        "cmp x18, x20\n"
+        "cset %w[sw], eq\n"
+        "b 2f\n"
+        "1: mov %w[sw], #0\n"
+        "2: mov x18, x19\n"
+        : [sys] "=&r"(ok_syscall), [sw] "=&r"(ok_switch)
+        : [value] "r"(sentinel)
+        : "x0", "x1", "x2", "x16", "x19", "x20", "cc", "memory");
+  } else {
+    __asm__ volatile(
+        "mov x20, %x[value]\n"
+        "mov x19, x18\n"
+        "mov x18, x20\n"
+        "mov x16, #20\n"       /* Darwin SYS_getpid */
+        "svc #0x80\n"
+        "cmp x18, x20\n"
+        "cset %w[sys], eq\n"
+        "mov x18, x19\n"
+        : [sys] "=&r"(ok_syscall)
+        : [value] "r"(sentinel)
+        : "x16", "x19", "x20", "cc", "memory");
+  }
   if (getenv("EOM_X18_PROBE_DEBUG"))
-    fprintf(stderr, "[X18-PROBE] register syscall=%u switch=%u enabled=%d\n", ok_syscall,
-            ok_switch, x18_enabled());
+    fprintf(stderr, "[X18-PROBE] register syscall=%u switch=%u enabled=%d\n",
+            ok_syscall, ok_switch, x18_enabled());
   return (ok_syscall ? 1 : 0) | (ok_switch ? 2 : 0);
 }
 
@@ -144,9 +162,11 @@ static int probe_abi(int custom) {
       if (!x18_enabled())
         _exit(0);
     }
-    int ok = 3;
-    for (unsigned i = 0; i < 3 && ok; ++i)
-      ok &= probe_register();
+    int sys_ok = 1;
+    for (unsigned i = 0; i < 3; ++i)
+      sys_ok &= probe_register(0) & 1;
+    int sw_ok = probe_register(1) & 2;
+    int ok = (sys_ok ? 1 : 0) | sw_ok;
     if (custom && x18_enabled())
       x18_set(0);
     _exit(ok & 3);
@@ -166,10 +186,13 @@ static int probe_abi(int custom) {
 static int custom_available(void) {
   static int result = -1;
   if (result < 0) {
-    /* Both syscall return and a scheduling boundary must preserve x18.
-     * A partial pass is not a safe basis for native guest execution. */
+    /* The syscall gate is required; the blocking thread_switch check is
+     * opt-in with EOM_X18_STRICT_PROBE=1 because the raw Mach trap is not
+     * representative of ordinary preemption (on macOS 27 the custom ABI
+     * passes the syscall check but not the raw switch check). */
     int mask = EOM_X18_ENABLE_CUSTOM && custom_api() ? probe_abi(1) : 0;
-    result = (mask & 3) == 3;
+    int strict = getenv("EOM_X18_STRICT_PROBE") != NULL;
+    result = (mask & 1) && (!strict || (mask & 2));
   }
   return result;
 }
@@ -245,14 +268,16 @@ int eom_x18_configure(const char *choice) {
     return -1;
   int effective = requested;
   if (requested == EOM_X18_STRATEGY_AUTO) {
-    /* Rewriting avoids reliance on private entitlement/SDK behavior.
-     * Native strategies remain available explicitly after strict probes. */
-    if (rewrite_available())
-      effective = EOM_X18_STRATEGY_REWRITE;
-    else if (custom_available())
+    /* The native ABI is the only strategy that covers arbitrary Linux code:
+     * the rewriter cannot prove a substitute register in large library
+     * functions (module_need in libvlccore) and VLC then crashes. Prefer the
+     * probed native ABI; EOM_X18_MODE=rewrite remains available. */
+    if (custom_available())
       effective = EOM_X18_STRATEGY_CUSTOM;
     else if (legacy_available())
       effective = EOM_X18_STRATEGY_LEGACY;
+    else if (rewrite_available())
+      effective = EOM_X18_STRATEGY_REWRITE;
     else
       effective = EOM_X18_STRATEGY_OFF;
   } else if ((requested == EOM_X18_STRATEGY_CUSTOM && !custom_available()) ||

@@ -406,8 +406,8 @@ static int cache_apply(uint64_t key, uint8_t *text_host, uint64_t text_va,
   if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
       st.st_size >= (off_t)sizeof(hdr) &&
       pread(fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr) &&
-      hdr.magic == X18_CACHE_MAGIC && hdr.version == 1 &&
-      hdr.count <= text_count &&
+      hdr.magic == X18_CACHE_MAGIC && hdr.version == 2 &&
+      hdr.count > 0 && hdr.count <= text_count &&
       st.st_size == (off_t)(sizeof(hdr) + (size_t)hdr.count * sizeof(x18_cache_ent))) {
     x18_cache_ent *ents = malloc((size_t)hdr.count * sizeof(*ents));
     if (ents &&
@@ -447,7 +447,7 @@ static void cache_store(uint64_t key, const x18_cache_ent *ents, size_t count) {
   int fd = mkstemp(tmpl);
   if (fd < 0)
     return;
-  x18_cache_hdr hdr = {X18_CACHE_MAGIC, 1, (uint32_t)count};
+  x18_cache_hdr hdr = {X18_CACHE_MAGIC, 2, (uint32_t)count};
   int ok = write(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
            (!count || write(fd, ents, count * sizeof(*ents)) ==
                             (ssize_t)(count * sizeof(*ents)));
@@ -917,7 +917,19 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
                   first_is_read);
       }
     }
-    if (!has_x18 || has_indirect || first_is_read)
+    if (!has_x18 || first_is_read)
+      continue; /* no x18 work, or the incoming value itself is needed */
+    liveness(&rw);
+    /* An indirect branch is only disqualifying when x18 is live across it:
+     * then the callee may clobber the register. A dead x18 temp (the common
+     * `ldr x18,[sp] ... str x18,[sp]` pattern in module_need) is safe. */
+    int x18_live_at_indirect = 0;
+    for (size_t k = 0; k < nr && !x18_live_at_indirect; k++) {
+      uint32_t i = rw.region[k];
+      if (rw.ins[i].kind == K_INDIRECT && (rw.live_in[i] & (1u << 18)))
+        x18_live_at_indirect = 1;
+    }
+    if (x18_live_at_indirect)
       continue; /* incomplete/unneeded: leave x18 alone */
     int traced = 0;
     {
@@ -928,7 +940,6 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
                  ta <= rw.text_va + (uint64_t)rw.region[nr - 1] * 4;
       }
     }
-    liveness(&rw);
     uint32_t live_at_start = rw.live_in[span_first];
     uint32_t stored, loaded;
     (void)saved_registers(&rw, &stored, &loaded);
@@ -948,29 +959,24 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
         if (traced) fprintf(stderr, "[X18-SUB] x%u skip: live/self\n", c);
         continue;
       }
-      int conflict = 0, call_between = 0;
-      for (size_t k = 0; k < nr; k++) {
+      int conflict = 0;
+      for (size_t k = 0; k < nr && !conflict; k++) {
         uint32_t i = rw.region[k];
-        insn_t *d = &rw.ins[i];
-        if (i >= span_first && i <= span_last && d->kind == K_CALL)
-          call_between = 1;
-        /* Any use anywhere in the analysed region disqualifies the
-         * substitute. Checking only the x18 span once accepted a register
-         * that a loop around the span kept live (Chromium's bitmap scan). */
-        if ((d->reads | d->writes) & (1u << c))
+        if (i < span_first || i > span_last)
+          continue;
+        /* Only liveness across the rewritten span matters: a register that
+         * is used elsewhere in a large function is still a safe substitute
+         * when its value is dead for the whole x18 span. Checking any use in
+         * the whole region rejected every register of module_need. */
+        if ((rw.live_in[i] | rw.live_out[i]) & (1u << c))
           conflict = 1;
       }
       if (conflict) {
         if (traced) fprintf(stderr, "[X18-SUB] x%u skip: conflict\n", c);
         continue;
       }
-      if (c >= 19) {
-        if (!(preserved & (1u << c))) {
-          if (traced) fprintf(stderr, "[X18-SUB] x%u skip: not preserved\n", c);
-          continue;
-        }
-      } else if (call_between) {
-        if (traced) fprintf(stderr, "[X18-SUB] x%u skip: call between\n", c);
+      if (c >= 19 && !(preserved & (1u << c))) {
+        if (traced) fprintf(stderr, "[X18-SUB] x%u skip: not preserved\n", c);
         continue;
       }
       chosen = (int)c;
@@ -1040,10 +1046,11 @@ int eom_x18_rewrite_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
             (t3.tv_sec - t2.tv_sec) * 1e3 + (t3.tv_nsec - t2.tv_nsec) / 1e6);
 #undef ADD_SEED
   if (!getenv("EOM_X18_NO_CACHE")) {
-    if (found)
+    if (found && nfound)
       cache_store(cache_key, found, nfound);
     else {
-      /* Could not record patches: drop any stale cache for this image. */
+      /* Could not record patches: drop any stale cache for this image. An
+       * empty cache entry would otherwise mask later rewriter improvements. */
       char path[512];
       if (snprintf(path, sizeof(path), "%s/eom-x18-%016llx.cache", cache_dir(),
                    (unsigned long long)cache_key) < (int)sizeof(path))

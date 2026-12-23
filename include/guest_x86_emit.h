@@ -16,4 +16,12 @@ size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
 size_t eom_x86_emit_leaf(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
                          uint64_t context,unsigned result_slot,uintptr_t ret,
                          const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc);
+/* Integer-only variants: the getter and dispatch must not touch x87/SSE
+ * state, so the FP save area is skipped. */
+size_t eom_x86_emit_int(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                        uint64_t context,unsigned result_slot,uintptr_t ret,
+                        const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc);
+size_t eom_x86_emit_leaf_int(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                             uint64_t context,unsigned result_slot,uintptr_t ret,
+                             const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc);
 #endif

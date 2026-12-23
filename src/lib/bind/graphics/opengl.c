@@ -4481,11 +4481,20 @@ static int hw_dispatch(elf_gl_call_t *c, int64_t *result) {
                 (GLboolean)((p >> 16) & 255), (GLboolean)((p >> 24) & 255));
     break;
   }
-  case GL_OP_FINISH:
+  case GL_OP_FINISH: {
     if (hw_state != 1)
       return 0;
     glFinish();
+    /* Rendering to a GLXPixmap never swaps: flush the bridge FBO into the
+     * X pixmap so the app's XCopyArea to the window shows the frame.  A
+     * real window presents on swap only. */
+    if (xwindow) {
+      XWindowAttributes attr;
+      if (!x11_window_attributes_quiet(xdisplay, (Window)xwindow, &attr))
+        hw_present();
+    }
     break;
+  }
   case GL_OP_READBUFFER:
     if (hw_state != 1)
       return 0;

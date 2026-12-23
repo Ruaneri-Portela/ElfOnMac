@@ -2857,6 +2857,9 @@ static __thread void *g_bridge_lu_cur;
 /* Set around the handler call: a guest rt_sigreturn on x86-64 abandons the
  * handler and returns here so the edited frame is applied as usual. */
 static __thread jmp_buf *g_sigret_jmp;
+/* Set by an explicit rt_sigreturn; the bridge keeps its JIT cursor
+ * reservation when the handler resumes the guest at an edited PC. */
+static __thread int g_sigret_cursor_keep;
 static pid_t fork_with_timerfd_reset(void);
 long hook_fork_safe(void) { return RET(fork_with_timerfd_reset()); }
 long hook_tkill(int tid, int sig) {
@@ -4014,8 +4017,12 @@ static void bridge_scope_restore(struct bridge_scope *scope) {
   /* If the first hook in the thread occurred in this handler, its newly
    * created slice must return to an empty state as well. */
   uintptr_t *cursor = scope->jit_cursor ? scope->jit_cursor : eom_jit_existing_cursor();
-  if (cursor)
+  if (cursor && !(scope->jit_cursor && g_sigret_cursor_keep))
     *cursor = scope->jit_cursor ? scope->old_cursor : (uintptr_t)cursor;
+  /* An explicit rt_sigreturn can resume at an edited PC: the guest then
+   * keeps running on this slice, so the reserved cursor must stay below
+   * its live C frames. Nested trampolines restore the reservation on exit. */
+  g_sigret_cursor_keep = 0;
 #endif
   g_bridge_lu_cur = scope->previous_lu;
   --*scope->depth;
@@ -4946,6 +4953,10 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
      * signal-stack state and the bridge releases its own scope. Direct
      * resumption abandons active C frames and does not restore all SIMD
      * state; it must not be the normal signal delivery path. */
+#if defined(__aarch64__) || defined(__arm64__)
+    if (lu->uc_mcontext.pc != interrupted_pc)
+      g_sigret_cursor_keep = 1;
+#endif
     eom_apply_linux_ucontext(lu, (ucontext_t *)uctx);
     if (g_sig_debug) {
       uintptr_t cursp = 0;
@@ -5307,6 +5318,7 @@ long hook_rt_sigreturn(void) {
   if (g_sigret_jmp) {
     jmp_buf *jb = g_sigret_jmp;
     g_sigret_jmp = NULL;
+    g_sigret_cursor_keep = 1;
     longjmp(*jb, 1);
   }
   return -22; /* No active guest signal frame. */

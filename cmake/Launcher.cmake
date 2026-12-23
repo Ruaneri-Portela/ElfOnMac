@@ -6,6 +6,16 @@ set(COMMON_SOURCES
   src/lib/core/loader/relocations.c
   src/lib/core/loader/cli.c
   src/lib/core/loader/guest_env.c
+  src/lib/core/loader/process_title.c
+  src/lib/core/loader/objdump_scan.c
+  src/lib/core/loader/process_bootstrap.c
+  src/lib/core/loader/host_services.c
+  src/lib/core/loader/runtime_diag.c
+  src/lib/core/loader/crash_handler.c
+  src/lib/core/loader/options.c
+  src/lib/core/loader/interp_loader.c
+  src/lib/core/loader/main_image.c
+  src/lib/core/loader/runtime_entry.c
   src/lib/syscall/host_dispatch.c
   src/lib/syscall/linux_dispatch.c
   src/lib/syscall/vectored_io.c

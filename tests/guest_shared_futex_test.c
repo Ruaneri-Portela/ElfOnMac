@@ -137,6 +137,49 @@ int main(void) {
   assert(eom_shared_futex_ex(&op) == 0 && *word2 == 32);
   op.val3 = (7u << 24); /* invalid compare must not change word2 */
   assert(eom_shared_futex_ex(&op) == -1 && errno == ENOSYS && *word2 == 32);
+  /* WAIT_BITSET/WAKE_BITSET: a waiter whose mask does not intersect the
+   * wake mask must stay parked. REQUEUE doubles as a queue probe: it moves
+   * the waiter to word2 and reports it, independent of the bitset. */
+  int ready4[2];
+  assert(!pipe(ready4));
+  pid_t r = fork();
+  assert(r >= 0);
+  if (!r) {
+    close(ready4[0]);
+    struct timespec abs;
+    clock_gettime(CLOCK_MONOTONIC, &abs);
+    abs.tv_sec += 10;
+    assert(write(ready4[1], "x", 1) == 1);
+    int rc = eom_shared_futex_ex(
+        &(struct eom_shared_futex_args){word, 9, 0, &abs, NULL, 0x2});
+    _exit(rc == 0 ? 0 : 1);
+  }
+  close(ready4[1]);
+  assert(read(ready4[0], &ch, 1) == 1);
+  close(ready4[0]);
+  int queued = 0;
+  for (int i = 0; i < 2000 && !queued; i++) {
+    struct eom_shared_futex_args mv = {word, 3, 0,
+                                      (void *)(uintptr_t)INT32_MAX, word2, 0};
+    queued = eom_shared_futex_ex(&mv);
+    if (queued < 0)
+      queued = 0;
+    if (!queued)
+      nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  assert(queued == 1);
+  assert(eom_shared_futex(word2, 10, 1, NULL, 0x1) == 0); /* disjoint mask */
+  assert(eom_shared_futex(word2, 10, 1, NULL, 0x2) == 1); /* matching mask */
+  assert(waitpid(r, &st, 0) == r && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  struct timespec tiny = {0, 1000000};
+  errno = 0;
+  assert(eom_shared_futex_ex(
+             &(struct eom_shared_futex_args){word, 9, 0, &tiny, NULL, 0}) == -1 &&
+         errno == EINVAL);
+  errno = 0;
+  assert(eom_shared_futex_ex(
+             &(struct eom_shared_futex_args){word, 10, 1, NULL, NULL, 0}) == -1 &&
+         errno == EINVAL);
   test_aliases();
   munmap(word, 4096);
   char registry[256];

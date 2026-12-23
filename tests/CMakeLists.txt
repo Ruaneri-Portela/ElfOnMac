@@ -419,6 +419,67 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
   set_tests_properties(cancel_guest_regression PROPERTIES
     FIXTURES_REQUIRED cancel_guest TIMEOUT 90)
 
+  # Raw Linux futex ABI probes: absolute WAIT_BITSET deadline, PI handoff and
+  # robust-list exit after the owner dies. Verified on the ARM64 backend.
+  if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+    set(EOM_FUTEX_GUESTS futex_wait_bitset_guest pi_futex_guest robust_futex_guest)
+    set(_eom_futex_elfs "")
+    foreach(g ${EOM_FUTEX_GUESTS})
+      set(_elf "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
+      add_custom_command(
+        OUTPUT "${_elf}"
+        COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -static -O1 -pthread
+                -o "${_elf}" "${CMAKE_CURRENT_SOURCE_DIR}/${g}.c"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${g}.c"
+        COMMENT "Building guest futex probe ${g}"
+        VERBATIM)
+      list(APPEND _eom_futex_elfs "${_elf}")
+    endforeach()
+    add_custom_target(futex_guests_elf DEPENDS ${_eom_futex_elfs})
+    add_test(NAME futex_guests_build
+      COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target futex_guests_elf)
+    set_tests_properties(futex_guests_build PROPERTIES
+      FIXTURES_SETUP futex_guests TIMEOUT 300)
+    foreach(g ${EOM_FUTEX_GUESTS})
+      add_test(NAME ${g}_regression COMMAND
+        $<TARGET_FILE:ElfOnMac> "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
+      set_tests_properties(${g}_regression PROPERTIES
+        FIXTURES_REQUIRED futex_guests TIMEOUT 90)
+    endforeach()
+  endif()
+
+  # Signal/ucontext fidelity probes: masks and 64-bit sigsets, SA_RESTART,
+  # SA_ONSTACK, RT delivery, FP state, edited ucontext and explicit
+  # rt_sigreturn. Verified on the ARM64 backend.
+  if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+    set(EOM_SIGNAL_GUESTS
+        rt_signal_guest rt_sigreturn_guest sigframe_guest sa_restart_guest
+        sa_restart_readv_guest sigset64_guest rt_async_guest fp_signal_guest)
+    set(_eom_signal_elfs "")
+    foreach(g ${EOM_SIGNAL_GUESTS})
+      set(_elf "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
+      add_custom_command(
+        OUTPUT "${_elf}"
+        COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -static -O1 -pthread
+                -o "${_elf}" "${CMAKE_CURRENT_SOURCE_DIR}/${g}.c"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${g}.c"
+        COMMENT "Building guest signal probe ${g}"
+        VERBATIM)
+      list(APPEND _eom_signal_elfs "${_elf}")
+    endforeach()
+    add_custom_target(signal_guests_elf DEPENDS ${_eom_signal_elfs})
+    add_test(NAME signal_guests_build
+      COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target signal_guests_elf)
+    set_tests_properties(signal_guests_build PROPERTIES
+      FIXTURES_SETUP signal_guests TIMEOUT 300)
+    foreach(g ${EOM_SIGNAL_GUESTS})
+      add_test(NAME ${g}_regression COMMAND
+        $<TARGET_FILE:ElfOnMac> "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")
+      set_tests_properties(${g}_regression PROPERTIES
+        FIXTURES_REQUIRED signal_guests TIMEOUT 90)
+    endforeach()
+  endif()
+
   # chroot(2) nao muda o cwd: depois de um chroot aninhado, caminhos
   # relativos continuam resolvendo a partir do cwd antigo enquanto "/" ja
   # aponta para a nova raiz.

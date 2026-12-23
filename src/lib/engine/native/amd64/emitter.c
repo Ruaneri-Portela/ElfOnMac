@@ -31,7 +31,7 @@ static void xmask(emit *e){b(e,0xb8);d(e,7);b(e,0x31);b(e,0xd2);}
 static size_t emit_trampoline(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
                               uint64_t context,unsigned result_slot,uintptr_t ret,
                               const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc,
-                              int leaf_getter){
+                              int leaf_getter,int no_fp){
   if(!dst||cap<EOM_X86_TRAMP_CAP||!getter||!dispatch||!ret||
      result_slot>=16||result_slot==7||tail_len>16||(!tail&&tail_len))return 0;
   static const unsigned regs[16]={0,3,1,2,6,7,5,4,8,9,10,11,12,13,14,15};
@@ -51,19 +51,24 @@ static size_t emit_trampoline(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t
     movabs(&e,0,getter);call_rax(&e);
     b(&e,0x48);b(&e,0x89);b(&e,0xc4);
   }
-  lea_sp(&e,avx?-896:-576);
-  b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xc0); /* align 64 */
-  b(&e,0x49);b(&e,0x89);b(&e,0xe5); /* r13 = FP save */
-  b(&e,0xfc); /* host ABI requires DF clear; flags are already saved */
-  if(avx){
-    /* XSAVE does not initialize reserved header bytes; XRSTOR requires zero. */
-    b(&e,0x49);b(&e,0x8d);b(&e,0xbd);d(&e,512); /* lea rdi,[r13+512] */
-    b(&e,0x31);b(&e,0xc0);b(&e,0xb9);d(&e,8);
-    b(&e,0xf3);b(&e,0x48);b(&e,0xab); /* rep stosq */
-    xmask(&e);
-    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x65);b(&e,0); /* xsave64 */
+  if(!no_fp){
+    lea_sp(&e,avx?-896:-576);
+    b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xc0); /* align 64 */
+    b(&e,0x49);b(&e,0x89);b(&e,0xe5); /* r13 = FP save */
+    b(&e,0xfc); /* host ABI requires DF clear; flags are already saved */
+    if(avx){
+      /* XSAVE does not initialize reserved header bytes; XRSTOR requires zero. */
+      b(&e,0x49);b(&e,0x8d);b(&e,0xbd);d(&e,512); /* lea rdi,[r13+512] */
+      b(&e,0x31);b(&e,0xc0);b(&e,0xb9);d(&e,8);
+      b(&e,0xf3);b(&e,0x48);b(&e,0xab); /* rep stosq */
+      xmask(&e);
+      b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x65);b(&e,0); /* xsave64 */
+    }else{
+      b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x45);b(&e,0); /* fxsave64 */
+    }
   }else{
-    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x45);b(&e,0); /* fxsave64 */
+    b(&e,0x48);b(&e,0x83);b(&e,0xe4);b(&e,0xf0); /* align 16 */
+    b(&e,0xfc); /* host ABI requires DF clear; flags are already saved */
   }
   if(!leaf_getter){
     movabs(&e,0,getter);call_rax(&e);
@@ -73,11 +78,13 @@ static size_t emit_trampoline(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t
   b(&e,0x4c);b(&e,0x89);b(&e,0xe7); /* rdi = frame */
   movabs(&e,6,context);movabs(&e,0,dispatch);call_rax(&e);
   b(&e,0x49);b(&e,0x89);b(&e,0x84);b(&e,0x24);d(&e,result_slot*8);
-  if(avx){
-    xmask(&e);
-    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x6d);b(&e,0); /* xrstor64 */
-  }else{
-    b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x4d);b(&e,0); /* fxrstor64 */
+  if(!no_fp){
+    if(avx){
+      xmask(&e);
+      b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x6d);b(&e,0); /* xrstor64 */
+    }else{
+      b(&e,0x49);b(&e,0x0f);b(&e,0xae);b(&e,0x4d);b(&e,0); /* fxrstor64 */
+    }
   }
   b(&e,0x4c);b(&e,0x89);b(&e,0xe4); /* rsp = frame */
   b(&e,0xff);b(&e,0xb4);b(&e,0x24);d(&e,128);b(&e,0x9d);
@@ -99,10 +106,20 @@ static size_t emit_trampoline(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t
 size_t eom_x86_emit(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
                     uint64_t context,unsigned result_slot,uintptr_t ret,
                     const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
-  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,0);
+  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,0,0);
 }
 size_t eom_x86_emit_leaf(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
                          uint64_t context,unsigned result_slot,uintptr_t ret,
                          const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
-  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,1);
+  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,1,0);
+}
+size_t eom_x86_emit_leaf_int(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                             uint64_t context,unsigned result_slot,uintptr_t ret,
+                             const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
+  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,1,1);
+}
+size_t eom_x86_emit_int(uint8_t *dst,size_t cap,uintptr_t getter,uintptr_t dispatch,
+                        uint64_t context,unsigned result_slot,uintptr_t ret,
+                        const uint8_t *tail,size_t tail_len,uintptr_t *tail_pc){
+  return emit_trampoline(dst,cap,getter,dispatch,context,result_slot,ret,tail,tail_len,tail_pc,0,1);
 }
