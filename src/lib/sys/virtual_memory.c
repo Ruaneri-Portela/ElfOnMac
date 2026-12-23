@@ -439,6 +439,18 @@ int eom_vm_unmap(void *addr,size_t len){
   int saved=errno;vm_unlock();errno=saved;return rc;
 }
 
+/* Destructive guest unmap must not silently round a 4 KiB request into
+ * a 16 KiB host page. Until logical holes/backing ownership are supported,
+ * reject partial host-page unmap without modifying any mapping. */
+int eom_vm_unmap_guest(void *addr,size_t len,size_t gp){
+  pthread_once(&once,init_once);
+  uintptr_t lo,hi;
+  if(!len)return err(EINVAL);
+  if(guest_bounds(addr,len,gp,&lo,&hi))return -1;
+  if((lo|hi)&(page-1))return err(ENOTSUP);
+  return eom_vm_unmap(addr,hi-lo);
+}
+
 static int map_zeroed_jit(uintptr_t addr, size_t size, int prot) {
   /* MAP_FIXED cannot create a MAP_JIT mapping. Copy a fresh demand-zero JIT
    * mapping over the old one within this task, preserving Darwin's W^X. */
@@ -862,18 +874,19 @@ int eom_vm_overlaps_registered_except(uintptr_t lo,uintptr_t hi,uintptr_t ex_lo,
   vm_unlock();
   return hit;
 }
-int eom_vm_can_read(void *addr,size_t len){
+/* Byte-granular access checks must not reject unaligned fields or round
+ * across an unrelated protected page. Keep these checks limited to dynamic
+ * guest mappings (callers such as mremap depend on that ownership rule). */
+static int can_access(void *addr,size_t len,int prot){
+  uintptr_t lo=(uintptr_t)addr;
+  if(!len)return 1;
+  if(len>UINTPTR_MAX-lo)return 0;
   pthread_once(&once,init_once);
-  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return 0;
-  vm_lock();int yes=covered(lo,hi,1,PROT_READ,0);
+  vm_lock();int yes=covered(lo,lo+len,1,prot,0);
   vm_unlock();return yes;
 }
-int eom_vm_can_write(void *addr,size_t len){
-  pthread_once(&once,init_once);
-  uintptr_t lo,hi;if(bounds(addr,len,&lo,&hi))return 0;
-  vm_lock();int yes=covered(lo,hi,1,PROT_WRITE,0);
-  vm_unlock();return yes;
-}
+int eom_vm_can_read(void *addr,size_t len){return can_access(addr,len,PROT_READ);}
+int eom_vm_can_write(void *addr,size_t len){return can_access(addr,len,PROT_WRITE);}
 
 #if defined(__aarch64__) || defined(__arm64__)
 /* A plain RW guest range can share its host page with a MAP_JIT sub-range.
