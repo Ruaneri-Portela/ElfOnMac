@@ -77,35 +77,26 @@ typedef struct {
 } amd64_regs_t;
 
 /* ------------------------------------------------------------------ */
-/*  INT3 fallback for sites without a validated direct jump.          */
-/*  The signal handler redirects the guest PC to the JIT trampoline.   */
+/*  Legacy TLS instruction and hardware-watchpoint handling only.     */
+/*  Syscalls must never enter this signal-based path.                  */
 /* ------------------------------------------------------------------ */
 static uint64_t rsp_get(void) { uint64_t v; __asm__ volatile("mov %%rsp,%0":"=r"(v)); return v; }
 static long hook_syscall_dispatch(amd64_regs_t *r);
 static uint8_t *build_trampoline(uint64_t hook_stack, uint64_t ret,
                                  const uint8_t *tail, size_t tail_len);
 
-/* tabela site -> trampoline JIT (usada pelo handler de int3) */
+/* TLS-only site registry. Syscall rewriting never publishes entries here. */
 #define MAX_TRAP_SITES 262144
 static struct eom_trap_site trap_sites[MAX_TRAP_SITES];
 static int n_trap_sites;
-static struct sigaction prior_ill_action;
-static int ud2_enabled;
-
-int eom_x86_uses_ud2(void) {
-  const char *mode = getenv("ELFONMAC_SYSCALL_TRAP");
-  return mode && !strcmp(mode, "ud2");
-}
 static uintptr_t g_hw_watch_addr; /* watchpoint de debug (EOM_HW_WATCH) */
 static uintptr_t g_hw_watch_addr2; /* segundo slot (DR1) */
 
 static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   ucontext_t *uc = (ucontext_t *)ctx;
   x86_thread_state64_t *sc = uc && uc->uc_mcontext ? &uc->uc_mcontext->__ss : NULL;
-  enum eom_trap_kind kind = sig == SIGILL ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3;
-  int synchronous = si && ((sig == SIGTRAP && si->si_code == TRAP_BRKPT) ||
-                            (sig == SIGILL && (si->si_code == ILL_ILLOPC ||
-                                               si->si_code == ILL_ILLOPN)));
+  const enum eom_trap_kind kind = EOM_TRAP_X86_INT3;
+  int synchronous = sig == SIGTRAP && si && si->si_code == TRAP_BRKPT;
   if (sc && synchronous) {
     int n = __atomic_load_n(&n_trap_sites, __ATOMIC_ACQUIRE);
     uintptr_t target = eom_trap_lookup(trap_sites, (size_t)n, kind, sc->__rip);
@@ -127,25 +118,7 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
               (unsigned long long)nearest, (unsigned long long)delta);
     }
   }
-  /* A delayed SIGTRAP cannot reconstruct the original syscall registers.
-   * Do not skip the call or rewind a thread which has already advanced. */
-  if (sig == SIGILL) {
-    if (prior_ill_action.sa_handler != SIG_DFL &&
-        prior_ill_action.sa_handler != SIG_IGN) {
-      if (prior_ill_action.sa_flags & SA_SIGINFO)
-        prior_ill_action.sa_sigaction(sig, si, ctx);
-      else
-        prior_ill_action.sa_handler(sig);
-      return;
-    }
-    struct sigaction sa = {0};
-    sa.sa_handler = SIG_DFL;
-    sigemptyset(&sa.sa_mask);
-    sigaction(sig, &sa, NULL);
-    raise(sig);
-    return;
-  }
-  /* Unknown traps must not become guest syscalls or skip instructions. */
+  /* Unknown breakpoints are not TLS operations. Preserve debug handling. */
   if (sc && g_hw_watch_addr) {
     static int whits;
     uintptr_t hoff = 0;
@@ -182,47 +155,28 @@ static void trap_handler(int sig, siginfo_t *si, void *ctx) {
   raise(SIGTRAP);
 }
 
-/* True when the JIT int3 dispatcher owns SIGTRAP. The crash handler must
- * not replace it: an in-process execve re-enters eom_main and would install
- * itself over the dispatcher, so the next patched syscall would look like a
- * crash. */
-int eom_x86_trap_handler_active(void) {
+/* Preserve the TLS breakpoint handler across in-process exec. */
+int eom_x86_tls_trap_handler_active(void) {
   struct sigaction cur;
   if (sigaction(SIGTRAP, NULL, &cur))
     return 0;
   return (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == trap_handler;
 }
 
-static void install_trap_handler(void *stack_top) {
+static void install_tls_trap_handler(void *stack_top) {
   (void)stack_top;
-  /* SIGTRAP pertence ao JIT. A mascara de sinais e preservada pelo
-   * execve: se o pai (shell) bloqueou tudo em volta do fork, o int3 do
-   * loader executaria com SIGTRAP bloqueado e o trap chegaria depois,
-   * com RIP ja fora do site patcheado. Garanta-o desbloqueado. */
+  /* TLS fixups still require synchronous breakpoints. */
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, SIGTRAP);
-  ud2_enabled = eom_x86_uses_ud2();
-  if (ud2_enabled)
-    sigaddset(&set, SIGILL);
   if (sigprocmask(SIG_UNBLOCK, &set, NULL))
-    die("unblock JIT trap signals");
+    die("unblock TLS breakpoint signal");
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = trap_handler;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   if (sigaction(SIGTRAP, &sa, NULL))
     die("install SIGTRAP handler");
-  if (ud2_enabled) {
-    struct sigaction old;
-    if (sigaction(SIGILL, NULL, &old))
-      die("query SIGILL handler");
-    if (!(old.sa_flags & SA_SIGINFO) || old.sa_sigaction != trap_handler) {
-      prior_ill_action = old;
-      if (sigaction(SIGILL, &sa, NULL))
-        die("install SIGILL handler");
-    }
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1356,9 +1310,33 @@ static uint8_t *build_trampoline(uint64_t hook_stack,uint64_t ret,
  * salto para este helper, que carrega os 64 bits no registrador certo e
  * retoma sem usar a stack do convidado.
  */
-/* Only move a single position-independent register comparison or NOP.
- * A longer complete instruction can supply the five-byte jump window.
- * Never copy TLS accesses, memory operands, branches or another syscall. */
+/* Copy only explicitly supported position-independent instructions. No
+ * memory/TLS operands, RIP-relative addressing, control flow or syscalls. */
+static int syscall_copyable(const cs_insn *ins) {
+  if (!ins->detail)
+    return 0;
+  switch (ins->id) {
+  case X86_INS_NOP: return 1;
+  case X86_INS_MOV: case X86_INS_MOVABS: case X86_INS_MOVZX:
+  case X86_INS_MOVSX: case X86_INS_MOVSXD:
+  case X86_INS_CMP: case X86_INS_TEST: case X86_INS_XOR:
+  case X86_INS_AND: case X86_INS_OR: case X86_INS_ADD:
+  case X86_INS_SUB: case X86_INS_INC: case X86_INS_DEC:
+  case X86_INS_NEG: case X86_INS_NOT:
+  case X86_INS_PUSH: case X86_INS_POP:
+    break;
+  default: return 0;
+  }
+  const cs_x86 *x = &ins->detail->x86;
+  for (unsigned i = 0; i < x->op_count; ++i)
+    if (x->operands[i].type != X86_OP_REG &&
+        x->operands[i].type != X86_OP_IMM)
+      return 0;
+  return 1;
+}
+
+/* Accumulate complete instructions until a five-byte jump fits. A RET
+ * may be replayed if only decoded NOP padding is consumed after it. */
 static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
                            size_t *tail_len, uint64_t *ret_addr) {
   size_t pos = (size_t)(site - (uint64_t)seg) + 2;
@@ -1368,26 +1346,30 @@ static int trampoline_tail(uint8_t *seg, size_t size, uint64_t site,
   if (cs_open(CS_ARCH_X86, CS_MODE_64, &h) != CS_ERR_OK)
     return 0;
   cs_option(h, CS_OPT_DETAIL, CS_OPT_ON);
-  cs_insn *ins = NULL;
-  size_t n = cs_disasm(h, seg + pos, size - pos, (uint64_t)(seg + pos), 1, &ins);
-  int safe = n && ins[0].detail && ins[0].size >= 3 &&
-             (ins[0].id == X86_INS_CMP || ins[0].id == X86_INS_TEST ||
-              ins[0].id == X86_INS_NOP);
-  if (safe && ins[0].id != X86_INS_NOP) {
-    const cs_x86 *x = &ins[0].detail->x86;
-    for (unsigned i = 0; i < x->op_count; ++i)
-      if (x->operands[i].type != X86_OP_REG &&
-          x->operands[i].type != X86_OP_IMM)
-        safe = 0;
-  }
-  if (safe) {
-    *tail_len = ins[0].size;
-    *ret_addr = site + 2 + *tail_len;
-  }
-  if (n)
+  size_t len = 0;
+  int terminal = 0;
+  while (len < 3 && len < size - pos) {
+    cs_insn *ins = NULL;
+    size_t n = cs_disasm(h, seg + pos + len, size - pos - len,
+                         site + 2 + len, 1, &ins);
+    if (!n)
+      break;
+    int safe = terminal ? ins[0].id == X86_INS_NOP
+                        : (syscall_copyable(&ins[0]) || ins[0].id == X86_INS_RET);
+    size_t ilen = ins[0].size;
+    if (ins[0].id == X86_INS_RET)
+      terminal = 1;
     cs_free(ins, n);
+    if (!safe || !ilen || len + ilen > 16)
+      break;
+    len += ilen;
+  }
   cs_close(&h);
-  return safe;
+  if (len < 3)
+    return 0;
+  *tail_len = len;
+  *ret_addr = site + 2 + len;
+  return 1;
 }
 
 #define MAX_BRANCH_TARGETS 200000
@@ -1395,6 +1377,7 @@ static uint64_t branch_targets[MAX_BRANCH_TARGETS];
 static int n_branch_targets;
 static int branch_targets_full;
 static uint64_t syscall_prefixes[16384];
+static uint8_t syscall_prefix_lengths[16384];
 static size_t n_syscall_prefixes;
 
 static void record_branch_target(uint64_t target) {
@@ -1656,9 +1639,8 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
         cs_free(ins, 1);
       }
     }
-    /* 1b) varredura crua: sobre-aproxima de proposito. Um alvo falso so
-     * custa uma trampoline int3; um alvo perdido corromperia o codigo
-     * seguinte ao E9. */
+    /* 1b) Conservative raw branch-target scan: never overwrite a known
+     * entry point to manufacture a direct jump window. */
     for (size_t k = 0; k + 2 <= rsize; k++) {
       int32_t brel = 0;
       size_t blen = 0;
@@ -1731,13 +1713,14 @@ static size_t collect_code_info(uint8_t *seg, size_t size, uint64_t *out,
                       sins->size);
             out[sj] = 0;
           }
-          /* A complete mov eax,imm32 immediately before syscall can be
-           * replaced without displacing any post-syscall instructions.
-           * Alternate entries at the syscall itself retain the trap. */
-          if (sins->id == X86_INS_MOV && sins->size == 5 && ip[0] == 0xB8 &&
+          /* A decoded position-independent prefix can supply the jump
+           * window, provided no branch enters its interior or the syscall. */
+          if (sins->size >= 3 && syscall_copyable(sins) &&
               rem >= 2 && p[0] == 0x0F && p[1] == 0x05 &&
-              n_syscall_prefixes < sizeof(syscall_prefixes) / sizeof(syscall_prefixes[0]))
-            syscall_prefixes[n_syscall_prefixes++] = (uint64_t)(uintptr_t)p;
+              n_syscall_prefixes < sizeof(syscall_prefixes) / sizeof(syscall_prefixes[0])) {
+            syscall_prefixes[n_syscall_prefixes] = (uint64_t)(uintptr_t)p;
+            syscall_prefix_lengths[n_syscall_prefixes++] = sins->size;
+          }
           fs_access_t *access = describe_fs(h, sins);
           if (access && nfs && fsout && *nfs < fsmax) {
             fsout[*nfs] = (imm_patch_t){.off = (size_t)(ip-seg), .len = sins->size,
@@ -2294,10 +2277,10 @@ static int patch_overlaps(size_t begin, size_t end,
   return 0;
 }
 
-static int has_syscall_prefix(uint64_t site) {
+static size_t syscall_prefix_length(uint64_t site) {
   for (size_t i = 0; i < n_syscall_prefixes; ++i)
     if (syscall_prefixes[i] == site)
-      return 1;
+      return syscall_prefix_lengths[i];
   return 0;
 }
 
@@ -2318,7 +2301,7 @@ static int in_exec_range(uint64_t start, uint64_t end) {
  * prefix candidates, branch targets and immediate patches) is serialized
  * into the cache keyed by the SHA-256 of the segment bytes, and every
  * entry is validated against those bytes before use. */
-#define AOT_META_SCHEMA 1u
+#define AOT_META_SCHEMA 2u
 
 struct aot_w {
   uint8_t *p;
@@ -2368,13 +2351,6 @@ static uint32_t aot_config_word(void) {
   uint32_t f = 0;
   if (getenv("ELFONMAC_NO_IMM"))
     f |= 1;
-  if (getenv("ELFONMAC_DIRECT_PATCH"))
-    f |= 2;
-  const char *tm = getenv("ELFONMAC_SYSCALL_TRAP");
-  if (tm && !strcmp(tm, "int3"))
-    f |= 4;
-  if (tm && !strcmp(tm, "ud2"))
-    f |= 8;
   return f;
 }
 
@@ -2401,6 +2377,7 @@ static void aot_meta_save(uint8_t *seg, size_t size, const uint64_t *sites, size
   for (size_t i = 0; i < n_syscall_prefixes; i++) {
     uint64_t off = syscall_prefixes[i] - (uint64_t)(uintptr_t)seg;
     aot_w_u64(&w, off);
+    aot_w_u32(&w, syscall_prefix_lengths[i]);
   }
   for (int i = 0; i < n_branch_targets; i++) {
     uint64_t off = branch_targets[i] - (uint64_t)(uintptr_t)seg;
@@ -2464,8 +2441,13 @@ static int aot_meta_restore(uint8_t *seg, size_t size, uint64_t *sites,
   if (ok)
     for (uint32_t i = 0; i < np; i++) {
       uint64_t off = aot_r_u64(&r);
-      if (r.bad || off >= size) { ok = 0; break; }
+      uint32_t plen = aot_r_u32(&r);
+      if (r.bad || off >= size || size - off < 2 || plen < 3 || plen > 15 ||
+          off < plen || seg[off] != 0x0f || seg[off + 1] != 0x05) {
+        ok = 0; break;
+      }
       syscall_prefixes[i] = (uint64_t)(uintptr_t)(seg + off);
+      syscall_prefix_lengths[i] = (uint8_t)plen;
     }
   if (ok)
     for (uint32_t i = 0; i < nb; i++) {
@@ -2537,11 +2519,8 @@ void arch_patch_segment(void *seg, size_t size) {
     hook_stack_top = ((uint64_t)p + 1024 * 1024 - 16) & ~0xFULL;
     tls_hook_stack = hook_stack_top - 256;
   }
-  /* Handler de SIGTRAP ativo em todo processo que execute codigo
-   * patcheado: hook_stack_top pode ter sido herdado (fork) e entao o
-   * bloco acima nao roda, deixando o crash_handler como handler. */
-  install_trap_handler((void *)(uintptr_t)hook_stack_top);
-
+  /* SIGTRAP remains for TLS fixups only, never for syscalls. */
+  install_tls_trap_handler((void *)(uintptr_t)hook_stack_top);
 
   /* Capstone: lista de imediatos absolutos antes de qualquer patch */
   static imm_patch_t imms[16384], fsimms[262144];
@@ -2550,10 +2529,6 @@ void arch_patch_segment(void *seg, size_t size) {
   n_branch_targets = 0;
   branch_targets_full = 0;
   n_syscall_prefixes = 0;
-  const char *direct_mode = getenv("ELFONMAC_DIRECT_PATCH");
-  const char *trap_mode = getenv("ELFONMAC_SYSCALL_TRAP");
-  int direct_enabled = !ud2_enabled && (!direct_mode || strcmp(direct_mode, "0")) &&
-                       (!trap_mode || strcmp(trap_mode, "int3"));
   size_t nsites = 0;
   int aot_hit = aot_meta_restore(seg, size, sites, &nsites, imms, &nimms, fsimms, &nfs);
   if (!aot_hit) {
@@ -2565,88 +2540,75 @@ void arch_patch_segment(void *seg, size_t size) {
   }
   if (nfs == 262144)
     fprintf(stderr, "[JIT] FS patch list full; some %%fs sites left unpatched\n");
-  size_t hooks_here = 0, traps_here = 0, prefix_hooks = 0;
+  size_t hooks_here = 0, prefix_hooks = 0;
+  if (nsites == 16384)
+    die("x86 syscall discovery capacity exhausted");
   for (size_t i = 0; i < nsites; i++) {
-    uint8_t *p = seg + (sites[i] - (uint64_t)seg);
-      if (getenv("ELFONMAC_DEBUG") && (p[0] == 0xE9 || p[0] == 0xCC))
-        fprintf(stderr, "[JIT-ODD] site=%p first=%02x second=%02x\n", p, p[0],
-                p[1]);
+    uint8_t *p = (uint8_t *)seg + (sites[i] - (uint64_t)seg);
     /* Overlapping executable ranges may report an already patched site. */
     if (p[0] != 0x0F || p[1] != 0x05)
       continue;
     size_t tlen = 0;
     uint64_t tret = 0;
-    int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
     size_t off = (size_t)(p - (uint8_t *)seg);
-    int prefix_ok = direct_enabled && off >= 5 && p[-5] == 0xB8 &&
-                    has_syscall_prefix(sites[i]) &&
-                    in_exec_range(sites[i] - 5, sites[i] + 2) &&
-                    !has_incoming_branch(sites[i] - 4, sites[i]) &&
-                    !patch_overlaps(off - 5, off, imms, nimms) &&
-                    !patch_overlaps(off - 5, off, fsimms, nfs);
-    int64_t prefix_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)p;
-    if (prefix_ok && prefix_delta >= INT32_MIN && prefix_delta <= INT32_MAX) {
-      if (n_trap_sites >= MAX_TRAP_SITES ||
-          (jit_cur - jit_base) + TRAMP_SIZE + 5 > JIT_SIZE)
-        die("JIT prefix capacity exhausted");
-      uint8_t *prefix = jit_cur;
-      memcpy(jit_cur, p - 5, 5); /* mov eax, syscall number */
-      jit_cur += 5;
-      uint8_t *tramp = build_trampoline(hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-      trap_sites[n_trap_sites] = (struct eom_trap_site){
-          (uintptr_t)p, (uintptr_t)tramp, EOM_TRAP_X86_INT3};
-      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-      p[0] = 0xCC;
-      p[1] = 0x90;
-      int32_t rel = (int32_t)((int64_t)(uintptr_t)prefix - (int64_t)(uintptr_t)p);
-      p[-5] = 0xE9;
-      memcpy(p - 4, &rel, 4);
-      ++prefix_hooks;
-      continue;
-    }
-    int safe_tail = direct_enabled &&
-                    jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
+    int64_t jit_delta = (int64_t)(uintptr_t)jit_cur - (int64_t)(uintptr_t)(p + 5);
+    int safe_tail = jit_delta >= INT32_MIN && jit_delta <= INT32_MAX &&
                     size - off >= 5 &&
                     trampoline_tail(seg, size, sites[i], &tlen, &tret) &&
                     in_exec_range(sites[i], tret) &&
-                    !has_incoming_branch(sites[i] + 2, tret) &&
-                    !patch_overlaps(off + 2, off + 2 + tlen, imms, nimms) &&
-                    !patch_overlaps(off + 2, off + 2 + tlen, fsimms, nfs);
-    if (!safe_tail) {
-      /* binario real: int3 nao sobrescreve instrucoes; o handler entra
-       * numa trampoline JIT gerada para este site. */
-      if (n_trap_sites >= MAX_TRAP_SITES ||
-          (jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
-        die("JIT trap capacity exhausted");
-      uint8_t *tramp = build_trampoline(
-          hook_stack_top, (uint64_t)p + 2, p + 2, 0);
-      trap_sites[n_trap_sites] = (struct eom_trap_site){
-          (uintptr_t)p, (uintptr_t)tramp,
-          ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
-      __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-      p[0] = ud2_enabled ? 0x0F : 0xCC;
-      p[1] = ud2_enabled ? 0x0B : 0x90;
-      traps_here++;
+                    !has_incoming_branch(sites[i] + 1, tret) &&
+                    !patch_overlaps(off, off + 2 + tlen, imms, nimms) &&
+                    !patch_overlaps(off, off + 2 + tlen, fsimms, nfs);
+    if (safe_tail) {
+      if ((size_t)(jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
+        die("JIT region exhausted");
+      uint8_t *tramp = build_trampoline(hook_stack_top, tret, p + 2, tlen);
+      int32_t rel = (int32_t)((int64_t)tramp - ((int64_t)p + 5));
+      p[0] = 0xE9;
+      memcpy(p + 1, &rel, 4);
+      for (size_t k = 5; k < 2 + tlen; ++k)
+        p[k] = 0x90;
+      if (n_direct_patches < 16384) {
+        direct_patches[n_direct_patches].site = sites[i];
+        direct_patches[n_direct_patches].tail_addr = g_last_tail_addr;
+        n_direct_patches++;
+      }
+      hooks_here++;
       continue;
     }
 
-    if ((jit_cur - jit_base) + TRAMP_SIZE > JIT_SIZE)
-      die("JIT region exhausted");
-
-    uint8_t *tramp = build_trampoline(hook_stack_top, tret, p + 2, tlen);
-    int32_t rel = (int32_t)((int64_t)tramp - ((int64_t)p + 5));
-    p[0] = 0xE9;
-    memcpy(p + 1, &rel, 4);
-    for (size_t k = 5; k < 2 + tlen; ++k)
-      p[k] = 0x90;
-    if (n_direct_patches < 16384) {
-      direct_patches[n_direct_patches].site = sites[i];
-      direct_patches[n_direct_patches].tail_addr = g_last_tail_addr;
-      n_direct_patches++;
+    size_t plen = syscall_prefix_length(sites[i]);
+    if (plen >= 3 && plen <= off) {
+      uint8_t *start = p - plen;
+      int64_t delta = (int64_t)(uintptr_t)jit_cur -
+                      (int64_t)(uintptr_t)(start + 5);
+      if (delta >= INT32_MIN && delta <= INT32_MAX &&
+          in_exec_range(sites[i] - plen, sites[i] + 2) &&
+          !has_incoming_branch(sites[i] - plen + 1, sites[i] + 2) &&
+          !patch_overlaps(off - plen, off + 2, imms, nimms) &&
+          !patch_overlaps(off - plen, off + 2, fsimms, nfs)) {
+        if ((size_t)(jit_cur - jit_base) + TRAMP_SIZE + plen > JIT_SIZE)
+          die("JIT prefix capacity exhausted");
+        uint8_t *prefix = jit_cur;
+        memcpy(jit_cur, start, plen);
+        jit_cur += plen;
+        build_trampoline(hook_stack_top, (uint64_t)p + 2, NULL, 0);
+        int32_t rel = (int32_t)((int64_t)prefix - ((int64_t)start + 5));
+        start[0] = 0xE9;
+        memcpy(start + 1, &rel, 4);
+        for (size_t k = 5; k < plen + 2; ++k)
+          start[k] = 0x90;
+        ++prefix_hooks;
+        continue;
+      }
     }
-    hooks_here++;
-  }
 
+    /* Never execute an untranslated Linux syscall against the Darwin
+     * kernel, and never install a signal-based syscall interceptor. */
+    fprintf(stderr, "[JIT] unsupported x86 syscall at %p (image offset %#zx): "
+                    "no safe direct trampoline window or rel32 range\n", (void *)p, off);
+    exit(1);
+  }
 
   /* troca cada `mov $imm32,%reg' por um salto ao helper de 64 bits */
   for (size_t i = 0; i < nimms; i++) {
@@ -2718,10 +2680,10 @@ void arch_patch_segment(void *seg, size_t size) {
           die("FS SSE trap capacity");
         trap_sites[n_trap_sites] = (struct eom_trap_site){
             (uintptr_t)site, (uintptr_t)prefix,
-            ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
+            EOM_TRAP_X86_INT3};
         __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-        site[0] = ud2_enabled ? 0x0f : 0xcc;
-        site[1] = ud2_enabled ? 0x0b : 0x90;
+        site[0] = 0xcc;
+        site[1] = 0x90;
       }
       continue;
     }
@@ -2755,10 +2717,10 @@ void arch_patch_segment(void *seg, size_t size) {
       }
       trap_sites[n_trap_sites] = (struct eom_trap_site){
           (uintptr_t)site, (uintptr_t)tramp,
-          ud2_enabled ? EOM_TRAP_X86_UD2 : EOM_TRAP_X86_INT3};
+          EOM_TRAP_X86_INT3};
       __atomic_add_fetch(&n_trap_sites, 1, __ATOMIC_RELEASE);
-      site[0] = ud2_enabled ? 0x0f : 0xcc;
-      site[1] = ud2_enabled ? 0x0b : 0x90;
+      site[0] = 0xcc;
+      site[1] = 0x90;
       continue;
     }
     void *h = m->op ? emit_fs_arith_helper(m->reg, m->disp, m->op, ret, m->seg)
@@ -2772,8 +2734,8 @@ void arch_patch_segment(void *seg, size_t size) {
       site[k] = 0x90;
   }
   if (elfonmac_verbose)
-    fprintf(stderr, "[JIT] %zu direct tail, %zu direct prefix, %zu %s-only, %zu immediates, %zu TLS(FS)\n",
-            hooks_here, prefix_hooks, traps_here, ud2_enabled ? "ud2" : "int3", nimms, nfs);
+    fprintf(stderr, "[JIT] %zu direct syscall tails, %zu direct syscall prefixes, %zu immediates, %zu TLS(FS)\n",
+            hooks_here, prefix_hooks, nimms, nfs);
 }
 
 /* ------------------------------------------------------------------ */
