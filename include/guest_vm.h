@@ -18,6 +18,8 @@ void *eom_vm_map(void *addr,size_t len,int prot,int flags,int fd,off_t off,
 int eom_vm_unmap(void *addr,size_t len);
 int eom_vm_protect(void *addr,size_t len,int prot);
 int eom_vm_advise(void *addr,size_t len,int advice);
+int eom_vm_advise_guest(void *addr,size_t len,int advice,size_t guest_page);
+int eom_vm_mincore_guest(void *addr,size_t len,unsigned char *vec,size_t guest_page);
 int eom_vm_sync(void *addr,size_t len,int flags);
 int eom_vm_mincore(void *addr,size_t len,unsigned char *vec);
 int eom_vm_can_read(void *addr,size_t len);
