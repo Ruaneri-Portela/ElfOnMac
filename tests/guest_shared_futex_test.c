@@ -225,6 +225,53 @@ int main(void) {
   assert(eom_shared_futex_ex(
              &(struct eom_shared_futex_args){word, 10, 1, NULL, NULL, 0}) == -1 &&
          errno == EINVAL);
+  /* WAKE_OP with concurrent waiters on both addresses: wake 1 from word and
+   * 2 from word2, leaving the rest parked. The applied op is ADD 0 with
+   * CMP_EQ 0, so the comparison stays true across retries. */
+  int *counters = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANON, -1, 0);
+  assert(counters != MAP_FAILED);
+  int op_ready[2];
+  assert(!pipe(op_ready));
+  enum { OP_A = 3, OP_B = 4 };
+  *word = 0;
+  *word2 = 0;
+  for (int i = 0; i < OP_A + OP_B; i++) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+      close(op_ready[0]);
+      assert(write(op_ready[1], "x", 1) == 1);
+      uint32_t *at = i < OP_A ? word : word2;
+      struct timespec limit = {10, 0};
+      int rc = eom_shared_futex(at, 0, 0, &limit, 0);
+      if (rc == 0)
+        __atomic_fetch_add(&counters[i < OP_A ? 0 : 1], 1, __ATOMIC_SEQ_CST);
+      _exit(rc == 0 ? 0 : 1);
+    }
+  }
+  close(op_ready[1]);
+  for (int i = 0; i < OP_A + OP_B; i++)
+    assert(read(op_ready[0], &ch, 1) == 1);
+  close(op_ready[0]);
+  usleep(200 * 1000); /* let every waiter park */
+  struct eom_shared_futex_args wop = {word, 5, 1, (void *)(uintptr_t)2, word2,
+                                     1u << 28};
+  assert(eom_shared_futex_ex(&wop) == 3);
+  for (int i = 0; i < 2000 &&
+                  (__atomic_load_n(&counters[0], __ATOMIC_SEQ_CST) != 1 ||
+                   __atomic_load_n(&counters[1], __ATOMIC_SEQ_CST) != 2);
+       i++)
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  assert(__atomic_load_n(&counters[0], __ATOMIC_SEQ_CST) == 1);
+  assert(__atomic_load_n(&counters[1], __ATOMIC_SEQ_CST) == 2);
+  assert(eom_shared_futex(word, 1, OP_A + OP_B, NULL, 0) >= 0);
+  assert(eom_shared_futex(word2, 1, OP_A + OP_B, NULL, 0) >= 0);
+  for (int i = 0; i < OP_A + OP_B; i++) {
+    int st;
+    assert(waitpid(-1, &st, 0) > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+  munmap(counters, 4096);
   test_aliases();
   munmap(word, 4096);
   char registry[256];

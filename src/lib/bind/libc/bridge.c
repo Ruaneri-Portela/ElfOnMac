@@ -1341,6 +1341,16 @@ static int guest_pthread_mutex_destroy(void *m) { (void)m; return 0; }
 static int guest_pthread_mutexattr_destroy(void *a) { (void)a; return 0; }
 static int guest_pthread_mutexattr_setpshared(void *a, int v) { (void)a; (void)v; return 0; }
 static int guest_pthread_mutexattr_getpshared(const void *a, int *v) { (void)a; if (v) *v = 0; return 0; }
+/* Darwin MAP_JIT write-protect toggle, exported to guests (FEX toggles it
+ * around JIT emission so code writes do not fault once per instruction). */
+static int guest_pthread_jit_write_protect_supported_np(void) {
+  return pthread_jit_write_protect_supported_np();
+}
+static int guest_pthread_jit_write_protect_np(int enable) {
+  if (pthread_jit_write_protect_supported_np())
+    pthread_jit_write_protect_np(enable);
+  return 0;
+}
 
 static int guest_pthread_cond_destroy(void *c) { (void)c; return 0; }
 static int guest_pthread_condattr_init(void *a) { if (a) *(unsigned *)a = 0; return 0; }
@@ -9181,6 +9191,10 @@ static long dispatch(unsigned id, long a, long b, long c, long d, long e, long f
     return guest_sched_rr_get_interval((int)a, (struct timespec *)(uintptr_t)b);
   case EOM_LC_pthread_attr_setscope:
     return guest_pthread_attr_setscope((void *)(uintptr_t)a, (int)b);
+  case EOM_LC_pthread_jit_write_protect_np:
+    return guest_pthread_jit_write_protect_np((int)a);
+  case EOM_LC_pthread_jit_write_protect_supported_np:
+    return guest_pthread_jit_write_protect_supported_np();
   case EOM_LC___flt_rounds:
     return guest_flt_rounds();
   default: guest_errno = 38; return -1;

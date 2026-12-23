@@ -206,7 +206,8 @@ if(APPLE AND X11_LIBRARY)
   eom_regression(glx_native glx_native_test.c
     ${EOM_ROOT}/src/lib/bind/graphics/glx_backend.c
     ${EOM_ROOT}/src/lib/bind/graphics/gpu_caps.c
-    ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c)
+    ${EOM_ROOT}/src/lib/bind/graphics/x11_present.c
+    ${EOM_ROOT}/src/lib/bind/graphics/x11_error_scope.c)
   target_include_directories(glx_native_test PRIVATE ${X11_INCLUDE_DIR}
     ${EOM_ROOT}/src/lib/bind/graphics ${CMAKE_BINARY_DIR}/hostinclude)
   target_link_libraries(glx_native_test PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY}
@@ -428,7 +429,7 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
   # Raw Linux futex ABI probes: absolute WAIT_BITSET deadline, PI handoff and
   # robust-list exit after the owner dies. Verified on the ARM64 backend.
   if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
-    set(EOM_FUTEX_GUESTS futex_wait_bitset_guest pi_futex_guest robust_futex_guest)
+    set(EOM_FUTEX_GUESTS futex_wait_bitset_guest pi_futex_guest pi_requeue_guest robust_futex_guest robust_pending_guest)
     set(_eom_futex_elfs "")
     foreach(g ${EOM_FUTEX_GUESTS})
       set(_elf "${CMAKE_CURRENT_BINARY_DIR}/${g}.elf")

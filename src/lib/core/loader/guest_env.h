@@ -16,5 +16,9 @@ const char **eom_chroot_env_snapshot(int *count, int x11, int pulse,
                                      int wayland, int vaapi, int gpu);
 /* Reentry after exec inside the chroot: environ already is the guest's. */
 const char **eom_guest_env_reentry(int *count);
+/* Select the environment for the next image and register the invocation. */
+void eom_guest_env_build(int enable_x11, int enable_pulseaudio,
+                         int enable_wayland, int enable_vaapi, int enable_gpu,
+                         const char *invocation);
 
 #endif

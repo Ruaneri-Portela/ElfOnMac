@@ -1839,10 +1839,15 @@ static int present_scaled(uint64_t window, const uint8_t *pixels, uint32_t width
     return 0;
   for (uint32_t y = 0; y < window_height; ++y) {
     uint32_t sy = (uint32_t)((uint64_t)y * height / window_height);
+    const uint8_t *src_row = pixels + (size_t)sy * width * 4;
+    uint8_t *dst_row = scaled + (size_t)y * window_width * 4;
+    if (width == window_width) {
+      memcpy(dst_row, src_row, (size_t)width * 4);
+      continue;
+    }
     for (uint32_t x = 0; x < window_width; ++x) {
       uint32_t sx = (uint32_t)((uint64_t)x * width / window_width);
-      memcpy(scaled + ((size_t)y * window_width + x) * 4,
-             pixels + ((size_t)sy * width + sx) * 4, 4);
+      memcpy(dst_row + (size_t)x * 4, src_row + (size_t)sx * 4, 4);
     }
   }
   int result = argb32 ? eom_x11_present_argb32(window, scaled, window_width, window_height)
@@ -2157,8 +2162,8 @@ static VkResult present_swapchain_xlib(uintptr_t device_token, uintptr_t queue_t
     uint8_t *dst = guest_dst;
     size_t pixels = (size_t)width * height;
     if (bgra) {
-      for (size_t i = 0; i < pixels * 4; i++)
-        dst[i] = src[i];
+      /* Same 4-byte layout: no conversion, just the handoff copy. */
+      memcpy(dst, src, pixels * 4);
     } else {
       for (size_t i = 0; i < pixels; i++) {
         dst[i * 4 + 0] = src[i * 4 + 2];
