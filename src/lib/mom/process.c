@@ -592,6 +592,13 @@ uint64_t mom_process_stack_top(const mom_process_t *process) {
     return process->window_base ? host_sp - process->window_base : host_sp;
 }
 
+uint64_t mom_process_user_stack_top(const mom_process_t *process) {
+    if (!process || !process->stack) return 0;
+    uint64_t host_top =
+        (uint64_t)(uintptr_t)process->stack + process->stack_size;
+    return process->window_base ? host_top - process->window_base : host_top;
+}
+
 uint64_t mom_process_return_stub(const mom_process_t *process) {
     return process && process->return_stub
                ? (uint64_t)(uintptr_t)process->return_stub

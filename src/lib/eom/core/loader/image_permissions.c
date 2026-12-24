@@ -2,6 +2,7 @@
 #include "eom/core/loader/image_permissions.h"
 
 #include "eom/elfonmac.h"
+#include "eom/fex_backend.h"
 #include "eom/guest_vm.h"
 
 #include <stdio.h>
@@ -36,16 +37,51 @@ static void die(const char *msg) {
 void eom_apply_image_permissions(int fd, const Elf64_Ehdr *eh, uint8_t *base,
                                  uint64_t lo, uint64_t page, int use_libc_stub) {
   int x86_fex =
-      eh->e_machine == EM_X86_64 && getenv("EOM_FEXCORE_PATH") != NULL;
+      eh->e_machine == EM_X86_64 && eom_fex_enabled();
+#if defined(__x86_64__)
+  int exec_sections_known = 0;
+  int exec_section_count = 0;
+  if (!x86_fex) {
+    arch_reset_exec_ranges();
+    if (eh->e_shoff && eh->e_shnum &&
+        eh->e_shentsize == sizeof(Elf64_Shdr)) {
+      exec_sections_known = 1;
+      for (unsigned i = 0; i < eh->e_shnum; i++) {
+        Elf64_Shdr sh;
+        if (pread(fd, &sh, sizeof(sh),
+                  eh->e_shoff + (off_t)i * sizeof(sh)) != sizeof(sh)) {
+          arch_reset_exec_ranges();
+          exec_sections_known = 0;
+          exec_section_count = 0;
+          break;
+        }
+        if (sh.sh_flags & SHF_EXECINSTR) {
+          arch_add_exec_range(sh.sh_addr, sh.sh_size);
+          exec_section_count++;
+        }
+      }
+    }
+  }
+#endif
   for (int i = 0; i < eh->e_phnum; i++) {
     Elf64_Phdr ph;
     pread(fd, &ph, sizeof(ph), eh->e_phoff + i * sizeof(ph));
     if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X))
       continue;
     void *seg = (uint8_t *)base + (ph.p_vaddr - lo);
-    if (!x86_fex)
+    if (!x86_fex) {
+#if defined(__x86_64__)
+      if (!exec_sections_known || exec_section_count)
+        arch_patch_module(seg, ph.p_vaddr, ph.p_memsz, eh->e_type == ET_DYN);
+#else
       arch_patch_segment(seg, ph.p_memsz);
+#endif
+    }
   }
+#if defined(__x86_64__)
+  if (!x86_fex)
+    arch_reset_exec_ranges();
+#endif
   /* Stack and RELRO policy come from the program headers. GNU_STACK's
    * p_memsz is normally 0 and only PF_X matters; RELRO is applied below
    * after every relocation has run. */

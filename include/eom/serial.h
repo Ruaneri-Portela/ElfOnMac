@@ -22,6 +22,7 @@ int eom_serial_is_fd(int fd);
 long eom_serial_fcntl(int fd, int command, long argument);
 int eom_serial_warm(void);
 int eom_serial_guest_index(const char *path, unsigned *major, unsigned *minor);
+int eom_serial_device_name(size_t index, char *out, size_t cap);
 int eom_serial_install_enumerator(eom_serial_enumerator enumerator);
 
 #endif

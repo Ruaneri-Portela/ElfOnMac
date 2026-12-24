@@ -2,6 +2,7 @@
 #include "eom/linuxfs.h"
 #include "eom/pointer_lock.h"
 #include "eom/x18_abi.h"
+#include "eom/core/loader/rosetta_route.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -131,10 +132,15 @@ int main(int argc, const char **argv)
 {
     const char *eng = "native";
     const char *x18 = NULL;
+    int no_rosetta = 0;
+    int backend_explicit = 0;
 #if defined(__arm64__) || defined(__aarch64__)
     if (argc == 2 && !strcmp(argv[1], "--eom-probe-legacy"))
         return dyld_get_program_sdk_version() < 0x000d0000 &&
                eom_x18_configure("legacy") == 0 ? 0 : 1;
+#elif defined(__x86_64__)
+    if (argc == 2 && !strcmp(argv[1], "--eom-probe-rosetta"))
+        return 0;
 #endif
     const char **filt = calloc((size_t)argc + 1, sizeof(*filt));
     if (!filt) return 1;
@@ -152,6 +158,7 @@ int main(int argc, const char **argv)
         if (!strcmp(a, "--backend")) {
             if (i == argc) { fprintf(stderr, "missing --backend value\n"); free(filt); return 2; }
             eng = argv[i++];
+            backend_explicit = 1;
             continue;
         }
         if (!strcmp(a, "--usb")) {
@@ -160,6 +167,10 @@ int main(int argc, const char **argv)
                 free(filt);
                 return 1;
             }
+            continue;
+        }
+        if (!strcmp(a, "--no-rosetta")) {
+            no_rosetta = 1;
             continue;
         }
         if (!strcmp(a, "--gamepad")) {
@@ -179,7 +190,11 @@ int main(int argc, const char **argv)
             }
             continue;
         }
-        if (!strncmp(a, "--backend=", 10)) { eng = a + 10; continue; }
+        if (!strncmp(a, "--backend=", 10)) {
+            eng = a + 10;
+            backend_explicit = 1;
+            continue;
+        }
         if (!strcmp(a, "--x18")) {
             if (i == argc) { fprintf(stderr, "missing --x18 value\n"); free(filt); return 2; }
             x18 = argv[i++];
@@ -192,8 +207,39 @@ int main(int argc, const char **argv)
             filt[n++] = argv[i++];
         }
     }
+    if (strcmp(eng, "native") && strcmp(eng, "fex") &&
+        strcmp(eng, "rosetta") && strcmp(eng, "hvf")) {
+        fprintf(stderr, "[-] unknown backend: %s\n", eng);
+        free(filt);
+        return 2;
+    }
+    if (backend_explicit && !strcmp(eng, "rosetta") && no_rosetta) {
+        fprintf(stderr, "[-] --backend=rosetta conflicts with --no-rosetta\n");
+        free(filt);
+        return 2;
+    }
+#if !defined(__arm64__) && !defined(__aarch64__)
+    if (backend_explicit && !strcmp(eng, "fex")) {
+        fprintf(stderr, "[-] backend 'fex' requires an Apple Silicon host\n");
+        free(filt);
+        return 2;
+    }
+#endif
+    if (backend_explicit && strcmp(eng, "hvf")) {
+        if (setenv("EOM_GUEST_ENGINE", eng, 1) != 0) {
+            perror("EOM_GUEST_ENGINE");
+            free(filt);
+            return 1;
+        }
+    } else if (!backend_explicit) {
+        unsetenv("EOM_GUEST_ENGINE");
+    }
+    eom_rosetta_route_configure(
+        n, filt, no_rosetta,
+        !strcmp(eng, "native") || !strcmp(eng, "rosetta"));
     warm_fork_child_classes();
-    if (!strcmp(eng, "native")) {
+    if (!strcmp(eng, "native") || !strcmp(eng, "fex") ||
+        !strcmp(eng, "rosetta")) {
         /* Reexec for the process title before probing x18: the reexec replaces
          * the image, so probing first would run the probe twice per launch. */
         if (guest_start >= 0)
@@ -263,7 +309,10 @@ int main(int argc, const char **argv)
         return rc;
     }
 #endif
-    fprintf(stderr, "[-] unknown or unavailable backend: %s (use native or hvf)\n", eng);
+    fprintf(stderr,
+            "[-] unknown or unavailable backend: %s "
+            "(use native, fex, rosetta, or hvf)\n",
+            eng);
     free(filt);
     return 2;
 }

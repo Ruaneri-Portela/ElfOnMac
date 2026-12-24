@@ -36,10 +36,19 @@ int eom_process_init(int argc, const char **argv, int exec_mode,
   g_loader_path = loader_path;
   if (argc > 1 && !exec_mode)
     g_guest_elf = argv[1];
-  if (g_guest_elf && !(g_chroot_dir && g_chroot_dir[0])) {
-    char guest_real[1024];
-    if (realpath(g_guest_elf, guest_real))
-      g_guest_elf = strdup(guest_real);
+  if (g_guest_elf) {
+    char guest_real[EOM_PATH_CAP];
+    if (!eom_path_canonicalize(g_chroot_dir, NULL, g_guest_elf,
+                               guest_real, sizeof(guest_real)) &&
+        strcmp(guest_real, g_guest_elf)) {
+      char *canonical = strdup(guest_real);
+      if (!canonical)
+        die("canonical guest executable path");
+      if (getenv("EOM_DEBUG_EXEC"))
+        fprintf(stderr, "[EXECDBG] canonical executable %s -> %s\n",
+                g_guest_elf, canonical);
+      g_guest_elf = canonical;
+    }
   }
   /* A child re-exec'd through /proc/self/exe: resolve it now, while the
    * inherited VFS context still knows the real executable path. Storing

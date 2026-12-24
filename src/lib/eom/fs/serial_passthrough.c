@@ -170,6 +170,28 @@ int eom_serial_warm(void) {
   return 0;
 }
 
+int eom_serial_device_name(size_t index, char *out, size_t cap) {
+  if (!out || !cap) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (eom_serial_warm() < 0)
+    return -1;
+  pthread_mutex_lock(&g_serial_lock);
+  if (index >= g_serial_count) {
+    pthread_mutex_unlock(&g_serial_lock);
+    return 0;
+  }
+  const serial_device *device = &g_serial_devices[index];
+  int n = snprintf(out, cap, device->major == 166 ? "ttyACM%u" : "ttyUSB%u", device->minor);
+  pthread_mutex_unlock(&g_serial_lock);
+  if (n < 0 || (size_t)n >= cap) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  return 1;
+}
+
 int eom_serial_path(const char *path) {
   return getenv("EOM_SERIAL_ENABLED") &&
          eom_serial_guest_index(path, NULL, NULL);

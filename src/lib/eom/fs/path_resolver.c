@@ -1208,6 +1208,18 @@ int eom_path_map(const char *root, const char *proc, int dirfd, const char *path
   return guest_to_host_path(root, proc, cur, out, cap);
 }
 
+int eom_path_canonicalize(const char *root, const char *proc,
+                          const char *guest, char *out, size_t cap) {
+  char host[EOM_PATH_CAP], canonical[EOM_PATH_CAP];
+  if (!out || !cap)
+    return error(EINVAL);
+  if (eom_path_map(root, proc, -100, guest, 1, host, sizeof(host)))
+    return -1;
+  if (!realpath(host, canonical))
+    return -1;
+  return eom_path_reverse(root, proc, canonical, out, cap);
+}
+
 /* ---- chroot aninhado ---------------------------------------------
  * chroot(2) dentro de um chroot emulado empilha um namespace: a nova raiz
  * vira o "/" do convidado e binds/mascaras que vivem abaixo dela sao

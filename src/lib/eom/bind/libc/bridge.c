@@ -9284,7 +9284,7 @@ int eom_libc_prepare(void *storage, size_t size) {
 #else
   return -1;
 #endif
-  arch_patch_module(code,(uintptr_t)code,used);
+  arch_patch_module(code,(uintptr_t)code,used,1);
   if (mprotect(code,size,PROT_READ|PROT_EXEC)) return -1;
   __builtin___clear_cache((char *)code,(char *)code+used);
   arc4random_buf(&stack_guard,sizeof(stack_guard));

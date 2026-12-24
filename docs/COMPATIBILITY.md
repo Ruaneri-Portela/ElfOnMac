@@ -2,10 +2,12 @@
 
 **English** · [Português (BR)](COMPATIBILITY.pt-BR.md) · [Documentation](README.md)
 
-**No full Linux compatibility claim.** Status describes implementation scope; host-unit testing does not establish that an actual Linux application runs on Darwin. This worktree built successfully and ran 139 CTest cases on ARM64 on 2026-12-23: 138 passed and one display-dependent test was skipped. CI was not rerun for this review, and the dated manual checks below are evidence for their stated revisions, not release certification.
+**No full Linux compatibility claim.** Status describes implementation scope; host-unit testing does not establish that an actual Linux application runs on Darwin. The current ARM64 build passed 151 of 152 CTest cases; the environment-dependent native GLX test was skipped. Native ARM64 and x86-64 Rosetta acceptance cases passed, the FEX smoke passed BusyBox echo/uname and a rootfs file read, HVF smoke passed, and x86-64 GLX produced a captured frame under Rosetta. These bounded checks do not establish production readiness: Intel hardware, full FEX application compatibility, QEMU comparison and physical USB/gamepad/serial devices remain unvalidated.
 
 | Area | Current implementation | Outstanding validation or work |
 | --- | --- | --- |
+| x86-64 guest translation on Apple Silicon | Optional FEXCore backend is selectable with `--backend=fex`; dynamically linked Alpine BusyBox echo/uname and rootfs file-read smoke pass. x86-64 EOM also runs under macOS Rosetta | FEX directory enumeration remains unsupported; ELF32/i386, Steam Runtime/container behavior, Steam UI and games remain unimplemented or unvalidated |
+| Linux i386 ELF32 | Unsupported by the EOM loader and syscall ABI | Add ELF32 process setup, i386 syscall/structure translation and compatible FEX execution before claiming Steam compatibility |
 | ELF64 static | Both ISAs; validated metadata and bounded mapping | Native smoke on current HEAD; non-PIE relocation heuristics |
 | Dynamic ARM64 | Linux interpreter path, eager binding and rootfs | glibc/musl breadth, GCC/Clang, apt and TLS reliability |
 | Dynamic Intel | Minimal x86-64 shims and libc fallback | General PT_INTERP, dependency graph and symbol versions |

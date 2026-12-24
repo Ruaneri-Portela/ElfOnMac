@@ -1,10 +1,15 @@
-# Optional FEXCore-Darwin adapter (x86/x86-64 -> ARM64).
+# Optional FEXCore-Darwin adapters for EOM (Linux x86-64) and MOM (Mach-O x86).
 #
 # FEX is an external project (MIT). Point MOM_FEXCORE_ROOT at a FEX-Darwin
 # source checkout and MOM_FEXCORE_BUILD at its build tree containing
 # FEXCore/Source/libFEXCore.dylib. Without them MOM still builds and reports
 # the FEX engine as unsupported.
 if(NOT APPLE)
+  return()
+endif()
+
+if(NOT EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+  message(STATUS "FEXCore-Darwin adapters require an ARM64 host")
   return()
 endif()
 

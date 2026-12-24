@@ -103,7 +103,8 @@ python3 tests/block_partition_policy_e2e.py
 
 Os testes de bloco anexam imagens raw descartáveis e não devem ser rodados
 contra discos reais. `tests/chroot_hard_privileged.sh` checa o caminho nativo
-`--chroot-hard macos` e precisa de `sudo`.
+`--chroot-hard macos` e o encaminhamento de `SUDO_UID`/`SUDO_GID` com
+`--no-root`; precisa de `sudo`.
 
 ### Serviço e supervisor
 

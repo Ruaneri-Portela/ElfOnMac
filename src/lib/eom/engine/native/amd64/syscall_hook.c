@@ -585,7 +585,11 @@ uint64_t guest_to_host(uint64_t a) {
 }
 
 #define MAX_EXEC_RANGES 64
-static struct { uint64_t addr; size_t size; } exec_ranges[MAX_EXEC_RANGES];
+typedef struct {
+  uint64_t addr;
+  size_t size;
+} exec_range_t;
+static exec_range_t exec_ranges[MAX_EXEC_RANGES];
 static int n_exec_ranges;
 
 static uint64_t aux_phdr, aux_phent, aux_phnum, aux_entry;
@@ -1298,8 +1302,10 @@ case 15: return hook_rt_sigreturn(); /* rt_sigreturn */
   case 159: return hook_adjtimex((void *)(uintptr_t)a0); /* adjtimex */
   case 163: return hook_eperm();
   case 164: return hook_settimeofday((const struct timeval *)(uintptr_t)a0, (void *)(uintptr_t)a1); /* settimeofday */
-  case 165: return hook_eperm();
-  case 166: return hook_eperm();
+  case 165: return hook_mount((const char *)a0, (const char *)a1,
+                              (const char *)a2, (unsigned long)a3,
+                              (const void *)a4);
+  case 166: return hook_umount2((const char *)a0, (int)a1);
   case 167: return hook_eperm();
   case 168: return hook_eperm();
 case 169: return hook_reboot((int)a0, (int)a1, (int)a2, (void *)a3); /* reboot */
@@ -2515,6 +2521,9 @@ static void consider_insn(csh h, cs_insn *in, uint8_t *seg,
     return;
   }
 
+  if (img_is_dyn)
+    return;
+
   /* `movq $imm32,disp(%reg)': guarda um endereco absoluto da imagem em
    * memoria (musl faz isso em __stdout_write: f->write = __stdio_write).
    * O bias nao cabe em 32 bits, entao a instrucao vira um helper. */
@@ -2602,6 +2611,47 @@ static size_t collect_imm_patches(uint8_t *seg, size_t size,
         cs_free(ins, c);
     }
     /* FS e sempre varrido separadamente (poucas instrucoes) */
+  } else if (img_bias) {
+    int ranges = n_exec_ranges ? n_exec_ranges : 1;
+    uint8_t *base =
+        (uint8_t *)(uintptr_t)(img_vmin + (uint64_t)img_bias);
+    uint64_t seg_vaddr = img_vmin + (uint64_t)(seg - base);
+    cs_insn *ins = cs_malloc(h);
+    if (ins) {
+      for (int ri = 0; ri < ranges; ri++) {
+        uint64_t vaddr = n_exec_ranges ? exec_ranges[ri].addr : img_vmin;
+        size_t rsize = n_exec_ranges ? exec_ranges[ri].size : size;
+        if (vaddr < img_vmin || vaddr + rsize > img_vmax)
+          continue;
+        uint8_t *start = seg + (vaddr - seg_vaddr);
+        if (rsize > size || start < seg || start >= seg + size ||
+            rsize > size - (size_t)(start - seg))
+          continue;
+        uint8_t *p = start;
+        size_t rem = rsize;
+        uint64_t addr = (uint64_t)(uintptr_t)start;
+        while (rem) {
+          const uint8_t *cursor = p;
+          size_t remaining = rem;
+          uint64_t current = addr;
+          if (!cs_disasm_iter(h, &cursor, &remaining, &current, ins)) {
+            p++;
+            rem--;
+            addr++;
+            continue;
+          }
+          p = (uint8_t *)cursor;
+          rem = remaining;
+          addr = current;
+          if ((ins->id == X86_INS_MOV || ins->id == X86_INS_MOVABS) &&
+              ins->detail->x86.op_count == 2 &&
+              ins->detail->x86.operands[0].type == X86_OP_REG &&
+              ins->detail->x86.operands[1].type == X86_OP_IMM)
+            consider_insn(h, ins, seg, out, max, &n, fsout, fsmax, nfs);
+        }
+      }
+      cs_free(ins, 1);
+    }
   }
 
   /* A %gs site that became no patch would run natively against the host
@@ -2916,7 +2966,7 @@ static uint8_t *find_backward_window(uint8_t *seg, uint8_t *site, uint8_t *dst,
  * prefix candidates, branch targets and immediate patches) is serialized
  * into the cache keyed by the SHA-256 of the segment bytes, and every
  * entry is validated against those bytes before use. */
-#define AOT_META_SCHEMA 2u
+#define AOT_META_SCHEMA 4u
 
 struct aot_w {
   uint8_t *p;
@@ -2963,10 +3013,16 @@ static int64_t aot_r_i64(struct aot_r *r) { int64_t v = 0; aot_r_get(r, &v, 8); 
 
 /* Discovery depends on these switches, not only on the bytes. */
 static uint32_t aot_config_word(void) {
-  uint32_t f = 0;
-  if (getenv("ELFONMAC_NO_IMM"))
-    f |= 1;
-  return f;
+  uint32_t hash = 2166136261u;
+  hash = (hash ^ (getenv("ELFONMAC_NO_IMM") != NULL)) * 16777619u;
+  hash = (hash ^ (uint32_t)n_exec_ranges) * 16777619u;
+  for (int i = 0; i < n_exec_ranges; i++) {
+    uint64_t values[] = {exec_ranges[i].addr, (uint64_t)exec_ranges[i].size};
+    for (size_t j = 0; j < sizeof(values) / sizeof(values[0]); j++)
+      for (unsigned byte = 0; byte < sizeof(values[j]); byte++)
+        hash = (hash ^ (uint8_t)(values[j] >> (byte * 8))) * 16777619u;
+  }
+  return hash;
 }
 
 static void aot_meta_save(uint8_t *seg, size_t size, const uint64_t *sites, size_t nsites,
@@ -3349,6 +3405,9 @@ void arch_patch_segment(void *seg, size_t size) {
   for (size_t i = 0; i < nimms; i++) {
     imm_patch_t *m = &imms[i];
     uint8_t *site = (uint8_t *)seg + m->off;
+    if (getenv("ELFONMAC_IMMDBG"))
+      fprintf(stderr, "[IMMPATCH] site=%p reg=%d target=%#llx len=%zu\n",
+              (void *)site, m->reg, (unsigned long long)m->addr, m->len);
     uint64_t ret = (uint64_t)(site + 5);
     void *h = m->op == 0 ? emit_imm_helper(m->addr, m->reg, ret)
                          : m->op == 8
@@ -3460,37 +3519,21 @@ void arch_patch_segment(void *seg, size_t size) {
     if (m->op == 9) {
       uint64_t resume = (uint64_t)(site + m->len);
       uint64_t tret = resume;
-      const uint8_t *ftail = NULL;
-      size_t ftail_len = 0, fsteal = 0;
       uint8_t *b = NULL;
       int trap = 0;
       if (m->len < 5) {
-        size_t st = 0, cp = 0;
-        uint64_t cand = resume;
-        /* Only adopt the stolen-tail resume address when the tail is really
-         * replayed; a rejected steal must leave tret at the instruction end
-         * or the guest resumes in the middle of the next instruction. */
-        if (steal_tail(seg, size, resume, 5 - m->len, &st, &cp, &cand) &&
-            in_exec_range(resume, resume + st) &&
-            !has_incoming_branch(resume, resume + st) &&
-            !patch_overlaps(m->off + m->len, m->off + m->len + st, imms, nimms) &&
-            !patch_overlaps(m->off + m->len, m->off + m->len + st, fsimms, nfs)) {
-          ftail = site + m->len;
-          ftail_len = cp;
-          fsteal = st;
-          tret = cand;
-        } else {
-          b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
-          if (b) {
-            size_t boff = (size_t)(b - (uint8_t *)seg);
-            if (patch_overlaps(boff, m->off + m->len, imms, nimms) ||
-                patch_overlaps(boff, m->off, fsimms, nfs) ||
-                (uint64_t)(uintptr_t)b < patched_end)
-              b = NULL;
-          }
-          if (!b)
-            trap = 1;
+        /* Indirect entries can target the next instruction, so don't steal
+         * forward bytes from a short TLS access. */
+        b = find_backward_window((uint8_t *)seg, site, jit_cur, m->len);
+        if (b) {
+          size_t boff = (size_t)(b - (uint8_t *)seg);
+          if (patch_overlaps(boff, m->off + m->len, imms, nimms) ||
+              patch_overlaps(boff, m->off, fsimms, nfs) ||
+              (uint64_t)(uintptr_t)b < patched_end)
+            b = NULL;
         }
+        if (!b)
+          trap = 1;
       }
       uint8_t *entry = jit_cur;
       if (b) {
@@ -3500,11 +3543,11 @@ void arch_patch_segment(void *seg, size_t size) {
       uint8_t *tramp = jit_cur;
       size_t n = emit_hook_trampoline(tramp, (size_t)(jit_base + JIT_SIZE - tramp),
                               (uintptr_t)elfonmac_get_hook_stack, (uintptr_t)fs_access,
-                              m->addr, 0, tret, ftail, ftail_len, NULL, 1);
+                              m->addr, 0, tret, NULL, 0, NULL, 1);
       if (!n)
         die("FS trampoline capacity");
       jit_cur += n;
-      size_t cover = m->len + fsteal;
+      size_t cover = m->len;
       if (!b && trap) {
         register_tls_trap(site, tramp);
         if ((uint64_t)(uintptr_t)site + 2 > patched_end)
@@ -3698,23 +3741,43 @@ void arch_enter(void *entry, int argc, const char **argv) {
   enter_linux((uint64_t)(uintptr_t)entry, q);
 }
 
-void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
+void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size, int is_dyn) {
   struct timespec began;
   clock_gettime(CLOCK_MONOTONIC, &began);
   uint64_t svmin = img_vmin, svmax = img_vmax;
   int64_t sbias = img_bias;
+  int sdyn = img_is_dyn;
   int nrange = n_exec_ranges;
-  uint8_t saved[64 * sizeof(exec_ranges[0])];
-  memcpy(saved, exec_ranges, (size_t)nrange * sizeof(exec_ranges[0]));
+  exec_range_t saved[MAX_EXEC_RANGES];
+  memcpy(saved, exec_ranges, (size_t)nrange * sizeof(*saved));
   img_vmin = vaddr_lo;
   img_vmax = vaddr_lo + size;
   img_bias = (int64_t)(uintptr_t)base - (int64_t)vaddr_lo;
+  img_is_dyn = is_dyn;
   n_exec_ranges = 0;
-  arch_add_exec_range(vaddr_lo, size);
-  arch_patch_segment(base, size);
-  img_vmin = svmin; img_vmax = svmax; img_bias = sbias;
+  uint64_t segment_end = vaddr_lo + size;
+  if (nrange == 0) {
+    arch_add_exec_range(vaddr_lo, size);
+  } else {
+    for (int i = 0; i < nrange; i++) {
+      uint64_t range_start = saved[i].addr;
+      uint64_t range_size = (uint64_t)saved[i].size;
+      if (range_size > UINT64_MAX - range_start)
+        continue;
+      uint64_t range_end = range_start + range_size;
+      if (range_start < vaddr_lo)
+        range_start = vaddr_lo;
+      if (range_end > segment_end)
+        range_end = segment_end;
+      if (range_start < range_end)
+        arch_add_exec_range(range_start, (size_t)(range_end - range_start));
+    }
+  }
+  if (n_exec_ranges)
+    arch_patch_segment(base, size);
+  img_vmin = svmin; img_vmax = svmax; img_bias = sbias; img_is_dyn = sdyn;
   n_exec_ranges = nrange;
-  memcpy(exec_ranges, saved, (size_t)nrange * sizeof(exec_ranges[0]));
+  memcpy(exec_ranges, saved, (size_t)nrange * sizeof(*saved));
   if (getenv("ELFONMAC_DEBUG")) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);

@@ -6,6 +6,7 @@
 #include "eom/engine/hvf/arm64/image.h"
 #include "eom/engine/hvf/arm64/descriptors.h"
 #include "eom/guest_limits.h"
+#include "eom/guest_cred.h"
 #include "eom/guest_root_session.h"
 #include "eom/guest_paths.h"
 #include "eom/guest_process.h"
@@ -974,6 +975,11 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         if (fd < 0) return -9;
         p = hvf_span(m, a1, 128, HVF_PAGE_W);
         return p ? hook_fstat(fd, p) : -14;
+    case 158: /* getgroups */
+        if (a0 > EOM_GROUP_MAX) return -22;
+        if (!a0) return hook_getgroups(0, NULL);
+        p = hvf_span(m, a1, a0 * sizeof(uint32_t), HVF_PAGE_W);
+        return p ? hook_getgroups((int)a0, p) : -14;
     case 115: { /* clock_nanosleep */
         if (a0 > 7 || a1 > 1) return -22;
         int absolute = a1 & 1;

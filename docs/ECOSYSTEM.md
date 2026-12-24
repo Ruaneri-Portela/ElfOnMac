@@ -21,17 +21,19 @@ MacRuntimeCore (mrc)      shared: address space, threads, signals, thunks, engin
 | --- | --- | --- | --- |
 | EOM on ARM64 macOS | Linux AArch64 ELF64 | Native ARM64 | Existing native path; broad application compatibility is still partial |
 | EOM x86-64 build on Apple Silicon | Linux x86-64 ELF64 | macOS Rosetta for the EOM process, native x86-64 guest | Existing route; it is not cross-ISA execution inside the ARM64 EOM process |
-| EOM ARM64 build | Linux x86-64 ELF64 | FEX | Goal; FEX is not integrated into EOM yet |
-| EOM ARM64 build | Linux i386 ELF32 | FEX | Goal; EOM currently has an ELF64 loader and no 32-bit Linux syscall ABI |
+| EOM ARM64 build | Linux x86-64 ELF64 | FEX | Partial; dynamically linked Alpine BusyBox echo/uname and rootfs file-read smoke pass; directory listing and broad application compatibility remain unsupported |
+| EOM ARM64 build | Linux i386 ELF32 | FEX | Not supported; EOM has no ELF32 loader or 32-bit Linux syscall ABI |
 | EOM on Intel macOS | Linux x86-64 ELF64 | Native AMD64 | Existing native build path |
 | MOM ARM64 build | macOS ARM64 Mach-O | Native ARM64 | Partial |
 | MOM ARM64 build | macOS x86-64/i386 Mach-O | FEXCore-Darwin | Freestanding fixtures and selected x86-64 shim cases pass; this is not yet general app compatibility |
+| MOM x86-64 build on Apple Silicon | macOS x86-64 Mach-O | Rosetta translates the MOM process; x86-64 guest runs natively | Freestanding guest fixture; i386 and full app compatibility are not supported |
 
 Rosetta for Linux runs Linux x86-64 binaries inside an ARM Linux VM; it is
 not the in-process, no-VM path for EOM. The ARM64 EOM goal therefore needs a
 Linux-aware FEX engine, while the separate x86-64 EOM build remains the
-Rosetta-based alternative. MOM is built for ARM64 hosts and uses FEXCore-Darwin
-for Intel Mach-O guests.
+Rosetta-based alternative. MOM uses FEXCore-Darwin for Intel Mach-O guests on
+ARM64; an x86-64 MOM build can also run x86-64 guests natively under Rosetta,
+but that route does not provide i386 execution.
 
 ## Where the projects live today
 
@@ -52,11 +54,11 @@ not mean the phase is complete.
 
 | Phase | Status | Evidence |
 | --- | --- | --- |
-| 0. EOM audit and baseline | PARTIAL | Full build and `ctest`: 138 passed, 1 environment-dependent test skipped on ARM64 (2026-12-23); module ownership is documented in `ARCHITECTURE.md`; startup benchmark script added |
+| 0. EOM audit and baseline | PARTIAL | Full build and `ctest`: 151 passed, 1 environment-dependent GLX test skipped on ARM64; module ownership is documented in `ARCHITECTURE.md`; startup benchmark script added |
 | 1. MacRuntimeCore | PARTIAL | C API: status, log, platform, hardware, guest memory v0, engine/personality interfaces; EOM consumes MRC for deadline arithmetic; MRC regressions pass |
 | 2. FEX-Darwin | PARTIAL | FEXCore-Darwin from the `momo5502/FEX` fork builds as `libFEXCore.dylib`; `libmomfex.dylib` adapts it to the `mom_fex_*` ABI and executes a freestanding x86-64 Mach-O |
 | 3. Memory | PARTIAL | `mrc_guest_as`: 4 KiB guest pages over 16 KiB hosts with per-host-page protection tracking and explicit rejection of unsafe partial protect/unmap; JIT invalidation and fault-based software checks are next |
-| 4. FEX in EOM | NOT STARTED | MOM's FEX adapter dispatches Darwin syscalls; EOM needs its own Linux syscall bridge. Linux x86-64 is the first target; i386 also requires ELF32 loading and the 32-bit Linux syscall ABI |
+| 4. FEX in EOM | PARTIAL | EOM has a selectable FEXCore-Darwin adapter and Linux x86-64 syscall bridge; dynamically linked Alpine BusyBox echo/uname and rootfs file-read smoke pass, but directory enumeration is unsupported. Steam, ELF32/i386 and broad application compatibility remain unvalidated |
 | 5. MOM AMD64 | PARTIAL | ARM64-hosted FEX execution for x86-64 freestanding Mach-O, explicit `mom run --cpu x86_64` slice selection, and selected real command-line binaries with a minimal libSystem shim; general dyld/libSystem and frameworks remain incomplete |
 | 6. MOM i386 | PARTIAL | 32-bit Mach-O parsing, `LC_UNIXTHREAD` i386 entry decode and freestanding i386 execution through the 4 GiB guest rebase window; full i386 dyld/libSystem ABI is still incomplete |
 | 7. Dynamic linking | PARTIAL | Minimal dyld links explicitly supplied shim dylibs, binds indirect symbol pointers and walks DYLD_CHAINED_PTR_64/64_OFFSET fixups; general dependency discovery, real libSystem and lazy binding are missing |

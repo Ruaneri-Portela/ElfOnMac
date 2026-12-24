@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct eom_fex_backend {
   void *handle;
@@ -9,6 +10,13 @@ struct eom_fex_backend {
   const char *(*version_string)(void);
   int (*run)(const eom_fex_config_t *config);
 };
+
+int eom_fex_enabled(void) {
+  const char *selection = getenv("EOM_GUEST_ENGINE");
+  if (selection && *selection) return strcmp(selection, "fex") == 0;
+  const char *path = getenv("EOM_FEXCORE_PATH");
+  return path && *path;
+}
 
 int eom_fex_backend_open(const char *path, eom_fex_backend_t **out) {
   if (!out) return -1;

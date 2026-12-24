@@ -40,12 +40,18 @@ static unsigned char bytes[2048];
 
 static int allow_exec, resolver_calls;
 int arch_machine(void) { return EOM_TEST_MACHINE; }
-void arch_patch_module(void *base, uint64_t lo, size_t size) {
+void arch_patch_module(void *base, uint64_t lo, size_t size, int is_dyn) {
   (void)base;
   (void)lo;
   (void)size;
+  (void)is_dyn;
   assert(allow_exec && "data-only test fixture must not be patched");
 }
+void arch_add_exec_range(uint64_t addr, size_t size) {
+  (void)addr;
+  (void)size;
+}
+void arch_reset_exec_ranges(void) {}
 /* The loader rescans ISA lists of the interpreter on both architectures;
  * this data-only fixture must never reach that code. */
 void arch_reset_isa_lists(void) {}

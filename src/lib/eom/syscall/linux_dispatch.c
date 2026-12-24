@@ -4,6 +4,7 @@
 #include "eom/guest_iov.h"
 #include "eom/elf.h"
 #include "eom/linuxfs.h"
+#include "eom/fuse_fs.h"
 #include "eom/lfs_cursor.h"
 #include "eom/x18_rewrite.h"
 #include "eom/x18_abi.h"
@@ -502,6 +503,14 @@ static int eom_repair_slot(uint64_t slot, uint64_t expected, uint64_t fixed,
 }
 
 const char *map_guest_path_at(int dirfd, const char *path, int follow_final, char *tmp, size_t n) {
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1) {
+    errno = EOPNOTSUPP;
+    return NULL;
+  }
+  if (on_fuse < 0)
+    return NULL;
   /* /sys e sempre virtual (o rootfs em disco nao tem sysfs): resolve para a
    * arvore materializada do host em qualquer hook, nao so no open. */
   if (path && path[0] == '/' && g_sys_root[0] &&
@@ -525,12 +534,43 @@ const char *map_guest_path_at(int dirfd, const char *path, int follow_final, cha
   }
   if (eom_path_map(g_chroot_dir, g_proc_root, dirfd, path, follow_final, tmp, n))
     return NULL;
+  if (eom_fuse_path_mounted(tmp)) {
+    errno = EOPNOTSUPP;
+    return NULL;
+  }
   return tmp;
 }
 const char *map_guest_path(const char *path, char *tmp, size_t n) {
   if (!path)
     return path;
   return map_guest_path_at(-100, path, 1, tmp, n);
+}
+
+long hook_mount(const char *source, const char *target, const char *type,
+                unsigned long flags, const void *data) {
+  if (!source || !target || !type)
+    return -14;
+  if (strcmp(source, "fuse") && strncmp(source, "fuse.", 5))
+    return -19;
+  char mapped[EOM_PATH_CAP];
+  if (!map_guest_path_at(-100, target, 1, mapped, sizeof(mapped)))
+    return -to_linux_errno(errno);
+  struct stat st;
+  if (stat(mapped, &st) < 0)
+    return -to_linux_errno(errno);
+  if (!S_ISDIR(st.st_mode))
+    return -20;
+  if (eom_fuse_mount(-1, target, type, flags, (const char *)data) < 0)
+    return -to_linux_errno(errno);
+  return 0;
+}
+
+long hook_umount2(const char *target, int flags) {
+  if (!target)
+    return -14;
+  if (eom_fuse_unmount(target, flags) < 0)
+    return -to_linux_errno(errno);
+  return 0;
 }
 
 /* Linux mount table fields use octal escapes for whitespace/backslashes. */
@@ -1231,6 +1271,7 @@ static int elf_debug(void);
 
 #define MAX_DIRFDS 256
 static DIR *g_dirs[MAX_DIRFDS];
+static size_t g_serial_dir_pos[MAX_DIRFDS];
 int g_proc_dir_fd = -1;
 static uint64_t g_dir_off;
 static int g_proc_pos;
@@ -2139,12 +2180,20 @@ long hook_time(long *tloc) {
   return (long)now;
 }
 long hook_truncate(const char *path, int64_t length) {
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(-100, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_truncate_path(fuse_path, length));
+  if (on_fuse < 0)
+    return RET(-1);
   char mapped[EOM_PATH_CAP];
   const char *host = map_guest_path(path, mapped, sizeof(mapped));
   return host ? RET(truncate(host, (off_t)length)) : RET(-1);
 }
 static int seal_truncate_check(int fd, off_t length);
 long hook_ftruncate(int fd, int64_t length) {
+  if (eom_fuse_is_file_fd(fd))
+    return RET(eom_fuse_ftruncate(fd, length));
   if (fd == eom_session_fd())
     return fail(9);
   if (seal_truncate_check(fd, (off_t)length))
@@ -2156,6 +2205,18 @@ static long cred_read(uint32_t *value) {
   long out = *value;
   cred_release();
   return out;
+}
+uint32_t eom_guest_ruid(void) {
+  return (uint32_t)cred_read(&guest_cred.uid.real);
+}
+uint32_t eom_guest_euid(void) {
+  return (uint32_t)cred_read(&guest_cred.uid.effective);
+}
+uint32_t eom_guest_rgid(void) {
+  return (uint32_t)cred_read(&guest_cred.gid.real);
+}
+uint32_t eom_guest_egid(void) {
+  return (uint32_t)cred_read(&guest_cred.gid.effective);
 }
 long hook_getuid(void) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
@@ -2209,7 +2270,11 @@ long hook_setpgid(int pid, int pgid) {
   }
   return RET(setpgid(pid, pgid));
 }
-long hook_umask(int mask) { return RET(umask(mask)); }
+long hook_umask(int mask) {
+  mode_t previous = umask(mask);
+  eom_fuse_set_umask((unsigned)mask);
+  return RET(previous);
+}
 long hook_sched_yield(void) { return RET(sched_yield()); }
 int eom_guest_tid_to_pthread(int tid, pthread_t *out);
 
@@ -3286,6 +3351,9 @@ long hook_signalfd4(int fd, const uint64_t *mask, size_t sigsetsize, int flags) 
   return p[0];
 }
 
+#define EOM_LINUX_SA_NODEFER 0x40000000UL
+#define EOM_LINUX_SA_RESETHAND 0x80000000UL
+
 static int linux_sa_flags_to_mac(unsigned long f) {
   int m = 0;
   if (f & 0x00000001UL)
@@ -3297,10 +3365,9 @@ static int linux_sa_flags_to_mac(unsigned long f) {
     m |= SA_ONSTACK; /* Linux SA_ONSTACK */
   if (f & 0x10000000UL)
     m |= SA_RESTART; /* Linux SA_RESTART */
-  if (f & 0x40000000UL)
+  if (f & EOM_LINUX_SA_NODEFER)
     m |= SA_NODEFER; /* Linux SA_NODEFER */
-  if (f & 0x80000000UL)
-    m |= SA_RESETHAND; /* Linux SA_RESETHAND */
+  /* SA_RESETHAND is handled by the guest signal bridge. */
   return m;
 }
 
@@ -4773,7 +4840,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     pthread_sigmask(SIG_SETMASK, NULL, &oldmask);
     uint64_t interrupted_mask = guest_mask_to_linux(&oldmask);
     interrupted_mask &=
-        ~(s.mask | ((s.flags & 0xc0000000UL) ? 0 : (1ULL << (lsig - 1))));
+        ~(s.mask | ((s.flags & EOM_LINUX_SA_NODEFER) ? 0 : (1ULL << (lsig - 1))));
     /* Run the handler with the Linux handler mask (interrupted | sa_mask |
      * delivered, unless SA_NODEFER), so nested delivery observes the same
      * mask a Linux handler would and restores it afterwards. The JIT's own
@@ -4781,7 +4848,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
      * the per-depth frames (bridge_lu[4], bridge_uctx[8]). */
     if (bridge_depth < 4) {
       uint64_t hmask = interrupted_mask | s.mask;
-      if (!(s.flags & 0xc0000000UL))
+      if (!(s.flags & EOM_LINUX_SA_NODEFER))
         hmask |= 1ULL << (lsig - 1);
       uint32_t hb = linux_sigset_to_mac(&hmask);
       sigemptyset(&allsig);
@@ -4821,7 +4888,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     }
     /* Linux resets a SA_RESETHAND disposition to SIG_DFL before running
      * the handler, so a second delivery takes the default action. */
-    if (s.flags & 0x80000000UL) {
+    if (s.flags & EOM_LINUX_SA_RESETHAND) {
       g_sigslots[lsig].handler = (void *)0;
       g_sigslots[lsig].flags = 0;
       g_sigslots[lsig].mask = 0;
@@ -5760,6 +5827,9 @@ long hook_getcpu(unsigned *cpu, unsigned *node, void *cache) {
   return 0;
 }
 long hook_fallocate(int fd, int mode, long off, long len) {
+  long fuse_rc = eom_fuse_fallocate(fd, mode, off, len);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (fd == eom_session_fd())
     return fail(9);
   /* Never shrink existing data or silently treat punch/zero/collapse
@@ -5785,6 +5855,12 @@ long hook_fallocate(int fd, int mode, long off, long len) {
   return RET(ftruncate(fd, end));
 }
 long hook_mknodat(int dirfd, const char *path, int mode, unsigned dev) {
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_mknod_path(fuse_path, (mode_t)mode, dev));
+  if (on_fuse < 0)
+    return RET(-1);
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
   if (!path)
@@ -6468,10 +6544,10 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
     scratch->args[k++] = (char *)scratch->plan.argv[a];
   scratch->args[k] = NULL;
 
-  /* In-process exec is the default inside any chroot: the loader binary
-   * may not exist in the guest namespace (native chroot), and re-entering
-   * the already-mapped loader avoids re-executing it. EOM_NO_INPROC_EXEC=1
-   * restores the subprocess path.
+  /* In-process exec is required by native chroot, where the loader binary
+   * is not visible in the guest namespace. In an emulated root, a real exec
+   * avoids re-entering a fork child's shared process image. EOM_INPROC_EXEC=1
+   * opts into in-process exec; EOM_NO_INPROC_EXEC=1 opts out.
    *
    * OpenGL is the exception: CGL and the Objective-C runtime behind it are
    * not fork-safe (a GL child of the launcher crashes in
@@ -6490,7 +6566,7 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   int framework_reexec = uses_graphics_framework && !getenv("EOM_INPROC_EXEC") &&
                          eom_hard_mode() != EOM_HARD_MACOS;
   if (!framework_reexec && !getenv("EOM_NO_INPROC_EXEC") &&
-      (eom_hard_mode() == EOM_HARD_MACOS || g_chroot_dir || getenv("EOM_INPROC_EXEC"))) {
+      (eom_hard_mode() == EOM_HARD_MACOS || getenv("EOM_INPROC_EXEC"))) {
     /* Exec em processo: as paginas do loader/macOS ja estao mapeadas
 
      * (herdadas do fork), entao reentramos no main carregado em vez de
@@ -8567,6 +8643,8 @@ static void inotify_note_open(int fd, const char *host, int writable);
 static void inotify_note_access(int fd);
 static void inotify_note_close(int fd);
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
+  if (path && !strcmp(path, "/dev/fuse"))
+    return RET(eom_fuse_open_device(flags));
   if (eom_gamepad_path(path))
     return RET(eom_gamepad_open(path, flags));
   if (eom_usb_device_path(path))
@@ -8817,6 +8895,14 @@ static long proc_self_fd_reopen(const char *path, int flags) {
 }
 long hook_openat(int dirfd, const char *path, int flags, int mode) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (path && !strcmp(path, "/dev/fuse"))
+    return RET(eom_fuse_open_device(flags));
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_open_path(fuse_path, flags, mode));
+  if (on_fuse < 0)
+    return RET(-1);
   long r = proc_self_fd_reopen(path, flags);
   if (r == -1)
     r = impl_openat(dirfd, path, flags, mode);
@@ -9627,6 +9713,9 @@ static long eventfd_read(int fd, void *buf, size_t n);
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd())
     return fail(9);
+  ssize_t fuse_rc = eom_fuse_read(fd, buf, n);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (eom_usb_is_fd(fd))
     return eom_usb_read(fd, buf, n);
   inotify_note_access(fd);
@@ -10811,6 +10900,11 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (fd == eom_session_fd())
     return fail(9);
+  long fuse_rc = eom_fuse_device_write(fd, buf, n);
+  if (fuse_rc == EOM_FUSE_NOT_HANDLED)
+    fuse_rc = eom_fuse_write(fd, buf, n);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (eom_usb_is_fd(fd))
     return eom_usb_write(fd, buf, n);
   if (eom_is_full_fd(fd))
@@ -10877,6 +10971,9 @@ long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
   eom_abstract_owner_close(fd);
+  long fuse_rc = eom_fuse_close_fd(fd);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   eom_gamepad_close_fd(fd);
   eom_serial_close_fd(fd);
   (void)eom_usb_close_fd(fd);
@@ -10932,11 +11029,17 @@ long hook_close_fd(int fd) {
   return RET(rc);
 }
 long hook_pread64(int fd, void *buf, size_t count, long off) {
+  ssize_t fuse_rc = eom_fuse_pread(fd, buf, count, (off_t)off);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (fd == eom_session_fd())
     return fail(9);
   return RET(pread(fd, buf, count, (off_t)off));
 }
 long hook_pwrite64(int fd, const void *buf, size_t count, long off) {
+  ssize_t fuse_rc = eom_fuse_pwrite(fd, buf, count, (off_t)off);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (fd == eom_session_fd())
     return fail(9);
   return RET(pwrite(fd, buf, count, (off_t)off));
@@ -10946,7 +11049,7 @@ long hook_readv(int fd, const struct iovec *iov, int iovcnt) {
   int valid = eom_iov_validate(iov, iovcnt, NULL);
   if (valid < 0) return valid;
   /* One logical read preserves record and virtual-file semantics. */
-  if (fd >= LFS_FD_BASE || sfd_get(fd) || timerfd_entry(fd) ||
+  if (fd >= LFS_FD_BASE || eom_fuse_is_file_fd(fd) || sfd_get(fd) || timerfd_entry(fd) ||
       inotify_get(fd) || (fd >= 0 && fd < EOM_PERF_MAX && g_perf[fd].valid))
     return eom_iov_read_linear(fd, iov, iovcnt, hook_read_g);
   ssize_t pk = iovcnt > 0 ? peek_take(fd, iov[0].iov_base, iov[0].iov_len) : -2;
@@ -10969,6 +11072,27 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
   if (fd == eom_session_fd()) return fail(9);
   int valid = eom_iov_validate(iov, iovcnt, NULL);
   if (valid < 0) return valid;
+  if (eom_fuse_is_device_fd(fd) || eom_fuse_is_file_fd(fd)) {
+    size_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+      if (iov[i].iov_len > 128u * 1024u - total)
+        return fail(22);
+      total += iov[i].iov_len;
+    }
+    unsigned char *buf = total ? malloc(total) : NULL;
+    if (total && !buf)
+      return fail(12);
+    size_t off = 0;
+    for (int i = 0; i < iovcnt; i++) {
+      memcpy(buf + off, iov[i].iov_base, iov[i].iov_len);
+      off += iov[i].iov_len;
+    }
+    long rc = eom_fuse_device_write(fd, buf, total);
+    if (rc == EOM_FUSE_NOT_HANDLED)
+      rc = eom_fuse_write(fd, buf, total);
+    free(buf);
+    return RET(rc);
+  }
   if (eom_is_full_fd(fd)) return fail(28); /* ENOSPC: /dev/full */
   if (nl_is_fd(fd)) {
     unsigned char tmp[16384];
@@ -10995,11 +11119,17 @@ long hook_writev(int fd, const struct iovec *iov, int iovcnt) {
 long hook_preadv(int fd, const struct iovec *iov, int iovcnt, long off) {
   if (fd == eom_session_fd())
     return fail(9);
+  ssize_t fuse_rc = eom_fuse_preadv(fd, iov, iovcnt, (off_t)off);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   return RET(preadv(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pwritev(int fd, const struct iovec *iov, int iovcnt, long off) {
   if (fd == eom_session_fd())
     return fail(9);
+  ssize_t fuse_rc = eom_fuse_pwritev(fd, iov, iovcnt, (off_t)off);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   return RET(pwritev(fd, iov, iovcnt, (off_t)off));
 }
 long hook_pipe2(int fds[2], int flags) {
@@ -11028,6 +11158,7 @@ long hook_dup(int fd) {
     return fail(9);
   long r = RET(dup(fd));
   if (r >= 0) {
+    eom_fuse_dup_fd(fd, (int)r);
     eom_usb_dup_fd(fd, (int)r);
     eom_gamepad_dup_fd(fd, (int)r);
     eom_serial_dup_fd(fd, (int)r);
@@ -11051,6 +11182,8 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   int was_full = eom_is_full_fd(oldfd);
   int r = dup2(oldfd, newfd);
   if (r == -1) return RET(r);
+  eom_fuse_replace_fd(newfd);
+  eom_fuse_dup_fd(oldfd, newfd);
   eom_usb_dup_fd(oldfd, newfd);
   eom_gamepad_dup_fd(oldfd, newfd);
   eom_serial_dup_fd(oldfd, newfd);
@@ -11081,6 +11214,8 @@ long hook_dup2(int oldfd, int newfd) {
   int was_full = eom_is_full_fd(oldfd);
   long r = RET(dup2(oldfd, newfd));
   if (r < 0 || oldfd == newfd) return r;
+  eom_fuse_replace_fd(newfd);
+  eom_fuse_dup_fd(oldfd, newfd);
   eom_usb_dup_fd(oldfd, newfd);
   eom_gamepad_dup_fd(oldfd, newfd);
   eom_serial_dup_fd(oldfd, newfd);
@@ -11104,6 +11239,9 @@ long hook_dup2(int oldfd, int newfd) {
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
   if (fd == eom_session_fd())
     return fail(9);
+  long fuse_rc = eom_fuse_fcntl(fd, cmd, arg);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (eom_usb_is_fd(fd)) {
     long usb_rc = eom_usb_fcntl(fd, cmd, arg);
     if (usb_rc != -2)
@@ -11151,6 +11289,8 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
   if (cmd == 0 || cmd == 1030) {
     if (rc >= 0)
       seal_copy(fd, (int)rc);
+    if (rc >= 0)
+      eom_fuse_dup_fd(fd, (int)rc);
     eom_usb_dup_fd(fd, (int)rc);
     eom_gamepad_dup_fd(fd, (int)rc);
     eom_serial_dup_fd(fd, (int)rc);
@@ -11170,6 +11310,9 @@ long hook_flock(int fd, int operation) {
     return fail(22);
   if (op != 1 && op != 2 && op != 8)
     return fail(22);
+  long fuse_rc = eom_fuse_flock(fd, operation);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   return RET(flock(fd, operation));
 }
 /* struct termios do KERNEL Linux (asm-generic/termbits.h): exatamente
@@ -11639,6 +11782,17 @@ long hook_faccessat2(int dirfd, const char *path, int mode, int flags) {
 }
 long hook_faccessat(int dirfd, const char *path, int mode, int flags) {
   int mflags = 0;
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1) {
+    uint32_t uid =
+        (flags & LINUX_AT_EACCESS) ? eom_guest_euid() : eom_guest_ruid();
+    uint32_t gid =
+        (flags & LINUX_AT_EACCESS) ? eom_guest_egid() : eom_guest_rgid();
+    return RET(eom_fuse_access_path(fuse_path, mode, uid, gid));
+  }
+  if (on_fuse < 0)
+    return RET(-1);
   char mapped[EOM_PATH_CAP];
   if (flags & LINUX_AT_SYMLINK_NOFOLLOW)
     mflags |= AT_SYMLINK_NOFOLLOW;
@@ -11652,6 +11806,19 @@ long hook_faccessat(int dirfd, const char *path, int mode, int flags) {
 }
 long hook_chdir(const char *path) {
   char mapped[EOM_PATH_CAP];
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(-100, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1) {
+    linux_stat_t st;
+    if (eom_fuse_stat_path(fuse_path, &st))
+      return RET(-1);
+    if (!S_ISDIR(st.mode))
+      return fail(20);
+    eom_fuse_setcwd(fuse_path);
+    return 0;
+  }
+  if (on_fuse < 0)
+    return RET(-1);
   const char *host = map_guest_path(path, mapped, sizeof(mapped));
   if (!host)
     return RET(-1);
@@ -11661,8 +11828,10 @@ long hook_chdir(const char *path) {
      * masked entries instead of the empty host directory. */
     char real[EOM_PATH_CAP], guest[EOM_PATH_CAP];
     if (realpath(host, real) &&
-        !eom_path_reverse(g_chroot_dir, g_proc_root, real, guest, sizeof(guest)))
+        !eom_path_reverse(g_chroot_dir, g_proc_root, real, guest, sizeof(guest))) {
       lfs_setcwd(guest);
+      eom_fuse_setcwd(guest);
+    }
   }
   return r;
 }
@@ -11700,6 +11869,14 @@ long hook_chroot(const char *path) {
   return 0;
 }
 long hook_fchdir(int fd) {
+  char fuse_path[EOM_PATH_CAP];
+  if (!eom_fuse_fd_path(fd, fuse_path, sizeof(fuse_path))) {
+    linux_stat_t st;
+    if (eom_fuse_fstat(fd, &st) || !S_ISDIR(st.mode))
+      return fail(20);
+    eom_fuse_setcwd(fuse_path);
+    return 0;
+  }
   if (fd >= LFS_FD_BASE) {
     char guest[EOM_PATH_CAP], host[EOM_PATH_CAP];
     if (lfs_fd_path(fd, guest, sizeof(guest)))
@@ -11710,10 +11887,18 @@ long hook_fchdir(int fd) {
   return RET(fchdir(fd));
 }
 long hook_lseek(int fd, long offset, int whence) {
+  long fuse_rc = eom_fuse_lseek(fd, (off_t)offset, whence);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (fd >= LFS_FD_BASE) return RET(lfs_lseek(fd, offset, whence));
   int native = eom_host_seek_whence(whence);
   if (native < 0) return RET(-1);
   long r = RET(lseek(fd, offset, native));
+  if (r >= 0 && fd >= 0 && fd < MAX_DIRFDS && g_dirs[fd]) {
+    closedir(g_dirs[fd]);
+    g_dirs[fd] = NULL;
+    g_serial_dir_pos[fd] = 0;
+  }
   if (elf_debug())
     fprintf(stderr, "[DBG] lseek(%d,%ld,%d) -> %ld\n", fd, offset, whence, r);
   return r;
@@ -11726,6 +11911,12 @@ long hook_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
   char mapped[EOM_PATH_CAP];
   if (!path)
     return fail(14);
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_readlink_path(fuse_path, buf, bufsiz));
+  if (on_fuse < 0)
+    return RET(-1);
   /* Estes caminhos sao devices (nao symlinks) do ponto de vista do
    * convidado: readlink deve dar EINVAL, senao o realpath do screen
    * desiste ao tentar resolver /dev/pts/N. */
@@ -11864,6 +12055,12 @@ long hook_mkdirat(int dirfd, const char *path, int mode) {
       clean[--n] = 0;
     path = clean;
   }
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_mkdir_path(fuse_path, mode));
+  if (on_fuse < 0)
+    return RET(-1);
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
   if (!path) {
     if (elf_debug())
@@ -11878,6 +12075,12 @@ long hook_mkdirat(int dirfd, const char *path, int mode) {
   return rc;
 }
 long hook_unlinkat(int dirfd, const char *path, int flags) {
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_unlink_path(fuse_path, flags));
+  if (on_fuse < 0)
+    return RET(-1);
   int mflags = (flags & LINUX_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, 0, mapped, sizeof(mapped));
@@ -11886,6 +12089,18 @@ long hook_unlinkat(int dirfd, const char *path, int flags) {
   return RET(unlinkat(mac_dirfd(dirfd), path, mflags));
 }
 long hook_renameat(int olddir, const char *oldpath, int newdir, const char *newpath) {
+  char old_fuse[EOM_PATH_CAP], new_fuse[EOM_PATH_CAP];
+  int old_on_fuse =
+      eom_fuse_resolve_path(olddir, oldpath, old_fuse, sizeof(old_fuse));
+  int new_on_fuse =
+      eom_fuse_resolve_path(newdir, newpath, new_fuse, sizeof(new_fuse));
+  if (old_on_fuse < 0 || new_on_fuse < 0)
+    return RET(-1);
+  if (old_on_fuse || new_on_fuse) {
+    if (old_on_fuse && new_on_fuse)
+      return RET(eom_fuse_rename_path(old_fuse, new_fuse, 0));
+    return fail(18);
+  }
   char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
   oldpath = map_guest_path_at(olddir, oldpath, 0, m1, sizeof(m1));
   if (!oldpath)
@@ -11897,6 +12112,19 @@ long hook_renameat(int olddir, const char *oldpath, int newdir, const char *newp
 }
 long hook_renameat2(int olddir, const char *oldpath, int newdir, const char *newpath,
                     unsigned flags) {
+  char old_fuse[EOM_PATH_CAP], new_fuse[EOM_PATH_CAP];
+  int old_on_fuse =
+      eom_fuse_resolve_path(olddir, oldpath, old_fuse, sizeof(old_fuse));
+  int new_on_fuse =
+      eom_fuse_resolve_path(newdir, newpath, new_fuse, sizeof(new_fuse));
+  if (old_on_fuse < 0 || new_on_fuse < 0)
+    return RET(-1);
+  if (old_on_fuse || new_on_fuse) {
+    if (old_on_fuse && new_on_fuse)
+      return RET(eom_fuse_rename_path(old_fuse, new_fuse, flags));
+    if (old_on_fuse || new_on_fuse)
+      return fail(flags ? 95 : 18);
+  }
   char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
   oldpath = map_guest_path_at(olddir, oldpath, 0, m1, sizeof(m1));
   if (!oldpath)
@@ -11962,6 +12190,19 @@ long hook_pkey_free(int pkey) {
 
 /* ---- xattr: ABI Linux -> API Darwin ---------------------------------- */
 enum { XA_SET, XA_GET, XA_LIST, XA_REMOVE };
+static int xattr_fuse_operation(int op) {
+  switch (op) {
+  case XA_SET:
+    return EOM_FUSE_XATTR_SET;
+  case XA_GET:
+    return EOM_FUSE_XATTR_GET;
+  case XA_LIST:
+    return EOM_FUSE_XATTR_LIST;
+  default:
+    return EOM_FUSE_XATTR_REMOVE;
+  }
+}
+
 static long xattr_do(int op, int fd, const char *path, const char *name, void *value, size_t size,
                      int flags, int nofollow) {
   int mflags = nofollow ? XATTR_NOFOLLOW : 0;
@@ -11970,9 +12211,20 @@ static long xattr_do(int op, int fd, const char *path, const char *name, void *v
   if (fd < 0) {
     if (!path)
       return fail(14);
+    char fuse_path[EOM_PATH_CAP];
+    int on_fuse = eom_fuse_resolve_path(-100, path, fuse_path, sizeof(fuse_path));
+    if (on_fuse == 1) {
+      return RET(eom_fuse_xattr(-1, fuse_path, xattr_fuse_operation(op), name,
+                                value, size, flags, nofollow));
+    }
+    if (on_fuse < 0)
+      return RET(-1);
     hp = map_guest_path_at(-100, path, !nofollow, mapped, sizeof(mapped));
     if (!hp)
       return RET(-1);
+  } else if (eom_fuse_is_file_fd(fd)) {
+    return RET(eom_fuse_xattr(fd, NULL, xattr_fuse_operation(op), name, value,
+                              size, flags, nofollow));
   }
   switch (op) {
   case XA_SET:
@@ -12838,6 +13090,14 @@ long hook_recvmmsg(int fd, void *vec, unsigned vlen, unsigned flags, struct time
 long hook_fchmodat2(int dirfd, const char *path, int mode, int flags) {
   if (flags & ~0x100)
     return fail(22);
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse =
+      eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_chmod_path_flags(fuse_path, (mode_t)mode,
+                                         !!(flags & 0x100)));
+  if (on_fuse < 0)
+    return RET(-1);
   char mapped[EOM_PATH_CAP];
   path = map_guest_path_at(dirfd, path, !(flags & 0x100), mapped, sizeof(mapped));
   if (!path)
@@ -13243,6 +13503,13 @@ long hook_mq_getsetattr(int mqd, const void *newattr, void *oldattr) {
   return 0;
 }
 long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse =
+      eom_fuse_resolve_path(dirfd, linkpath, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_symlink_path(target, fuse_path));
+  if (on_fuse < 0)
+    return RET(-1);
   char mapped[EOM_PATH_CAP];
   linkpath = map_guest_path_at(dirfd, linkpath, 0, mapped, sizeof(mapped));
   if (!linkpath)
@@ -13250,6 +13517,18 @@ long hook_symlinkat(const char *target, int dirfd, const char *linkpath) {
   return RET(symlinkat(target, mac_dirfd(dirfd), linkpath));
 }
 long hook_linkat(int olddir, const char *oldpath, int newdir, const char *newpath, int flags) {
+  char old_fuse[EOM_PATH_CAP], new_fuse[EOM_PATH_CAP];
+  int old_on_fuse =
+      eom_fuse_resolve_path(olddir, oldpath, old_fuse, sizeof(old_fuse));
+  int new_on_fuse =
+      eom_fuse_resolve_path(newdir, newpath, new_fuse, sizeof(new_fuse));
+  if (old_on_fuse < 0 || new_on_fuse < 0)
+    return RET(-1);
+  if (old_on_fuse || new_on_fuse) {
+    if (old_on_fuse && new_on_fuse)
+      return RET(eom_fuse_link_path(old_fuse, new_fuse, flags));
+    return fail(18);
+  }
   char m1[EOM_PATH_CAP], m2[EOM_PATH_CAP];
   oldpath = map_guest_path_at(olddir, oldpath, !!(flags & 0x400), m1, sizeof(m1));
   if (!oldpath)
@@ -13259,7 +13538,12 @@ long hook_linkat(int olddir, const char *oldpath, int newdir, const char *newpat
     return RET(-1);
   return RET(linkat(mac_dirfd(olddir), oldpath, mac_dirfd(newdir), newpath, flags));
 }
-long hook_fchmod(int fd, int mode) { return RET(fchmod(fd, (mode_t)mode)); }
+long hook_fchmod(int fd, int mode) {
+  long fuse_rc = eom_fuse_fchmod(fd, (mode_t)mode);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
+  return RET(fchmod(fd, (mode_t)mode));
+}
 long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   /* Linux AArch64 fchmodat is a three-argument syscall; x3 is unspecified. */
@@ -13267,6 +13551,13 @@ long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
   const char *slave = eom_pty_slave_path(path);
   if (slave)
     return RET(fchmodat(AT_FDCWD, slave, (mode_t)mode, 0));
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse =
+      eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_chmod_path(fuse_path, (mode_t)mode));
+  if (on_fuse < 0)
+    return RET(-1);
   char mapped[EOM_PATH_CAP];
   path =
       map_guest_path_at(dirfd, path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), mapped, sizeof(mapped));
@@ -13275,6 +13566,9 @@ long hook_fchmodat(int dirfd, const char *path, int mode, int flags) {
   return RET(fchmodat(mac_dirfd(dirfd), path, (mode_t)mode, flags));
 }
 long hook_fchown(int fd, int uid, int gid) {
+  long fuse_rc = eom_fuse_fchown(fd, uid, gid);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   if (g_chroot_dir && *g_chroot_dir) {
     /* Credenciais do convidado sao virtuais; o dono real no host e o
      * usuario que executa o ElfOnMac. */
@@ -13287,17 +13581,25 @@ long hook_fchown(int fd, int uid, int gid) {
 }
 long hook_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
   char mapped[PATH_MAX];
+  if (flags & ~LINUX_AT_SYMLINK_NOFOLLOW)
+    return fail(22);
+  const char *slave = eom_pty_slave_path(path);
+  if (slave)
+    return RET(fchownat(AT_FDCWD, slave, (uid_t)uid, (gid_t)gid, 0));
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse =
+      eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_chown_path(fuse_path, uid, gid,
+                                   !!(flags & LINUX_AT_SYMLINK_NOFOLLOW)));
+  if (on_fuse < 0)
+    return RET(-1);
   if (g_chroot_dir && *g_chroot_dir) {
     if (uid >= 0)
       uid = getuid();
     if (gid >= 0)
       gid = getgid();
   }
-  const char *slave = eom_pty_slave_path(path);
-  if (slave)
-    return RET(fchownat(AT_FDCWD, slave, (uid_t)uid, (gid_t)gid, 0));
-  if (flags & ~LINUX_AT_SYMLINK_NOFOLLOW)
-    return fail(22);
   path = map_guest_path_at(dirfd, path, !flags, mapped, sizeof(mapped));
   if (!path)
     return RET(-1);
@@ -13326,6 +13628,12 @@ long hook_statfs(const char *path, struct linux_statfs *buf) {
   char mapped[EOM_PATH_CAP];
   if (!path)
     return fail(14);
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(-100, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1)
+    return RET(eom_fuse_statfs_path(fuse_path, buf));
+  if (on_fuse < 0)
+    return RET(-1);
   const char *original = path;
   /* Com chroot, mapeia antes de statfs: statfs("/") no host responderia pelo
    * volume do sistema, nao pelo volume que hospeda o chroot. /proc e /sys
@@ -13352,6 +13660,10 @@ long hook_statfs(const char *path, struct linux_statfs *buf) {
 long hook_fstatfs(int fd, struct linux_statfs *buf) {
   if (!buf)
     return fail(14);
+  if (eom_fuse_is_file_fd(fd))
+    return RET(eom_fuse_fstatfs(fd, buf));
+  if (eom_fuse_is_device_fd(fd))
+    return fail(95);
   if (fd >= LFS_FD_BASE)
     return RET(lfs_fstatfs(fd, buf));
   struct statfs st;
@@ -13369,6 +13681,19 @@ long hook_utimensat(int dirfd, const char *path, const struct timespec *ts, int 
   /* AT_EMPTY_PATH com path vazio age sobre o proprio dirfd. */
   if (path && !*path && (flags & LINUX_AT_EMPTY_PATH))
     path = NULL;
+  if (path) {
+    char fuse_path[EOM_PATH_CAP];
+    int on_fuse =
+        eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+    if (on_fuse == 1)
+      return RET(eom_fuse_utimens_path(fuse_path, ts, nofollow));
+    if (on_fuse < 0)
+      return RET(-1);
+  } else {
+    long fuse_rc = eom_fuse_futimens(dirfd, ts);
+    if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+      return RET(fuse_rc);
+  }
   const char *p = path ? map_guest_path_at(dirfd, path, !nofollow, mapped, sizeof(mapped)) : NULL;
   if (path && !p)
     return RET(-1);
@@ -13385,7 +13710,11 @@ long hook_sync(void) {
   sync();
   return 0;
 }
-long hook_fsync(int fd) { return RET(fsync(fd)); }
+long hook_fsync(int fd) {
+  if (eom_fuse_is_file_fd(fd))
+    return RET(eom_fuse_fsync(fd, 0));
+  return RET(fsync(fd));
+}
 long hook_readahead(int fd, int64_t offset, size_t count) {
   (void)offset;
   (void)count;
@@ -13398,7 +13727,11 @@ long hook_readahead(int fd, int64_t offset, size_t count) {
   return S_ISREG(st.st_mode) ? 0 : fail(22); /* EINVAL */
 #endif
 }
-long hook_fdatasync(int fd) { return RET(fsync(fd)); }
+long hook_fdatasync(int fd) {
+  if (eom_fuse_is_file_fd(fd))
+    return RET(eom_fuse_fsync(fd, 1));
+  return RET(fsync(fd));
+}
 
 /* ------------------- stat translation ------------------- */
 #include "eom/bind/libc/libc_stat_abi.h"
@@ -13452,6 +13785,19 @@ static void fill_guest_stat(void *out, const struct stat *ms) {
 long hook_fstat(int fd, struct linux_stat *buf) {
   if (!buf)
     return fail(14);
+  if (eom_fuse_is_device_fd(fd)) {
+    linux_stat_t st = {0};
+    st.ino = (uint64_t)fd;
+    st.mode = S_IFCHR | 0666;
+    st.nlink = 1;
+    st.rdev = 0xA000E5; /* Linux makedev(10, 229) */
+    st.blksize = 4096;
+    memcpy(buf, &st, sizeof(st));
+    return 0;
+  }
+  long fuse_stat = eom_fuse_fstat(fd, (linux_stat_t *)buf);
+  if (fuse_stat != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_stat);
   int gamepad_stat = eom_gamepad_fstat(fd, (linux_stat_t *)buf);
   if (gamepad_stat != 0)
     return gamepad_stat < 0 ? RET(-1) : 0;
@@ -13514,6 +13860,28 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int fl
   if (!buf)
     return fail(14);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  if (path && !strcmp(path, "/dev/fuse")) {
+    linux_stat_t st = {0};
+    st.ino = 229;
+    st.mode = S_IFCHR | 0666;
+    st.nlink = 1;
+    st.rdev = 0xA000E5;
+    st.blksize = 4096;
+    memcpy(buf, &st, sizeof(st));
+    return 0;
+  }
+  char fuse_path[EOM_PATH_CAP];
+  int on_fuse = eom_fuse_resolve_path(dirfd, path, fuse_path, sizeof(fuse_path));
+  if (on_fuse == 1) {
+    long rc = (flags & LINUX_AT_SYMLINK_NOFOLLOW)
+                  ? eom_fuse_lstat_path(fuse_path, (linux_stat_t *)buf)
+                  : eom_fuse_stat_path(fuse_path, (linux_stat_t *)buf);
+    if (rc < 0)
+      return RET(-1);
+    return 0;
+  }
+  if (on_fuse < 0)
+    return RET(-1);
   int serial_stat = eom_serial_stat(path, (linux_stat_t *)buf);
   if (serial_stat != 0)
     return serial_stat < 0 ? RET(-1) : 0;
@@ -13635,7 +14003,8 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int fl
     r = RET(fstatat(mac_dirfd(dirfd), path, &st, mflags));
   }
   if (elf_debug()) {
-    fprintf(stderr, "[DBG] fstatat('%s') r=%ld words:", path, r);
+    fprintf(stderr, "[DBG] fstatat(dir=%d,flags=%x,'%s') r=%ld words:",
+            dirfd, flags, path, r);
     uint64_t *w = (uint64_t *)buf;
     for (int k = 0; k < 4; k++)
       fprintf(stderr, " %llx", (unsigned long long)w[k]);
@@ -13727,6 +14096,9 @@ static long impl_getdents64(int fd, void *buf, size_t count);
 
 long hook_getdents64(int fd, void *buf, size_t count) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  long fuse_rc = eom_fuse_getdents(fd, buf, count);
+  if (fuse_rc != EOM_FUSE_NOT_HANDLED)
+    return RET(fuse_rc);
   long r = impl_getdents64(fd, buf, count);
   return r;
 }
@@ -13752,6 +14124,7 @@ long impl_getdents64(int fd, void *buf, size_t count) {
       return -to_linux_errno(e);
     }
     g_dirs[fd] = dir;
+    g_serial_dir_pos[fd] = 0;
   }
 
   size_t used = 0;
@@ -13762,13 +14135,55 @@ long impl_getdents64(int fd, void *buf, size_t count) {
      * position so a full buffer never loses entries. */
     long pos = telldir(dir);
     de = readdir(dir);
-    if (!de)
+    if (!de) {
+      char host_path[EOM_PATH_CAP], guest_path[EOM_PATH_CAP];
+      if (fcntl(fd, F_GETPATH, host_path) == 0 &&
+          !eom_path_reverse(g_chroot_dir, g_proc_root, host_path, guest_path, sizeof(guest_path)) &&
+          !strcmp(guest_path, "/dev")) {
+        while (g_serial_dir_pos[fd] < EOM_SERIAL_DEVICE_MAX) {
+          char name[32], serial_path[EOM_PATH_CAP];
+          int available = eom_serial_device_name(g_serial_dir_pos[fd], name, sizeof(name));
+          if (available < 0)
+            return used ? (long)used : -to_linux_errno(errno);
+          if (!available)
+            break;
+          struct stat existing;
+          if (fstatat(fd, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+            g_serial_dir_pos[fd]++;
+            continue;
+          }
+          if (errno != ENOENT)
+            return used ? (long)used : -to_linux_errno(errno);
+          size_t namelen = strlen(name);
+          size_t reclen = (offsetof(struct linux_dirent64, d_name) + namelen + 1 + 7) & ~7UL;
+          if (used + reclen > count) {
+            if (!used)
+              return fail(22); /* EINVAL: buffer cannot hold one directory entry */
+            break;
+          }
+          struct linux_dirent64 *ld = (struct linux_dirent64 *)(out + used);
+          unsigned major = 0, minor = 0;
+          snprintf(serial_path, sizeof(serial_path), "/dev/%s", name);
+          if (!eom_serial_guest_index(serial_path, &major, &minor))
+            return used ? (long)used : fail(22);
+          ld->d_ino = ((uint64_t)major << 32) | minor;
+          ld->d_off = ++g_dir_off;
+          ld->d_reclen = (unsigned short)reclen;
+          ld->d_type = 2; /* Linux DT_CHR */
+          memcpy(ld->d_name, name, namelen + 1);
+          used += reclen;
+          g_serial_dir_pos[fd]++;
+        }
+      }
       break;
+    }
     size_t namelen = strlen(de->d_name);
     size_t reclen = (offsetof(struct linux_dirent64, d_name) + namelen + 1 + 7) & ~7UL;
     if (used + reclen > count) {
       if (pos >= 0)
         seekdir(dir, pos);
+      if (!used)
+        return fail(22); /* EINVAL: buffer cannot hold one directory entry */
       break;
     }
     struct linux_dirent64 *ld = (struct linux_dirent64 *)(out + used);
@@ -14438,7 +14853,7 @@ void *hook_mmap2(void *addr, size_t len, int prot, int flags, int fd, off_t off)
               fprintf(stderr, "[STAGE] after patch @0x9e0=%08x\n", w);
             }
 #else
-            arch_patch_module(r, segment_start, len);
+            arch_patch_module(r, segment_start, len, ieh.e_type == ET_DYN);
 #endif
             /* Sandbox the x18 rewrite to libraries too: Darwin restores the
              * platform x18 on exception returns and libraries mapped by the

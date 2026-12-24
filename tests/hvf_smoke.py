@@ -44,6 +44,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert p.returncode == 1 and b"malformed" in p.stderr, p
 print("PASS: HVF SVC getpid/exit and invalid ELF rejection")
 
+rootfs = pathlib.Path(__file__).resolve().parents[1] / "assets" / "eom-alpine"
+if (rootfs / "bin/busybox").is_file():
+    p = subprocess.run(
+        [exe, "--backend=hvf", "--root", str(rootfs), "/bin/busybox",
+         "echo", "HVF_DYNAMIC_OK"],
+        capture_output=True, timeout=15)
+    assert p.returncode == 0 and p.stdout == b"HVF_DYNAMIC_OK\n" and not p.stderr, (
+        p.returncode, p.stdout, p.stderr)
+    p = subprocess.run(
+        [exe, "--backend=hvf", "--root", str(rootfs), "/bin/busybox", "sh",
+         "-c", "test -c /dev/null && test -c /dev/zero && "
+               "test -r /proc/self/status && echo HVF_DEV_OK"],
+        capture_output=True, timeout=15)
+    assert p.returncode == 0 and p.stdout == b"HVF_DEV_OK\n" and not p.stderr, (
+        p.returncode, p.stdout, p.stderr)
+    p = subprocess.run(
+        [exe, "--backend=hvf", "--root", str(rootfs), "/bin/busybox", "groups"],
+        capture_output=True, timeout=15)
+    assert p.returncode == 0 and p.stdout == b"root\n" and not p.stderr, (
+        p.returncode, p.stdout, p.stderr)
+    print("PASS: HVF dynamic ELF, synthetic /dev and /proc")
+
 if len(sys.argv) > 2:
     guest = pathlib.Path(sys.argv[2]).resolve(strict=True)
     p = subprocess.run([exe, "--backend=hvf", str(guest)], capture_output=True, timeout=15)

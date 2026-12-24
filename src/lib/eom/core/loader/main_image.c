@@ -1,8 +1,10 @@
 /* Main guest image loading, extracted from loader.c. */
 #include "eom/core/loader/main_image.h"
+#include "eom/core/loader/rosetta_route.h"
 
 #include "eom/core/loader/elf_image.h"
 #include "eom/elfonmac.h"
+#include "eom/fex_backend.h"
 #include "eom/guest_vm.h"
 #include "eom/core/loader/image_map.h"
 #include "eom/core/loader/process_title.h"
@@ -110,10 +112,23 @@ int eom_main_image_load(int argc, const char **argv, int exec_mode,
     close(fd);
     return 1;
   }
+  const char *selected_engine = getenv("EOM_GUEST_ENGINE");
+  if (selected_engine &&
+      ((!strcmp(selected_engine, "fex") && eh.e_machine != EM_X86_64) ||
+       (!strcmp(selected_engine, "rosetta") && eh.e_machine != EM_X86_64))) {
+    fprintf(stderr, "[-] backend '%s' requires an x86-64 Linux guest\n",
+            selected_engine);
+    close(fd);
+    return 1;
+  }
+  if (eh.e_machine == EM_X86_64 && eom_rosetta_route_guest(eh.e_machine, exec_mode) < 0) {
+    close(fd);
+    return 1;
+  }
   int eom_fex_x86_guest =
       eh.e_machine == EM_X86_64 &&
 #if defined(__aarch64__) || defined(__arm64__)
-      getenv("EOM_FEXCORE_PATH") != NULL;
+      eom_fex_enabled();
 #else
       0;
 #endif

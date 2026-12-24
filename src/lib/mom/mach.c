@@ -231,6 +231,17 @@ int mom_mach_msg_send(mom_mach_space_t *space, const void *message,
     return MOM_MACH_MSG_SUCCESS;
 }
 
+static uint32_t received_disposition(uint32_t disposition) {
+    switch (disposition) {
+    case MOM_MACH_MSG_TYPE_MAKE_SEND:
+        return MOM_MACH_MSG_TYPE_MOVE_SEND;
+    case MOM_MACH_MSG_TYPE_MAKE_SEND_ONCE:
+        return MOM_MACH_MSG_TYPE_MOVE_SEND_ONCE;
+    default:
+        return disposition;
+    }
+}
+
 int mom_mach_msg_receive(mom_mach_space_t *space, uint32_t receive_name,
                          void *buffer, size_t capacity, size_t *received,
                          uint32_t options) {
@@ -252,6 +263,15 @@ int mom_mach_msg_receive(mom_mach_space_t *space, uint32_t receive_name,
         return MOM_MACH_RCV_TOO_LARGE;
     }
     memcpy(buffer, slot->bytes, slot->size);
+    uint32_t bits = header->bits;
+    uint32_t remote_type = MOM_MACH_MSGH_BITS_REMOTE(bits);
+    uint32_t local_type = MOM_MACH_MSGH_BITS_LOCAL(bits);
+    uint32_t received_remote_type = received_disposition(local_type);
+    uint32_t received_local_type = received_disposition(remote_type);
+    header->remote_port = header->local_port;
+    header->local_port = receive_name;
+    header->bits = (bits & ~0xffffu) | received_remote_type |
+                   (received_local_type << 8);
     *received = slot->size;
     port->head = (port->head + 1) % MOM_MACH_PORT_QUEUE;
     port->count--;

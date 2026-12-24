@@ -311,7 +311,8 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
 #if defined(__aarch64__) || defined(__arm64__)
         arch_patch_module_sections(seg, iph[i].p_vaddr, iph[i].p_memsz);
 #else
-        arch_patch_module(seg, iph[i].p_vaddr, iph[i].p_memsz);
+        arch_patch_module(seg, iph[i].p_vaddr, iph[i].p_memsz,
+                          ieh.e_type == ET_DYN);
 #endif
       }
       int prot = 0;

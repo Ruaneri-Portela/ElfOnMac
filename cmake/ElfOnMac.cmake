@@ -5,6 +5,7 @@ set(COMMON_SOURCES
   src/lib/eom/core/loader/image_map.c
   src/lib/eom/core/loader/relocations.c
   src/lib/eom/core/loader/cli.c
+  src/lib/eom/core/loader/rosetta_route.c
   src/lib/eom/core/loader/guest_env.c
   src/lib/eom/core/loader/process_title.c
   src/lib/eom/core/loader/objdump_scan.c
@@ -37,6 +38,7 @@ set(COMMON_SOURCES
   src/lib/eom/fs/usb_passthrough.c
   src/lib/eom/fs/usb_iokit.m
   src/lib/eom/fs/serial_passthrough.c
+  src/lib/eom/fs/fuse_fs.c
   src/lib/eom/fs/drm_device.c
   src/lib/eom/proc/threading.c
   src/lib/eom/proc/native_thread_reaper.c

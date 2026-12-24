@@ -18,6 +18,11 @@ int main(int argc, char **argv) {
     assert(mom_process_entry(process) != 0);
     assert(strcmp(mom_process_engine(process), "native") == 0);
 
+    uint64_t stack_top = mom_process_user_stack_top(process);
+    uint64_t stack_pointer = mom_process_stack_top(process);
+    assert(stack_top > stack_pointer);
+    assert(stack_top - stack_pointer == 64);
+
     uint32_t instruction = 0;
     assert(mom_process_read(process, mom_process_entry(process), &instruction,
                             sizeof(instruction)) == MRC_OK);

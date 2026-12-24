@@ -8,12 +8,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define EOM_GAMEPAD_FD_MAX 8192
 #define EOM_GAMEPAD_STREAM_MAX 128
 #define LINUX_O_NONBLOCK 0x800
 #define LINUX_O_CLOEXEC 0x80000
+#define JS_EVENT_BUTTON 0x01
+#define JS_EVENT_AXIS 0x02
+#define JS_EVENT_INIT 0x80
+#define JS_AXIS_COUNT 8
+#define JS_BUTTON_COUNT 15
 
 enum {
   EV_SYN = 0,
@@ -50,6 +56,13 @@ typedef struct {
 } linux_input_event;
 
 typedef struct {
+  uint32_t time;
+  int16_t value;
+  uint8_t type;
+  uint8_t number;
+} linux_js_event;
+
+typedef struct {
   uint64_t key;
   char name[EOM_GAMEPAD_NAME_MAX];
   uint16_t vendor;
@@ -67,6 +80,7 @@ typedef struct {
   int writer;
   unsigned device_index;
   unsigned refs;
+  int joystick;
   int active;
 } gamepad_stream;
 
@@ -78,10 +92,12 @@ static unsigned short g_fd_stream[EOM_GAMEPAD_FD_MAX];
 static int g_init_state;
 static int g_init_error;
 
-static int gamepad_parse_path(const char *path, unsigned *index) {
-  if (!path || strncmp(path, "/dev/input/event", 16))
+static int gamepad_parse_index(const char *path, const char *prefix,
+                               unsigned *index) {
+  size_t prefix_len = strlen(prefix);
+  if (!path || strncmp(path, prefix, prefix_len))
     return 0;
-  const char *digits = path + 16;
+  const char *digits = path + prefix_len;
   if (!*digits)
     return 0;
   unsigned value = 0;
@@ -95,8 +111,77 @@ static int gamepad_parse_path(const char *path, unsigned *index) {
   return 1;
 }
 
+static int gamepad_parse_path(const char *path, unsigned *index) {
+  return gamepad_parse_index(path, "/dev/input/event", index);
+}
+
+static int joystick_parse_path(const char *path, unsigned *index) {
+  return gamepad_parse_index(path, "/dev/input/js", index);
+}
+
+static const unsigned joystick_axis_codes[JS_AXIS_COUNT] = {
+    ABS_X, 1, 2, 5, 3, 4, ABS_HAT0X, ABS_HAT0Y};
+
+static int joystick_axis_number(unsigned code) {
+  for (int i = 0; i < JS_AXIS_COUNT; ++i)
+    if (joystick_axis_codes[i] == code)
+      return i;
+  return -1;
+}
+
+static int16_t joystick_axis_value(const gamepad_device *device, unsigned axis, int value) {
+  unsigned code = joystick_axis_codes[axis];
+  int minimum = device->abs[code].minimum;
+  int maximum = device->abs[code].maximum;
+  if (maximum <= minimum)
+    return 0;
+  if (value < minimum)
+    value = minimum;
+  else if (value > maximum)
+    value = maximum;
+  int64_t normalized = ((int64_t)value - minimum) * 65534 / ((int64_t)maximum - minimum) - 32767;
+  return (int16_t)normalized;
+}
+
+static void write_joystick_event_locked(unsigned index, unsigned type,
+                                        unsigned number, int value,
+                                        int initial) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now))
+    return;
+  if (type == JS_EVENT_AXIS && number < JS_AXIS_COUNT)
+    value = joystick_axis_value(&g_devices[index], number, value);
+  linux_js_event event = {
+      .time = (uint32_t)((uint64_t)now.tv_sec * 1000 +
+                         (uint64_t)now.tv_nsec / 1000000),
+      .value = (int16_t)(value < INT16_MIN ? INT16_MIN
+                          : value > INT16_MAX ? INT16_MAX : value),
+      .type = (uint8_t)(type | (initial ? JS_EVENT_INIT : 0)),
+      .number = (uint8_t)number,
+  };
+  for (size_t i = 0; i < EOM_GAMEPAD_STREAM_MAX; ++i) {
+    gamepad_stream *stream = &g_streams[i];
+    if (stream->active && stream->joystick &&
+        stream->device_index == index && stream->writer >= 0)
+      (void)write(stream->writer, &event, sizeof(event));
+  }
+}
+
+static void joystick_initial_events_locked(unsigned index) {
+  const gamepad_device *device = &g_devices[index];
+  for (unsigned axis = 0; axis < JS_AXIS_COUNT; ++axis)
+    write_joystick_event_locked(index, JS_EVENT_AXIS, axis,
+                                device->abs[joystick_axis_codes[axis]].value, 1);
+  for (unsigned button = 0; button < JS_BUTTON_COUNT; ++button) {
+    unsigned code = BTN_SOUTH + button;
+    int pressed = (device->pressed_keys[code / 8] >> (code % 8)) & 1;
+    write_joystick_event_locked(index, JS_EVENT_BUTTON, button, pressed, 1);
+  }
+}
+
 int eom_gamepad_path(const char *path) {
-  return getenv("EOM_GAMEPAD_ENABLED") && gamepad_parse_path(path, NULL);
+  return getenv("EOM_GAMEPAD_ENABLED") &&
+         (gamepad_parse_path(path, NULL) || joystick_parse_path(path, NULL));
 }
 
 int eom_gamepad_initialize(void) {
@@ -141,12 +226,12 @@ static void set_bit(unsigned char *bits, size_t length, unsigned bit) {
     bits[bit / 8] |= (unsigned char)(1u << (bit % 8));
 }
 
-static void device_stat(unsigned index, linux_stat_t *st) {
+static void device_stat(unsigned index, int joystick, linux_stat_t *st) {
   memset(st, 0, sizeof(*st));
   st->ino = index + 1;
   st->mode = 0020000 | 0660;
   st->nlink = 1;
-  st->rdev = ((uint64_t)13 << 8) | (64 + index);
+  st->rdev = ((uint64_t)13 << 8) | (joystick ? index : 64 + index);
   st->blksize = 4096;
 }
 
@@ -160,19 +245,21 @@ static int virtual_stat_locked(const char *path, linux_stat_t *st) {
     return 1;
   }
   unsigned index;
-  if (!gamepad_parse_path(path, &index))
+  int joystick = joystick_parse_path(path, &index);
+  if (!joystick && !gamepad_parse_path(path, &index))
     return 0;
   if (!active_device(index)) {
     errno = ENOENT;
     return -1;
   }
-  device_stat(index, st);
+  device_stat(index, joystick, st);
   return 1;
 }
 
 int eom_gamepad_virtual_stat(const char *path, linux_stat_t *st) {
   if (!path || !getenv("EOM_GAMEPAD_ENABLED") ||
-      (strcmp(path, "/dev/input") && !gamepad_parse_path(path, NULL)))
+      (strcmp(path, "/dev/input") && !gamepad_parse_path(path, NULL) &&
+       !joystick_parse_path(path, NULL)))
     return 0;
   if (!st) {
     errno = EFAULT;
@@ -193,12 +280,14 @@ int eom_gamepad_virtual_generate(const char *path, char **data, size_t *length,
     return -1;
   if (eom_gamepad_initialize() < 0)
     return -1;
-  char list[EOM_GAMEPAD_MAX * 24 + 1];
+  char list[EOM_GAMEPAD_MAX * 40 + 1];
   size_t used = 0;
   pthread_mutex_lock(&g_gamepad_lock);
   for (unsigned i = 0; i < EOM_GAMEPAD_MAX; ++i) {
-    if (active_device(i))
+    if (active_device(i)) {
       used += (size_t)snprintf(list + used, sizeof(list) - used, "event%u\n", i);
+      used += (size_t)snprintf(list + used, sizeof(list) - used, "js%u\n", i);
+    }
   }
   pthread_mutex_unlock(&g_gamepad_lock);
   *data = strndup(list, used);
@@ -224,7 +313,9 @@ int eom_gamepad_is_fd(int fd) {
 
 int eom_gamepad_open(const char *path, int flags) {
   unsigned index;
-  if (!eom_gamepad_path(path) || !gamepad_parse_path(path, &index))
+  int joystick = joystick_parse_path(path, &index);
+  if (!eom_gamepad_path(path) ||
+      (!joystick && !gamepad_parse_path(path, &index)))
     return -1;
   if ((flags & 3) != 0) {
     errno = EACCES;
@@ -279,8 +370,11 @@ int eom_gamepad_open(const char *path, int flags) {
     return -1;
   }
   g_streams[slot] = (gamepad_stream){
-      .writer = fds[1], .device_index = index, .refs = 1, .active = 1};
+      .writer = fds[1], .device_index = index, .refs = 1,
+      .joystick = joystick, .active = 1};
   g_fd_stream[fds[0]] = (unsigned short)(slot + 1);
+  if (joystick)
+    joystick_initial_events_locked(index);
   pthread_mutex_unlock(&g_gamepad_lock);
   return fds[0];
 }
@@ -335,8 +429,8 @@ int eom_gamepad_fstat(int fd, linux_stat_t *st) {
     pthread_mutex_unlock(&g_gamepad_lock);
     return 0;
   }
-  unsigned index = g_streams[stream_id - 1].device_index;
-  device_stat(index, st);
+  gamepad_stream *stream = &g_streams[stream_id - 1];
+  device_stat(stream->device_index, stream->joystick, st);
   pthread_mutex_unlock(&g_gamepad_lock);
   return 1;
 }
@@ -353,7 +447,8 @@ static void write_event_locked(unsigned index, unsigned type, unsigned code,
   event.value = value;
   for (size_t i = 0; i < EOM_GAMEPAD_STREAM_MAX; ++i) {
     gamepad_stream *stream = &g_streams[i];
-    if (stream->active && stream->device_index == index && stream->writer >= 0)
+    if (stream->active && !stream->joystick &&
+        stream->device_index == index && stream->writer >= 0)
       (void)write(stream->writer, &event, sizeof(event));
   }
 }
@@ -454,6 +549,16 @@ void eom_gamepad_backend_event(uint64_t key, unsigned type, unsigned code,
   }
   write_event_locked((unsigned)index, type, code, value);
   write_event_locked((unsigned)index, EV_SYN, SYN_REPORT, 0);
+  if (type == EV_KEY && code >= BTN_SOUTH &&
+      code < BTN_SOUTH + JS_BUTTON_COUNT)
+    write_joystick_event_locked((unsigned)index, JS_EVENT_BUTTON,
+                                code - BTN_SOUTH, value, 0);
+  else if (type == EV_ABS) {
+    int axis = joystick_axis_number(code);
+    if (axis >= 0)
+      write_joystick_event_locked((unsigned)index, JS_EVENT_AXIS,
+                                  (unsigned)axis, value, 0);
+  }
   pthread_mutex_unlock(&g_gamepad_lock);
 }
 
@@ -493,13 +598,64 @@ long eom_gamepad_ioctl(int fd, unsigned long request, unsigned long argument) {
   gamepad_device *device =
       &g_devices[g_streams[stream_id - 1].device_index];
   uint32_t req = (uint32_t)request;
-  if (((req >> 8) & 0xff) != 'E') {
-    pthread_mutex_unlock(&g_gamepad_lock);
-    return -ENOTTY;
-  }
+  unsigned ioctl_type = (req >> 8) & 0xff;
   unsigned nr = req & 0xff;
   size_t size = (req >> 16) & 0x3fff;
   void *out = (void *)(uintptr_t)argument;
+  if (ioctl_type == 'j') {
+    if (!g_streams[stream_id - 1].joystick) {
+      pthread_mutex_unlock(&g_gamepad_lock);
+      return -ENOTTY;
+    }
+    if (nr == 0x01 || nr == 0x11 || nr == 0x12) {
+      if (!out || size < (nr == 0x01 ? sizeof(int) : sizeof(uint8_t))) {
+        pthread_mutex_unlock(&g_gamepad_lock);
+        return -EFAULT;
+      }
+      if (nr == 0x01)
+        *(int *)out = 0x020100;
+      else
+        *(uint8_t *)out = nr == 0x11 ? JS_AXIS_COUNT : JS_BUTTON_COUNT;
+    } else if (nr == 0x13) {
+      if (!out || !size) {
+        pthread_mutex_unlock(&g_gamepad_lock);
+        return -EFAULT;
+      }
+      size_t n = strnlen(device->name, sizeof(device->name));
+      if (n >= size)
+        n = size - 1;
+      memcpy(out, device->name, n);
+      ((char *)out)[n] = '\0';
+      if (n + 1 < size)
+        memset((char *)out + n + 1, 0, size - n - 1);
+    } else if (nr == 0x32 || nr == 0x34) {
+      if (!out || !size) {
+        pthread_mutex_unlock(&g_gamepad_lock);
+        return -EFAULT;
+      }
+      memset(out, 0, size);
+      if (nr == 0x32) {
+        size_t n = size < JS_AXIS_COUNT ? size : JS_AXIS_COUNT;
+        for (size_t i = 0; i < n; ++i)
+          ((uint8_t *)out)[i] = (uint8_t)joystick_axis_codes[i];
+      } else {
+        size_t n = size / sizeof(uint16_t);
+        if (n > JS_BUTTON_COUNT)
+          n = JS_BUTTON_COUNT;
+        for (size_t i = 0; i < n; ++i)
+          ((uint16_t *)out)[i] = (uint16_t)(BTN_SOUTH + i);
+      }
+    } else {
+      pthread_mutex_unlock(&g_gamepad_lock);
+      return -ENOTTY;
+    }
+    pthread_mutex_unlock(&g_gamepad_lock);
+    return 0;
+  }
+  if (ioctl_type != 'E') {
+    pthread_mutex_unlock(&g_gamepad_lock);
+    return -ENOTTY;
+  }
   if (nr == 0x01) {
     if (!out || size < sizeof(int)) {
       pthread_mutex_unlock(&g_gamepad_lock);

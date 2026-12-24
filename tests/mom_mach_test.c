@@ -9,7 +9,7 @@ static mom_mach_msg_header_t *message(uint8_t *buffer, uint32_t remote,
                                       uint32_t size, int32_t id) {
     mom_mach_msg_header_t *header = (mom_mach_msg_header_t *)(void *)buffer;
     memset(buffer, 0, size);
-    header->bits = MOM_MACH_MSGH_BITS(MOM_MACH_PORT_RIGHT_SEND, 0);
+    header->bits = MOM_MACH_MSGH_BITS(MOM_MACH_MSG_TYPE_MOVE_SEND, 0);
     header->size = size;
     header->remote_port = remote;
     header->id = id;
@@ -45,6 +45,11 @@ int main(void) {
                                 MOM_MACH_RCV_MSG) == MOM_MACH_MSG_SUCCESS);
     assert(received == sizeof(mom_mach_msg_header_t) + 4);
     mom_mach_msg_header_t *header = (mom_mach_msg_header_t *)(void *)received_buffer;
+    assert(header->remote_port == 0);
+    assert(header->local_port == port);
+    assert(MOM_MACH_MSGH_BITS_REMOTE(header->bits) == 0);
+    assert(MOM_MACH_MSGH_BITS_LOCAL(header->bits) ==
+           MOM_MACH_MSG_TYPE_MOVE_SEND);
     assert(header->id == 11);
     assert(memcmp(received_buffer + sizeof(*header), "data", 4) == 0);
 

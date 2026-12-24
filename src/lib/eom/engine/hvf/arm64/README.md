@@ -42,11 +42,16 @@ Passing on hardware:
 - `tests/hvf_smoke.py build-hvf/eom build-hvf/fixtures/hvf_guest.elf`: SVC getpid/exit, malformed ELF rejection, X18/TPIDR_EL0 preservation across syscalls, anonymous mmap, pipe round trip, EFAULT handling and exit.
 - Static BusyBox as a real Linux guest: `echo`, `--list`, `uname -a` and `ls /` complete. With `--root`, the guest sees only that tree, host `/etc/hosts` is hidden, and guest writes appear in the root's `/tmp`.
 
+The 2026-12-23 local smoke run used `build/eom` configured with
+`EOM_ENABLE_HVF=ON`. `python3 tests/hvf_smoke.py build/eom` passed the static
+SVC/ELF checks and, when the local Alpine rootfs was present, a dynamically
+linked BusyBox plus `/dev/null`, `/dev/zero` and `/proc/self/status` checks.
+
 Measured limits:
 
 - `fork` returns ENOSYS: shell pipelines fail with `can't fork`.
 - `socket` returns ENOSYS: the guest has no networking.
-- `/dev` is not available inside the guest: `ls /dev` fails.
-- The dynamic BusyBox from the Alpine root is rejected as unsupported or malformed.
+- Only selected `/dev` nodes are exposed; this does not establish complete Linux device coverage.
+- Dynamic BusyBox and the selected `/dev`/`/proc` smoke paths pass, but wider dynamic TLS/IFUNC and syscall compatibility remain incomplete.
 - `/proc` is the same materialized tree as the native engine: `/proc/self/status`, `/proc/mounts` and `ps` work, and the session filter hides unrelated host processes. `getpid`/`gettid` return the launcher host PID, so `/proc/self` describes the guest's own process.
 - A session started with `--root` joins the shared root process registry. `tests/root_process_visibility_integration.py --launcher-arg=--backend=hvf` passed on ARM64: an HVF lookup in the same root saw the HVF leader's `/proc/<pid>/comm`, a different root hid it, and the exited PID was hidden. The view is bidirectional with respect to the guest's own PID.

@@ -48,6 +48,9 @@ int main(void) {
   assert(fixture);
   fputs("bind-data\n", fixture);
   fclose(fixture);
+  assert(!eom_path_canonicalize(root, NULL, "/to-mount/probe", out,
+                                sizeof(out)) &&
+         !strcmp(out, "/mnt/probe"));
   snprintf(spec, sizeof(spec), "%s:/mnt/eom-paths-bind", src);
   assert(!eom_bind_add(spec));
   assert(!eom_path_map(NULL, NULL, -100, "/mnt/eom-paths-bind/probe", 1, out, sizeof(out)));

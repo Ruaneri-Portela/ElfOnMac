@@ -103,7 +103,7 @@ python3 tests/block_partition_policy_e2e.py
 
 The block tests attach disposable raw images and must not be run against real
 disks. `tests/chroot_hard_privileged.sh` checks the native `--chroot-hard macos`
-path and requires `sudo`.
+path and `--no-root` forwarding of `SUDO_UID`/`SUDO_GID`; it requires `sudo`.
 
 ### Service and supervisor
 

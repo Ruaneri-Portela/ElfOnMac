@@ -2,6 +2,9 @@
 // It checks the MOM commpage window and a guest %fs (TLS) block.
 .globl _start
 _start:
+    vxorps %xmm0, %xmm0, %xmm0
+    vbroadcastss %xmm0, %ymm0
+    vzeroupper
     movabsq $0x7fffffe0001e, %rax
     movzwl (%rax), %ecx
     cmpl $14, %ecx

@@ -6,9 +6,12 @@ O MachOnMac é a personalidade de compatibilidade com o macOS Intel. Seu núcleo
 independente de kernel é a shared library `libmom.dylib` (incubada em
 `src/lib/mom/`) e o executável `mom` é um launcher separado. O MOM carrega
 imagens Mach-O e as executa em um motor de execução fornecido pelo
-MacRuntimeCore. Em Apple Silicon, instruções convidadas x86_64 e i386 podem
-rodar pelo backend opcional FEXCore-Darwin, mas a compatibilidade completa com
-aplicativos macOS ainda não foi implementada.
+MacRuntimeCore. Hosts ARM64 podem executar instruções convidadas x86_64 e i386
+pelo backend opcional FEXCore-Darwin. Um build x86_64 do MOM pode executar
+instruções convidadas x86_64 nativamente, inclusive quando o próprio processo
+MOM roda sob Rosetta em Apple Silicon. Nenhum desses caminhos oferece ainda
+compatibilidade completa com aplicativos macOS; o caminho host x86_64 também
+não executa instruções i386.
 
 ## O que funciona hoje
 
@@ -18,20 +21,20 @@ aplicativos macOS ainda não foi implementada.
 | Binários universais | `FAT_MAGIC` e `FAT_MAGIC_64`, seleção de slice por tipo de CPU |
 | Load commands | Segmentos/seções, dylibs, dylinker, `LC_MAIN`, `LC_UNIXTHREAD` (x86-64, i386, ARM64), `LC_BUILD_VERSION` |
 | Mapeamento da imagem | Reserva da imagem inteira, cópia dos segmentos, proteção unida por página host |
-| Execução | ARM64 freestanding nativo e x86_64/i386 via FEXCore-Darwin opcional; isso não implica suporte completo a apps |
+| Execução | ARM64 nativo; x86_64/i386 via FEXCore-Darwin opcional em ARM64; x86_64 nativo em hosts x86_64, inclusive um processo MOM sob Rosetta. Isso não implica suporte completo a apps |
 | Stack do convidado | Stack dedicada de 1 MiB com layout inicial Darwin e handoff em assembly |
 | Tabela de fds do convidado | Posse de descritores host, menor fd guest livre, dup/dup2, flags, stdio |
-| Dispatch de syscalls BSD | `read`, `write`, `open`, `close`, `lseek`, `access`, `mkdir`, `unlink`, `chdir`, `rmdir`, `getpid`, `getppid`, `getuid`, `geteuid`, `exit`; o resto falha com `ENOSYS` em vez de ser encaminhado |
+| Dispatch de syscalls BSD | `read`, `write`, `open`, `close`, `lseek`, `access`, `mkdir`, `unlink`, `chdir`, `rmdir`, `getpid`, `getppid`, `getuid`, `geteuid`, `sysctl` (`HW_MACHINE` e `KERN_USRSTACK64` são virtualizados; os demais MIBs consultam o host), `exit`; syscalls sem suporte falham com `ENOSYS` |
 | Portas e mensagens Mach | Namespace virtual de portas com direitos contados (send/receive/send-once/dead name), pool limitado de mensagens, traps de porta (-16..-32) e `mach_msg` não bloqueante; portas Mach do host nunca são expostas |
 | Ponte de syscalls | Sites ARM64 `svc #0x80` são reescritos para `BRK`; o handler de SIGTRAP despacha e restaura a convenção de carry do BSD |
 | Motores de execução | ABI `mrc/engine.h`: o motor nativo executa imagens da mesma ISA; o motor `fex-darwin` carrega `libmomfex.dylib` em runtime, que liga o FEXCore-Darwin |
-| ABI do backend FEX | `include/mom/fex_backend.h`: contrato versionado com callbacks de memória e syscall do convidado; adaptador real quando `MOM_FEXCORE_ROOT` é configurado, coberto por mock nos demais casos |
+| ABI do backend FEX | `include/mom/fex_backend.h`: contrato versionado com callbacks de memória e syscall do convidado; adaptador real quando `MOM_FEXCORE_ROOT` é configurado, coberto por mock nos demais casos. Em ARM64, habilita o caminho AVX/AVX2 traduzido pelo FEX (incluindo operações YMM divididas sem SVE256), coberto pelo fixture x86-64 |
 | TLS do convidado | Bloco FS por thread com alocador bump; shims carregados recebem descritores TLV alocados, dados iniciais de `__thread_data` e thunk resolvido para `__tls_get_addr`. O bootstrap TLV da própria libSystem ainda está incompleto |
 | Ambiente dyld | `dyld_all_image_infos` (versão 18) publicado para todas as imagens mapeadas do cache, com tabela de imagens e base do shared cache |
-| Execução x86-64/i386 | x86-64: freestanding, folhas sem imports (`/usr/bin/true`) e `/bin/echo` com o shim de libSystem; i386: um fixture Mach-O de 32 bits executa através de uma janela de rebase de 4 GiB (o host reserva os 4 GiB baixos). Bundles reais, dyld/libSystem e frameworks Cocoa ainda não são suportados |
+| Execução x86-64/i386 | Em ARM64 com FEX: x86-64 freestanding/folhas sem imports (`/usr/bin/true`), `/bin/echo` com shim libSystem e fixture i386 usando janela de rebase guest de 4 GiB. Em hosts x86_64: execução de convidados x86-64 freestanding, inclusive sob Rosetta. Bundles reais, dyld/libSystem completo e frameworks Cocoa ainda não são suportados; o caminho host x86_64 não suporta i386 |
 | dyld, dylibs, libSystem | dyld mínimo: carrega múltiplas dylibs guest, faz binding dos indirect symbol pointers e percorre chained fixups (`PTR_64`/`PTR_64_OFFSET`); um shim freestanding de libSystem cobre imports comuns. libSystem real e lazy binding não implementados |
 | Commpage | Layout da página de dados x86-64 (assinatura, versão 14, CPU/memória/tamanho de página, base de tempo monotônica) implementado e testado; o endereço ABI `0x7fffffe00000` é reservado pelo macOS arm64, então o MOM mapeia uma janela em endereço alto e reescreve referências absolutas do convidado para ela (verificado com fixture). Bootstrap da libSystem real não implementado |
-| dyld shared cache | Endereçamento somente-leitura do cache x86_64 da Rosetta (arquivo principal + subcaches, tabela de imagens, leitura entre mapeamentos). Extração de imagens e carregamento da libSystem real não implementados |
+| dyld shared cache | Endereçamento somente-leitura do cache x86_64 da Rosetta (arquivo principal + subcaches, tabela de imagens, leitura entre mapeamentos). Um processo MOM x86_64 sob Rosetta reutiliza o cache já mapeado pelo sistema. Extração de imagens e carregamento da libSystem real não implementados |
 | Proteção de página host | Proteção guest de 4 KiB rastreada por página host de 16 KiB; conflitos RWX são mapeados executáveis e temporariamente graváveis durante o binding |
 
 ## Uso
@@ -42,7 +45,28 @@ aplicativos macOS ainda não foi implementada.
 ./build/mom run --dry-run <file>           # mapeia, mostra entry/engine
 ./build/mom run <macho-freestanding>       # executa em host de ISA compatível
 ./build/mom run --cpu i386 /Applications/Example.app
+./build/mom run --engine rosetta /Applications/IntelApp.app
 ```
+
+`--engine fex` é o padrão. Em Apple Silicon, `--engine rosetta` delega um
+executável Mach-O x86_64 para `/usr/bin/arch -x86_64`, deixando o Rosetta e o
+dyld do sistema gerenciarem o processo. Isso ignora o loader do MOM e não é
+um teste do FEX nem amplia a compatibilidade de apps do MOM:
+
+```sh
+./build/mom run --engine rosetta --cpu x86_64 /Applications/IntelApp.app
+```
+
+Um build x86_64 do MOM também pode rodar sob o Rosetta:
+
+```sh
+cmake -S . -B build-mom-x86_64 -DCMAKE_OSX_ARCHITECTURES=x86_64
+cmake --build build-mom-x86_64 --target mom_cli
+arch -x86_64 ./build-mom-x86_64/mom run --cpu x86_64 <x86_64-macho>
+```
+
+Esse é um processo MOM x86_64 separado, não FEX dentro do processo ARM64.
+Isso não habilita execução i386.
 
 `inspect` e o loader não precisam de motor de execução. `run` executa imagens
 freestanding, executáveis dinâmicos sem imports e, quando `MOM_LIBSYSTEM_SHIM`
@@ -53,10 +77,17 @@ não resolvidos são recusadas sem shim ou shared cache mapeado. Para um caminho
 resolve apenas o ponto de entrada do bundle e ainda não fornece dyld, busca de
 frameworks ou runtime de aplicativos Cocoa.
 
+Para entradas FEX do convidado, `MOM_GUEST_ENV` adiciona variáveis separadas
+por ponto e vírgula; cada item usa o formato usual `NOME=valor`:
+
+```sh
+MOM_GUEST_ENV='LANG=C;FEATURE_FLAG=1' ./build/mom run --engine fex <macho>
+```
+
 ## Compilando o backend FEXCore-Darwin
 
-O FEX é um projeto MIT separado e não é vendorizado aqui. Com um checkout
-FEX-Darwin e sua árvore de build:
+O FEX é um projeto MIT separado e não é vendorizado aqui. Seu adaptador MOM
+destina-se a hosts ARM64. Com um checkout FEX-Darwin e sua árvore de build:
 
 ```sh
 git clone --depth 1 https://github.com/momo5502/FEX.git /caminho/FEX
@@ -154,6 +185,11 @@ ctest --test-dir build -R 'mom_' --output-on-failure
   dyld mínimo, shim e FEX.
 - `mom_exec_i386`: compila e executa um Mach-O i386 freestanding pelo FEX com a
   janela de rebase de 4 GiB; não é um teste de app completo.
+- `mom_exec_x86_64_native`: em um build host x86_64, executa nativamente um
+  fixture x86-64 focado em syscalls; no Apple Silicon o processo MOM pode
+  rodar sob Rosetta. Não cobre TLS guest nem frameworks dinâmicos.
+- `mom_exec_true_native`: em um build host x86_64, executa o `/usr/bin/true`
+  real do host pelo MOM.
 - `mom_exec_hello`: compila um Mach-O ARM64 freestanding que exercita open,
   close, um double close que deve falhar, Mach traps, write e exit pela
   personalidade, e confere a saída (`MOM-OK`).

@@ -45,6 +45,7 @@ typedef struct eom_fex_config {
 
 typedef struct eom_fex_backend eom_fex_backend_t;
 
+int eom_fex_enabled(void);
 int eom_fex_backend_open(const char *path, eom_fex_backend_t **out);
 void eom_fex_backend_close(eom_fex_backend_t *backend);
 uint32_t eom_fex_backend_abi(const eom_fex_backend_t *backend);

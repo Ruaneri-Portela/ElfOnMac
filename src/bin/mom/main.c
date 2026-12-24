@@ -1,6 +1,7 @@
 #include "mom/commpage.h"
 #include "mom/darwin.h"
 #include "mom/dyld.h"
+#include "mom/dyld_env.h"
 #include "mom/engine.h"
 #include "mom/macho.h"
 #include "mom/process.h"
@@ -16,14 +17,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+
+static int running_under_rosetta(void) {
+#if defined(__x86_64__)
+    int translated = 0;
+    size_t size = sizeof(translated);
+    return sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0) ==
+               0 &&
+           translated == 1;
+#else
+    return 0;
+#endif
+}
+
+static int is_rosetta_shared_cache(const char *path) {
+    static const char rosetta_cache[] =
+        "/System/Volumes/Preboot/Cryptexes/Rosetta/System/Library/dyld/"
+        "dyld_shared_cache_x86_64";
+    return path && running_under_rosetta() && strcmp(path, rosetta_cache) == 0;
+}
 
 static void usage(FILE *out) {
     fprintf(out,
             "mom %s - MachOnMac Mach-O compatibility layer (seed)\n"
             "usage:\n"
             "  mom inspect [--cpu CPU] <macho>\n"
-            "  mom run     [--cpu CPU] [--slide N] [--dry-run] <macho|app.app>\n"
+            "  mom run     [--cpu CPU] [--engine fex|rosetta] [--slide N] "
+            "[--dry-run] <macho|app.app>\n"
             "  mom version\n"
             "CPU: x86_64, i386, arm64 (default: x86_64 slice when present)\n",
             MRC_VERSION_STRING);
@@ -53,6 +75,31 @@ static int parse_cpu(const char *name, uint32_t *out) {
     else if (!strcmp(name, "arm64") || !strcmp(name, "aarch64")) *out = MOM_CPU_TYPE_ARM64;
     else return -1;
     return 0;
+}
+
+static int run_rosetta(const char *executable, int argc,
+                       const char *const guest_argv[]) {
+#if (defined(__aarch64__) || defined(__arm64__)) && defined(__APPLE__)
+    char **arch_argv = calloc((size_t)argc + 3, sizeof(*arch_argv));
+    if (!arch_argv) {
+        fprintf(stderr, "mom: cannot allocate Rosetta arguments\n");
+        return 1;
+    }
+    arch_argv[0] = "/usr/bin/arch";
+    arch_argv[1] = "-x86_64";
+    arch_argv[2] = (char *)executable;
+    for (int i = 1; i < argc; i++) arch_argv[i + 2] = (char *)guest_argv[i];
+    execv(arch_argv[0], arch_argv);
+    perror("mom: starting x86_64 image with Rosetta");
+    free(arch_argv);
+    return 1;
+#else
+    (void)executable;
+    (void)argc;
+    (void)guest_argv;
+    fprintf(stderr, "mom: Rosetta engine is available only on Apple Silicon\n");
+    return 1;
+#endif
 }
 
 static int resolve_app_executable(const char *path, char *executable_path,
@@ -213,6 +260,7 @@ static int command_run(int argc, char **argv) {
     options.apply_protections = 1;
     int dry_run = 0;
     const char *cpu = NULL;
+    const char *engine_name = "fex";
     const char *path = NULL;
     const char *guest_argv[256];
     int guest_argc = 0;
@@ -224,6 +272,16 @@ static int command_run(int argc, char **argv) {
                 return 2;
             }
             cpu = argv[++i];
+        } else if (!strcmp(argv[i], "--engine")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "mom: --engine requires a name\n");
+                return 2;
+            }
+            engine_name = argv[++i];
+            if (strcmp(engine_name, "fex") && strcmp(engine_name, "rosetta")) {
+                fprintf(stderr, "mom: unknown engine '%s'\n", engine_name);
+                return 2;
+            }
         } else if (!strcmp(argv[i], "--slide") && i + 1 < argc)
             options.slide = strtoull(argv[++i], NULL, 0);
         else if (!path) {
@@ -248,8 +306,24 @@ static int command_run(int argc, char **argv) {
     if (bundle_path && guest_argc > 0) guest_argv[0] = image_path;
 
     mom_macho_t *image = NULL;
-    int rc = open_image(image_path, cpu, &image);
+    int rc = open_image(image_path,
+                        !strcmp(engine_name, "rosetta") && !cpu ? "x86_64"
+                                                                 : cpu,
+                        &image);
     if (rc) return rc;
+    if (!strcmp(engine_name, "rosetta")) {
+        if (mom_macho_cpu_type(image) != MOM_CPU_TYPE_X86_64) {
+            fprintf(stderr, "mom: Rosetta requires an x86_64 Mach-O image\n");
+            mom_macho_close(image);
+            return 2;
+        }
+        mom_macho_close(image);
+        if (dry_run) {
+            printf("rosetta: x86_64 image is eligible\n");
+            return 0;
+        }
+        return run_rosetta(image_path, guest_argc, guest_argv);
+    }
     options.patch_syscalls = !dry_run;
     options.use_window = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;
     const char *entry_override = getenv("MOM_ENTRY_OVERRIDE");
@@ -264,15 +338,23 @@ static int command_run(int argc, char **argv) {
         return 1;
     }
     mom_shared_cache_t *shared_cache = NULL;
+    int shared_cache_is_host_resident = 0;
     const char *cache_path = getenv("MOM_MAP_CACHE");
     if (cache_path && *cache_path) {
         mrc_status_t cache_status =
             mom_shared_cache_open(cache_path, &shared_cache);
-        if (cache_status == MRC_OK)
+        if (cache_status == MRC_OK) {
             cache_status = mom_shared_cache_map(shared_cache);
+            if (cache_status == MRC_ERR_EXISTS &&
+                is_rosetta_shared_cache(cache_path)) {
+                /* Rosetta already maps the x86_64 cache at its native address. */
+                shared_cache_is_host_resident = 1;
+                cache_status = MRC_OK;
+            }
+        }
         if (cache_status == MRC_OK)
             cache_status = mom_shared_cache_add_ranges(shared_cache, process);
-        if (cache_status == MRC_OK)
+        if (cache_status == MRC_OK && !shared_cache_is_host_resident)
             cache_status = mom_shared_cache_apply_slide_fixups(shared_cache);
         if (cache_status != MRC_OK) {
             fprintf(stderr, "mom: cannot map shared cache: %s\n",
@@ -296,27 +378,64 @@ static int command_run(int argc, char **argv) {
                         fix_image, mrc_status_name(fix), rebased, bound);
             }
         }
-        /* Experiment: provide a consistent pthread munge token before the
-         * initializer phase. These are the two runtime globals used by the
-         * pthread signature validation in the Rosetta cache. */
-        const char *munge = getenv("MOM_PTHREAD_MUNGE");
-        if (munge && *munge && mom_shared_cache_is_mapped(shared_cache)) {
-            uint64_t token = strtoull(munge, NULL, 0);
-            const uint64_t token_addresses[] = {UINT64_C(0x7ff843387e70),
-                                                UINT64_C(0x7ff84362a628)};
+        if (!dry_run && mom_macho_cpu_type(image) == MOM_CPU_TYPE_X86_64 &&
+            mom_shared_cache_is_mapped(shared_cache)) {
+            const char *munge = getenv("MOM_PTHREAD_MUNGE");
+            uint64_t token = 0;
+            if (munge && *munge) {
+                char *end = NULL;
+                errno = 0;
+                token = strtoull(munge, &end, 0);
+                if (errno || end == munge || *end || !token) {
+                    fprintf(stderr,
+                            "mom: MOM_PTHREAD_MUNGE must be a nonzero integer\n");
+                    mom_shared_cache_close(shared_cache);
+                    mom_macho_close(image);
+                    mom_process_destroy(process);
+                    return 1;
+                }
+            } else {
+                char token_text[32];
+                arc4random_buf(&token, sizeof(token));
+                if (!token) token = 1;
+                snprintf(token_text, sizeof(token_text), "0x%llx",
+                         (unsigned long long)token);
+                if (setenv("MOM_PTHREAD_MUNGE", token_text, 1) != 0) {
+                    perror("mom: set pointer-munge token");
+                    mom_shared_cache_close(shared_cache);
+                    mom_macho_close(image);
+                    mom_process_destroy(process);
+                    return 1;
+                }
+            }
+            const uint64_t token_addresses[] = {UINT64_C(0x7ff843381e70)};
             for (size_t i = 0;
-                 i < sizeof(token_addresses) / sizeof(token_addresses[0]); i++)
-                (void)mom_shared_cache_write(shared_cache, token_addresses[i],
-                                             &token, sizeof(token));
+                 i < sizeof(token_addresses) / sizeof(token_addresses[0]); i++) {
+                mrc_status_t token_status =
+                    mom_shared_cache_write(shared_cache, token_addresses[i],
+                                           &token, sizeof(token));
+                if (token_status != MRC_OK) {
+                    fprintf(stderr,
+                            "mom: cannot initialize pthread token: %s\n",
+                            mrc_status_name(token_status));
+                    mom_shared_cache_close(shared_cache);
+                    mom_macho_close(image);
+                    mom_process_destroy(process);
+                    return 1;
+                }
+            }
         }
     }
     mom_personality_t *personality = NULL;
     mom_dyld_t *dyld = NULL;
+    mom_dyld_env_t *dyld_env = NULL;
     mom_commpage_t *commpage = NULL;
     uint32_t guest_cpu = 0;
     if (!dry_run) {
         guest_cpu = mom_macho_cpu_type(image);
-        uint64_t cache_base = shared_cache
+        uint64_t cache_base = shared_cache &&
+                                      (mom_shared_cache_is_mapped(shared_cache) ||
+                                       shared_cache_is_host_resident)
                                   ? mom_shared_cache_base_address(shared_cache)
                                   : 0;
         if (guest_cpu == MOM_CPU_TYPE_X86_64) {
@@ -346,6 +465,7 @@ static int command_run(int argc, char **argv) {
             .install_stdio = 1,
             .virtual_pid = (int)getpid(),
             .shared_cache_base = cache_base,
+            .guest_stack_top = mom_process_user_stack_top(process),
             .check_range = mom_process_check_range,
             .translate_address = translate_guest_address,
             .register_range = register_guest_range,
@@ -373,12 +493,20 @@ static int command_run(int argc, char **argv) {
                 return 1;
             }
         }
+        if (status == MRC_OK && guest_cpu == MOM_CPU_TYPE_X86_64 &&
+            shared_cache && mom_shared_cache_is_mapped(shared_cache)) {
+            status = mom_dyld_env_create(process, shared_cache, &dyld_env);
+            if (status != MRC_OK)
+                fprintf(stderr, "mom: cannot bootstrap guest dyld: %s\n",
+                        mrc_status_name(status));
+        }
     }
     mom_macho_close(image);
     if (status != MRC_OK) {
         fprintf(stderr, "mom: cannot prepare image: %s\n",
                 mrc_status_name(status));
         mom_dyld_destroy(dyld);
+        mom_dyld_env_destroy(dyld_env);
         mom_shared_cache_close(shared_cache);
         mom_commpage_destroy(commpage);
         mom_personality_destroy(personality);
@@ -404,6 +532,7 @@ static int command_run(int argc, char **argv) {
     }
     int exit_status = 0;
     mrc_execution_engine_t *engine = mom_engine_create(guest_cpu, process);
+    mom_engine_set_shared_cache(engine, shared_cache);
     mrc_guest_thread_t *thread = mom_guest_thread_create(personality);
     if (thread)
         mom_guest_thread_set_arguments(thread, guest_argc, (char *const *)guest_argv);
@@ -411,6 +540,7 @@ static int command_run(int argc, char **argv) {
         mom_guest_thread_destroy(thread);
         mom_engine_destroy(engine);
         mom_dyld_destroy(dyld);
+        mom_dyld_env_destroy(dyld_env);
         mom_shared_cache_close(shared_cache);
         mom_commpage_destroy(commpage);
         mom_personality_destroy(personality);
@@ -420,7 +550,8 @@ static int command_run(int argc, char **argv) {
     }
     /* Prototype: run the initializers of one mapped cache image. */
     const char *init_image = getenv("MOM_INIT_IMAGE");
-    if (init_image && *init_image && shared_cache) {
+    if (init_image && *init_image && shared_cache &&
+        !shared_cache_is_host_resident) {
         int init_index = mom_shared_cache_find_image(shared_cache, init_image);
         if (init_index < 0) {
             fprintf(stderr, "mom: init image not found: %s\n", init_image);
@@ -442,7 +573,8 @@ static int command_run(int argc, char **argv) {
         }
     }
     const char *init_closure = getenv("MOM_INIT_CLOSURE");
-    if (init_closure && *init_closure && shared_cache) {
+    if (init_closure && *init_closure && shared_cache &&
+        !shared_cache_is_host_resident) {
         int root = mom_shared_cache_find_image(shared_cache, init_closure);
         if (root < 0) {
             fprintf(stderr, "mom: closure root not found: %s\n", init_closure);
@@ -481,6 +613,7 @@ static int command_run(int argc, char **argv) {
     mom_guest_thread_destroy(thread);
     mom_engine_destroy(engine);
     mom_dyld_destroy(dyld);
+    mom_dyld_env_destroy(dyld_env);
     mom_shared_cache_close(shared_cache);
     mom_commpage_destroy(commpage);
     mom_personality_destroy(personality);

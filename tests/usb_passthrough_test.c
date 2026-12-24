@@ -212,6 +212,24 @@ static void test_virtual_views(void) {
   assert(eom_usb_virtual_stat("/dev/bus/usb/002/005", &st) == 1);
   assert((st.mode & 0170000) == 0020000);
   assert(st.rdev == (((uint64_t)189 << 8) | 5));
+
+  struct {
+    unsigned int handle_bytes;
+    int handle_type;
+    unsigned char f_handle[64];
+  } handle = {.handle_bytes = sizeof(handle.f_handle)};
+  int mount_id = 0;
+  assert(eom_usb_name_to_handle("/dev/bus/usb/002/005", &handle,
+                                &mount_id) == 1);
+  assert(handle.handle_type == 0x454f4d48 && mount_id == 1);
+  assert(!strcmp((const char *)handle.f_handle, "/dev/bus/usb/002/005"));
+
+  handle.handle_bytes = 1;
+  errno = 0;
+  assert(eom_usb_name_to_handle("/dev/bus/usb/002/005", &handle,
+                                &mount_id) == -1);
+  assert(errno == EOVERFLOW &&
+         handle.handle_bytes == sizeof("/dev/bus/usb/002/005"));
 }
 
 static void test_usbdevfs(void) {

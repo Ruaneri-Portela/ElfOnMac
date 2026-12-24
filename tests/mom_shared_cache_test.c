@@ -60,13 +60,24 @@ int main(void) {
 
     /* The whole cache can be mapped at its native addresses, making libSystem
      * directly addressable where the guest ABI expects it. */
-    assert(mom_shared_cache_map(cache) == MRC_OK);
-    assert(mom_shared_cache_is_mapped(cache));
-    const struct mach_header_64 *direct =
-        (const struct mach_header_64 *)(uintptr_t)address;
-    assert(direct->magic == MH_MAGIC_64);
-    assert(direct->cputype == CPU_TYPE_X86_64);
-    mom_shared_cache_unmap(cache);
+    mrc_status_t map_status = mom_shared_cache_map(cache);
+    if (map_status == MRC_OK) {
+        assert(mom_shared_cache_is_mapped(cache));
+        const struct mach_header_64 *direct =
+            (const struct mach_header_64 *)(uintptr_t)address;
+        assert(direct->magic == MH_MAGIC_64);
+        assert(direct->cputype == CPU_TYPE_X86_64);
+        mom_shared_cache_unmap(cache);
+    } else {
+#if defined(__x86_64__)
+        /* An x86_64 macOS process already has the Rosetta cache mapped by
+         * dyld, so MOM cannot claim those native addresses a second time. */
+        assert(map_status == MRC_ERR_EXISTS);
+        puts("direct map: skipped (native x86_64 cache addresses are occupied)");
+#else
+        assert(map_status == MRC_OK);
+#endif
+    }
 
     /* Cache images are registered at the symbol level: real libSystem
      * exports resolve to their native addresses. */
@@ -83,6 +94,12 @@ int main(void) {
     printf("resolve: _putchar -> %#llx in %s\n",
            (unsigned long long)symbol_address,
            mom_shared_cache_image_path(cache, (size_t)symbol_image));
+    if (mom_shared_cache_resolve(cache, "_dyld_program_sdk_at_least",
+                                  &symbol_address, &symbol_image) == MRC_OK) {
+        printf("resolve: _dyld_program_sdk_at_least -> %#llx in %s\n",
+               (unsigned long long)symbol_address,
+               mom_shared_cache_image_path(cache, (size_t)symbol_image));
+    }
     assert(mom_shared_cache_resolve(cache, "_not_a_real_symbol_xyz", NULL,
                                     NULL) == MRC_ERR_INVALID);
     assert(mom_shared_cache_resolve(cache, "_not_a_real_symbol_xyz",
@@ -106,6 +123,35 @@ int main(void) {
     assert(initializer_count > 0);
     printf("initializers: %zu in %s\n", initializer_count,
            mom_shared_cache_image_path(cache, (size_t)initializer_image));
+
+    int appkit = mom_shared_cache_find_image(
+        cache, "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit");
+    int libsystem = mom_shared_cache_find_image(cache, "/usr/lib/libSystem.B.dylib");
+    if (appkit >= 0 && libsystem >= 0) {
+        uint64_t closure[2048];
+        uint64_t libsystem_initializers[128];
+        size_t closure_count = 0;
+        size_t libsystem_count = 0;
+        assert(mom_shared_cache_initializer_closure(
+                   cache, appkit, closure, 2048, &closure_count) == MRC_OK);
+        assert(mom_shared_cache_initializers(cache, libsystem,
+                                             libsystem_initializers, 128,
+                                             &libsystem_count) == MRC_OK);
+        if (libsystem_count && closure_count) {
+            size_t libsystem_position = closure_count;
+            for (size_t i = 0; i < closure_count; i++) {
+                for (size_t j = 0; j < libsystem_count; j++) {
+                    if (closure[i] == libsystem_initializers[j] &&
+                        i < libsystem_position)
+                        libsystem_position = i;
+                }
+            }
+            assert(libsystem_position < closure_count);
+            assert(closure_count >= libsystem_count);
+            for (size_t i = 0; i < libsystem_count; i++)
+                assert(closure[i] == libsystem_initializers[i]);
+        }
+    }
 
     /* Extract a real cache dylib and parse it back as a standalone Mach-O. */
     int small = mom_shared_cache_find_image(cache, "/usr/lib/system/libcache.dylib");

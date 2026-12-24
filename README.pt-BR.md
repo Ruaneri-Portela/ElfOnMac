@@ -2,16 +2,17 @@
 
 [English](README.md) · **Português (BR)**
 
-Launcher experimental de userland Linux ELF64 para macOS na mesma arquitetura. O ElfOnMac carrega executáveis Linux em um processo macOS nativo e traduz chamadas de sistema Linux para Darwin. Não exige uma máquina virtual Linux, emulação de CPU ou recompilação dos convidados suportados.
+Launcher experimental de userland Linux ELF64 para macOS. O ElfOnMac carrega executáveis Linux em um processo macOS nativo e traduz chamadas de sistema Linux para Darwin. No Apple Silicon, é possível executar convidados Linux x86-64 ELF64 opcionalmente via FEXCore; um launcher universal também pode encaminhá-los para sua fatia x86-64 sob o Rosetta do macOS. Nenhum dos caminhos exige máquina virtual Linux ou recompilação do convidado.
 
-> **Estado do desenvolvimento:** compatibilidade parcial com a ABI Linux. A validação local mais recente no macOS passou em 148 casos CTest (um skip por dependência de display). Use apenas binários confiáveis: o ElfOnMac não é um sandbox.
+> **Estado do desenvolvimento:** compatibilidade parcial com a ABI Linux. A execução local mais recente no macOS passou em 151 de 153 casos CTest; a checagem existente de buffer age EGL/GLX falhou neste host e um teste dependente de display foi ignorado. Use apenas binários confiáveis: o ElfOnMac não é um sandbox.
 
 | Host macOS | Convidado Linux | Estado |
 | --- | --- | --- |
 | Apple Silicon (arm64) | AArch64 ELF64 | Desenvolvimento ativo; convidados estáticos e dinâmicos selecionados demonstrados historicamente |
+| Apple Silicon (arm64) | x86-64 ELF64 | Backend FEX experimental; testado com BusyBox Alpine, ainda não com Steam |
 | Intel (x86-64) | x86-64 ELF64 | Desenvolvimento ativo; convidados estáticos e shims gráficos selecionados demonstrados historicamente; threads experimentais |
 
-Convidados de outra arquitetura ou de 32 bits não são suportados. Consulte a [matriz de compatibilidade](docs/COMPATIBILITY.pt-BR.md) para conhecer os subconjuntos implementados, a validação e as lacunas.
+Convidados Linux i386 ELF32 ainda não são suportados. A Steam ainda não foi validada: seus componentes de 32 bits, runtime/bootstrap e compatibilidade com jogos ainda precisam de trabalho. Consulte a [matriz de compatibilidade](docs/COMPATIBILITY.pt-BR.md) para conhecer os subconjuntos implementados, a validação e as lacunas.
 
 ## Início rápido
 
@@ -65,14 +66,30 @@ Esses recursos são opt-in:
 ```
 
 `--usb` expõe uma visão usbdevfs baseada em IOKit; `--gamepad` expõe controles
-HID compatíveis como dispositivos Linux `/dev/input/eventN` e também ativa o
-USB; `--serial` mapeia portas host `/dev/cu.*` reconhecidas para
-`/dev/ttyUSBn` ou `/dev/ttyACMn`. O suporte a hardware ainda é parcial: a
+HID compatíveis como dispositivos Linux `/dev/input/eventN` e uma interface
+joydev em `/dev/input/jsN` com eixos escalados para valores com sinal de 16 bits,
+além de ativar o USB; `--serial` mapeia
+portas host `/dev/cu.*` reconhecidas para
+`/dev/ttyUSBn` ou `/dev/ttyACMn` e lista as portas virtuais em `/dev` do convidado. O suporte a hardware ainda é parcial: a
 captura do dispositivo pode ser negada, o cancelamento de URB não garante o
-abortamento individual da transferência no hardware, `jsN` de gamepad não é
-implementado, a enumeração serial é um snapshot na inicialização e ainda não
-houve validação de transferências com dispositivos físicos. Consulte o
+abortamento individual da transferência no hardware, `jsN` ainda usa um mapa
+fixo e básico de capacidades, a enumeração serial é um snapshot na inicialização e
+ainda não houve validação de transferências com dispositivos físicos. Consulte o
 [guia de uso](docs/USAGE.pt-BR.md) para detalhes.
+
+## FUSE no convidado
+
+O caminho de syscalls nativo tem uma ponte in-process para `/dev/fuse` com um
+conjunto parcial de operações, incluindo metadados e mutações, xattrs,
+E/S de arquivos/diretórios (incluindo append, vetorial e posicional),
+locks POSIX/flock, alocação e busca de extensões. Um daemon FUSE ainda precisa
+rodar dentro do convidado;
+não é usado driver host macFUSE, FUSE-T ou FSKit. `open(O_CREAT)` usa FUSE_CREATE,
+aplica o umask do convidado conforme as capacidades FUSE negociadas e suporta
+`O_EXCL`. Symlinks podem ser criados/lidos e seguidos quando o destino
+permanece no mesmo mount FUSE; caminhos que saem desse mount não são resolvidos
+entre filesystems. Outras operações sem suporte e limites dos backends estão
+listados na [matriz de paridade](docs/ELFUSE_PARITY.pt-BR.md).
 
 No backend nativo, reabrir `/proc/self/fd/N` com outro modo de acesso pode
 retornar `EOPNOTSUPP`. Se a memória compartilhada precisar de descritores

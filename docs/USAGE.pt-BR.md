@@ -30,7 +30,9 @@ O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxilia
 ```text
 eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
          [--usb] [--gamepad] [--serial]
-         [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
+         [--net IFACE[,IFACE...]] [--block DEV[,DEV...]]
+         [--backend native|fex|rosetta|hvf]
+         [--no-rosetta]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
 ```
@@ -48,11 +50,12 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio
 | `--vaapi` | Monta os shims em `/run/eom/vaapi` e configura o libva para carregar o driver VideoToolbox. Usa `modules/va` ao lado do launcher ou `ELFONMAC_VAAPI_LIB_PATH` |
 | `--sensors` | Expõe sensores do host no `/sys` do convidado: a bateria em `/sys/class/power_supply` e temperaturas/ventoinhas do AppleSMC em `/sys/class/hwmon/hwmon0` (`applesmc`). Desligado por padrão; sem ele nenhuma das árvores é gerada |
 | `--usb` | Enumera dispositivos USB do host em `/dev/bus/usb` e `/sys/bus/usb/devices`; expõe transferências usbdevfs control/bulk/interrupt/isochronous e URBs via IOKit. A captura/posse pode falhar se o macOS ou outro processo já controlar o dispositivo |
-| `--gamepad` | Expõe controles HID compatíveis como dispositivos Linux `/dev/input/eventN`, com eventos de botões, eixos e direcional. Também ativa `--usb`; a API legada `/dev/input/jsN` não está implementada |
-| `--serial` | Mapeia portas host `/dev/cu.*` reconhecidas como USB/serial/modem para `/dev/ttyUSBn` ou `/dev/ttyACMn`. A enumeração é um snapshot na inicialização e identifica padrões comuns nos nomes USB/serial |
+| `--gamepad` | Expõe controles HID compatíveis como dispositivos Linux `/dev/input/eventN` e uma interface joydev em `/dev/input/jsN` com eixos escalados para valores com sinal de 16 bits. Também ativa `--usb`; o mapeamento completo de capacidades/calibração e a validação com hardware ainda estão incompletos |
+| `--serial` | Mapeia portas host `/dev/cu.*` reconhecidas como USB/serial/modem para `/dev/ttyUSBn` ou `/dev/ttyACMn` e inclui esses nós virtuais na listagem de `/dev` do convidado. A enumeração é um snapshot na inicialização e identifica padrões comuns nos nomes USB/serial |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
-| `--backend native\|hvf` | Seleciona a engine de execução (padrão `native`). `hvf` é o runner experimental ARM64 sobre Hypervisor.framework, disponível em builds Apple Silicon com `EOM_ENABLE_HVF` (ligado por padrão); aceita apenas `--root`/`--chroot` e rejeita outras opções do loader |
+| `--backend native\|fex\|rosetta\|hvf` | Seleciona a engine. `native` é o padrão e mantém o roteamento automático; `fex` seleciona FEXCore para convidados x86-64 ELF64 no Apple Silicon (`EOM_FEXCORE_PATH` pode apontar para `libeomfex.dylib`); `rosetta` força a fatia x86-64 deste launcher universal via Rosetta do macOS. `hvf` seleciona o runner experimental ARM64 sobre Hypervisor.framework e aceita apenas `--root`/`--chroot` |
+| `--no-rosetta` | Desativa o roteamento automático de convidados x86-64 no Apple Silicon; conflita com `--backend=rosetta` explícito. O roteamento automático exige a fatia x86-64 no launcher universal e Rosetta disponível |
 | `--chroot-hard MODE` | Modo de isolamento: `one-shot` (sem chroot), `userland` (chroot emulado no processo) ou `macos` (`chroot(2)` nativo do macOS, exige root) |
 | `--tmp DIR`, `--tmp_path DIR` | Força o diretório `/tmp` do convidado (criado se preciso); vale também dentro de `--root` |
 | `--libc-stub` / `--no-libc-stub` | Força / desativa a ponte automática de fallback |
@@ -61,6 +64,27 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio
 | `--` | Encerra a leitura das opções do loader |
 
 Opções com valor também aceitam a forma `--opcao=valor`.
+
+O caminho FEX é experimental e foi verificado com BusyBox x86-64, não com
+Steam. Ele exige o build opcional do FEXCore-Darwin; convidados ELF32/i386 e
+o ambiente de runtime/container da Steam ainda não são suportados. O Rosetta
+traduz o processo macOS x86-64 do ElfOnMac; ele não executa ELF Linux
+diretamente.
+
+No Apple Silicon, habilite o adaptador opcional durante a configuração:
+
+```sh
+cmake -S . -B build \
+  -DMOM_FEXCORE_ROOT=/caminho/para/FEX-darwin \
+  -DMOM_FEXCORE_BUILD=/caminho/para/FEX-build
+cmake --build build --target eom_cli eomfex
+./build/eom --backend=fex --root ./assets/eom-alpine-x64 \
+  /bin/busybox echo FEX-OK
+```
+
+`EOM_FEXCORE_PATH` pode sobrescrever o local padrão de `libeomfex.dylib`. O
+caminho Rosetta exige um launcher universal com fatias ARM64 e x86-64; a fatia
+x86-64 e suas dylibs são executadas pelo Rosetta do macOS.
 
 O encaminhamento USB e de controles é opt-in. O backend USB usa IOKit e pode
 precisar de acesso exclusivo ao dispositivo; as regressões com backend falso

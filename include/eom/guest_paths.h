@@ -41,6 +41,8 @@ int eom_path_map(const char *root, const char *proc, int dirfd,
                  const char *path, int follow_final, char *out, size_t cap);
 int eom_path_reverse(const char *root, const char *proc, const char *host,
                      char *out, size_t cap);
+int eom_path_canonicalize(const char *root, const char *proc,
+                          const char *guest, char *out, size_t cap);
 /* Visao do convidado de um caminho do host. Dentro do chroot a raiz, binds,
  * /dev e /tmp sao rebaseados; o que ficou de fora vira /dev/eom/<nome>. */
 int eom_path_guest_view(const char *root, const char *host, char *out, size_t cap);

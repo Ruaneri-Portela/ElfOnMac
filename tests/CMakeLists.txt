@@ -23,6 +23,14 @@ set(EOM_ROOT "${PROJECT_SOURCE_DIR}")
 set(EOM_CORE "${EOM_ROOT}/src/lib/eom/core")
 
 eom_regression(threading threading_test.c ${EOM_ROOT}/src/lib/eom/proc/threading.c)
+eom_regression(fuse_fs fuse_fs_test.c
+  ${EOM_ROOT}/src/lib/eom/fs/fuse_fs.c
+  ${EOM_ROOT}/src/lib/eom/syscall/vectored_io.c)
+if(APPLE)
+  eom_regression(rosetta_route rosetta_route_test.c
+    ${EOM_ROOT}/src/lib/eom/core/loader/rosetta_route.c
+    ${EOM_ROOT}/src/lib/eom/engine/fex_backend.c)
+endif()
 eom_regression(native_thread_reaper native_thread_reaper_test.c ${EOM_ROOT}/src/lib/eom/proc/native_thread_reaper.c)
 eom_regression(mrc_core mrc_core_test.c)
 target_link_libraries(mrc_core_test PRIVATE mrc)
@@ -276,6 +284,41 @@ if(APPLE AND TARGET mom)
         FIXTURES_REQUIRED mom_init_fixture TIMEOUT 60)
     endif()
   endif()
+
+  if(EOM_ARCH MATCHES "^(x86_64|amd64|AMD64)$")
+    set(MOM_NATIVE_X64 "${CMAKE_CURRENT_BINARY_DIR}/mom_hello_x86_64_native")
+    add_custom_command(OUTPUT "${MOM_NATIVE_X64}"
+      COMMAND ${CMAKE_C_COMPILER} -target x86_64-apple-macos11 -nostdlib -static
+              -Wl,-e,_start -o "${MOM_NATIVE_X64}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/mom_hello_x86_64_native.s"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_hello_x86_64_native.s"
+      COMMENT "Building the native x86-64 Mach-O fixture"
+      VERBATIM)
+    add_custom_target(mom_native_x86_64_fixture DEPENDS "${MOM_NATIVE_X64}")
+    add_test(NAME mom_native_x86_64_build COMMAND
+      ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_native_x86_64_fixture)
+    set_tests_properties(mom_native_x86_64_build PROPERTIES
+      FIXTURES_SETUP mom_native_x86_64 TIMEOUT 120)
+    add_test(NAME mom_exec_x86_64_native
+      COMMAND mom_cli run --cpu x86_64 "${MOM_NATIVE_X64}")
+    set_tests_properties(mom_exec_x86_64_native PROPERTIES
+      FIXTURES_REQUIRED mom_native_x86_64 TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "MOM-X64")
+    if(EXISTS "/usr/bin/true")
+      add_test(NAME mom_exec_true_native COMMAND mom_cli run /usr/bin/true)
+      set_tests_properties(mom_exec_true_native PROPERTIES TIMEOUT 30)
+    endif()
+    set(MOM_ROSETTA_CACHE
+      "/System/Volumes/Preboot/Cryptexes/Rosetta/System/Library/dyld/dyld_shared_cache_x86_64")
+    if(EXISTS "${MOM_ROSETTA_CACHE}" AND EXISTS "/usr/bin/true")
+      add_test(NAME mom_rosetta_cache_reuse
+        COMMAND arch -x86_64 $<TARGET_FILE:mom_cli> run --cpu x86_64
+                /usr/bin/true)
+      set_tests_properties(mom_rosetta_cache_reuse PROPERTIES
+        TIMEOUT 30
+        ENVIRONMENT "MOM_MAP_CACHE=${MOM_ROSETTA_CACHE}")
+    endif()
+  endif()
 endif()
 eom_regression(futex_interrupt futex_interrupt_test.c ${EOM_ROOT}/src/lib/eom/proc/threading.c)
 set_tests_properties(futex_interrupt_regression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
@@ -430,6 +473,21 @@ if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
 endif()
 
 find_program(EOM_PYTHON3 python3)
+if(APPLE AND TARGET eom_cli AND TARGET eomfex AND EOM_PYTHON3
+   AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+  add_test(NAME eom_fex_x86_64_smoke
+    COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/fex_x86_64_smoke.py"
+      $<TARGET_FILE:eom_cli> "${PROJECT_SOURCE_DIR}/assets/eom-alpine-x64"
+      $<TARGET_FILE:eomfex>)
+  set_tests_properties(eom_fex_x86_64_smoke PROPERTIES TIMEOUT 20)
+endif()
+if(APPLE AND TARGET eom_cli AND EOM_PYTHON3)
+  add_test(NAME x11_forwarding_smoke
+    COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/x11_forwarding_smoke.py"
+      $<TARGET_FILE:eom_cli> "${PROJECT_SOURCE_DIR}/assets/eom-alpine")
+  set_tests_properties(x11_forwarding_smoke PROPERTIES
+    TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
 if(APPLE AND TARGET eom_cli AND EOM_PYTHON3 AND EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
   add_test(NAME amd64_direct_syscall_regression
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/loader_regression.py"
@@ -843,6 +901,10 @@ if(APPLE AND TARGET eom_cli AND EOM_PYTHON3)
     --launcher $<TARGET_FILE:eom_cli>
     --guest "${_eom_busybox}" --machine "${_eom_busybox_machine}")
   set_tests_properties(chroot_nested_smoke PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  add_test(NAME no_root_identity_smoke COMMAND
+    "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/no_root_identity_smoke.py"
+    $<TARGET_FILE:eom_cli> "${_eom_busybox}")
+  set_tests_properties(no_root_identity_smoke PROPERTIES TIMEOUT 30)
 endif()
 
 # Guest OpenCL kernel execution: clBuildProgram + NDRange + buffer

@@ -473,6 +473,9 @@ long hook_execveat(int dirfd, const char *path, const char **argv,
                    const char **envp, int flags);
 long hook_openat2(int dirfd, const char *path, const void *how, size_t size);
 long hook_eperm(void);
+long hook_mount(const char *source, const char *target, const char *type,
+                unsigned long flags, const void *data);
+long hook_umount2(const char *target, int flags);
 long hook_noop(void);
 long hook_close_range(unsigned first, unsigned last, unsigned flags);
 long hook_name_to_handle_at(int dirfd, const char *path, void *handle,
@@ -689,7 +692,7 @@ void eom_peer_server_start(void);
 size_t eom_guest_stack_bytes(size_t fallback);
 
 /* Patch de syscalls em modulo compartilhado carregado. */
-void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size);
+void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size, int is_dyn);
 #if defined(__aarch64__) || defined(__arm64__)
 void arch_patch_module_sections(void *base, uint64_t vaddr_lo, size_t size);
 #endif

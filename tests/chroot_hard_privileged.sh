@@ -11,6 +11,10 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "requires root; run: sudo sh $0" >&2
   exit 2
 fi
+[ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ] || {
+  echo "requires sudo with SUDO_UID/SUDO_GID; run: sudo sh $0" >&2
+  exit 2
+}
 [ -x "$BIN" ] || { echo "launcher not found: $BIN" >&2; exit 2; }
 [ -f "$GUEST" ] || { echo "guest not found: $GUEST" >&2; exit 2; }
 
@@ -44,6 +48,15 @@ for hidden in System Applications Users Library; do
   fi
 done
 echo "PASS: host userland hidden"
+
+echo "== --no-root forwards the invoking sudo user"
+uid=$("$BIN" --chroot-hard macos --root "$ROOT_A" --no-root /busybox.elf id -u)
+gid=$("$BIN" --chroot-hard macos --root "$ROOT_A" --no-root /busybox.elf id -g)
+[ "$uid" = "$SUDO_UID" ] ||
+  { echo "FAIL: guest uid $uid != SUDO_UID $SUDO_UID"; exit 1; }
+[ "$gid" = "$SUDO_GID" ] ||
+  { echo "FAIL: guest gid $gid != SUDO_GID $SUDO_GID"; exit 1; }
+echo "PASS: --no-root forwarded SUDO_UID=$uid SUDO_GID=$gid"
 
 echo "== two launchers in the same chroot share the process view"
 FIFO="$ROOT_A/tmp/stdin"

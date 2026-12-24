@@ -2,10 +2,12 @@
 
 [English](COMPATIBILITY.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
 
-**Não há declaração de compatibilidade Linux completa.** O estado descreve o escopo da implementação; testes unitários host não demonstram que uma aplicação Linux real roda no Darwin. Esta árvore compilou e executou 139 testes CTest em ARM64 em 23/12/2026: 138 passaram e um teste dependente de display foi ignorado. O CI não foi reexecutado nesta revisão, e as verificações manuais datadas abaixo valem para as revisões indicadas, não são certificação de release.
+**Não há declaração de compatibilidade Linux completa.** O estado descreve o escopo da implementação; testes unitários host não demonstram que uma aplicação Linux real roda no Darwin. O build ARM64 atual passou 151 de 152 casos CTest; o teste GLX nativo dependente do ambiente foi ignorado. Os casos de aceitação nativos ARM64 e x86-64 via Rosetta passaram, o smoke FEX passou echo/uname do BusyBox e leitura de arquivo no rootfs, o smoke HVF passou e o GLX x86-64 produziu um frame capturado sob Rosetta. Essas verificações limitadas não certificam prontidão para produção: hardware Intel, compatibilidade ampla de aplicações FEX, comparação com QEMU e dispositivos físicos USB/controles/serial ainda não foram validados.
 
 | Área | Implementação atual | Validação ou trabalho restante |
 | --- | --- | --- |
+| Tradução de convidados x86-64 no Apple Silicon | Backend FEXCore opcional selecionável com `--backend=fex`; echo/uname do BusyBox Alpine dinamicamente ligado e leitura de arquivo no rootfs passam. O build EOM x86-64 também roda sob Rosetta do macOS | A enumeração de diretórios FEX continua sem suporte; ELF32/i386, runtime/container da Steam, interface e jogos continuam sem implementação ou validação |
+| Linux i386 ELF32 | Não suportado pelo loader EOM nem pela ABI de syscalls | Implementar setup ELF32, tradução de syscall/estruturas i386 e execução FEX compatível antes de declarar compatibilidade com a Steam |
 | ELF64 estático | Ambas ISAs; metadados verificados e mapeamento limitado | Smoke nativo no HEAD atual; heurísticas de relocação não PIE |
 | Dinâmico ARM64 | Interpretador Linux, binding eager e rootfs | Amplitude glibc/musl, GCC/Clang, apt e confiabilidade TLS |
 | Dinâmico Intel | Shims x86-64 e fallback libc mínimos | PT_INTERP genérico, grafo de dependências e versões de símbolos |

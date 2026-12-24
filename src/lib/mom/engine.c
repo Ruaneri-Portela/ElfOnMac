@@ -1,7 +1,9 @@
 #include "mom/engine.h"
 
 #include "mom/fex_backend.h"
+#include "mom/shared_cache.h"
 
+#include <mach-o/loader.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,7 @@ typedef struct mom_native_engine {
 
 typedef struct mom_fex_engine {
     mom_process_t *process;
+    mom_shared_cache_t *cache;
     mom_fex_backend_t *backend;
     uint64_t *initializers;
     size_t initializer_count;
@@ -96,11 +99,11 @@ static const mrc_engine_ops_t g_native_ops = {
     .destroy = native_destroy,
 };
 
-/* FEX backend slot. The translation core is an external Darwin port loaded
- * at runtime; until it is available the engine fails explicitly. */
+/* The translation core is an external Darwin port loaded at runtime. */
 typedef struct mom_fex_call {
     mom_process_t *process;
     mom_personality_t *personality;
+    mom_shared_cache_t *cache;
 } mom_fex_call_t;
 
 static mrc_status_t fex_read_memory(void *context, uint64_t address,
@@ -123,11 +126,292 @@ static mrc_status_t fex_write_memory(void *context, uint64_t address,
     return MRC_OK;
 }
 
+static int fex_macho_version(mom_fex_call_t *call, uint64_t mh_address,
+                             uint32_t platform, int minos,
+                             uint32_t *version_out) {
+    struct mach_header_64 header;
+    if (!version_out) return 0;
+    if (mh_address > UINT64_MAX - sizeof(header) ||
+        fex_read_memory(call, mh_address, &header, sizeof(header)) != MRC_OK ||
+        header.magic != MH_MAGIC_64 ||
+        header.sizeofcmds < sizeof(struct load_command) ||
+        header.sizeofcmds > 16 * 1024 * 1024)
+        return 0;
+    if (mh_address > UINT64_MAX - sizeof(header) - header.sizeofcmds)
+        return 0;
+
+    uint8_t *commands = malloc(header.sizeofcmds);
+    if (!commands) return 0;
+    if (fex_read_memory(call, mh_address + sizeof(header), commands,
+                        header.sizeofcmds) != MRC_OK) {
+        free(commands);
+        return 0;
+    }
+
+    int found = 0;
+    uint32_t offset = 0;
+    for (uint32_t i = 0;
+         i < header.ncmds && offset <= header.sizeofcmds -
+                                            sizeof(struct load_command);
+         i++) {
+        struct load_command command;
+        memcpy(&command, commands + offset, sizeof(command));
+        if (command.cmdsize < sizeof(command) ||
+            command.cmdsize > header.sizeofcmds - offset)
+            break;
+        if (command.cmd == LC_BUILD_VERSION &&
+            command.cmdsize >= sizeof(struct build_version_command)) {
+            struct build_version_command build;
+            memcpy(&build, commands + offset, sizeof(build));
+            if (build.platform == platform) {
+                *version_out = minos ? build.minos : build.sdk;
+                found = 1;
+                break;
+            }
+        } else if (command.cmd == LC_VERSION_MIN_MACOSX &&
+                   platform == PLATFORM_MACOS &&
+                   command.cmdsize >= sizeof(struct version_min_command)) {
+            struct version_min_command build;
+            memcpy(&build, commands + offset, sizeof(build));
+            if (build.sdk != 0) {
+                *version_out = minos ? build.version : build.sdk;
+                found = 1;
+                break;
+            }
+        }
+        offset += command.cmdsize;
+    }
+    free(commands);
+    return found;
+}
+
+static int fex_dyld_sdk_at_least(mom_fex_call_t *call, uint64_t mh_address,
+                                 uint64_t requested) {
+    uint32_t platform = (uint32_t)requested;
+    uint32_t requested_version = (uint32_t)(requested >> 32);
+    uint32_t sdk = 0;
+    return fex_macho_version(call, mh_address, platform, 0, &sdk) &&
+           sdk >= requested_version;
+}
+
+static uint64_t fex_dyld_program_version_token(mom_fex_call_t *call,
+                                               int minos) {
+    uint32_t version = 0;
+    if (!fex_macho_version(call, mom_process_base(call->process),
+                           PLATFORM_MACOS, minos, &version))
+        return 0;
+    return ((uint64_t)version << 32) | PLATFORM_MACOS;
+}
+
+static int fex_read_guest_string(mom_fex_call_t *call, uint64_t address,
+                                 char *buffer, size_t capacity) {
+    if (!address || !buffer || capacity < 2) return 0;
+    for (size_t i = 0; i + 1 < capacity; i++) {
+        if (address > UINT64_MAX - i ||
+            fex_read_memory(call, address + i, &buffer[i], 1) != MRC_OK)
+            return 0;
+        if (!buffer[i]) return 1;
+    }
+    buffer[capacity - 1] = '\0';
+    return 0;
+}
+
+static int fex_library_name_matches(const char *requested,
+                                    const char *install_name) {
+    const char *name = strrchr(install_name, '/');
+    name = name ? name + 1 : install_name;
+    if (!strncmp(name, "lib", 3)) name += 3;
+    size_t name_length = strcspn(name, ".");
+    return strlen(requested) == name_length &&
+           memcmp(requested, name, name_length) == 0;
+}
+
+static int fex_image_library_version(mom_fex_call_t *call,
+                                     uint64_t image_base,
+                                     const char *requested, int dependency,
+                                     int32_t *version_out) {
+    struct mach_header_64 header;
+    if (!version_out ||
+        fex_read_memory(call, image_base, &header, sizeof(header)) != MRC_OK ||
+        header.magic != MH_MAGIC_64 ||
+        header.sizeofcmds < sizeof(struct load_command) ||
+        header.sizeofcmds > 16 * 1024 * 1024 ||
+        image_base > UINT64_MAX - sizeof(header) - header.sizeofcmds)
+        return 0;
+    uint8_t *commands = malloc(header.sizeofcmds);
+    if (!commands) return 0;
+    if (fex_read_memory(call, image_base + sizeof(header), commands,
+                        header.sizeofcmds) != MRC_OK) {
+        free(commands);
+        return 0;
+    }
+
+    int found = 0;
+    uint32_t offset = 0;
+    for (uint32_t i = 0;
+         i < header.ncmds && offset <= header.sizeofcmds -
+                                            sizeof(struct load_command);
+         i++) {
+        struct load_command command;
+        memcpy(&command, commands + offset, sizeof(command));
+        if (command.cmdsize < sizeof(command) ||
+            command.cmdsize > header.sizeofcmds - offset)
+            break;
+        int is_dylib = command.cmd == LC_ID_DYLIB;
+        if (dependency) {
+            is_dylib = command.cmd == LC_LOAD_DYLIB ||
+                       command.cmd == LC_LOAD_WEAK_DYLIB ||
+                       command.cmd == LC_REEXPORT_DYLIB ||
+                       command.cmd == LC_LOAD_UPWARD_DYLIB ||
+                       command.cmd == LC_LAZY_LOAD_DYLIB;
+        }
+        if (is_dylib && command.cmdsize >= sizeof(struct dylib_command)) {
+            struct dylib_command dylib;
+            memcpy(&dylib, commands + offset, sizeof(dylib));
+            if (dylib.dylib.name.offset < command.cmdsize) {
+                const char *path = (const char *)commands + offset +
+                                   dylib.dylib.name.offset;
+                size_t available = command.cmdsize - dylib.dylib.name.offset;
+                if (memchr(path, '\0', available) &&
+                    fex_library_name_matches(requested, path)) {
+                    *version_out = (int32_t)dylib.dylib.current_version;
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        offset += command.cmdsize;
+    }
+    free(commands);
+    return found;
+}
+
+static int32_t fex_dyld_library_version(mom_fex_call_t *call,
+                                        uint64_t name_address,
+                                        int runtime) {
+    char requested[1024];
+    if (!fex_read_guest_string(call, name_address, requested,
+                               sizeof(requested)))
+        return -1;
+    int32_t version = -1;
+    if (!runtime) {
+        (void)fex_image_library_version(
+            call, mom_process_base(call->process), requested, 1, &version);
+        return version;
+    }
+    if (!call->cache) return -1;
+    for (size_t i = 0; i < mom_shared_cache_image_count(call->cache); i++) {
+        const char *path = mom_shared_cache_image_path(call->cache, i);
+        if (!path || !fex_library_name_matches(requested, path)) continue;
+        if (fex_image_library_version(
+                call, mom_shared_cache_image_address(call->cache, i),
+                requested, 0, &version))
+            return version;
+    }
+    return -1;
+}
+
 static void fex_dispatch_syscall(void *context, uint64_t number,
                                  const uint64_t args[8],
                                  mom_fex_syscall_result_t *out) {
     mom_fex_call_t *call = context;
     if (!call || !call->personality || !out) return;
+    if (number == MOM_FEX_SYSCALL_DYLD_SDK_AT_LEAST) {
+        out->value = fex_dyld_sdk_at_least(call, args[0], args[1]);
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_PROGRAM_SDK_AT_LEAST) {
+        out->value = fex_dyld_sdk_at_least(
+            call, mom_process_base(call->process), args[0]);
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_GET_IMAGE_SLIDE) {
+        out->value = args[0] == mom_process_base(call->process)
+                         ? mom_process_slide(call->process)
+                         : 0;
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_GET_IMAGE_HEADER) {
+        uint64_t image = 0;
+        if (args[0] == 0) {
+            image = mom_process_base(call->process);
+        } else if (call->cache &&
+                   args[0] - 1 < mom_shared_cache_image_count(call->cache)) {
+            image = mom_shared_cache_image_address(call->cache,
+                                                   (size_t)(args[0] - 1));
+        }
+        out->value = image;
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_PROGRAM_SDK_TOKEN ||
+        number == MOM_FEX_SYSCALL_DYLD_PROGRAM_MINOS_TOKEN) {
+        out->value = fex_dyld_program_version_token(
+            call, number == MOM_FEX_SYSCALL_DYLD_PROGRAM_MINOS_TOKEN);
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_TOKEN_PLATFORM) {
+        out->value = (uint32_t)args[0];
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_TOKEN_AT_LEAST) {
+        uint32_t token_platform = (uint32_t)args[0];
+        uint32_t token_version = (uint32_t)(args[0] >> 32);
+        uint32_t requested_platform = (uint32_t)args[1];
+        uint32_t requested_version = (uint32_t)(args[1] >> 32);
+        out->value = token_platform == requested_platform &&
+                     token_version >= requested_version;
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_LINK_TIME_LIB_VERSION ||
+        number == MOM_FEX_SYSCALL_DYLD_RUNTIME_LIB_VERSION) {
+        out->value = (uint64_t)(int64_t)fex_dyld_library_version(
+            call, args[0],
+            number == MOM_FEX_SYSCALL_DYLD_RUNTIME_LIB_VERSION);
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DYLD_IS_MEMORY_IMMUTABLE) {
+        out->value = mom_process_check_range(call->process, args[0],
+                                             (size_t)args[1], 0) &&
+                     !mom_process_check_range(call->process, args[0],
+                                              (size_t)args[1], 1);
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
     mom_syscall_result_t result;
     memset(&result, 0, sizeof(result));
     mom_personality_dispatch(call->personality, number, args, &result);
@@ -169,6 +453,7 @@ static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
     mom_fex_call_t call = {
         .process = fex->process,
         .personality = thread->personality,
+        .cache = fex->cache,
     };
     mom_fex_host_t host = {
         .abi_version = MOM_FEX_ABI_VERSION,
@@ -300,4 +585,12 @@ void mom_engine_set_initializers(mrc_execution_engine_t *engine,
     if (!fex->initializers) return;
     memcpy(fex->initializers, entries, count * sizeof(*fex->initializers));
     fex->initializer_count = count;
+}
+
+void mom_engine_set_shared_cache(mrc_execution_engine_t *engine,
+                                 mom_shared_cache_t *cache) {
+    if (!engine || !engine->ops || engine->ops->kind != MRC_ENGINE_FEX)
+        return;
+    mom_fex_engine_t *fex = engine->context;
+    if (fex) fex->cache = cache;
 }

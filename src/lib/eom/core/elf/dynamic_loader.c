@@ -932,12 +932,41 @@ int elf_dyn_load(const char *path) {
   /* Per-image ISA lists: the shim has its own %fs: sites. */
   arch_reset_isa_lists();
   eom_auto_instruction_lists(path, so.lo, so.lo + so.size, 0);
+  arch_reset_exec_ranges();
+  int exec_sections_known = 0;
+  int exec_section_count = 0;
+  if (eh.e_shoff && eh.e_shnum &&
+      eh.e_shentsize == sizeof(Elf64_Shdr) &&
+      within(eh.e_shoff, (uint64_t)eh.e_shnum * sizeof(Elf64_Shdr), fsz)) {
+    exec_sections_known = 1;
+    for (unsigned i = 0; i < eh.e_shnum; i++) {
+      Elf64_Shdr sh;
+      if (!read_at(f, eh.e_shoff + (uint64_t)i * sizeof(sh), &sh,
+                   sizeof(sh))) {
+        arch_reset_exec_ranges();
+        exec_sections_known = 0;
+        exec_section_count = 0;
+        break;
+      }
+      if (sh.sh_flags & SHF_EXECINSTR) {
+        arch_add_exec_range(sh.sh_addr, sh.sh_size);
+        exec_section_count++;
+      }
+    }
+  }
 #endif
   for (unsigned i = 0; i < eh.e_phnum; i++)
     if (ph[i].p_type == PT_LOAD && ph[i].p_memsz && (ph[i].p_flags & PF_X)) {
+#if defined(__x86_64__)
+      if (exec_sections_known && !exec_section_count)
+        continue;
+#endif
       arch_patch_module(image_ptr(&so, ph[i].p_vaddr, ph[i].p_memsz),
-                        ph[i].p_vaddr, ph[i].p_memsz);
+                        ph[i].p_vaddr, ph[i].p_memsz, eh.e_type == ET_DYN);
     }
+#if defined(__x86_64__)
+  arch_reset_exec_ranges();
+#endif
 #if defined(__arm64__) || defined(__aarch64__)
   if (jit_write_enabled) eom_jit_protect(prev_wp);
 #endif

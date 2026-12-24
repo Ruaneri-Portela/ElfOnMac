@@ -23,6 +23,15 @@ ROOTS = {
     'alpine': (ROOT + '/assets/eom-alpine', '/bin/busybox'),
     'debian': (ROOT + '/assets/eom-rootfs', '/usr/local/bin/busybox'),
 }
+ROOTED_PATH = (
+    '/usr/sbin', '/usr/bin', '/sbin', '/bin', '/usr/local/sbin',
+    '/usr/local/bin', '/opt/elfonmac/busybox-bin',
+)
+
+def rooted_path(root_name):
+    root_dir = ROOTS[root_name][0]
+    return ':'.join(path for path in ROOTED_PATH
+                    if os.path.isdir(os.path.join(root_dir, path.lstrip('/')))) + '\n'
 
 # applet -> (args, stdin, timeout, substring, rc, postconditions, exact stdout)
 C = {}
@@ -111,17 +120,19 @@ case('[[', ['1', '==', '1', ']]'], rc=0)
 case('env', expect='PATH=')
 case('printenv', expect='PATH=')
 case('printenv', ['PATH'],
-     expect=('/opt/elfonmac/busybox-bin' if os.environ.get('EOM_BB_ROOT')
-             else '/opt/homebrew/bin'), rc=0)
+     exact=(rooted_path(os.environ['EOM_BB_ROOT'])
+            if os.environ.get('EOM_BB_ROOT') else None),
+     expect=None if os.environ.get('EOM_BB_ROOT') else '/opt/homebrew/bin',
+     rc=0)
+if os.environ.get('EOM_BB_ROOT'):
+    case('printenv', ['USER'], rc=0, exact='root\n')
+    case('printenv', ['HOME'], rc=0, exact='/root\n')
 case('id', expect='uid=', rc=0)
 case('whoami',
-     expect=(f'unknown uid {os.getuid()}' if os.environ.get('EOM_BB_ROOT')
-             else 'nero'),
-     rc=(1 if os.environ.get('EOM_BB_ROOT') else 0))
+     expect=('root' if os.environ.get('EOM_BB_ROOT') else 'nero'), rc=0)
 case('who', rc=0, exact='')
 case('groups',
-     expect=('unknown ID' if os.environ.get('EOM_BB_ROOT') else 'staff'),
-     rc=(1 if os.environ.get('EOM_BB_ROOT') else 0))
+     expect=('root' if os.environ.get('EOM_BB_ROOT') else 'staff'), rc=0)
 case('hostname', expect='MBP', rc=0)
 # Rooted runs resolve the reported hostname through a temporary local hosts entry.
 case('dnsdomainname', rc=0, exact='lan\n')
@@ -826,10 +837,7 @@ def run_one(a, test_case=None):
         root_dir, busybox_path = ROOTS[root_name]
         # Do not leak the host's macOS temp path into an isolated guest root.
         run_env['TMPDIR'] = '/tmp'
-        run_env['PATH'] = (
-            '/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:'
-            '/opt/elfonmac/busybox-bin'
-        )
+        run_env['PATH'] = ':'.join(ROOTED_PATH)
         command = ['timeout', '-k', '1', str(to), LOADER, '--root',
                    root_dir, '--exec', busybox_path, a] + args
     else:

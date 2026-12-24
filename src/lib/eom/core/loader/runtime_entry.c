@@ -84,6 +84,11 @@ static uint64_t eom_fex_dispatch_syscall(void *context, uint64_t number,
   case 12:
     out->value = (uint64_t)(uintptr_t)os_brk((long)args[0]);
     break;
+  case 20:
+    out->value = (uint64_t)hook_writev((int)args[0],
+                                       (const struct iovec *)args[1],
+                                       (int)args[2]);
+    break;
   case 39:
     out->value = (uint64_t)os_getpid();
     break;
@@ -408,7 +413,7 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
         fprintf(stderr, "[+] guard RO em %#lx\n", (unsigned long)ad);
     }
   }
-  if (eh.e_machine == EM_X86_64 && getenv("EOM_FEXCORE_PATH")) {
+  if (eh.e_machine == EM_X86_64 && eom_fex_enabled()) {
     eom_fex_backend_t *backend = NULL;
     if (eom_fex_backend_open(NULL, &backend) == 0 &&
         eom_fex_backend_abi(backend) == EOM_FEX_ABI_VERSION) {

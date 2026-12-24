@@ -51,9 +51,6 @@ static int guest_env_keep(const char *name) {
       return 1;
   if (!strncmp(name, "LC_", 3))
     return 1;
-  /* ElfOnMac service markers must survive exec. */
-  if (!strncmp(name, "EOM_", 4))
-    return 1;
   /* Graphics debugging knobs (Mesa/Zink/GLX) requested by the user. */
   if (!strncmp(name, "MESA_", 5) || !strncmp(name, "GALLIUM_", 8) ||
       !strncmp(name, "ZINK_", 5) || !strncmp(name, "LIBGL_", 6) ||
@@ -184,10 +181,14 @@ const char **eom_chroot_env_snapshot(int *count, int x11, int pulse,
     guest_env_add(items, &n, ENV_MAX, "DISPLAY", d);
     const char *auth = getenv("XAUTHORITY");
     if (auth && *auth) {
-      char view[EOM_PATH_CAP];
-      if (!eom_path_guest_view(g_chroot_dir, auth, view, sizeof(view)) &&
-          strcmp(view, "/dev/eom"))
-        guest_env_add(items, &n, ENV_MAX, "XAUTHORITY", view);
+      if (!strcmp(auth, "/dev/x11/Xauthority")) {
+        guest_env_add(items, &n, ENV_MAX, "XAUTHORITY", auth);
+      } else {
+        char view[EOM_PATH_CAP];
+        if (!eom_path_guest_view(g_chroot_dir, auth, view, sizeof(view)) &&
+            strcmp(view, "/dev/eom"))
+          guest_env_add(items, &n, ENV_MAX, "XAUTHORITY", view);
+      }
     }
   }
   if (pulse) {

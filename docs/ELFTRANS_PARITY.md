@@ -62,7 +62,7 @@ NAT amd64 agree unless stated.
 | Linux signal frame (siginfo/ucontext/fpstate) | `signals.c` | `linux_dispatch.c` frame builders | implemented + tested (fpstate, mask) | implemented + tested (mask via Rosetta) | implemented + tested (fpstate, mask) | partial | Handler mask is now the Linux mask |
 | `rt_sigprocmask` (64-bit set) | `signals.c` | `linux_dispatch.c` hook plus a per-thread 64-bit shadow for signals 32-64 | implemented + tested | implemented but unverified | implemented + tested | shared | SIGCHLD force-unblocked by default |
 | `rt_sigreturn` | `signals.c` | `linux_dispatch.c` `hook_rt_sigreturn`: direct resume on ARM64, `setjmp`/`longjmp` back to the bridge on x86-64 | implemented + tested | implemented but unverified | implemented + tested | partial | Tested by `tests/rt_sigreturn_guest.c` |
-| SA_SIGINFO / ONSTACK / NODEFER / RESETHAND / RESTART | `signals.c` | `linux_dispatch.c` bridge mask + handler call | partial | partial | partial | partial | NODEFER nesting and RESTART for read/recvfrom/futex done; RESETHAND and remaining-time gaps |
+| SA_SIGINFO / ONSTACK / NODEFER / RESETHAND / RESTART | `signals.c` | `linux_dispatch.c` bridge mask + handler call | partial; SA_NODEFER nesting and SA_RESETHAND one-shot/default delivery tested | partial | partial | partial | SA_RESTART covers read/recvfrom/futex; other restart and remaining-time behavior is incomplete; x86-64/Rosetta and HVF need independent coverage |
 | Real-time signals 32-64 | `signals.c` | RT queue in `linux_dispatch.c` (`rt_enqueue/rt_take/rt_pending_mask`), consumed by signalfd/sigtimedwait and delivered to handlers through the SIGEMT mux | implemented + tested | implemented but unverified | implemented + tested | shared | Queue and handler delivery |
 | FP/SIMD in signal frames | `signals.c` | arm64 q-reg save + FPCR/FPSR; x86 `uc_mcontext.fpregs` (fxsave image) filled and applied | implemented + tested | implemented + tested | implemented + tested | partial (HVF) | ARM64 fpsimd_context missing |
 | Futex WAIT/WAKE/BITSET/REQUEUE | `syscalls.c` | `src/lib/eom/proc/threading.c:227-546` | implemented + unit tested | implemented + unit tested | implemented + unit tested | shared | Add guest-level test |
@@ -1052,17 +1052,19 @@ Ordered by expected value, from the audits above:
    must not do it earlier). ET_EXEC coverage is now the RELRO fixture.
 3. The signal frames carry FP/SIMD state, the Linux handler mask and
    handler edits; guest `rt_sigreturn` works, `SA_NODEFER` nests and
-   `SA_RESTART` is honored for read/recvfrom/futex. `SA_RESETHAND` now resets
-   the disposition to `SIG_DFL` (and implies `SA_NODEFER`) before the handler
-   runs, matching Linux. `FUTEX_WAIT_BITSET` reuses the absolute deadline
+   `SA_RESTART` is honored for read/recvfrom/futex. `SA_RESETHAND` resets
+   the disposition to `SIG_DFL` before the handler runs; its one-shot
+   behavior and second-delivery default action are covered by
+   `tests/sa_resethand_guest.c` on native ARM64. The bridge now distinguishes
+   `SA_RESETHAND` from `SA_NODEFER` when constructing the interrupted mask.
+   `FUTEX_WAIT_BITSET` reuses the absolute deadline
    across a restart, verified with `tests/futex_wait_bitset_guest.c` (EINTR
    at ~110 ms, then ETIMEDOUT ~390 ms later for a 500 ms deadline), and a
    forwarded `readv` restarts under `SA_RESTART` while returning `EINTR`
    without it (`tests/sa_restart_readv_guest.c`); `poll`/`select`/`epoll_wait`
    are never restarted, as on Linux. Remaining: mask edits with a real
    interpreter on x86-64 are applied by the bridge but then overridden by
-   the kernel sigreturn, and the delivered signal can stay blocked in the
-   host mask after a handler returns through the bridge. HVF delivers normal and real-time signals; its remaining
+   the kernel sigreturn; cross-backend coverage is incomplete. HVF delivers normal and real-time signals; its remaining
    limits are in the blocker section.
 4. Shared (process-shared) futexes are broker-backed for WAIT/WAKE,
    bitsets, requeue and WAKE_OP, keyed by file identity and offset. Two
@@ -1106,8 +1108,16 @@ fixtures and subpage VM corrections. The libc bridge accepts a close of a
 known mapped object (NODELETE-style retention, not true unload).
 Procfs thread-self and numeric auxv routing are extended. Clone3 rejects
 invalid set_tid pointers/sizes/values before EPERM; choosing a process ID
-is still unsupported. The FEX nested-chroot fault, AssaultCube rendering,
-full libc unloading, broader procfs coverage, cross-process PI and
-crash recovery require further work. No native ARM64, Intel, Rosetta or
-HVF validation was run for this branch; the prior evidence table must not
-be interpreted as proof that these changes pass.
+is still unsupported. The Rosetta argument-forwarding change was validated
+with four native and four x86-64 BusyBox acceptance cases; all passed, and
+the four native/Rosetta output comparisons matched. The x86-64 run used a
+temporary universal launcher/runtime. Additional x86-64 fixtures for abstract
+Unix sockets, process_vm, PI futexes, GS TLS, and SA_RESTART also passed under
+Rosetta. The FEX x86-64 smoke now passes dynamically linked Alpine BusyBox
+echo/uname and a rootfs file read; directory enumeration still returns
+`ENOSYS`, and nested-chroot behavior remains unresolved. QEMU was not
+configured, and Intel-native, HVF, and physical USB/gamepad/serial paths were
+not validated for the entire branch. The
+AssaultCube rendering, full libc unloading, broader procfs coverage,
+cross-process PI and crash recovery require further work; earlier table
+evidence must not be interpreted as proof of complete parity.

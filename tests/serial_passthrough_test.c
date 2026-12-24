@@ -52,9 +52,14 @@ int main(void) {
   assert(st.rdev == (((uint64_t)188 << 8) | 0));
   assert(eom_serial_stat("/dev/ttyACM0", &st) == 1);
   assert(st.rdev == (((uint64_t)166 << 8) | 0));
+  char device_name[32];
+  assert(eom_serial_device_name(0, device_name, sizeof(device_name)) == 1);
+  assert(!strcmp(device_name, "ttyUSB0"));
+  assert(eom_serial_device_name(1, device_name, sizeof(device_name)) == 1);
+  assert(!strcmp(device_name, "ttyACM0"));
+  assert(eom_serial_device_name(2, device_name, sizeof(device_name)) == 0);
 
-  int fd = eom_serial_open("/dev/ttyUSB0",
-                           O_RDWR | LINUX_O_NONBLOCK | LINUX_O_APPEND);
+  int fd = eom_serial_open("/dev/ttyUSB0", O_RDWR | LINUX_O_NONBLOCK | LINUX_O_APPEND);
   assert(fd >= 0);
   assert(eom_serial_is_fd(fd));
   int host_flags = fcntl(fd, F_GETFL);

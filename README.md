@@ -2,16 +2,17 @@
 
 **English** · [Português (BR)](README.pt-BR.md)
 
-An experimental, same-architecture Linux ELF64 userland launcher for macOS. ElfOnMac loads Linux executables into a native macOS process and translates Linux system calls to Darwin. It does not require a Linux virtual machine, CPU emulation or recompilation of supported guests.
+An experimental Linux ELF64 userland launcher for macOS. ElfOnMac loads Linux executables into a native macOS process and translates Linux system calls to Darwin. Apple Silicon can optionally run x86-64 Linux ELF64 guests through FEXCore; a universal launcher can also route them to its x86-64 slice under macOS Rosetta. Neither route requires a Linux virtual machine or guest recompilation.
 
-> **Development status:** partial Linux ABI compatibility. The latest local macOS validation passed 148 CTest cases (one display-dependent skip). Use trusted binaries only: ElfOnMac is not a sandbox.
+> **Development status:** partial Linux ABI compatibility. The latest local macOS run passed 151 of 153 CTest cases; the existing EGL/GLX buffer-age check failed on this host and one display-dependent test was skipped. Use trusted binaries only: ElfOnMac is not a sandbox.
 
 | macOS host | Linux guest | Status |
 | --- | --- | --- |
 | Apple Silicon (arm64) | AArch64 ELF64 | Active development; static and selected dynamic guests historically demonstrated |
+| Apple Silicon (arm64) | x86-64 ELF64 | Experimental FEX backend; tested with Alpine BusyBox, not yet with Steam |
 | Intel (x86-64) | x86-64 ELF64 | Active development; static guests and selected graphics shims historically demonstrated; threads experimental |
 
-Cross-architecture and 32-bit guests are unsupported. See the [compatibility matrix](docs/COMPATIBILITY.md) for implemented subsets, validation and remaining gaps.
+Linux i386 ELF32 guests are not supported yet. Steam is not yet validated: its 32-bit components, runtime/bootstrap and game compatibility still need work. See the [compatibility matrix](docs/COMPATIBILITY.md) for implemented subsets, validation and remaining gaps.
 
 ## Quick start
 
@@ -62,14 +63,31 @@ These features are opt-in:
 ./build/eom --usb --gamepad --serial --root ./rootfs /bin/busybox sh
 ```
 
-`--usb` exposes an IOKit-backed usbdevfs view, `--gamepad` exposes supported
-HID controls as Linux `/dev/input/eventN` devices and also enables USB, and
-`--serial` maps recognized host `/dev/cu.*` ports to `/dev/ttyUSBn` or
-`/dev/ttyACMn`. This is still partial hardware support: device capture may be
+`--usb` exposes an IOKit-backed usbdevfs view; `--gamepad` exposes supported
+HID controls as Linux `/dev/input/eventN` devices and a basic
+`/dev/input/jsN` joydev interface with axes scaled to signed 16-bit values,
+and also enables USB; `--serial` maps
+recognized host `/dev/cu.*` ports to `/dev/ttyUSBn` or `/dev/ttyACMn`, and lists the virtual ports in guest `/dev`. This is
+still partial hardware support: device capture may be
 denied, URB cancellation is not a guaranteed per-transfer hardware abort,
-gamepad `jsN` is not implemented, serial enumeration is a startup snapshot,
-and no physical-device transfer has been validated yet. See the [usage guide](docs/USAGE.md)
+the legacy `jsN` interface has only a basic fixed capability map, serial
+enumeration is a startup snapshot, and no physical-device transfer has been
+validated yet. See the [usage guide](docs/USAGE.md)
 for details.
+
+## Guest FUSE
+
+The native syscall path has an in-process `/dev/fuse` bridge for a partial
+FUSE operation set, including metadata and mutations, xattrs, file/directory
+I/O (including append, vectored, and positional I/O), POSIX/flock locks,
+allocation, and extent seeking.
+A FUSE daemon still runs inside the guest; no macFUSE, FUSE-T, or FSKit host
+driver is used. `open(O_CREAT)` uses FUSE_CREATE, applies the guest umask
+according to negotiated FUSE capabilities, and supports `O_EXCL`. Symlinks
+can be created/read and followed when their targets remain inside the same
+FUSE mount; paths escaping that mount are not resolved across filesystems.
+Additional unsupported operations and backend limits are listed in the
+[parity matrix](docs/ELFUSE_PARITY.md).
 
 On the native backend, reopening `/proc/self/fd/N` with a different access
 mode can return `EOPNOTSUPP`. For shared memory that needs separate writable

@@ -44,6 +44,7 @@ typedef struct mom_personality_config {
     int install_stdio;
     int virtual_pid;
     uint64_t shared_cache_base;
+    uint64_t guest_stack_top;
     mom_range_check_fn check_range;
     mom_address_translate_fn translate_address;
     mom_range_register_fn register_range;

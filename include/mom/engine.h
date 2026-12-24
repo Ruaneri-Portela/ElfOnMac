@@ -5,11 +5,12 @@
 #include "mom/process.h"
 #include "mrc/engine.h"
 
+typedef struct mom_shared_cache mom_shared_cache_t;
+
 /* Execution engine selection for a guest ISA.
  *
- * The native engine wraps the same-ISA process runner. The FEX engine is the
- * slot for the x86-64/i386 translator: its ops exist and report
- * MRC_ERR_UNSUPPORTED until FEXCore is ported to Darwin. */
+ * The native engine wraps the same-ISA process runner. The FEX engine loads
+ * the external FEXCore-Darwin backend for x86-64/i386 translation. */
 mrc_execution_engine_t *mom_engine_create(uint32_t guest_cpu_type,
                                           mom_process_t *process);
 void mom_engine_destroy(mrc_execution_engine_t *engine);
@@ -18,6 +19,8 @@ void mom_engine_destroy(mrc_execution_engine_t *engine);
  * engine's thread. Only the FEX engine implements it today. */
 void mom_engine_set_initializers(mrc_execution_engine_t *engine,
                                  const uint64_t *entries, size_t count);
+void mom_engine_set_shared_cache(mrc_execution_engine_t *engine,
+                                 mom_shared_cache_t *cache);
 
 /* Guest thread handle used by the MRC engine ABI. */
 mrc_guest_thread_t *mom_guest_thread_create(mom_personality_t *personality);

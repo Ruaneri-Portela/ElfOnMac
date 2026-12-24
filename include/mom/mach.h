@@ -70,6 +70,16 @@ typedef struct mom_mach_msg_header {
     int32_t id;
 } mom_mach_msg_header_t;
 
+enum {
+    MOM_MACH_MSG_TYPE_MOVE_RECEIVE = 16,
+    MOM_MACH_MSG_TYPE_MOVE_SEND = 17,
+    MOM_MACH_MSG_TYPE_PORT_NAME = 15,
+    MOM_MACH_MSG_TYPE_MOVE_SEND_ONCE = 18,
+    MOM_MACH_MSG_TYPE_COPY_SEND = 19,
+    MOM_MACH_MSG_TYPE_MAKE_SEND = 20,
+    MOM_MACH_MSG_TYPE_MAKE_SEND_ONCE = 21
+};
+
 #define MOM_MACH_MSGH_BITS(remote, local) \
     (((remote) & 0xffu) | (((local) & 0xffu) << 8))
 #define MOM_MACH_MSGH_BITS_REMOTE(bits) ((bits) & 0xffu)

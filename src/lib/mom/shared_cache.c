@@ -1006,6 +1006,21 @@ static void closure_visit(const mom_shared_cache_t *cache, int image,
     if (image < 0 || (size_t)image >= cache->image_count || visited[image])
         return;
     visited[image] = 1;
+    uint64_t local[128];
+    size_t local_count = 0;
+    int has_initializers =
+        mom_shared_cache_initializers(cache, image, local, 128, &local_count) ==
+        MRC_OK;
+    int libsystem_bootstrap =
+        strcmp(cache->images[image].path, "/usr/lib/libSystem.B.dylib") == 0;
+    if (libsystem_bootstrap && has_initializers) {
+        /* libSystem's LC_ROUTINES initializer must initialize atexit before
+         * unrelated shared-cache constructors register handlers. */
+        for (size_t i = 0; i < local_count; i++) {
+            if (entries && *count < capacity) entries[*count] = local[i];
+            (*count)++;
+        }
+    }
     for (uint64_t ordinal = 1;; ordinal++) {
         char dependency[1024];
         if (image_dependency(cache, (size_t)image, ordinal, dependency,
@@ -1016,14 +1031,11 @@ static void closure_visit(const mom_shared_cache_t *cache, int image,
             closure_visit(cache, dependency_index, visited, entries, capacity,
                           count);
     }
-    uint64_t local[128];
-    size_t local_count = 0;
-    if (mom_shared_cache_initializers(cache, image, local, 128, &local_count) !=
-        MRC_OK)
-        return;
-    for (size_t i = 0; i < local_count; i++) {
-        if (entries && *count < capacity) entries[*count] = local[i];
-        (*count)++;
+    if (has_initializers && !libsystem_bootstrap) {
+        for (size_t i = 0; i < local_count; i++) {
+            if (entries && *count < capacity) entries[*count] = local[i];
+            (*count)++;
+        }
     }
 }
 

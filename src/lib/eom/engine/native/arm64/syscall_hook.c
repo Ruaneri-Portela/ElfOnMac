@@ -1269,9 +1269,9 @@ void *get_syscall_function(int nr) {
   case 31: /* ioprio_get */
     return hook_ioprio_get;
   case 39:
-    return hook_eperm;
+    return hook_umount2;
   case 40:
-    return hook_eperm;
+    return hook_mount;
   case 41: /* pivot_root */
     return hook_syscall_enosys;
   case 42: /* nfsservctl */
@@ -3132,7 +3132,8 @@ static void patch_module(void *base, uint64_t vaddr_lo, size_t size, int use_sec
   pthread_mutex_unlock(&jit_patch_lock);
 }
 
-void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size) {
+void arch_patch_module(void *base, uint64_t vaddr_lo, size_t size, int is_dyn) {
+  (void)is_dyn;
   patch_module(base, vaddr_lo, size, 0);
 }
 
