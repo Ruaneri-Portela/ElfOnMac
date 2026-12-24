@@ -4,7 +4,7 @@
 
 Launcher experimental de userland Linux ELF64 para macOS na mesma arquitetura. O ElfOnMac carrega executáveis Linux em um processo macOS nativo e traduz chamadas de sistema Linux para Darwin. Não exige uma máquina virtual Linux, emulação de CPU ou recompilação dos convidados suportados.
 
-> **Estado do desenvolvimento:** compatibilidade parcial com a ABI Linux. A validação local mais recente no macOS passou em 138 casos CTest (um skip por dependência de display) e no smoke test ARM64 do BusyBox. Use apenas binários confiáveis: o ElfOnMac não é um sandbox.
+> **Estado do desenvolvimento:** compatibilidade parcial com a ABI Linux. A validação local mais recente no macOS passou em 148 casos CTest (um skip por dependência de display). Use apenas binários confiáveis: o ElfOnMac não é um sandbox.
 
 | Host macOS | Convidado Linux | Estado |
 | --- | --- | --- |

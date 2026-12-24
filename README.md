@@ -4,7 +4,7 @@
 
 An experimental, same-architecture Linux ELF64 userland launcher for macOS. ElfOnMac loads Linux executables into a native macOS process and translates Linux system calls to Darwin. It does not require a Linux virtual machine, CPU emulation or recompilation of supported guests.
 
-> **Development status:** partial Linux ABI compatibility. The latest local macOS validation passed 138 CTest cases (one display-dependent skip) and the ARM64 BusyBox smoke test. Use trusted binaries only: ElfOnMac is not a sandbox.
+> **Development status:** partial Linux ABI compatibility. The latest local macOS validation passed 148 CTest cases (one display-dependent skip). Use trusted binaries only: ElfOnMac is not a sandbox.
 
 | macOS host | Linux guest | Status |
 | --- | --- | --- |
