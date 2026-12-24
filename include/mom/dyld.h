@@ -25,6 +25,12 @@ mrc_status_t mom_dyld_create_from_cache(mom_process_t *main_process,
                                         mom_shared_cache_t *cache,
                                         mom_dyld_t **out);
 void mom_dyld_destroy(mom_dyld_t *dyld);
+mrc_status_t mom_dyld_dlopen(mom_dyld_t *dyld, const char *path,
+                             uint64_t flags, uint64_t *handle);
+mrc_status_t mom_dyld_dlsym(mom_dyld_t *dyld, uint64_t handle,
+                            const char *name, uint64_t *address);
+/* Pop the next deferred initializer loaded by dlopen, in dependency order. */
+int mom_dyld_next_initializer(mom_dyld_t *dyld, uint64_t *entry);
 
 size_t mom_dyld_bound_symbols(const mom_dyld_t *dyld);
 size_t mom_dyld_shim_count(const mom_dyld_t *dyld);

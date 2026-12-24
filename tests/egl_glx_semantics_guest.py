@@ -14,10 +14,10 @@ EOM_PRESENT=glx to compare the EGL semantics on both backends:
 - context sharing (handles returned by eglCreateContext with a share list).
 
 Exits 77 without an X display. Prints every measured value; the requested
-window size after the resize is the only hard assertion.
+window size after the resize is the only hard assertion. The optional
+argument names the expected backend because the guest environment is isolated.
 """
 import ctypes
-import os
 import sys
 import time
 
@@ -49,6 +49,11 @@ def note(what, value):
 
 
 def main():
+    backend = sys.argv[1] if len(sys.argv) > 1 else "cgl"
+    if backend not in ("cgl", "glx"):
+        print("[EGL-SEM] expected backend must be 'cgl' or 'glx'")
+        return 2
+
     x11 = ctypes.CDLL("libX11.so.6")
     x11.XOpenDisplay.restype = ctypes.c_void_p
     x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -176,7 +181,7 @@ def main():
     pace1 = swap_median(1)
     note("swap median ms interval=0", "%.3f" % (pace0 * 1000))
     note("swap median ms interval=1", "%.3f" % (pace1 * 1000))
-    if os.environ.get("EOM_PRESENT") == "glx":
+    if backend == "glx":
         # GLX swap control is applied to the overlay drawable; the CGL present
         # path never waits for vsync, so the assertion only makes sense here.
         check("interval 1 paces swaps on GLX", pace1 > pace0 * 1.2)
@@ -188,7 +193,7 @@ def main():
     egl.eglSwapBuffers(display, surface)
     good, age = query(EGL_BUFFER_AGE_KHR)
     note("EGL_BUFFER_AGE_KHR after a swap", "ok=%d value=%d" % (good, age))
-    if os.environ.get("EOM_PRESENT") == "glx":
+    if backend == "glx":
         check("GLX back buffer age is undefined (0)", good and age == 0)
     else:
         check("CGL back buffer age is 1 after a present", good and age == 1)

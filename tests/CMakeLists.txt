@@ -244,6 +244,16 @@ if(APPLE AND TARGET mom)
           COMMENT "Building the i386 Mach-O fixture"
           VERBATIM)
         add_custom_target(mom_i386_fixture DEPENDS "${MOM_I386}")
+        set(MOM_I386_DYNAMIC "${CMAKE_CURRENT_BINARY_DIR}/mom_i386_dynamic")
+        add_custom_command(OUTPUT "${MOM_I386_DYNAMIC}"
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                  "${MOM_I386}" "${MOM_I386_DYNAMIC}"
+          DEPENDS "${MOM_I386}"
+          COMMENT "Preparing the i386 dynamic image fixture"
+          VERBATIM)
+        add_custom_target(mom_i386_dynamic_fixture
+          DEPENDS "${MOM_I386_DYNAMIC}")
+        add_dependencies(mom_i386_fixture mom_i386_dynamic_fixture)
         add_test(NAME mom_i386_build COMMAND
           ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_i386_fixture)
         set_tests_properties(mom_i386_build PROPERTIES
@@ -251,8 +261,21 @@ if(APPLE AND TARGET mom)
         add_test(NAME mom_exec_i386 COMMAND mom_cli run --cpu i386 "${MOM_I386}")
         set_tests_properties(mom_exec_i386 PROPERTIES
           FIXTURES_REQUIRED mom_i386 TIMEOUT 60
-          ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib"
+          ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=${MOM_I386}"
           PASS_REGULAR_EXPRESSION "MOM-386")
+        add_executable(mom_i386_shared_window_test
+          mom_i386_shared_window_test.c)
+        target_include_directories(mom_i386_shared_window_test PRIVATE
+          "${PROJECT_SOURCE_DIR}/include")
+        target_compile_features(mom_i386_shared_window_test PRIVATE c_std_11)
+        target_compile_options(mom_i386_shared_window_test PRIVATE -UNDEBUG)
+        target_link_libraries(mom_i386_shared_window_test PRIVATE mom mrc
+          Threads::Threads)
+        add_test(NAME mom_i386_shared_window_regression
+          COMMAND mom_i386_shared_window_test "${MOM_I386}" "${MOM_I386}"
+                  "${MOM_I386_DYNAMIC}")
+        set_tests_properties(mom_i386_shared_window_regression PROPERTIES
+          FIXTURES_REQUIRED mom_i386 TIMEOUT 30)
       endif()
 
       # Initializer traversal: two guest functions run in order on one FEX
@@ -352,6 +375,7 @@ eom_regression(gamepad_input gamepad_test.c
   ${EOM_ROOT}/src/lib/eom/fs/gamepad.c)
 eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/eom/fs/path_resolver.c
   ${EOM_ROOT}/src/lib/eom/fs/drm_device.c)
+eom_regression(apk_metadata apk_metadata_test.c ${EOM_ROOT}/src/lib/eom/fs/apk_metadata.c)
 eom_regression(drm_device drm_device_test.c ${EOM_ROOT}/src/lib/eom/fs/drm_device.c)
 eom_regression(network_policy network_policy_test.c
   ${EOM_ROOT}/src/lib/eom/net/interface_policy.c)
@@ -666,13 +690,13 @@ if(EXISTS "${CMAKE_BINARY_DIR}/modules/gpu/libEGL.so.1" AND
   add_test(NAME egl_window_semantics_regression COMMAND
     $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
-    /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py)
+    /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py cgl)
   set_tests_properties(egl_window_semantics_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77)
   add_test(NAME egl_glx_semantics_regression COMMAND
     $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
     --x11 --gpu --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
-    /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py)
+    /usr/bin/python3 /mnt/eom-tests/egl_glx_semantics_guest.py glx)
   set_tests_properties(egl_glx_semantics_regression PROPERTIES
     TIMEOUT 60 SKIP_RETURN_CODE 77 ENVIRONMENT "EOM_PRESENT=glx")
 endif()

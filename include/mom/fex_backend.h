@@ -33,6 +33,9 @@
 #define MOM_FEX_SYSCALL_DYLD_RUNTIME_LIB_VERSION UINT64_C(0x7fff000b)
 #define MOM_FEX_SYSCALL_DYLD_IS_MEMORY_IMMUTABLE UINT64_C(0x7fff000c)
 #define MOM_FEX_SYSCALL_DYLD_API_BASE UINT64_C(0x7fff1000)
+#define MOM_FEX_SYSCALL_DLOPEN UINT64_C(0x7fff2001)
+#define MOM_FEX_SYSCALL_DLSYM UINT64_C(0x7fff2002)
+#define MOM_FEX_SYSCALL_HOST_BASE UINT64_C(0x7fff4000)
 
 typedef struct mom_fex_syscall_result {
     uint64_t value;
@@ -53,6 +56,8 @@ typedef struct mom_fex_host {
     void (*dispatch_syscall)(void *context, uint64_t number,
                              const uint64_t args[8],
                              mom_fex_syscall_result_t *result);
+    /* Pop the next initializer of an image loaded by dlopen, or return 0. */
+    int (*next_initializer)(void *context, uint64_t *entry);
 } mom_fex_host_t;
 
 typedef struct mom_fex_config {

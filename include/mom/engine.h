@@ -6,6 +6,7 @@
 #include "mrc/engine.h"
 
 typedef struct mom_shared_cache mom_shared_cache_t;
+typedef struct mom_dyld mom_dyld_t;
 
 /* Execution engine selection for a guest ISA.
  *
@@ -21,6 +22,7 @@ void mom_engine_set_initializers(mrc_execution_engine_t *engine,
                                  const uint64_t *entries, size_t count);
 void mom_engine_set_shared_cache(mrc_execution_engine_t *engine,
                                  mom_shared_cache_t *cache);
+void mom_engine_set_dyld(mrc_execution_engine_t *engine, mom_dyld_t *dyld);
 
 /* Guest thread handle used by the MRC engine ABI. */
 mrc_guest_thread_t *mom_guest_thread_create(mom_personality_t *personality);

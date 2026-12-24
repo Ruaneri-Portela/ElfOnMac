@@ -38,6 +38,7 @@ extern "C" {
 #include <optional>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <vector>
 
 namespace {
 bool g_debug;
@@ -56,6 +57,47 @@ struct GuestProgramVars {
     uint64_t envp;
     uint64_t progname;
 };
+
+struct RuntimeInitializerState {
+    FEXCore::Core::CPUState saved;
+    std::vector<uint64_t> entries;
+    size_t next;
+};
+
+constexpr size_t MOM_MAX_RUNTIME_INITIALIZER_FRAMES = 16;
+RuntimeInitializerState
+    g_runtime_initializers[MOM_MAX_RUNTIME_INITIALIZER_FRAMES];
+size_t g_runtime_initializer_count;
+
+static void SetupRuntimeInitializer(FEXCore::Core::CpuStateFrame *frame,
+                                    const mom_fex_config_t *config,
+                                    const FEXCore::Core::CPUState *baseline,
+                                    uint64_t entry) {
+    if (!frame || !config || !baseline) return;
+    memcpy(&frame->State, baseline, sizeof(frame->State));
+    memset(frame->State.gregs, 0, sizeof(frame->State.gregs));
+    uint64_t stub = config->initializer_stub;
+    if (config->guest_cpu_type == MOM_CPU_TYPE_I386) {
+        uint64_t rsp =
+            (uint32_t)baseline->gregs[FEXCore::X86State::REG_RSP];
+        uint64_t sp = ((rsp - 256) & ~(uint64_t)15) + 12;
+        uint32_t stub32 = (uint32_t)stub;
+        if (config->host && config->host->write_memory)
+            (void)config->host->write_memory(config->host->context, sp,
+                                             &stub32, sizeof(stub32));
+        frame->State.rip = (uint32_t)entry;
+        frame->State.gregs[FEXCore::X86State::REG_RSP] = sp;
+    } else {
+        uint64_t rsp = baseline->gregs[FEXCore::X86State::REG_RSP];
+        uint64_t sp = ((rsp - 256) & ~(uint64_t)15) + 8;
+        if (config->host && config->host->write_memory)
+            (void)config->host->write_memory(config->host->context, sp,
+                                             &stub, sizeof(stub));
+        frame->State.rip = entry;
+        frame->State.gregs[FEXCore::X86State::REG_RSP] = sp;
+    }
+    frame->StopRequestFlag = 0;
+}
 
 int SysctlFlag(const char *name) {
     int value = 0;
@@ -140,9 +182,122 @@ public:
         const uint64_t number = frame->State.gregs[FEXCore::X86State::REG_RAX];
         /* Private completion syscall used by the initializer stub. */
         if (number == UINT64_C(0x7fff0001)) {
+            if (g_runtime_initializer_count) {
+                RuntimeInitializerState &top =
+                    g_runtime_initializers[g_runtime_initializer_count - 1];
+                if (top.next < top.entries.size()) {
+                    uint64_t entry = top.entries[top.next++];
+                    if (g_debug)
+                        fprintf(stderr,
+                                "[momfex] runtime initializer %#llx\n",
+                                (unsigned long long)entry);
+                    SetupRuntimeInitializer(frame, config_, &top.saved, entry);
+                } else {
+                    g_runtime_initializer_count--;
+                    memcpy(&frame->State, &top.saved, sizeof(frame->State));
+                    frame->StopRequestFlag = 0;
+                }
+                return 0;
+            }
             frame->StopRequestFlag = 1;
             frame->State.rip += 2;
             return 0;
+        }
+        if (number == MOM_FEX_SYSCALL_DLOPEN ||
+            number == MOM_FEX_SYSCALL_DLSYM) {
+            uint64_t arguments[8] = {};
+            if (config_->guest_cpu_type == MOM_CPU_TYPE_I386) {
+                arguments[0] =
+                    frame->State.gregs[FEXCore::X86State::REG_RBX];
+                arguments[1] =
+                    frame->State.gregs[FEXCore::X86State::REG_RCX];
+            } else {
+                arguments[0] =
+                    frame->State.gregs[FEXCore::X86State::REG_RDI];
+                arguments[1] =
+                    frame->State.gregs[FEXCore::X86State::REG_RSI];
+            }
+            mom_fex_syscall_result_t result{};
+            config_->host->dispatch_syscall(config_->host->context, number,
+                                             arguments, &result);
+            frame->State.rip += 2;
+            frame->State.gregs[FEXCore::X86State::REG_RAX] = result.value;
+            if (number == MOM_FEX_SYSCALL_DLOPEN && config_->host &&
+                config_->host->next_initializer &&
+                config_->initializer_stub) {
+                RuntimeInitializerState state{};
+                uint64_t entry = 0;
+                while (config_->host->next_initializer(
+                           config_->host->context, &entry)) {
+                    state.entries.push_back(entry);
+                }
+                if (!state.entries.empty() &&
+                    g_runtime_initializer_count <
+                        MOM_MAX_RUNTIME_INITIALIZER_FRAMES) {
+                    size_t queued = state.entries.size();
+                    size_t slot = g_runtime_initializer_count++;
+                    RuntimeInitializerState &top =
+                        g_runtime_initializers[slot];
+                    memcpy(&top.saved, &frame->State, sizeof(top.saved));
+                    top.entries = std::move(state.entries);
+                    top.next = 0;
+                    uint64_t first = top.entries[top.next++];
+                    if (g_debug)
+                        fprintf(stderr,
+                                "[momfex] runtime initializers queued=%zu "
+                                "first=%#llx\n",
+                                queued, (unsigned long long)first);
+                    SetupRuntimeInitializer(frame, config_, &top.saved, first);
+                }
+            }
+            return result.value;
+        }
+        if (number >= MOM_FEX_SYSCALL_HOST_BASE &&
+            number < MOM_FEX_SYSCALL_HOST_BASE + 0x100) {
+            uint64_t arguments[8] = {};
+            if (config_->guest_cpu_type == MOM_CPU_TYPE_I386) {
+                arguments[0] =
+                    frame->State.gregs[FEXCore::X86State::REG_RBX];
+                arguments[1] =
+                    frame->State.gregs[FEXCore::X86State::REG_RCX];
+                arguments[2] =
+                    frame->State.gregs[FEXCore::X86State::REG_RDX];
+                arguments[3] =
+                    frame->State.gregs[FEXCore::X86State::REG_RSI];
+                arguments[4] =
+                    frame->State.gregs[FEXCore::X86State::REG_RDI];
+                arguments[5] =
+                    frame->State.gregs[FEXCore::X86State::REG_RBP];
+            } else {
+                arguments[0] =
+                    frame->State.gregs[FEXCore::X86State::REG_RDI];
+                arguments[1] =
+                    frame->State.gregs[FEXCore::X86State::REG_RSI];
+                arguments[2] =
+                    frame->State.gregs[FEXCore::X86State::REG_RDX];
+                arguments[3] =
+                    frame->State.gregs[FEXCore::X86State::REG_R10];
+                arguments[4] =
+                    frame->State.gregs[FEXCore::X86State::REG_R8];
+                arguments[5] =
+                    frame->State.gregs[FEXCore::X86State::REG_R9];
+            }
+            mom_fex_syscall_result_t result{};
+            config_->host->dispatch_syscall(config_->host->context, number,
+                                             arguments, &result);
+            if (g_debug)
+                fprintf(stderr,
+                        "[momfex] host op=%llu args=%#llx,%#llx,%#llx "
+                        "result=%#llx\n",
+                        (unsigned long long)(number -
+                                             MOM_FEX_SYSCALL_HOST_BASE),
+                        (unsigned long long)arguments[0],
+                        (unsigned long long)arguments[1],
+                        (unsigned long long)arguments[2],
+                        (unsigned long long)result.value);
+            frame->State.rip += 2;
+            frame->State.gregs[FEXCore::X86State::REG_RAX] = result.value;
+            return result.value;
         }
         if (number >= MOM_FEX_SYSCALL_DYLD_API_BASE &&
             number < MOM_FEX_SYSCALL_DYLD_API_BASE + 0x200) {
@@ -312,6 +467,22 @@ public:
                                                        (uint32_t)rflags);
         }
         if (result.exited) {
+            if (g_debug) {
+                uint64_t rsp =
+                    frame->State.gregs[FEXCore::X86State::REG_RSP];
+                fprintf(stderr, "[momfex] exit stack rsp=%#llx\n",
+                        (unsigned long long)rsp);
+                for (int i = 0; config_->host && config_->host->read_memory &&
+                                i < 16; i++) {
+                    uint64_t w = 0;
+                    if (config_->host->read_memory(config_->host->context,
+                                                   rsp + (uint64_t)i * 4,
+                                                   &w, 4) != MRC_OK)
+                        break;
+                    fprintf(stderr, "[momfex]   stk[%d]=%#llx\n", i,
+                            (unsigned long long)(uint32_t)w);
+                }
+            }
             exit_code_ = result.exit_code;
             g_guest_exited = 1;
             g_guest_exit_code = result.exit_code;
@@ -582,6 +753,102 @@ extern "C" int mom_fex_run(const mom_fex_config_t *config) {
     int guest_argc = 0;
     const uint64_t stack_top = config->stack_pointer + 64;
     if (config->kernel_entry) {
+        if (!is_64bit) {
+            int argc = config->guest_argc > 0 ? config->guest_argc : 1;
+            if (argc > 64) argc = 64;
+            uint64_t cursor = stack_top - 256;
+            auto host_address = [config](uint64_t address) {
+                return address +
+                       (config->needs_rebase ? config->rebase : 0);
+            };
+            auto write_word = [&host_address](uint64_t address,
+                                               uint32_t value) {
+                memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(
+                           host_address(address))),
+                       &value, sizeof(value));
+            };
+            auto push_string = [&cursor, &host_address](const char *text,
+                                                         size_t length) {
+                cursor -= length + 1;
+                void *destination = reinterpret_cast<void *>(
+                    static_cast<uintptr_t>(host_address(cursor)));
+                memcpy(destination, text, length);
+                static_cast<char *>(destination)[length] = '\0';
+                return cursor;
+            };
+
+            uint64_t argv_strings[64];
+            for (int i = argc - 1; i >= 0; i--) {
+                const char *text = config->guest_argv && config->guest_argv[i]
+                                       ? config->guest_argv[i]
+                                       : "guest";
+                argv_strings[i] = push_string(text, strlen(text));
+            }
+
+            uint64_t env_strings[64];
+            int envc = 0;
+            const char *guest_env = getenv("MOM_GUEST_ENV");
+            while (guest_env && *guest_env && envc < 64) {
+                const char *separator = strchr(guest_env, ';');
+                size_t length = separator
+                                    ? static_cast<size_t>(separator - guest_env)
+                                    : strlen(guest_env);
+                if (length)
+                    env_strings[envc++] = push_string(guest_env, length);
+                if (!separator) break;
+                guest_env = separator + 1;
+            }
+
+            const char *exe = config->guest_argv && config->guest_argv[0]
+                                  ? config->guest_argv[0]
+                                  : "guest";
+            char apple_entry[1024];
+            int apple_length = snprintf(apple_entry, sizeof(apple_entry),
+                                        "executable_path=%s", exe);
+            if (apple_length <= 0) return -9;
+            if (static_cast<size_t>(apple_length) >= sizeof(apple_entry))
+                apple_length = static_cast<int>(sizeof(apple_entry) - 1);
+            uint64_t apple_strings[2];
+            int apple_count = 1;
+            apple_strings[0] =
+                push_string(apple_entry, static_cast<size_t>(apple_length));
+            const char *munge = getenv("MOM_PTHREAD_MUNGE");
+            if (munge && *munge) {
+                char munge_entry[64];
+                int munge_length = snprintf(munge_entry, sizeof(munge_entry),
+                                            "ptr_munge=%s", munge);
+                if (munge_length > 0 && apple_count < 2)
+                    apple_strings[apple_count++] =
+                        push_string(munge_entry,
+                                    static_cast<size_t>(munge_length));
+            }
+
+            cursor &= ~(uint64_t)3;
+            cursor -= static_cast<uint64_t>(apple_count + 1) * 4;
+            apple_address = cursor;
+            for (int i = 0; i < apple_count; i++)
+                write_word(cursor + static_cast<uint64_t>(i) * 4,
+                           static_cast<uint32_t>(apple_strings[i]));
+            write_word(cursor + static_cast<uint64_t>(apple_count) * 4, 0);
+
+            cursor -= static_cast<uint64_t>(envc + 1) * 4;
+            envp_address = cursor;
+            for (int i = 0; i < envc; i++)
+                write_word(cursor + static_cast<uint64_t>(i) * 4,
+                           static_cast<uint32_t>(env_strings[i]));
+            write_word(cursor + static_cast<uint64_t>(envc) * 4, 0);
+
+            cursor -= static_cast<uint64_t>(argc + 1) * 4;
+            argv_address = cursor;
+            for (int i = 0; i < argc; i++)
+                write_word(cursor + static_cast<uint64_t>(i) * 4,
+                           static_cast<uint32_t>(argv_strings[i]));
+            write_word(cursor + static_cast<uint64_t>(argc) * 4, 0);
+            cursor -= 4;
+            write_word(cursor, static_cast<uint32_t>(argc));
+            initial_sp = cursor;
+            guest_argc = argc;
+        } else {
         /* Kernel entry contract from dyld's dyldStartup.s:
          *   sp -> mh, argc, argv[], NULL, envp[], NULL, apple[], NULL, strings
          * __dyld_start only needs RSP on x86-64. */
@@ -668,6 +935,7 @@ extern "C" int mom_fex_run(const mom_fex_config_t *config) {
         guest_argc = argc;
         envp_address = argv_address + (uint64_t)(argc + 1) * 8;
         apple_address = envp_address + (uint64_t)(envc + 1) * 8;
+        }
     } else if (config->main_entry &&
                config->guest_cpu_type != MOM_CPU_TYPE_I386) {
         guest_argc = config->guest_argc > 0 ? config->guest_argc : 1;

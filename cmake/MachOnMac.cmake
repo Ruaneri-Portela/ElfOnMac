@@ -22,6 +22,7 @@ add_library(mom SHARED
   src/lib/mom/mach.c
   src/lib/mom/engine.c
   src/lib/mom/fex_backend.c
+  src/lib/mom/fex_host.c
   src/lib/mom/dyld.c
   src/lib/mom/commpage.c
   src/lib/mom/shared_cache.c

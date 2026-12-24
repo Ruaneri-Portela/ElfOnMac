@@ -25,6 +25,11 @@ int main(void){
   assert(eom_ids_setfs(&c.gid,20,&old)==-1&&errno==EPERM);
   assert(eom_ids_set(&c.gid,20)==-1&&errno==EPERM);
   assert(c.gid.real==22&&c.gid.effective==22&&c.gid.saved==22);
+  eom_cred_apply_exec(&c,0,0,1,1,0);
+  assert(c.uid.real==501&&c.uid.effective==0&&c.uid.saved==0&&c.uid.fs==0);
+  assert(c.gid.real==22&&c.gid.effective==0&&c.gid.saved==0&&c.gid.fs==0);
+  eom_cred_apply_exec(&c,501,20,1,1,1);
+  assert(c.uid.effective==0&&c.uid.saved==0&&c.gid.effective==0&&c.gid.saved==0);
   uint32_t groups[]={10,20,30},out[3]={0};
   assert(!eom_groups_set(&c,3,groups));
   assert(eom_groups_get(&c,0,NULL)==3);

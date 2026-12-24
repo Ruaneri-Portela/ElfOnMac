@@ -80,7 +80,8 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
       static const char *loader_dirs[] = {
           "/lib", "/lib64", "/usr/lib", "/usr/lib64",
           "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
-          "/lib64/aarch64-linux-gnu"};
+          "/lib64/aarch64-linux-gnu",
+          "/opt/google/runtime/lib/aarch64-linux-gnu"};
       const char *want = strrchr(interp_path, '/');
       want = want ? want + 1 : interp_path;
       const char *libdir = getenv("ELFONMAC_LIB_PATH");

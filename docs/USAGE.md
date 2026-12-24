@@ -103,8 +103,8 @@ wrapper, launch it through the guest shell:
 
 For Alpine builds that use Glycin with Bubblewrap, the wrapper selects a
 compatible GdkPixbuf build for HardInfo2. Running `/usr/bin/hardinfo2`
-directly bypasses that wrapper. The native engine rejects namespace creation
-with `ENOSYS`; `--root` and `--bind` do not provide Linux namespace isolation.
+directly bypasses that wrapper. Namespace creation is rejected with `EPERM`; `--root` and `--bind` do not
+provide Linux namespace isolation.
 
 HardInfo2 reads the Mac model and, on battery-equipped hosts, the charge and
 AC state from the synthetic `/sys` snapshot. Network and block-device data
@@ -130,7 +130,7 @@ Inside `--root`, `/dev` contains no disk nodes by default. `--block all` exposes
 
 ## Root filesystem and libc
 
-Use a rootfs built for the host ISA. Bind sources must be real directories; guest destination parents must exist. Nested mappings use the longest prefix; symlinks and parent traversal are resolved in the guest namespace. Binds are read/write and use the host user's permissions. Initial launch can retain an existing host ELF path when a mapped target is missing. Do not treat root/bind handling as a filesystem security boundary.
+Use a rootfs built for the host ISA. Bind sources must be real directories; guest destination parents must exist. Nested mappings use the longest prefix; symlinks and parent traversal are resolved in the guest namespace. Binds are read/write and use the host user's permissions. For Alpine rootfs files, EOM restores package UID, GID and mode from `/lib/apk/db/installed` when host extraction did not preserve them; this does not provide Linux namespace isolation. Initial launch can retain an existing host ELF path when a mapped target is missing. Do not treat root/bind handling as a filesystem security boundary.
 
 ```sh
 mkdir -p "$HOME/elfonmac-share" ./rootfs/mnt

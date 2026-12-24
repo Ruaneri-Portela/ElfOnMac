@@ -62,6 +62,20 @@ int eom_ids_setfs(eom_ids *id,uint32_t value,uint32_t *old){
   id->fs=value;
   return 0;
 }
+void eom_cred_apply_exec(eom_cred *cred,uint32_t uid,uint32_t gid,
+                         int setuid,int setgid,int no_new_privs){
+  if(!cred||no_new_privs)return;
+  if(setuid){
+    cred->uid.effective=uid;
+    cred->uid.saved=uid;
+    cred->uid.fs=uid;
+  }
+  if(setgid){
+    cred->gid.effective=gid;
+    cred->gid.saved=gid;
+    cred->gid.fs=gid;
+  }
+}
 int eom_groups_set(eom_cred *c,size_t n,const uint32_t *groups){
   if(n>EOM_GROUP_MAX){errno=EINVAL;return -1;}
   if(n&&!groups){errno=EFAULT;return -1;}

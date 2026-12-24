@@ -63,6 +63,11 @@ def main():
                   bind / 'busybox', bind / 'deep' / 'busybox'):
             shutil.copyfile(guest, p)
             p.chmod(0o755)
+        guest_script = root / 'script'
+        guest_script.write_text(
+            '#!/busybox sh\nprintf "script-argv:%s\\n" "$1"\n',
+            encoding='utf-8')
+        guest_script.chmod(0o755)
         (root / 'outer-marker').write_text('outer\n')
         (bind / 'marker').write_text('from-bind\n')
 
@@ -81,6 +86,9 @@ def main():
 
         out = run('/busybox chroot /sub /busybox echo nested-ok')
         assert out == 'nested-ok', out
+
+        out = run('/script preserved-argument')
+        assert out == 'script-argv:preserved-argument', out
 
         out = run('/busybox chroot /sub /busybox chroot /sub2 /busybox echo third-level')
         assert out == 'third-level', out

@@ -33,6 +33,7 @@ set(COMMON_SOURCES
   src/lib/eom/syscall/linux_dispatch.c
   src/lib/eom/syscall/vectored_io.c
   src/lib/eom/fs/virtual_fs.c
+  src/lib/eom/fs/apk_metadata.c
   src/lib/eom/fs/gamepad.c
   src/lib/eom/fs/gamepad_iokit.m
   src/lib/eom/fs/usb_passthrough.c

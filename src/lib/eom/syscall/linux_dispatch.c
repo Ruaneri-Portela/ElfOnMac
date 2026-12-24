@@ -17,6 +17,7 @@
 #include "eom/guest_exec.h"
 #include "eom/guest_process.h"
 #include "eom/guest_root_session.h"
+#include "eom/apk_metadata.h"
 #include "eom/guest_cred.h"
 #include "eom/guest_cred_wire.h"
 #include "eom/guest_fcntl.h"
@@ -2053,6 +2054,26 @@ static pthread_once_t cred_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t cred_lock = PTHREAD_MUTEX_INITIALIZER;
 static void cred_prepare(void) { pthread_mutex_lock(&cred_lock); }
 static void cred_release(void) { pthread_mutex_unlock(&cred_lock); }
+static uint32_t guest_file_uid(const struct stat *st) {
+  if (g_chroot_dir && *g_chroot_dir && !g_guest_forward_user) {
+    if (st->st_uid == getuid())
+      return 0;
+    if (eom_hard_mode() == EOM_HARD_MACOS && eom_hard_owner_uid() >= 0 &&
+        (int)st->st_uid == eom_hard_owner_uid())
+      return 0;
+  }
+  return (uint32_t)st->st_uid;
+}
+static uint32_t guest_file_gid(const struct stat *st) {
+  if (g_chroot_dir && *g_chroot_dir && !g_guest_forward_user) {
+    if (st->st_gid == getgid())
+      return 0;
+    if (eom_hard_mode() == EOM_HARD_MACOS && eom_hard_owner_gid() >= 0 &&
+        (int)st->st_gid == eom_hard_owner_gid())
+      return 0;
+  }
+  return (uint32_t)st->st_gid;
+}
 static void cred_init(void) {
   int rooted = g_chroot_dir && *g_chroot_dir;
   if (rooted && !g_guest_forward_user) {
@@ -2092,6 +2113,46 @@ void eom_guest_cred_init(void) { pthread_once(&cred_once, cred_init); }
 static void cred_enter(void) {
   pthread_once(&cred_once, cred_init);
   pthread_mutex_lock(&cred_lock);
+}
+static int guest_exec_credentials(const char *guest_path, eom_cred *cred) {
+  const char *no_new_privs = getenv("EOM_GUEST_NO_NEW_PRIVS");
+  if (!guest_path || !cred || (no_new_privs && no_new_privs[0] == '1'))
+    return 0;
+  char mapped[EOM_PATH_CAP];
+  const char *host_path = map_guest_path(guest_path, mapped, sizeof(mapped));
+  if (!host_path)
+    return 0;
+  int fd = open(host_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return 0;
+  struct stat st;
+  int rc = fstat(fd, &st);
+  if (rc == 0 && eom_apk_metadata_apply(g_chroot_dir, host_path, &st) < 0) {
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+  unsigned char magic[4] = {0};
+  ssize_t n = rc == 0 ? pread(fd, magic, sizeof(magic), 0) : -1;
+  int saved = errno;
+  close(fd);
+  if (rc < 0 || n < 0) {
+    errno = saved;
+    return 0;
+  }
+  if (!S_ISREG(st.st_mode) || n != sizeof(magic) || memcmp(magic, ELFMAG, SELFMAG) != 0)
+    return 0;
+#ifdef MNT_NOSUID
+  struct statfs fs;
+  if (statfs(host_path, &fs) == 0 && (fs.f_flags & MNT_NOSUID))
+    return 0;
+#endif
+  int setuid = (st.st_mode & S_ISUID) != 0;
+  int setgid = (st.st_mode & S_ISGID) != 0 && (st.st_mode & S_IXGRP) != 0;
+  if (setuid || setgid)
+    eom_cred_apply_exec(cred, guest_file_uid(&st), guest_file_gid(&st), setuid, setgid, 0);
+  return 0;
 }
 #define CRED_CHANGE(action)                                                                        \
   do {                                                                                             \
@@ -5805,9 +5866,11 @@ long hook_setpriority(int which, int who, int niceval) {
   return RET(setpriority(PRIO_PROCESS, 0, niceval));
 }
 long hook_unshare(int flags) {
-  /* A successful no-op would let callers proceed without the isolation
-   * they requested. */
-  return flags ? fail(38) : 0;
+  if (getenv("EOM_DEBUG_EXEC"))
+    fprintf(stderr, "[EXECDBG] unshare flags=%#x\n", flags);
+  /* macOS cannot create Linux namespaces. EPERM is a valid Linux result and
+   * lets sandbox-aware guests take their documented unavailable fallback. */
+  return flags ? fail(1) : 0;
 }
 long hook_reboot(int magic1, int magic2, int cmd, void *arg) {
   (void)magic1;
@@ -6501,14 +6564,16 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
   }
   if (rc < 0)
     goto done;
+  eom_cred exec_cred;
+  cred_enter();
+  exec_cred = guest_cred;
+  cred_release();
+  if (guest_exec_credentials(path, &exec_cred) < 0)
+    goto done;
   if (eom_exec_env(envp, (const char *const *)environ, scratch->env, EOM_EXEC_MAX_ENV + 1))
     goto done;
   memcpy(scratch->cred, EOM_CRED_KEY "=", sizeof(EOM_CRED_KEY));
-  cred_enter();
-  int cr = eom_cred_encode(&guest_cred, scratch->cred + sizeof(EOM_CRED_KEY), EOM_CRED_WIRE_CAP);
-  int ce = errno;
-  cred_release();
-  errno = ce;
+  int cr = eom_cred_encode(&exec_cred, scratch->cred + sizeof(EOM_CRED_KEY), EOM_CRED_WIRE_CAP);
   if (cr < 0)
     goto done;
   size_t ne = 0;
@@ -6561,12 +6626,14 @@ long hook_execve(const char *path, const char **argv, const char **envp) {
    * in-process exec does not reset that state: --vaapi always re-execs. */
   int uses_graphics_framework =
       eom_host_video_active() || getenv("EOM_VAAPI") ||
-      (getenv("EOM_GL_HARDWARE") &&
-       (eom_host_gl_active() || elf_needs_gl(scratch->plan.target)));
-  int framework_reexec = uses_graphics_framework && !getenv("EOM_INPROC_EXEC") &&
-                         eom_hard_mode() != EOM_HARD_MACOS;
+      (getenv("EOM_GL_HARDWARE") && (eom_host_gl_active() || elf_needs_gl(scratch->plan.target)));
+  int framework_reexec =
+      uses_graphics_framework && !getenv("EOM_INPROC_EXEC") && eom_hard_mode() != EOM_HARD_MACOS;
   if (!framework_reexec && !getenv("EOM_NO_INPROC_EXEC") &&
       (eom_hard_mode() == EOM_HARD_MACOS || getenv("EOM_INPROC_EXEC"))) {
+    cred_enter();
+    guest_cred = exec_cred;
+    cred_release();
     /* Exec em processo: as paginas do loader/macOS ja estao mapeadas
 
      * (herdadas do fork), entao reentramos no main carregado em vez de
@@ -6939,8 +7006,11 @@ long hook_clone(unsigned long flags, void *stack, int *ptid, unsigned long tls, 
                 unsigned long unused_x5, unsigned long resume_pc, void *frame) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   frame_check("clone");
-  if (flags & EOM_CLONE_NAMESPACE_FLAGS)
-    return fail(38);
+  if (flags & EOM_CLONE_NAMESPACE_FLAGS) {
+    if (getenv("EOM_DEBUG_EXEC"))
+      fprintf(stderr, "[EXECDBG] clone namespace flags=%#lx -> EPERM\n", flags);
+    return fail(1);
+  }
   if (getenv("EOM_DEBUG_EXEC"))
     fprintf(stderr, "[EXECDBG] clone flags=%#lx stack=%p ptid=%p tls=%#lx ctid=%p\n", flags, stack,
             (void *)ptid, tls, (void *)ctid);
@@ -13741,21 +13811,8 @@ static void fill_linux_stat(struct linux_stat *ls, const struct stat *ms) {
   ls->st_ino = (unsigned long)ms->st_ino;
   ls->st_mode = (unsigned int)ms->st_mode;
   ls->st_nlink = (unsigned int)ms->st_nlink;
-  ls->st_uid = ms->st_uid;
-  ls->st_gid = ms->st_gid;
-  if (g_chroot_dir && *g_chroot_dir && !g_guest_forward_user) {
-    if (ms->st_uid == getuid())
-      ls->st_uid = 0;
-    if (ms->st_gid == getgid())
-      ls->st_gid = 0;
-    /* chroot nativo: o dono original do rootfs tambem e root. */
-    if (eom_hard_mode() == EOM_HARD_MACOS) {
-      if (eom_hard_owner_uid() >= 0 && (int)ms->st_uid == eom_hard_owner_uid())
-        ls->st_uid = 0;
-      if (eom_hard_owner_gid() >= 0 && (int)ms->st_gid == eom_hard_owner_gid())
-        ls->st_gid = 0;
-    }
-  }
+  ls->st_uid = guest_file_uid(ms);
+  ls->st_gid = guest_file_gid(ms);
   ls->st_rdev = (unsigned long)ms->st_rdev;
   ls->st_size = (long)ms->st_size;
   ls->st_blksize = (int)ms->st_blksize;
@@ -13780,6 +13837,15 @@ static void fill_guest_stat(void *out, const struct stat *ms) {
                 0
 #endif
   );
+}
+
+static int apply_apk_metadata_fd(int fd, struct stat *st) {
+  if (!g_chroot_dir || !*g_chroot_dir)
+    return 0;
+  char path[EOM_PATH_CAP];
+  if (fcntl(fd, F_GETPATH, path) < 0)
+    return 0;
+  return eom_apk_metadata_apply(g_chroot_dir, path, st);
 }
 
 long hook_fstat(int fd, struct linux_stat *buf) {
@@ -13818,6 +13884,8 @@ long hook_fstat(int fd, struct linux_stat *buf) {
     fprintf(stderr, "[DBG] fstat(%d) size=%lld -> %p\n", fd, (long long)st.st_size, buf);
   if (r < 0)
     return r;
+  if (apply_apk_metadata_fd(fd, &st) < 0)
+    return RET(-1);
   fill_guest_stat(buf, &st);
   return 0;
 }
@@ -13851,6 +13919,8 @@ static int proc_self_fd_number(const char *path, int *fd_out) {
 static int stat_open_fd(struct linux_stat *buf, int fd) {
   struct stat st;
   if (fstat(fd, &st))
+    return RET(-1);
+  if (apply_apk_metadata_fd(fd, &st) < 0)
     return RET(-1);
   fill_guest_stat(buf, &st);
   return 0;
@@ -14003,8 +14073,7 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int fl
     r = RET(fstatat(mac_dirfd(dirfd), path, &st, mflags));
   }
   if (elf_debug()) {
-    fprintf(stderr, "[DBG] fstatat(dir=%d,flags=%x,'%s') r=%ld words:",
-            dirfd, flags, path, r);
+    fprintf(stderr, "[DBG] fstatat(dir=%d,flags=%x,'%s') r=%ld words:", dirfd, flags, path, r);
     uint64_t *w = (uint64_t *)buf;
     for (int k = 0; k < 4; k++)
       fprintf(stderr, " %llx", (unsigned long long)w[k]);
@@ -14012,6 +14081,8 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int fl
   }
   if (r < 0)
     return r;
+  if (eom_apk_metadata_apply(g_chroot_dir, path, &st) < 0)
+    return RET(-1);
   fill_guest_stat(buf, &st);
   if (elf_debug()) {
     fprintf(stderr, "[DBG] filled st_size=%ld words:", ((struct linux_stat *)buf)->st_size);

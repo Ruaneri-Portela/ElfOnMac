@@ -29,6 +29,9 @@ typedef struct mom_process_options {
     /* 32-bit guests: back guest memory with a 4 GiB host window instead of
      * mapping the low 4 GiB (reserved by arm64 macOS). */
     int use_window;
+    /* Map an auxiliary 32-bit image into an existing guest window. This
+     * creates an image-only mapping; the owner retains the window. */
+    uint64_t shared_window_base;
     /* Diagnostic/prototype: enter at this guest address instead of the image
      * entry, with a raw kernel-style initial stack. */
     uint64_t entry_override;
@@ -95,6 +98,12 @@ mrc_status_t mom_process_add_aux_range(mom_process_t *process, uint64_t base,
 /* Remove auxiliary ranges overlapping [base, base + size). */
 void mom_process_remove_aux_range(mom_process_t *process, uint64_t base,
                                   uint64_t size);
+int mom_process_range_available(const mom_process_t *process, uint64_t base,
+                                uint64_t size);
+mrc_status_t mom_process_register_aux_image(mom_process_t *process,
+                                            const mom_process_t *image);
+void mom_process_unregister_aux_image(mom_process_t *process,
+                                      const mom_process_t *image);
 int mom_process_executable_range(const mom_process_t *process, uint64_t address,
                                  uint64_t *base, uint64_t *size);
 

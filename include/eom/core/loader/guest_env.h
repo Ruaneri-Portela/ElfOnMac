@@ -13,7 +13,8 @@ extern int g_guest_envc;
 const char **eom_env_snapshot(const char *const *src, int count);
 /* Fresh guest environment under --root; host identity is reconstructed. */
 const char **eom_chroot_env_snapshot(int *count, int x11, int pulse,
-                                     int wayland, int vaapi, int gpu);
+                                     int wayland, int vaapi, int gpu,
+                                     const char *invocation);
 /* Reentry after exec inside the chroot: environ already is the guest's. */
 const char **eom_guest_env_reentry(int *count);
 /* Select the environment for the next image and register the invocation. */

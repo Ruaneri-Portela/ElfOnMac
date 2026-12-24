@@ -5,6 +5,8 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -40,7 +42,7 @@ typedef struct mom_export {
     uint64_t address;
 } mom_export_t;
 
-#define MOM_DYLD_MAX_SHIMS 8
+#define MOM_DYLD_MAX_SHIMS 128
 
 typedef struct mom_chained_import {
     char *name;
@@ -50,12 +52,25 @@ typedef struct mom_chained_import {
 struct mom_dyld {
     mom_macho_t *shim_images[MOM_DYLD_MAX_SHIMS];
     mom_process_t *shim_processes[MOM_DYLD_MAX_SHIMS];
+    char *shim_paths[MOM_DYLD_MAX_SHIMS];
+    uint8_t shim_state[MOM_DYLD_MAX_SHIMS];
+    int shared_i386_images[MOM_DYLD_MAX_SHIMS];
+    int registered_exec_ranges[MOM_DYLD_MAX_SHIMS];
     size_t shim_count;
+    mom_process_t *main_process;
     mom_shared_cache_t *cache; /* borrowed, never destroyed here */
     mom_export_t *exports;
     size_t export_count;
     size_t bound;
+    uint64_t *pending_initializers;
+    size_t pending_initializer_count;
+    size_t pending_initializer_capacity;
+    size_t pending_initializer_next;
 };
+
+static mrc_status_t find_i386_slide(const mom_process_t *main_process,
+                                    const mom_macho_t *image,
+                                    uint64_t *slide_out);
 
 static uint64_t to_host_prot(uint32_t guest) {
     uint64_t prot = 0;
@@ -87,7 +102,12 @@ static mrc_status_t patch_pointer(mom_process_t *process, uint64_t address,
                                   uint64_t value, size_t size) {
     mrc_status_t status = mom_process_set_writable(process, address, size, 1);
     if (status != MRC_OK) return status;
-    memcpy((void *)(uintptr_t)address, &value, size);
+    uint64_t host_address = mom_process_guest_to_host(process, address);
+    if (host_address < address) {
+        (void)mom_process_set_writable(process, address, size, 0);
+        return MRC_ERR_RANGE;
+    }
+    memcpy((void *)(uintptr_t)host_address, &value, size);
     mrc_status_t restore = mom_process_set_writable(process, address, size, 0);
     return restore != MRC_OK ? restore : MRC_OK;
 }
@@ -98,10 +118,11 @@ static size_t rebase_image(mom_process_t *process, const mom_macho_t *image) {
     uint64_t min = 0, max = 0;
     if (image_bounds(image, &min, &max) != MRC_OK) return 0;
     uint64_t slide = mom_process_slide(process);
+    size_t pointer_size = mom_macho_is_64bit(image) ? 8 : 4;
     size_t count = 0;
     for (size_t i = 0; i < mom_macho_section_count(image); i++) {
         const mom_section_t *section = mom_macho_section_at(image, i);
-        if (!section->size || section->size < 8) continue;
+        if (!section->size || section->size < pointer_size) continue;
         uint32_t type = section->flags & SECTION_TYPE;
         if (type != S_REGULAR && type != S_THREAD_LOCAL_REGULAR) continue;
         if (section->flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))
@@ -110,17 +131,29 @@ static size_t rebase_image(mom_process_t *process, const mom_macho_t *image) {
             mom_macho_segment_named(image, section->segment);
         if (!segment || !(segment->initprot & 2)) continue;
         uint64_t base = section->address + slide;
-        for (uint64_t offset = 0; offset + 8 <= section->size; offset += 8) {
+        if (base < section->address) continue;
+        for (uint64_t offset = 0; offset + pointer_size <= section->size;
+             offset += pointer_size) {
             uint64_t value = 0;
-            memcpy(&value, (const void *)(uintptr_t)(base + offset), 8);
+            uint64_t guest_address = base + offset;
+            if (guest_address < base) break;
+            uint64_t host_address =
+                mom_process_guest_to_host(process, guest_address);
+            if (host_address < guest_address) break;
+            memcpy(&value, (const void *)(uintptr_t)host_address, pointer_size);
             /* Chained-fixup bind entries have bit 63 set; they are resolved
              * through the indirect symbol table, not rebased. Rebase targets
              * live in the low 36 bits. */
-            if (value >> 63) continue;
-            uint64_t candidate = value & UINT64_C(0xfffffffff);
+            if (pointer_size == 8 && (value >> 63)) continue;
+            uint64_t candidate =
+                pointer_size == 8 ? value & UINT64_C(0xfffffffff)
+                                  : (uint32_t)value;
             if (candidate < min || candidate >= max) continue;
-            if (patch_pointer(process, base + offset, candidate + slide, 8) !=
-                MRC_OK)
+            uint64_t rebased = candidate + slide;
+            if (rebased < candidate ||
+                (pointer_size == 4 && rebased > UINT32_MAX) ||
+                patch_pointer(process, guest_address, rebased, pointer_size) !=
+                    MRC_OK)
                 break;
             count++;
         }
@@ -128,7 +161,7 @@ static size_t rebase_image(mom_process_t *process, const mom_macho_t *image) {
     return count;
 }
 
-static uint64_t lookup_export(const mom_dyld_t *dyld, const char *name) {
+static uint64_t lookup_export_exact(const mom_dyld_t *dyld, const char *name) {
     for (size_t i = 0; i < dyld->export_count; i++)
         if (!strcmp(dyld->exports[i].name, name))
             return dyld->exports[i].address;
@@ -139,6 +172,25 @@ static uint64_t lookup_export(const mom_dyld_t *dyld, const char *name) {
             return address;
     }
     return 0;
+}
+
+static uint64_t lookup_export(const mom_dyld_t *dyld, const char *name) {
+    uint64_t address = lookup_export_exact(dyld, name);
+    if (address) return address;
+
+    static const char legacy_suffix[] = "$UNIX2003";
+    size_t name_length = strlen(name);
+    size_t suffix_length = sizeof(legacy_suffix) - 1;
+    if (name_length <= suffix_length ||
+        strcmp(name + name_length - suffix_length, legacy_suffix) != 0)
+        return 0;
+
+    char canonical[PATH_MAX];
+    size_t canonical_length = name_length - suffix_length;
+    if (canonical_length >= sizeof(canonical)) return 0;
+    memcpy(canonical, name, canonical_length);
+    canonical[canonical_length] = '\0';
+    return lookup_export_exact(dyld, canonical);
 }
 
 static int add_export(mom_dyld_t *dyld, const char *name, uint64_t address) {
@@ -178,6 +230,7 @@ static mrc_status_t bind_image(mom_dyld_t *dyld, mom_process_t *process,
                                const mom_macho_t *image, int lazy_only) {
     uint64_t slide = mom_process_slide(process);
     size_t pointer_size = mom_macho_is_64bit(image) ? 8 : 4;
+    mrc_status_t unresolved_status = MRC_OK;
     for (size_t i = 0; i < mom_macho_section_count(image); i++) {
         const mom_section_t *section = mom_macho_section_at(image, i);
         uint32_t type = section->flags & SECTION_TYPE;
@@ -201,8 +254,10 @@ static mrc_status_t bind_image(mom_dyld_t *dyld, mom_process_t *process,
                 /* The lazy-binding entry is only reached if a lazy pointer
                  * was missed; MOM binds every pointer eagerly. */
                 if (!strcmp(symbol.name, "dyld_stub_binder")) continue;
-                MRC_LOGE("dyld", "unresolved import %s", symbol.name);
-                return MRC_ERR_NOT_FOUND;
+                MRC_LOGE("dyld", "unresolved import %s in %s", symbol.name,
+                         mom_macho_path(image));
+                unresolved_status = MRC_ERR_NOT_FOUND;
+                continue;
             }
             uint64_t slot = section->address + slide + entry * pointer_size;
             MRC_LOGD("dyld", "bind %s -> %#llx at %#llx", symbol.name,
@@ -213,7 +268,7 @@ static mrc_status_t bind_image(mom_dyld_t *dyld, mom_process_t *process,
             dyld->bound++;
         }
     }
-    return MRC_OK;
+    return unresolved_status;
 }
 
 static mrc_status_t apply_chained_fixups(mom_dyld_t *dyld,
@@ -391,6 +446,17 @@ static mrc_status_t prepare_tls(mom_dyld_t *dyld, mom_process_t *main_process,
                                 mom_macho_t *image,
                                 mom_process_t *image_process) {
     uint64_t module_size = 0;
+    if (!mom_macho_is_64bit(image)) {
+        for (size_t i = 0; i < mom_macho_section_count(image); i++) {
+            const mom_section_t *section = mom_macho_section_at(image, i);
+            uint32_t type = section->flags & SECTION_TYPE;
+            if (type == S_THREAD_LOCAL_REGULAR ||
+                type == S_THREAD_LOCAL_ZEROFILL ||
+                type == S_THREAD_LOCAL_VARIABLES)
+                return MRC_ERR_UNSUPPORTED;
+        }
+        return MRC_OK;
+    }
     for (size_t i = 0; i < mom_macho_section_count(image); i++) {
         const mom_section_t *section = mom_macho_section_at(image, i);
         uint32_t type = section->flags & SECTION_TYPE;
@@ -515,6 +581,351 @@ static char *duplicate_range(const char *text, size_t length) {
     return copy;
 }
 
+static int is_system_dependency(const char *path) {
+    return !strncmp(path, "/usr/lib/", 9) ||
+           !strncmp(path, "/System/Library/", 16);
+}
+
+static int join_loader_directory(const char *loader_path, const char *name,
+                                 char *out, size_t capacity) {
+    const char *slash = strrchr(loader_path, '/');
+    size_t directory_length = slash ? (size_t)(slash - loader_path) : 0;
+    if (directory_length == 0)
+        return snprintf(out, capacity, "%s", name) > 0;
+    int length = snprintf(out, capacity, "%.*s/%s", (int)directory_length,
+                          loader_path, name);
+    return length > 0 && (size_t)length < capacity;
+}
+
+static int resolve_library_path(const char *loader_path, const char *requested,
+                                char *out, size_t capacity) {
+    char candidates[3][PATH_MAX];
+    size_t candidate_count = 0;
+    const char *suffix = requested;
+    if (!strncmp(requested, "@loader_path/", 13)) {
+        suffix = requested + 13;
+        if (!loader_path ||
+            !join_loader_directory(loader_path, suffix, candidates[0],
+                                   sizeof(candidates[0])))
+            return 0;
+        candidate_count = 1;
+    } else if (!strncmp(requested, "@executable_path/", 17)) {
+        suffix = requested + 17;
+        if (!loader_path ||
+            !join_loader_directory(loader_path, suffix, candidates[0],
+                                   sizeof(candidates[0])))
+            return 0;
+        candidate_count = 1;
+    } else if (!strncmp(requested, "@rpath/", 7)) {
+        suffix = requested + 7;
+        if (loader_path &&
+            join_loader_directory(loader_path, suffix, candidates[0],
+                                  sizeof(candidates[0])))
+            candidate_count = 1;
+        if (candidate_count < 3)
+            snprintf(candidates[candidate_count++], sizeof(candidates[0]),
+                     "%s", suffix);
+    } else if (requested[0] == '/') {
+        snprintf(candidates[candidate_count++], sizeof(candidates[0]), "%s",
+                 requested);
+    } else {
+        snprintf(candidates[candidate_count++], sizeof(candidates[0]), "%s",
+                 requested);
+        if (loader_path &&
+            join_loader_directory(loader_path, requested,
+                                  candidates[candidate_count],
+                                  sizeof(candidates[0])))
+            candidate_count++;
+    }
+
+    for (size_t i = 0; i < candidate_count; i++) {
+        char resolved[PATH_MAX];
+        if (!realpath(candidates[i], resolved)) continue;
+        size_t length = strlen(resolved);
+        if (length >= capacity) return 0;
+        memcpy(out, resolved, length + 1);
+        return 1;
+    }
+    return 0;
+}
+
+static int find_loaded_path(const mom_dyld_t *dyld, const char *path) {
+    for (size_t i = 0; i < dyld->shim_count; i++)
+        if (dyld->shim_paths[i] &&
+            strcmp(dyld->shim_paths[i], path) == 0)
+            return (int)i;
+    return -1;
+}
+
+static mrc_status_t push_pending_initializer(mom_dyld_t *dyld,
+                                             uint64_t entry) {
+    if (dyld->pending_initializer_count ==
+        dyld->pending_initializer_capacity) {
+        size_t capacity = dyld->pending_initializer_capacity
+                              ? dyld->pending_initializer_capacity * 2
+                              : 16;
+        uint64_t *grown =
+            realloc(dyld->pending_initializers, capacity * sizeof(*grown));
+        if (!grown) return MRC_ERR_NOMEM;
+        dyld->pending_initializers = grown;
+        dyld->pending_initializer_capacity = capacity;
+    }
+    dyld->pending_initializers[dyld->pending_initializer_count++] = entry;
+    return MRC_OK;
+}
+
+static mrc_status_t collect_initializers(mom_dyld_t *dyld,
+                                         const mom_macho_t *image,
+                                         const mom_process_t *process) {
+    uint64_t slide = mom_process_slide(process);
+    size_t pointer_size = mom_macho_is_64bit(image) ? 8 : 4;
+    for (size_t i = 0; i < mom_macho_section_count(image); i++) {
+        const mom_section_t *section = mom_macho_section_at(image, i);
+        if ((section->flags & SECTION_TYPE) != S_MOD_INIT_FUNC_POINTERS ||
+            section->size < pointer_size)
+            continue;
+        for (uint64_t offset = 0; offset + pointer_size <= section->size;
+             offset += pointer_size) {
+            uint8_t raw[8] = {};
+            if (mom_macho_read(image, (uint64_t)section->offset + offset, raw,
+                               pointer_size) != MRC_OK)
+                return MRC_ERR_INVALID;
+            uint64_t value = 0;
+            if (pointer_size == 8) {
+                memcpy(&value, raw, 8);
+            } else {
+                uint32_t value32 = 0;
+                memcpy(&value32, raw, 4);
+                value = value32;
+            }
+            if (!value) continue;
+            uint64_t entry = value + slide;
+            if (entry < value ||
+                (pointer_size == 4 && entry > UINT32_MAX))
+                return MRC_ERR_RANGE;
+            mrc_status_t status = push_pending_initializer(dyld, entry);
+            if (status != MRC_OK) return status;
+        }
+    }
+    return MRC_OK;
+}
+
+static mrc_status_t load_dynamic_image(mom_dyld_t *dyld, const char *path,
+                                      size_t depth, uint64_t *handle) {
+    if (depth >= MOM_DYLD_MAX_SHIMS) return MRC_ERR_RANGE;
+    int existing = find_loaded_path(dyld, path);
+    if (existing >= 0) {
+        if (dyld->shim_state[existing] == 3) return MRC_ERR_NOT_FOUND;
+        *handle = mom_process_base(dyld->shim_processes[existing]);
+        return MRC_OK;
+    }
+    if (dyld->shim_count >= MOM_DYLD_MAX_SHIMS) return MRC_ERR_NOMEM;
+
+    size_t index = dyld->shim_count;
+    mom_macho_options_t open_options = {
+        .required_cpu_type = mom_process_cpu_type(dyld->main_process),
+    };
+    mrc_status_t status =
+        mom_macho_open_with(path, &open_options, &dyld->shim_images[index]);
+    if (status != MRC_OK) return status;
+    dyld->shim_paths[index] = strdup(path);
+    if (!dyld->shim_paths[index]) {
+        mom_macho_close(dyld->shim_images[index]);
+        dyld->shim_images[index] = NULL;
+        return MRC_ERR_NOMEM;
+    }
+    dyld->shim_count++;
+    dyld->shim_state[index] = 1;
+    if (mom_macho_cpu_type(dyld->shim_images[index]) !=
+        mom_process_cpu_type(dyld->main_process))
+        return MRC_ERR_UNSUPPORTED;
+
+    mom_process_options_t options = {.apply_protections = 1};
+    if (mom_process_cpu_type(dyld->main_process) == MOM_CPU_TYPE_I386) {
+        status = find_i386_slide(dyld->main_process,
+                                 dyld->shim_images[index], &options.slide);
+        options.shared_window_base =
+            mom_process_window_base(dyld->main_process);
+    }
+    if (status == MRC_OK)
+        status = mom_process_create(dyld->shim_images[index], &options,
+                                    &dyld->shim_processes[index]);
+    if (status != MRC_OK) {
+        dyld->shim_state[index] = 3;
+        return status;
+    }
+    if (mom_process_cpu_type(dyld->main_process) == MOM_CPU_TYPE_I386) {
+        status = mom_process_register_aux_image(
+            dyld->main_process, dyld->shim_processes[index]);
+        dyld->shared_i386_images[index] = status == MRC_OK;
+    } else {
+        status = mom_process_add_exec_range(
+            dyld->main_process,
+            mom_process_base(dyld->shim_processes[index]),
+            mom_process_image_size(dyld->shim_processes[index]));
+        dyld->registered_exec_ranges[index] = status == MRC_OK;
+    }
+    if (status == MRC_OK)
+        status = collect_exports(dyld, dyld->shim_images[index],
+                                 dyld->shim_processes[index]);
+    if (status != MRC_OK) {
+        dyld->shim_state[index] = 3;
+        return status;
+    }
+
+    for (size_t i = 0; i < mom_macho_dylib_count(dyld->shim_images[index]);
+         i++) {
+        const char *dependency =
+            mom_macho_dylib_at(dyld->shim_images[index], i);
+        if (!dependency || is_system_dependency(dependency)) continue;
+        char dependency_path[PATH_MAX];
+        if (!resolve_library_path(path, dependency, dependency_path,
+                                  sizeof(dependency_path))) {
+            MRC_LOGE("dyld", "cannot resolve dependency %s for %s",
+                     dependency, path);
+            status = MRC_ERR_NOT_FOUND;
+            break;
+        }
+        uint64_t dependency_handle = 0;
+        status = load_dynamic_image(dyld, dependency_path, depth + 1,
+                                    &dependency_handle);
+        if (status != MRC_OK) break;
+    }
+
+    size_t rebased = 0;
+    size_t chained_bound = 0;
+    if (status == MRC_OK)
+        status = prepare_tls(dyld, dyld->main_process,
+                             dyld->shim_images[index],
+                             dyld->shim_processes[index]);
+    if (status == MRC_OK && has_chained(dyld->shim_images[index]))
+        status = apply_chained_fixups(
+            dyld, dyld->shim_processes[index], dyld->shim_images[index],
+            &rebased, &chained_bound);
+    else if (status == MRC_OK)
+        rebased += rebase_image(dyld->shim_processes[index],
+                                dyld->shim_images[index]);
+    if (status == MRC_OK)
+        status = bind_image(dyld, dyld->shim_processes[index],
+                            dyld->shim_images[index],
+                            has_chained(dyld->shim_images[index]));
+    if (status == MRC_OK)
+        status = collect_initializers(dyld, dyld->shim_images[index],
+                                      dyld->shim_processes[index]);
+    if (status == MRC_OK) {
+        dyld->bound += chained_bound;
+        dyld->shim_state[index] = 2;
+        *handle = mom_process_base(dyld->shim_processes[index]);
+        MRC_LOGD("dyld", "loaded %s at %#llx rebased=%zu bound=%zu", path,
+                 (unsigned long long)*handle, rebased, chained_bound);
+    } else {
+        dyld->shim_state[index] = 3;
+    }
+    return status;
+}
+
+mrc_status_t mom_dyld_dlopen(mom_dyld_t *dyld, const char *path,
+                             uint64_t flags, uint64_t *handle) {
+    (void)flags;
+    if (!dyld || !path || !*path || !handle) return MRC_ERR_INVALID;
+    *handle = 0;
+    char resolved[PATH_MAX];
+    if (!resolve_library_path(NULL, path, resolved, sizeof(resolved))) {
+        MRC_LOGE("dyld", "cannot resolve dlopen path %s", path);
+        return MRC_ERR_NOT_FOUND;
+    }
+    return load_dynamic_image(dyld, resolved, 0, handle);
+}
+
+static uint64_t find_image_symbol(const mom_dyld_t *dyld, size_t image_index,
+                                  const char *name) {
+    const mom_macho_t *image = dyld->shim_images[image_index];
+    uint64_t slide = mom_process_slide(dyld->shim_processes[image_index]);
+    for (size_t i = 0; i < mom_macho_symbol_count(image); i++) {
+        mom_symbol_t symbol;
+        if (mom_macho_symbol_at(image, i, &symbol) != MRC_OK ||
+            (symbol.type & N_STAB) || (symbol.type & N_TYPE) != N_SECT ||
+            !(symbol.type & N_EXT) || !symbol.name[0])
+            continue;
+        if (!strcmp(symbol.name, name)) return symbol.value + slide;
+    }
+    return 0;
+}
+
+mrc_status_t mom_dyld_dlsym(mom_dyld_t *dyld, uint64_t handle,
+                            const char *name, uint64_t *address) {
+    if (!dyld || !name || !*name || !address) return MRC_ERR_INVALID;
+    *address = 0;
+    char decorated[PATH_MAX];
+    const char *symbol_name = name;
+    if (!lookup_export(dyld, symbol_name)) {
+        int length = snprintf(decorated, sizeof(decorated), "_%s", name);
+        if (length <= 0 || (size_t)length >= sizeof(decorated))
+            return MRC_ERR_RANGE;
+        symbol_name = decorated;
+    }
+    int global = handle == 0 || (uint32_t)handle == UINT32_C(0xfffffffe) ||
+                 handle == UINT64_MAX - 1;
+    if (!global) {
+        for (size_t i = 0; i < dyld->shim_count; i++) {
+            if (mom_process_base(dyld->shim_processes[i]) != handle) continue;
+            *address = find_image_symbol(dyld, i, symbol_name);
+            if (!*address) *address = lookup_export(dyld, symbol_name);
+            return *address ? MRC_OK : MRC_ERR_NOT_FOUND;
+        }
+        return MRC_ERR_INVALID;
+    }
+    *address = lookup_export(dyld, symbol_name);
+    return *address ? MRC_OK : MRC_ERR_NOT_FOUND;
+}
+
+static mrc_status_t find_i386_slide(const mom_process_t *main_process,
+                                    const mom_macho_t *image,
+                                    uint64_t *slide_out) {
+    if (!main_process || !image || !slide_out ||
+        mom_process_cpu_type(main_process) != MOM_CPU_TYPE_I386 ||
+        mom_process_window_base(main_process) == 0)
+        return MRC_ERR_UNSUPPORTED;
+
+    /* Place each image in the shared 4 GiB guest window on a 16 MiB boundary.
+     * Fixed 0x10000000 slots ran out after a handful of dylibs because the
+     * guest stack and return stub occupy the 0x70000000/0x71000000 area. */
+    const uint64_t step = UINT64_C(0x1000000);
+    for (uint64_t candidate = 0; candidate < UINT64_C(0x100000000);
+         candidate += step) {
+        int available = 1;
+        for (size_t i = 0; i < mom_macho_segment_count(image); i++) {
+            const mom_segment_t *segment = mom_macho_segment_at(image, i);
+            if (!segment->vmsize || !strcmp(segment->name, "__PAGEZERO"))
+                continue;
+            if (segment->vmaddr > UINT64_MAX - candidate) {
+                available = 0;
+                break;
+            }
+            uint64_t base = segment->vmaddr + candidate;
+            int range_ok =
+                base <= UINT64_C(0x100000000) &&
+                segment->vmsize <= UINT64_C(0x100000000) - base &&
+                mom_process_range_available(main_process, base,
+                                            segment->vmsize);
+            if (!range_ok) {
+                MRC_LOGD("dyld",
+                         "i386 slide %#llx conflicts %s base=%#llx size=%#llx",
+                         (unsigned long long)candidate, segment->name,
+                         (unsigned long long)base,
+                         (unsigned long long)segment->vmsize);
+                available = 0;
+                break;
+            }
+        }
+        if (available) {
+            *slide_out = candidate;
+            return MRC_OK;
+        }
+    }
+    return MRC_ERR_NOMEM;
+}
+
 mrc_status_t mom_dyld_link(mom_process_t *main_process,
                            const mom_macho_t *main_image, const char *shim_path,
                            mom_dyld_t **out) {
@@ -523,6 +934,7 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
     *out = NULL;
     mom_dyld_t *dyld = calloc(1, sizeof(*dyld));
     if (!dyld) return MRC_ERR_NOMEM;
+    dyld->main_process = main_process;
 
     mrc_status_t status = MRC_OK;
     mom_process_options_t options = {.apply_protections = 1};
@@ -537,16 +949,44 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
                 goto fail;
             }
             size_t index = dyld->shim_count;
-            status = mom_macho_open(path, &dyld->shim_images[index]);
+            mom_macho_options_t open_options = {
+                .required_cpu_type = mom_process_cpu_type(main_process),
+            };
+            status = mom_macho_open_with(path, &open_options,
+                                         &dyld->shim_images[index]);
             if (status == MRC_OK) dyld->shim_count++;
+            if (status == MRC_OK) {
+                dyld->shim_paths[index] = strdup(path);
+                if (!dyld->shim_paths[index]) status = MRC_ERR_NOMEM;
+                else dyld->shim_state[index] = 1;
+            }
+            if (status == MRC_OK &&
+                mom_macho_cpu_type(dyld->shim_images[index]) !=
+                    mom_process_cpu_type(main_process))
+                status = MRC_ERR_UNSUPPORTED;
+            if (status == MRC_OK &&
+                mom_process_cpu_type(main_process) == MOM_CPU_TYPE_I386) {
+                status = find_i386_slide(main_process,
+                                         dyld->shim_images[index],
+                                         &options.slide);
+                options.shared_window_base =
+                    mom_process_window_base(main_process);
+            }
             if (status == MRC_OK)
                 status = mom_process_create(dyld->shim_images[index], &options,
                                             &dyld->shim_processes[index]);
-            if (status == MRC_OK)
+            if (status == MRC_OK &&
+                mom_process_cpu_type(main_process) == MOM_CPU_TYPE_I386) {
+                status = mom_process_register_aux_image(
+                    main_process, dyld->shim_processes[index]);
+                dyld->shared_i386_images[index] = status == MRC_OK;
+            } else if (status == MRC_OK) {
                 status = mom_process_add_exec_range(
                     main_process,
                     mom_process_base(dyld->shim_processes[index]),
                     mom_process_image_size(dyld->shim_processes[index]));
+                dyld->registered_exec_ranges[index] = status == MRC_OK;
+            }
             if (status == MRC_OK)
                 status = collect_exports(dyld, dyld->shim_images[index],
                                          dyld->shim_processes[index]);
@@ -557,6 +997,7 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
                 status = bind_image(dyld, dyld->shim_processes[index],
                                     dyld->shim_images[index],
                                     has_chained(dyld->shim_images[index]));
+            if (status == MRC_OK) dyld->shim_state[index] = 2;
             free(path);
             if (status != MRC_OK) goto fail;
         }
@@ -605,13 +1046,34 @@ fail:
     return status;
 }
 
+int mom_dyld_next_initializer(mom_dyld_t *dyld, uint64_t *entry) {
+    if (!dyld || !entry ||
+        dyld->pending_initializer_next >=
+            dyld->pending_initializer_count)
+        return 0;
+    *entry =
+        dyld->pending_initializers[dyld->pending_initializer_next++];
+    return 1;
+}
+
 void mom_dyld_destroy(mom_dyld_t *dyld) {
     if (!dyld) return;
     for (size_t i = 0; i < dyld->export_count; i++) free(dyld->exports[i].name);
     free(dyld->exports);
+    free(dyld->pending_initializers);
     for (size_t i = 0; i < dyld->shim_count; i++) {
+        if (dyld->shared_i386_images[i])
+            mom_process_unregister_aux_image(dyld->main_process,
+                                             dyld->shim_processes[i]);
+        else if (dyld->registered_exec_ranges[i] &&
+                 dyld->shim_processes[i])
+            mom_process_remove_aux_range(
+                dyld->main_process,
+                mom_process_base(dyld->shim_processes[i]),
+                mom_process_image_size(dyld->shim_processes[i]));
         mom_process_destroy(dyld->shim_processes[i]);
         mom_macho_close(dyld->shim_images[i]);
+        free(dyld->shim_paths[i]);
     }
     free(dyld);
 }

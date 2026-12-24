@@ -103,8 +103,8 @@ do HardInfo2, inicie pelo shell do convidado:
 
 Nas versões do Alpine que usam Glycin com Bubblewrap, o wrapper seleciona uma
 versão compatível do GdkPixbuf para o HardInfo2. Chamar `/usr/bin/hardinfo2`
-diretamente ignora o wrapper. O motor nativo rejeita a criação de namespaces
-com `ENOSYS`; `--root` e `--bind` não fornecem o isolamento dos namespaces Linux.
+diretamente ignora o wrapper. A criação de namespaces é rejeitada com
+`EPERM`; `--root` e `--bind` não fornecem o isolamento dos namespaces Linux.
 
 O HardInfo2 lê o modelo do Mac e, nos hosts com bateria, a carga e o estado
 da alimentação elétrica no `/sys` sintético da sessão. Os dados de rede e
@@ -130,7 +130,7 @@ Dentro de `--root`, o `/dev` não tem nós de disco por padrão. `--block all` e
 
 ## Rootfs e libc
 
-Use rootfs da ISA do host. As origens dos binds devem ser diretórios reais; os pais dos destinos convidados devem existir. Mapeamentos aninhados usam o maior prefixo; symlinks e navegação para o pai são resolvidos no namespace convidado. Binds são leitura/escrita com as permissões do usuário do host. A entrada inicial pode manter um caminho ELF existente no host quando o alvo mapeado não existe. Não trate root/bind como uma barreira de segurança.
+Use rootfs da ISA do host. As origens dos binds devem ser diretórios reais; os pais dos destinos convidados devem existir. Mapeamentos aninhados usam o maior prefixo; symlinks e navegação para o pai são resolvidos no namespace convidado. Binds são leitura/escrita com as permissões do usuário do host. Para arquivos de rootfs Alpine, o EOM restaura UID, GID e modo do pacote a partir de `/lib/apk/db/installed` quando a extração no host não preservou esses metadados; isso não fornece isolamento por namespaces Linux. A entrada inicial pode manter um caminho ELF existente no host quando o alvo mapeado não existe. Não trate root/bind como uma barreira de segurança.
 
 ```sh
 mkdir -p "$HOME/elfonmac-share" ./rootfs/mnt

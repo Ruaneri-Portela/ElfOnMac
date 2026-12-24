@@ -1,8 +1,11 @@
 #include "mom/engine.h"
 
+#include "mom/dyld.h"
 #include "mom/fex_backend.h"
+#include "mom/fex_host.h"
 #include "mom/shared_cache.h"
 
+#include <limits.h>
 #include <mach-o/loader.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,6 +26,7 @@ typedef struct mom_native_engine {
 typedef struct mom_fex_engine {
     mom_process_t *process;
     mom_shared_cache_t *cache;
+    mom_dyld_t *dyld;
     mom_fex_backend_t *backend;
     uint64_t *initializers;
     size_t initializer_count;
@@ -104,6 +108,7 @@ typedef struct mom_fex_call {
     mom_process_t *process;
     mom_personality_t *personality;
     mom_shared_cache_t *cache;
+    mom_dyld_t *dyld;
 } mom_fex_call_t;
 
 static mrc_status_t fex_read_memory(void *context, uint64_t address,
@@ -112,7 +117,11 @@ static mrc_status_t fex_read_memory(void *context, uint64_t address,
     if (!call || !call->process || !buffer) return MRC_ERR_INVALID;
     if (!mom_process_check_range(call->process, address, size, 0))
         return MRC_ERR_FAULT;
-    memcpy(buffer, (const void *)(uintptr_t)address, size);
+    uint64_t host_address =
+        mom_process_guest_to_host(call->process, address);
+    if (host_address < address || host_address > UINT64_MAX - size)
+        return MRC_ERR_RANGE;
+    memcpy(buffer, (const void *)(uintptr_t)host_address, size);
     return MRC_OK;
 }
 
@@ -122,7 +131,11 @@ static mrc_status_t fex_write_memory(void *context, uint64_t address,
     if (!call || !call->process || !buffer) return MRC_ERR_INVALID;
     if (!mom_process_check_range(call->process, address, size, 1))
         return MRC_ERR_FAULT;
-    memcpy((void *)(uintptr_t)address, buffer, size);
+    uint64_t host_address =
+        mom_process_guest_to_host(call->process, address);
+    if (host_address < address || host_address > UINT64_MAX - size)
+        return MRC_ERR_RANGE;
+    memcpy((void *)(uintptr_t)host_address, buffer, size);
     return MRC_OK;
 }
 
@@ -311,11 +324,44 @@ static int32_t fex_dyld_library_version(mom_fex_call_t *call,
     return -1;
 }
 
+static int fex_next_initializer(void *context, uint64_t *entry) {
+    mom_fex_call_t *call = context;
+    if (!call || !call->dyld || !entry) return 0;
+    return mom_dyld_next_initializer(call->dyld, entry);
+}
+
 static void fex_dispatch_syscall(void *context, uint64_t number,
                                  const uint64_t args[8],
                                  mom_fex_syscall_result_t *out) {
     mom_fex_call_t *call = context;
     if (!call || !call->personality || !out) return;
+    if (number >= MOM_FEX_SYSCALL_HOST_BASE &&
+        number < MOM_FEX_SYSCALL_HOST_BASE + 0x100) {
+        mom_fex_host_service(call->process, call->personality,
+                             number - MOM_FEX_SYSCALL_HOST_BASE, args, 6,
+                             out);
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DLOPEN ||
+        number == MOM_FEX_SYSCALL_DLSYM) {
+        uint64_t value = 0;
+        mrc_status_t status = MRC_ERR_NOT_FOUND;
+        char name[PATH_MAX];
+        if (call->dyld &&
+            (number == MOM_FEX_SYSCALL_DLOPEN
+                 ? fex_read_guest_string(call, args[0], name, sizeof(name))
+                 : fex_read_guest_string(call, args[1], name, sizeof(name)))) {
+            status = number == MOM_FEX_SYSCALL_DLOPEN
+                         ? mom_dyld_dlopen(call->dyld, name, args[1], &value)
+                         : mom_dyld_dlsym(call->dyld, args[0], name, &value);
+        }
+        out->value = status == MRC_OK ? value : 0;
+        out->error = 0;
+        out->is_mach = 0;
+        out->exited = 0;
+        out->exit_code = 0;
+        return;
+    }
     if (number == MOM_FEX_SYSCALL_DYLD_SDK_AT_LEAST) {
         out->value = fex_dyld_sdk_at_least(call, args[0], args[1]);
         out->error = 0;
@@ -454,6 +500,7 @@ static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
         .process = fex->process,
         .personality = thread->personality,
         .cache = fex->cache,
+        .dyld = fex->dyld,
     };
     mom_fex_host_t host = {
         .abi_version = MOM_FEX_ABI_VERSION,
@@ -462,6 +509,7 @@ static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
         .read_memory = fex_read_memory,
         .write_memory = fex_write_memory,
         .dispatch_syscall = fex_dispatch_syscall,
+        .next_initializer = fex_next_initializer,
     };
     int exit_status = 0;
     mom_fex_config_t config = {
@@ -593,4 +641,11 @@ void mom_engine_set_shared_cache(mrc_execution_engine_t *engine,
         return;
     mom_fex_engine_t *fex = engine->context;
     if (fex) fex->cache = cache;
+}
+
+void mom_engine_set_dyld(mrc_execution_engine_t *engine, mom_dyld_t *dyld) {
+    if (!engine || !engine->ops || engine->ops->kind != MRC_ENGINE_FEX)
+        return;
+    mom_fex_engine_t *fex = engine->context;
+    if (fex) fex->dyld = dyld;
 }

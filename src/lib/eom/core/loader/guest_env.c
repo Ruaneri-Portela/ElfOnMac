@@ -107,7 +107,8 @@ static int guest_env_add(char **items, int *n, int max, const char *name,
   return 0;
 }
 const char **eom_chroot_env_snapshot(int *count, int x11, int pulse,
-                                        int wayland, int vaapi, int gpu) {
+                                     int wayland, int vaapi, int gpu,
+                                     const char *invocation) {
   extern char **environ;
   enum { ENV_MAX = 4096 };
   static char *items[ENV_MAX];
@@ -130,6 +131,25 @@ const char **eom_chroot_env_snapshot(int *count, int x11, int pulse,
       guest_env_path_list(eq + 1, ld_list, sizeof(ld_list));
     else if (guest_env_keep(name))
       items[n++] = strdup(e);
+  }
+  static const char *const chrome_runtime_dirs[] = {
+      "/opt/google/runtime/lib/aarch64-linux-gnu",
+      "/opt/google/runtime/usr/lib/aarch64-linux-gnu", NULL};
+  if (invocation && !strncmp(invocation, "/opt/google/chrome/", 19)) {
+    char chrome_runtime[EOM_PATH_CAP] = "";
+    for (size_t i = 0; chrome_runtime_dirs[i]; i++) {
+      size_t len = strlen(chrome_runtime_dirs[i]);
+      if (!guest_env_path_visible(chrome_runtime_dirs[i], len))
+        continue;
+      size_t used = strlen(chrome_runtime);
+      snprintf(chrome_runtime + used, sizeof(chrome_runtime) - used, "%s%s",
+               used ? ":" : "", chrome_runtime_dirs[i]);
+    }
+    char joined[EOM_PATH_CAP];
+    if (chrome_runtime[0] &&
+        snprintf(joined, sizeof(joined), "%s%s%s", chrome_runtime,
+                 ld_list[0] ? ":" : "", ld_list) < (int)sizeof(joined))
+      snprintf(ld_list, sizeof(ld_list), "%s", joined);
   }
   if (!path_list[0])
     snprintf(path_list, sizeof(path_list),
@@ -258,7 +278,8 @@ void eom_guest_env_build(int enable_x11, int enable_pulseaudio,
             &g_guest_envc, enable_x11 || getenv("EOM_X11"),
             enable_pulseaudio || getenv("EOM_PULSE_HOST_SOCKET"),
             enable_wayland || getenv("EOM_WAYLAND"),
-            enable_vaapi || getenv("EOM_VAAPI"), enable_gpu || getenv("EOM_GL"));
+            enable_vaapi || getenv("EOM_VAAPI"), enable_gpu || getenv("EOM_GL"),
+            invocation);
         setenv("EOM_GUEST_ENV", "1", 1);
       }
     } else {

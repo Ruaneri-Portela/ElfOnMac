@@ -31,6 +31,7 @@ struct mom_process {
     uint64_t guest_base;
     uint64_t guest_span;
     uint64_t window_base; /* 4 GiB guest window, 0 when identity mapped */
+    int owns_window;
     uint64_t patched_syscalls;
     int requires_dyld;
     int entry_returns;
@@ -159,14 +160,24 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     const uint64_t image_span = max_address - min_address;
     uint64_t requested_slide = options ? options->slide : 0;
     const int guest_32bit = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;
-    const int window_mode = guest_32bit && options && options->use_window;
+    const uint64_t shared_window =
+        options ? options->shared_window_base : 0;
+    if (shared_window &&
+        (!guest_32bit || (options && options->use_window) ||
+         (shared_window & UINT64_C(0xffffffff)) != 0))
+        return MRC_ERR_INVALID;
+    const int window_mode =
+        guest_32bit && options &&
+        (options->use_window || shared_window != 0);
+    const int owns_window = window_mode && shared_window == 0;
+    const int image_only = shared_window != 0;
 
     /* 32-bit guests cannot be mapped in the low 4 GiB on arm64 macOS (the
      * host executable owns that range). Reserve a 4 GiB host window instead;
      * FEX rebases every sub-4 GiB guest access into it. */
     void *window_mapping = MAP_FAILED;
     uint64_t window = 0;
-    if (window_mode) {
+    if (owns_window) {
         static const uint64_t window_hints[] = {
             UINT64_C(0x7000000000), UINT64_C(0x8000000000),
             UINT64_C(0x9000000000), UINT64_C(0xa000000000),
@@ -184,6 +195,8 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
             munmap(mapped, UINT64_C(0x100000000));
         }
         if (!window) return MRC_ERR_NOMEM;
+    } else if (shared_window) {
+        window = shared_window;
     }
 
     static const uint64_t candidates64[] = {
@@ -208,11 +221,27 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     uint64_t host_span = 0;
 
     if (window_mode) {
-        chosen_slide = 0;
-        uint64_t aligned_guest = min_address & ~(host_page - 1);
-        uint64_t span = round_up(max_address - aligned_guest, host_page);
+        chosen_slide = owns_window ? 0 : requested_slide;
+        if (min_address > UINT64_MAX - chosen_slide ||
+            max_address > UINT64_MAX - chosen_slide ||
+            max_address + chosen_slide > UINT64_C(0x100000000)) {
+            if (owns_window)
+                munmap(window_mapping, UINT64_C(0x100000000));
+            return MRC_ERR_RANGE;
+        }
+        uint64_t aligned_guest =
+            (min_address + chosen_slide) & ~(host_page - 1);
+        uint64_t span = round_up(max_address + chosen_slide - aligned_guest,
+                                 host_page);
         if (span == UINT64_MAX) {
-            munmap(window_mapping, UINT64_C(0x100000000));
+            if (owns_window)
+                munmap(window_mapping, UINT64_C(0x100000000));
+            return MRC_ERR_RANGE;
+        }
+        if (window > UINT64_MAX - aligned_guest ||
+            window + aligned_guest > UINT64_MAX - span) {
+            if (owns_window)
+                munmap(window_mapping, UINT64_C(0x100000000));
             return MRC_ERR_RANGE;
         }
         host_base = window + aligned_guest;
@@ -220,7 +249,8 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                             PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         if (mapped == MAP_FAILED) {
-            munmap(window_mapping, UINT64_C(0x100000000));
+            if (owns_window)
+                munmap(window_mapping, UINT64_C(0x100000000));
             return MRC_ERR_NOMEM;
         }
         reservation = mapped;
@@ -257,7 +287,8 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
             munmap(window_mapping, UINT64_C(0x100000000));
         return MRC_ERR_NOMEM;
     }
-    const uint64_t guest_bias = window_mode ? window : chosen_slide;
+    const uint64_t guest_bias =
+        window_mode ? window + chosen_slide : chosen_slide;
 
     /* Copy file-backed segments into the reservation. The address space is
      * identity mapped inside this process, so guest address == host address. */
@@ -271,6 +302,33 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
         if (status != MRC_OK) {
             release_reservation(reservation, host_span, window_mapping);
             return status;
+        }
+    }
+
+    /* i386 Mach-O symbol stubs use absolute GOT addresses in __TEXT
+     * (`jmp *imm32`). Those operands are unslid in the file; apply the
+     * image slide so calls through stubs land in the relocated GOT. */
+    if (guest_32bit && chosen_slide) {
+        const uint32_t section_type_mask = 0x000000ffu;
+        const uint32_t symbol_stubs = 0x8u;
+        for (size_t i = 0; i < mom_macho_section_count(image); i++) {
+            const mom_section_t *section = mom_macho_section_at(image, i);
+            if ((section->flags & section_type_mask) != symbol_stubs ||
+                !section->reserved2)
+                continue;
+            uint8_t *base = (uint8_t *)(uintptr_t)(guest_bias +
+                                                   section->address);
+            for (uint64_t off = 0; off + section->reserved2 <= section->size;
+                 off += section->reserved2) {
+                uint8_t *stub = base + off;
+                if (section->reserved2 < 6 || stub[0] != 0xff ||
+                    stub[1] != 0x25)
+                    continue;
+                uint32_t target = 0;
+                memcpy(&target, stub + 2, sizeof(target));
+                target += (uint32_t)chosen_slide;
+                memcpy(stub + 2, &target, sizeof(target));
+            }
         }
     }
 
@@ -317,8 +375,14 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
              * segments of different kinds share a 16 KiB host page, execute
              * wins and dyld-style binding temporarily requests write access
              * through mom_process_set_writable. */
-            if (prot == (PROT_READ | PROT_WRITE | PROT_EXEC))
-                prot = PROT_READ | PROT_EXEC;
+            /* Cross-architecture guests run through FEX, which reads guest
+             * code as data instead of executing it directly. On hosts with
+             * larger pages (arm64 16 KiB) a 4 KiB text/data segment boundary
+             * can share a host page; keep that page writable so guest data
+             * accesses work and drop execute, which FEX does not need. */
+            if (prot == (PROT_READ | PROT_WRITE | PROT_EXEC) &&
+                (int)mom_macho_cpu_type(image) != (int)host_cpu_type())
+                prot = PROT_READ | PROT_WRITE;
             void *start = (void *)(uintptr_t)(host_base + p * host_page);
             if (mprotect(start, (size_t)((run - p) * host_page), prot) != 0) {
                 int saved = errno;
@@ -352,8 +416,10 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     process->host_base = host_base;
     process->host_span = host_span;
     process->slide = chosen_slide;
-    process->window_base = window;
-    process->guest_base = min_address;
+    process->window_base = window_mode ? window : 0;
+    process->owns_window = owns_window;
+    process->guest_base =
+        window_mode ? min_address + chosen_slide : min_address;
     process->guest_span = image_span;
     process->cpu_type = mom_macho_cpu_type(image);
     process->patched_syscalls = patched_syscalls;
@@ -376,103 +442,116 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     }
     for (size_t i = 0; i < process->segment_count; i++)
         process->segments[i] = *mom_macho_segment_at(image, i);
-    process->stack_size = 1u << 20;
-    void *stack_hint = NULL;
-    int stack_fixed = 0;
-    if (window_mode) {
-        /* Guest stack VA 0x70000000 inside the rebase window. */
-        stack_hint = (void *)(uintptr_t)(window + UINT64_C(0x70000000));
-        stack_fixed = 1;
-    } else if (guest_32bit) {
-        stack_hint = (void *)(uintptr_t)UINT64_C(0x70000000);
-    }
-    process->stack = mmap(stack_hint, process->stack_size,
-                          PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS |
-                              (stack_fixed ? MAP_FIXED : 0),
-                          -1, 0);
-    if (process->stack == MAP_FAILED ||
-        (!window_mode && guest_32bit &&
-         (uintptr_t)process->stack + process->stack_size >
-             UINT64_C(0x100000000))) {
-        if (process->stack != MAP_FAILED)
-            munmap(process->stack, process->stack_size);
-        process->stack = NULL;
-        mom_process_destroy(process);
-        return MRC_ERR_NOMEM;
-    }
-    /* Executable return stub for dyld-less leaf entries: a returning guest
-     * lands here and leaves through the kernel exit syscall. */
-    process->return_stub_size = mrc_host_page_size();
-    void *stub_hint = NULL;
-    int stub_fixed = 0;
-    if (window_mode) {
-        stub_hint = (void *)(uintptr_t)(window + UINT64_C(0x71000000));
-        stub_fixed = 1;
-    } else if (guest_32bit) {
-        stub_hint = (void *)(uintptr_t)UINT64_C(0x71000000);
-    }
-    process->return_stub = mmap(stub_hint, process->return_stub_size,
-                                PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS |
-                                    (stub_fixed ? MAP_FIXED : 0),
-                                -1, 0);
-    if (process->return_stub == MAP_FAILED ||
-        (!window_mode && guest_32bit &&
-         (uintptr_t)process->return_stub + process->return_stub_size >
-             UINT64_C(0x100000000))) {
-        if (process->return_stub != MAP_FAILED)
-            munmap(process->return_stub, process->return_stub_size);
-        process->return_stub = NULL;
-        mom_process_destroy(process);
-        return MRC_ERR_NOMEM;
-    }
-    if (process->cpu_type == MOM_CPU_TYPE_X86_64) {
-        static const uint8_t stub[] = {
-            0x89, 0xc7,                   /* mov edi, eax  */
-            0xb8, 0x01, 0x00, 0x00, 0x02,  /* mov eax, 0x2000001 */
-            0x0f, 0x05,                   /* syscall */
-            0xf4,                         /* hlt */
-        };
-        memcpy(process->return_stub, stub, sizeof(stub));
-        /* Initializer completion stub at +0x100: magic syscall intercepted
-         * by the FEX adapter, which stops the thread. */
-        static const uint8_t init_stub[] = {
-            0xb8, 0x01, 0x00, 0xff, 0x7f, /* mov eax, 0x7fff0001 */
-            0x0f, 0x05,                   /* syscall */
-            0xf4,                         /* hlt */
-        };
-        memcpy((uint8_t *)process->return_stub + 0x100, init_stub,
-               sizeof(init_stub));
-    } else if (process->cpu_type == MOM_CPU_TYPE_ARM64) {
-        static const uint32_t stub[] = {
-            0xd2800030, /* mov x16, #1 */
-            0xd4001001, /* svc #0x80 */
-        };
-        memcpy(process->return_stub, stub, sizeof(stub));
-    }
-    if (mprotect(process->return_stub, process->return_stub_size,
-                 PROT_READ | PROT_EXEC) != 0) {
-        mom_process_destroy(process);
-        return MRC_ERR_PERM;
-    }
-    process->tls_size = 64 * 1024;
-    process->tls = mmap(NULL, process->tls_size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (process->tls == MAP_FAILED) {
-        process->tls = NULL;
-        mom_process_destroy(process);
-        return MRC_ERR_NOMEM;
-    }
-    /* fs:0 holds the TLS base itself. */
-    process->tls_used = 16;
-    uint64_t stub_guest = (uint64_t)(uintptr_t)process->return_stub -
-                          (window_mode ? window : 0);
-    mrc_status_t stub_status = mom_process_add_exec_range(
-        process, stub_guest, process->return_stub_size);
-    if (stub_status != MRC_OK) {
-        mom_process_destroy(process);
-        return stub_status;
+    if (!image_only) {
+        process->stack_size = 1u << 20;
+        void *stack_hint = NULL;
+        int stack_fixed = 0;
+        if (window_mode) {
+            /* Guest stack VA 0x70000000 inside the rebase window. */
+            stack_hint =
+                (void *)(uintptr_t)(window + UINT64_C(0x70000000));
+            stack_fixed = 1;
+        } else if (guest_32bit) {
+            stack_hint = (void *)(uintptr_t)UINT64_C(0x70000000);
+        }
+        process->stack = mmap(stack_hint, process->stack_size,
+                              PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS |
+                                  (stack_fixed ? MAP_FIXED : 0),
+                              -1, 0);
+        if (process->stack == MAP_FAILED ||
+            (!window_mode && guest_32bit &&
+             (uintptr_t)process->stack + process->stack_size >
+                 UINT64_C(0x100000000))) {
+            if (process->stack != MAP_FAILED)
+                munmap(process->stack, process->stack_size);
+            process->stack = NULL;
+            mom_process_destroy(process);
+            return MRC_ERR_NOMEM;
+        }
+        /* Executable return stub for dyld-less leaf entries: a returning
+         * guest lands here and leaves through the kernel exit syscall. */
+        process->return_stub_size = mrc_host_page_size();
+        void *stub_hint = NULL;
+        int stub_fixed = 0;
+        if (window_mode) {
+            stub_hint =
+                (void *)(uintptr_t)(window + UINT64_C(0x71000000));
+            stub_fixed = 1;
+        } else if (guest_32bit) {
+            stub_hint = (void *)(uintptr_t)UINT64_C(0x71000000);
+        }
+        process->return_stub = mmap(stub_hint, process->return_stub_size,
+                                    PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS |
+                                        (stub_fixed ? MAP_FIXED : 0),
+                                    -1, 0);
+        if (process->return_stub == MAP_FAILED ||
+            (!window_mode && guest_32bit &&
+             (uintptr_t)process->return_stub + process->return_stub_size >
+                 UINT64_C(0x100000000))) {
+            if (process->return_stub != MAP_FAILED)
+                munmap(process->return_stub, process->return_stub_size);
+            process->return_stub = NULL;
+            mom_process_destroy(process);
+            return MRC_ERR_NOMEM;
+        }
+        if (process->cpu_type == MOM_CPU_TYPE_X86_64) {
+            static const uint8_t stub[] = {
+                0x89, 0xc7,                  /* mov edi, eax  */
+                0xb8, 0x01, 0x00, 0x00, 0x02, /* mov eax, 0x2000001 */
+                0x0f, 0x05,                   /* syscall */
+                0xf4,                         /* hlt */
+            };
+            memcpy(process->return_stub, stub, sizeof(stub));
+            /* Initializer completion stub at +0x100: magic syscall
+             * intercepted by the FEX adapter, which stops the thread. */
+            static const uint8_t init_stub[] = {
+                0xb8, 0x01, 0x00, 0xff, 0x7f, /* mov eax, 0x7fff0001 */
+                0x0f, 0x05,                   /* syscall */
+                0xf4,                         /* hlt */
+            };
+            memcpy((uint8_t *)process->return_stub + 0x100, init_stub,
+                   sizeof(init_stub));
+        } else if (process->cpu_type == MOM_CPU_TYPE_ARM64) {
+            static const uint32_t stub[] = {
+                0xd2800030, /* mov x16, #1 */
+                0xd4001001, /* svc #0x80 */
+            };
+            memcpy(process->return_stub, stub, sizeof(stub));
+        } else if (process->cpu_type == MOM_CPU_TYPE_I386) {
+            static const uint8_t init_stub[] = {
+                0xb8, 0x01, 0x00, 0xff, 0x7f, /* mov eax, 0x7fff0001 */
+                0xcd, 0x80,                   /* int $0x80 */
+                0xf4,                         /* hlt */
+            };
+            memcpy((uint8_t *)process->return_stub + 0x100, init_stub,
+                   sizeof(init_stub));
+        }
+        if (mprotect(process->return_stub, process->return_stub_size,
+                     PROT_READ | PROT_EXEC) != 0) {
+            mom_process_destroy(process);
+            return MRC_ERR_PERM;
+        }
+        process->tls_size = 64 * 1024;
+        process->tls = mmap(NULL, process->tls_size,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (process->tls == MAP_FAILED) {
+            process->tls = NULL;
+            mom_process_destroy(process);
+            return MRC_ERR_NOMEM;
+        }
+        /* fs:0 holds the TLS base itself. */
+        process->tls_used = 16;
+        uint64_t stub_guest = (uint64_t)(uintptr_t)process->return_stub -
+                              (window_mode ? window : 0);
+        mrc_status_t stub_status = mom_process_add_exec_range(
+            process, stub_guest, process->return_stub_size);
+        if (stub_status != MRC_OK) {
+            mom_process_destroy(process);
+            return stub_status;
+        }
     }
     uint64_t entry = 0;
     if (mom_macho_entry_address(image, chosen_slide, &entry) == MRC_OK)
@@ -493,7 +572,7 @@ void mom_process_destroy(mom_process_t *process) {
     if (process->tls) munmap(process->tls, process->tls_size);
     if (process->return_stub) munmap(process->return_stub, process->return_stub_size);
     if (process->stack) munmap(process->stack, process->stack_size);
-    if (process->window_base)
+    if (process->owns_window)
         munmap((void *)(uintptr_t)process->window_base,
                UINT64_C(0x100000000));
     else if (process->reservation)
@@ -611,9 +690,12 @@ uint64_t mom_process_return_stub_size(const mom_process_t *process) {
 
 uint64_t mom_process_initializer_stub(const mom_process_t *process) {
     if (!process || !process->return_stub ||
-        process->cpu_type != MOM_CPU_TYPE_X86_64)
+        (process->cpu_type != MOM_CPU_TYPE_X86_64 &&
+         process->cpu_type != MOM_CPU_TYPE_I386))
         return 0;
-    return (uint64_t)(uintptr_t)((uint8_t *)process->return_stub + 0x100);
+    uint64_t stub =
+        (uint64_t)(uintptr_t)((uint8_t *)process->return_stub + 0x100);
+    return process->window_base ? stub - process->window_base : stub;
 }
 
 void mom_process_set_shared_cache_base(mom_process_t *process, uint64_t base) {
@@ -669,6 +751,102 @@ void mom_process_remove_aux_range(mom_process_t *process, uint64_t base,
     process->aux_range_count = out;
 }
 
+static int ranges_overlap(uint64_t a, uint64_t a_size, uint64_t b,
+                          uint64_t b_size) {
+    if (!a_size || !b_size || a > UINT64_MAX - a_size ||
+        b > UINT64_MAX - b_size)
+        return 1;
+    uint64_t page = mrc_host_page_size();
+    uint64_t a_start = a & ~(page - 1);
+    uint64_t b_start = b & ~(page - 1);
+    uint64_t a_end = round_up(a + a_size, page);
+    uint64_t b_end = round_up(b + b_size, page);
+    if (a_end == UINT64_MAX || b_end == UINT64_MAX) return 1;
+    return a_start < b_end && b_start < a_end;
+}
+
+int mom_process_range_available(const mom_process_t *process, uint64_t base,
+                                uint64_t size) {
+    if (!process || !size || base > UINT64_MAX - size) return 0;
+    for (size_t i = 0; i < process->segment_count; i++) {
+        const mom_segment_t *segment = &process->segments[i];
+        if (!segment->vmsize || !strcmp(segment->name, "__PAGEZERO")) continue;
+        uint64_t start = segment->vmaddr + process->slide;
+        if (start < segment->vmaddr ||
+            ranges_overlap(base, size, start, segment->vmsize))
+            return 0;
+    }
+    for (size_t i = 0; i < process->aux_range_count; i++) {
+        const mom_aux_range_t *range = &process->aux_ranges[i];
+        if (ranges_overlap(base, size, range->base, range->size)) return 0;
+    }
+    if (process->stack) {
+        uint64_t stack = (uint64_t)(uintptr_t)process->stack;
+        if (process->window_base) stack -= process->window_base;
+        if (ranges_overlap(base, size, stack, process->stack_size)) return 0;
+    }
+    if (process->return_stub) {
+        uint64_t stub = (uint64_t)(uintptr_t)process->return_stub;
+        if (process->window_base) stub -= process->window_base;
+        if (ranges_overlap(base, size, stub, process->return_stub_size))
+            return 0;
+    }
+    return 1;
+}
+
+mrc_status_t mom_process_register_aux_image(mom_process_t *process,
+                                            const mom_process_t *image) {
+    if (!process || !image || process == image ||
+        process->cpu_type != MOM_CPU_TYPE_I386 ||
+        image->cpu_type != MOM_CPU_TYPE_I386 ||
+        !process->window_base ||
+        process->window_base != image->window_base)
+        return MRC_ERR_INVALID;
+
+    size_t registered = 0;
+    for (size_t i = 0; i < image->segment_count; i++) {
+        const mom_segment_t *segment = &image->segments[i];
+        if (!segment->vmsize || !strcmp(segment->name, "__PAGEZERO")) continue;
+        uint64_t base = segment->vmaddr + image->slide;
+        if (base < segment->vmaddr) {
+            mom_process_unregister_aux_image(process, image);
+            return MRC_ERR_RANGE;
+        }
+        uint32_t prot = 0;
+        if (segment->initprot & 1) prot |= MRC_PROT_READ;
+        if (segment->initprot & 2) prot |= MRC_PROT_WRITE;
+        if (segment->initprot & 4) prot |= MRC_PROT_EXEC;
+        mrc_status_t status =
+            mom_process_add_aux_range(process, base, segment->vmsize, prot);
+        if (status != MRC_OK) {
+            for (size_t j = 0; j < i; j++) {
+                const mom_segment_t *registered_segment = &image->segments[j];
+                if (!registered_segment->vmsize ||
+                    !strcmp(registered_segment->name, "__PAGEZERO"))
+                    continue;
+                mom_process_remove_aux_range(
+                    process, registered_segment->vmaddr + image->slide,
+                    registered_segment->vmsize);
+            }
+            return status;
+        }
+        registered++;
+    }
+    return registered ? MRC_OK : MRC_ERR_INVALID;
+}
+
+void mom_process_unregister_aux_image(mom_process_t *process,
+                                      const mom_process_t *image) {
+    if (!process || !image) return;
+    for (size_t i = 0; i < image->segment_count; i++) {
+        const mom_segment_t *segment = &image->segments[i];
+        if (!segment->vmsize || !strcmp(segment->name, "__PAGEZERO")) continue;
+        uint64_t base = segment->vmaddr + image->slide;
+        if (base >= segment->vmaddr)
+            mom_process_remove_aux_range(process, base, segment->vmsize);
+    }
+}
+
 mrc_status_t mom_process_add_exec_range(mom_process_t *process, uint64_t base,
                                         uint64_t size) {
     return mom_process_add_aux_range(process, base, size,
@@ -707,12 +885,15 @@ mrc_status_t mom_process_set_writable(mom_process_t *process, uint64_t address,
                                       size_t size, int writable) {
     if (!process || !size) return MRC_ERR_INVALID;
     if (address > UINT64_MAX - size) return MRC_ERR_RANGE;
-    uint64_t end = address + size;
+    uint64_t host_address = mom_process_guest_to_host(process, address);
+    if (host_address < address || host_address > UINT64_MAX - size)
+        return MRC_ERR_RANGE;
+    uint64_t end = host_address + size;
     uint64_t page = mrc_host_page_size();
-    if (address < process->host_base ||
+    if (host_address < process->host_base ||
         end > process->host_base + process->host_span)
         return MRC_ERR_RANGE;
-    uint64_t first = (address - process->host_base) / page;
+    uint64_t first = (host_address - process->host_base) / page;
     uint64_t last = (end - 1 - process->host_base) / page;
     for (uint64_t p = first; p <= last; p++) {
         int prot = 0;
@@ -723,8 +904,9 @@ mrc_status_t mom_process_set_writable(mom_process_t *process, uint64_t address,
             if (bits & MRC_PROT_READ) prot |= PROT_READ;
             if (bits & MRC_PROT_WRITE) prot |= PROT_WRITE;
             if (bits & MRC_PROT_EXEC) prot |= PROT_EXEC;
-            if (prot == (PROT_READ | PROT_WRITE | PROT_EXEC))
-                prot = PROT_READ | PROT_EXEC;
+            if (prot == (PROT_READ | PROT_WRITE | PROT_EXEC) &&
+                (int)process->cpu_type != (int)host_cpu_type())
+                prot = PROT_READ | PROT_WRITE;
         }
         void *start = (void *)(uintptr_t)(process->host_base + p * page);
         if (mprotect(start, (size_t)page, prot) != 0)

@@ -31,8 +31,8 @@ não executa instruções i386.
 | ABI do backend FEX | `include/mom/fex_backend.h`: contrato versionado com callbacks de memória e syscall do convidado; adaptador real quando `MOM_FEXCORE_ROOT` é configurado, coberto por mock nos demais casos. Em ARM64, habilita o caminho AVX/AVX2 traduzido pelo FEX (incluindo operações YMM divididas sem SVE256), coberto pelo fixture x86-64 |
 | TLS do convidado | Bloco FS por thread com alocador bump; shims carregados recebem descritores TLV alocados, dados iniciais de `__thread_data` e thunk resolvido para `__tls_get_addr`. O bootstrap TLV da própria libSystem ainda está incompleto |
 | Ambiente dyld | `dyld_all_image_infos` (versão 18) publicado para todas as imagens mapeadas do cache, com tabela de imagens e base do shared cache |
-| Execução x86-64/i386 | Em ARM64 com FEX: x86-64 freestanding/folhas sem imports (`/usr/bin/true`), `/bin/echo` com shim libSystem e fixture i386 usando janela de rebase guest de 4 GiB. Em hosts x86_64: execução de convidados x86-64 freestanding, inclusive sob Rosetta. Bundles reais, dyld/libSystem completo e frameworks Cocoa ainda não são suportados; o caminho host x86_64 não suporta i386 |
-| dyld, dylibs, libSystem | dyld mínimo: carrega múltiplas dylibs guest, faz binding dos indirect symbol pointers e percorre chained fixups (`PTR_64`/`PTR_64_OFFSET`); um shim freestanding de libSystem cobre imports comuns. libSystem real e lazy binding não implementados |
+| Execução x86-64/i386 | Em ARM64 com FEX: x86-64 freestanding/folhas sem imports (`/usr/bin/true`), `/bin/echo` com shim libSystem e fixture i386 que faz rebase e chama função importada entre imagens numa única janela guest de 4 GiB. Em hosts x86_64: execução de convidados x86-64 freestanding, inclusive sob Rosetta. Bundles reais, dyld/libSystem completo e frameworks Cocoa ainda não são suportados; o caminho host x86_64 não suporta i386 |
+| dyld, dylibs, libSystem | dyld mínimo: carrega múltiplas dylibs guest, suporta rebases i386 de 32 bits e indirect symbol pointers numa janela guest compartilhada, redireciona imports legados `$UNIX2003` para exports sem sufixo quando existem, e percorre chained fixups x86-64 (`PTR_64`/`PTR_64_OFFSET`); um shim freestanding de libSystem x86-64 cobre imports comuns. libSystem real, shims i386 do sistema e lazy binding não implementados |
 | Commpage | Layout da página de dados x86-64 (assinatura, versão 14, CPU/memória/tamanho de página, base de tempo monotônica) implementado e testado; o endereço ABI `0x7fffffe00000` é reservado pelo macOS arm64, então o MOM mapeia uma janela em endereço alto e reescreve referências absolutas do convidado para ela (verificado com fixture). Bootstrap da libSystem real não implementado |
 | dyld shared cache | Endereçamento somente-leitura do cache x86_64 da Rosetta (arquivo principal + subcaches, tabela de imagens, leitura entre mapeamentos). Um processo MOM x86_64 sob Rosetta reutiliza o cache já mapeado pelo sistema. Extração de imagens e carregamento da libSystem real não implementados |
 | Proteção de página host | Proteção guest de 4 KiB rastreada por página host de 16 KiB; conflitos RWX são mapeados executáveis e temporariamente graváveis durante o binding |
@@ -122,7 +122,9 @@ cmake --build build --target momfex mom_cli
 - O dyld atual carrega dylibs guest e faz binding dos indirect symbol
   pointers e dos chained fixups da imagem principal (`DYLD_CHAINED_PTR_64` e
   `DYLD_CHAINED_PTR_64_OFFSET`, import formats 1-3, símbolos não comprimidos).
-  Lazy binding e a libSystem real ainda faltam.
+  Imagens i386 agora compartilham a janela guest principal de 4 GiB e
+  suportam rebases de 32 bits e binding de indirect symbols. Lazy binding,
+  um shim i386 de libSystem e a libSystem real ainda faltam.
 - A página de dados do commpage é montada com os offsets reais do XNU, mas o
   endereço ABI x86-64 fica numa região reservada pelo macOS arm64; neste host
   ela só é testável em um endereço alternativo.
@@ -183,8 +185,12 @@ ctest --test-dir build -R 'mom_' --output-on-failure
   libSystem e executa o fixture x86-64 (`SHIM-OK`).
 - `mom_exec_echo`: executa o `/bin/echo hello-from-mom` Intel real pelo loader,
   dyld mínimo, shim e FEX.
-- `mom_exec_i386`: compila e executa um Mach-O i386 freestanding pelo FEX com a
-  janela de rebase de 4 GiB; não é um teste de app completo.
+- `mom_exec_i386`: compila e executa pelo FEX um Mach-O i386 freestanding que
+  chama uma função importada entre imagens na janela guest compartilhada de
+  4 GiB; não é um teste de app completo.
+- `mom_i386_shared_window_regression`: verifica placement de imagem auxiliar
+  i386, detecção de colisões por página, rebase de 32 bits e binding de símbolo
+  importado.
 - `mom_exec_x86_64_native`: em um build host x86_64, executa nativamente um
   fixture x86-64 focado em syscalls; no Apple Silicon o processo MOM pode
   rodar sob Rosetta. Não cobre TLS guest nem frameworks dinâmicos.

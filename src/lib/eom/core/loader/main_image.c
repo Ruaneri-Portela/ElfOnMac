@@ -80,19 +80,19 @@ int eom_main_image_load(int argc, const char **argv, int exec_mode,
   /* Dispatcher: ELF Linux -> ElfOnMac; qualquer outro -> loader do macOS */
   unsigned char magic[4];
   ssize_t magic_len = pread(fd, magic, sizeof(magic), 0);
-  eom_exec_plan script;
+  eom_exec_plan *script = &image->script;
   int is_script = !exec_mode && (g_chroot_dir || eom_bind_count()) && magic_len >= 2 &&
                   magic[0] == '#' && magic[1] == '!';
   if (is_script) {
     close(fd);
-    if (eom_exec_prepare(&script, g_guest_elf, argv + 1, arch_machine(), map_guest_path)) {
+    if (eom_exec_prepare(script, g_guest_elf, argv + 1, arch_machine(), map_guest_path)) {
       fprintf(stderr, "[-] cannot launch guest script '%s': %s\n", g_guest_elf, strerror(errno));
       return 126;
     }
-    elf_path = map_guest_path(script.target, elf_host_path, sizeof(elf_host_path));
+    elf_path = map_guest_path(script->target, elf_host_path, sizeof(elf_host_path));
     if (!elf_path || (fd = open(elf_path, O_RDONLY)) < 0)
       die("open guest script interpreter");
-    g_guest_elf = script.target;
+    g_guest_elf = script->target;
   } else if (magic_len != sizeof(magic) || memcmp(magic, ELFMAG, SELFMAG) != 0) {
     close(fd);
     if (exec_mode || g_chroot_dir || eom_bind_count()) {
@@ -461,8 +461,6 @@ int eom_main_image_load(int argc, const char **argv, int exec_mode,
   image->elf_size = elf_size;
   image->elf_path = elf_path;
   image->is_script = is_script;
-  if (is_script)
-    image->script = script;
   image->base = base;
   image->lo = lo;
   image->hi = hi;

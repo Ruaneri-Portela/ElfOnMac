@@ -42,8 +42,8 @@ def segment(filesz, memsz, vaddr=0x400000, offset=120, align=1):
                        filesz, memsz, align)
 
 
-def malformed(executable):
-    machine = {"arm64": 183, "x86_64": 62}[platform.machine()]
+def malformed(executable, architecture):
+    machine = {"arm64": 183, "aarch64": 183, "x86_64": 62}[architecture]
     other_machine = 62 if machine == 183 else 183
     cases = {
         "truncated header": (b"\x7fELF", "header"),
@@ -69,7 +69,10 @@ def malformed(executable):
             path = Path(tmp) / f"invalid-{i}.elf"
             path.write_bytes(data)
             rc, out, err = run(executable, path)
-            assert rc == 1 and diagnostic in err, (name, rc, out, err)
+            rejected = diagnostic in err
+            if name == "wrong architecture":
+                rejected = rejected or "this launcher has no x86_64 slice" in err
+            assert rc == 1 and rejected, (name, rc, out, err)
             print(f"PASS: {name}")
 
 
@@ -112,6 +115,10 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("--busybox", type=Path)
     parser.add_argument("--direct-syscall", action="store_true")
+    parser.add_argument(
+        "--arch", choices=("arm64", "aarch64", "x86_64"), default=platform.machine(),
+        help="launcher architecture (defaults to this host)",
+    )
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     if args.direct_syscall:
@@ -119,7 +126,7 @@ def main():
     elif args.busybox:
         smoke(executable, args.busybox.resolve(strict=True))
     else:
-        malformed(executable)
+        malformed(executable, args.arch)
 
 
 if __name__ == "__main__":

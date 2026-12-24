@@ -326,6 +326,7 @@ static int command_run(int argc, char **argv) {
     }
     options.patch_syscalls = !dry_run;
     options.use_window = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;
+    options.kernel_entry = options.use_window;
     const char *entry_override = getenv("MOM_ENTRY_OVERRIDE");
     if (entry_override && *entry_override)
         options.entry_override = strtoull(entry_override, NULL, 0);
@@ -473,8 +474,7 @@ static int command_run(int argc, char **argv) {
             .range_context = process,
         };
         status = mom_personality_create(&config, &personality);
-        if (status == MRC_OK && !options.kernel_entry &&
-            mom_process_requires_dyld(process)) {
+        if (status == MRC_OK && mom_process_requires_dyld(process)) {
             const char *shim = getenv("MOM_LIBSYSTEM_SHIM");
             if (shim && *shim) {
                 status = mom_dyld_link(process, image, shim, &dyld);
@@ -533,6 +533,7 @@ static int command_run(int argc, char **argv) {
     int exit_status = 0;
     mrc_execution_engine_t *engine = mom_engine_create(guest_cpu, process);
     mom_engine_set_shared_cache(engine, shared_cache);
+    mom_engine_set_dyld(engine, dyld);
     mrc_guest_thread_t *thread = mom_guest_thread_create(personality);
     if (thread)
         mom_guest_thread_set_arguments(thread, guest_argc, (char *const *)guest_argv);

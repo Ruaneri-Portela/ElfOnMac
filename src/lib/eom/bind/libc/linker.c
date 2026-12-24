@@ -82,6 +82,25 @@ static int file_exists(const char *guest) {
   struct stat st;
   return p && !stat(p,&st) && S_ISREG(st.st_mode);
 }
+static int interpreter_exists(const char *interp) {
+  if (file_exists(interp))
+    return 1;
+  const char *name = strrchr(interp, '/');
+  name = name ? name + 1 : interp;
+  static const char *const dirs[] = {
+      "/lib/aarch64-linux-gnu",
+      "/usr/lib/aarch64-linux-gnu",
+      "/opt/google/runtime/lib/aarch64-linux-gnu",
+      NULL};
+  char path[EOM_PATH_CAP];
+  for (size_t i = 0; dirs[i]; i++) {
+    if (snprintf(path, sizeof(path), "%s/%s", dirs[i], name) <
+            (int)sizeof(path) &&
+        file_exists(path))
+      return 1;
+  }
+  return 0;
+}
 static int host_elf_exists(const char *p, uint16_t machine) {
   if (!p) return 0;
   int fd=open(p,O_RDONLY | O_NONBLOCK);
@@ -214,7 +233,10 @@ static int library_exists(const char *name,const char *interp,const char *elf_pa
      search_list(search,name,elf_path,machine,unknown))return 1;
   const char *dirs[]={"/lib","/lib64","/usr/lib","/usr/lib64","/usr/local/lib",
     machine==EM_AARCH64?"/lib/aarch64-linux-gnu":"/lib/x86_64-linux-gnu",
-    machine==EM_AARCH64?"/usr/lib/aarch64-linux-gnu":"/usr/lib/x86_64-linux-gnu",NULL};
+    machine==EM_AARCH64?"/usr/lib/aarch64-linux-gnu":"/usr/lib/x86_64-linux-gnu",
+    machine==EM_AARCH64?"/opt/google/runtime/lib/aarch64-linux-gnu":NULL,
+    machine==EM_AARCH64?"/opt/google/runtime/usr/lib/aarch64-linux-gnu":NULL,
+    NULL};
   for(unsigned i=0;dirs[i];i++)
     if(snprintf(path,sizeof(path),"%s/%s",dirs[i],name)<(int)sizeof(path)&&
        library_elf_exists(path,machine))return 1;
@@ -235,7 +257,7 @@ int eom_libc_missing(int fd,const void *header,const char *interp,const char *el
   const Elf64_Ehdr *eh=header;
   const char *mode=getenv("ELFONMAC_LIBC_STUB");
   if(mode && !strcmp(mode,"0"))return 0;
-  if(interp && !file_exists(interp))return 1;
+  if(interp && !interpreter_exists(interp))return 1;
   Elf64_Phdr *ph=NULL; if(phdrs(fd,eh,&ph))return 0;
   int use=0;
   for(unsigned i=0;i<eh->e_phnum;i++){
