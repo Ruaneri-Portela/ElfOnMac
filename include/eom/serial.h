@@ -15,6 +15,7 @@ typedef int (*eom_serial_enumerator)(
 int eom_serial_path(const char *path);
 int eom_serial_open(const char *path, int flags);
 int eom_serial_stat(const char *path, linux_stat_t *st);
+int eom_serial_fstat(int fd, linux_stat_t *st);
 void eom_serial_close_fd(int fd);
 void eom_serial_dup_fd(int oldfd, int newfd);
 int eom_serial_is_fd(int fd);

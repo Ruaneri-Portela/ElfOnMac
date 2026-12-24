@@ -314,6 +314,8 @@ static int usb_iokit_control(void *opaque, uint8_t request_type,
                                           error:&error];
     if (!ok)
       return -EIO;
+    if (transferred > *length)
+      return -EOVERFLOW;
     if ((request_type & 0x80) && transferred)
       memcpy(buffer, data.bytes, transferred);
     *length = (uint16_t)transferred;
@@ -377,6 +379,8 @@ static int usb_iokit_transfer(void *opaque, unsigned endpoint, void *buffer,
                         completionTimeout:timeout
                                     error:&error];
     [pipe release];
+    if (ok && transferred > *length)
+      return -EOVERFLOW;
     if (ok && (endpoint & 0x80) && transferred)
       memcpy(buffer, data.bytes, transferred);
     if (!ok)
@@ -428,6 +432,9 @@ static int usb_iokit_isochronous(void *opaque, unsigned endpoint, void *buffer,
                                       error:&error];
       [pipe release];
       if (ok) {
+        for (unsigned i = 0; i < packet_count; ++i)
+          if (list[i].completeCount > list[i].requestCount)
+            return -EOVERFLOW;
         if ((endpoint & 0x80) && buffer_length)
           memcpy(buffer, data.bytes, buffer_length);
         for (unsigned i = 0; i < packet_count; ++i) {

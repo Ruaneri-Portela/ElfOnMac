@@ -10878,6 +10878,7 @@ long hook_close_fd(int fd) {
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
   eom_abstract_owner_close(fd);
   eom_gamepad_close_fd(fd);
+  eom_serial_close_fd(fd);
   (void)eom_usb_close_fd(fd);
   epoll_reg_close(fd);
   if (fd >= 0 && fd < EOM_PASSCRED_MAX)
@@ -11029,6 +11030,7 @@ long hook_dup(int fd) {
   if (r >= 0) {
     eom_usb_dup_fd(fd, (int)r);
     eom_gamepad_dup_fd(fd, (int)r);
+    eom_serial_dup_fd(fd, (int)r);
     seal_copy(fd, (int)r);
     if (r < 1024 && eom_is_full_fd(fd))
       g_eom_full_fds[r] = 1;
@@ -11051,6 +11053,7 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   if (r == -1) return RET(r);
   eom_usb_dup_fd(oldfd, newfd);
   eom_gamepad_dup_fd(oldfd, newfd);
+  eom_serial_dup_fd(oldfd, newfd);
   seal_copy(oldfd, newfd);
   if (newfd >= 0 && newfd < 1024) g_eom_full_fds[newfd] = was_full ? 1 : 0;
   if ((flags & LINUX_O_CLOEXEC) && eom_host_fd_flags(newfd, O_CLOEXEC) < 0) {
@@ -11080,6 +11083,7 @@ long hook_dup2(int oldfd, int newfd) {
   if (r < 0 || oldfd == newfd) return r;
   eom_usb_dup_fd(oldfd, newfd);
   eom_gamepad_dup_fd(oldfd, newfd);
+  eom_serial_dup_fd(oldfd, newfd);
   seal_copy(oldfd, newfd);
   if (newfd >= 0 && newfd < MAX_DIRFDS && g_dirs[newfd]) {
     closedir(g_dirs[newfd]); g_dirs[newfd] = NULL;
@@ -11104,6 +11108,11 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
     long usb_rc = eom_usb_fcntl(fd, cmd, arg);
     if (usb_rc != -2)
       return usb_rc;
+  }
+  if (eom_serial_is_fd(fd)) {
+    long serial_rc = eom_serial_fcntl(fd, cmd, arg);
+    if (serial_rc != -2)
+      return serial_rc < 0 ? -to_linux_errno((int)-serial_rc) : serial_rc;
   }
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_state[fd]) {
     if (cmd == 3) /* F_GETFL */
@@ -11144,6 +11153,7 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
       seal_copy(fd, (int)rc);
     eom_usb_dup_fd(fd, (int)rc);
     eom_gamepad_dup_fd(fd, (int)rc);
+    eom_serial_dup_fd(fd, (int)rc);
     long d = eventfd_duplicate(fd, rc);
     timerfd_duplicate(fd, d);
     inotify_duplicate(fd, d);
@@ -13445,6 +13455,9 @@ long hook_fstat(int fd, struct linux_stat *buf) {
   int gamepad_stat = eom_gamepad_fstat(fd, (linux_stat_t *)buf);
   if (gamepad_stat != 0)
     return gamepad_stat < 0 ? RET(-1) : 0;
+  int serial_fd_stat = eom_serial_fstat(fd, (linux_stat_t *)buf);
+  if (serial_fd_stat != 0)
+    return serial_fd_stat < 0 ? RET(-1) : 0;
   int usb_stat = eom_usb_fstat(fd, buf);
   if (usb_stat != 0)
     return usb_stat < 0 ? RET(-1) : 0;

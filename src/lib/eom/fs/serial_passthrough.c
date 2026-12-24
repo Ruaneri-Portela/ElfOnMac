@@ -12,11 +12,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#define EOM_SERIAL_FD_MAX 8192
 #define LINUX_O_CLOEXEC 0x80000
 #define LINUX_O_NONBLOCK 0x800
 #define LINUX_O_NOCTTY 0x100
 #define LINUX_O_APPEND 0x400
-#define EOM_SERIAL_FD_MAX 4096
 
 typedef struct {
   char path[EOM_SERIAL_PATH_CAP];
@@ -24,15 +24,18 @@ typedef struct {
   unsigned minor;
 } serial_device;
 
+typedef struct {
+  int active;
+  int guest_flags;
+  unsigned short device_id;
+} serial_fd;
+
 static pthread_mutex_t g_serial_lock = PTHREAD_MUTEX_INITIALIZER;
 static serial_device g_serial_devices[EOM_SERIAL_DEVICE_MAX];
+static serial_fd g_serial_fds[EOM_SERIAL_FD_MAX];
 static size_t g_serial_count;
 static int g_serial_ready;
 static eom_serial_enumerator g_serial_enumerator;
-static struct {
-  int active;
-  int guest_flags;
-} g_serial_fds[EOM_SERIAL_FD_MAX];
 
 static unsigned serial_major_for_path(const char *path) {
   const char *base = strrchr(path, '/');
@@ -191,13 +194,12 @@ static int linux_open_flags(int flags) {
   return result;
 }
 
-static serial_device *serial_device_for_guest(unsigned major,
-                                               unsigned minor) {
+static int serial_device_index_for_guest(unsigned major, unsigned minor) {
   for (size_t i = 0; i < g_serial_count; ++i)
     if (g_serial_devices[i].major == major &&
         g_serial_devices[i].minor == minor)
-      return &g_serial_devices[i];
-  return NULL;
+      return (int)i;
+  return -1;
 }
 
 int eom_serial_open(const char *path, int flags) {
@@ -215,28 +217,30 @@ int eom_serial_open(const char *path, int flags) {
   if (eom_serial_warm() < 0)
     return -1;
   pthread_mutex_lock(&g_serial_lock);
-  serial_device *device = serial_device_for_guest(major, minor);
-  if (!device) {
+  int index = serial_device_index_for_guest(major, minor);
+  if (index < 0) {
     pthread_mutex_unlock(&g_serial_lock);
     errno = ENOENT;
     return -1;
   }
   char host_path[EOM_SERIAL_PATH_CAP];
-  snprintf(host_path, sizeof(host_path), "%s", device->path);
+  snprintf(host_path, sizeof(host_path), "%s", g_serial_devices[index].path);
   pthread_mutex_unlock(&g_serial_lock);
 
   int fd = open(host_path, host_flags);
-  if (fd >= 0) {
-    if (fd >= EOM_SERIAL_FD_MAX) {
-      close(fd);
-      errno = EMFILE;
-      return -1;
-    }
-    pthread_mutex_lock(&g_serial_lock);
-    g_serial_fds[fd].active = 1;
-    g_serial_fds[fd].guest_flags = flags & (3 | LINUX_O_NONBLOCK | LINUX_O_APPEND);
-    pthread_mutex_unlock(&g_serial_lock);
+  if (fd < 0)
+    return -1;
+  if (fd >= EOM_SERIAL_FD_MAX) {
+    close(fd);
+    errno = EMFILE;
+    return -1;
   }
+  pthread_mutex_lock(&g_serial_lock);
+  g_serial_fds[fd].active = 1;
+  g_serial_fds[fd].device_id = (unsigned short)(index + 1);
+  g_serial_fds[fd].guest_flags =
+      flags & (3 | LINUX_O_NONBLOCK | LINUX_O_APPEND);
+  pthread_mutex_unlock(&g_serial_lock);
   return fd;
 }
 
@@ -249,7 +253,7 @@ void eom_serial_close_fd(int fd) {
 }
 
 void eom_serial_dup_fd(int oldfd, int newfd) {
-  if (newfd < 0 || newfd >= EOM_SERIAL_FD_MAX)
+  if (newfd < 0 || newfd >= EOM_SERIAL_FD_MAX || newfd == oldfd)
     return;
   pthread_mutex_lock(&g_serial_lock);
   if (oldfd >= 0 && oldfd < EOM_SERIAL_FD_MAX &&
@@ -312,7 +316,8 @@ int eom_serial_stat(const char *path, linux_stat_t *st) {
   if (eom_serial_warm() < 0)
     return -1;
   pthread_mutex_lock(&g_serial_lock);
-  if (!serial_device_for_guest(major, minor)) {
+  int index = serial_device_index_for_guest(major, minor);
+  if (index < 0) {
     pthread_mutex_unlock(&g_serial_lock);
     errno = ENOENT;
     return -1;
@@ -323,6 +328,34 @@ int eom_serial_stat(const char *path, linux_stat_t *st) {
   st->nlink = 1;
   st->rdev = ((uint64_t)major << 8) | minor;
   st->blksize = 4096;
+  pthread_mutex_unlock(&g_serial_lock);
+  return 1;
+}
+
+static void serial_device_stat(unsigned index, linux_stat_t *st) {
+  const serial_device *device = &g_serial_devices[index];
+  memset(st, 0, sizeof(*st));
+  st->ino = ((uint64_t)device->major << 32) | device->minor;
+  st->mode = 0020000 | 0660;
+  st->nlink = 1;
+  st->rdev = ((uint64_t)device->major << 8) | device->minor;
+  st->blksize = 4096;
+}
+
+int eom_serial_fstat(int fd, linux_stat_t *st) {
+  if (!st) {
+    errno = EFAULT;
+    return -1;
+  }
+  if (fd < 0 || fd >= EOM_SERIAL_FD_MAX)
+    return 0;
+  pthread_mutex_lock(&g_serial_lock);
+  unsigned short device_id = g_serial_fds[fd].device_id;
+  if (!device_id || device_id > g_serial_count) {
+    pthread_mutex_unlock(&g_serial_lock);
+    return 0;
+  }
+  serial_device_stat(device_id - 1, st);
   pthread_mutex_unlock(&g_serial_lock);
   return 1;
 }

@@ -60,6 +60,8 @@ int main(void) {
   int host_flags = fcntl(fd, F_GETFL);
   assert(host_flags & O_NONBLOCK);
   assert(host_flags & O_APPEND);
+  assert(eom_serial_fstat(fd, &st) == 1);
+  assert(st.rdev == (((uint64_t)188 << 8) | 0));
   assert(eom_serial_fcntl(fd, 3, 0) ==
          (O_RDWR | LINUX_O_NONBLOCK | LINUX_O_APPEND));
   assert(eom_serial_fcntl(fd, 4, O_RDWR) == 0);
@@ -69,6 +71,7 @@ int main(void) {
   assert(duplicate >= 0);
   eom_serial_dup_fd(fd, duplicate);
   assert(eom_serial_is_fd(duplicate));
+  assert(eom_serial_fstat(duplicate, &st) == 1);
   assert(eom_serial_fcntl(duplicate, 3, 0) == O_RDWR);
   eom_serial_close_fd(fd);
   assert(!eom_serial_is_fd(fd));
