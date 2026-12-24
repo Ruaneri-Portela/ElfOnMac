@@ -335,7 +335,7 @@ mrc_status_t mom_shared_cache_map(mom_shared_cache_t *cache) {
             const mom_cache_mapping_t *mapping = &file->mappings[m];
             int prot = PROT_READ;
             if (mapping->initprot & 2) prot |= PROT_WRITE;
-            if (mapping->initprot & 4) prot |= PROT_EXEC;
+            /* Guest x86 code is translated, not executed from this mapping. */
             void *want = (void *)(uintptr_t)mapping->address;
             void *got = mmap(want, mapping->size, prot, MAP_PRIVATE, fd,
                              (off_t)mapping->file_offset);

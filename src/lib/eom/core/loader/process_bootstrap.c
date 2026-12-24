@@ -37,7 +37,7 @@ void eom_bootstrap_auxv(const eom_bootstrap_auxv_params *p) {
   } while (0)
   arc4random_buf(g_aux_random, sizeof(g_aux_random));
   AX(6, p->page_size);            /* AT_PAGESZ: Linux ABI, not host VM */
-  AX(16, bootstrap_hwcap());      /* AT_HWCAP */
+  AX(16, p->hwcap ? p->hwcap : bootstrap_hwcap()); /* AT_HWCAP */
   AX(17, 100);                    /* AT_CLKTCK */
   AX(11, p->uid);                 /* AT_UID */
   AX(12, p->euid);                /* AT_EUID */
@@ -45,11 +45,15 @@ void eom_bootstrap_auxv(const eom_bootstrap_auxv_params *p) {
   AX(14, p->egid);                /* AT_EGID */
   AX(23, 0);                      /* AT_SECURE */
   AX(25, (uint64_t)(uintptr_t)g_aux_random); /* AT_RANDOM */
+  const char *platform = p->platform;
+  if (!platform) {
 #if defined(__aarch64__) || defined(__arm64__)
-  AX(15, (uint64_t)(uintptr_t)"aarch64"); /* AT_PLATFORM */
+    platform = "aarch64";
 #else
-  AX(15, (uint64_t)(uintptr_t)"x86_64");  /* AT_PLATFORM */
+    platform = "x86_64";
 #endif
+  }
+  AX(15, (uint64_t)(uintptr_t)platform); /* AT_PLATFORM */
   AX(31, (uint64_t)(uintptr_t)p->execfn); /* AT_EXECFN */
   AX(3, p->phdr);                 /* AT_PHDR */
   AX(4, p->phent);                /* AT_PHENT */
@@ -66,7 +70,8 @@ void eom_bootstrap_auxv(const eom_bootstrap_auxv_params *p) {
   g_guest_auxv = auxv;
 }
 
-void eom_bootstrap_stack_fixup(void *stack_top, const char *execfn) {
+void eom_bootstrap_stack_fixup(void *stack_top, const char *execfn,
+                               const char *platform) {
 #if defined(__aarch64__)
   /* AT_RANDOM/AT_PLATFORM/AT_EXECFN must be guest addresses. _run_linux_entry
    * reserves EOM_ENTRY_TOP_RESERVE (512) bytes at the top of the stack for
@@ -77,7 +82,7 @@ void eom_bootstrap_stack_fixup(void *stack_top, const char *execfn) {
   enum { EOM_ENTRY_TOP_RESERVE = 512 };
   uint8_t *area = (uint8_t *)stack_top - EOM_ENTRY_TOP_RESERVE;
   memcpy(area, g_aux_random, 16);
-  memcpy(area + 16, "aarch64", 8);
+  snprintf((char *)area + 16, 8, "%s", platform ? platform : "aarch64");
   snprintf((char *)area + 24, EOM_ENTRY_TOP_RESERVE - 24, "%s",
            execfn ? execfn : "");
   uint64_t *auxv = g_auxv;
@@ -89,5 +94,6 @@ void eom_bootstrap_stack_fixup(void *stack_top, const char *execfn) {
 #else
   (void)stack_top;
   (void)execfn;
+  (void)platform;
 #endif
 }

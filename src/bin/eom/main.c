@@ -154,6 +154,31 @@ int main(int argc, const char **argv)
             eng = argv[i++];
             continue;
         }
+        if (!strcmp(a, "--usb")) {
+            if (setenv("EOM_USB_ENABLED", "1", 1) < 0) {
+                perror("EOM_USB_ENABLED");
+                free(filt);
+                return 1;
+            }
+            continue;
+        }
+        if (!strcmp(a, "--gamepad")) {
+            if (setenv("EOM_USB_ENABLED", "1", 1) < 0 ||
+                setenv("EOM_GAMEPAD_ENABLED", "1", 1) < 0) {
+                perror("EOM_GAMEPAD_ENABLED");
+                free(filt);
+                return 1;
+            }
+            continue;
+        }
+        if (!strcmp(a, "--serial")) {
+            if (setenv("EOM_SERIAL_ENABLED", "1", 1) < 0) {
+                perror("EOM_SERIAL_ENABLED");
+                free(filt);
+                return 1;
+            }
+            continue;
+        }
         if (!strncmp(a, "--backend=", 10)) { eng = a + 10; continue; }
         if (!strcmp(a, "--x18")) {
             if (i == argc) { fprintf(stderr, "missing --x18 value\n"); free(filt); return 2; }

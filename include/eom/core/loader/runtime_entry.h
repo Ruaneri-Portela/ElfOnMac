@@ -23,6 +23,8 @@ typedef struct {
   const char *guest_title;
   int use_libc_stub;
   int has_interp;
+  void *interp_base;
+  uint64_t interp_size;
   int64_t interp_bias;
   uint64_t interp_entry;
 } eom_runtime_entry_params;

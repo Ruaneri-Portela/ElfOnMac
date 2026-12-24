@@ -110,7 +110,14 @@ int eom_main_image_load(int argc, const char **argv, int exec_mode,
     close(fd);
     return 1;
   }
-  if (eh.e_machine != arch_machine()) {
+  int eom_fex_x86_guest =
+      eh.e_machine == EM_X86_64 &&
+#if defined(__aarch64__) || defined(__arm64__)
+      getenv("EOM_FEXCORE_PATH") != NULL;
+#else
+      0;
+#endif
+  if (eh.e_machine != arch_machine() && !eom_fex_x86_guest) {
     fprintf(stderr, "[-] wrong architecture: expected %d, got %d\n",
             arch_machine(), eh.e_machine);
     return 1;

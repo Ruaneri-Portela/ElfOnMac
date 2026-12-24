@@ -11,6 +11,7 @@
 #include "eom/guest_process.h"
 #include "eom/linuxfs.h"
 #include "eom/elfonmac.h"
+#include "eom/threading.h"
 #include <time.h>
 #include "eom/elf.h"
 #include "eom/guest_stack.h"
@@ -366,12 +367,25 @@ static __thread struct {
     int flags, onstack;
 } g_altstack;
 
-
 static struct hvf_thread_slot *thread_by_tid(int tid) {
     for (int i = 0; i < HVF_THREAD_MAX; i++)
         if (g_threads[i].used && g_threads[i].tid == tid)
             return &g_threads[i];
     return NULL;
+}
+
+static int hvf_allocate_tid(void) {
+    const int tid_max = 0x3fffffff;
+    if (g_tid_next < 0x100000 || g_tid_next > tid_max)
+        g_tid_next = 0x100000;
+    for (int i = 0; i < HVF_THREAD_MAX + 1; i++) {
+        int tid = g_tid_next++;
+        if (g_tid_next > tid_max)
+            g_tid_next = 0x100000;
+        if (tid != getpid() && !thread_by_tid(tid))
+            return tid;
+    }
+    return -1;
 }
 
 static int hvf_rt_enqueue(int sig, int tid, int code, int pid, int uid,
@@ -1033,6 +1047,32 @@ static int64_t dispatch_guest(struct guest *g, uint64_t nr, uint64_t a0,
         int op = (int)a1 & ~0x180; /* sem PRIVATE/CLOCK_REALTIME */
         struct timespec ts;
         const struct timespec *timeout = NULL;
+        if ((op == FUTEX_LOCK_PI || op == FUTEX_WAIT_REQUEUE_PI) && a3) {
+            p = hvf_span(m, a3, 16, HVF_PAGE_R);
+            if (!p) return -14;
+            int64_t wire[2];
+            memcpy(wire, p, sizeof(wire));
+            if (wire[0] < 0 || wire[1] < 0 || wire[1] >= 1000000000)
+                return -22;
+            ts.tv_sec = (time_t)wire[0];
+            ts.tv_nsec = (long)wire[1];
+            timeout = &ts;
+        }
+        int tid = g_thread_tid ? g_thread_tid : getpid();
+        elf_futex_set_tid(tid);
+        if (op == FUTEX_LOCK_PI || op == FUTEX_UNLOCK_PI ||
+            op == FUTEX_TRYLOCK_PI)
+            return elf_futex_pi(address, op, timeout, tid);
+        if (op == FUTEX_WAIT_REQUEUE_PI || op == FUTEX_CMP_REQUEUE_PI) {
+            uint32_t *target =
+                hvf_span(m, a4, 4, HVF_PAGE_R | HVF_PAGE_W);
+            if (!target) return -14;
+            if (op == FUTEX_WAIT_REQUEUE_PI)
+                return elf_futex_wait_requeue_pi(address, (uint32_t)a2, timeout,
+                                                 target, tid);
+            return elf_futex_requeue_pi(address, (int)a2, (int)a3, target,
+                                        (uint32_t)a5, tid);
+        }
         /* The timeout only exists for WAIT/WAIT_BITSET; Linux ignores x3 for
          * wake ops and musl does not clear it, so parsing it there would
          * reject a valid wake with EFAULT. */
@@ -2048,8 +2088,13 @@ static int hvf_run_loop(struct guest *g, hv_vcpu_t vcpu,
                     result = -11;
                     break;
                 }
-                if (!g_tid_next) g_tid_next = 0x40000000;
-                ts->tid = g_tid_next++;
+                ts->tid = hvf_allocate_tid();
+                if (ts->tid < 0) {
+                    pthread_mutex_unlock(&g_thread_lock);
+                    free(ts);
+                    result = -11;
+                    break;
+                }
                 ts->slot = slot;
                 g_threads[slot].used = 1;
                 g_threads[slot].tid = ts->tid;

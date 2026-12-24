@@ -26,6 +26,7 @@ typedef struct {
   int has_interp;
   int use_libc_stub;
   void *interp_base;
+  uint64_t interp_size;
   int64_t interp_bias;
   uint64_t interp_entry;
 } eom_interp_result;

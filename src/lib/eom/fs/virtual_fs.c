@@ -9,6 +9,8 @@
 #include "eom/guest_paths.h"
 #include "eom/lfs_cursor.h"
 #include "eom/peer_channel.h"
+#include "eom/gamepad.h"
+#include "eom/usb.h"
 #include <pthread.h>
 
 /* Raiz do chroot emulado (definida em linux_syscalls.c): quando presente,
@@ -1527,6 +1529,10 @@ static char *power_supply_value(const char *entry, int *is_dir) {
 /* Gera o conteudo de um arquivo virtual. */
 static int generate(const char *p, char **out, size_t *len, int *is_dir) {
   *is_dir = 0;
+  if (!strcmp(p, "/dev/input"))
+    return eom_gamepad_virtual_generate(p, out, len, is_dir);
+  if (eom_usb_path(p))
+    return eom_usb_virtual_generate(p, out, len, is_dir);
   /* /dev/x11, /dev/pulseaudio and /dev/wayland are virtual directories: their
    * entries come from the path resolver masks, never from symlinks on disk. */
   if (!strcmp(p, "/dev/x11") || !strcmp(p, "/dev/pulseaudio") ||
@@ -3193,6 +3199,12 @@ int lfs_stat(const char *path, linux_stat_t *st) {
   path = resolve_path(path);
   if (!path || !is_virtual_path(path))
     return -1;
+  int usb_stat = eom_usb_virtual_stat(path, st);
+  if (usb_stat != 0)
+    return usb_stat < 0 ? -1 : 0;
+  int gamepad_stat = eom_gamepad_virtual_stat(path, st);
+  if (gamepad_stat != 0)
+    return gamepad_stat < 0 ? -1 : 0;
   /* diretorios /proc/<pid> */
   if (!strncmp(path, "/proc/", 6)) {
     const char *q = path + 6;
@@ -3303,6 +3315,11 @@ long lfs_getdents(int fd, void *buf, long count) {
   int all_dirs=!strcmp(f->path,"/sys/block")||
                !strcmp(f->path,"/sys/class/block")||
                !strcmp(f->path,"/sys/dev/block");
+  int usb_dirs = !strcmp(f->path, "/sys/bus/usb/devices") ||
+                 !strcmp(f->path, "/dev/bus/usb") ||
+                 (!strncmp(f->path, "/dev/bus/usb/", 13) &&
+                  !strchr(f->path + 13, '/'));
+  int gamepad_devices = !strcmp(f->path, "/dev/input");
   if (getenv("LFS_DEBUG"))
     fprintf(stderr, "[LFS] getdents %s pos=%zu len=%zu\n", f->path, f->pos,
             f->len);
@@ -3311,13 +3328,15 @@ long lfs_getdents(int fd, void *buf, long count) {
   while(f->pos<f->len){
     const char *p=f->data+f->pos,*e=memchr(p,'\n',f->len-f->pos);
     size_t n=e?(size_t)(e-p):f->len-f->pos;
-    int isdir=all_dirs||(!fdinfo_dir&&((n==4&&!memcmp(p,"self",4))||(n&&p[0]>='0'&&p[0]<='9')));
+    int isdir=all_dirs||usb_dirs||
+              (!fdinfo_dir&&((n==4&&!memcmp(p,"self",4))||
+                             (n&&p[0]>='0'&&p[0]<='9')));
     static const char *dirs[]={"devices","kernel","class","dev","system","cpu","cpu0","net","block","char","task","fd"};
     for(size_t k=0;k<sizeof(dirs)/sizeof(*dirs);k++)
       if(strlen(dirs[k])==n&&!memcmp(p,dirs[k],n))isdir=1;
     long rc=eom_lfs_dirent(f->data,f->len,&f->pos,
                            buf?(unsigned char *)buf+used:NULL,(size_t)(count-used),
-                           all_dirs?10:(isdir?4:0));
+                           all_dirs?10:(gamepad_devices?2:(isdir?4:0)));
     if(rc<0)return used?used:-1;
     if(!rc)break;
     used+=rc;

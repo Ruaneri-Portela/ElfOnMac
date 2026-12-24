@@ -15,13 +15,18 @@ typedef struct {
   uint64_t entry;     /* AT_ENTRY */
   uint32_t uid, euid, gid, egid;
   const char *execfn; /* AT_EXECFN */
+  const char *platform;
+  uint64_t hwcap;
 } eom_bootstrap_auxv_params;
+
+extern const uint64_t *g_guest_auxv;
 
 /* Build the initial auxv and publish it as g_guest_auxv. */
 void eom_bootstrap_auxv(const eom_bootstrap_auxv_params *p);
 
 /* On AArch64, relocate AT_RANDOM/AT_PLATFORM/AT_EXECFN into the reserved area
  * at the top of the guest stack so they are guest addresses. */
-void eom_bootstrap_stack_fixup(void *stack_top, const char *execfn);
+void eom_bootstrap_stack_fixup(void *stack_top, const char *execfn,
+                               const char *platform);
 
 #endif

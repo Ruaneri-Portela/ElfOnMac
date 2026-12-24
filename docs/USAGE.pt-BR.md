@@ -29,6 +29,7 @@ O build preserva o esquema `@loader_path/lib`. `scripts/bundle.sh` é um auxilia
 
 ```text
 eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
+         [--usb] [--gamepad] [--serial]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -46,6 +47,9 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio
 | `--gpu` | Monta os shims gráficos em `/run/eom/gl`, ativa o OpenGL/OpenCL na GPU do host e expõe Vulkan/MoltenVK e OpenAL quando presentes. Usa `ELFONMAC_LIB_PATH` ou `modules/gpu` ao lado do launcher. Implícito em `--x11` a menos que `EOM_NO_GPU=1`; `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` escolhem um ICD Vulkan específico (MoltenVK ou KosmicKrisp) |
 | `--vaapi` | Monta os shims em `/run/eom/vaapi` e configura o libva para carregar o driver VideoToolbox. Usa `modules/va` ao lado do launcher ou `ELFONMAC_VAAPI_LIB_PATH` |
 | `--sensors` | Expõe sensores do host no `/sys` do convidado: a bateria em `/sys/class/power_supply` e temperaturas/ventoinhas do AppleSMC em `/sys/class/hwmon/hwmon0` (`applesmc`). Desligado por padrão; sem ele nenhuma das árvores é gerada |
+| `--usb` | Enumera dispositivos USB do host em `/dev/bus/usb` e `/sys/bus/usb/devices`; expõe transferências usbdevfs control/bulk/interrupt/isochronous e URBs via IOKit. A captura/posse pode falhar se o macOS ou outro processo já controlar o dispositivo |
+| `--gamepad` | Expõe controles HID compatíveis como dispositivos Linux `/dev/input/eventN`, com eventos de botões, eixos e direcional. Também ativa `--usb`; a API legada `/dev/input/jsN` não está implementada |
+| `--serial` | Mapeia portas host `/dev/cu.*` reconhecidas como USB/serial/modem para `/dev/ttyUSBn` ou `/dev/ttyACMn`. A enumeração é um snapshot na inicialização e identifica padrões comuns nos nomes USB/serial |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
 | `--backend native\|hvf` | Seleciona a engine de execução (padrão `native`). `hvf` é o runner experimental ARM64 sobre Hypervisor.framework, disponível em builds Apple Silicon com `EOM_ENABLE_HVF` (ligado por padrão); aceita apenas `--root`/`--chroot` e rejeita outras opções do loader |
@@ -57,6 +61,11 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio
 | `--` | Encerra a leitura das opções do loader |
 
 Opções com valor também aceitam a forma `--opcao=valor`.
+
+O encaminhamento USB e de controles é opt-in. O backend USB usa IOKit e pode
+precisar de acesso exclusivo ao dispositivo; as regressões com backend falso
+não validam transferências em hardware. O serial usa diretamente o endpoint
+`/dev/cu.*` do host e segue as permissões do macOS.
 
 Com o XQuartz aberto, use `--x11` para iniciar um aplicativo X11 em uma raiz
 emulada. Por exemplo, com o HardInfo2 e um pacote de fontes como `font-dejavu`

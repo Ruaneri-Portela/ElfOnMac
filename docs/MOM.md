@@ -5,8 +5,9 @@
 MachOnMac is the macOS-intel compatibility personality. Its kernel-independent
 core is the shared library `libmom.dylib` (incubated under `src/lib/mom/`) and
 the `mom` executable is a separate launcher. MOM loads Mach-O images and runs
-them on an execution engine provided by MacRuntimeCore; on an Apple Silicon
-host an x86-64 guest needs the FEX backend, which is not ported yet.
+them on an execution engine provided by MacRuntimeCore. On Apple Silicon,
+x86_64 and i386 guest instructions can run through the optional FEXCore-Darwin
+backend, but full macOS application compatibility is not implemented yet.
 
 ## What works today
 
@@ -16,7 +17,7 @@ host an x86-64 guest needs the FEX backend, which is not ported yet.
 | Universal binaries | `FAT_MAGIC` and `FAT_MAGIC_64`, slice selection by CPU type |
 | Load commands | Segments/sections, dylibs, dylinker, `LC_MAIN`, `LC_UNIXTHREAD` (x86-64, i386, ARM64), `LC_BUILD_VERSION` |
 | Image mapping | Whole-image reservation, segment copy, per-host-page union protection |
-| Execution | Native same-ISA backend only: a freestanding ARM64 Mach-O runs end to end through `mom run` |
+| Execution | Freestanding ARM64 natively and x86_64/i386 through optional FEXCore-Darwin; this does not imply full app support |
 | Guest stack | Dedicated 1 MiB stack with a Darwin initial-stack layout, assembly handoff |
 | Guest fd table | Host descriptor ownership, lowest-free guest fd, dup/dup2, fd flags, stdio setup |
 | BSD syscall dispatch | `read`, `write`, `open`, `close`, `lseek`, `access`, `mkdir`, `unlink`, `chdir`, `rmdir`, `getpid`, `getppid`, `getuid`, `geteuid`, `exit`; everything else fails with `ENOSYS` instead of being forwarded |
@@ -26,7 +27,7 @@ host an x86-64 guest needs the FEX backend, which is not ported yet.
 | FEX backend ABI | `include/mom/fex_backend.h`: versioned plug-in contract with guest memory and syscall host callbacks; real adapter when `MOM_FEXCORE_ROOT` is configured, mock-covered otherwise |
 | Guest TLS | Per-thread FS block with a bump allocator; loaded shims get their TLV descriptors allocated, initialized from `__thread_data`, and their thunk resolved to `__tls_get_addr`. libSystem's own TLV bootstrap is still incomplete |
 | dyld environment | `dyld_all_image_infos` (version 18) published for all mapped cache images, with the image table and shared-cache base |
-| x86-64/i386 execution | x86-64: freestanding, import-free leaf executables (`/usr/bin/true`) and `/bin/echo` with the libSystem shim; i386: a 32-bit Mach-O fixture executes through a 4 GiB guest rebase window (the host reserves the low 4 GiB). Full i386 dyld/libSystem guests still need work |
+| x86-64/i386 execution | x86-64: freestanding, import-free leaf executables (`/usr/bin/true`) and `/bin/echo` with the libSystem shim; i386: a 32-bit Mach-O fixture executes through a 4 GiB guest rebase window (the host reserves the low 4 GiB). Real app bundles, dyld/libSystem, and Cocoa frameworks are not supported yet |
 | dyld, dylibs, libSystem | Minimal dyld: loads multiple guest dylibs, binds indirect symbol pointers and walks chained fixups (`PTR_64`/`PTR_64_OFFSET`); a freestanding libSystem shim covers common imports. Real libSystem and lazy binding are not implemented |
 | Commpage | x86-64 data-page layout (signature, version 14, CPU/memory/page-size, monotonic time base) implemented and tested; the ABI address `0x7fffffe00000` is reserved by arm64 macOS, so MOM maps a high-address window and rewrites absolute guest references to it (verified with a fixture). Real libSystem bootstrap is not implemented |
 | dyld shared cache | Read-only addressing of the x86_64 Rosetta cache (main file plus subcaches, image table, cross-mapping reads). Image extraction and real libSystem loading are not implemented |
@@ -39,13 +40,18 @@ host an x86-64 guest needs the FEX backend, which is not ported yet.
 ./build/mom inspect --cpu i386 <file>      # pick a universal slice
 ./build/mom run --dry-run <file>           # map the image, print entry/engine
 ./build/mom run <freestanding-macho>       # execute on a matching host ISA
+./build/mom run --cpu i386 /Applications/Example.app
 ```
 
 `inspect` and the loader never need an execution engine. `run` executes
 freestanding images, import-free dynamic executables and, when
 `MOM_LIBSYSTEM_SHIM` points at a guest libSystem dylib, dynamically linked
 Intel binaries such as `/bin/echo` (ARM64 natively, x86-64 through
-FEXCore-Darwin). Images with unresolved imports are refused without a shim.
+FEXCore-Darwin). For an `.app` path, MOM reads `Contents/Info.plist` and runs
+its `CFBundleExecutable`; this resolves the bundle entry point only and does
+not yet provide dyld, framework search paths, or a Cocoa application runtime.
+Images with unresolved imports are refused without a shim or mapped shared
+cache.
 
 ## Building the FEXCore-Darwin backend
 
@@ -78,8 +84,9 @@ cmake --build build --target momfex mom_cli
   the union of their protections instead of one segment silently winning.
 - The address space is identity mapped inside the process and placed at a
   slide chosen to avoid the host image, dyld shared cache and libraries.
-- Guest code is only entered for the host ISA today. The engine and
-  personality ABIs are separate so the same Mach-O loader can drive FEX later.
+- The engine and personality ABIs are separate. The optional FEX adapter
+  executes x86_64/i386 guest code on ARM64, while the native engine handles
+  same-ISA images; neither path currently supplies the complete macOS GUI ABI.
 - dyld currently loads guest dylibs and binds the main image's indirect
   symbol pointers and chained fixups (`DYLD_CHAINED_PTR_64` and
   `DYLD_CHAINED_PTR_64_OFFSET`, import formats 1-3, uncompressed symbols).
@@ -110,6 +117,15 @@ cmake --build build --target momfex mom_cli
   code buffer`. Execution is unaffected, but the JIT guard page should be
   fixed upstream.
 
+## External references
+
+| Project | Relevance and boundary |
+| --- | --- |
+| [mac32](https://github.com/Shagulka/mac32) | Reference for launching 32-bit macOS applications through a 64-bit process under Rosetta, with LDT and ABI thunks. This is a separate execution strategy, not an existing MOM backend or evidence that MOM currently opens i386 apps. |
+| [elftrans](https://github.com/PureDarwin/PureDarwin/tree/main/src/Tools/elftrans) | Reference for using FEXCore to execute Linux x86-64 guests and keeping Linux syscall translation in the embedder. It does not provide the Darwin application ABI needed by MOM. |
+| [elfuse](https://github.com/sysprog21/elfuse) and [alvm](https://github.com/mathetake/alvm) | Linux guest-runtime references: elfuse combines Hypervisor.framework, Rosetta and user-space Linux syscall handling; alvm is a smaller ARM64/HVF experiment. Neither implements macOS app compatibility. |
+| [daisy](https://github.com/nullmoth/daisy) | Reference for conversion and repackaging of legacy applications, not interactive CPU emulation or a substitute for MOM's Darwin runtime. |
+
 ## Tests
 
 ```sh
@@ -138,6 +154,11 @@ ctest --test-dir build -R 'mom_' --output-on-failure
   shim and runs the x86-64 fixture (`SHIM-OK`).
 - `mom_exec_echo`: runs the real Intel `/bin/echo hello-from-mom` through the
   loader, minimal dyld, shim and FEX.
+- `mom_exec_i386`: builds and runs a freestanding i386 Mach-O through FEX with
+  the 4 GiB guest rebase window; this is not a full app test.
 - `mom_exec_hello`: builds a freestanding ARM64 Mach-O fixture that exercises
   write, open, close, a failing double close and exit through the personality,
   then checks its output (`MOM-OK`).
+- `mom_exec_hello_app`: runs the ARM64 fixture from a minimal `.app` bundle,
+  verifying `CFBundleExecutable` resolution through the CLI; it is not a GUI
+  application test.

@@ -6,6 +6,8 @@
 #include "eom/guest_limits.h"
 #include "eom/guest_root_session.h"
 #include "eom/linuxfs.h"
+#include "eom/gamepad.h"
+#include "eom/serial.h"
 #include "eom/core/loader/thread_pointer.h"
 
 #include <errno.h>
@@ -27,6 +29,10 @@ int eom_process_init(int argc, const char **argv, int exec_mode,
    * o loader quando o shell convidado manipula o foreground. */
   elfonmac_verbose = getenv("ELFONMAC_VERBOSE") != NULL;
   eom_thread_pointer_init();
+  if (eom_serial_warm() < 0)
+    die("serial device enumeration");
+  if (eom_gamepad_initialize() < 0)
+    die("gamepad initialization");
   g_loader_path = loader_path;
   if (argc > 1 && !exec_mode)
     g_guest_elf = argv[1];

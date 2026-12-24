@@ -80,6 +80,33 @@ if(APPLE AND TARGET mom)
     set_tests_properties(mom_exec_hello PROPERTIES
       FIXTURES_REQUIRED mom_hello TIMEOUT 30
       PASS_REGULAR_EXPRESSION "MOM-OK")
+
+    set(MOM_HELLO_APP "${CMAKE_CURRENT_BINARY_DIR}/MOMHello.app")
+    set(MOM_HELLO_APP_EXECUTABLE
+      "${MOM_HELLO_APP}/Contents/MacOS/MOMHello")
+    file(MAKE_DIRECTORY "${MOM_HELLO_APP}/Contents/MacOS")
+    file(WRITE "${MOM_HELLO_APP}/Contents/Info.plist"
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<plist version=\"1.0\"><dict>"
+      "<key>CFBundleExecutable</key><string>MOMHello</string>"
+      "<key>CFBundlePackageType</key><string>APPL</string>"
+      "</dict></plist>\n")
+    add_custom_command(OUTPUT "${MOM_HELLO_APP_EXECUTABLE}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${MOM_HELLO}" "${MOM_HELLO_APP_EXECUTABLE}"
+      DEPENDS "${MOM_HELLO}"
+      COMMENT "Building the Mach-O app-bundle fixture"
+      VERBATIM)
+    add_custom_target(mom_hello_app_fixture
+      DEPENDS "${MOM_HELLO_APP_EXECUTABLE}")
+    add_test(NAME mom_hello_app_build COMMAND
+      ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_hello_app_fixture)
+    set_tests_properties(mom_hello_app_build PROPERTIES
+      FIXTURES_REQUIRED mom_hello FIXTURES_SETUP mom_hello_app TIMEOUT 120)
+    add_test(NAME mom_exec_hello_app COMMAND mom_cli run "${MOM_HELLO_APP}")
+    set_tests_properties(mom_exec_hello_app PROPERTIES
+      FIXTURES_REQUIRED mom_hello_app TIMEOUT 30
+      PASS_REGULAR_EXPRESSION "MOM-OK")
   endif()
 
   # Intel guest fixture: executes only when the FEXCore-Darwin adapter is built.
@@ -274,6 +301,12 @@ eom_regression(guest_root_session guest_root_session_test.c
 eom_regression(guest_vm guest_vm_test.c ${EOM_ROOT}/src/lib/eom/sys/virtual_memory.c)
 eom_regression(subpage_vm subpage_vm_test.c ${EOM_ROOT}/src/lib/eom/sys/virtual_memory.c)
 eom_regression(lfs_cursor lfs_cursor_test.c)
+eom_regression(usb_passthrough usb_passthrough_test.c
+  ${EOM_ROOT}/src/lib/eom/fs/usb_passthrough.c)
+eom_regression(serial_passthrough serial_passthrough_test.c
+  ${EOM_ROOT}/src/lib/eom/fs/serial_passthrough.c)
+eom_regression(gamepad_input gamepad_test.c
+  ${EOM_ROOT}/src/lib/eom/fs/gamepad.c)
 eom_regression(guest_paths guest_paths_test.c ${EOM_ROOT}/src/lib/eom/fs/path_resolver.c
   ${EOM_ROOT}/src/lib/eom/fs/drm_device.c)
 eom_regression(drm_device drm_device_test.c ${EOM_ROOT}/src/lib/eom/fs/drm_device.c)
@@ -683,6 +716,32 @@ if(EOM_ZIG AND EOM_GUEST_TARGET)
       set_tests_properties(${g}_regression PROPERTIES
         FIXTURES_REQUIRED futex_guests TIMEOUT 90)
     endforeach()
+    if(EOM_ENABLE_HVF)
+      set(EOM_HVF_PI_GUEST "${CMAKE_CURRENT_BINARY_DIR}/hvf_pi_futex_guest.elf")
+      add_custom_command(
+        OUTPUT "${EOM_HVF_PI_GUEST}"
+        COMMAND ${EOM_ZIG} cc -target "${EOM_GUEST_TARGET}" -static -O1 -pthread
+                -o "${EOM_HVF_PI_GUEST}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hvf_pi_futex_guest.c"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hvf_pi_futex_guest.c"
+        COMMENT "Building the HVF PI futex probe"
+        VERBATIM)
+      add_custom_target(hvf_pi_futex_guest_elf DEPENDS "${EOM_HVF_PI_GUEST}")
+      add_test(NAME hvf_pi_futex_guest_build
+        COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}"
+                --target hvf_pi_futex_guest_elf)
+      set_tests_properties(hvf_pi_futex_guest_build PROPERTIES
+        FIXTURES_SETUP hvf_pi_futex_guest TIMEOUT 300)
+      add_test(NAME hvf_pi_futex_regression COMMAND
+        $<TARGET_FILE:eom_cli> --backend=hvf "${EOM_HVF_PI_GUEST}")
+      set_tests_properties(hvf_pi_futex_regression PROPERTIES
+        FIXTURES_REQUIRED hvf_pi_futex_guest TIMEOUT 90)
+      add_test(NAME hvf_pi_requeue_regression COMMAND
+        $<TARGET_FILE:eom_cli> --backend=hvf
+        "${CMAKE_CURRENT_BINARY_DIR}/pi_requeue_guest.elf")
+      set_tests_properties(hvf_pi_requeue_regression PROPERTIES
+        FIXTURES_REQUIRED futex_guests TIMEOUT 90)
+    endif()
   endif()
 
   # Signal/ucontext fidelity probes: masks and 64-bit sigsets, SA_RESTART,

@@ -11,7 +11,7 @@ emulated, always because the Darwin host does not expose an equivalent.
 | Engine | Status |
 | --- | --- |
 | `native` arm64 (default) | Full loader; syscalls through rewritten `svc` sites |
-| `hvf` arm64 (experimental) | Hypervisor.framework; forwards a small syscall set (stdio, getpid/gettid, exit). Selected with `--backend=hvf` |
+| `hvf` arm64 (experimental) | Hypervisor.framework; reviewed ELF, filesystem, process, thread, signal, time and socket syscall subsets. Selected with `--backend=hvf`; see the [HVF status and limits](../src/lib/eom/engine/hvf/arm64/README.md) |
 | `native` amd64 | Built on x86-64 hosts; requires x86-64 Capstone and X11 |
 
 ## Implemented syscall families
@@ -35,6 +35,12 @@ emulated, always because the Darwin host does not expose an equivalent.
 | rseq | Registration with a real `cpu_id`; `rseq_cs` abort on signal delivery |
 | Keyrings | `add_key`, `request_key`, `keyctl` over in-memory session/process/thread keyrings |
 | Futex | Classic futex, `futex_waitv`, `futex_wait`/`wake`/`requeue` (new ABI) |
+
+The HVF backend also routes `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`,
+`FUTEX_TRYLOCK_PI`, `FUTEX_WAIT_REQUEUE_PI`, and `FUTEX_CMP_REQUEUE_PI`
+through the shared futex implementation. This models lock ownership and
+handoff, not host scheduler priority boosting; robust owner-death semantics
+remain incomplete.
 
 ## Documented subsets
 

@@ -9,6 +9,7 @@
 #include "eom/nethelper.h"
 #include "eom/core/loader/process_bootstrap.h"
 #include "eom/core/loader/process_title.h"
+#include "eom/fex_backend.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
@@ -23,9 +24,96 @@
 
 #define GUEST_HEAP_SIZE (64ULL * 1024 * 1024)
 #define GUEST_MMAP_ARENA_SIZE_LOCAL (512ULL * 1024 * 1024)
+#define EOM_X86_64_HWCAP \
+  ((1ULL << 0) | (1ULL << 4) | (1ULL << 8) | (1ULL << 15) | \
+   (1ULL << 23) | (1ULL << 24) | (1ULL << 25) | (1ULL << 26))
 
 extern void *g_guest_stack_top;
 extern uintptr_t g_host_tp;
+extern const char **g_guest_envp;
+extern int g_guest_envc;
+
+static uint64_t eom_fex_dispatch_syscall(void *context, uint64_t number,
+                                         const uint64_t args[6],
+                                         eom_fex_syscall_result_t *out) {
+  (void)context;
+  if (!out) return (uint64_t)-38;
+  out->error = 0;
+  out->exited = 0;
+  out->exit_code = 0;
+  out->value = 0;
+  if (getenv("EOM_FEX_DEBUG"))
+    fprintf(stderr, "[eomfex] syscall %llu r0=%#llx r1=%#llx r2=%#llx\n",
+            (unsigned long long)number,
+            (unsigned long long)args[0],
+            (unsigned long long)args[1],
+            (unsigned long long)args[2]);
+  switch (number) {
+  case 0:
+    out->value = (uint64_t)os_read((long)args[0], (long)args[1], (long)args[2]);
+    break;
+  case 1:
+    out->value = (uint64_t)os_write((long)args[0], (long)args[1], (long)args[2]);
+    break;
+  case 2:
+    out->value = (uint64_t)os_open(-100, (long)args[0], (long)args[1],
+                                   (long)args[2]);
+    break;
+  case 3:
+    out->value = (uint64_t)os_close((long)args[0]);
+    break;
+  case 5:
+    out->value = (uint64_t)os_fstat((long)args[0], (long)args[1]);
+    break;
+  case 8:
+    out->value = (uint64_t)os_lseek((long)args[0], (long)args[1],
+                                    (long)args[2]);
+    break;
+  case 9:
+    out->value = (uint64_t)(uintptr_t)os_mmap((long)args[0], (long)args[1],
+                                               (long)args[2], (long)args[3],
+                                               (long)args[4], (long)args[5]);
+    break;
+  case 10:
+    out->value = (uint64_t)os_mprotect((long)args[0], (long)args[1],
+                                       (long)args[2]);
+    break;
+  case 11:
+    out->value = (uint64_t)os_munmap((long)args[0], (long)args[1]);
+    break;
+  case 12:
+    out->value = (uint64_t)(uintptr_t)os_brk((long)args[0]);
+    break;
+  case 39:
+    out->value = (uint64_t)os_getpid();
+    break;
+  case 60:
+  case 231:
+    out->exited = 1;
+    out->exit_code = (int32_t)args[0];
+    break;
+  case 63:
+    out->value = (uint64_t)os_uname((long)args[0]);
+    break;
+  case 110:
+    out->value = (uint64_t)hook_getppid();
+    break;
+  case 257:
+    out->value = (uint64_t)os_open((long)args[0], (long)args[1],
+                                   (long)args[2], (long)args[3]);
+    break;
+  case 262:
+    out->value = (uint64_t)os_fstatat((long)args[0], (long)args[1],
+                                      (long)args[2], (long)args[3]);
+    break;
+  default:
+    out->value = (uint64_t)-38;
+    break;
+  }
+  if (out->value >= (uint64_t)-4095)
+    out->error = (int32_t)-(int64_t)out->value;
+  return out->value;
+}
 
 /* Fatal loader error in host context (same contract as loader.c's die). */
 static void die(const char *msg) {
@@ -48,6 +136,8 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
   const char *guest_title = params->guest_title;
   int use_libc_stub = params->use_libc_stub;
   int has_interp = params->has_interp;
+  void *interp_base = params->interp_base;
+  uint64_t interp_size = params->interp_size;
   int64_t interp_bias = params->interp_bias;
   uint64_t interp_entry = params->interp_entry;
 
@@ -152,7 +242,7 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
   if (has_interp && !getenv("LD_BIND_NOW"))
     setenv("LD_BIND_NOW", "1", 1);
 
-  /* auxv inicial (ABI Linux AArch64) */
+  /* Build an auxv matching the guest ISA; FEX guests use the x86-64 ABI. */
   uint64_t phdr_vaddr = lo + eh.e_phoff;
   for (int i = 0; i < eh.e_phnum; i++) {
     Elf64_Phdr ph;
@@ -162,6 +252,8 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
       break;
     }
   }
+  const char *guest_platform =
+      eh.e_machine == EM_X86_64 ? "x86_64" : "aarch64";
   eom_bootstrap_auxv_params bp = {
       .page_size = g_guest_page_size,
       .phdr = (uint64_t)base + (phdr_vaddr - lo),
@@ -174,6 +266,8 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
       .gid = (uint32_t)hook_getgid(),
       .egid = (uint32_t)hook_getegid(),
       .execfn = g_guest_elf ? g_guest_elf : guest_argv[0],
+      .platform = guest_platform,
+      .hwcap = eh.e_machine == EM_X86_64 ? EOM_X86_64_HWCAP : 0,
   };
   eom_bootstrap_auxv(&bp);
   lfs_set_context(g_guest_elf ? g_guest_elf : argv[1], guest_argv,
@@ -192,9 +286,11 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
   close(fd);
 
   /* Give the guest an independent stack; never reuse the host C stack. */
+  void *guest_stack_base = NULL;
+  size_t guest_stack_size = 0;
 #if defined(__aarch64__) || defined(__arm64__)
   {
-    const size_t guest_stack_size = eom_guest_stack_bytes(16ULL * 1024 * 1024);
+    guest_stack_size = eom_guest_stack_bytes(16ULL * 1024 * 1024);
     int stack_exec = eom_guest_stack_exec();
     void *guest_stack = mmap(NULL, guest_stack_size,
                              PROT_READ | PROT_WRITE | (stack_exec ? PROT_EXEC : 0),
@@ -206,6 +302,7 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
     }
     if (guest_stack == MAP_FAILED)
       die("mmap guest stack");
+    guest_stack_base = guest_stack;
     g_guest_stack_top = (uint8_t *)guest_stack + guest_stack_size;
   }
 #endif
@@ -219,7 +316,8 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
   sys_icache_invalidate((void *)base, (size_t)(hi - lo));
 #if defined(__aarch64__)
   eom_bootstrap_stack_fixup(g_guest_stack_top,
-                            g_guest_elf ? g_guest_elf : guest_argv[0]);
+                            g_guest_elf ? g_guest_elf : guest_argv[0],
+                            guest_platform);
 #endif
   if (getenv("EOM_DEMAND_STACK") && g_guest_stack_top)
     eom_demand_guard((uint8_t *)g_guest_stack_top - 16ULL * 1024 * 1024,
@@ -309,6 +407,53 @@ int eom_runtime_enter(const eom_runtime_entry_params *params) {
       else if (elfonmac_verbose)
         fprintf(stderr, "[+] guard RO em %#lx\n", (unsigned long)ad);
     }
+  }
+  if (eh.e_machine == EM_X86_64 && getenv("EOM_FEXCORE_PATH")) {
+    eom_fex_backend_t *backend = NULL;
+    if (eom_fex_backend_open(NULL, &backend) == 0 &&
+        eom_fex_backend_abi(backend) == EOM_FEX_ABI_VERSION) {
+      int exit_status = 0;
+      eom_fex_config_t config = {
+          .abi_version = EOM_FEX_ABI_VERSION,
+          .entry = (uint64_t)(uintptr_t)entry,
+          .guest_entry = eh.e_entry,
+          .stack_pointer = (uint64_t)(uintptr_t)g_guest_stack_top - 512,
+          .stack_base = (uint64_t)(uintptr_t)guest_stack_base,
+          .stack_size = guest_stack_size,
+          .image_base = (uint64_t)(uintptr_t)base,
+          .image_guest_base = lo,
+          .image_size = hi - lo,
+          .interp_base = (uint64_t)(uintptr_t)interp_base,
+          .interp_size = interp_size,
+          .needs_rebase = 1,
+          .rebase = (uint64_t)(int64_t)((uintptr_t)base - lo),
+          .tls_base = 0,
+          .guest_argc = guest_argc,
+          .guest_argv = guest_argv,
+          .guest_envc = g_guest_envc,
+          .guest_envp = g_guest_envp,
+          .guest_auxv = g_guest_auxv,
+          .guest_auxv_words = 80,
+          .exit_status = &exit_status,
+          .dispatch_syscall = eom_fex_dispatch_syscall,
+          .syscall_context = NULL,
+      };
+      if (getenv("EOM_FEX_DEBUG"))
+        fprintf(stderr,
+                "[eomfex] config image=%#llx image_size=%#llx stack=%#llx-%#llx\n",
+                (unsigned long long)config.image_base,
+                (unsigned long long)config.image_size,
+                (unsigned long long)config.stack_base,
+                (unsigned long long)(config.stack_base + config.stack_size));
+      int rc = eom_fex_backend_run(backend, &config);
+      eom_fex_backend_close(backend);
+      if (rc == 0) return exit_status;
+      fprintf(stderr, "[-] EOM FEX runtime failed: %d\n", rc);
+      return 1;
+    }
+    fprintf(stderr, "[-] EOM FEX backend unavailable or incompatible\n");
+    eom_fex_backend_close(backend);
+    return 1;
   }
   arch_enter(entry, guest_argc, guest_argv);
   return 0;

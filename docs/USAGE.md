@@ -29,6 +29,7 @@ The build retains the `@loader_path/lib` scheme. `scripts/bundle.sh` is a legacy
 
 ```text
 eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio] [--wayland] [--gpu] [--vaapi] [--sensors]
+         [--usb] [--gamepad] [--serial]
          [--net IFACE[,IFACE...]] [--block DEV[,DEV...]] [--backend native|hvf]
          [--chroot-hard MODE] [--tmp DIR]
          [--libc-stub | --no-libc-stub] [--] ELF [args...]
@@ -46,6 +47,9 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio
 | `--gpu` | Bind the guest GPU shims at `/run/eom/gl`, enable host GPU OpenGL/OpenCL and expose Vulkan/MoltenVK and OpenAL when present. Uses `ELFONMAC_LIB_PATH` or `modules/gpu` beside the launcher. Implied by `--x11` unless `EOM_NO_GPU=1`; `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` select a specific Vulkan ICD (MoltenVK or KosmicKrisp) |
 | `--vaapi` | Bind the VA-API shims at `/run/eom/vaapi` and configure libva to load the VideoToolbox driver. Uses `modules/va` beside the launcher or `ELFONMAC_VAAPI_LIB_PATH` |
 | `--sensors` | Expose host sensors in the guest `/sys`: the battery under `/sys/class/power_supply` and AppleSMC temperatures/fans as `/sys/class/hwmon/hwmon0` (`applesmc`). Off by default; without it neither tree is generated |
+| `--usb` | Enumerate host USB devices in `/dev/bus/usb` and `/sys/bus/usb/devices`; expose usbdevfs control/bulk/interrupt/isochronous transfers and URBs through IOKit. Device capture/seize can fail if macOS or another process owns the device |
+| `--gamepad` | Expose matched host HID game controllers as Linux `/dev/input/eventN` devices with button, axis and d-pad events. Also enables `--usb`; the legacy `/dev/input/jsN` API is not implemented |
+| `--serial` | Map recognized host `/dev/cu.*` USB/serial/modem ports to `/dev/ttyUSBn` or `/dev/ttyACMn`. Enumeration is a startup snapshot and matches common USB/serial naming patterns |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
 | `--block DEV[,DEV...]` | Expose only these block devices in the guest `/dev` (`all`, `none`; repeatable). Default inside `--root`: none |
 | `--backend native\|hvf` | Select the execution engine (default `native`). `hvf` is the experimental ARM64 Hypervisor.framework runner, available on Apple Silicon builds with `EOM_ENABLE_HVF` (on by default); it accepts only `--root`/`--chroot` and rejects other loader options |
@@ -57,6 +61,11 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio
 | `--` | End loader option parsing |
 
 Value options also accept the `--option=value` form.
+
+USB and gamepad forwarding are opt-in. The USB backend uses IOKit and may
+require exclusive access to a device; hardware transfers have not been
+validated by the portable fake-backend regressions. Serial access uses the
+host's `/dev/cu.*` endpoint directly and is subject to host permissions.
 
 With XQuartz running, launch an X11 application from an emulated root using
 `--x11`. For example, if HardInfo2 and a font package such as `font-dejavu`

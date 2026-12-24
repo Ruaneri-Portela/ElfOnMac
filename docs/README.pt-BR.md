@@ -15,6 +15,7 @@ Leia [Uso](USAGE.pt-BR.md) primeiro para compilar e executar um convidado. A mat
 | Carregamento ELF, stack inicial e ABI de syscall | [Inicialização](PROCESS_STARTUP.pt-BR.md) |
 | Famílias de syscall e subconjuntos documentados | [Cobertura de syscalls](SYSCALL_COVERAGE.pt-BR.md) |
 | Suporte, resultados históricos e roteiro | [Compatibilidade](COMPATIBILITY.pt-BR.md) |
+| Paridade de recursos do elfuse e lacunas de implementação | [Paridade elfuse](ELFUSE_PARITY.pt-BR.md) |
 | Revisão de paridade com o elftrans e matriz de lacunas | [Paridade elftrans](ELFTRANS_PARITY.md) |
 | Estado e limites da vinculação OpenCL | [OpenCL](OPENCL.pt-BR.md) |
 | Notas e acompanhamentos da auditoria do runtime | [Auditoria do runtime](RUNTIME_AUDIT.pt-BR.md) |

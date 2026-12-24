@@ -15,6 +15,7 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | ELF loading, initial stack and syscall ABI | [Process startup](PROCESS_STARTUP.md) |
 | Syscall families and documented subsets | [Syscall coverage](SYSCALL_COVERAGE.md) |
 | Current support, historical results and roadmap | [Compatibility](COMPATIBILITY.md) |
+| elfuse feature parity and implementation gaps | [elfuse parity](ELFUSE_PARITY.md) |
 | elftrans parity review and gap matrix | [elftrans parity](ELFTRANS_PARITY.md) |
 | OpenCL binding status and limits | [OpenCL](OPENCL.md) |
 | Runtime audit notes and follow-ups | [Runtime audit](RUNTIME_AUDIT.md) |

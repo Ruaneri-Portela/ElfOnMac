@@ -26,6 +26,9 @@
 #include "eom/x11_present.h"
 #include "eom/abstract_unix.h"
 #include "eom/peer_channel.h"
+#include "eom/gamepad.h"
+#include "eom/usb.h"
+#include "eom/serial.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -8564,6 +8567,12 @@ static void inotify_note_open(int fd, const char *host, int writable);
 static void inotify_note_access(int fd);
 static void inotify_note_close(int fd);
 long impl_openat(int dirfd, const char *path, int flags, int mode) {
+  if (eom_gamepad_path(path))
+    return RET(eom_gamepad_open(path, flags));
+  if (eom_usb_device_path(path))
+    return RET(eom_usb_open(path, flags));
+  if (eom_serial_path(path))
+    return RET(eom_serial_open(path, flags));
   /* O rootfs nao tem os device nodes de pty: /dev/ptmx e o multiplexador
    * real do host, e /dev/pts/N e traduzido para o slave /dev/ttysNNN que o
    * TIOCGPTN registrou. */
@@ -9618,6 +9627,8 @@ static long eventfd_read(int fd, void *buf, size_t n);
 long hook_read_g(int fd, void *buf, size_t n) {
   if (fd == eom_session_fd())
     return fail(9);
+  if (eom_usb_is_fd(fd))
+    return eom_usb_read(fd, buf, n);
   inotify_note_access(fd);
   {
     long ev = eventfd_read(fd, buf, n);
@@ -10800,6 +10811,8 @@ long hook_write_g(int fd, const void *buf, size_t n) {
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   if (fd == eom_session_fd())
     return fail(9);
+  if (eom_usb_is_fd(fd))
+    return eom_usb_write(fd, buf, n);
   if (eom_is_full_fd(fd))
     return fail(28); /* ENOSPC: /dev/full */
   long r;
@@ -10864,6 +10877,8 @@ long hook_close_fd(int fd) {
   if (elf_debug())
     fprintf(stderr, "[DBG] close(%d) pid=%d\n", fd, getpid());
   eom_abstract_owner_close(fd);
+  eom_gamepad_close_fd(fd);
+  (void)eom_usb_close_fd(fd);
   epoll_reg_close(fd);
   if (fd >= 0 && fd < EOM_PASSCRED_MAX)
     g_passcred[fd] = 0;
@@ -11012,6 +11027,8 @@ long hook_dup(int fd) {
     return fail(9);
   long r = RET(dup(fd));
   if (r >= 0) {
+    eom_usb_dup_fd(fd, (int)r);
+    eom_gamepad_dup_fd(fd, (int)r);
     seal_copy(fd, (int)r);
     if (r < 1024 && eom_is_full_fd(fd))
       g_eom_full_fds[r] = 1;
@@ -11032,6 +11049,8 @@ long hook_dup3(int oldfd, int newfd, int flags) {
   int was_full = eom_is_full_fd(oldfd);
   int r = dup2(oldfd, newfd);
   if (r == -1) return RET(r);
+  eom_usb_dup_fd(oldfd, newfd);
+  eom_gamepad_dup_fd(oldfd, newfd);
   seal_copy(oldfd, newfd);
   if (newfd >= 0 && newfd < 1024) g_eom_full_fds[newfd] = was_full ? 1 : 0;
   if ((flags & LINUX_O_CLOEXEC) && eom_host_fd_flags(newfd, O_CLOEXEC) < 0) {
@@ -11059,6 +11078,8 @@ long hook_dup2(int oldfd, int newfd) {
   int was_full = eom_is_full_fd(oldfd);
   long r = RET(dup2(oldfd, newfd));
   if (r < 0 || oldfd == newfd) return r;
+  eom_usb_dup_fd(oldfd, newfd);
+  eom_gamepad_dup_fd(oldfd, newfd);
   seal_copy(oldfd, newfd);
   if (newfd >= 0 && newfd < MAX_DIRFDS && g_dirs[newfd]) {
     closedir(g_dirs[newfd]); g_dirs[newfd] = NULL;
@@ -11079,6 +11100,11 @@ long hook_dup2(int oldfd, int newfd) {
 long hook_fcntl_cmd(int fd, int cmd, long arg) {
   if (fd == eom_session_fd())
     return fail(9);
+  if (eom_usb_is_fd(fd)) {
+    long usb_rc = eom_usb_fcntl(fd, cmd, arg);
+    if (usb_rc != -2)
+      return usb_rc;
+  }
   if (fd >= 0 && fd < EOM_EVENTFD_MAX && g_eventfd_state[fd]) {
     if (cmd == 3) /* F_GETFL */
       return atomic_load_explicit(&g_eventfd_state[fd]->nonblock, memory_order_relaxed)
@@ -11116,6 +11142,8 @@ long hook_fcntl_cmd(int fd, int cmd, long arg) {
   if (cmd == 0 || cmd == 1030) {
     if (rc >= 0)
       seal_copy(fd, (int)rc);
+    eom_usb_dup_fd(fd, (int)rc);
+    eom_gamepad_dup_fd(fd, (int)rc);
     long d = eventfd_duplicate(fd, rc);
     timerfd_duplicate(fd, d);
     inotify_duplicate(fd, d);
@@ -11385,6 +11413,10 @@ long hook_ioctl(int fd, unsigned long req, unsigned long arg) {
   struct linux_termios *lt = (struct linux_termios *)arg;
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
   long out;
+  if (eom_gamepad_is_fd(fd))
+    return eom_gamepad_ioctl(fd, req, arg);
+  if (eom_usb_is_fd(fd))
+    return eom_usb_ioctl(fd, req, arg);
   {
     long pv = perf_ioctl((int)fd, req, arg);
     if (pv != -2)
@@ -12192,6 +12224,9 @@ struct linux_file_handle {
 long hook_name_to_handle_at(int dirfd, const char *path, void *handle, int *mount_id, int flags) {
   if (!handle)
     return fail(14);
+  int usb_handle = eom_usb_name_to_handle(path, handle, mount_id);
+  if (usb_handle != 0)
+    return usb_handle < 0 ? RET(-1) : 0;
   struct linux_file_handle *fh = handle;
   char hp[EOM_PATH_CAP], gp[EOM_PATH_CAP];
   const char *host;
@@ -13407,6 +13442,12 @@ static void fill_guest_stat(void *out, const struct stat *ms) {
 long hook_fstat(int fd, struct linux_stat *buf) {
   if (!buf)
     return fail(14);
+  int gamepad_stat = eom_gamepad_fstat(fd, (linux_stat_t *)buf);
+  if (gamepad_stat != 0)
+    return gamepad_stat < 0 ? RET(-1) : 0;
+  int usb_stat = eom_usb_fstat(fd, buf);
+  if (usb_stat != 0)
+    return usb_stat < 0 ? RET(-1) : 0;
   if (fd >= LFS_FD_BASE) {
     if (lfs_fstat(fd, (linux_stat_t *)buf) == 0)
       return 0;
@@ -13460,6 +13501,15 @@ long hook_newfstatat(int dirfd, const char *path, struct linux_stat *buf, int fl
   if (!buf)
     return fail(14);
   tls_guard_t tp __attribute__((cleanup(tls_guard_restore))) = tls_guard_enter();
+  int serial_stat = eom_serial_stat(path, (linux_stat_t *)buf);
+  if (serial_stat != 0)
+    return serial_stat < 0 ? RET(-1) : 0;
+  int gamepad_stat = eom_gamepad_virtual_stat(path, (linux_stat_t *)buf);
+  if (gamepad_stat != 0)
+    return gamepad_stat < 0 ? RET(-1) : 0;
+  int usb_stat = eom_usb_virtual_stat(path, (linux_stat_t *)buf);
+  if (usb_stat != 0)
+    return usb_stat < 0 ? RET(-1) : 0;
   int stat_fd;
   if (proc_self_fd_number(path, &stat_fd))
     return stat_open_fd(buf, stat_fd);

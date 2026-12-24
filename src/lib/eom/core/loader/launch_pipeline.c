@@ -68,7 +68,6 @@ int eom_launch_image(const eom_launch_params *p, uint64_t page) {
   }
   int use_libc_stub = ir.use_libc_stub;
   int has_interp = ir.has_interp;
-  void *interp_base = ir.interp_base;
   int64_t interp_bias = ir.interp_bias;
   uint64_t interp_entry = ir.interp_entry;
   size_t fixed_up = eom_fixup_main_image(fd, &eh, base, lo, hi, vmin, vmax,
@@ -93,7 +92,8 @@ int eom_launch_image(const eom_launch_params *p, uint64_t page) {
                                      use_libc_stub))
     return 1;
 
-  eom_scan_main_image(elf_path, vmin, vmax, eh.e_type == ET_EXEC);
+  if (eh.e_machine == EM_AARCH64)
+    eom_scan_main_image(elf_path, vmin, vmax, eh.e_type == ET_EXEC);
   eom_apply_image_permissions(fd, &eh, base, lo, page_size, use_libc_stub);
 
   eom_runtime_entry_params ep = {
@@ -112,6 +112,8 @@ int eom_launch_image(const eom_launch_params *p, uint64_t page) {
       .guest_title = guest_title,
       .use_libc_stub = use_libc_stub,
       .has_interp = has_interp,
+      .interp_base = ir.interp_base,
+      .interp_size = ir.interp_size,
       .interp_bias = interp_bias,
       .interp_entry = interp_entry,
   };

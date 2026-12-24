@@ -56,6 +56,24 @@ montagem não existem no host. Binds dão acesso direto de leitura e escrita
 ao host por tradução de caminhos; não são montagens do kernel nem isolamento.
 Use uma pasta temporária dedicada, sem dados sensíveis.
 
+## Encaminhamento de USB, controles e serial
+
+Esses recursos são opt-in:
+
+```sh
+./build/eom --usb --gamepad --serial --root ./rootfs /bin/busybox sh
+```
+
+`--usb` expõe uma visão usbdevfs baseada em IOKit; `--gamepad` expõe controles
+HID compatíveis como dispositivos Linux `/dev/input/eventN` e também ativa o
+USB; `--serial` mapeia portas host `/dev/cu.*` reconhecidas para
+`/dev/ttyUSBn` ou `/dev/ttyACMn`. O suporte a hardware ainda é parcial: a
+captura do dispositivo pode ser negada, o cancelamento de URB não garante o
+abortamento individual da transferência no hardware, `jsN` de gamepad não é
+implementado, a enumeração serial é um snapshot na inicialização e ainda não
+houve validação de transferências com dispositivos físicos. Consulte o
+[guia de uso](docs/USAGE.pt-BR.md) para detalhes.
+
 No backend nativo, reabrir `/proc/self/fd/N` com outro modo de acesso pode
 retornar `EOPNOTSUPP`. Se a memória compartilhada precisar de descritores
 separados para escrita e somente leitura, abra o arquivo temporário nos

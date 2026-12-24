@@ -67,6 +67,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
   void *interp_base = NULL;
   int64_t interp_bias = 0;
   uint64_t interp_entry = 0;
+  uint64_t interp_span = 0;
   if (interp_path && !use_libc_stub &&
       (eh.e_machine == EM_AARCH64 || eh.e_machine == EM_X86_64)) {
     char ipath[EOM_PATH_CAP];
@@ -141,6 +142,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
       close(ifd);
       return -1;
     }
+    int native_interpreter = ieh.e_machine == arch_machine();
     size_t phsize = ieh.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *iph = malloc(phsize);
     if (!iph || pread(ifd, iph, phsize, ieh.e_phoff) != (ssize_t)phsize) {
@@ -173,6 +175,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
     }
     uint64_t ilo = align_down(ivmin);
     uint64_t ispan = align_up(ivmax) - ilo;
+    interp_span = ispan;
     if (ispan > EOM_VM_MAX_IMAGE) {
       fprintf(stderr, "[-] interpreter image exceeds memory limit\n");
       free(iph); close(ifd);  return -1;
@@ -206,7 +209,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
       return -1;
     }
 #ifdef __aarch64__
-    if (arm_arena != MAP_FAILED) {
+    if (native_interpreter && arm_arena != MAP_FAILED) {
       uintptr_t end = (uintptr_t)arm_arena + arm_arena_size;
       size_t bytes = 16*1024*1024;
       for (unsigned i=0; i<2; i++) {
@@ -230,28 +233,32 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
       if (iph[i].p_memsz > iph[i].p_filesz)
         memset(seg + iph[i].p_filesz, 0, iph[i].p_memsz - iph[i].p_filesz);
     }
-    /* so codigo real: secoes SHF_EXECINSTR do interprete */
-    arch_reset_exec_ranges();
-    if (ieh.e_shoff && ieh.e_shentsize == sizeof(Elf64_Shdr)) {
-      for (int i = 0; i < ieh.e_shnum; i++) {
-        Elf64_Shdr ish;
-        if (pread(ifd, &ish, sizeof(ish),
-                  ieh.e_shoff + (off_t)i * sizeof(ish)) != sizeof(ish))
-          break;
-        if (ish.sh_flags & SHF_EXECINSTR)
-          arch_add_exec_range(ish.sh_addr, ish.sh_size);
+    if (native_interpreter) {
+      /* Register executable ranges only for code handled by the host JIT. */
+      arch_reset_exec_ranges();
+      if (ieh.e_shoff && ieh.e_shentsize == sizeof(Elf64_Shdr)) {
+        for (int i = 0; i < ieh.e_shnum; i++) {
+          Elf64_Shdr ish;
+          if (pread(ifd, &ish, sizeof(ish),
+                    ieh.e_shoff + (off_t)i * sizeof(ish)) != sizeof(ish))
+            break;
+          if (ish.sh_flags & SHF_EXECINSTR)
+            arch_add_exec_range(ish.sh_addr, ish.sh_size);
+        }
       }
     }
 #if defined(__x86_64__)
     /* The interpreter is a separate image: rescan it so `%fs:` sites in
      * the guest loader are patched too (the main image was patched above). */
-    arch_reset_isa_lists();
-    eom_auto_instruction_lists(ipath, ilo, ilo + ispan, 0);
+    if (native_interpreter) {
+      arch_reset_isa_lists();
+      eom_auto_instruction_lists(ipath, ilo, ilo + ispan, 0);
+    }
 #endif
     /* Compat: o resolver de simbolos da musl mantem o nome em x18, mas o
      * Darwin reserva x18 (o kernel o zera na entrega de sinais). Troca os
      * usos pelo slot livre [sp,#0x38], somente na assinatura exata. */
-    if (ilo == 0 && ispan > 0x6a800) {
+    if (native_interpreter && ilo == 0 && ispan > 0x6a800) {
       uint32_t *code = (uint32_t *)ib;
       if (code[0x6a708 / 4] == 0xaa0103f2 &&
           code[0x6a768 / 4] == 0xaa1203e0 &&
@@ -267,7 +274,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
     }
     /* General x18 elimination for the interpreter image (the guest libc
      * carries most of the code that must not depend on x18). */
-    if (eom_x18_rewrite_active()) {
+    if (native_interpreter && eom_x18_rewrite_active()) {
       int rewritten = eom_x18_rewrite_image(ifd, &ieh, ib, ilo, ilo + ispan);
       if (elfonmac_verbose || getenv("EOM_X18_REWRITE_DEBUG"))
         fprintf(stderr, "[+] x18 rewrite (interp): %d instruction(s)\n",
@@ -278,7 +285,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
      * pages are RWX because MAP_JIT enforces W^X through the per-thread
      * toggle, not through PROT flags. */
     uintptr_t itramp = 0;
-    if (arm_arena != MAP_FAILED) {
+    if (native_interpreter && arm_arena != MAP_FAILED) {
       const size_t itramp_size = 4ULL << 20;
       uintptr_t cand = (uintptr_t)align_up((uint64_t)((uintptr_t)ib + ispan));
       uintptr_t arena_end = (uintptr_t)arm_arena + arm_arena_size;
@@ -300,7 +307,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
       if (iph[i].p_type != PT_LOAD || !iph[i].p_memsz)
         continue;
       uint8_t *seg = (uint8_t *)ib + (iph[i].p_vaddr - ilo);
-      if (iph[i].p_flags & PF_X) {
+      if (native_interpreter && (iph[i].p_flags & PF_X)) {
 #if defined(__aarch64__) || defined(__arm64__)
         arch_patch_module_sections(seg, iph[i].p_vaddr, iph[i].p_memsz);
 #else
@@ -317,12 +324,13 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
         die("mprotect interp");
     }
 #if defined(__aarch64__) || defined(__arm64__)
-    if (itramp)
+    if (native_interpreter && itramp)
       arch_set_module_jit(NULL, 0);
 #else
     (void)itramp;
 #endif
-    arch_reset_exec_ranges();
+    if (native_interpreter)
+      arch_reset_exec_ranges();
     free(iph);
     if (getenv("ELFONMAC_FIXDBG")) {
       uint32_t *gh = (uint32_t *)((uint8_t *)ib + 0x1f0);
@@ -368,6 +376,7 @@ int eom_load_interp(const eom_interp_params *params, eom_interp_result *result) 
   result->use_libc_stub = use_libc_stub;
   result->has_interp = has_interp;
   result->interp_base = interp_base;
+  result->interp_size = interp_span;
   result->interp_bias = interp_bias;
   result->interp_entry = interp_entry;
   return 0;

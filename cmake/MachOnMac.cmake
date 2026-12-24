@@ -34,5 +34,5 @@ eom_shared_library(mom)
 # Launcher: separate from libmom.
 add_executable(mom_cli src/bin/mom/main.c)
 set_target_properties(mom_cli PROPERTIES OUTPUT_NAME mom)
-target_link_libraries(mom_cli PRIVATE mom mrc)
+target_link_libraries(mom_cli PRIVATE mom mrc "-framework CoreFoundation")
 target_compile_features(mom_cli PRIVATE c_std_11)

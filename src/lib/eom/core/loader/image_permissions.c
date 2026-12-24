@@ -35,13 +35,16 @@ static void die(const char *msg) {
 
 void eom_apply_image_permissions(int fd, const Elf64_Ehdr *eh, uint8_t *base,
                                  uint64_t lo, uint64_t page, int use_libc_stub) {
+  int x86_fex =
+      eh->e_machine == EM_X86_64 && getenv("EOM_FEXCORE_PATH") != NULL;
   for (int i = 0; i < eh->e_phnum; i++) {
     Elf64_Phdr ph;
     pread(fd, &ph, sizeof(ph), eh->e_phoff + i * sizeof(ph));
     if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X))
       continue;
     void *seg = (uint8_t *)base + (ph.p_vaddr - lo);
-    arch_patch_segment(seg, ph.p_memsz);
+    if (!x86_fex)
+      arch_patch_segment(seg, ph.p_memsz);
   }
   /* Stack and RELRO policy come from the program headers. GNU_STACK's
    * p_memsz is normally 0 and only PF_X matters; RELRO is applied below

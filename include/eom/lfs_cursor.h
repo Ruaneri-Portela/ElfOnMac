@@ -5,11 +5,15 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
 static inline int eom_lfs_namespace(const char *p){
   return p&&((!strncmp(p,"/proc",5)&&(p[5]==0||p[5]=='/'))||
              (!strncmp(p,"/sys",4)&&(p[4]==0||p[4]=='/'))||
              (!strncmp(p,"/dev/x11",8)&&(p[8]==0||p[8]=='/'))||
-             (!strncmp(p,"/dev/pulseaudio",15)&&(p[15]==0||p[15]=='/')));
+             (!strncmp(p,"/dev/pulseaudio",15)&&(p[15]==0||p[15]=='/'))||
+             (getenv("EOM_GAMEPAD_ENABLED")&&
+              !strncmp(p,"/dev/input",10)&&(p[10]==0||p[10]=='/'))||
+             (!strncmp(p,"/dev/bus/usb",12)&&(p[12]==0||p[12]=='/')));
 }
 static inline int eom_lfs_seek(size_t *pos,size_t len,int64_t off,int whence){
   if(!pos||whence<0||whence>2){errno=EINVAL;return -1;}

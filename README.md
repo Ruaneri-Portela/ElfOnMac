@@ -54,6 +54,23 @@ are translated even when host mountpoint ancestors are absent. Binds are
 direct, read/write host access via path translation; they are not kernel
 mounts or isolation. Use a dedicated scratch directory, not sensitive host data.
 
+## USB, gamepad and serial passthrough
+
+These features are opt-in:
+
+```sh
+./build/eom --usb --gamepad --serial --root ./rootfs /bin/busybox sh
+```
+
+`--usb` exposes an IOKit-backed usbdevfs view, `--gamepad` exposes supported
+HID controls as Linux `/dev/input/eventN` devices and also enables USB, and
+`--serial` maps recognized host `/dev/cu.*` ports to `/dev/ttyUSBn` or
+`/dev/ttyACMn`. This is still partial hardware support: device capture may be
+denied, URB cancellation is not a guaranteed per-transfer hardware abort,
+gamepad `jsN` is not implemented, serial enumeration is a startup snapshot,
+and no physical-device transfer has been validated yet. See the [usage guide](docs/USAGE.md)
+for details.
+
 On the native backend, reopening `/proc/self/fd/N` with a different access
 mode can return `EOPNOTSUPP`. For shared memory that needs separate writable
 and read-only descriptors, open both modes on a temporary file before unlinking it.

@@ -32,6 +32,11 @@ set(COMMON_SOURCES
   src/lib/eom/syscall/linux_dispatch.c
   src/lib/eom/syscall/vectored_io.c
   src/lib/eom/fs/virtual_fs.c
+  src/lib/eom/fs/gamepad.c
+  src/lib/eom/fs/gamepad_iokit.m
+  src/lib/eom/fs/usb_passthrough.c
+  src/lib/eom/fs/usb_iokit.m
+  src/lib/eom/fs/serial_passthrough.c
   src/lib/eom/fs/drm_device.c
   src/lib/eom/proc/threading.c
   src/lib/eom/proc/native_thread_reaper.c
@@ -82,6 +87,7 @@ set(COMMON_SOURCES
   src/lib/eom/fs/fcntl_flags.c
   src/lib/eom/bind/libc/allocator.c
   src/lib/eom/bind/libc/linker.c
+  src/lib/eom/engine/fex_backend.c
 )
 
 # Keep bundled dylibs beside the executable in build/lib.
@@ -235,6 +241,7 @@ target_link_libraries(eom PRIVATE "-framework OpenCL")
 target_link_libraries(eom PRIVATE
   "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
 target_link_libraries(eom PRIVATE "-framework IOKit" "-framework CoreFoundation")
+target_link_libraries(eom PRIVATE "-framework IOUSBHost")
 target_link_libraries(eom PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework Metal")
 target_link_libraries(eom PRIVATE ${X11_LIBRARY} ${XEXT_LIBRARY})
 

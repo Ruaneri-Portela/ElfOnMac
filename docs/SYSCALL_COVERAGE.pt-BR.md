@@ -11,7 +11,7 @@ kernel não são emulados, sempre porque o Darwin não expõe equivalente.
 | Engine | Estado |
 | --- | --- |
 | `native` arm64 (padrão) | Loader completo; syscalls pelos sites `svc` reescritos |
-| `hvf` arm64 (experimental) | Hypervisor.framework; encaminha um conjunto pequeno (stdio, getpid/gettid, exit). Selecionado com `--backend=hvf` |
+| `hvf` arm64 (experimental) | Hypervisor.framework; subconjuntos revisados de syscalls ELF, sistema de arquivos, processos, threads, sinais, tempo e sockets. Selecionado com `--backend=hvf`; veja o [estado e limites HVF](../src/lib/eom/engine/hvf/arm64/README.md) |
 | `native` amd64 | Compila em hosts x86-64; precisa de Capstone e X11 x86-64 |
 
 ## Famílias implementadas
@@ -35,6 +35,12 @@ kernel não são emulados, sempre porque o Darwin não expõe equivalente.
 | rseq | Registro com `cpu_id` real; aborto de `rseq_cs` na entrega de sinal |
 | Keyrings | `add_key`, `request_key`, `keyctl` com keyrings de sessão/processo/thread em memória |
 | Futex | Futex clássico, `futex_waitv`, `futex_wait`/`wake`/`requeue` (ABI nova) |
+
+O backend HVF também encaminha `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`,
+`FUTEX_TRYLOCK_PI`, `FUTEX_WAIT_REQUEUE_PI` e `FUTEX_CMP_REQUEUE_PI` à
+implementação compartilhada de futex. Isso modela propriedade e handoff do
+lock, não o aumento de prioridade do escalonador host; a semântica robusta de
+morte do dono continua incompleta.
 
 ## Subconjuntos documentados
 

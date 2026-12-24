@@ -4,7 +4,7 @@
 # source checkout and MOM_FEXCORE_BUILD at its build tree containing
 # FEXCore/Source/libFEXCore.dylib. Without them MOM still builds and reports
 # the FEX engine as unsupported.
-if(NOT APPLE OR NOT TARGET mom)
+if(NOT APPLE)
   return()
 endif()
 
@@ -51,3 +51,26 @@ add_custom_command(TARGET momfex POST_BUILD
   VERBATIM)
 
 message(STATUS "MachOnMac: FEXCore-Darwin adapter enabled (${MOM_FEXCORE_ROOT})")
+
+if(TARGET eom AND EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
+  add_library(eomfex SHARED src/lib/eom/engine/fex_adapter.cpp)
+  target_include_directories(eomfex PRIVATE
+    "${PROJECT_SOURCE_DIR}/include"
+    "${MOM_FEXCORE_ROOT}/FEXCore/include"
+    "${MOM_FEXCORE_ROOT}/FEXCore/Source"
+    "${MOM_FEXCORE_BUILD}/include"
+    "${MOM_FEXCORE_ROOT}/External/fmt/include"
+    "${MOM_FEXCORE_ROOT}/External/unordered_dense/include")
+  target_compile_features(eomfex PRIVATE cxx_std_20)
+  target_compile_definitions(eomfex PRIVATE FMT_HEADER_ONLY=1)
+  target_compile_definitions(eomfex PRIVATE ARCHITECTURE_arm64=1)
+  target_link_libraries(eomfex PRIVATE "${MOM_FEXCORE_LIBRARY}" mrc)
+  target_link_options(eomfex PRIVATE "-Wl,-rpath,@loader_path")
+  eom_shared_library(eomfex)
+  add_custom_command(TARGET eomfex POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MOM_FEXCORE_LIBRARY}"
+            "${CMAKE_BINARY_DIR}/lib/libFEXCore.dylib"
+    COMMENT "Copying FEXCore-Darwin beside libeomfex"
+    VERBATIM)
+  message(STATUS "ElfOnMac: Linux x86-64 FEX adapter enabled")
+endif()

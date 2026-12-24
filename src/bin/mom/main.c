@@ -10,7 +10,9 @@
 #include "mrc/platform.h"
 #include "mrc/version.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +23,7 @@ static void usage(FILE *out) {
             "mom %s - MachOnMac Mach-O compatibility layer (seed)\n"
             "usage:\n"
             "  mom inspect [--cpu CPU] <macho>\n"
-            "  mom run     [--cpu CPU] [--slide N] [--dry-run] <macho>\n"
+            "  mom run     [--cpu CPU] [--slide N] [--dry-run] <macho|app.app>\n"
             "  mom version\n"
             "CPU: x86_64, i386, arm64 (default: x86_64 slice when present)\n",
             MRC_VERSION_STRING);
@@ -51,6 +53,44 @@ static int parse_cpu(const char *name, uint32_t *out) {
     else if (!strcmp(name, "arm64") || !strcmp(name, "aarch64")) *out = MOM_CPU_TYPE_ARM64;
     else return -1;
     return 0;
+}
+
+static int resolve_app_executable(const char *path, char *executable_path,
+                                  size_t executable_path_size) {
+    size_t path_length = strlen(path);
+    while (path_length > 1 && path[path_length - 1] == '/') path_length--;
+    if (path_length < 4 || memcmp(path + path_length - 4, ".app", 4) != 0)
+        return 0;
+
+    CFURLRef bundle_url = CFURLCreateFromFileSystemRepresentation(
+        kCFAllocatorDefault, (const UInt8 *)path, (CFIndex)strlen(path), true);
+    if (!bundle_url) {
+        fprintf(stderr, "mom: cannot read app bundle path '%s'\n", path);
+        return -1;
+    }
+    CFBundleRef bundle = CFBundleCreate(kCFAllocatorDefault, bundle_url);
+    CFRelease(bundle_url);
+    if (!bundle) {
+        fprintf(stderr, "mom: invalid app bundle '%s'\n", path);
+        return -1;
+    }
+
+    CFURLRef executable_url = CFBundleCopyExecutableURL(bundle);
+    CFRelease(bundle);
+    if (!executable_url) {
+        fprintf(stderr, "mom: app bundle has no CFBundleExecutable: '%s'\n",
+                path);
+        return -1;
+    }
+    Boolean resolved = CFURLGetFileSystemRepresentation(
+        executable_url, true, (UInt8 *)executable_path,
+        (CFIndex)executable_path_size);
+    CFRelease(executable_url);
+    if (!resolved) {
+        fprintf(stderr, "mom: app executable path is too long: '%s'\n", path);
+        return -1;
+    }
+    return 1;
 }
 
 static int open_image(const char *path, const char *cpu,
@@ -200,8 +240,15 @@ static int command_run(int argc, char **argv) {
         usage(stderr);
         return 2;
     }
+    char bundle_executable[PATH_MAX];
+    int bundle_path = resolve_app_executable(
+        path, bundle_executable, sizeof(bundle_executable));
+    if (bundle_path < 0) return 1;
+    const char *image_path = bundle_path ? bundle_executable : path;
+    if (bundle_path && guest_argc > 0) guest_argv[0] = image_path;
+
     mom_macho_t *image = NULL;
-    int rc = open_image(path, cpu, &image);
+    int rc = open_image(image_path, cpu, &image);
     if (rc) return rc;
     options.patch_syscalls = !dry_run;
     options.use_window = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;
