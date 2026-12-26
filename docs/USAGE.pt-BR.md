@@ -515,6 +515,11 @@ Repita com `--renderer opengl` para verificar OpenGL. Confira o registro
 `Active video renderer`: o Kotonoha pode escolher outro renderizador se o
 solicitado falhar.
 
+Se o FFmpeg do Debian informar que faltam símbolos versionados de OpenCL,
+carregue o loader OpenCL do Debian mantendo os shims OpenGL e Vulkan:
+`LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libOpenCL.so.1` no arm64 ou
+`LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libOpenCL.so.1` no x86_64.
+
 ### Aplicativos Wayland com `--wayland`
 
 `--wayland` encaminha um compositor Wayland em execução para o convidado. O

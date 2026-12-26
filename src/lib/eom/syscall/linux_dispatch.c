@@ -8537,15 +8537,44 @@ long hook_sysinfo(void *buf) {
 }
 
 long hook_sendfile(int out_fd, int in_fd, long *offset, size_t count) {
-  off_t o = offset ? (off_t)*offset : 0;
-  off_t sent = 0;
-  int r = sendfile(out_fd, in_fd, o, &sent, NULL, 0);
-  if (r == -1)
-    return RET(r);
+  int out_flags = fcntl(out_fd, F_GETFL);
+  if (out_flags == -1)
+    return RET(-1);
+  if ((out_flags & O_ACCMODE) == O_RDONLY)
+    return fail(9); /* EBADF */
+  if (out_flags & O_APPEND)
+    return fail(22); /* EINVAL */
+  off_t start = offset ? (off_t)*offset : lseek(in_fd, 0, SEEK_CUR);
+  if (start < 0)
+    return offset ? fail(22) : RET(-1);
+  if (!count)
+    return 0;
+  if (count > 0x7ffff000)
+    count = 0x7ffff000;
+
+  struct stat out_stat;
+  if (fstat(out_fd, &out_stat) == -1)
+    return RET(-1);
+  long sent;
+  if (S_ISSOCK(out_stat.st_mode)) {
+    off_t bytes = (off_t)count;
+    if (sendfile(in_fd, out_fd, start, &bytes, NULL, 0) == -1 &&
+        ((errno != EAGAIN && errno != EINTR) || bytes == 0))
+      return RET(-1);
+    sent = (long)bytes;
+  } else {
+    /* Darwin only supports sockets as sendfile destinations. An explicit
+     * input offset keeps unread bytes available after a short write. */
+    long long position = start;
+    sent = hook_copy_file_range(in_fd, &position, out_fd, NULL, count, 0);
+    if (sent < 0)
+      return sent;
+  }
   if (offset)
-    *offset = sent;
-  (void)count;
-  return (long)sent;
+    *offset = start + sent;
+  else if (sent > 0)
+    lseek(in_fd, start + sent, SEEK_SET);
+  return sent;
 }
 
 long hook_times(void *buf) { /* Linux struct tms is 4x long -- same as macOS */

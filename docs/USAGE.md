@@ -510,6 +510,11 @@ SDL_VIDEODRIVER=x11 SDL_VULKAN_LIBRARY=libvulkan.so.1 \
 Repeat with `--renderer opengl` to check OpenGL. Verify the `Active video
 renderer` log entry: Kotonoha can fall back when the requested renderer fails.
 
+If Debian's FFmpeg reports missing versioned OpenCL symbols, preload Debian's
+own OpenCL loader while keeping the OpenGL and Vulkan shims:
+`LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libOpenCL.so.1` on arm64, or
+`LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libOpenCL.so.1` on x86_64.
+
 ### Wayland apps with `--wayland`
 
 `--wayland` forwards a running Wayland compositor into the guest. The socket
