@@ -546,6 +546,9 @@ int eom_enable_guest_gpu(int rooted) {
     if (!sibling_shim_dir(candidate, sizeof(candidate), "libMoltenVK.dylib") &&
         access(candidate, R_OK) == 0) {
       found = candidate;
+    } else if (!sibling_shim_dir(candidate, sizeof(candidate), "lib/libMoltenVK.dylib") &&
+               access(candidate, R_OK) == 0) {
+      found = candidate;
     } else {
       /* App bundle: Contents/MacOS/ElfOnMac -> Contents/Frameworks. */
       const char *exe = g_loader_abs;

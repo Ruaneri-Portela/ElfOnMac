@@ -485,6 +485,31 @@ Use `DISPLAY=unix/:0` when an app falls back to MIT-SHM: ordinary Xlib drawing
 works, while shared-memory images cannot attach to the guest's emulated SysV
 segments.
 
+#### SDL3 with OpenGL or Vulkan
+
+Install SDL3 with X11 and the desired renderer enabled in the guest root,
+along with the application's dependencies. On Alpine use the `sdl3` and
+`sdl3_ttf` packages; on Debian 13 use `libsdl3-0` and `libsdl3-ttf0`.
+Use an ELF and a root that both match the launcher architecture. With XQuartz
+running, set `SDL_VIDEODRIVER=x11` and pass `--x11=xquartz --gpu` to ElfOnMac.
+
+For Vulkan, `SDL_VULKAN_LIBRARY=libvulkan.so.1` selects the Linux shim that
+`--gpu` exposes. The host MoltenVK dylib must support the launcher's
+architecture (including `x86_64` under Rosetta). Install `libMoltenVK.dylib`
+beside `libeom.dylib`, or set `ELFONMAC_VULKAN_LIBRARY` to its absolute
+host path.
+
+For example, with a Kotonoha Linux build and its assets in `APP_DIR`:
+
+```sh
+SDL_VIDEODRIVER=x11 SDL_VULKAN_LIBRARY=libvulkan.so.1 \
+  timeout -k 2 45 "$EOM" --root "$ROOT" --x11=xquartz --gpu \
+  --bind "$APP_DIR:/app" /app/Kotonoha --no-launcher --renderer vulkan --frames 30
+```
+
+Repeat with `--renderer opengl` to check OpenGL. Verify the `Active video
+renderer` log entry: Kotonoha can fall back when the requested renderer fails.
+
 ### Wayland apps with `--wayland`
 
 `--wayland` forwards a running Wayland compositor into the guest. The socket

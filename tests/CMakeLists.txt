@@ -506,9 +506,14 @@ if(APPLE AND TARGET eom_cli AND TARGET eomfex AND EOM_PYTHON3
   set_tests_properties(eom_fex_x86_64_smoke PROPERTIES TIMEOUT 20)
 endif()
 if(APPLE AND TARGET eom_cli AND EOM_PYTHON3)
+  if(EOM_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
+    set(_eom_x11_root "${PROJECT_SOURCE_DIR}/assets/eom-alpine-x64")
+  else()
+    set(_eom_x11_root "${PROJECT_SOURCE_DIR}/assets/eom-alpine")
+  endif()
   add_test(NAME x11_forwarding_smoke
     COMMAND "${EOM_PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/x11_forwarding_smoke.py"
-      $<TARGET_FILE:eom_cli> "${PROJECT_SOURCE_DIR}/assets/eom-alpine")
+      $<TARGET_FILE:eom_cli> "${_eom_x11_root}")
   set_tests_properties(x11_forwarding_smoke PROPERTIES
     TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
