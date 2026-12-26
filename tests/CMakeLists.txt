@@ -71,6 +71,7 @@ if(APPLE AND TARGET mom)
   add_test(NAME mom_fex_backend_regression
     COMMAND mom_fex_backend_test $<TARGET_FILE:fex_mock>)
   set_tests_properties(mom_fex_backend_regression PROPERTIES TIMEOUT 30)
+  find_program(MOM_PYTHON3 python3)
   if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
     set(MOM_HELLO "${CMAKE_CURRENT_BINARY_DIR}/mom_hello")
     add_custom_command(OUTPUT "${MOM_HELLO}"
@@ -115,6 +116,43 @@ if(APPLE AND TARGET mom)
     set_tests_properties(mom_exec_hello_app PROPERTIES
       FIXTURES_REQUIRED mom_hello_app TIMEOUT 30
       PASS_REGULAR_EXPRESSION "MOM-OK")
+
+    if(MOM_PYTHON3)
+      set(MOM_I386_APP "${CMAKE_CURRENT_BINARY_DIR}/MOM Legacy.app")
+      set(MOM_I386_APP_EXECUTABLE "${MOM_I386_APP}/Contents/MacOS/MOMLegacy")
+      file(MAKE_DIRECTORY "${MOM_I386_APP}/Contents/MacOS")
+      file(WRITE "${MOM_I386_APP}/Contents/Info.plist"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>CFBundleExecutable</key><string>MOMLegacy</string>"
+        "<key>CFBundlePackageType</key><string>APPL</string>"
+        "</dict></plist>\n")
+      add_custom_command(OUTPUT "${MOM_I386_APP_EXECUTABLE}"
+        COMMAND ${MOM_PYTHON3} "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
+                ${CMAKE_C_COMPILER} "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_app.s"
+                "${MOM_I386_APP_EXECUTABLE}" --main
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_app.s"
+                "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
+        COMMENT "Building the i386 Mach-O app-bundle fixture"
+        VERBATIM)
+      add_custom_target(mom_i386_app_fixture DEPENDS "${MOM_I386_APP_EXECUTABLE}")
+      add_test(NAME mom_i386_app_build COMMAND
+        ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_i386_app_fixture)
+      set_tests_properties(mom_i386_app_build PROPERTIES
+        FIXTURES_SETUP mom_i386_app TIMEOUT 120)
+      add_test(NAME mom_i386_app_rosetta_dry_run
+        COMMAND mom_cli run --engine rosetta --dry-run "${MOM_I386_APP}")
+      set_tests_properties(mom_i386_app_rosetta_dry_run PROPERTIES
+        FIXTURES_REQUIRED mom_i386_app TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "rosetta: i386 image requires mac32")
+      if(NOT "$ENV{MOM_MAC32}" STREQUAL "")
+        add_test(NAME mom_exec_i386_app_rosetta
+          COMMAND mom_cli run --engine rosetta -- "${MOM_I386_APP}" -fex)
+        set_tests_properties(mom_exec_i386_app_rosetta PROPERTIES
+          FIXTURES_REQUIRED mom_i386_app TIMEOUT 30
+          ENVIRONMENT "MOM_MAC32=$ENV{MOM_MAC32}")
+      endif()
+    endif()
   endif()
 
   # Intel guest fixture: executes only when the FEXCore-Darwin adapter is built.
@@ -232,7 +270,6 @@ if(APPLE AND TARGET mom)
 
       # i386 ABI fixture. ld64 no longer links i386, so a script wraps the
       # assembled __text in a minimal 32-bit Mach-O executable.
-      find_program(MOM_PYTHON3 python3)
       if(MOM_PYTHON3)
         set(MOM_I386 "${CMAKE_CURRENT_BINARY_DIR}/mom_hello_i386")
         add_custom_command(OUTPUT "${MOM_I386}"
@@ -263,6 +300,33 @@ if(APPLE AND TARGET mom)
           FIXTURES_REQUIRED mom_i386 TIMEOUT 60
           ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=${MOM_I386}"
           PASS_REGULAR_EXPRESSION "MOM-386")
+        add_test(NAME mom_exec_i386_app_fex
+          COMMAND mom_cli run --engine fex -- "${MOM_I386_APP}" -fex)
+        set_tests_properties(mom_exec_i386_app_fex PROPERTIES
+          FIXTURES_REQUIRED "mom_i386;mom_i386_app" TIMEOUT 60
+          ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=${MOM_I386}")
+        set(MOM_I386_FRAMEWORKS "${CMAKE_CURRENT_BINARY_DIR}/mom_i386_frameworks")
+        add_custom_command(OUTPUT "${MOM_I386_FRAMEWORKS}"
+          COMMAND ${MOM_PYTHON3} "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
+                  ${CMAKE_C_COMPILER} "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_frameworks.s"
+                  "${MOM_I386_FRAMEWORKS}" --main --imports
+                  _NSPasteboardTypeString _CFGetTypeID _CFStringGetCString
+                  _objc_sync_enter _objc_sync_exit _NSPointInRect
+                  _NSZeroPoint _kCFBooleanTrue _CFRelease _CFStringGetLength
+                  _kCFAllocatorDefault
+          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_frameworks.s"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
+          VERBATIM)
+        add_custom_target(mom_i386_frameworks_fixture DEPENDS "${MOM_I386_FRAMEWORKS}")
+        add_test(NAME mom_i386_frameworks_build COMMAND
+          ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_i386_frameworks_fixture)
+        set_tests_properties(mom_i386_frameworks_build PROPERTIES
+          FIXTURES_SETUP mom_i386_frameworks TIMEOUT 120)
+        add_test(NAME mom_exec_i386_frameworks
+          COMMAND mom_cli run --engine fex --cpu i386 "${MOM_I386_FRAMEWORKS}")
+        set_tests_properties(mom_exec_i386_frameworks PROPERTIES
+          FIXTURES_REQUIRED mom_i386_frameworks TIMEOUT 30
+          ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=")
         add_executable(mom_i386_shared_window_test
           mom_i386_shared_window_test.c)
         target_include_directories(mom_i386_shared_window_test PRIVATE

@@ -170,6 +170,10 @@ As três bibliotecas são objetos compartilhados (`libmrc.dylib`, `libeom.dylib`
 `libmom.dylib`) em `build/lib`; `eom` e `mom` são executáveis launchers
 separados.
 
+Em Apple Silicon, o [MachOnMac](docs/MOM.pt-BR.md) pode iniciar apps i386 do
+macOS via mac32 sob Rosetta. O backend opcional FEX executa Mach-O i386
+cujos imports Darwin são suportados pelo runtime do MOM.
+
 ## Documentação
 
 | Guia | Português | English |

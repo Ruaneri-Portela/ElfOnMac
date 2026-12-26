@@ -1,5 +1,6 @@
 #include "mom/fex_host.h"
 
+#include "i386_frameworks.h"
 #include "mom/fd_table.h"
 #include "mrc/log.h"
 
@@ -615,9 +616,11 @@ void mom_fex_host_service(mom_process_t *process,
         break;
     }
     default:
-        MRC_LOGW("fexhost", "unknown host service %llu",
-                 (unsigned long long)operation);
-        value = -ENOSYS;
+        if (operation >= MOM_I386_FRAMEWORK_FIRST_OP)
+            value = mom_i386_framework_call(process, operation, args);
+        else
+            MRC_LOGW("fexhost", "unknown host service %llu",
+                      (unsigned long long)operation);
         break;
     }
     out->value = host_result(value);

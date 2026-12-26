@@ -9,8 +9,8 @@ them on an execution engine provided by MacRuntimeCore. ARM64 hosts can run
 x86_64 and i386 guest instructions through the optional FEXCore-Darwin
 backend. An x86_64 MOM build can run x86_64 guest instructions natively,
 including when that MOM process itself runs under Rosetta on Apple Silicon.
-Neither route currently provides full macOS application compatibility, and
-the x86_64 host route does not execute i386 instructions.
+On Apple Silicon, the launcher can also run i386 apps through the separate
+mac32 runtime under Rosetta.
 
 ## What works today
 
@@ -30,7 +30,7 @@ the x86_64 host route does not execute i386 instructions.
 | FEX backend ABI | `include/mom/fex_backend.h`: versioned plug-in contract with guest memory and syscall host callbacks; real adapter when `MOM_FEXCORE_ROOT` is configured, mock-covered otherwise. On ARM64 it enables FEX's translated AVX/AVX2 path (including split YMM operations without SVE256), covered by the x86-64 fixture |
 | Guest TLS | Per-thread FS block with a bump allocator; loaded shims get their TLV descriptors allocated, initialized from `__thread_data`, and their thunk resolved to `__tls_get_addr`. libSystem's own TLV bootstrap is still incomplete |
 | dyld environment | `dyld_all_image_infos` (version 18) published for all mapped cache images, with the image table and shared-cache base |
-| x86-64/i386 execution | On ARM64 with FEX: x86-64 freestanding/import-free leaves (`/usr/bin/true`), `/bin/echo` with the libSystem shim, and an i386 fixture that rebases and calls an imported function across images in one 4 GiB guest window. On x86_64 hosts: x86-64 freestanding guest execution, including under Rosetta. Real app bundles, complete dyld/libSystem, and Cocoa frameworks are not supported yet; i386 is not supported by the x86_64-host route |
+| x86-64/i386 execution | On ARM64 with FEX: x86-64 freestanding/import-free leaves (`/usr/bin/true`), `/bin/echo` with a libSystem shim, and i386 `LC_UNIXTHREAD` and `LC_MAIN` guests with imports in a shared 4 GiB address space. FEX still lacks full i386 dyld/libSystem and Cocoa support. Apple Silicon with mac32: i386 apps supported by that runtime |
 | dyld, dylibs, libSystem | Minimal dyld: loads multiple guest dylibs, supports 32-bit i386 rebases and indirect symbol pointers in a shared guest window, aliases legacy `$UNIX2003` imports to an unsuffixed export when present, and walks x86-64 chained fixups (`PTR_64`/`PTR_64_OFFSET`); a freestanding x86-64 libSystem shim covers common imports. Real libSystem, i386 system shims, and lazy binding are not implemented |
 | Commpage | x86-64 data-page layout (signature, version 14, CPU/memory/page-size, monotonic time base) implemented and tested; the ABI address `0x7fffffe00000` is reserved by arm64 macOS, so MOM maps a high-address window and rewrites absolute guest references to it (verified with a fixture). Real libSystem bootstrap is not implemented |
 | dyld shared cache | Read-only addressing of the x86_64 Rosetta cache (main file plus subcaches, image table, cross-mapping reads). An x86_64 MOM process under Rosetta reuses the OS-mapped cache instead of remapping it. Image extraction and real libSystem loading are not implemented |
@@ -47,14 +47,28 @@ the x86_64 host route does not execute i386 instructions.
 ./build/mom run --engine rosetta /Applications/IntelApp.app
 ```
 
-`--engine fex` is the default. On Apple Silicon, `--engine rosetta` delegates
-an x86_64 Mach-O executable to `/usr/bin/arch -x86_64`, so macOS Rosetta and
-the system dyld handle the process. This bypasses MOM's loader and does not
-provide an FEX test or extend MOM's app compatibility:
+`--engine fex` is the default. On Apple Silicon, `--engine rosetta` prefers an
+x86_64 slice and uses `/usr/bin/arch -x86_64` for it. For an i386 slice, MOM
+uses [mac32](https://github.com/Shagulka/mac32) for loading and framework
+compatibility. Its x86_64 engine runs under Rosetta. Set `MOM_MAC32` to the
+mac32 CLI path if it is outside `/Applications/Mac32.app` and not on `PATH`.
+Put `--` before the target to pass the remaining arguments to the guest.
 
 ```sh
 ./build/mom run --engine rosetta --cpu x86_64 /Applications/IntelApp.app
+./build/mom run --engine rosetta --cpu i386 -- /Applications/Legacy.app
+./build/mom run --engine rosetta --cpu i386 -- \
+  "$HOME/Library/Application Support/Steam/steamapps/common/Portal"
 ```
+
+For Source games with an `hl2_osx` launcher in Steam's default library, MOM
+accepts the game directory. mac32 uses the running Steam client. Portal does
+not yet run through FEX: loading `launcher.dylib` still fails on SDL2 imports
+such as `_NSApp`, `_objc_msgSend` and `_pthread_create`. The i386 FEX framework
+bridge covers selected AppKit and CoreFoundation constants, basic CF string and
+type queries, `NSPointInRect`, and Objective-C synchronization for bridged
+constants. It represents host objects with guest references; general messaging
+and callbacks are still unsupported.
 
 An x86_64 MOM build can also itself run under Rosetta:
 
@@ -73,8 +87,9 @@ freestanding images, import-free dynamic executables and, when
 Intel binaries such as `/bin/echo` (ARM64 natively, x86-64 through
 FEXCore-Darwin). For an `.app` path, MOM reads `Contents/Info.plist` and runs
 its `CFBundleExecutable`; this resolves the bundle entry point only and does
-not yet provide dyld, framework search paths, or a Cocoa application runtime.
-Images with unresolved imports are refused without a shim or mapped shared
+not yet provide full dyld or a Cocoa application runtime in FEX. FEX supports
+both the Darwin `LC_UNIXTHREAD` stack and cdecl `LC_MAIN` entry for i386.
+Imports outside the built-in bridge need a guest shim or a compatible shared
 cache.
 
 For FEX guest entries, `MOM_GUEST_ENV` adds environment entries separated by
@@ -154,7 +169,7 @@ cmake --build build --target momfex mom_cli
 
 | Project | Relevance and boundary |
 | --- | --- |
-| [mac32](https://github.com/Shagulka/mac32) | Reference for launching 32-bit macOS applications through a 64-bit process under Rosetta, with LDT and ABI thunks. This is a separate execution strategy, not an existing MOM backend or evidence that MOM currently opens i386 apps. |
+| [mac32](https://github.com/Shagulka/mac32) | External i386 loader and framework bridge used by `mom run --engine rosetta` on Apple Silicon. |
 | [elftrans](https://github.com/PureDarwin/PureDarwin/tree/main/src/Tools/elftrans) | Reference for using FEXCore to execute Linux x86-64 guests and keeping Linux syscall translation in the embedder. It does not provide the Darwin application ABI needed by MOM. |
 | [elfuse](https://github.com/sysprog21/elfuse) and [alvm](https://github.com/mathetake/alvm) | Linux guest-runtime references: elfuse combines Hypervisor.framework, Rosetta and user-space Linux syscall handling; alvm is a smaller ARM64/HVF experiment. Neither implements macOS app compatibility. |
 | [daisy](https://github.com/nullmoth/daisy) | Reference for conversion and repackaging of legacy applications, not interactive CPU emulation or a substitute for MOM's Darwin runtime. |
@@ -164,6 +179,13 @@ cmake --build build --target momfex mom_cli
 ```sh
 ctest --test-dir build -R 'mom_' --output-on-failure
 ```
+
+Set `MOM_MAC32` when configuring CMake to register the optional
+`mom_exec_i386_app_rosetta` test. It runs the same i386 `.app` as
+`mom_exec_i386_app_fex`; the fixture checks argument passing, calls an imported
+`write`, and returns through `LC_MAIN`.
+`mom_exec_i386_frameworks` uses the FEX engine to exercise imported framework
+globals, string copies, AppKit geometry and Objective-C synchronization.
 
 - `mom_macho_regression`: parses the test binary itself, a synthetic universal
   wrapper, a required-slice mismatch and malformed inputs.

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Assemble an i386 Darwin object and wrap its __text in a minimal Mach-O.
 
-Usage: make_i386_macho.py <clang> <source.s> <output>
+Usage: make_i386_macho.py <clang> <source.s> <output> [--main] [--imports NAME ...]
 
 Modern ld64 refuses to link i386, so this script emits the executable
-directly: __PAGEZERO, __TEXT/__text and LC_UNIXTHREAD with the i386 state.
+directly with either LC_UNIXTHREAD or LC_MAIN.
 """
+import argparse
 import os
 import struct
 import subprocess
-import sys
 import tempfile
 
 MH_MAGIC = 0xFEEDFACE
@@ -18,6 +18,7 @@ LC_SYMTAB = 0x2
 LC_UNIXTHREAD = 0x5
 LC_LOAD_DYLIB = 0xC
 LC_DYSYMTAB = 0xB
+LC_MAIN = 0x80000028
 CPU_TYPE_I386 = 7
 CPU_SUBTYPE_I386_ALL = 3
 MH_EXECUTE = 2
@@ -71,36 +72,45 @@ def text_section(obj):
 
 
 def main():
-    clang, source, output = sys.argv[1:4]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("clang")
+    parser.add_argument("source")
+    parser.add_argument("output")
+    parser.add_argument("--main", action="store_true")
+    parser.add_argument("--imports", nargs="+")
+    options = parser.parse_args()
+    main_entry = options.main
+    entry_name = "_main" if main_entry else "_start"
     with tempfile.TemporaryDirectory() as work:
         obj = os.path.join(work, "hello.o")
-        subprocess.run([clang, "-target", "i386-apple-macos10.13", "-c",
-                        source, "-o", obj], check=True)
+        subprocess.run([options.clang, "-target", "i386-apple-macos10.13", "-c",
+                        options.source, "-o", obj], check=True)
         code, symbols, _ = text_section(obj)
-    if "_start" not in symbols or "_shim_value" not in symbols:
-        raise SystemExit("i386 fixture must define _start and _shim_value")
+    if entry_name not in symbols:
+        raise SystemExit(f"i386 fixture must define {entry_name}")
 
     header_size = 28
     pagezero_size = 56
     text_size = 56 + 68
     data_size = 56 + 2 * 68
-    thread_size = 16 + 16 * 4
+    entry_command_size = 24 if main_entry else 16 + 16 * 4
     symtab_size = 24
     dysymtab_size = 80
     dylib_path = b"/usr/lib/libSystem.B.dylib\0"
     dylib_size = (24 + len(dylib_path) + 3) & ~3
-    sizeofcmds = (pagezero_size + text_size + data_size + thread_size +
+    sizeofcmds = (pagezero_size + text_size + data_size + entry_command_size +
                   symtab_size + dysymtab_size + dylib_size)
     text_address = PAGE + header_size + sizeofcmds
-    entry = text_address + symbols["_start"]
+    entry = text_address + symbols[entry_name]
     total = text_address - PAGE + len(code)
     vmsize = (total + PAGE - 1) & ~(PAGE - 1)
     data_fileoff = 0x2000
     data_address = 0x3000
-    undefined = ["_shim_value"]
+    undefined = options.imports or ["_write" if main_entry else "_shim_value"]
+    slot_bytes = 4 * len(undefined)
     exports = list(symbols.items())
     nsyms = len(undefined) + len(exports)
-    symoff = data_fileoff + 8
+    symoff = data_fileoff + 4 + slot_bytes
     stroff = symoff + nsyms * 12
     strings = bytearray(b"\0")
     string_offsets = {}
@@ -127,19 +137,23 @@ def main():
     # Writable data contains a pointer into __TEXT for 32-bit rebase tests.
     out += struct.pack("<II16sIIIIIIII", LC_SEGMENT, data_size,
                        b"__DATA".ljust(16, b"\0"), data_address, PAGE,
-                       data_fileoff, 8, 3, 3, 2, 0)
+                       data_fileoff, 4 + slot_bytes, 3, 3, 2, 0)
     out += struct.pack("<16s16sIIIIIIIII", b"__data".ljust(16, b"\0"),
                        b"__DATA".ljust(16, b"\0"), data_address, 4,
                        data_fileoff, 0, 0, 0, 0, 0, 0)
     out += struct.pack("<16s16sIIIIIIIII",
                        b"__nl_symbol_ptr".ljust(16, b"\0"),
-                       b"__DATA".ljust(16, b"\0"), data_address + 4, 4,
+                       b"__DATA".ljust(16, b"\0"), data_address + 4, slot_bytes,
                        data_fileoff + 4, 0, 0, 0,
                        S_NON_LAZY_SYMBOL_POINTERS, 0, 0)
-    # LC_UNIXTHREAD: i386_THREAD_STATE (flavor 1), 16 words, eip at index 10.
-    state = [0] * 16
-    state[10] = text_address + symbols["_start"]
-    out += struct.pack("<IIII16I", LC_UNIXTHREAD, thread_size, 1, 16, *state)
+    if main_entry:
+        out += struct.pack("<IIQQ", LC_MAIN, entry_command_size, entry - PAGE, 0)
+    else:
+        # i386_THREAD_STATE (flavor 1), 16 words, eip at index 10.
+        state = [0] * 16
+        state[10] = entry
+        out += struct.pack("<IIII16I", LC_UNIXTHREAD, entry_command_size, 1, 16,
+                           *state)
     out += struct.pack("<IIIIII", LC_SYMTAB, symtab_size, symoff, nsyms,
                        stroff, len(strings))
     dysymtab = [0] * 18
@@ -147,15 +161,16 @@ def main():
     dysymtab[3] = len(exports)
     dysymtab[5] = len(undefined)
     dysymtab[12] = indirectsymoff
-    dysymtab[13] = 1
+    dysymtab[13] = len(undefined)
     out += struct.pack("<II18I", LC_DYSYMTAB, dysymtab_size, *dysymtab)
     out += struct.pack("<IIIIII", LC_LOAD_DYLIB, dylib_size, 24, 0, 0, 0)
     out += dylib_path
     out += b"\0" * (dylib_size - 24 - len(dylib_path))
-    assert len(out) == entry - PAGE
+    assert len(out) == text_address - PAGE
     out += code
     out += b"\0" * (data_fileoff - len(out))
-    out += struct.pack("<II", entry, 0)
+    out += struct.pack("<I", entry)
+    out += b"\0" * slot_bytes
     for name in undefined:
         out += struct.pack("<IBBHI", string_offsets[name], 0x01, 0, 0, 0)
     for name, value in exports:
@@ -163,8 +178,9 @@ def main():
                            text_address + value)
     out += strings
     out += b"\0" * (indirectsymoff - len(out))
-    out += struct.pack("<I", 0)
-    with open(output, "wb") as f:
+    for index in range(len(undefined)):
+        out += struct.pack("<I", index)
+    with open(options.output, "wb") as f:
         f.write(out)
 
 

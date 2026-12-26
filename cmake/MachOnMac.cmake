@@ -14,6 +14,9 @@ else()
 endif()
 
 # libmom: Mach-O loader, Darwin personality and execution engines.
+if(NOT CMAKE_OBJC_COMPILER_LOADED)
+  enable_language(OBJC)
+endif()
 add_library(mom SHARED
   src/lib/mom/macho.c
   src/lib/mom/process.c
@@ -23,6 +26,7 @@ add_library(mom SHARED
   src/lib/mom/engine.c
   src/lib/mom/fex_backend.c
   src/lib/mom/fex_host.c
+  src/lib/mom/i386_frameworks.m
   src/lib/mom/dyld.c
   src/lib/mom/commpage.c
   src/lib/mom/shared_cache.c
@@ -32,6 +36,7 @@ add_library(mom SHARED
 target_include_directories(mom PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_features(mom PUBLIC c_std_11)
 target_link_libraries(mom PUBLIC mrc)
+target_link_libraries(mom PRIVATE "-framework AppKit" "-framework CoreFoundation")
 eom_shared_library(mom)
 
 # Launcher: separate from libmom.

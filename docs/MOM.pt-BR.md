@@ -9,9 +9,8 @@ imagens Mach-O e as executa em um motor de execução fornecido pelo
 MacRuntimeCore. Hosts ARM64 podem executar instruções convidadas x86_64 e i386
 pelo backend opcional FEXCore-Darwin. Um build x86_64 do MOM pode executar
 instruções convidadas x86_64 nativamente, inclusive quando o próprio processo
-MOM roda sob Rosetta em Apple Silicon. Nenhum desses caminhos oferece ainda
-compatibilidade completa com aplicativos macOS; o caminho host x86_64 também
-não executa instruções i386.
+MOM roda sob Rosetta em Apple Silicon. No Apple Silicon, o launcher também
+pode rodar apps i386 pelo runtime separado mac32 sob Rosetta.
 
 ## O que funciona hoje
 
@@ -31,7 +30,7 @@ não executa instruções i386.
 | ABI do backend FEX | `include/mom/fex_backend.h`: contrato versionado com callbacks de memória e syscall do convidado; adaptador real quando `MOM_FEXCORE_ROOT` é configurado, coberto por mock nos demais casos. Em ARM64, habilita o caminho AVX/AVX2 traduzido pelo FEX (incluindo operações YMM divididas sem SVE256), coberto pelo fixture x86-64 |
 | TLS do convidado | Bloco FS por thread com alocador bump; shims carregados recebem descritores TLV alocados, dados iniciais de `__thread_data` e thunk resolvido para `__tls_get_addr`. O bootstrap TLV da própria libSystem ainda está incompleto |
 | Ambiente dyld | `dyld_all_image_infos` (versão 18) publicado para todas as imagens mapeadas do cache, com tabela de imagens e base do shared cache |
-| Execução x86-64/i386 | Em ARM64 com FEX: x86-64 freestanding/folhas sem imports (`/usr/bin/true`), `/bin/echo` com shim libSystem e fixture i386 que faz rebase e chama função importada entre imagens numa única janela guest de 4 GiB. Em hosts x86_64: execução de convidados x86-64 freestanding, inclusive sob Rosetta. Bundles reais, dyld/libSystem completo e frameworks Cocoa ainda não são suportados; o caminho host x86_64 não suporta i386 |
+| Execução x86-64/i386 | Em ARM64 com FEX: x86-64 freestanding/folhas sem imports (`/usr/bin/true`), `/bin/echo` com shim libSystem e convidados i386 com `LC_UNIXTHREAD` ou `LC_MAIN`, com imports numa janela compartilhada de 4 GiB. Ainda faltam dyld/libSystem completos e Cocoa i386 no FEX. Apple Silicon com mac32: apps i386 suportados por esse runtime |
 | dyld, dylibs, libSystem | dyld mínimo: carrega múltiplas dylibs guest, suporta rebases i386 de 32 bits e indirect symbol pointers numa janela guest compartilhada, redireciona imports legados `$UNIX2003` para exports sem sufixo quando existem, e percorre chained fixups x86-64 (`PTR_64`/`PTR_64_OFFSET`); um shim freestanding de libSystem x86-64 cobre imports comuns. libSystem real, shims i386 do sistema e lazy binding não implementados |
 | Commpage | Layout da página de dados x86-64 (assinatura, versão 14, CPU/memória/tamanho de página, base de tempo monotônica) implementado e testado; o endereço ABI `0x7fffffe00000` é reservado pelo macOS arm64, então o MOM mapeia uma janela em endereço alto e reescreve referências absolutas do convidado para ela (verificado com fixture). Bootstrap da libSystem real não implementado |
 | dyld shared cache | Endereçamento somente-leitura do cache x86_64 da Rosetta (arquivo principal + subcaches, tabela de imagens, leitura entre mapeamentos). Um processo MOM x86_64 sob Rosetta reutiliza o cache já mapeado pelo sistema. Extração de imagens e carregamento da libSystem real não implementados |
@@ -48,14 +47,28 @@ não executa instruções i386.
 ./build/mom run --engine rosetta /Applications/IntelApp.app
 ```
 
-`--engine fex` é o padrão. Em Apple Silicon, `--engine rosetta` delega um
-executável Mach-O x86_64 para `/usr/bin/arch -x86_64`, deixando o Rosetta e o
-dyld do sistema gerenciarem o processo. Isso ignora o loader do MOM e não é
-um teste do FEX nem amplia a compatibilidade de apps do MOM:
+`--engine fex` é o padrão. Em Apple Silicon, `--engine rosetta` prefere um
+slice x86_64 e o executa com `/usr/bin/arch -x86_64`. Para um slice i386, o
+MOM usa o loader e a ponte de frameworks do [mac32](https://github.com/Shagulka/mac32),
+cujo motor x86_64 roda sob Rosetta. Se o comando não estiver em `PATH` ou
+em `/Applications/Mac32.app`, aponte `MOM_MAC32` para a CLI do mac32.
+Coloque `--` antes do destino para repassar os argumentos seguintes ao convidado.
 
 ```sh
 ./build/mom run --engine rosetta --cpu x86_64 /Applications/IntelApp.app
+./build/mom run --engine rosetta --cpu i386 -- /Applications/Legacy.app
+./build/mom run --engine rosetta --cpu i386 -- \
+  "$HOME/Library/Application Support/Steam/steamapps/common/Portal"
 ```
+
+Para jogos Source com o launcher `hl2_osx` na biblioteca padrão da Steam, o
+MOM aceita o diretório do jogo. O mac32 usa o cliente Steam em execução.
+Portal ainda não roda via FEX: o carregamento de `launcher.dylib` continua
+falhando em imports do SDL2 como `_NSApp`, `_objc_msgSend` e `_pthread_create`.
+A ponte i386 do FEX cobre algumas constantes de AppKit e CoreFoundation,
+consultas básicas de strings e tipos CF, `NSPointInRect` e sincronização
+Objective-C para as constantes da ponte. Objetos do host usam referências do
+convidado; envio geral de mensagens e callbacks ainda não são suportados.
 
 Um build x86_64 do MOM também pode rodar sob o Rosetta:
 
@@ -72,10 +85,12 @@ Isso não habilita execução i386.
 freestanding, executáveis dinâmicos sem imports e, quando `MOM_LIBSYSTEM_SHIM`
 aponta para uma dylib guest de libSystem, binários Intel ligados dinamicamente
 como `/bin/echo` (ARM64 nativo, x86-64 pelo FEXCore-Darwin). Imagens com imports
-não resolvidos são recusadas sem shim ou shared cache mapeado. Para um caminho
-`.app`, o MOM lê `Contents/Info.plist` e executa `CFBundleExecutable`; isso
-resolve apenas o ponto de entrada do bundle e ainda não fornece dyld, busca de
-frameworks ou runtime de aplicativos Cocoa.
+fora da ponte integrada precisam de um shim guest ou shared cache compatível.
+Para um caminho `.app`, o MOM lê `Contents/Info.plist` e executa
+`CFBundleExecutable`; isso resolve apenas o ponto de entrada do bundle e ainda
+não fornece dyld, busca de
+frameworks ou runtime de aplicativos Cocoa no FEX. A entrada i386 via FEX
+aceita tanto a pilha Darwin de `LC_UNIXTHREAD` quanto `LC_MAIN` via cdecl.
 
 Para entradas FEX do convidado, `MOM_GUEST_ENV` adiciona variáveis separadas
 por ponto e vírgula; cada item usa o formato usual `NOME=valor`:
@@ -152,7 +167,7 @@ cmake --build build --target momfex mom_cli
 
 | Projeto | Relevância e limite |
 | --- | --- |
-| [mac32](https://github.com/Shagulka/mac32) | Referência para abrir aplicativos macOS de 32 bits em um processo de 64 bits sob Rosetta, com LDT e thunks de ABI. É uma estratégia de execução separada, não um backend existente do MOM nem evidência de que o MOM já abre apps i386. |
+| [mac32](https://github.com/Shagulka/mac32) | Loader i386 e ponte de frameworks externos usados por `mom run --engine rosetta` em Apple Silicon. |
 | [elftrans](https://github.com/PureDarwin/PureDarwin/tree/main/src/Tools/elftrans) | Referência para usar FEXCore com convidados Linux x86-64 e manter a tradução das syscalls Linux no embedder. Não fornece a ABI Darwin de aplicativos necessária ao MOM. |
 | [elfuse](https://github.com/sysprog21/elfuse) e [alvm](https://github.com/mathetake/alvm) | Referências de runtime para convidados Linux: elfuse combina Hypervisor.framework, Rosetta e tratamento de syscalls Linux em user-space; alvm é um experimento menor de ARM64/HVF. Nenhum implementa compatibilidade com apps macOS. |
 | [daisy](https://github.com/nullmoth/daisy) | Referência de conversão e reempacotamento de aplicativos legados, não de emulação interativa de CPU nem substituto para o runtime Darwin do MOM. |
@@ -162,6 +177,13 @@ cmake --build build --target momfex mom_cli
 ```sh
 ctest --test-dir build -R 'mom_' --output-on-failure
 ```
+
+Defina `MOM_MAC32` ao configurar o CMake para registrar o teste opcional
+`mom_exec_i386_app_rosetta`. Ele executa o mesmo `.app` i386 de
+`mom_exec_i386_app_fex`; o fixture verifica a passagem de argumentos, chama
+`write` importado e retorna de `LC_MAIN`.
+`mom_exec_i386_frameworks` verifica via FEX os globais importados, cópias de
+strings, geometria AppKit e sincronização Objective-C.
 
 - `mom_macho_regression`: faz parsing do próprio binário de teste, de um
   wrapper universal sintético, de um slice exigido inexistente e de entradas

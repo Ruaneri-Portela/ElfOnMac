@@ -12,6 +12,7 @@
 #include "mrc/version.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
@@ -45,7 +46,7 @@ static void usage(FILE *out) {
             "usage:\n"
             "  mom inspect [--cpu CPU] <macho>\n"
             "  mom run     [--cpu CPU] [--engine fex|rosetta] [--slide N] "
-            "[--dry-run] <macho|app.app>\n"
+            "[--dry-run] [--] <macho|app.app|steam-dir> [args...]\n"
             "  mom version\n"
             "CPU: x86_64, i386, arm64 (default: x86_64 slice when present)\n",
             MRC_VERSION_STRING);
@@ -79,7 +80,12 @@ static int parse_cpu(const char *name, uint32_t *out) {
 
 static int run_rosetta(const char *executable, int argc,
                        const char *const guest_argv[]) {
-#if (defined(__aarch64__) || defined(__arm64__)) && defined(__APPLE__)
+#if defined(__x86_64__)
+    if (!running_under_rosetta()) {
+        fprintf(stderr, "mom: Rosetta engine is available only on Apple Silicon\n");
+        return 1;
+    }
+#endif
     char **arch_argv = calloc((size_t)argc + 3, sizeof(*arch_argv));
     if (!arch_argv) {
         fprintf(stderr, "mom: cannot allocate Rosetta arguments\n");
@@ -93,13 +99,53 @@ static int run_rosetta(const char *executable, int argc,
     perror("mom: starting x86_64 image with Rosetta");
     free(arch_argv);
     return 1;
-#else
-    (void)executable;
-    (void)argc;
-    (void)guest_argv;
-    fprintf(stderr, "mom: Rosetta engine is available only on Apple Silicon\n");
-    return 1;
+}
+
+static int run_rosetta_i386(const char *path, int argc,
+                            const char *const guest_argv[]) {
+#if defined(__x86_64__)
+    if (!running_under_rosetta()) {
+        fprintf(stderr, "mom: Rosetta engine is available only on Apple Silicon\n");
+        return 1;
+    }
 #endif
+    const char *launcher = getenv("MOM_MAC32");
+    if (!launcher || !*launcher) {
+        static const char installed[] =
+            "/Applications/Mac32.app/Contents/Resources/mac32";
+        launcher = access(installed, X_OK) == 0 ? installed : "mac32";
+    }
+
+    char **args = calloc((size_t)argc + 9, sizeof(*args));
+    if (!args) {
+        fprintf(stderr, "mom: cannot allocate mac32 arguments\n");
+        return 1;
+    }
+    size_t n = 0;
+#if defined(__x86_64__)
+    /* Run the CLI's host tools (notably lipo via xcrun) in the native ISA.
+     * The dedicated mac32 engine itself is x86_64 and starts under Rosetta. */
+    args[n++] = "/usr/bin/arch";
+    args[n++] = "-arm64";
+    args[n++] = "/usr/bin/env";
+#endif
+    args[n++] = (char *)launcher;
+    args[n++] = "run";
+    args[n++] = "--log";
+    args[n++] = "-";
+    args[n++] = "--";
+    args[n++] = (char *)path;
+    for (int i = 1; i < argc; i++) args[n++] = (char *)guest_argv[i];
+    execvp(args[0], args);
+    if (errno == ENOENT)
+        fprintf(stderr,
+                "mom: cannot find mac32 CLI '%s'; install Mac32.app or set "
+                "MOM_MAC32 to its CLI path\n",
+                launcher);
+    else
+        perror("mom: starting i386 image with mac32");
+    free(args);
+    return 1;
 }
 
 static int resolve_app_executable(const char *path, char *executable_path,
@@ -140,14 +186,45 @@ static int resolve_app_executable(const char *path, char *executable_path,
     return 1;
 }
 
-static int open_image(const char *path, const char *cpu,
+static const char *resolve_steam_source(const char *path, char *game_path,
+                                        char *executable) {
+    const char *home = getenv("HOME");
+    if (!home || !*home || !realpath(path, game_path)) return NULL;
+
+    char common[PATH_MAX];
+    int length = snprintf(common, sizeof(common),
+                          "%s/Library/Application Support/Steam/steamapps/common",
+                          home);
+    char canonical_common[PATH_MAX];
+    if (length < 0 || (size_t)length >= sizeof(common) ||
+        !realpath(common, canonical_common))
+        return NULL;
+    size_t prefix = strlen(canonical_common);
+    if (strncmp(game_path, canonical_common, prefix) ||
+        game_path[prefix] != '/')
+        return NULL;
+    const char *name = game_path + prefix + 1;
+    if (!*name || strchr(name, '/')) return NULL;
+
+    length = snprintf(executable, PATH_MAX, "%s/hl2_osx", game_path);
+    if (length < 0 || length >= PATH_MAX || access(executable, X_OK) != 0)
+        return NULL;
+    return name;
+}
+
+static int open_image(const char *path, const char *cpu, int prefer_intel,
                       mom_macho_t **image) {
     mom_macho_options_t options = {0};
     if (cpu && parse_cpu(cpu, &options.required_cpu_type) != 0) {
         fprintf(stderr, "mom: unknown cpu '%s'\n", cpu);
         return 2;
     }
+    if (prefer_intel && !cpu) options.required_cpu_type = MOM_CPU_TYPE_X86_64;
     mrc_status_t status = mom_macho_open_with(path, &options, image);
+    if (status == MRC_ERR_NOT_FOUND && prefer_intel && !cpu) {
+        options.required_cpu_type = MOM_CPU_TYPE_I386;
+        status = mom_macho_open_with(path, &options, image);
+    }
     if (status != MRC_OK) {
         fprintf(stderr, "mom: cannot load %s: %s\n", path, mrc_status_name(status));
         return 1;
@@ -171,7 +248,7 @@ static int command_inspect(int argc, char **argv) {
         return 2;
     }
     mom_macho_t *image = NULL;
-    int rc = open_image(path, cpu, &image);
+    int rc = open_image(path, cpu, 0, &image);
     if (rc) return rc;
 
     printf("file:      %s\n", mom_macho_path(image));
@@ -264,15 +341,20 @@ static int command_run(int argc, char **argv) {
     const char *path = NULL;
     const char *guest_argv[256];
     int guest_argc = 0;
+    int parse_options = 1;
     for (int i = 0; i < argc; i++) {
-        if (!strcmp(argv[i], "--dry-run")) dry_run = 1;
-        else if (!strcmp(argv[i], "--cpu")) {
+        if (parse_options && !strcmp(argv[i], "--")) {
+            parse_options = 0;
+            continue;
+        }
+        if (parse_options && !strcmp(argv[i], "--dry-run")) dry_run = 1;
+        else if (parse_options && !strcmp(argv[i], "--cpu")) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "mom: --cpu requires a CPU name\n");
                 return 2;
             }
             cpu = argv[++i];
-        } else if (!strcmp(argv[i], "--engine")) {
+        } else if (parse_options && !strcmp(argv[i], "--engine")) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "mom: --engine requires a name\n");
                 return 2;
@@ -282,7 +364,7 @@ static int command_run(int argc, char **argv) {
                 fprintf(stderr, "mom: unknown engine '%s'\n", engine_name);
                 return 2;
             }
-        } else if (!strcmp(argv[i], "--slide") && i + 1 < argc)
+        } else if (parse_options && !strcmp(argv[i], "--slide") && i + 1 < argc)
             options.slide = strtoull(argv[++i], NULL, 0);
         else if (!path) {
             path = argv[i];
@@ -302,31 +384,45 @@ static int command_run(int argc, char **argv) {
     int bundle_path = resolve_app_executable(
         path, bundle_executable, sizeof(bundle_executable));
     if (bundle_path < 0) return 1;
-    const char *image_path = bundle_path ? bundle_executable : path;
-    if (bundle_path && guest_argc > 0) guest_argv[0] = image_path;
+    char steam_path[PATH_MAX];
+    const char *steam_name = NULL;
+    if (!bundle_path)
+        steam_name = resolve_steam_source(path, steam_path, bundle_executable);
+    const char *image_path = bundle_path || steam_name ? bundle_executable : path;
+    guest_argv[0] = image_path;
 
     mom_macho_t *image = NULL;
-    int rc = open_image(image_path,
-                        !strcmp(engine_name, "rosetta") && !cpu ? "x86_64"
-                                                                 : cpu,
-                        &image);
+    int rosetta = !strcmp(engine_name, "rosetta");
+    int rc = open_image(image_path, cpu, rosetta, &image);
     if (rc) return rc;
-    if (!strcmp(engine_name, "rosetta")) {
-        if (mom_macho_cpu_type(image) != MOM_CPU_TYPE_X86_64) {
-            fprintf(stderr, "mom: Rosetta requires an x86_64 Mach-O image\n");
+    if (rosetta) {
+        uint32_t image_cpu = mom_macho_cpu_type(image);
+        if (image_cpu != MOM_CPU_TYPE_X86_64 && image_cpu != MOM_CPU_TYPE_I386) {
+            fprintf(stderr, "mom: Rosetta requires an Intel Mach-O image\n");
             mom_macho_close(image);
             return 2;
         }
         mom_macho_close(image);
         if (dry_run) {
-            printf("rosetta: x86_64 image is eligible\n");
+            if (image_cpu == MOM_CPU_TYPE_I386)
+                printf("rosetta: i386 image requires mac32\n");
+            else
+                printf("rosetta: x86_64 image is eligible\n");
             return 0;
+        }
+        if (image_cpu == MOM_CPU_TYPE_I386) {
+            const char *target = steam_name ? steam_name : path;
+            return run_rosetta_i386(target, guest_argc, guest_argv);
         }
         return run_rosetta(image_path, guest_argc, guest_argv);
     }
+    if (steam_name && !dry_run && chdir(steam_path) != 0) {
+        perror("mom: entering Steam game directory");
+        mom_macho_close(image);
+        return 1;
+    }
     options.patch_syscalls = !dry_run;
     options.use_window = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;
-    options.kernel_entry = options.use_window;
     const char *entry_override = getenv("MOM_ENTRY_OVERRIDE");
     if (entry_override && *entry_override)
         options.entry_override = strtoull(entry_override, NULL, 0);
@@ -481,6 +577,12 @@ static int command_run(int argc, char **argv) {
             } else if (shared_cache) {
                 status = mom_dyld_create_from_cache(process, image,
                                                     shared_cache, &dyld);
+            } else if (guest_cpu == MOM_CPU_TYPE_I386) {
+                status = mom_dyld_link(process, image, NULL, &dyld);
+                if (status == MRC_ERR_NOT_FOUND)
+                    fprintf(stderr,
+                            "mom: unresolved i386 imports; set "
+                            "MOM_LIBSYSTEM_SHIM=<i386 guest dylib>\n");
             } else {
                 fprintf(stderr,
                         "mom: dynamic image needs dyld/libSystem; set "

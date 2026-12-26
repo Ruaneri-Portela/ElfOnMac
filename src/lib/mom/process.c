@@ -1,5 +1,6 @@
 #include "mom/process.h"
 
+#include "i386_frameworks.h"
 #include "mom/trap.h"
 #include "mrc/log.h"
 #include "mrc/platform.h"
@@ -431,6 +432,10 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
      * can run without dyld: its entry is a normal function that returns. */
     process->entry_returns = has_dylibs && undefined == 0;
     process->main_entry = has_dylibs;
+    if (process->cpu_type == MOM_CPU_TYPE_I386) {
+        process->main_entry = mom_macho_entry_offset(image) != UINT64_MAX;
+        process->entry_returns = 0; /* FEX builds the full cdecl frame. */
+    }
     process->pages = pages;
     process->page_count = page_count;
     process->engine = select_engine(process->cpu_type);
@@ -520,6 +525,13 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
             };
             memcpy(process->return_stub, stub, sizeof(stub));
         } else if (process->cpu_type == MOM_CPU_TYPE_I386) {
+            static const uint8_t stub[] = {
+                0x89, 0xc3,                  /* mov ebx, eax */
+                0xb8, 0x01, 0x00, 0x00, 0x02, /* mov eax, 0x2000001 */
+                0xcd, 0x80,                   /* int $0x80 */
+                0xf4,                         /* hlt */
+            };
+            memcpy(process->return_stub, stub, sizeof(stub));
             static const uint8_t init_stub[] = {
                 0xb8, 0x01, 0x00, 0xff, 0x7f, /* mov eax, 0x7fff0001 */
                 0xcd, 0x80,                   /* int $0x80 */
@@ -527,6 +539,10 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
             };
             memcpy((uint8_t *)process->return_stub + 0x100, init_stub,
                    sizeof(init_stub));
+            if (window_mode)
+                mom_i386_frameworks_init(
+                    process->return_stub,
+                    (uint32_t)((uintptr_t)process->return_stub - window));
         }
         if (mprotect(process->return_stub, process->return_stub_size,
                      PROT_READ | PROT_EXEC) != 0) {
@@ -559,6 +575,8 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     if (options && options->entry_override)
         process->entry = options->entry_override;
     process->kernel_entry = options ? options->kernel_entry : 0;
+    if (process->cpu_type == MOM_CPU_TYPE_I386 && !process->main_entry)
+        process->kernel_entry = 1;
 
     MRC_LOGD("mom", "mapped %s slide=%#llx entry=%#llx engine=%s",
              mom_macho_path(image), (unsigned long long)chosen_slide,

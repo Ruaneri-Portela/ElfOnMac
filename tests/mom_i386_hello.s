@@ -6,6 +6,7 @@
 .globl _dlopen
 .globl _dlsym
 .globl _exit
+.globl _write
 .globl _fwrite
 .globl ___stderrp
 .globl ___stdinp
@@ -69,6 +70,16 @@ _exit:
     movl $0x2000001, %eax
     int $0x80
     hlt
+
+_write:
+    pushl %ebx
+    movl 8(%esp), %ebx
+    movl 12(%esp), %ecx
+    movl 16(%esp), %edx
+    movl $0x2000004, %eax
+    int $0x80
+    popl %ebx
+    retl
 
 _fwrite:
     pushl %ebx

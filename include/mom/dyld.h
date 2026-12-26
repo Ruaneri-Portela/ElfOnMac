@@ -9,12 +9,12 @@
 #include "mom/shared_cache.h"
 #include "mrc/status.h"
 
-/* Minimal dyld: loads one guest dylib (the libSystem shim), resolves the main
- * image's indirect symbol pointers against its exports and applies the
- * address slide to internal data pointers. The returned state keeps the shim
- * mapped and must outlive guest execution. */
+/* Minimal dyld: loads optional guest shims, resolves imports and applies the
+ * address slide to internal data pointers. The returned state keeps the
+ * shims mapped and must outlive guest execution. */
 typedef struct mom_dyld mom_dyld_t;
 
+/* shim_path can be NULL for i386 guests using only built-in framework imports. */
 mrc_status_t mom_dyld_link(mom_process_t *main_process,
                            const mom_macho_t *main_image, const char *shim_path,
                            mom_dyld_t **out);

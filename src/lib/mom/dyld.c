@@ -1,5 +1,6 @@
 #include "mom/dyld.h"
 
+#include "i386_frameworks.h"
 #include "mrc/log.h"
 
 #include <mach-o/loader.h>
@@ -250,6 +251,9 @@ static mrc_status_t bind_image(mom_dyld_t *dyld, mom_process_t *process,
             mom_symbol_t symbol;
             if (mom_macho_symbol_at(image, index, &symbol) != MRC_OK) continue;
             uint64_t target = lookup_export(dyld, symbol.name);
+            if (!target && pointer_size == 4)
+                target = mom_i386_framework_symbol(dyld->main_process,
+                                                    symbol.name);
             if (!target) {
                 /* The lazy-binding entry is only reached if a lazy pointer
                  * was missed; MOM binds every pointer eagerly. */
@@ -929,7 +933,8 @@ static mrc_status_t find_i386_slide(const mom_process_t *main_process,
 mrc_status_t mom_dyld_link(mom_process_t *main_process,
                            const mom_macho_t *main_image, const char *shim_path,
                            mom_dyld_t **out) {
-    if (!main_process || !main_image || !shim_path || !out)
+    if (!main_process || !main_image || !out ||
+        (!shim_path && !mom_process_window_base(main_process)))
         return MRC_ERR_INVALID;
     *out = NULL;
     mom_dyld_t *dyld = calloc(1, sizeof(*dyld));
@@ -938,7 +943,7 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
 
     mrc_status_t status = MRC_OK;
     mom_process_options_t options = {.apply_protections = 1};
-    const char *cursor = shim_path;
+    const char *cursor = shim_path ? shim_path : "";
     while (*cursor && dyld->shim_count < MOM_DYLD_MAX_SHIMS) {
         const char *separator = strchr(cursor, ':');
         size_t length = separator ? (size_t)(separator - cursor) : strlen(cursor);
@@ -1004,7 +1009,7 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
         if (!separator) break;
         cursor = separator + 1;
     }
-    if (!dyld->shim_count) {
+    if (shim_path && !dyld->shim_count) {
         status = MRC_ERR_INVALID;
         goto fail;
     }
@@ -1036,7 +1041,7 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
     MRC_LOGD("dyld", "chained rebased=%zu bound=%zu", rebased, chained_bound);
     MRC_LOGD("dyld", "shims=%zu first-base=%#llx bound=%zu rebased=%zu",
              dyld->shim_count,
-             (unsigned long long)mom_process_base(dyld->shim_processes[0]),
+             (unsigned long long)mom_dyld_shim_base(dyld),
              dyld->bound, rebased);
     *out = dyld;
     return MRC_OK;

@@ -752,7 +752,7 @@ extern "C" int mom_fex_run(const mom_fex_config_t *config) {
     uint64_t program_vars_address = 0;
     int guest_argc = 0;
     const uint64_t stack_top = config->stack_pointer + 64;
-    if (config->kernel_entry) {
+    if (config->kernel_entry || !is_64bit) {
         if (!is_64bit) {
             int argc = config->guest_argc > 0 ? config->guest_argc : 1;
             if (argc > 64) argc = 64;
@@ -844,8 +844,21 @@ extern "C" int mom_fex_run(const mom_fex_config_t *config) {
                 write_word(cursor + static_cast<uint64_t>(i) * 4,
                            static_cast<uint32_t>(argv_strings[i]));
             write_word(cursor + static_cast<uint64_t>(argc) * 4, 0);
-            cursor -= 4;
-            write_word(cursor, static_cast<uint32_t>(argc));
+            if (config->main_entry && !config->kernel_entry) {
+                if (!config->return_stub) return -9;
+                // cdecl: ESP + 4 is 16-byte aligned at function entry.
+                cursor = ((cursor - 16) & ~UINT64_C(15)) - 4;
+                uint64_t stub = config->return_stub -
+                                (config->needs_rebase ? config->rebase : 0);
+                write_word(cursor, static_cast<uint32_t>(stub));
+                write_word(cursor + 4, static_cast<uint32_t>(argc));
+                write_word(cursor + 8, static_cast<uint32_t>(argv_address));
+                write_word(cursor + 12, static_cast<uint32_t>(envp_address));
+                write_word(cursor + 16, static_cast<uint32_t>(apple_address));
+            } else {
+                cursor -= 4;
+                write_word(cursor, static_cast<uint32_t>(argc));
+            }
             initial_sp = cursor;
             guest_argc = argc;
         } else {
