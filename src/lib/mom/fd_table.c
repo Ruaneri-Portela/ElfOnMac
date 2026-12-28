@@ -143,11 +143,11 @@ int mom_fd_table_dup2(mom_fd_table_t *table, int guest_fd, int new_guest_fd) {
         return -1;
     }
     if (guest_fd == new_guest_fd) return new_guest_fd;
-    if (table->entries[new_guest_fd].used) {
-        if (mom_fd_table_close(table, new_guest_fd) < 0) return -1;
-    }
     int copy = fcntl(host_fd, F_DUPFD_CLOEXEC, 0);
     if (copy < 0) return -1;
+    /* Do not discard the destination until duplication has succeeded. */
+    if (table->entries[new_guest_fd].used)
+        (void)mom_fd_table_close(table, new_guest_fd);
     mom_fd_flags_t flags = table->entries[guest_fd].flags;
     flags.cloexec = 1;
     if (install_at(table, new_guest_fd, copy, &flags) < 0) {
@@ -166,7 +166,11 @@ int mom_fd_table_flags(mom_fd_table_t *table, int guest_fd,
         errno = EBADF;
         return -1;
     }
+    int status = fcntl(table->entries[guest_fd].host_fd, F_GETFL);
+    if (status < 0) return -1;
     *out = table->entries[guest_fd].flags;
+    /* O_NONBLOCK belongs to the shared open file description. */
+    out->nonblock = !!(status & O_NONBLOCK);
     return 0;
 }
 
