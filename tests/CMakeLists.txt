@@ -767,6 +767,15 @@ if(EOM_VULKAN_HEADERS)
   endif()
 endif()
 
+# File transfer ABI against real regular files in a matching guest root.
+if(APPLE AND TARGET eom_cli AND EXISTS "${EOM_GUEST_ROOT}/usr/bin/python3")
+  add_test(NAME eom_file_transfer_regression COMMAND
+    $<TARGET_FILE:eom_cli> --root "${EOM_GUEST_ROOT}"
+    --bind "${PROJECT_SOURCE_DIR}/tests:/mnt/eom-tests"
+    /usr/bin/python3 /mnt/eom-tests/file_transfer_guest.py)
+  set_tests_properties(eom_file_transfer_regression PROPERTIES TIMEOUT 60)
+endif()
+
 # Guest VA-API DRM PRIME export through /dev/dri/renderD128. Only registered
 # when the guest VA modules have already been built (modules-va is opt-in).
 if(EXISTS "${CMAKE_BINARY_DIR}/modules/va/elfonmac_drv_video.so" AND
