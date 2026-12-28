@@ -13108,14 +13108,24 @@ long hook_utime(const char *path, const void *times) {
 }
 long hook_copy_file_range(int fd_in, long long *off_in, int fd_out, long long *off_out, size_t len,
                           unsigned flags) {
-  (void)flags;
+  if (flags)
+    return fail(22); /* EINVAL */
+  if (len > 0x7ffff000)
+    len = 0x7ffff000;
+  off_t position = off_in ? (off_t)*off_in : lseek(fd_in, 0, SEEK_CUR);
+  if (position < 0)
+    return off_in ? fail(22) : RET(-1);
+  if ((uint64_t)position > INT64_MAX - len ||
+      (off_out && (*off_out < 0 || (uint64_t)*off_out > INT64_MAX - len)))
+    return fail(22);
   char b[65536];
   size_t total = 0;
   while (total < len) {
     size_t want = len - total;
     if (want > sizeof(b))
       want = sizeof(b);
-    ssize_t r = off_in ? pread(fd_in, b, want, (off_t)*off_in) : read(fd_in, b, want);
+    /* Positioned reads leave uncommitted bytes available on short writes. */
+    ssize_t r = pread(fd_in, b, want, position);
     if (r < 0) {
       if (!total)
         return RET(-1);
@@ -13130,8 +13140,11 @@ long hook_copy_file_range(int fd_in, long long *off_in, int fd_out, long long *o
         return RET(-1);
       break;
     }
+    position += w;
     if (off_in)
-      *off_in += r;
+      *off_in = position;
+    else if (w > 0)
+      (void)lseek(fd_in, position, SEEK_SET);
     if (off_out)
       *off_out += w;
     total += (size_t)w;
