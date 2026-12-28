@@ -1,0 +1,13 @@
+# Exercise option errors without requiring a guest binary.
+foreach(value IN ITEMS "" "bad" "123junk" "-1" "18446744073709551616")
+  if(value STREQUAL "")
+    execute_process(COMMAND "${MOM}" run --slide RESULT_VARIABLE result ERROR_VARIABLE error)
+    set(expected "--slide requires an address")
+  else()
+    execute_process(COMMAND "${MOM}" run --slide "${value}" RESULT_VARIABLE result ERROR_VARIABLE error)
+    set(expected "invalid slide")
+  endif()
+  if(NOT result STREQUAL "2" OR NOT error MATCHES "${expected}")
+    message(FATAL_ERROR "Unexpected result for slide '${value}': ${result}: ${error}")
+  endif()
+endforeach()
