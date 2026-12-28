@@ -357,7 +357,7 @@ static int command_run(int argc, char **argv) {
             char *end = NULL;
             errno = 0;
             unsigned long long slide = strtoull(value, &end, 0);
-            if (*value == '-' || end == value || *end || errno == ERANGE) {
+            if (*value < '0' || *value > '9' || end == value || *end || errno == ERANGE) {
                 fprintf(stderr, "mom: invalid slide '%s'\n", value);
                 return 2;
             }
