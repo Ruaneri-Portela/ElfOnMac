@@ -84,12 +84,17 @@ size_t mom_macho_symbol_count(const mom_macho_t *image);
 mrc_status_t mom_macho_symbol_at(const mom_macho_t *image, size_t index,
                                  mom_symbol_t *out);
 /* LC_DYSYMTAB indirect symbol table. */
+const uint8_t *mom_macho_external_relocations(const mom_macho_t *image, size_t *count);
 mrc_status_t mom_macho_indirect_symbol_at(const mom_macho_t *image,
                                           size_t index, uint32_t *out);
+/* Borrowed LC_DYLD_INFO rebase stream, valid until mom_macho_close. */
+const uint8_t *mom_macho_rebase_info(const mom_macho_t *image, size_t *size);
+const uint8_t *mom_macho_bind_info(const mom_macho_t *image, size_t *size);
 /* LC_DYLD_CHAINED_FIXUPS blob inside the selected slice. */
 mrc_status_t mom_macho_chained_fixups(const mom_macho_t *image,
                                       uint64_t *offset, uint32_t *size);
 size_t mom_macho_dylib_count(const mom_macho_t *image);
+const char *mom_macho_install_name(const mom_macho_t *image);
 const char *mom_macho_dylib_at(const mom_macho_t *image, size_t index);
 const char *mom_macho_dylinker(const mom_macho_t *image);
 

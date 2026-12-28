@@ -25,8 +25,14 @@ mrc_status_t mom_dyld_create_from_cache(mom_process_t *main_process,
                                         mom_shared_cache_t *cache,
                                         mom_dyld_t **out);
 void mom_dyld_destroy(mom_dyld_t *dyld);
+/* Enable the signed host Steamworks SDK for a selected Steam game. */
+int mom_dyld_enable_steam(mom_dyld_t *dyld, const char *directory);
+uint64_t mom_dyld_lazy_bind(mom_dyld_t *dyld, uint64_t index);
 mrc_status_t mom_dyld_dlopen(mom_dyld_t *dyld, const char *path,
                              uint64_t flags, uint64_t *handle);
+mrc_status_t mom_dyld_dlclose(mom_dyld_t *dyld, uint64_t handle);
+/* Nonzero DSO to finalize on the guest CPU after closing the last handle. */
+mrc_status_t mom_dyld_close_guest(mom_dyld_t *dyld, uint64_t handle, uint32_t *dso);
 mrc_status_t mom_dyld_dlsym(mom_dyld_t *dyld, uint64_t handle,
                             const char *name, uint64_t *address);
 /* Pop the next deferred initializer loaded by dlopen, in dependency order. */

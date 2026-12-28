@@ -9,6 +9,8 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #include <mach/mach.h>
@@ -157,6 +159,37 @@ class EomSyscallHandler final : public FEXCore::HLE::SyscallHandler {
 };
 
 std::once_flag g_config_once;
+struct sigaction g_previous_bus {};
+
+// FEX's ARM64 acquire/release instructions require aligned addresses; x86 does not.
+void HandleBusError(int signal, siginfo_t *info, void *context) {
+  auto *uc = static_cast<ucontext_t *>(context);
+  if (info && info->si_code == BUS_ADRALN && uc && g_context && g_thread) {
+    auto &state = uc->uc_mcontext->__ss;
+    const auto pc = state.__pc;
+    if (g_context->IsAddressInCodeBuffer(g_thread, pc)) {
+      FEXCore::Allocator::SetJITWriteProtect(false);
+      auto skip = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(
+          g_thread, FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier,
+          pc, reinterpret_cast<uint64_t *>(&state), true);
+      FEXCore::Allocator::SetJITWriteProtect(true);
+      if (skip) {
+        state.__pc = pc + *skip;
+        return;
+      }
+    }
+  }
+  if (g_previous_bus.sa_handler == SIG_IGN)
+    return;
+  if (g_previous_bus.sa_handler == SIG_DFL) {
+    sigaction(signal, &g_previous_bus, nullptr);
+    raise(signal);
+  } else if (g_previous_bus.sa_flags & SA_SIGINFO) {
+    g_previous_bus.sa_sigaction(signal, info, context);
+  } else {
+    g_previous_bus.sa_handler(signal);
+  }
+}
 
 void DebugCrashHandler(int signal, siginfo_t *info, void *context) {
   ucontext_t *uc = reinterpret_cast<ucontext_t *>(context);
@@ -377,7 +410,16 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
   pthread_t sampler;
   if (debug && pthread_create(&sampler, nullptr, DebugSampler, nullptr) == 0)
     pthread_detach(sampler);
+  struct sigaction bus {};
+  bus.sa_sigaction = HandleBusError;
+  bus.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&bus.sa_mask);
+  const bool installed = sigaction(SIGBUS, &bus, &g_previous_bus) == 0;
   context->ExecuteThread(thread);
+  if (installed)
+    sigaction(SIGBUS, &g_previous_bus, nullptr);
+  g_thread = nullptr;
+  g_context = nullptr;
   int exit_code = syscalls.exit_code();
   context->DestroyThread(thread);
   munmap(callret_allocation, callret_size + 2 * guard);

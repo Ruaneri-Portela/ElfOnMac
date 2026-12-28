@@ -43,4 +43,15 @@ void mom_fex_host_service(mom_process_t *process,
                           const uint64_t args[8], int argc,
                           mom_fex_syscall_result_t *out);
 
+/* Shared sysctl helpers also used by the i386 libc bridge. Return 0 on
+ * success or a negative errno. */
+int32_t mom_fex_host_sysctl(mom_process_t *process,
+                            mom_personality_t *personality, uint64_t mib_addr,
+                            uint64_t namelen, uint64_t old_addr,
+                            uint64_t oldlen_addr, uint64_t new_addr,
+                            uint64_t newlen);
+int32_t mom_fex_host_sysctlbyname(mom_process_t *process, uint64_t name_addr,
+                                  uint64_t old_addr, uint64_t oldlen_addr,
+                                  uint64_t new_addr, uint64_t newlen);
+
 #endif

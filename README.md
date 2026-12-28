@@ -167,8 +167,11 @@ The three libraries are shared objects (`libmrc.dylib`, `libeom.dylib`,
 executables.
 
 On Apple Silicon, [MachOnMac](docs/MOM.md) can launch supported i386 macOS
-apps with mac32 under Rosetta. Its optional FEX backend runs i386 Mach-O
+apps with an x86_64 MOM build and Unicorn under Rosetta. Its optional FEX backend runs i386 Mach-O
 programs whose Darwin imports the MOM runtime supports.
+With FEX, Halo: Combat Evolved for Mac 2.0.4 reaches the first campaign
+mission with OpenGL graphics and Sound Manager audio. See the
+[MOM guide](docs/MOM.md) for the launch command.
 
 ## Documentation
 

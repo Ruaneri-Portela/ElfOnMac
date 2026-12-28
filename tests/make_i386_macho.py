@@ -104,8 +104,8 @@ def main():
     entry = text_address + symbols[entry_name]
     total = text_address - PAGE + len(code)
     vmsize = (total + PAGE - 1) & ~(PAGE - 1)
-    data_fileoff = 0x2000
-    data_address = 0x3000
+    data_fileoff = max(0x2000, vmsize)
+    data_address = PAGE + data_fileoff
     undefined = options.imports or ["_write" if main_entry else "_shim_value"]
     slot_bytes = 4 * len(undefined)
     exports = list(symbols.items())

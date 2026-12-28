@@ -144,13 +144,14 @@ if(APPLE AND TARGET mom)
         COMMAND mom_cli run --engine rosetta --dry-run "${MOM_I386_APP}")
       set_tests_properties(mom_i386_app_rosetta_dry_run PROPERTIES
         FIXTURES_REQUIRED mom_i386_app TIMEOUT 30
-        PASS_REGULAR_EXPRESSION "rosetta: i386 image requires mac32")
-      if(NOT "$ENV{MOM_MAC32}" STREQUAL "")
+        PASS_REGULAR_EXPRESSION "rosetta: i386 image requires x86_64 MOM with Unicorn")
+      if(NOT "$ENV{MOM_X86_64_PATH}" STREQUAL "")
         add_test(NAME mom_exec_i386_app_rosetta
           COMMAND mom_cli run --engine rosetta -- "${MOM_I386_APP}" -fex)
         set_tests_properties(mom_exec_i386_app_rosetta PROPERTIES
           FIXTURES_REQUIRED mom_i386_app TIMEOUT 30
-          ENVIRONMENT "MOM_MAC32=$ENV{MOM_MAC32}")
+          PASS_REGULAR_EXPRESSION "MOM-I386-APP"
+          ENVIRONMENT "MOM_X86_64_PATH=$ENV{MOM_X86_64_PATH}")
       endif()
     endif()
   endif()
@@ -305,28 +306,86 @@ if(APPLE AND TARGET mom)
         set_tests_properties(mom_exec_i386_app_fex PROPERTIES
           FIXTURES_REQUIRED "mom_i386;mom_i386_app" TIMEOUT 60
           ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=${MOM_I386}")
-        set(MOM_I386_FRAMEWORKS "${CMAKE_CURRENT_BINARY_DIR}/mom_i386_frameworks")
-        add_custom_command(OUTPUT "${MOM_I386_FRAMEWORKS}"
-          COMMAND ${MOM_PYTHON3} "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
-                  ${CMAKE_C_COMPILER} "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_frameworks.s"
-                  "${MOM_I386_FRAMEWORKS}" --main --imports
+        # Each assembly fixture calls import slots at 0x3000 + 4 * index.
+        # Keep the lists in ABI order; append new imports at the end.
+        function(mom_i386_import_test name)
+          set(fixture "mom_i386_${name}")
+          set(image "${CMAKE_CURRENT_BINARY_DIR}/${fixture}")
+          set(source "${CMAKE_CURRENT_SOURCE_DIR}/${fixture}.s")
+          set(generator "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py")
+          add_custom_command(OUTPUT "${image}"
+            COMMAND ${MOM_PYTHON3} "${generator}" ${CMAKE_C_COMPILER}
+                    "${source}" "${image}" --main --imports ${ARGN}
+            DEPENDS "${source}" "${generator}" "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+            VERBATIM)
+          add_custom_target(${fixture}_fixture DEPENDS "${image}")
+          add_test(NAME ${fixture}_build COMMAND
+            ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target ${fixture}_fixture)
+          set_tests_properties(${fixture}_build PROPERTIES
+            FIXTURES_SETUP ${fixture} TIMEOUT 120)
+          add_test(NAME mom_exec_i386_${name}
+            COMMAND mom_cli run --engine fex --cpu i386 "${image}")
+          set_tests_properties(mom_exec_i386_${name} PROPERTIES
+            FIXTURES_REQUIRED ${fixture} TIMEOUT 30
+            ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=")
+          if(NOT "$ENV{MOM_X86_64_PATH}" STREQUAL "")
+            add_test(NAME mom_exec_i386_${name}_rosetta
+              COMMAND mom_cli run --engine rosetta --cpu i386 "${image}")
+            set_tests_properties(mom_exec_i386_${name}_rosetta PROPERTIES
+              FIXTURES_REQUIRED ${fixture} TIMEOUT 30
+              ENVIRONMENT "MOM_X86_64_PATH=$ENV{MOM_X86_64_PATH};MOM_LIBSYSTEM_SHIM=")
+          endif()
+        endfunction()
+
+        mom_i386_import_test(jit_rollover _write)
+        mom_i386_import_test(scan _sscanf)
+        mom_i386_import_test(keymgr __keymgr_get_and_lock_processwide_ptr
+                  __keymgr_get_and_lock_processwide_ptr_2
+                  __keymgr_set_and_unlock_processwide_ptr
+                  ___keymgr_dwarf2_register_sections)
+        mom_i386_import_test(dlclose _dlopen ___cxa_atexit _dlclose)
+        add_dependencies(mom_i386_dlclose_fixture mom_i386_dynamic_fixture)
+        option(MOM_TEST_SDL2 "Test SDL2 events on all configured i386 engines" OFF)
+        if(MOM_TEST_SDL2)
+          mom_i386_import_test(sdl_events _SDL_Init _SDL_PushEvent _SDL_PollEvent _SDL_Quit)
+        endif()
+        mom_i386_import_test(frameworks
                   _NSPasteboardTypeString _CFGetTypeID _CFStringGetCString
                   _objc_sync_enter _objc_sync_exit _NSPointInRect
                   _NSZeroPoint _kCFBooleanTrue _CFRelease _CFStringGetLength
-                  _kCFAllocatorDefault
-          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mom_i386_frameworks.s"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/make_i386_macho.py"
-          VERBATIM)
-        add_custom_target(mom_i386_frameworks_fixture DEPENDS "${MOM_I386_FRAMEWORKS}")
-        add_test(NAME mom_i386_frameworks_build COMMAND
-          ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target mom_i386_frameworks_fixture)
-        set_tests_properties(mom_i386_frameworks_build PROPERTIES
-          FIXTURES_SETUP mom_i386_frameworks TIMEOUT 120)
-        add_test(NAME mom_exec_i386_frameworks
-          COMMAND mom_cli run --engine fex --cpu i386 "${MOM_I386_FRAMEWORKS}")
-        set_tests_properties(mom_exec_i386_frameworks PROPERTIES
-          FIXTURES_REQUIRED mom_i386_frameworks TIMEOUT 30
-          ENVIRONMENT "MOM_FEXCORE_PATH=${CMAKE_BINARY_DIR}/lib/libmomfex.dylib;MOM_LIBSYSTEM_SHIM=")
+                  _kCFAllocatorDefault)
+        mom_i386_import_test(bridge
+                  _strlen _strcmp _strncmp _strcasecmp _strncasecmp
+                  _strchr _strrchr _strstr _strlcpy _strlcat
+                  _memcpy _memmove _memset _memcmp ___memmove_chk ___memset_chk
+                  _atoi _strtol _strtoul _abs ___tolower ___toupper
+                  _mach_timebase_info _CFStringCreateWithCString _CFGetTypeID
+                  _CFStringGetLength _CFStringGetCString _CFArrayGetCount
+                  _CFArrayGetValueAtIndex _NSSearchPathForDirectoriesInDomains
+                  _CFRelease _CFArrayGetTypeID _malloc _free _calloc _realloc
+                  _strdup _getenv _setenv$UNIX2003 ___error _gettimeofday
+                  _sysconf _nanosleep$UNIX2003
+                  _mach_absolute_time _CFAbsoluteTimeGetCurrent _sin _sinf
+                  _pow _scalbn _atof _strtod$UNIX2003 _strtoll _strtoull
+                  _OSAtomicCompareAndSwap32Barrier _sched_get_priority_max
+                  _sched_get_priority_min _sysctl _sysctlbyname _mkdir
+                  _fopen _fwrite _fflush _fseek _ftell _fread _fgets _ferror
+                  _fclose ___divdi3 ___moddi3 ___udivdi3 ___umoddi3
+                  _CFBundleGetMainBundle _CFBundleGetInfoDictionary
+                  _CFDictionaryGetValue _CFDictionaryGetValueIfPresent
+                  _CFDictionaryGetTypeID _CFRunLoopGetCurrent
+                  _CFStringCompare _CFStringGetSystemEncoding
+                  _CFStringGetMaximumSizeForEncoding _CFNumberCreate
+                  _CFNumberGetValue __DefaultRuneLocale ___maskrune
+                  ___cxa_atexit _exit __exit ___stderrp
+                  _pthread_create _pthread_join$UNIX2003 _pthread_key_create
+                  _pthread_setspecific _pthread_getspecific _pthread_yield_np
+                  _snprintf _qsort _setjmp _longjmp _sscanf
+                  _CGLGetParameter ___dynamic_cast
+                  __ZTVN10__cxxabiv117__class_type_infoE
+                  __ZTVN10__cxxabiv121__vmi_class_type_infoE _FSPathMakeRef
+                  _iconv_open _iconv _iconv_close _select$DARWIN_EXTSN _inet_addr
+                  _malloc_size _swprintf _wcstod _finite ___isnanf ___cxa_finalize)
         add_executable(mom_i386_shared_window_test
           mom_i386_shared_window_test.c)
         target_include_directories(mom_i386_shared_window_test PRIVATE

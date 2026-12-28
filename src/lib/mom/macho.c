@@ -29,6 +29,7 @@ struct mom_macho {
     size_t section_count;
     size_t section_capacity;
     char **dylibs;
+    char *install_name;
     size_t dylib_count;
     size_t dylib_capacity;
     char *dylinker;
@@ -43,9 +44,14 @@ struct mom_macho {
     int has_symtab;
     uint32_t indirectsymoff;
     uint32_t nindirectsyms;
+    uint32_t extreloff, nextrel;
     uint64_t chained_offset;
     uint32_t chained_size;
     int has_chained;
+    const uint8_t *rebase;
+    uint32_t rebase_size;
+    const uint8_t *bind;
+    uint32_t bind_size;
 };
 
 static uint32_t get32(const uint8_t *p) {
@@ -274,14 +280,20 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
                 status = add_section(image, &section);
                 if (status != MRC_OK) return status;
             }
-        } else if (dylib_command(command)) {
+        } else if (command == LC_ID_DYLIB || dylib_command(command)) {
             if (cmdsize < 24) return MRC_ERR_INVALID;
             uint32_t name_offset = get32(cmd + 8);
             if (name_offset >= cmdsize) return MRC_ERR_INVALID;
             const char *name = (const char *)(cmd + name_offset);
             if (!memchr(name, '\0', cmdsize - name_offset)) return MRC_ERR_INVALID;
-            mrc_status_t status = add_dylib(image, name);
-            if (status != MRC_OK) return status;
+            if (command == LC_ID_DYLIB) {
+                if (image->install_name || name_offset < 24) return MRC_ERR_INVALID;
+                image->install_name = strdup(name);
+                if (!image->install_name) return MRC_ERR_NOMEM;
+            } else {
+                mrc_status_t status = add_dylib(image, name);
+                if (status != MRC_OK) return status;
+            }
         } else if (command == LC_LOAD_DYLINKER) {
             if (cmdsize < 12) return MRC_ERR_INVALID;
             uint32_t name_offset = get32(cmd + 8);
@@ -314,6 +326,22 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
                 return MRC_ERR_INVALID;
             image->indirectsymoff = indirectsymoff;
             image->nindirectsyms = nindirectsyms;
+            image->extreloff = get32(cmd + 64);
+            image->nextrel = get32(cmd + 68);
+            if (!span_ok(image->extreloff, (uint64_t)image->nextrel * 8, size))
+                return MRC_ERR_INVALID;
+        } else if (command == LC_DYLD_INFO || command == LC_DYLD_INFO_ONLY) {
+            if (cmdsize < 48) return MRC_ERR_INVALID;
+            uint32_t offset = get32(cmd + 8);
+            uint32_t length = get32(cmd + 12);
+            if (!span_ok(offset, length, size)) return MRC_ERR_INVALID;
+            image->rebase = image->data + image->slice_offset + offset;
+            image->rebase_size = length;
+            offset = get32(cmd + 16);
+            length = get32(cmd + 20);
+            if (!span_ok(offset, length, size)) return MRC_ERR_INVALID;
+            image->bind = image->data + image->slice_offset + offset;
+            image->bind_size = length;
         } else if (command == LC_DYLD_CHAINED_FIXUPS) {
             if (cmdsize < 16) return MRC_ERR_INVALID;
             uint32_t dataoff = get32(cmd + 8);
@@ -492,6 +520,7 @@ void mom_macho_close(mom_macho_t *image) {
     if (!image) return;
     for (size_t i = 0; i < image->dylib_count; i++) free(image->dylibs[i]);
     free(image->dylibs);
+    free(image->install_name);
     free(image->dylinker);
     free(image->sections);
     free(image->segments);
@@ -581,6 +610,12 @@ mrc_status_t mom_macho_symbol_at(const mom_macho_t *image, size_t index,
     return MRC_OK;
 }
 
+const uint8_t *mom_macho_external_relocations(const mom_macho_t *image, size_t *count) {
+    if (!count) return NULL;
+    *count = image ? image->nextrel : 0;
+    return *count ? image->data + image->slice_offset + image->extreloff : NULL;
+}
+
 mrc_status_t mom_macho_indirect_symbol_at(const mom_macho_t *image,
                                           size_t index, uint32_t *out) {
     if (!image || !out || index >= image->nindirectsyms)
@@ -598,6 +633,22 @@ mrc_status_t mom_macho_chained_fixups(const mom_macho_t *image,
     *offset = image->chained_offset;
     *size = image->chained_size;
     return MRC_OK;
+}
+
+const uint8_t *mom_macho_rebase_info(const mom_macho_t *image, size_t *size) {
+    if (!image || !size) return NULL;
+    *size = image->rebase_size;
+    return image->rebase;
+}
+
+const uint8_t *mom_macho_bind_info(const mom_macho_t *image, size_t *size) {
+    if (!image || !size) return NULL;
+    *size = image->bind_size;
+    return image->bind;
+}
+
+const char *mom_macho_install_name(const mom_macho_t *image) {
+    return image ? image->install_name : NULL;
 }
 
 size_t mom_macho_dylib_count(const mom_macho_t *image) {

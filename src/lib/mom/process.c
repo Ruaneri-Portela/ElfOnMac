@@ -24,6 +24,7 @@ typedef struct mom_aux_range {
 } mom_aux_range_t;
 
 struct mom_process {
+    char *image_path;
     void *reservation;
     uint64_t host_base;
     uint64_t host_span;
@@ -419,6 +420,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     process->slide = chosen_slide;
     process->window_base = window_mode ? window : 0;
     process->owns_window = owns_window;
+    process->image_path = realpath(mom_macho_path(image), NULL);
     process->guest_base =
         window_mode ? min_address + chosen_slide : min_address;
     process->guest_span = image_span;
@@ -477,6 +479,8 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
         /* Executable return stub for dyld-less leaf entries: a returning
          * guest lands here and leaves through the kernel exit syscall. */
         process->return_stub_size = mrc_host_page_size();
+        if (guest_32bit && window_mode && process->return_stub_size < MOM_I386_STUB_SIZE)
+            process->return_stub_size = MOM_I386_STUB_SIZE;
         void *stub_hint = NULL;
         int stub_fixed = 0;
         if (window_mode) {
@@ -568,6 +572,23 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
             mom_process_destroy(process);
             return stub_status;
         }
+        if (window_mode && owns_window && guest_32bit) {
+            void *heap = mmap(
+                (void *)(uintptr_t)(window + MOM_I386_BRIDGE_HEAP_BASE),
+                MOM_I386_BRIDGE_HEAP_SIZE, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (heap == MAP_FAILED) {
+                mom_process_destroy(process);
+                return MRC_ERR_NOMEM;
+            }
+            mrc_status_t heap_status = mom_process_add_aux_range(
+                process, MOM_I386_BRIDGE_HEAP_BASE, MOM_I386_BRIDGE_HEAP_SIZE,
+                MRC_PROT_READ | MRC_PROT_WRITE);
+            if (heap_status != MRC_OK) {
+                mom_process_destroy(process);
+                return heap_status;
+            }
+        }
     }
     uint64_t entry = 0;
     if (mom_macho_entry_address(image, chosen_slide, &entry) == MRC_OK)
@@ -578,9 +599,9 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     if (process->cpu_type == MOM_CPU_TYPE_I386 && !process->main_entry)
         process->kernel_entry = 1;
 
-    MRC_LOGD("mom", "mapped %s slide=%#llx entry=%#llx engine=%s",
+    MRC_LOGD("mom", "mapped %s slide=%#llx entry=%#llx",
              mom_macho_path(image), (unsigned long long)chosen_slide,
-             (unsigned long long)process->entry, process->engine);
+             (unsigned long long)process->entry);
     *out = process;
     return MRC_OK;
 }
@@ -598,7 +619,12 @@ void mom_process_destroy(mom_process_t *process) {
     free(process->segments);
     free(process->pages);
     free(process->aux_ranges);
+    free(process->image_path);
     free(process);
+}
+
+const char *mom_process_image_path(const mom_process_t *process) {
+    return process ? process->image_path : NULL;
 }
 
 uint64_t mom_process_base(const mom_process_t *process) {
@@ -755,6 +781,20 @@ mrc_status_t mom_process_add_aux_range(mom_process_t *process, uint64_t base,
     range->size = size;
     range->prot = prot;
     return MRC_OK;
+}
+
+int mom_process_aux_range_at(const mom_process_t *process, uint64_t address,
+                             uint64_t *base, uint64_t *size) {
+    if (!process || !base || !size) return 0;
+    for (size_t i = 0; i < process->aux_range_count; i++) {
+        const mom_aux_range_t *range = &process->aux_ranges[i];
+        if (address >= range->base && address - range->base < range->size) {
+            *base = range->base;
+            *size = range->size;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void mom_process_remove_aux_range(mom_process_t *process, uint64_t base,
@@ -949,6 +989,9 @@ int mom_process_check_range(void *context, uint64_t address, size_t size,
             return write ? !!(range->prot & MRC_PROT_WRITE)
                          : !!(range->prot & MRC_PROT_READ);
     }
+    /* A 16 KiB host page can include both __PAGEZERO and i386 __TEXT. */
+    if (process->window_base && address < process->guest_base &&
+        address < 4096 && process->owns_window) return 0;
     uint64_t host_address =
         process->window_base ? process->window_base + address : address;
     if (host_address < address) return 0;

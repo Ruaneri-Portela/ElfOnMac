@@ -1,0 +1,15 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1200,5 +1200,11 @@
+       SetCursorOffset(CodeBuffers.LatestOffset);
+       Align16B();
+       if ((GetCursorOffset() + TempSize) > CurrentCodeBuffer->UsableSize()) {
+         CTX->ClearCodeCache(ThreadState);
++#ifdef __APPLE__
++        // ClearCache's nested JITWriteScope has restored execute mode.
++        // Resume the enclosing CompileCode write scope for the block copy.
++        // Its destructor still restores execute mode before returning.
++        FEXCore::Allocator::SetJITWriteProtect(false);
++#endif
+       }

@@ -173,10 +173,11 @@ static int32_t write_guest_value(mom_process_t *process, uint64_t address,
     return 0;
 }
 
-static int32_t do_sysctl(mom_process_t *process, mom_personality_t *personality,
-                         uint64_t mib_addr, uint64_t namelen, uint64_t old_addr,
-                         uint64_t oldlen_addr, uint64_t new_addr,
-                         uint64_t newlen) {
+int32_t mom_fex_host_sysctl(mom_process_t *process,
+                            mom_personality_t *personality, uint64_t mib_addr,
+                            uint64_t namelen, uint64_t old_addr,
+                            uint64_t oldlen_addr, uint64_t new_addr,
+                            uint64_t newlen) {
     (void)new_addr;
     (void)newlen;
     if (!mib_addr || namelen == 0 || namelen > CTL_MAXNAME || !oldlen_addr)
@@ -248,9 +249,9 @@ static int32_t do_sysctl(mom_process_t *process, mom_personality_t *personality,
     return ok ? 0 : -EFAULT;
 }
 
-static int32_t do_sysctlbyname(mom_process_t *process, uint64_t name_addr,
-                               uint64_t old_addr, uint64_t oldlen_addr,
-                               uint64_t new_addr, uint64_t newlen) {
+int32_t mom_fex_host_sysctlbyname(mom_process_t *process, uint64_t name_addr,
+                                  uint64_t old_addr, uint64_t oldlen_addr,
+                                  uint64_t new_addr, uint64_t newlen) {
     (void)new_addr;
     (void)newlen;
     char name[256];
@@ -543,12 +544,12 @@ void mom_fex_host_service(mom_process_t *process,
         value = do_fchmod(personality, args[0], args[1]);
         break;
     case MOM_FEX_HOST_SYSCTL:
-        value = do_sysctl(process, personality, args[0], args[1], args[2],
-                          args[3], args[4], args[5]);
+        value = mom_fex_host_sysctl(process, personality, args[0], args[1],
+                                    args[2], args[3], args[4], args[5]);
         break;
     case MOM_FEX_HOST_SYSCTLBYNAME:
-        value = do_sysctlbyname(process, args[0], args[1], args[2], args[3],
-                                args[4]);
+        value = mom_fex_host_sysctlbyname(process, args[0], args[1], args[2],
+                                          args[3], args[4]);
         break;
     case MOM_FEX_HOST_TIME: {
         time_t now = time(NULL);
@@ -617,7 +618,7 @@ void mom_fex_host_service(mom_process_t *process,
     }
     default:
         if (operation >= MOM_I386_FRAMEWORK_FIRST_OP)
-            value = mom_i386_framework_call(process, operation, args);
+            value = mom_i386_framework_call(process, personality, operation, args);
         else
             MRC_LOGW("fexhost", "unknown host service %llu",
                       (unsigned long long)operation);
@@ -626,6 +627,6 @@ void mom_fex_host_service(mom_process_t *process,
     out->value = host_result(value);
     out->error = 0;
     out->is_mach = 1;
-    out->exited = 0;
+    out->exited = value == MOM_I386_THREADS_DONE;
     out->exit_code = 0;
 }

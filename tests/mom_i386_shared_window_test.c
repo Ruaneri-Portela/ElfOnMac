@@ -23,6 +23,8 @@ int main(int argc, char **argv) {
            MRC_OK);
     uint64_t window = mom_process_window_base(main_process);
     assert(window != 0);
+    assert(!mom_process_check_range(main_process, 1, 1, 0));
+    assert(!mom_process_check_range(main_process, 4095, 2, 1));
     assert(!mom_process_range_available(main_process, 0x2000, 1));
 
     mom_dyld_t *dyld = NULL;
@@ -87,6 +89,14 @@ int main(int argc, char **argv) {
                                         &range_size));
     assert(range_base == aux_base);
     assert(range_size != 0);
+    uint64_t segment_base, segment_size;
+    assert(mom_process_aux_range_at(main_process, aux_base + entry_offset,
+                                    &segment_base, &segment_size));
+    assert(segment_base == aux_base && segment_size <= data_offset);
+    assert(!mom_process_check_range(main_process, segment_base, segment_size, 1));
+    assert(mom_process_aux_range_at(main_process, aux_base + data_offset,
+                                    &segment_base, &segment_size));
+    assert(mom_process_check_range(main_process, segment_base, segment_size, 1));
 
     uint64_t dynamic_handle = 0;
     assert(mom_dyld_dlopen(dyld, argv[3], 0, &dynamic_handle) == MRC_OK);
@@ -114,7 +124,18 @@ int main(int argc, char **argv) {
     assert(range_base <= dynamic_symbol);
     assert(dynamic_symbol < range_base + range_size);
 
+    uint64_t again = 0;
+    assert(mom_dyld_dlopen(dyld, argv[3], 0, &again) == MRC_OK);
+    assert(again == dynamic_handle);
+    uint32_t dso = 1;
+    assert(mom_dyld_close_guest(dyld, again, &dso) == MRC_OK && dso == 0);
+    assert(mom_dyld_close_guest(dyld, dynamic_handle, &dso) == MRC_OK);
+    assert(dso == dynamic_handle);
+    assert(mom_dyld_close_guest(dyld, dynamic_handle, &dso) == MRC_ERR_NOT_FOUND);
+    assert(!dso);
+
     mom_dyld_destroy(dyld);
+    assert(!mom_process_aux_range_at(main_process, aux_base, &segment_base, &segment_size));
     assert(!mom_process_check_range(main_process, aux_base, 1, 0));
     mom_process_destroy(main_process);
     mom_macho_close(aux_image);

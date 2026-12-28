@@ -1,4 +1,5 @@
 #include "mom/engine.h"
+#include "i386_frameworks.h"
 
 #include "mom/dyld.h"
 #include "mom/fex_backend.h"
@@ -28,6 +29,7 @@ typedef struct mom_fex_engine {
     mom_shared_cache_t *cache;
     mom_dyld_t *dyld;
     mom_fex_backend_t *backend;
+    int rosetta_i386;
     uint64_t *initializers;
     size_t initializer_count;
 } mom_fex_engine_t;
@@ -336,17 +338,31 @@ static void fex_dispatch_syscall(void *context, uint64_t number,
     mom_fex_call_t *call = context;
     if (!call || !call->personality || !out) return;
     if (number >= MOM_FEX_SYSCALL_HOST_BASE &&
-        number < MOM_FEX_SYSCALL_HOST_BASE + 0x100) {
+        number < MOM_FEX_SYSCALL_HOST_BASE + MOM_FEX_HOST_OP_COUNT) {
         mom_fex_host_service(call->process, call->personality,
                              number - MOM_FEX_SYSCALL_HOST_BASE, args, 6,
                              out);
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_DLCLOSE) {
+        uint32_t dso = 0;
+        mrc_status_t rc = mom_dyld_close_guest(call->dyld, args[0], &dso);
+        out->value = rc == MRC_OK ? dso : UINT32_MAX;
+        if (mom_process_window_base(call->process))
+            mom_i386_dlerror_set(call->process, rc == MRC_OK ? NULL : "dlclose handle");
+        return;
+    }
+    if (number == MOM_FEX_SYSCALL_LAZY_BIND) {
+        out->value = mom_dyld_lazy_bind(call->dyld, args[0]);
+        out->exited = !out->value;
+        out->exit_code = out->exited ? 127 : 0;
         return;
     }
     if (number == MOM_FEX_SYSCALL_DLOPEN ||
         number == MOM_FEX_SYSCALL_DLSYM) {
         uint64_t value = 0;
         mrc_status_t status = MRC_ERR_NOT_FOUND;
-        char name[PATH_MAX];
+        char name[PATH_MAX] = {0};
         if (call->dyld &&
             (number == MOM_FEX_SYSCALL_DLOPEN
                  ? fex_read_guest_string(call, args[0], name, sizeof(name))
@@ -355,6 +371,8 @@ static void fex_dispatch_syscall(void *context, uint64_t number,
                          ? mom_dyld_dlopen(call->dyld, name, args[1], &value)
                          : mom_dyld_dlsym(call->dyld, args[0], name, &value);
         }
+        if (mom_process_window_base(call->process))
+            mom_i386_dlerror_set(call->process, status == MRC_OK ? NULL : name);
         out->value = status == MRC_OK ? value : 0;
         out->error = 0;
         out->is_mach = 0;
@@ -471,6 +489,7 @@ static void fex_dispatch_syscall(void *context, uint64_t number,
 static mrc_status_t fex_initialize(void *context) {
     mom_fex_engine_t *fex = context;
     if (!fex) return MRC_ERR_INVALID;
+    if (fex->rosetta_i386) return MRC_OK;
     mrc_status_t status = mom_fex_backend_open(NULL, &fex->backend);
     if (status != MRC_OK) return MRC_ERR_UNSUPPORTED;
     if (mom_fex_backend_abi(fex->backend) != MOM_FEX_ABI_VERSION) {
@@ -494,7 +513,7 @@ static int fex_exec_range(void *context, uint64_t address, uint64_t *base,
 
 static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
     mom_fex_engine_t *fex = context;
-    if (!fex || !fex->backend || !fex->process || !thread)
+    if (!fex || (!fex->backend && !fex->rosetta_i386) || !fex->process || !thread)
         return MRC_ERR_INVALID;
     mom_fex_call_t call = {
         .process = fex->process,
@@ -535,7 +554,13 @@ static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
         .exit_status = &exit_status,
         .host = &host,
     };
-    int result = mom_fex_backend_run(fex->backend, &config);
+    int result;
+#ifdef MOM_ROSETTA_I386
+    extern int mom_rosetta_i386_run(const mom_fex_config_t *);
+    if (fex->rosetta_i386) result = mom_rosetta_i386_run(&config);
+    else
+#endif
+        result = mom_fex_backend_run(fex->backend, &config);
     if (thread) thread->exit_status = exit_status;
     return result == 0 ? MRC_OK : MRC_ERR_INTERNAL;
 }
@@ -611,6 +636,19 @@ mrc_execution_engine_t *mom_engine_create(uint32_t guest_cpu_type,
         engine->context = fex;
     }
     return engine;
+}
+
+int mom_engine_use_rosetta_i386(mrc_execution_engine_t *engine) {
+#ifdef MOM_ROSETTA_I386
+    if (!engine || engine->ops != &g_fex_ops) return 0;
+    mom_fex_engine_t *ctx = engine->context;
+    if (mom_process_cpu_type(ctx->process) != MOM_CPU_TYPE_I386) return 0;
+    ctx->rosetta_i386 = 1;
+    return 1;
+#else
+    (void)engine;
+    return 0;
+#endif
 }
 
 void mom_engine_destroy(mrc_execution_engine_t *engine) {

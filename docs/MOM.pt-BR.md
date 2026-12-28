@@ -10,7 +10,7 @@ MacRuntimeCore. Hosts ARM64 podem executar instruções convidadas x86_64 e i386
 pelo backend opcional FEXCore-Darwin. Um build x86_64 do MOM pode executar
 instruções convidadas x86_64 nativamente, inclusive quando o próprio processo
 MOM roda sob Rosetta em Apple Silicon. No Apple Silicon, o launcher também
-pode rodar apps i386 pelo runtime separado mac32 sob Rosetta.
+pode rodar apps i386 pelo MOM x86_64 com Unicorn sob Rosetta.
 
 ## O que funciona hoje
 
@@ -30,8 +30,8 @@ pode rodar apps i386 pelo runtime separado mac32 sob Rosetta.
 | ABI do backend FEX | `include/mom/fex_backend.h`: contrato versionado com callbacks de memória e syscall do convidado; adaptador real quando `MOM_FEXCORE_ROOT` é configurado, coberto por mock nos demais casos. Em ARM64, habilita o caminho AVX/AVX2 traduzido pelo FEX (incluindo operações YMM divididas sem SVE256), coberto pelo fixture x86-64 |
 | TLS do convidado | Bloco FS por thread com alocador bump; shims carregados recebem descritores TLV alocados, dados iniciais de `__thread_data` e thunk resolvido para `__tls_get_addr`. O bootstrap TLV da própria libSystem ainda está incompleto |
 | Ambiente dyld | `dyld_all_image_infos` (versão 18) publicado para todas as imagens mapeadas do cache, com tabela de imagens e base do shared cache |
-| Execução x86-64/i386 | Em ARM64 com FEX: x86-64 freestanding/folhas sem imports (`/usr/bin/true`), `/bin/echo` com shim libSystem e convidados i386 com `LC_UNIXTHREAD` ou `LC_MAIN`, com imports numa janela compartilhada de 4 GiB. Ainda faltam dyld/libSystem completos e Cocoa i386 no FEX. Apple Silicon com mac32: apps i386 suportados por esse runtime |
-| dyld, dylibs, libSystem | dyld mínimo: carrega múltiplas dylibs guest, suporta rebases i386 de 32 bits e indirect symbol pointers numa janela guest compartilhada, redireciona imports legados `$UNIX2003` para exports sem sufixo quando existem, e percorre chained fixups x86-64 (`PTR_64`/`PTR_64_OFFSET`); um shim freestanding de libSystem x86-64 cobre imports comuns. libSystem real, shims i386 do sistema e lazy binding não implementados |
+| Execução x86-64/i386 | ARM64 com FEX: `/usr/bin/true`, `/bin/echo` com shim de libSystem e convidados i386 `LC_UNIXTHREAD` e `LC_MAIN` numa janela compartilhada de 4 GiB. A ponte i386 de frameworks/libc tem suporte parcial a Cocoa. |
+| dyld, dylibs, libSystem | Múltiplas dylibs do convidado, rebases i386 de 32 bits, ponteiros indiretos de símbolos, resolução tardia parcial, aliases `$UNIX2003` e chained fixups x86-64 (`PTR_64`/`PTR_64_OFFSET`). Um shim x86-64 cobre imports comuns; a libSystem completa não está disponível. |
 | Commpage | Layout da página de dados x86-64 (assinatura, versão 14, CPU/memória/tamanho de página, base de tempo monotônica) implementado e testado; o endereço ABI `0x7fffffe00000` é reservado pelo macOS arm64, então o MOM mapeia uma janela em endereço alto e reescreve referências absolutas do convidado para ela (verificado com fixture). Bootstrap da libSystem real não implementado |
 | dyld shared cache | Endereçamento somente-leitura do cache x86_64 da Rosetta (arquivo principal + subcaches, tabela de imagens, leitura entre mapeamentos). Um processo MOM x86_64 sob Rosetta reutiliza o cache já mapeado pelo sistema. Extração de imagens e carregamento da libSystem real não implementados |
 | Proteção de página host | Proteção guest de 4 KiB rastreada por página host de 16 KiB; conflitos RWX são mapeados executáveis e temporariamente graváveis durante o binding |
@@ -49,37 +49,121 @@ pode rodar apps i386 pelo runtime separado mac32 sob Rosetta.
 
 `--engine fex` é o padrão. Em Apple Silicon, `--engine rosetta` prefere um
 slice x86_64 e o executa com `/usr/bin/arch -x86_64`. Para um slice i386, o
-MOM usa o loader e a ponte de frameworks do [mac32](https://github.com/Shagulka/mac32),
-cujo motor x86_64 roda sob Rosetta. Se o comando não estiver em `PATH` ou
-em `/Applications/Mac32.app`, aponte `MOM_MAC32` para a CLI do mac32.
+MOM inicia o `mom-x86_64` do mesmo diretório sob Rosetta. Defina
+`MOM_X86_64_PATH` para usar outro caminho. Compile esse auxiliar com
+`-DMOM_UNICORN_ROOT=/caminho/do/unicorn-x86_64` (headers e biblioteca do Unicorn 2).
 Coloque `--` antes do destino para repassar os argumentos seguintes ao convidado.
 
 ```sh
 ./build/mom run --engine rosetta --cpu x86_64 /Applications/IntelApp.app
 ./build/mom run --engine rosetta --cpu i386 -- /Applications/Legacy.app
-./build/mom run --engine rosetta --cpu i386 -- \
-  "$HOME/Library/Application Support/Steam/steamapps/common/Portal"
+./build/mom run --engine fex --cpu i386 -- \
+  "$HOME/Library/Application Support/Steam/steamapps/common/Portal" \
+  -novid -windowed -nobreakpad -nominidumps -nojoy
 ```
 
 Para jogos Source com o launcher `hl2_osx` na biblioteca padrão da Steam, o
-MOM aceita o diretório do jogo. O mac32 usa o cliente Steam em execução.
-Portal ainda não roda via FEX: o carregamento de `launcher.dylib` continua
-falhando em imports do SDL2 como `_NSApp`, `_objc_msgSend` e `_pthread_create`.
-A ponte i386 do FEX cobre algumas constantes de AppKit e CoreFoundation,
-consultas básicas de strings e tipos CF, `NSPointInRect` e sincronização
-Objective-C para as constantes da ponte. Objetos do host usam referências do
-convidado; envio geral de mensagens e callbacks ainda não são suportados.
+MOM aceita o diretório do jogo. Para o Portal i386, acrescenta `-game portal`
+se `-game` ainda não estiver presente. Com o Steam aberto, o MOM usa chamadas
+selecionadas do SDK Steamworks nativo do jogo, assinado pela Valve. Tanto
+com FEX quanto com o MOM x86_64 sob Rosetta, o Portal criou uma janela SDL
+e um contexto OpenGL, trocou buffers, carregou `server.dylib`, chegou a
+`Spawn Server: testchmb_a_00` e `Game started` e respondeu a `getpos`.
+As amostras do buffer gráfico mudaram após o carregamento do mapa. Nos dois
+motores, o jogador se moveu com o comando de console `+forward` e o jogo
+encerrou normalmente com `quit`. Isso não comprova
+resposta ao teclado físico, renderização do menu nem correção visual.
+As definições de partículas DMX carregam, mas alguns materiais de depuração
+e de pupila ainda relatam shaders desconhecidos, e chamadas posteriores de
+inicialização da API da Steam podem falhar.
 
-Um build x86_64 do MOM também pode rodar sob o Rosetta:
+A ponte i386 procura fontes do Source em `hl2`, `platform` e `hl2_complete`
+e as registra via CoreText apenas no processo atual. Para a versão
+identificada da fábrica de fontes i386 do Source, o MOM redireciona a cópia
+em memória ao CoreText para calcular métricas e desenhar caracteres,
+incluindo a GorDIN carregada da instalação do Half-Life 2. O áudio fica
+ativo salvo com `-nosound`: os buffers PCM tocam via AudioQueue, e as
+notificações de conclusão executam na thread principal do convidado,
+consultadas a partir de `mach_absolute_time`. Amostras não silenciosas e
+caracteres desenhados foram verificados no Portal e no Half-Life 2 via FEX.
+
+Com o Steam aberto, execute um teste manual de integração por vez:
 
 ```sh
-cmake -S . -B build-mom-x86_64 -DCMAKE_OSX_ARCHITECTURES=x86_64
+python3 tests/mom_portal_smoke.py --engine fex --audio
+python3 tests/mom_portal_smoke.py --engine rosetta --audio --timeout 900
+```
+
+O teste solicita o primeiro mapa, aguarda a abertura, compara `getpos`
+antes e depois de `+forward` e solicita `quit`. Exige encerramento normal
+e, com `--audio`, caracteres desenhados, reprodução PCM não silenciosa e
+zero erros de definição de partículas. `MOM_GL_TRACE_FRAMES=1`
+com `MRC_LOG_LEVEL=debug` amostra 16 pixels antes de cada troca de buffers
+SDL. As leituras extras da GPU servem apenas para diagnóstico.
+
+### Ponte i386
+
+A ponte reserva um heap de 768 MiB no convidado e representa objetos, arquivos
+e contextos gráficos do host com handles de 32 bits. Suporta chamadas de libc,
+AppKit e CoreFoundation, imports legados `$UNIX2003`, retornos de ponto flutuante
+via x87 e resultados de 64 bits em `edx:eax`. As pthreads do convidado cooperam
+em uma CPU. O suporte a mensagens Objective-C, callbacks e funções variádicas
+é parcial. Tabelas de salto legadas `__IMPORT` preenchidas com `0xf4` são
+sintetizadas como saltos diretos na carga; imports de stub não resolvidos
+caem para um thunk determinístico de `noErr` (registrado como
+`lazy fallback`), e a ligação lazy também consulta a tabela da ponte.
+RIPEMD160 é delegado à libcrypto do host. O suporte a Carbon/HIToolbox/AGL
+é mínimo (janelas SDL, eventos traduzidos, contextos AGL via SDL-GL).
+`./build/mom run --engine fex --cpu i386 -- "$HOME/Downloads/Halo.app"`
+executa os 36 inicializadores legados de `__mod_init_func` e chega à
+licença. O MOM lê o recurso `TEXT` original do resource fork ou do arquivo
+AppleDouble e envia a escolha do usuário ao jogo. `MOM_SDL_CONSOLE=1`
+recusa o diálogo. O Halo 2.0.0 verifica o CD físico; montar o DMG do
+instalador não atende a essa verificação. Com a atualização Universal
+2.0.4 US da MacSoft, o comando
+`./build/mom run --engine fex --cpu i386 -- "$HOME/Downloads/Halo 2.0.4.app"`
+abre o jogo. Na primeira execução, digite a chave da edição Mac no campo
+nativo. O MOM aceita as configurações gráficas padrão. Com FEX, foram
+testados a criação de perfil, o menu principal e a movimentação na sala de
+criogenia de The Pillar of Autumn (`a10.map`). Use as setas e Return ou
+Enter para selecionar as opções. Olhe ao redor com o mouse, pressione E
+quando o jogo pedir para sair da cápsula e use WASD para andar. Alguns
+personagens aparecem escuros demais. Os perfis ficam em `~/Documents/Halo/i386/savegames`.
+A ponte do Sound Manager mistura PCM de 16 bits via SDL e executa os
+callbacks na CPU convidada. Os vídeos QuickTime estão indisponíveis.
+
+Para testar a entrada, `MOM_CARBON_KEYS=120:88:5` pressiona o scancode SDL
+88 por cinco trocas de buffer a partir da troca 120. `MOM_CARBON_MOUSE=950:10:0:65`
+adiciona um deslocamento relativo de (+10, 0) por 65 trocas. Ambos aceitam
+sequências separadas por vírgulas. Com `MOM_GL_TRACE_FRAMES=1`, a opção
+`MOM_GL_CAPTURE_BMP=/tmp/mom.bmp` substitui a captura a cada 60 quadros.
+Os testes usam o perfil ativo e podem alterar o progresso salvo.
+
+Em ARM64, o CMake ativa a ponte SDL2 quando encontra os headers e a biblioteca.
+Com o `sdl2-compat` do Homebrew, também é preciso instalar SDL3: o build copia
+`libSDL3.dylib` para junto da SDL2 porque a biblioteca de compatibilidade a abre
+na inicialização. Mantenha as duas bibliotecas juntas ao mover o build.
+Para testes automáticos, `MOM_SDL_CONSOLE=1` imprime os diálogos SDL em
+stderr e retorna erro de diálogo em vez de esperar um clique.
+
+Para compilar o caminho Rosetta, aponte `MOM_UNICORN_ROOT` para um SDK
+Unicorn 2 x86_64 com `include/unicorn/unicorn.h` e `lib/libunicorn.a` ou a
+dylib correspondente. A Rosetta traduz o processo x86_64 do MOM. O Unicorn
+executa as instruções i386 usando a memória e os serviços Darwin do MOM.
+
+```sh
+cmake -S . -B build-mom-x86_64 -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+  -DMOM_UNICORN_ROOT=/caminho/do/unicorn-x86_64
 cmake --build build-mom-x86_64 --target mom_cli
+export MOM_X86_64_PATH="$PWD/build-mom-x86_64/mom"
+./build/mom run --engine rosetta --cpu i386 -- /Applications/Legacy.app
 arch -x86_64 ./build-mom-x86_64/mom run --cpu x86_64 <x86_64-macho>
 ```
 
-Esse é um processo MOM x86_64 separado, não FEX dentro do processo ARM64.
-Isso não habilita execução i386.
+O build x86_64 continua executando convidados x86_64 sem Unicorn. Para gráficos
+i386 sob Rosetta, passe também `-DMOM_SDL2_LIBRARY=/caminho/x86_64/libSDL2.dylib`
+e `-DMOM_SDL2_INCLUDE=/caminho/include/SDL2`. A biblioteca do host precisa
+conter uma fatia x86_64.
 
 `inspect` e o loader não precisam de motor de execução. `run` executa imagens
 freestanding, executáveis dinâmicos sem imports e, quando `MOM_LIBSYSTEM_SHIM`
@@ -105,7 +189,9 @@ O FEX é um projeto MIT separado e não é vendorizado aqui. Seu adaptador MOM
 destina-se a hosts ARM64. Com um checkout FEX-Darwin e sua árvore de build:
 
 ```sh
-git clone --depth 1 https://github.com/momo5502/FEX.git /caminho/FEX
+git clone https://github.com/momo5502/FEX.git /caminho/FEX
+git -C /caminho/FEX checkout 47f0d1e7895f64eb30137b4016a0507775448f78
+git -C /caminho/FEX apply "$PWD/patches/fex-darwin-jit-rollover.patch"
 git -C /caminho/FEX submodule update --init --depth 1
 cmake -S /caminho/FEX -B /caminho/FEX-build -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -120,6 +206,10 @@ cmake -S . -B build \
   -DMOM_FEXCORE_BUILD=/caminho/FEX-build
 cmake --build build --target momfex mom_cli
 ```
+
+Nessa revisão do FEX, um escopo interno de escrita termina quando o cache JIT
+cresce. O patch restaura a escrita para a cópia do bloco até o fim do escopo
+externo. Sem ele, o Portal falha no FEXCore ao carregar `server.dylib`.
 
 ## Notas de projeto
 
@@ -138,8 +228,9 @@ cmake --build build --target momfex mom_cli
   pointers e dos chained fixups da imagem principal (`DYLD_CHAINED_PTR_64` e
   `DYLD_CHAINED_PTR_64_OFFSET`, import formats 1-3, símbolos não comprimidos).
   Imagens i386 agora compartilham a janela guest principal de 4 GiB e
-  suportam rebases de 32 bits e binding de indirect symbols. Lazy binding,
-  um shim i386 de libSystem e a libSystem real ainda faltam.
+  suportam rebases de 32 bits e binding de indirect symbols. Alguns imports
+  não resolvidos de dylibs i386 são adiados até o primeiro uso. Ainda faltam
+  um shim i386 de libSystem e a libSystem real.
 - A página de dados do commpage é montada com os offsets reais do XNU, mas o
   endereço ABI x86-64 fica numa região reservada pelo macOS arm64; neste host
   ela só é testável em um endereço alternativo.
@@ -167,7 +258,7 @@ cmake --build build --target momfex mom_cli
 
 | Projeto | Relevância e limite |
 | --- | --- |
-| [mac32](https://github.com/Shagulka/mac32) | Loader i386 e ponte de frameworks externos usados por `mom run --engine rosetta` em Apple Silicon. |
+| [Unicorn](https://www.unicorn-engine.org/) | Motor i386 opcional do MOM x86_64 sob Rosetta. |
 | [elftrans](https://github.com/PureDarwin/PureDarwin/tree/main/src/Tools/elftrans) | Referência para usar FEXCore com convidados Linux x86-64 e manter a tradução das syscalls Linux no embedder. Não fornece a ABI Darwin de aplicativos necessária ao MOM. |
 | [elfuse](https://github.com/sysprog21/elfuse) e [alvm](https://github.com/mathetake/alvm) | Referências de runtime para convidados Linux: elfuse combina Hypervisor.framework, Rosetta e tratamento de syscalls Linux em user-space; alvm é um experimento menor de ARM64/HVF. Nenhum implementa compatibilidade com apps macOS. |
 | [daisy](https://github.com/nullmoth/daisy) | Referência de conversão e reempacotamento de aplicativos legados, não de emulação interativa de CPU nem substituto para o runtime Darwin do MOM. |
@@ -178,12 +269,32 @@ cmake --build build --target momfex mom_cli
 ctest --test-dir build -R 'mom_' --output-on-failure
 ```
 
-Defina `MOM_MAC32` ao configurar o CMake para registrar o teste opcional
+Defina `MOM_X86_64_PATH` no ambiente ao configurar o CMake para registrar o teste opcional
 `mom_exec_i386_app_rosetta`. Ele executa o mesmo `.app` i386 de
 `mom_exec_i386_app_fex`; o fixture verifica a passagem de argumentos, chama
 `write` importado e retorna de `LC_MAIN`.
 `mom_exec_i386_frameworks` verifica via FEX os globais importados, cópias de
 strings, geometria AppKit e sincronização Objective-C.
+`mom_exec_i386_bridge` executa outro fixture i386 pelo FEX cobrindo libc da
+ponte, heap, ambiente/errno/tempo, handles CF e consultas de dicionário,
+retornos x87 de math double/float, helpers de divisão 64 bits, atômicos,
+scheduling, sysctl, mkdir e operações de FILE, além de rejeição de tokens de
+handle forjados, liberados e desalinhados. Também verifica pthreads cooperativas
+e valores locais de cada thread, truncamento de `snprintf`, comparador de
+`qsort` no convidado, `setjmp`/`longjmp`, contextos CGL inválidos, conversões
+C++ entre classes base públicas e privadas em i386 e destrutores na saída.
+Com `MOM_X86_64_PATH` configurado, os testes de frameworks e da ponte
+também rodam sob Rosetta com Unicorn.
+Se todos os motores configurados tiverem SDL2, passe `-DMOM_TEST_SDL2=ON`
+ao CMake para testar um evento de teclado com `SDL_PushEvent` e `SDL_PollEvent`
+sem abrir janela. O teste verifica o tamanho do evento i386 e a rejeição de
+eventos do convidado que carregariam ponteiros do host.
+`mom_exec_i386_jit_rollover` executa 300 mil saltos indiretos para testar o
+crescimento do cache de código do FEX sem exigir a instalação de um jogo.
+`mom_exec_i386_dlclose` verifica que o último fechamento explícito de um
+plug-in sem referências fixas executa seus destrutores C++ uma única vez.
+O MOM mantém o mapeamento residente; reabrir uma imagem já finalizada não
+recria seu estado inicial.
 
 - `mom_macho_regression`: faz parsing do próprio binário de teste, de um
   wrapper universal sintético, de um slice exigido inexistente e de entradas

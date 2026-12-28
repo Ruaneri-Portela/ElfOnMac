@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,49 +102,32 @@ static int run_rosetta(const char *executable, int argc,
     return 1;
 }
 
-static int run_rosetta_i386(const char *path, int argc,
-                            const char *const guest_argv[]) {
-#if defined(__x86_64__)
-    if (!running_under_rosetta()) {
-        fprintf(stderr, "mom: Rosetta engine is available only on Apple Silicon\n");
-        return 1;
-    }
-#endif
-    const char *launcher = getenv("MOM_MAC32");
+static int run_rosetta_i386(int argc, char **argv) {
+    const char *launcher = getenv("MOM_X86_64_PATH");
+    char path[PATH_MAX];
     if (!launcher || !*launcher) {
-        static const char installed[] =
-            "/Applications/Mac32.app/Contents/Resources/mac32";
-        launcher = access(installed, X_OK) == 0 ? installed : "mac32";
+        uint32_t size = sizeof(path);
+        if (_NSGetExecutablePath(path, &size)) return 1;
+        char *slash = strrchr(path, '/');
+        if (!slash) return 1;
+        slash[1] = 0;
+        if (strlcat(path, "mom-x86_64", sizeof(path)) >= sizeof(path)) return 1;
+        launcher = path;
     }
-
-    char **args = calloc((size_t)argc + 9, sizeof(*args));
-    if (!args) {
-        fprintf(stderr, "mom: cannot allocate mac32 arguments\n");
+    if (access(launcher, X_OK)) {
+        fprintf(stderr, "mom: set MOM_X86_64_PATH to an x86_64 MOM built with MOM_UNICORN_ROOT\n");
         return 1;
     }
+    char **args = calloc((size_t)argc + 5, sizeof(*args));
+    if (!args) return 1;
     size_t n = 0;
-#if defined(__x86_64__)
-    /* Run the CLI's host tools (notably lipo via xcrun) in the native ISA.
-     * The dedicated mac32 engine itself is x86_64 and starts under Rosetta. */
     args[n++] = "/usr/bin/arch";
-    args[n++] = "-arm64";
-    args[n++] = "/usr/bin/env";
-#endif
+    args[n++] = "-x86_64";
     args[n++] = (char *)launcher;
     args[n++] = "run";
-    args[n++] = "--log";
-    args[n++] = "-";
-    args[n++] = "--";
-    args[n++] = (char *)path;
-    for (int i = 1; i < argc; i++) args[n++] = (char *)guest_argv[i];
-    execvp(args[0], args);
-    if (errno == ENOENT)
-        fprintf(stderr,
-                "mom: cannot find mac32 CLI '%s'; install Mac32.app or set "
-                "MOM_MAC32 to its CLI path\n",
-                launcher);
-    else
-        perror("mom: starting i386 image with mac32");
+    for (int i = 0; i < argc; i++) args[n++] = argv[i];
+    execv(args[0], args);
+    perror("mom: starting x86_64 MOM under Rosetta");
     free(args);
     return 1;
 }
@@ -402,19 +386,42 @@ static int command_run(int argc, char **argv) {
             mom_macho_close(image);
             return 2;
         }
-        mom_macho_close(image);
         if (dry_run) {
+            mom_macho_close(image);
             if (image_cpu == MOM_CPU_TYPE_I386)
-                printf("rosetta: i386 image requires mac32\n");
+                printf("rosetta: i386 image requires x86_64 MOM with Unicorn\n");
             else
                 printf("rosetta: x86_64 image is eligible\n");
             return 0;
         }
-        if (image_cpu == MOM_CPU_TYPE_I386) {
-            const char *target = steam_name ? steam_name : path;
-            return run_rosetta_i386(target, guest_argc, guest_argv);
+        if (image_cpu == MOM_CPU_TYPE_X86_64) {
+            mom_macho_close(image);
+            return run_rosetta(image_path, guest_argc, guest_argv);
         }
-        return run_rosetta(image_path, guest_argc, guest_argv);
+        if (!running_under_rosetta()) {
+            mom_macho_close(image);
+#if defined(__x86_64__)
+            fprintf(stderr, "mom: Rosetta requires Apple Silicon\n");
+            return 1;
+#else
+            return run_rosetta_i386(argc, argv);
+#endif
+        }
+    }
+    if (steam_name && !strcmp(steam_name, "Portal") &&
+        mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386) {
+        int has_game = 0;
+        for (int i = 1; i < guest_argc; i++)
+            if (!strcmp(guest_argv[i], "-game")) has_game = 1;
+        if (!has_game) {
+            if (guest_argc + 2 > (int)(sizeof(guest_argv) / sizeof(guest_argv[0]))) {
+                mom_macho_close(image);
+                fprintf(stderr, "mom: too many guest arguments for -game portal\n");
+                return 2;
+            }
+            guest_argv[guest_argc++] = "-game";
+            guest_argv[guest_argc++] = "portal";
+        }
     }
     if (steam_name && !dry_run && chdir(steam_path) != 0) {
         perror("mom: entering Steam game directory");
@@ -595,6 +602,8 @@ static int command_run(int argc, char **argv) {
                 return 1;
             }
         }
+        if (status == MRC_OK && steam_name && dyld && guest_cpu == MOM_CPU_TYPE_I386)
+            mom_dyld_enable_steam(dyld, steam_path);
         if (status == MRC_OK && guest_cpu == MOM_CPU_TYPE_X86_64 &&
             shared_cache && mom_shared_cache_is_mapped(shared_cache)) {
             status = mom_dyld_env_create(process, shared_cache, &dyld_env);
@@ -618,7 +627,7 @@ static int command_run(int argc, char **argv) {
     printf("mapped: base=0x%" PRIx64 " slide=0x%" PRIx64
            " entry=0x%" PRIx64 " engine=%s patched=%" PRIu64 "\n",
            mom_process_base(process), mom_process_slide(process),
-           mom_process_entry(process), mom_process_engine(process),
+           mom_process_entry(process), rosetta ? "rosetta-unicorn" : mom_process_engine(process),
            mom_process_patched_syscalls(process));
     if (dyld)
         printf("dyld:   shim=0x%" PRIx64 " bound=%zu\n", mom_dyld_shim_base(dyld),
@@ -706,8 +715,13 @@ static int command_run(int argc, char **argv) {
             }
         }
     }
-    status = engine->ops->initialize ? engine->ops->initialize(engine->context)
-                                     : MRC_OK;
+    if (rosetta && !mom_engine_use_rosetta_i386(engine)) {
+        fprintf(stderr, "mom: rebuild x86_64 MOM with MOM_UNICORN_ROOT\n");
+        status = MRC_ERR_UNSUPPORTED;
+    } else {
+        status = engine->ops->initialize ? engine->ops->initialize(engine->context)
+                                          : MRC_OK;
+    }
     if (status == MRC_OK && engine->ops->create_thread)
         status = engine->ops->create_thread(engine->context, thread);
     if (status == MRC_OK)

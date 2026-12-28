@@ -47,6 +47,7 @@ uint64_t mom_process_base(const mom_process_t *process);
 uint64_t mom_process_slide(const mom_process_t *process);
 /* Non-zero when 32-bit guests are backed by a 4 GiB host window. */
 uint64_t mom_process_window_base(const mom_process_t *process);
+const char *mom_process_image_path(const mom_process_t *process);
 /* Translate a guest pointer to the host address backing it. */
 uint64_t mom_process_guest_to_host(const mom_process_t *process,
                                   uint64_t address);
@@ -98,6 +99,8 @@ mrc_status_t mom_process_add_aux_range(mom_process_t *process, uint64_t base,
 /* Remove auxiliary ranges overlapping [base, base + size). */
 void mom_process_remove_aux_range(mom_process_t *process, uint64_t base,
                                   uint64_t size);
+int mom_process_aux_range_at(const mom_process_t *process, uint64_t address,
+                             uint64_t *base, uint64_t *size);
 int mom_process_range_available(const mom_process_t *process, uint64_t base,
                                 uint64_t size);
 mrc_status_t mom_process_register_aux_image(mom_process_t *process,

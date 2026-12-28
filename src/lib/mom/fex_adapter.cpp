@@ -47,6 +47,7 @@ int g_guest_exit_code;
 volatile int g_sampling;
 volatile unsigned long g_unaligned_count;
 FEXCore::Core::InternalThreadState *g_thread;
+uint64_t g_guest_window;
 FEXCore::Context::Context *g_context;
 unsigned char g_fault_alt_stack[128 * 1024];
 
@@ -203,7 +204,9 @@ public:
             frame->State.rip += 2;
             return 0;
         }
-        if (number == MOM_FEX_SYSCALL_DLOPEN ||
+        if (number == MOM_FEX_SYSCALL_DLCLOSE ||
+            number == MOM_FEX_SYSCALL_LAZY_BIND ||
+            number == MOM_FEX_SYSCALL_DLOPEN ||
             number == MOM_FEX_SYSCALL_DLSYM) {
             uint64_t arguments[8] = {};
             if (config_->guest_cpu_type == MOM_CPU_TYPE_I386) {
@@ -220,6 +223,21 @@ public:
             mom_fex_syscall_result_t result{};
             config_->host->dispatch_syscall(config_->host->context, number,
                                              arguments, &result);
+            if (result.exited) {
+                if (g_debug && number == MOM_FEX_SYSCALL_LAZY_BIND &&
+                    config_->guest_cpu_type == MOM_CPU_TYPE_I386) {
+                    uint32_t caller = 0;
+                    uint32_t sp = frame->State.gregs[FEXCore::X86State::REG_RSP];
+                    // The lazy stub saved EBX above the guest return address.
+                    if (config_->host->read_memory(config_->host->context,
+                                                    uint64_t(sp) + 4, &caller, 4) == MRC_OK)
+                        fprintf(stderr, "[momfex] lazy import caller=%#x\n", caller);
+                }
+                exit_code_ = g_guest_exit_code = result.exit_code;
+                g_guest_exited = 1;
+                frame->StopRequestFlag = 1;
+                return 0;
+            }
             frame->State.rip += 2;
             frame->State.gregs[FEXCore::X86State::REG_RAX] = result.value;
             if (number == MOM_FEX_SYSCALL_DLOPEN && config_->host &&
@@ -253,7 +271,7 @@ public:
             return result.value;
         }
         if (number >= MOM_FEX_SYSCALL_HOST_BASE &&
-            number < MOM_FEX_SYSCALL_HOST_BASE + 0x100) {
+            number < MOM_FEX_SYSCALL_HOST_BASE + MOM_FEX_HOST_OP_COUNT) {
             uint64_t arguments[8] = {};
             if (config_->guest_cpu_type == MOM_CPU_TYPE_I386) {
                 arguments[0] =
@@ -285,6 +303,12 @@ public:
             mom_fex_syscall_result_t result{};
             config_->host->dispatch_syscall(config_->host->context, number,
                                              arguments, &result);
+            if (result.exited) {
+                exit_code_ = g_guest_exit_code = result.exit_code;
+                g_guest_exited = 1;
+                frame->StopRequestFlag = 1;
+                return 0;
+            }
             if (g_debug)
                 fprintf(stderr,
                         "[momfex] host op=%llu args=%#llx,%#llx,%#llx "
@@ -582,22 +606,31 @@ void DebugCrashHandler(int signal, siginfo_t *info, void *context) {
         uint64_t words[24] = {};
         mach_vm_size_t copied = 0;
         if (rsp &&
-            mach_vm_read_overwrite(mach_task_self(), rsp, sizeof(words),
+            mach_vm_read_overwrite(mach_task_self(), g_guest_window + rsp, sizeof(words),
                                    (mach_vm_address_t)(uintptr_t)words,
                                    &copied) == KERN_SUCCESS) {
             fprintf(stderr, "[momfex] stack:");
-            for (size_t i = 0; i < copied / sizeof(uint64_t); i++)
-                fprintf(stderr, " %#llx", (unsigned long long)words[i]);
+            for (size_t i = 0; i < copied / sizeof(uint64_t); i++) {
+                if (g_guest_window)
+                    fprintf(stderr, " %#x %#x", (uint32_t)words[i], (uint32_t)(words[i] >> 32));
+                else
+                    fprintf(stderr, " %#llx", (unsigned long long)words[i]);
+            }
             fprintf(stderr, "\n");
         }
         for (int depth = 0; depth < 8 && rbp; depth++) {
             uint64_t pair[2] = {};
             copied = 0;
-            if (mach_vm_read_overwrite(mach_task_self(), rbp, sizeof(pair),
+            size_t bytes = g_guest_window ? 8 : sizeof(pair);
+            if (mach_vm_read_overwrite(mach_task_self(), g_guest_window + rbp, bytes,
                                        (mach_vm_address_t)(uintptr_t)pair,
                                        &copied) != KERN_SUCCESS ||
-                copied != sizeof(pair))
+                copied != bytes)
                 break;
+            if (g_guest_window) {
+                pair[1] = pair[0] >> 32;
+                pair[0] = (uint32_t)pair[0];
+            }
             fprintf(stderr, "[momfex] frame %d ret=%#llx rbp=%#llx\n", depth,
                     (unsigned long long)pair[1],
                     (unsigned long long)pair[0]);
@@ -1137,6 +1170,7 @@ extern "C" int mom_fex_run(const mom_fex_config_t *config) {
 
     if (debug) fprintf(stderr, "[momfex] thread %p\n", (void *)thread);
     g_thread = thread;
+    g_guest_window = config->needs_rebase ? config->rebase : 0;
     g_context = context.get();
     /* FEX's TSO emission uses ldapr/stlr, which fault on unaligned guest
      * addresses. The embedder must route SIGBUS/SIGSEGV into FEXCore's
@@ -1163,7 +1197,9 @@ extern "C" int mom_fex_run(const mom_fex_config_t *config) {
     }
     g_sampling = 1;
     pthread_t sampler;
-    if (debug && pthread_create(&sampler, nullptr, SamplerThread, nullptr) == 0)
+    /* The sampler reads host pointers; i386 RSP is a guest window offset. */
+    if (debug && config->guest_cpu_type != MOM_CPU_TYPE_I386 &&
+        pthread_create(&sampler, nullptr, SamplerThread, nullptr) == 0)
         pthread_detach(sampler);
     if (config->initializer_count && config->initializers &&
         config->initializer_stub) {
