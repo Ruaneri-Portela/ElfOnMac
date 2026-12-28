@@ -30,6 +30,8 @@ int main(int argc, char **argv) {
     assert(mom_process_read(process, 0, &instruction, sizeof(instruction)) ==
            MRC_ERR_NOT_FOUND);
 
+    assert(mom_process_add_aux_range(process, UINT64_MAX - 7, 16,
+                                     MRC_PROT_READ) == MRC_ERR_RANGE);
     for (int i = 0; i < 100; i++) {
         uint64_t base = UINT64_C(0x200000000) + (uint64_t)i * 0x1000;
         assert(mom_process_add_aux_range(process, base, 0x100, MRC_PROT_READ) ==
