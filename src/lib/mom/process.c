@@ -757,8 +757,10 @@ uint64_t mom_process_tls_alloc(mom_process_t *process, uint64_t size,
                                uint64_t alignment, uint64_t *offset) {
     if (!process || !process->tls || !offset || !size) return 0;
     if (!alignment) alignment = 16;
+    if ((alignment & (alignment - 1)) ||
+        process->tls_used > UINT64_MAX - (alignment - 1)) return 0;
     uint64_t start = (process->tls_used + alignment - 1) & ~(alignment - 1);
-    if (start + size > process->tls_size) return 0;
+    if (start > process->tls_size || size > process->tls_size - start) return 0;
     process->tls_used = start + size;
     *offset = start;
     return (uint64_t)(uintptr_t)process->tls + start;
@@ -767,6 +769,7 @@ uint64_t mom_process_tls_alloc(mom_process_t *process, uint64_t size,
 mrc_status_t mom_process_add_aux_range(mom_process_t *process, uint64_t base,
                                        uint64_t size, uint32_t prot) {
     if (!process || !base || !size) return MRC_ERR_INVALID;
+    if (base > UINT64_MAX - size) return MRC_ERR_RANGE;
     if (process->aux_range_count == process->aux_range_capacity) {
         size_t capacity =
             process->aux_range_capacity ? process->aux_range_capacity * 2 : 16;
@@ -799,7 +802,7 @@ int mom_process_aux_range_at(const mom_process_t *process, uint64_t address,
 
 void mom_process_remove_aux_range(mom_process_t *process, uint64_t base,
                                   uint64_t size) {
-    if (!process || !size) return;
+    if (!process || !size || base > UINT64_MAX - size) return;
     size_t out = 0;
     for (size_t i = 0; i < process->aux_range_count; i++) {
         const mom_aux_range_t *range = &process->aux_ranges[i];

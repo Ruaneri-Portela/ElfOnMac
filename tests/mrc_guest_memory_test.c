@@ -23,6 +23,10 @@ int main(void) {
         .file_offset = 0,
     };
     uint64_t address = 0;
+    mrc_mapping_request_t fixed_zero = request;
+    fixed_zero.flags |= MRC_MAP_FIXED;
+    assert(mrc_guest_as_map(as, &fixed_zero, &address) == MRC_ERR_INVALID);
+    request.file_offset = -1; /* ignored for anonymous mappings */
     assert(mrc_guest_as_map(as, &request, &address) == MRC_OK);
     assert(address % MRC_GUEST_PAGE_SIZE == 0);
     assert(mrc_guest_as_mapping_count(as) == 1);
@@ -48,8 +52,13 @@ int main(void) {
 
     /* Changing protection of a subrange that shares the host mapping with
      * differently-protected guest pages is explicitly unsupported. */
+    assert(mrc_guest_as_protect(as, address, 4 * MRC_GUEST_PAGE_SIZE,
+                                MRC_PROT_NONE) == MRC_ERR_NOT_FOUND);
+    assert(mrc_guest_as_query(as, address, &info) == MRC_OK);
+    assert(info.prot == (MRC_PROT_READ | MRC_PROT_WRITE));
     assert(mrc_guest_as_protect(as, address, MRC_GUEST_PAGE_SIZE,
-                                MRC_PROT_READ) == MRC_ERR_UNSUPPORTED);
+                                MRC_PROT_READ) ==
+           (host_page > MRC_GUEST_PAGE_SIZE ? MRC_ERR_UNSUPPORTED : MRC_OK));
     /* Whole mapping is fine. */
     assert(mrc_guest_as_protect(as, address, 3 * MRC_GUEST_PAGE_SIZE,
                                 MRC_PROT_READ) == MRC_OK);

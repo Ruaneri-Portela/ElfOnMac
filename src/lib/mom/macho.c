@@ -430,8 +430,9 @@ static mrc_status_t select_slice(const mom_macho_t *image,
 mrc_status_t mom_macho_parse(const void *data, size_t size,
                              const mom_macho_options_t *options,
                              mom_macho_t **out) {
-    if (!data || size < 8 || !out) return MRC_ERR_INVALID;
+    if (!out) return MRC_ERR_INVALID;
     *out = NULL;
+    if (!data || size < 8) return MRC_ERR_INVALID;
     mom_macho_t *image = calloc(1, sizeof(*image));
     if (!image) return MRC_ERR_NOMEM;
     image->data = malloc(size);
@@ -466,15 +467,24 @@ mrc_status_t mom_macho_parse(const void *data, size_t size,
 mrc_status_t mom_macho_open_with(const char *path,
                                  const mom_macho_options_t *options,
                                  mom_macho_t **out) {
-    if (!path || !out) return MRC_ERR_INVALID;
+    if (!out) return MRC_ERR_INVALID;
     *out = NULL;
+    if (!path) return MRC_ERR_INVALID;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return mrc_status_from_errno(errno);
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0) {
         int saved = errno;
         close(fd);
         return mrc_status_from_errno(saved);
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return MRC_ERR_INVALID;
+    }
+    if ((uint64_t)st.st_size > SIZE_MAX) {
+        close(fd);
+        return MRC_ERR_RANGE;
     }
     size_t size = (size_t)st.st_size;
     uint8_t *data = malloc(size);
@@ -692,13 +702,18 @@ mrc_status_t mom_macho_entry_address(const mom_macho_t *image, uint64_t slide,
     if (image->has_lc_main) {
         const mom_segment_t *text = mom_macho_segment_named(image, "__TEXT");
         if (!text) return MRC_ERR_NOT_FOUND;
-        if (image->entry_offset < text->fileoff ||
-            image->entry_offset > text->fileoff + text->filesize)
+        if (image->entry_offset < text->fileoff)
             return MRC_ERR_RANGE;
-        *out = text->vmaddr + slide + (image->entry_offset - text->fileoff);
+        uint64_t delta = image->entry_offset - text->fileoff;
+        if (delta >= text->filesize || delta >= text->vmsize ||
+            text->vmaddr > UINT64_MAX - slide ||
+            delta > UINT64_MAX - (text->vmaddr + slide))
+            return MRC_ERR_RANGE;
+        *out = text->vmaddr + slide + delta;
         return MRC_OK;
     }
     if (image->has_thread_entry) {
+        if (image->thread_entry > UINT64_MAX - slide) return MRC_ERR_RANGE;
         *out = image->thread_entry + slide;
         return MRC_OK;
     }

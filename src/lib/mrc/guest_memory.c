@@ -103,6 +103,7 @@ mrc_status_t mrc_guest_as_map(mrc_guest_as_t *as,
     if (size == UINT64_MAX) return MRC_ERR_RANGE;
     uint64_t address = request->address;
     if (address & (MRC_GUEST_PAGE_SIZE - 1)) return MRC_ERR_INVALID;
+    if ((request->flags & MRC_MAP_FIXED) && !address) return MRC_ERR_INVALID;
 
     size_t host_page = mrc_host_page_size();
     if ((request->flags & MRC_MAP_FIXED) && address &&
@@ -117,7 +118,8 @@ mrc_status_t mrc_guest_as_map(mrc_guest_as_t *as,
         return MRC_ERR_UNSUPPORTED;
 
     uint64_t host_size = round_up(size, host_page);
-    if (host_size == UINT64_MAX) return MRC_ERR_RANGE;
+    if (host_size == UINT64_MAX || host_size > SIZE_MAX ||
+        address > UINT64_MAX - host_size) return MRC_ERR_RANGE;
     if ((as->flags & MRC_AS_32BIT) &&
         (address + host_size < address || address + host_size > UINT64_C(0x100000000)))
         return MRC_ERR_RANGE;
@@ -126,7 +128,7 @@ mrc_status_t mrc_guest_as_map(mrc_guest_as_t *as,
     if (anonymous) map_flags |= MAP_ANONYMOUS;
     void *hint = address ? (void *)(uintptr_t)address : NULL;
     void *host = mmap(hint, (size_t)host_size, host_prot(request->prot),
-                      map_flags, fd, (off_t)request->file_offset);
+                      map_flags, fd, anonymous ? 0 : (off_t)request->file_offset);
     if (host == MAP_FAILED) return mrc_status_from_errno(errno);
 
     uint64_t guest = (uint64_t)(uintptr_t)host;
@@ -238,6 +240,21 @@ mrc_status_t mrc_guest_as_protect(mrc_guest_as_t *as, uint64_t address,
 
     mrc_status_t status = MRC_OK;
     pthread_mutex_lock(&as->lock);
+
+    /* A protection request must cover mapped guest bytes throughout.
+     * Reject holes before modifying any host page. Mappings are sorted. */
+    uint64_t covered = address;
+    for (size_t i = 0; i < as->count && covered < end; i++) {
+        const mrc_mapping_t *m = &as->mappings[i];
+        uint64_t map_end = m->address + m->size;
+        if (map_end <= covered) continue;
+        if (m->address > covered) break;
+        covered = map_end;
+    }
+    if (covered < end) {
+        pthread_mutex_unlock(&as->lock);
+        return MRC_ERR_NOT_FOUND;
+    }
 
     /* Validate first: a page may only change protection when the request
      * covers every guest byte of that mapping on the page. Otherwise the

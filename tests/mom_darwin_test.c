@@ -20,7 +20,7 @@ static int range_check(void *context, uint64_t address, size_t size, int write) 
   (void)write;
   uint64_t start = (uint64_t)(uintptr_t)g_allowed;
   uint64_t end = start + sizeof(g_allowed);
-  return address >= start && size <= end - address;
+  return address >= start && address <= end && size <= end - address;
 }
 
 static mom_personality_t *make_personality(uint32_t cpu) {
@@ -64,6 +64,10 @@ static void test_bsd_write(uint32_t cpu, uint64_t number) {
   args[1] = (uint64_t)(uintptr_t)(g_allowed + sizeof(g_allowed));
   mom_personality_dispatch(personality, number, args, &result);
   assert(result.error == EFAULT);
+  args[1] = UINT64_MAX;
+  mom_personality_dispatch(personality, number, args, &result);
+  assert(result.error == EFAULT);
+  close(pipefd[0]);
 
   mom_personality_destroy(personality);
 }
@@ -145,6 +149,12 @@ static void test_misc(void) {
   args[0] = 0;
   mom_personality_dispatch(personality, 20 /* getpid */, args, &result);
   assert(result.value == 4242);
+
+  const uint32_t unsupported[] = {2, 59, 37};
+  for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+    mom_personality_dispatch(personality, unsupported[i], args, &result);
+    assert(result.error == ENOSYS);
+  }
 
   args[0] = 7;
   mom_personality_dispatch(personality, 1 /* exit */, args, &result);
