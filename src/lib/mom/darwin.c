@@ -600,6 +600,10 @@ static void bsd_sysctl(mom_personality_t *p, const uint64_t args[8],
     fprintf(stderr, "[mom] sysctl mib=%d.%d oldlen=%zu error=%d\n",
             mib[0], args[1] > 1 ? mib[1] : -1, old_length, sysctl_error);
   }
+  if (!error && old_value && old_length > capacity) {
+    free(old_value);
+    return result_error(out, ENOMEM);
+  }
   if (!error && old_value && old_length)
     memcpy((void *)(uintptr_t)guest_host(p, args[2]), old_value, old_length);
   free(old_value);
@@ -791,12 +795,19 @@ static void bsd_mmap(mom_personality_t *p, const uint64_t args[8], mom_syscall_r
   void *mapped = mmap((void *)(uintptr_t)address, length, prot, host_flags, host_fd, (off_t)offset);
   if (mapped == MAP_FAILED)
     return result_error(out, errno);
-  if ((flags & MAP_FIXED) && address && (uint64_t)(uintptr_t)mapped != address) {
+  if ((flags & MAP_FIXED) && (uint64_t)(uintptr_t)mapped != address) {
     munmap(mapped, length);
     return result_error(out, ENOMEM);
   }
-  if (p->register_range)
-    (void)p->register_range(p->range_context, (uint64_t)(uintptr_t)mapped, length, (uint32_t)prot);
+  if (p->register_range) {
+    mrc_status_t status =
+        p->register_range(p->range_context, (uint64_t)(uintptr_t)mapped,
+                          length, (uint32_t)prot);
+    if (status != MRC_OK) {
+      munmap(mapped, length);
+      return result_error(out, mrc_status_to_errno(status));
+    }
+  }
   out->value = (uint64_t)(uintptr_t)mapped;
 }
 
@@ -873,6 +884,7 @@ void mom_personality_bsd_syscall(mom_personality_t *p, uint32_t number, const ui
   case MOM_SYS_fork:
   case MOM_SYS_execve:
   case MOM_SYS_kill:
+    return result_error(out, ENOSYS);
   case MOM_SYS_sigprocmask:
   case MOM_SYS___pthread_sigmask:
     return bsd_sigprocmask(p, args, out);
