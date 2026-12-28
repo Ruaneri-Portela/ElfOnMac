@@ -348,11 +348,25 @@ static int command_run(int argc, char **argv) {
                 fprintf(stderr, "mom: unknown engine '%s'\n", engine_name);
                 return 2;
             }
-        } else if (parse_options && !strcmp(argv[i], "--slide") && i + 1 < argc)
-            options.slide = strtoull(argv[++i], NULL, 0);
-        else if (!path) {
+        } else if (parse_options && !strcmp(argv[i], "--slide")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "mom: --slide requires an address\n");
+                return 2;
+            }
+            const char *value = argv[++i];
+            char *end = NULL;
+            errno = 0;
+            unsigned long long slide = strtoull(value, &end, 0);
+            if (*value == '-' || end == value || *end || errno == ERANGE) {
+                fprintf(stderr, "mom: invalid slide '%s'\n", value);
+                return 2;
+            }
+            options.slide = slide;
+        } else if (!path) {
             path = argv[i];
             guest_argv[guest_argc++] = argv[i];
+            /* All arguments after the target belong to the guest. */
+            parse_options = 0;
         } else if (guest_argc < (int)(sizeof(guest_argv) / sizeof(guest_argv[0]))) {
             guest_argv[guest_argc++] = argv[i];
         } else {
