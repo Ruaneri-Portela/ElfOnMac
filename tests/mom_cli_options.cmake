@@ -1,5 +1,5 @@
 # Exercise option errors without requiring a guest binary.
-foreach(value IN ITEMS "" "bad" "123junk" "-1" "18446744073709551616")
+foreach(value IN ITEMS "" "bad" "123junk" "-1" " -1" "+1" "18446744073709551616")
   if(value STREQUAL "")
     execute_process(COMMAND "${MOM}" run --slide RESULT_VARIABLE result ERROR_VARIABLE error)
     set(expected "--slide requires an address")
