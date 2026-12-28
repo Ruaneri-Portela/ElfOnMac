@@ -38,6 +38,10 @@ eom_regression(mrc_guest_memory mrc_guest_memory_test.c)
 target_link_libraries(mrc_guest_memory_test PRIVATE mrc)
 
 if(APPLE AND TARGET mom)
+  add_test(NAME mom_cli_options
+    COMMAND ${CMAKE_COMMAND} "-DMOM=$<TARGET_FILE:mom_cli>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/mom_cli_options.cmake")
+  set_tests_properties(mom_cli_options PROPERTIES TIMEOUT 30)
   eom_regression(mom_macho mom_macho_test.c)
   target_link_libraries(mom_macho_test PRIVATE mom mrc)
   eom_regression(mom_process mom_process_test.c)
@@ -87,6 +91,11 @@ if(APPLE AND TARGET mom)
       FIXTURES_SETUP mom_hello TIMEOUT 120)
     add_test(NAME mom_exec_hello COMMAND mom_cli run "${MOM_HELLO}")
     set_tests_properties(mom_exec_hello PROPERTIES
+      FIXTURES_REQUIRED mom_hello TIMEOUT 30
+      PASS_REGULAR_EXPRESSION "MOM-OK")
+    add_test(NAME mom_guest_cli_options
+      COMMAND mom_cli run "${MOM_HELLO}" --engine guest-engine --dry-run)
+    set_tests_properties(mom_guest_cli_options PROPERTIES
       FIXTURES_REQUIRED mom_hello TIMEOUT 30
       PASS_REGULAR_EXPRESSION "MOM-OK")
 
@@ -448,6 +457,11 @@ if(APPLE AND TARGET mom)
     add_test(NAME mom_exec_x86_64_native
       COMMAND mom_cli run --cpu x86_64 "${MOM_NATIVE_X64}")
     set_tests_properties(mom_exec_x86_64_native PROPERTIES
+      FIXTURES_REQUIRED mom_native_x86_64 TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "MOM-X64")
+    add_test(NAME mom_guest_cli_options_x86_64
+      COMMAND mom_cli run "${MOM_NATIVE_X64}" --engine guest-engine --dry-run)
+    set_tests_properties(mom_guest_cli_options_x86_64 PROPERTIES
       FIXTURES_REQUIRED mom_native_x86_64 TIMEOUT 60
       PASS_REGULAR_EXPRESSION "MOM-X64")
     if(EXISTS "/usr/bin/true")
