@@ -212,21 +212,6 @@ void DebugCrashHandler(int signal, siginfo_t *info, void *context) {
   _exit(128 + signal);
 }
 
-void *DebugSampler(void *) {
-  for (int i = 0; i < 5; i++) {
-    sleep(1);
-    if (g_thread) {
-      auto &state = g_thread->CurrentFrame->State;
-      fprintf(stderr,
-              "[eomfex] sample rip=%#llx rsp=%#llx rax=%#llx\n",
-              (unsigned long long)state.rip,
-              (unsigned long long)state.gregs[FEXCore::X86State::REG_RSP],
-              (unsigned long long)state.gregs[FEXCore::X86State::REG_RAX]);
-    }
-  }
-  return nullptr;
-}
-
 }  // namespace
 
 extern "C" uint32_t eom_fex_abi_version(void) {
@@ -243,14 +228,6 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
   if (config->abi_version != EOM_FEX_ABI_VERSION)
     return -2;
   const bool debug = getenv("EOM_FEX_DEBUG") != nullptr;
-  if (debug) {
-    struct sigaction action {};
-    action.sa_sigaction = DebugCrashHandler;
-    action.sa_flags = SA_SIGINFO;
-    sigaction(SIGSEGV, &action, nullptr);
-    sigaction(SIGBUS, &action, nullptr);
-    sigaction(SIGILL, &action, nullptr);
-  }
   if (debug)
     fprintf(stderr,
             "[eomfex] entry=%#llx sp=%#llx base=%#llx size=%#llx\n",
@@ -323,6 +300,8 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
     env_addresses[static_cast<size_t>(i)] = cursor;
   }
   cursor &= ~(uint64_t)15;
+  if (cursor < config->stack_base)
+    return -9;
   stack_words.reserve(static_cast<size_t>(argc) +
                       static_cast<size_t>(config->guest_envc) +
                       config->guest_auxv_words + 3);
@@ -367,9 +346,6 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
     fprintf(stderr, "[eomfex] thread created rip=%#llx sp=%#llx\n",
             (unsigned long long)config->entry,
             (unsigned long long)initial_sp);
-  g_context = context.get();
-  g_thread = thread;
-
   FEXCore::Core::CPUState::gdt_segment gdt[32] {};
   auto *frame = thread->CurrentFrame;
   frame->State.segment_arrays
@@ -387,29 +363,49 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
   if (config->tls_base)
     frame->State.fs_cached = config->tls_base;
 
-  const size_t guard =
-      static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0) {
+    context->DestroyThread(thread);
+    return -6;
+  }
+  const size_t guard = static_cast<size_t>(page_size);
   const size_t callret_size =
       FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
   void *callret_allocation =
       mmap(nullptr, callret_size + 2 * guard, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (callret_allocation == MAP_FAILED)
+  if (callret_allocation == MAP_FAILED) {
+    context->DestroyThread(thread);
     return -6;
+  }
   void *callret_base =
       static_cast<uint8_t *>(callret_allocation) + guard;
   if (mprotect(callret_base, callret_size,
                PROT_READ | PROT_WRITE) != 0) {
     munmap(callret_allocation, callret_size + 2 * guard);
+    context->DestroyThread(thread);
     return -7;
   }
   thread->CallRetStackBase = callret_base;
   frame->State.callret_sp =
       reinterpret_cast<uint64_t>(callret_base) + callret_size / 4;
 
-  pthread_t sampler;
-  if (debug && pthread_create(&sampler, nullptr, DebugSampler, nullptr) == 0)
-    pthread_detach(sampler);
+  // Publish pointers only after all fallible thread setup is complete.
+  g_context = context.get();
+  g_thread = thread;
+  // Keep debug handlers scoped to execution, not the host process lifetime.
+  const int debug_signals[] = {SIGSEGV, SIGBUS, SIGILL};
+  struct sigaction debug_previous[3] {};
+  bool debug_installed[3] {};
+  if (debug) {
+    struct sigaction action {};
+    action.sa_sigaction = DebugCrashHandler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    for (size_t i = 0; i < 3; ++i)
+      debug_installed[i] =
+          sigaction(debug_signals[i], &action, &debug_previous[i]) == 0;
+  }
   struct sigaction bus {};
   bus.sa_sigaction = HandleBusError;
   bus.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -418,6 +414,9 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
   context->ExecuteThread(thread);
   if (installed)
     sigaction(SIGBUS, &g_previous_bus, nullptr);
+  for (size_t i = 0; i < 3; ++i)
+    if (debug_installed[i])
+      sigaction(debug_signals[i], &debug_previous[i], nullptr);
   g_thread = nullptr;
   g_context = nullptr;
   int exit_code = syscalls.exit_code();
