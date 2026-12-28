@@ -1,6 +1,8 @@
 #include "mom/macho.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,6 +86,7 @@ int main(int argc, char **argv) {
     uint64_t entry = 0;
     assert(mom_macho_entry_address(image, 0, &entry) == MRC_OK);
     assert(entry != 0);
+    assert(mom_macho_entry_address(image, UINT64_MAX, &entry) == MRC_ERR_RANGE);
     uint32_t magic = 0;
     assert(mom_macho_read(image, 0, &magic, sizeof(magic)) == MRC_OK);
     assert(magic == 0xfeedfacfu || magic == 0xfeedfaceu);
@@ -98,6 +101,17 @@ int main(int argc, char **argv) {
     assert(image == NULL);
     const uint8_t magic_only[8] = {0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0};
     assert(mom_macho_parse(magic_only, sizeof(magic_only), NULL, &image) != MRC_OK);
+    assert(image == NULL);
+
+    char empty[] = "/tmp/mom-empty-XXXXXX";
+    int fd = mkstemp(empty);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    errno = 0;
+    assert(mom_macho_open(empty, &image) == MRC_ERR_INVALID);
+    assert(image == NULL);
+    assert(unlink(empty) == 0);
+    assert(mom_macho_open("/tmp", &image) == MRC_ERR_INVALID);
     assert(image == NULL);
 
     test_fat(argv[0], self_cpu);
