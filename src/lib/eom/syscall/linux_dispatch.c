@@ -8544,6 +8544,11 @@ long hook_sendfile(int out_fd, int in_fd, long *offset, size_t count) {
     return fail(9); /* EBADF */
   if (out_flags & O_APPEND)
     return fail(22); /* EINVAL */
+  int in_flags = fcntl(in_fd, F_GETFL);
+  if (in_flags == -1)
+    return RET(-1);
+  if ((in_flags & O_ACCMODE) == O_WRONLY)
+    return fail(9); /* EBADF, including zero-length transfers */
   off_t start = offset ? (off_t)*offset : lseek(in_fd, 0, SEEK_CUR);
   if (start < 0)
     return offset ? fail(22) : RET(-1);
@@ -12407,8 +12412,10 @@ long hook_splice(int fd_in, long long *off_in, int fd_out, long long *off_out, s
   }
   ssize_t w = off_out ? pwrite(fd_out, b, (size_t)r, (off_t)*off_out) : write(fd_out, b, (size_t)r);
   if (w > 0) {
+    /* Only bytes committed to the destination advance explicit offsets.
+     * A short write must leave the remaining input available for retry. */
     if (off_in)
-      *off_in += r;
+      *off_in += w;
     if (off_out)
       *off_out += w;
   }
