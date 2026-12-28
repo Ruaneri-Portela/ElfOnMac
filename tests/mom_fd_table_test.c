@@ -40,6 +40,10 @@ int main(void) {
     assert(mom_fd_table_set_flags(table, guest_write, &wanted) == 0);
     assert(mom_fd_table_flags(table, guest_write, &flags) == 0);
     assert(flags.nonblock == 1);
+    assert(mom_fd_table_flags(table, duplicate, &flags) == 0);
+    assert(flags.nonblock == 1);
+    assert(mom_fd_table_flags(table, 5, &flags) == 0);
+    assert(flags.nonblock == 1);
     int status = fcntl(host_write, F_GETFL);
     assert(status >= 0 && (status & O_NONBLOCK));
 
