@@ -156,15 +156,30 @@ static int64_t audio_queue_call(mom_process_t *p, unsigned op, const uint64_t a[
         return rc;
     }
     case AQ_ADD:
-    case AQ_REMOVE:
+    case AQ_REMOVE: {
         if (a[1] != kAudioQueueProperty_IsRunning) return paramErr;
         if (op == AQ_REMOVE) {
-            q->listener = 0;
-            return AudioQueueRemovePropertyListener(q->host, a[1], audio_changed, q);
+            if (!q->listener || q->listener != a[2] || q->context != a[3])
+                return paramErr;
+            OSStatus rc = AudioQueueRemovePropertyListener(q->host, a[1], audio_changed, q);
+            if (!rc) {
+                q->listener = 0;
+                q->context = 0;
+                atomic_store(&q->changed, false);
+            }
+            return rc;
         }
-        q->listener = a[2];
-        q->context = a[3];
-        return AudioQueueAddPropertyListener(q->host, a[1], audio_changed, q);
+        /* This bridge supports one listener per queue. Never overwrite it
+         * or publish a guest callback if host registration fails. */
+        if (!a[2] || q->listener) return paramErr;
+        atomic_store(&q->changed, false);
+        OSStatus rc = AudioQueueAddPropertyListener(q->host, a[1], audio_changed, q);
+        if (!rc) {
+            q->listener = a[2];
+            q->context = a[3];
+        }
+        return rc;
+    }
     case AQ_GET: {
         UInt32 value = 0, bytes;
         if (a[1] != kAudioQueueProperty_IsRunning ||
