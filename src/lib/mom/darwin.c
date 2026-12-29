@@ -234,7 +234,7 @@ static int normalize_number(uint32_t cpu, uint64_t raw, uint32_t *bsd, int64_t *
     *bsd = value;
     return 0;
   }
-  if (cpu == MOM_CPU_TYPE_ARM64) {
+  if (cpu == MOM_CPU_TYPE_ARM64 || cpu == MOM_CPU_TYPE_POWERPC) {
     int32_t signed_value = (int32_t)raw;
     if (signed_value < 0) {
       *trap = signed_value;
@@ -282,7 +282,8 @@ mrc_status_t mom_personality_create(const mom_personality_config_t *config,
     return MRC_ERR_INVALID;
   *out = NULL;
   if (config->guest_cpu_type != MOM_CPU_TYPE_ARM64 &&
-      config->guest_cpu_type != MOM_CPU_TYPE_X86_64 && config->guest_cpu_type != MOM_CPU_TYPE_I386)
+      config->guest_cpu_type != MOM_CPU_TYPE_X86_64 &&
+      config->guest_cpu_type != MOM_CPU_TYPE_I386 && config->guest_cpu_type != MOM_CPU_TYPE_POWERPC)
     return MRC_ERR_INVALID;
   mom_personality_t *personality = calloc(1, sizeof(*personality));
   if (!personality)

@@ -93,6 +93,7 @@ extern void mom_enter_guest_call(void *stack_pointer, uint64_t entry)
 
 static const char *select_engine(uint32_t cpu_type) {
     if ((int)cpu_type == host_cpu_type()) return "native";
+    if (cpu_type == MOM_CPU_TYPE_POWERPC) return "unicorn";
     if (cpu_type == MOM_CPU_TYPE_X86_64 || cpu_type == MOM_CPU_TYPE_I386)
         return "fex";
     return "none";
@@ -161,7 +162,18 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     const uint64_t host_page = mrc_host_page_size();
     const uint64_t image_span = max_address - min_address;
     uint64_t requested_slide = options ? options->slide : 0;
-    const int guest_32bit = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;
+    const int guest_ppc = mom_macho_cpu_type(image) == MOM_CPU_TYPE_POWERPC;
+    const int guest_32bit = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386 || guest_ppc;
+    /* PPC32 seed uses the same rebased window, without x86 stubs/heap. */
+    if (guest_ppc && (max_address > UINT64_C(0x70000000) ||
+                      requested_slide || (options && options->shared_window_base)))
+        return MRC_ERR_UNSUPPORTED;
+    if (guest_ppc) {
+        for (size_t i = 0; i < mom_macho_segment_count(image); i++) {
+            const mom_segment_t *seg = mom_macho_segment_at(image, i);
+            if (seg->filesize > seg->vmsize) return MRC_ERR_INVALID;
+        }
+    }
     const uint64_t shared_window =
         options ? options->shared_window_base : 0;
     if (shared_window &&
@@ -310,7 +322,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     /* i386 Mach-O symbol stubs use absolute GOT addresses in __TEXT
      * (`jmp *imm32`). Those operands are unslid in the file; apply the
      * image slide so calls through stubs land in the relocated GOT. */
-    if (guest_32bit && chosen_slide) {
+    if (guest_32bit && !guest_ppc && chosen_slide) {
         const uint32_t section_type_mask = 0x000000ffu;
         const uint32_t symbol_stubs = 0x8u;
         for (size_t i = 0; i < mom_macho_section_count(image); i++) {
@@ -481,7 +493,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
         /* Executable return stub for dyld-less leaf entries: a returning
          * guest lands here and leaves through the kernel exit syscall. */
         process->return_stub_size = mrc_host_page_size();
-        if (guest_32bit && window_mode && process->return_stub_size < MOM_I386_STUB_SIZE)
+        if (guest_32bit && !guest_ppc && window_mode && process->return_stub_size < MOM_I386_STUB_SIZE)
             process->return_stub_size = MOM_I386_STUB_SIZE;
         void *stub_hint = NULL;
         int stub_fixed = 0;
@@ -574,7 +586,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
             mom_process_destroy(process);
             return stub_status;
         }
-        if (window_mode && owns_window && guest_32bit) {
+        if (window_mode && owns_window && guest_32bit && !guest_ppc) {
             void *heap = mmap(
                 (void *)(uintptr_t)(window + MOM_I386_BRIDGE_HEAP_BASE),
                 MOM_I386_BRIDGE_HEAP_SIZE, PROT_READ | PROT_WRITE,
@@ -598,7 +610,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     if (options && options->entry_override)
         process->entry = options->entry_override;
     process->kernel_entry = options ? options->kernel_entry : 0;
-    if (process->cpu_type == MOM_CPU_TYPE_I386 && !process->main_entry)
+    if ((process->cpu_type == MOM_CPU_TYPE_I386 || guest_ppc) && !process->main_entry)
         process->kernel_entry = 1;
 
     MRC_LOGD("mom", "mapped %s slide=%#llx entry=%#llx",

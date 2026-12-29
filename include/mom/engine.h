@@ -16,6 +16,8 @@ mrc_execution_engine_t *mom_engine_create(uint32_t guest_cpu_type,
                                           mom_process_t *process);
 void mom_engine_destroy(mrc_execution_engine_t *engine);
 int mom_engine_use_rosetta_i386(mrc_execution_engine_t *engine);
+/* Select the native-host Unicorn engine for i386 or PPC32. */
+int mom_engine_use_unicorn(mrc_execution_engine_t *engine);
 
 /* Provide a list of guest initializer entry points to run in order on the
  * engine's thread. Only the FEX engine implements it today. */

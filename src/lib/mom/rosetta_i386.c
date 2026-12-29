@@ -1,5 +1,5 @@
-/* The x86_64 MOM process runs under Rosetta. Unicorn supplies the i386
- * execution mode; the loader, address space and Darwin services stay in MOM. */
+/* Unicorn executes i386 on either native host architecture, optionally under
+ * Rosetta. The loader, address space and Darwin services stay in MOM. */
 #include "mom/fex_backend.h"
 #include "mom/process.h"
 #include <stdio.h>

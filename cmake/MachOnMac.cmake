@@ -8,11 +8,12 @@ if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$")
   set(MOM_ENTER_SOURCE src/lib/mom/enter_arm64.s)
 elseif(EOM_ARCH MATCHES "^(x86_64|amd64|AMD64)$")
   set(MOM_ENTER_SOURCE src/lib/mom/enter_x86_64.s)
-  set(MOM_UNICORN_ROOT "" CACHE PATH "x86_64 Unicorn 2 SDK for MOM under Rosetta")
 else()
   message(STATUS "MachOnMac: MOM supports ARM64 and x86_64 hosts")
   return()
 endif()
+
+set(MOM_UNICORN_ROOT "" CACHE PATH "Unicorn 2 SDK for the selected host architecture")
 
 # libmom: Mach-O loader, Darwin personality and execution engines.
 if(NOT CMAKE_OBJC_COMPILER_LOADED)
@@ -77,13 +78,13 @@ if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$" OR
     endif()
   endif()
 endif()
-if(EOM_ARCH MATCHES "^(x86_64|amd64|AMD64)$" AND MOM_UNICORN_ROOT)
+if(MOM_UNICORN_ROOT)
   find_library(MOM_UNICORN_LIBRARY NAMES unicorn unicorn.2
                PATHS "${MOM_UNICORN_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
-  target_sources(mom PRIVATE src/lib/mom/rosetta_i386.c)
+  target_sources(mom PRIVATE src/lib/mom/rosetta_i386.c src/lib/mom/unicorn_ppc.c)
   target_include_directories(mom PRIVATE "${MOM_UNICORN_ROOT}/include")
   target_link_libraries(mom PRIVATE "${MOM_UNICORN_LIBRARY}")
-  target_compile_definitions(mom PRIVATE MOM_ROSETTA_I386=1)
+  target_compile_definitions(mom PRIVATE MOM_UNICORN=1)
 endif()
 eom_shared_library(mom)
 

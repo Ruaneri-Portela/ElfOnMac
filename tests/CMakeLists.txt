@@ -1252,3 +1252,19 @@ if(EOM_GUEST_ROOT AND EXISTS "${EOM_GUEST_ROOT}/usr/include/dlfcn.h" AND
       PASS_REGULAR_EXPRESSION "RESULT: PASS")
   endif()
 endif()
+
+# PPC32 parser smoke is independent of an old PowerPC SDK; execute when the
+# selected host SDK provides Unicorn.
+if(TARGET mom_cli)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME mom_ppc_inspect COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/mom_ppc_smoke.py" $<TARGET_FILE:mom_cli>)
+    set_tests_properties(mom_ppc_inspect PROPERTIES TIMEOUT 30)
+    if(MOM_UNICORN_ROOT)
+      add_test(NAME mom_ppc_execute COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/mom_ppc_smoke.py" $<TARGET_FILE:mom_cli> --execute)
+      set_tests_properties(mom_ppc_execute PROPERTIES TIMEOUT 30)
+    endif()
+  endif()
+endif()

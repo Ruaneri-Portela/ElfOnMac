@@ -46,10 +46,10 @@ static void usage(FILE *out) {
             "mom %s - MachOnMac Mach-O compatibility layer (seed)\n"
             "usage:\n"
             "  mom inspect [--cpu CPU] <macho>\n"
-            "  mom run     [--cpu CPU] [--engine fex|rosetta] [--slide N] "
+            "  mom run     [--cpu CPU] [--engine fex|unicorn|rosetta] [--slide N] "
             "[--dry-run] [--] <macho|app.app|steam-dir> [args...]\n"
             "  mom version\n"
-            "CPU: x86_64, i386, arm64 (default: x86_64 slice when present)\n",
+            "CPU: x86_64, i386, arm64, ppc (default: x86_64 slice when present)\n",
             MRC_VERSION_STRING);
 }
 
@@ -74,6 +74,7 @@ static const char *file_type_name(uint32_t type) {
 static int parse_cpu(const char *name, uint32_t *out) {
     if (!strcmp(name, "x86_64") || !strcmp(name, "amd64")) *out = MOM_CPU_TYPE_X86_64;
     else if (!strcmp(name, "i386") || !strcmp(name, "x86")) *out = MOM_CPU_TYPE_I386;
+    else if (!strcmp(name, "ppc") || !strcmp(name, "powerpc")) *out = MOM_CPU_TYPE_POWERPC;
     else if (!strcmp(name, "arm64") || !strcmp(name, "aarch64")) *out = MOM_CPU_TYPE_ARM64;
     else return -1;
     return 0;
@@ -321,7 +322,7 @@ static int command_run(int argc, char **argv) {
     options.apply_protections = 1;
     int dry_run = 0;
     const char *cpu = NULL;
-    const char *engine_name = "fex";
+    const char *engine_name = "auto";
     const char *path = NULL;
     const char *guest_argv[256];
     int guest_argc = 0;
@@ -344,7 +345,8 @@ static int command_run(int argc, char **argv) {
                 return 2;
             }
             engine_name = argv[++i];
-            if (strcmp(engine_name, "fex") && strcmp(engine_name, "rosetta")) {
+            if (strcmp(engine_name, "auto") && strcmp(engine_name, "fex") &&
+                strcmp(engine_name, "unicorn") && strcmp(engine_name, "rosetta")) {
                 fprintf(stderr, "mom: unknown engine '%s'\n", engine_name);
                 return 2;
             }
@@ -393,6 +395,36 @@ static int command_run(int argc, char **argv) {
     int rosetta = !strcmp(engine_name, "rosetta");
     int rc = open_image(image_path, cpu, rosetta, &image);
     if (rc) return rc;
+    uint32_t selected_cpu = mom_macho_cpu_type(image);
+    int unicorn = !strcmp(engine_name, "unicorn") ||
+        (!strcmp(engine_name, "auto") && selected_cpu == MOM_CPU_TYPE_POWERPC);
+#if defined(__x86_64__)
+    if (!strcmp(engine_name, "auto") && selected_cpu == MOM_CPU_TYPE_I386) unicorn = 1;
+    if (!strcmp(engine_name, "fex") && selected_cpu != MOM_CPU_TYPE_X86_64) {
+        fprintf(stderr, "mom: FEX requires an ARM64 host\n");
+        mom_macho_close(image);
+        return 2;
+    }
+#endif
+    if (unicorn && selected_cpu != MOM_CPU_TYPE_I386 && selected_cpu != MOM_CPU_TYPE_POWERPC) {
+        fprintf(stderr, "mom: Unicorn currently supports i386 and PPC32\n");
+        mom_macho_close(image);
+        return 2;
+    }
+    if (selected_cpu == MOM_CPU_TYPE_POWERPC) {
+        if (!unicorn || (!dry_run && (mom_macho_dylib_count(image) ||
+            mom_macho_dylinker(image) || mom_macho_undefined_symbol_count(image))) ||
+            (!dry_run && (getenv("MOM_MAP_CACHE") || getenv("MOM_LIBSYSTEM_SHIM")))) {
+            fprintf(stderr, "mom: PPC32 requires Unicorn; dynamic linking/frameworks are not implemented\n");
+            mom_macho_close(image);
+            return 2;
+        }
+        if (!dry_run && mom_macho_entry_offset(image) != UINT64_MAX) {
+            fprintf(stderr, "mom: PPC32 currently requires LC_UNIXTHREAD entry\n");
+            mom_macho_close(image);
+            return 2;
+        }
+    }
     if (rosetta) {
         uint32_t image_cpu = mom_macho_cpu_type(image);
         if (image_cpu != MOM_CPU_TYPE_X86_64 && image_cpu != MOM_CPU_TYPE_I386) {
@@ -446,7 +478,7 @@ static int command_run(int argc, char **argv) {
         return 1;
     }
     options.patch_syscalls = !dry_run;
-    options.use_window = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386;
+    options.use_window = selected_cpu == MOM_CPU_TYPE_I386 || selected_cpu == MOM_CPU_TYPE_POWERPC;
     const char *entry_override = getenv("MOM_ENTRY_OVERRIDE");
     if (entry_override && *entry_override)
         options.entry_override = strtoull(entry_override, NULL, 0);
@@ -644,7 +676,7 @@ static int command_run(int argc, char **argv) {
     printf("mapped: base=0x%" PRIx64 " slide=0x%" PRIx64
            " entry=0x%" PRIx64 " engine=%s patched=%" PRIu64 "\n",
            mom_process_base(process), mom_process_slide(process),
-           mom_process_entry(process), rosetta ? "rosetta-unicorn" : mom_process_engine(process),
+           mom_process_entry(process), rosetta ? "rosetta-unicorn" : unicorn ? "unicorn" : mom_process_engine(process),
            mom_process_patched_syscalls(process));
     if (dyld)
         printf("dyld:   shim=0x%" PRIx64 " bound=%zu\n", mom_dyld_shim_base(dyld),
@@ -732,7 +764,10 @@ static int command_run(int argc, char **argv) {
             }
         }
     }
-    if (rosetta && !mom_engine_use_rosetta_i386(engine)) {
+    if (unicorn && !mom_engine_use_unicorn(engine)) {
+        fprintf(stderr, "mom: rebuild with MOM_UNICORN_ROOT (Unicorn 2, host architecture)\n");
+        status = MRC_ERR_UNSUPPORTED;
+    } else if (rosetta && !mom_engine_use_rosetta_i386(engine)) {
         fprintf(stderr, "mom: rebuild x86_64 MOM with MOM_UNICORN_ROOT\n");
         status = MRC_ERR_UNSUPPORTED;
     } else {

@@ -29,7 +29,8 @@ typedef struct mom_fex_engine {
     mom_shared_cache_t *cache;
     mom_dyld_t *dyld;
     mom_fex_backend_t *backend;
-    int rosetta_i386;
+    int unicorn;
+    uint32_t guest_cpu;
     uint64_t *initializers;
     size_t initializer_count;
 } mom_fex_engine_t;
@@ -489,7 +490,13 @@ static void fex_dispatch_syscall(void *context, uint64_t number,
 static mrc_status_t fex_initialize(void *context) {
     mom_fex_engine_t *fex = context;
     if (!fex) return MRC_ERR_INVALID;
-    if (fex->rosetta_i386) return MRC_OK;
+    if (fex->unicorn) return MRC_OK;
+#if !defined(__aarch64__) && !defined(__arm64__)
+    return MRC_ERR_UNSUPPORTED;
+#else
+    if (fex->guest_cpu != MOM_CPU_TYPE_I386 && fex->guest_cpu != MOM_CPU_TYPE_X86_64)
+        return MRC_ERR_UNSUPPORTED;
+#endif
     mrc_status_t status = mom_fex_backend_open(NULL, &fex->backend);
     if (status != MRC_OK) return MRC_ERR_UNSUPPORTED;
     if (mom_fex_backend_abi(fex->backend) != MOM_FEX_ABI_VERSION) {
@@ -513,7 +520,7 @@ static int fex_exec_range(void *context, uint64_t address, uint64_t *base,
 
 static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
     mom_fex_engine_t *fex = context;
-    if (!fex || (!fex->backend && !fex->rosetta_i386) || !fex->process || !thread)
+    if (!fex || (!fex->backend && !fex->unicorn) || !fex->process || !thread)
         return MRC_ERR_INVALID;
     mom_fex_call_t call = {
         .process = fex->process,
@@ -555,9 +562,11 @@ static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
         .host = &host,
     };
     int result;
-#ifdef MOM_ROSETTA_I386
+#ifdef MOM_UNICORN
     extern int mom_rosetta_i386_run(const mom_fex_config_t *);
-    if (fex->rosetta_i386) result = mom_rosetta_i386_run(&config);
+    extern int mom_unicorn_ppc_run(const mom_fex_config_t *);
+    if (fex->unicorn) result = fex->guest_cpu == MOM_CPU_TYPE_POWERPC
+        ? mom_unicorn_ppc_run(&config) : mom_rosetta_i386_run(&config);
     else
 #endif
         result = mom_fex_backend_run(fex->backend, &config);
@@ -602,6 +611,18 @@ static const mrc_engine_ops_t g_fex_ops = {
     .destroy = fex_destroy,
 };
 
+static const mrc_engine_ops_t g_unicorn_ops = {
+    .name = "unicorn",
+    .kind = MRC_ENGINE_UNICORN,
+    .initialize = fex_initialize,
+    .create_thread = fex_create_thread,
+    .run = fex_run,
+    .interrupt = fex_interrupt,
+    .invalidate_code = fex_invalidate_code,
+    .capabilities = fex_capabilities,
+    .destroy = fex_destroy,
+};
+
 static uint32_t host_cpu_type(void) {
 #if defined(__aarch64__) || defined(__arm64__)
     return MOM_CPU_TYPE_ARM64;
@@ -632,23 +653,31 @@ mrc_execution_engine_t *mom_engine_create(uint32_t guest_cpu_type,
             return NULL;
         }
         fex->process = process;
+        fex->guest_cpu = guest_cpu_type;
         engine->ops = &g_fex_ops;
         engine->context = fex;
     }
     return engine;
 }
 
-int mom_engine_use_rosetta_i386(mrc_execution_engine_t *engine) {
-#ifdef MOM_ROSETTA_I386
-    if (!engine || engine->ops != &g_fex_ops) return 0;
+int mom_engine_use_unicorn(mrc_execution_engine_t *engine) {
+#ifdef MOM_UNICORN
+    if (!engine || (engine->ops != &g_fex_ops && engine->ops != &g_unicorn_ops)) return 0;
     mom_fex_engine_t *ctx = engine->context;
-    if (mom_process_cpu_type(ctx->process) != MOM_CPU_TYPE_I386) return 0;
-    ctx->rosetta_i386 = 1;
+    if (ctx->guest_cpu != MOM_CPU_TYPE_I386 && ctx->guest_cpu != MOM_CPU_TYPE_POWERPC) return 0;
+    ctx->unicorn = 1;
+    engine->ops = &g_unicorn_ops;
     return 1;
 #else
     (void)engine;
     return 0;
 #endif
+}
+
+int mom_engine_use_rosetta_i386(mrc_execution_engine_t *engine) {
+    if (!engine || engine->ops != &g_fex_ops) return 0;
+    mom_fex_engine_t *ctx = engine->context;
+    return ctx->guest_cpu == MOM_CPU_TYPE_I386 && mom_engine_use_unicorn(engine);
 }
 
 void mom_engine_destroy(mrc_execution_engine_t *engine) {
@@ -659,7 +688,7 @@ void mom_engine_destroy(mrc_execution_engine_t *engine) {
 
 void mom_engine_set_initializers(mrc_execution_engine_t *engine,
                                  const uint64_t *entries, size_t count) {
-    if (!engine || !engine->ops || engine->ops->kind != MRC_ENGINE_FEX)
+    if (!engine || !engine->ops || (engine->ops->kind != MRC_ENGINE_FEX && engine->ops->kind != MRC_ENGINE_UNICORN))
         return;
     mom_fex_engine_t *fex = engine->context;
     if (!fex) return;
@@ -675,14 +704,14 @@ void mom_engine_set_initializers(mrc_execution_engine_t *engine,
 
 void mom_engine_set_shared_cache(mrc_execution_engine_t *engine,
                                  mom_shared_cache_t *cache) {
-    if (!engine || !engine->ops || engine->ops->kind != MRC_ENGINE_FEX)
+    if (!engine || !engine->ops || (engine->ops->kind != MRC_ENGINE_FEX && engine->ops->kind != MRC_ENGINE_UNICORN))
         return;
     mom_fex_engine_t *fex = engine->context;
     if (fex) fex->cache = cache;
 }
 
 void mom_engine_set_dyld(mrc_execution_engine_t *engine, mom_dyld_t *dyld) {
-    if (!engine || !engine->ops || engine->ops->kind != MRC_ENGINE_FEX)
+    if (!engine || !engine->ops || (engine->ops->kind != MRC_ENGINE_FEX && engine->ops->kind != MRC_ENGINE_UNICORN))
         return;
     mom_fex_engine_t *fex = engine->context;
     if (fex) fex->dyld = dyld;

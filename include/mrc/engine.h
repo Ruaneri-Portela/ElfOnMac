@@ -15,7 +15,8 @@
 typedef enum mrc_engine_kind {
     MRC_ENGINE_NATIVE = 0,
     MRC_ENGINE_FEX,
-    MRC_ENGINE_HVF
+    MRC_ENGINE_HVF,
+    MRC_ENGINE_UNICORN
 } mrc_engine_kind_t;
 
 typedef enum mrc_engine_capability {

@@ -8,6 +8,7 @@
 
 /* Guest CPU types use the Mach-O encoding (see <mach/machine.h>). */
 #define MOM_CPU_TYPE_I386 7
+#define MOM_CPU_TYPE_POWERPC 18
 #define MOM_CPU_TYPE_X86_64 0x01000007
 #define MOM_CPU_TYPE_ARM64 0x0100000c
 

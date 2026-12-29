@@ -18,6 +18,7 @@ struct mom_macho {
     uint64_t slice_size;
     int fat;
     int is_64;
+    int big_endian;
     uint32_t cpu_type;
     uint32_t cpu_subtype;
     uint32_t file_type;
@@ -76,6 +77,14 @@ static uint64_t get64be(const uint8_t *p) {
     return ((uint64_t)get32be(p) << 32) | get32be(p + 4);
 }
 
+static uint32_t image32(const mom_macho_t *image, const uint8_t *p) {
+    return image->big_endian ? get32be(p) : get32(p);
+}
+
+static uint64_t image64(const mom_macho_t *image, const uint8_t *p) {
+    return image->big_endian ? get64be(p) : get64(p);
+}
+
 static int span_ok(uint64_t offset, uint64_t length, uint64_t total) {
     return offset <= total && length <= total - offset;
 }
@@ -89,6 +98,7 @@ const char *mom_macho_cpu_name(uint32_t cpu_type) {
     switch (cpu_type) {
     case MOM_CPU_TYPE_X86_64: return "x86_64";
     case MOM_CPU_TYPE_I386: return "i386";
+    case MOM_CPU_TYPE_POWERPC: return "ppc";
     case MOM_CPU_TYPE_ARM64: return "arm64";
     default: return "unknown";
     }
@@ -161,22 +171,26 @@ static int dylib_command(uint32_t cmd) {
 static mrc_status_t parse_thread_entry(mom_macho_t *image, const uint8_t *cmd,
                                        uint32_t cmdsize) {
     if (cmdsize < 16) return MRC_ERR_INVALID;
-    uint32_t flavor = get32(cmd + 8);
-    uint32_t count = get32(cmd + 12);
+    uint32_t flavor = image32(image, cmd + 8);
+    uint32_t count = image32(image, cmd + 12);
     uint64_t state_words = (uint64_t)count * 4;
     if (state_words > cmdsize - 16) return MRC_ERR_INVALID;
     const uint8_t *state = cmd + 16;
     if (image->cpu_type == MOM_CPU_TYPE_X86_64 && flavor == 4 &&
         state_words >= 21 * 8) {
-        image->thread_entry = get64(state + 16 * 8); /* rip */
+        image->thread_entry = image64(image, state + 16 * 8); /* rip */
         image->has_thread_entry = 1;
     } else if (image->cpu_type == MOM_CPU_TYPE_I386 && flavor == 1 &&
                state_words >= 16 * 4) {
-        image->thread_entry = get32(state + 10 * 4); /* eip */
+        image->thread_entry = image32(image, state + 10 * 4); /* eip */
+        image->has_thread_entry = 1;
+    } else if (image->cpu_type == MOM_CPU_TYPE_POWERPC && flavor == 1 &&
+               state_words >= 40 * 4) {
+        image->thread_entry = image32(image, state); /* srr0 */
         image->has_thread_entry = 1;
     } else if (image->cpu_type == MOM_CPU_TYPE_ARM64 && flavor == 6 &&
                state_words >= 34 * 8) {
-        image->thread_entry = get64(state + 32 * 8); /* pc */
+        image->thread_entry = image64(image, state + 32 * 8); /* pc */
         image->has_thread_entry = 1;
     }
     return MRC_OK;
@@ -191,17 +205,20 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
     int is_64;
     if (magic == MH_MAGIC) is_64 = 0;
     else if (magic == MH_MAGIC_64) is_64 = 1;
-    else if (magic == MH_CIGAM || magic == MH_CIGAM_64) return MRC_ERR_UNSUPPORTED;
+    else if (magic == MH_CIGAM) { is_64 = 0; image->big_endian = 1; }
+    else if (magic == MH_CIGAM_64) return MRC_ERR_UNSUPPORTED;
     else return MRC_ERR_INVALID;
     image->is_64 = is_64;
 
     size_t header_size = is_64 ? 32 : 28;
     if (size < header_size) return MRC_ERR_INVALID;
-    image->cpu_type = get32(data + 4);
-    image->cpu_subtype = get32(data + 8) & MOM_CPU_SUBTYPE_MASK;
-    image->file_type = get32(data + 12);
-    uint32_t ncmds = get32(data + 16);
-    uint32_t sizeofcmds = get32(data + 20);
+    image->cpu_type = image32(image, data + 4);
+    if (image->big_endian != (image->cpu_type == MOM_CPU_TYPE_POWERPC))
+        return MRC_ERR_UNSUPPORTED;
+    image->cpu_subtype = image32(image, data + 8) & MOM_CPU_SUBTYPE_MASK;
+    image->file_type = image32(image, data + 12);
+    uint32_t ncmds = image32(image, data + 16);
+    uint32_t sizeofcmds = image32(image, data + 20);
     if (sizeofcmds > size - header_size) return MRC_ERR_INVALID;
     if (ncmds > sizeofcmds / 8) return MRC_ERR_INVALID;
 
@@ -210,25 +227,25 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
     for (uint32_t i = 0; i < ncmds; i++) {
         if (cursor + 8 > commands_end) return MRC_ERR_INVALID;
         const uint8_t *cmd = data + cursor;
-        uint32_t command = get32(cmd);
-        uint32_t cmdsize = get32(cmd + 4);
+        uint32_t command = image32(image, cmd);
+        uint32_t cmdsize = image32(image, cmd + 4);
         if (cmdsize < 8 || (cmdsize & 3) || cursor + cmdsize > commands_end)
             return MRC_ERR_INVALID;
 
         if (command == LC_SEGMENT && !is_64) {
             if (cmdsize < 56) return MRC_ERR_INVALID;
-            uint32_t nsects = get32(cmd + 48);
+            uint32_t nsects = image32(image, cmd + 48);
             if ((uint64_t)nsects * 68 > cmdsize - 56) return MRC_ERR_INVALID;
             mom_segment_t segment = {0};
             copy_name(segment.name, cmd + 8);
-            segment.vmaddr = get32(cmd + 24);
-            segment.vmsize = get32(cmd + 28);
-            segment.fileoff = get32(cmd + 32);
-            segment.filesize = get32(cmd + 36);
-            segment.maxprot = get32(cmd + 40);
-            segment.initprot = get32(cmd + 44);
+            segment.vmaddr = image32(image, cmd + 24);
+            segment.vmsize = image32(image, cmd + 28);
+            segment.fileoff = image32(image, cmd + 32);
+            segment.filesize = image32(image, cmd + 36);
+            segment.maxprot = image32(image, cmd + 40);
+            segment.initprot = image32(image, cmd + 44);
             segment.nsects = nsects;
-            segment.flags = get32(cmd + 52);
+            segment.flags = image32(image, cmd + 52);
             if (!span_ok(segment.fileoff, segment.filesize, size) ||
                 segment.vmaddr + segment.vmsize < segment.vmaddr)
                 return MRC_ERR_INVALID;
@@ -239,29 +256,29 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
                 mom_section_t section = {0};
                 copy_name(section.name, raw);
                 copy_name(section.segment, raw + 16);
-                section.address = get32(raw + 32);
-                section.size = get32(raw + 36);
-                section.offset = get32(raw + 40);
-                section.flags = get32(raw + 56);
-                section.reserved1 = get32(raw + 60);
-                section.reserved2 = get32(raw + 64);
+                section.address = image32(image, raw + 32);
+                section.size = image32(image, raw + 36);
+                section.offset = image32(image, raw + 40);
+                section.flags = image32(image, raw + 56);
+                section.reserved1 = image32(image, raw + 60);
+                section.reserved2 = image32(image, raw + 64);
                 status = add_section(image, &section);
                 if (status != MRC_OK) return status;
             }
         } else if (command == LC_SEGMENT_64 && is_64) {
             if (cmdsize < 72) return MRC_ERR_INVALID;
-            uint32_t nsects = get32(cmd + 64);
+            uint32_t nsects = image32(image, cmd + 64);
             if ((uint64_t)nsects * 80 > cmdsize - 72) return MRC_ERR_INVALID;
             mom_segment_t segment = {0};
             copy_name(segment.name, cmd + 8);
-            segment.vmaddr = get64(cmd + 24);
-            segment.vmsize = get64(cmd + 32);
-            segment.fileoff = get64(cmd + 40);
-            segment.filesize = get64(cmd + 48);
-            segment.maxprot = get32(cmd + 56);
-            segment.initprot = get32(cmd + 60);
+            segment.vmaddr = image64(image, cmd + 24);
+            segment.vmsize = image64(image, cmd + 32);
+            segment.fileoff = image64(image, cmd + 40);
+            segment.filesize = image64(image, cmd + 48);
+            segment.maxprot = image32(image, cmd + 56);
+            segment.initprot = image32(image, cmd + 60);
             segment.nsects = nsects;
-            segment.flags = get32(cmd + 68);
+            segment.flags = image32(image, cmd + 68);
             if (!span_ok(segment.fileoff, segment.filesize, size) ||
                 segment.vmaddr + segment.vmsize < segment.vmaddr)
                 return MRC_ERR_INVALID;
@@ -272,18 +289,18 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
                 mom_section_t section = {0};
                 copy_name(section.name, raw);
                 copy_name(section.segment, raw + 16);
-                section.address = get64(raw + 32);
-                section.size = get64(raw + 40);
-                section.offset = get32(raw + 48);
-                section.flags = get32(raw + 64);
-                section.reserved1 = get32(raw + 68);
-                section.reserved2 = get32(raw + 72);
+                section.address = image64(image, raw + 32);
+                section.size = image64(image, raw + 40);
+                section.offset = image32(image, raw + 48);
+                section.flags = image32(image, raw + 64);
+                section.reserved1 = image32(image, raw + 68);
+                section.reserved2 = image32(image, raw + 72);
                 status = add_section(image, &section);
                 if (status != MRC_OK) return status;
             }
         } else if (command == LC_ID_DYLIB || dylib_command(command)) {
             if (cmdsize < 24) return MRC_ERR_INVALID;
-            uint32_t name_offset = get32(cmd + 8);
+            uint32_t name_offset = image32(image, cmd + 8);
             if (name_offset >= cmdsize) return MRC_ERR_INVALID;
             const char *name = (const char *)(cmd + name_offset);
             if (!memchr(name, '\0', cmdsize - name_offset)) return MRC_ERR_INVALID;
@@ -297,7 +314,7 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
             }
         } else if (command == LC_LOAD_DYLINKER) {
             if (cmdsize < 12) return MRC_ERR_INVALID;
-            uint32_t name_offset = get32(cmd + 8);
+            uint32_t name_offset = image32(image, cmd + 8);
             if (name_offset >= cmdsize) return MRC_ERR_INVALID;
             const char *name = (const char *)(cmd + name_offset);
             if (!memchr(name, '\0', cmdsize - name_offset)) return MRC_ERR_INVALID;
@@ -306,10 +323,10 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
             if (!image->dylinker) return MRC_ERR_NOMEM;
         } else if (command == LC_SYMTAB) {
             if (cmdsize < 24) return MRC_ERR_INVALID;
-            uint64_t symoff = get32(cmd + 8);
-            uint32_t nsyms = get32(cmd + 12);
-            uint64_t stroff = get32(cmd + 16);
-            uint32_t strsize = get32(cmd + 20);
+            uint64_t symoff = image32(image, cmd + 8);
+            uint32_t nsyms = image32(image, cmd + 12);
+            uint64_t stroff = image32(image, cmd + 16);
+            uint32_t strsize = image32(image, cmd + 20);
             uint64_t entry_size = is_64 ? 16 : 12;
             if (!span_ok(symoff, (uint64_t)nsyms * entry_size, size) ||
                 !span_ok(stroff, strsize, size))
@@ -321,52 +338,52 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
             image->has_symtab = 1;
         } else if (command == LC_DYSYMTAB) {
             if (cmdsize < 80) return MRC_ERR_INVALID;
-            uint32_t indirectsymoff = get32(cmd + 56);
-            uint32_t nindirectsyms = get32(cmd + 60);
+            uint32_t indirectsymoff = image32(image, cmd + 56);
+            uint32_t nindirectsyms = image32(image, cmd + 60);
             if (!span_ok(indirectsymoff, (uint64_t)nindirectsyms * 4, size))
                 return MRC_ERR_INVALID;
             image->indirectsymoff = indirectsymoff;
             image->nindirectsyms = nindirectsyms;
-            image->extreloff = get32(cmd + 64);
-            image->nextrel = get32(cmd + 68);
-            image->locreloff = get32(cmd + 72);
-            image->nlocrel = get32(cmd + 76);
+            image->extreloff = image32(image, cmd + 64);
+            image->nextrel = image32(image, cmd + 68);
+            image->locreloff = image32(image, cmd + 72);
+            image->nlocrel = image32(image, cmd + 76);
             if (!span_ok(image->locreloff, (uint64_t)image->nlocrel * 8, size))
                 return MRC_ERR_INVALID;
             if (!span_ok(image->extreloff, (uint64_t)image->nextrel * 8, size))
                 return MRC_ERR_INVALID;
         } else if (command == LC_DYLD_INFO || command == LC_DYLD_INFO_ONLY) {
             if (cmdsize < 48) return MRC_ERR_INVALID;
-            uint32_t offset = get32(cmd + 8);
-            uint32_t length = get32(cmd + 12);
+            uint32_t offset = image32(image, cmd + 8);
+            uint32_t length = image32(image, cmd + 12);
             if (!span_ok(offset, length, size)) return MRC_ERR_INVALID;
             image->rebase = image->data + image->slice_offset + offset;
             image->rebase_size = length;
-            offset = get32(cmd + 16);
-            length = get32(cmd + 20);
+            offset = image32(image, cmd + 16);
+            length = image32(image, cmd + 20);
             if (!span_ok(offset, length, size)) return MRC_ERR_INVALID;
             image->bind = image->data + image->slice_offset + offset;
             image->bind_size = length;
         } else if (command == LC_DYLD_CHAINED_FIXUPS) {
             if (cmdsize < 16) return MRC_ERR_INVALID;
-            uint32_t dataoff = get32(cmd + 8);
-            uint32_t datasize = get32(cmd + 12);
+            uint32_t dataoff = image32(image, cmd + 8);
+            uint32_t datasize = image32(image, cmd + 12);
             if (!span_ok(dataoff, datasize, size)) return MRC_ERR_INVALID;
             image->chained_offset = dataoff;
             image->chained_size = datasize;
             image->has_chained = 1;
         } else if (command == LC_MAIN) {
             if (cmdsize < 24) return MRC_ERR_INVALID;
-            image->entry_offset = get64(cmd + 8);
+            image->entry_offset = image64(image, cmd + 8);
             image->has_lc_main = 1;
         } else if (command == LC_UNIXTHREAD) {
             mrc_status_t status = parse_thread_entry(image, cmd, cmdsize);
             if (status != MRC_OK) return status;
         } else if (command == LC_BUILD_VERSION) {
             if (cmdsize < 24) return MRC_ERR_INVALID;
-            uint32_t tools = get32(cmd + 20);
+            uint32_t tools = image32(image, cmd + 20);
             if ((uint64_t)tools * 8 > cmdsize - 24) return MRC_ERR_INVALID;
-            image->platform = get32(cmd + 8);
+            image->platform = image32(image, cmd + 8);
         } else if (command == LC_VERSION_MIN_MACOSX) {
             if (image->platform == 0) image->platform = 1; /* PLATFORM_MACOS */
         }
@@ -612,7 +629,7 @@ mrc_status_t mom_macho_symbol_at(const mom_macho_t *image, size_t index,
     size_t entry_size = image->is_64 ? 16 : 12;
     const uint8_t *entry =
         image->data + image->slice_offset + image->symoff + index * entry_size;
-    uint32_t name_offset = get32(entry);
+    uint32_t name_offset = image32(image, entry);
     if (name_offset >= image->strsize) return MRC_ERR_INVALID;
     const char *name =
         (const char *)(image->data + image->slice_offset + image->stroff +
@@ -621,7 +638,7 @@ mrc_status_t mom_macho_symbol_at(const mom_macho_t *image, size_t index,
     out->name = name;
     out->type = entry[4];
     out->section = entry[5];
-    out->value = image->is_64 ? get64(entry + 8) : get32(entry + 8);
+    out->value = image->is_64 ? image64(image, entry + 8) : image32(image, entry + 8);
     return MRC_OK;
 }
 
@@ -643,7 +660,7 @@ mrc_status_t mom_macho_indirect_symbol_at(const mom_macho_t *image,
         return MRC_ERR_NOT_FOUND;
     const uint8_t *entry =
         image->data + image->slice_offset + image->indirectsymoff + index * 4;
-    *out = get32(entry);
+    *out = image32(image, entry);
     return MRC_OK;
 }
 
@@ -699,7 +716,7 @@ uint32_t mom_macho_undefined_symbol_count(const mom_macho_t *image) {
     for (uint32_t i = 0; i < image->nsyms; i++) {
         const uint8_t *entry = symbols + (size_t)i * entry_size;
         uint8_t type = entry[4];
-        uint64_t value = image->is_64 ? get64(entry + 8) : get32(entry + 8);
+        uint64_t value = image->is_64 ? image64(image, entry + 8) : image32(image, entry + 8);
         /* N_TYPE mask 0x0e, N_UNDF 0x0: undefined unless it is a common
          * symbol (non-zero value). */
         if ((type & 0x0e) == 0 && value == 0) count++;
