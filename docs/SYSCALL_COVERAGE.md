@@ -75,3 +75,7 @@ The amd64 half builds and its host-side tests can run under Rosetta on Apple
 Silicon, but executing amd64 guests requires an x86-64 host with x86-64
 Capstone and X11. This machine only has arm64 dylibs, so the amd64 guest suite
 has not been executed here.
+
+### Static translated EOM subset (follow-up)
+
+Both engines: inherited-stdio descriptor ownership, close/dup/dup2/lseek, bounded getrandom, scalar/vector I/O, virtual uname/time/IDs. Unicorn only: bounded anonymous mmap/mmap2, brk, mprotect and mmap-area munmap. General rootfs, fd-backed mmap and destructive MAP_FIXED are unsupported. See [Engines](ENGINES.md).

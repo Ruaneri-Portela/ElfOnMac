@@ -89,3 +89,11 @@ Fixtures geram Mach-O e ELF sem SDK legado, verificam saída e exit, ramificaç�
 ### Núcleo compartilhado
 
 EOM estático e MOM Unicorn utilizam `mrc_initial_stack_build` para vetores de 32/64 bits e endianness do guest. EOM inclui auxv básico (AT_PHDR quando disponível, AT_PAGESZ, AT_ENTRY, IDs e AT_RANDOM), `readv/writev` stdio com conversão de iovec, uname virtual, relógios e IDs. Estes são subconjuntos experimentais, não uma ABI libc completa.
+
+### Evolução da VM e ABI legada
+
+O Unicorn estático do EOM oferece `brk`, `mmap/mmap2` anônimo privado, `mprotect`, `munmap` dentro da área de mmap e `MAP_FIXED_NOREPLACE`. Limite agregado de 256 MiB para heap/mmap, reserva de endereço limitada e até 256 intervalos coalescidos. Memória remapeada é zerada; as permissões de 4 KiB são aplicadas pelo Unicorn, independentemente das páginas host. Mudanças de mapeamento acontecem fora do loop ativo do emulador. FEX i386 ainda não suporta alterações de VM (brk apenas retorna o atual); invalidação de código e integração de memória FEX são pendências.
+
+Os dois executores estáticos EOM agora possuem uma tabela privada de até 64 descritores derivados exclusivamente do stdio herdado, com close/dup/dup2/lseek, I/O escalar e vetorial e getrandom limitado. Não há open/rootfs geral nessa rota.
+
+MOM i386 aceita um subconjunto de traps BSD legados com argumentos na pilha e syscall indireta, preservando a ABI de registradores dos traps classificados e privados existentes; lseek converte off_t de 64 bits. PPC aplica permissões derivadas de segmentos por página guest, em vez da união de páginas host. Mach IPC, linking dinâmico PPC, sysenter e traps i386 com estruturas complexas continuam incompletos.

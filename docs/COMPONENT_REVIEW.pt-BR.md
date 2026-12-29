@@ -45,3 +45,9 @@ Cópias isoladas do teste de pilha e do algoritmo de unmap foram executadas loca
 5. Testar aplicações reais e desempenho, depois atualizar evidências.
 
 Preservar fast paths nativos e comportamento histórico de aplicativos. Não declarar sandbox, paridade total ou desempenho medido sem evidência.
+
+## Consolidação subsequente dos executores
+
+- EOM estático Unicorn: mapa compartilhado de intervalos, VM anônima, brk, permissões guest, remoção/remapeamento verificados, posse de descritores e syscalls escalares adicionais. FEX estático compartilha descritores, mas não VM dinâmica.
+- MOM: decodificação de pilha BSD i386 no Unicorn e FEX (convenções privadas/classificadas preservadas); permissões PPC guest independentes da união de páginas host.
+- Testes isolados portáveis do mapa de intervalos e do decoder de pilha i386 passaram com ASan/UBSan em Linux. As fixtures VM e Mach-O foram geradas; a execução i386 nativa Linux no ambiente de desenvolvimento foi bloqueada por `Exec format error`. Resultados CTest integrados macOS/FEX/Unicorn seguem pendentes. Sem alegações de desempenho ou ABI completa.

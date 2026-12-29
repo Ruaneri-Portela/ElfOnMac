@@ -1295,6 +1295,9 @@ if(TARGET eom_cli AND Python3_Interpreter_FOUND)
       add_test(NAME eom_unicorn_${cpu}_writev COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:eom_cli> unicorn ${cpu} --vector)
       set_tests_properties(eom_unicorn_${cpu}_writev PROPERTIES TIMEOUT 30)
+      add_test(NAME eom_unicorn_${cpu}_vm COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/eom_static_vm_smoke.py" $<TARGET_FILE:eom_cli> unicorn ${cpu})
+      set_tests_properties(eom_unicorn_${cpu}_vm PROPERTIES TIMEOUT 30)
     endforeach()
   endif()
   if(TARGET eomfex)
@@ -1302,12 +1305,21 @@ if(TARGET eom_cli AND Python3_Interpreter_FOUND)
       "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:eom_cli> fex i386)
     add_test(NAME eom_fex_i386_writev COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:eom_cli> fex i386 --vector)
-    set_tests_properties(eom_fex_i386_smoke eom_fex_i386_writev PROPERTIES TIMEOUT 30
+    add_test(NAME eom_fex_i386_fd COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/eom_static_vm_smoke.py" $<TARGET_FILE:eom_cli> fex i386 --fd-only)
+    set_tests_properties(eom_fex_i386_smoke eom_fex_i386_writev eom_fex_i386_fd PROPERTIES TIMEOUT 30
       ENVIRONMENT "EOM_FEXCORE_PATH=$<TARGET_FILE:eomfex>")
   endif()
 endif()
 if(TARGET mom_cli AND Python3_Interpreter_FOUND AND MOM_UNICORN_ROOT)
   add_test(NAME mom_unicorn_i386_smoke COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:mom_cli> unicorn i386 --macho)
-  set_tests_properties(mom_unicorn_i386_smoke PROPERTIES TIMEOUT 30)
+  add_test(NAME mom_unicorn_i386_raw_bsd COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/eom_static_vm_smoke.py" $<TARGET_FILE:mom_cli> unicorn i386 --macho)
+  set_tests_properties(mom_unicorn_i386_smoke mom_unicorn_i386_raw_bsd PROPERTIES TIMEOUT 30)
+endif()
+if(TARGET mom_cli AND TARGET momfex AND Python3_Interpreter_FOUND)
+  add_test(NAME mom_fex_i386_raw_bsd COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/eom_static_vm_smoke.py" $<TARGET_FILE:mom_cli> fex i386 --macho)
+  set_tests_properties(mom_fex_i386_raw_bsd PROPERTIES TIMEOUT 30 ENVIRONMENT "MOM_FEXCORE_PATH=$<TARGET_FILE:momfex>")
 endif()

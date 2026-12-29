@@ -77,3 +77,7 @@ A metade amd64 compila e os testes de host podem rodar sob Rosetta no Apple
 Silicon, mas executar convidados amd64 exige host x86-64 com Capstone e X11
 x86-64. Esta máquina só tem dylibs arm64, então a suíte amd64 de convidados não
 foi executada aqui.
+
+### Subconjunto EOM traduzido estático (evolução)
+
+Ambos motores: posse de descritores do stdio herdado, close/dup/dup2/lseek, getrandom limitado, I/O escalar/vetorial, uname/tempo/IDs virtuais. Apenas Unicorn: mmap/mmap2 anônimo limitado, brk, mprotect e munmap da área mmap. Rootfs geral, mmap de arquivos e MAP_FIXED destrutivo não implementados. Veja [Motores](ENGINES.pt-BR.md).

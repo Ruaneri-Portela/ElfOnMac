@@ -45,3 +45,9 @@ Standalone copies of the new stack-builder test and the unmap algorithm were exe
 5. Run real applications and performance tests, then update the evidence tables.
 
 Preserve native fast paths and documented historical application behavior. Do not claim a sandbox, full CPU/OS parity, or measured performance without evidence.
+
+## Follow-up executor hardening
+
+- Static EOM Unicorn: shared range map, anonymous VM, brk, guest-page protection, checked removal/remap, descriptor ownership and extra scalar syscalls. FEX static path shares descriptor handling but not dynamic VM.
+- MOM: raw i386 BSD stack decoding in Unicorn and FEX (private/classed bridge conventions preserved); guest PPC page permissions separate from host-page unions.
+- Portable isolated tests for range map and i386 stack decoding passed under ASan/UBSan on Linux. VM and Mach-O fixtures were generated; i386 native Linux execution in the development container was blocked with `Exec format error`. New macOS/FEX/Unicorn CTest integration results are still pending. No performance or full ABI claims.

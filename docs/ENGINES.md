@@ -89,3 +89,11 @@ The fixtures generate Mach-O and ELF without legacy SDKs, check output and exit 
 ### Shared core
 
 Static EOM and MOM Unicorn use `mrc_initial_stack_build` for guest-width/endian vectors. EOM supplies basic auxv (AT_PHDR when available, AT_PAGESZ, AT_ENTRY, IDs and AT_RANDOM), stdio `readv/writev` with iovec conversion, virtual uname, clocks and IDs. These are experimental subsets, not a complete libc ABI.
+
+### VM and legacy ABI evolution
+
+Static EOM Unicorn implements bounded `brk`, private anonymous `mmap/mmap2`, `mprotect`, `munmap` within the mmap area and `MAP_FIXED_NOREPLACE`. Heap/mmap aggregate limit: 256 MiB and up to 256 coalesced intervals. Remapped memory is zeroed; Unicorn enforces 4 KiB guest permissions independently of host pages. Mapping changes occur after the active emulator loop returns. FEX i386 still rejects VM changes (brk returns current break); FEX invalidation and memory integration remain pending.
+
+Both static EOM executors own a table of up to 64 descriptors derived exclusively from inherited stdio, supporting close/dup/dup2/lseek, scalar/vector I/O and bounded getrandom. General open/rootfs is not implemented in this route.
+
+MOM i386 supports a subset of legacy BSD stack-argument traps and indirect syscall, retaining the existing register ABI for class-prefixed and private bridge traps; lseek marshals a 64-bit off_t. PPC guest-page permissions are derived from Mach-O segments instead of the host-page union. PPC dynamic linking, Mach IPC, sysenter and complex i386 ABI structures remain incomplete.
