@@ -49,14 +49,14 @@ jobs:
       - name: Install dependencies
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
-          brew install libx11 xorgproto capstone vulkan-headers
+          brew install libx11 xorgproto capstone vulkan-headers unicorn
       - name: Configure
         run: |
           fixture="$PWD/assets/busybox.elf"
           if [ "${{ matrix.arch }}" = x86_64 ]; then
             fixture=/tmp/elfonmac-fixtures/x86_64/busybox.elf
           fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEOM_TEST_BUSYBOX="$fixture" -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_PREFIX_PATH="$(brew --prefix);$(brew --prefix capstone)" -DX11_INCLUDE_DIR="$(brew --prefix libx11)/include" -DX11_LIBRARY="$(brew --prefix libx11)/lib/libX11.dylib" -DX11_PROTO_INCLUDE_DIR="$(brew --prefix xorgproto)/include"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEOM_TEST_BUSYBOX="$fixture" -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DMOM_UNICORN_ROOT="$(brew --prefix unicorn)" -DEOM_UNICORN_ROOT="$(brew --prefix unicorn)" -DCMAKE_PREFIX_PATH="$(brew --prefix);$(brew --prefix capstone)" -DX11_INCLUDE_DIR="$(brew --prefix libx11)/include" -DX11_LIBRARY="$(brew --prefix libx11)/lib/libX11.dylib" -DX11_PROTO_INCLUDE_DIR="$(brew --prefix xorgproto)/include"
       - name: Build
         run: cmake --build build --parallel 4
       - name: Exercise experimental ARM64 HVF when available

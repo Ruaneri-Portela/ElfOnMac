@@ -99,6 +99,7 @@ const char *mom_macho_cpu_name(uint32_t cpu_type) {
     case MOM_CPU_TYPE_X86_64: return "x86_64";
     case MOM_CPU_TYPE_I386: return "i386";
     case MOM_CPU_TYPE_POWERPC: return "ppc";
+    case MOM_CPU_TYPE_POWERPC64: return "ppc64";
     case MOM_CPU_TYPE_ARM64: return "arm64";
     default: return "unknown";
     }
@@ -188,6 +189,10 @@ static mrc_status_t parse_thread_entry(mom_macho_t *image, const uint8_t *cmd,
                state_words >= 40 * 4) {
         image->thread_entry = image32(image, state); /* srr0 */
         image->has_thread_entry = 1;
+    } else if (image->cpu_type == MOM_CPU_TYPE_POWERPC64 && flavor == 5 &&
+               state_words >= 76 * 4) {
+        image->thread_entry = image64(image, state); /* srr0 */
+        image->has_thread_entry = 1;
     } else if (image->cpu_type == MOM_CPU_TYPE_ARM64 && flavor == 6 &&
                state_words >= 34 * 8) {
         image->thread_entry = image64(image, state + 32 * 8); /* pc */
@@ -206,14 +211,17 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
     if (magic == MH_MAGIC) is_64 = 0;
     else if (magic == MH_MAGIC_64) is_64 = 1;
     else if (magic == MH_CIGAM) { is_64 = 0; image->big_endian = 1; }
-    else if (magic == MH_CIGAM_64) return MRC_ERR_UNSUPPORTED;
+    else if (magic == MH_CIGAM_64) { is_64 = 1; image->big_endian = 1; }
     else return MRC_ERR_INVALID;
     image->is_64 = is_64;
 
     size_t header_size = is_64 ? 32 : 28;
     if (size < header_size) return MRC_ERR_INVALID;
     image->cpu_type = image32(image, data + 4);
-    if (image->big_endian != (image->cpu_type == MOM_CPU_TYPE_POWERPC))
+    if (image->big_endian != (image->cpu_type == MOM_CPU_TYPE_POWERPC ||
+                              image->cpu_type == MOM_CPU_TYPE_POWERPC64) ||
+        (image->cpu_type == MOM_CPU_TYPE_POWERPC && is_64) ||
+        (image->cpu_type == MOM_CPU_TYPE_POWERPC64 && !is_64))
         return MRC_ERR_UNSUPPORTED;
     image->cpu_subtype = image32(image, data + 8) & MOM_CPU_SUBTYPE_MASK;
     image->file_type = image32(image, data + 12);

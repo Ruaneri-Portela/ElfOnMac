@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define EOM_FEX_ABI_VERSION 3u
+#define EOM_FEX_ABI_VERSION 4u
 
 typedef struct eom_fex_syscall_result {
   uint64_t value;
@@ -14,6 +14,7 @@ typedef struct eom_fex_syscall_result {
 
 typedef struct eom_fex_config {
   uint32_t abi_version;
+  int guest_32bit;
   uint64_t entry;
   uint64_t guest_entry;
   uint64_t stack_pointer;

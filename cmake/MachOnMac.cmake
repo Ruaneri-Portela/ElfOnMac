@@ -45,8 +45,7 @@ target_link_libraries(mom PRIVATE "-framework AppKit" "-framework CoreFoundation
                                   "-framework CoreAudio" "-framework Security"
                                   "-framework CoreText" "-framework CoreVideo"
                                   "-framework CoreServices" iconv)
-if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$" OR
-   (MOM_UNICORN_ROOT AND MOM_SDL2_LIBRARY))
+if(EOM_ARCH MATCHES "^(arm64|aarch64|AARCH64)$" OR MOM_UNICORN_ROOT)
   find_path(MOM_SDL2_INCLUDE SDL.h PATH_SUFFIXES SDL2)
   find_library(MOM_SDL2_LIBRARY NAMES SDL2)
   if(MOM_SDL2_INCLUDE AND MOM_SDL2_LIBRARY)

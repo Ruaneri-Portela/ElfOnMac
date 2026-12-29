@@ -565,7 +565,7 @@ static mrc_status_t fex_run(void *context, mrc_guest_thread_t *thread) {
 #ifdef MOM_UNICORN
     extern int mom_rosetta_i386_run(const mom_fex_config_t *);
     extern int mom_unicorn_ppc_run(const mom_fex_config_t *);
-    if (fex->unicorn) result = fex->guest_cpu == MOM_CPU_TYPE_POWERPC
+    if (fex->unicorn) result = (fex->guest_cpu == MOM_CPU_TYPE_POWERPC || fex->guest_cpu == MOM_CPU_TYPE_POWERPC64)
         ? mom_unicorn_ppc_run(&config) : mom_rosetta_i386_run(&config);
     else
 #endif
@@ -664,7 +664,7 @@ int mom_engine_use_unicorn(mrc_execution_engine_t *engine) {
 #ifdef MOM_UNICORN
     if (!engine || (engine->ops != &g_fex_ops && engine->ops != &g_unicorn_ops)) return 0;
     mom_fex_engine_t *ctx = engine->context;
-    if (ctx->guest_cpu != MOM_CPU_TYPE_I386 && ctx->guest_cpu != MOM_CPU_TYPE_POWERPC) return 0;
+    if (ctx->guest_cpu != MOM_CPU_TYPE_I386 && ctx->guest_cpu != MOM_CPU_TYPE_POWERPC && ctx->guest_cpu != MOM_CPU_TYPE_POWERPC64) return 0;
     ctx->unicorn = 1;
     engine->ops = &g_unicorn_ops;
     return 1;

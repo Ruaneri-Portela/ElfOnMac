@@ -49,7 +49,7 @@ static void usage(FILE *out) {
             "  mom run     [--cpu CPU] [--engine fex|unicorn|rosetta] [--slide N] "
             "[--dry-run] [--] <macho|app.app|steam-dir> [args...]\n"
             "  mom version\n"
-            "CPU: x86_64, i386, arm64, ppc (default: x86_64 slice when present)\n",
+            "CPU: x86_64, i386, arm64, ppc, ppc64 (default: x86_64 slice when present)\n",
             MRC_VERSION_STRING);
 }
 
@@ -75,6 +75,7 @@ static int parse_cpu(const char *name, uint32_t *out) {
     if (!strcmp(name, "x86_64") || !strcmp(name, "amd64")) *out = MOM_CPU_TYPE_X86_64;
     else if (!strcmp(name, "i386") || !strcmp(name, "x86")) *out = MOM_CPU_TYPE_I386;
     else if (!strcmp(name, "ppc") || !strcmp(name, "powerpc")) *out = MOM_CPU_TYPE_POWERPC;
+    else if (!strcmp(name, "ppc64") || !strcmp(name, "powerpc64")) *out = MOM_CPU_TYPE_POWERPC64;
     else if (!strcmp(name, "arm64") || !strcmp(name, "aarch64")) *out = MOM_CPU_TYPE_ARM64;
     else return -1;
     return 0;
@@ -396,8 +397,9 @@ static int command_run(int argc, char **argv) {
     int rc = open_image(image_path, cpu, rosetta, &image);
     if (rc) return rc;
     uint32_t selected_cpu = mom_macho_cpu_type(image);
+    int ppc = selected_cpu == MOM_CPU_TYPE_POWERPC || selected_cpu == MOM_CPU_TYPE_POWERPC64;
     int unicorn = !strcmp(engine_name, "unicorn") ||
-        (!strcmp(engine_name, "auto") && selected_cpu == MOM_CPU_TYPE_POWERPC);
+        (!strcmp(engine_name, "auto") && ppc);
 #if defined(__x86_64__)
     if (!strcmp(engine_name, "auto") && selected_cpu == MOM_CPU_TYPE_I386) unicorn = 1;
     if (!strcmp(engine_name, "fex") && selected_cpu != MOM_CPU_TYPE_X86_64) {
@@ -406,21 +408,21 @@ static int command_run(int argc, char **argv) {
         return 2;
     }
 #endif
-    if (unicorn && selected_cpu != MOM_CPU_TYPE_I386 && selected_cpu != MOM_CPU_TYPE_POWERPC) {
-        fprintf(stderr, "mom: Unicorn currently supports i386 and PPC32\n");
+    if (unicorn && selected_cpu != MOM_CPU_TYPE_I386 && !ppc) {
+        fprintf(stderr, "mom: Unicorn currently supports i386, PPC32 and PPC64\n");
         mom_macho_close(image);
         return 2;
     }
-    if (selected_cpu == MOM_CPU_TYPE_POWERPC) {
+    if (ppc) {
         if (!unicorn || (!dry_run && (mom_macho_dylib_count(image) ||
             mom_macho_dylinker(image) || mom_macho_undefined_symbol_count(image))) ||
             (!dry_run && (getenv("MOM_MAP_CACHE") || getenv("MOM_LIBSYSTEM_SHIM")))) {
-            fprintf(stderr, "mom: PPC32 requires Unicorn; dynamic linking/frameworks are not implemented\n");
+            fprintf(stderr, "mom: PPC requires Unicorn; dynamic linking/frameworks are not implemented\n");
             mom_macho_close(image);
             return 2;
         }
         if (!dry_run && mom_macho_entry_offset(image) != UINT64_MAX) {
-            fprintf(stderr, "mom: PPC32 currently requires LC_UNIXTHREAD entry\n");
+            fprintf(stderr, "mom: PPC currently requires LC_UNIXTHREAD entry\n");
             mom_macho_close(image);
             return 2;
         }
@@ -478,7 +480,7 @@ static int command_run(int argc, char **argv) {
         return 1;
     }
     options.patch_syscalls = !dry_run;
-    options.use_window = selected_cpu == MOM_CPU_TYPE_I386 || selected_cpu == MOM_CPU_TYPE_POWERPC;
+    options.use_window = selected_cpu == MOM_CPU_TYPE_I386 || ppc;
     const char *entry_override = getenv("MOM_ENTRY_OVERRIDE");
     if (entry_override && *entry_override)
         options.entry_override = strtoull(entry_override, NULL, 0);

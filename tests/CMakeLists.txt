@@ -1268,3 +1268,14 @@ if(TARGET mom_cli)
     endif()
   endif()
 endif()
+
+if(TARGET mom_cli AND Python3_Interpreter_FOUND)
+  add_test(NAME mom_ppc64_inspect COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/mom_ppc_smoke.py" $<TARGET_FILE:mom_cli> --ppc64)
+  set_tests_properties(mom_ppc64_inspect PROPERTIES TIMEOUT 30)
+  if(MOM_UNICORN_ROOT)
+    add_test(NAME mom_ppc64_execute COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/mom_ppc_smoke.py" $<TARGET_FILE:mom_cli> --ppc64 --execute)
+    set_tests_properties(mom_ppc64_execute PROPERTIES TIMEOUT 30)
+  endif()
+endif()

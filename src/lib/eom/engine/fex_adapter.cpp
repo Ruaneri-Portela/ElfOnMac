@@ -85,7 +85,15 @@ class EomSyscallHandler final : public FEXCore::HLE::SyscallHandler {
     };
     uint64_t number =
         frame->State.gregs[FEXCore::X86State::REG_RAX];
-    if (number == 158) {
+    if (config_->guest_32bit) {
+      const auto &g = frame->State.gregs;
+      number = (uint32_t)g[FEXCore::X86State::REG_RAX];
+      const int regs[] = {FEXCore::X86State::REG_RBX, FEXCore::X86State::REG_RCX,
+                          FEXCore::X86State::REG_RDX, FEXCore::X86State::REG_RSI,
+                          FEXCore::X86State::REG_RDI, FEXCore::X86State::REG_RBP};
+      for (int i=0;i<6;i++) args[i]=(uint32_t)g[regs[i]];
+    }
+    if (!config_->guest_32bit && number == 158) {
       uint64_t operation =
           frame->State.gregs[FEXCore::X86State::REG_RDI];
       uint64_t address =
@@ -240,7 +248,7 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
     FEXCore::Config::Initialize();
     FEXCore::Config::Load();
   });
-  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, config->guest_32bit ? "0" : "1");
 
   auto context = FEXCore::Context::Context::CreateNewContext(
       FetchHostFeatures());
@@ -284,7 +292,7 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
       return -9;
     cursor -= length;
     std::memcpy(reinterpret_cast<void *>(cursor), text, length);
-    argv_addresses[i] = cursor;
+    argv_addresses[i] = cursor - (config->guest_32bit ? config->rebase : 0);
   }
   env_addresses.resize(static_cast<size_t>(config->guest_envc));
   for (int i = config->guest_envc - 1; i >= 0; i--) {
@@ -297,7 +305,7 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
       return -9;
     cursor -= length;
     std::memcpy(reinterpret_cast<void *>(cursor), text, length);
-    env_addresses[static_cast<size_t>(i)] = cursor;
+    env_addresses[static_cast<size_t>(i)] = cursor - (config->guest_32bit ? config->rebase : 0);
   }
   cursor &= ~(uint64_t)15;
   if (cursor < config->stack_base)
@@ -329,14 +337,17 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
     stack_words.push_back(0);
     stack_words.push_back(0);
   }
-  uint64_t words_size = stack_words.size() * sizeof(uint64_t);
+  uint64_t words_size = stack_words.size() * (config->guest_32bit ? 4 : 8);
   if (words_size > cursor - config->stack_base)
     return -9;
   uint64_t initial_sp = (cursor - words_size) & ~(uint64_t)15;
   if (initial_sp < config->stack_base)
     return -9;
-  std::memcpy(reinterpret_cast<void *>(initial_sp), stack_words.data(),
-              words_size);
+  if (config->guest_32bit) {
+    auto *out = reinterpret_cast<uint32_t *>(initial_sp);
+    for (size_t i=0;i<stack_words.size();i++) out[i]=(uint32_t)stack_words[i];
+    initial_sp -= config->rebase;
+  } else std::memcpy(reinterpret_cast<void *>(initial_sp), stack_words.data(), words_size);
 
   uint64_t thread_entry = config->entry;
   auto *thread = context->CreateThread(thread_entry, initial_sp, nullptr);
@@ -357,8 +368,8 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
       frame->State, frame->State.cs_idx);
   FEXCore::Core::CPUState::SetGDTBase(cs, 0);
   FEXCore::Core::CPUState::SetGDTLimit(cs, 0xFFFFF);
-  cs->L = 1;
-  cs->D = 0;
+  cs->L = config->guest_32bit ? 0 : 1;
+  cs->D = config->guest_32bit ? 1 : 0;
   frame->State.cs_cached = 0;
   if (config->tls_base)
     frame->State.fs_cached = config->tls_base;

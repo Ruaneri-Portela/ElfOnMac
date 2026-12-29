@@ -321,3 +321,16 @@ if(EOM_X18_SUPPORT AND EOM_X18_LEGACY_LAUNCHER AND EOM_ARCH MATCHES "^(arm64|aar
     message(STATUS "ElfOnMac: legacy SDK linker option unavailable; runtime will fall back to rewrite")
   endif()
 endif()
+
+# Optional Unicorn guests; use a host-architecture SDK for each slice.
+set(EOM_UNICORN_ROOT "" CACHE PATH "Unicorn 2 SDK for the selected host architecture")
+if(TARGET eom)
+  target_sources(eom PRIVATE src/lib/eom/engine/unicorn_guest.c)
+  if(EOM_UNICORN_ROOT)
+    find_library(EOM_UNICORN_LIBRARY NAMES unicorn unicorn.2
+      PATHS "${EOM_UNICORN_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+    target_include_directories(eom PRIVATE "${EOM_UNICORN_ROOT}/include")
+    target_link_libraries(eom PRIVATE "${EOM_UNICORN_LIBRARY}")
+    target_compile_definitions(eom PRIVATE EOM_UNICORN=1)
+  endif()
+endif()

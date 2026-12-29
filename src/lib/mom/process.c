@@ -93,7 +93,7 @@ extern void mom_enter_guest_call(void *stack_pointer, uint64_t entry)
 
 static const char *select_engine(uint32_t cpu_type) {
     if ((int)cpu_type == host_cpu_type()) return "native";
-    if (cpu_type == MOM_CPU_TYPE_POWERPC) return "unicorn";
+    if (cpu_type == MOM_CPU_TYPE_POWERPC || cpu_type == MOM_CPU_TYPE_POWERPC64) return "unicorn";
     if (cpu_type == MOM_CPU_TYPE_X86_64 || cpu_type == MOM_CPU_TYPE_I386)
         return "fex";
     return "none";
@@ -162,7 +162,8 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     const uint64_t host_page = mrc_host_page_size();
     const uint64_t image_span = max_address - min_address;
     uint64_t requested_slide = options ? options->slide : 0;
-    const int guest_ppc = mom_macho_cpu_type(image) == MOM_CPU_TYPE_POWERPC;
+    const int guest_ppc = mom_macho_cpu_type(image) == MOM_CPU_TYPE_POWERPC ||
+                          mom_macho_cpu_type(image) == MOM_CPU_TYPE_POWERPC64;
     const int guest_32bit = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386 || guest_ppc;
     /* PPC32 seed uses the same rebased window, without x86 stubs/heap. */
     if (guest_ppc && (max_address > UINT64_C(0x70000000) ||
@@ -931,6 +932,16 @@ mrc_status_t mom_process_add_exec_range(mom_process_t *process, uint64_t base,
 int mom_process_executable_range(const mom_process_t *process, uint64_t address,
                                  uint64_t *base, uint64_t *size) {
     if (!process || !base || !size) return 0;
+    if (process->cpu_type == MOM_CPU_TYPE_POWERPC || process->cpu_type == MOM_CPU_TYPE_POWERPC64) {
+        for (size_t i = 0; i < process->segment_count; i++) {
+            const mom_segment_t *seg = &process->segments[i];
+            if ((seg->initprot & 4) && address >= seg->vmaddr &&
+                address - seg->vmaddr < seg->vmsize) {
+                *base = seg->vmaddr; *size = seg->vmsize; return 1;
+            }
+        }
+        return 0;
+    }
     if (process->window_base) {
         if (address >= process->guest_base &&
             address < process->guest_base + process->guest_span) {

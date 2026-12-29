@@ -1,4 +1,5 @@
 #include "eom/elfonmac.h"
+#include "eom/unicorn_guest.h"
 #include "eom/linuxfs.h"
 #include "eom/pointer_lock.h"
 #include "eom/x18_abi.h"
@@ -208,7 +209,7 @@ int main(int argc, const char **argv)
         }
     }
     if (strcmp(eng, "native") && strcmp(eng, "fex") &&
-        strcmp(eng, "rosetta") && strcmp(eng, "hvf")) {
+        strcmp(eng, "rosetta") && strcmp(eng, "hvf") && strcmp(eng, "unicorn")) {
         fprintf(stderr, "[-] unknown backend: %s\n", eng);
         free(filt);
         return 2;
@@ -237,6 +238,19 @@ int main(int argc, const char **argv)
     eom_rosetta_route_configure(
         n, filt, no_rosetta,
         !strcmp(eng, "native") || !strcmp(eng, "rosetta"));
+    if (!strcmp(eng, "unicorn") ||
+        (!strcmp(eng, "fex") && guest_start >= 0 &&
+         eom_emulated_guest_is_i386(filt[guest_start]))) {
+        int end = guest_start;
+        if (end > 1 && !strcmp(filt[end-1], "--")) end--;
+        if (guest_start < 0 || end != 1 || x18) {
+            fprintf(stderr, "eom: experimental Unicorn/FEX i386 path currently accepts only a static ELF and guest arguments (no loader options)\n");
+            free(filt); return 2;
+        }
+        int rc = eom_emulated_guest_run(n - guest_start, filt + guest_start,
+                                        !strcmp(eng, "fex"));
+        free(filt); return rc;
+    }
     warm_fork_child_classes();
     if (!strcmp(eng, "native") || !strcmp(eng, "fex") ||
         !strcmp(eng, "rosetta")) {
@@ -311,7 +325,7 @@ int main(int argc, const char **argv)
 #endif
     fprintf(stderr,
             "[-] unknown or unavailable backend: %s "
-            "(use native, fex, rosetta, or hvf)\n",
+            "(use native, fex, unicorn, rosetta, or hvf)\n",
             eng);
     free(filt);
     return 2;

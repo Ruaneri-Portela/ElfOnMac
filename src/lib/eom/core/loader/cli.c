@@ -53,7 +53,7 @@ void eom_print_help(const char *prog) {
  "  --vaapi                    enable the VideoToolbox VA-API shim\n"
  "  --sensors                  expose host sensors in /sys (battery, SMC\n"
  "                             temperature and fans via hwmon)\n"
-"  --backend native|fex|rosetta|hvf\n"
+"  --backend native|fex|unicorn|rosetta|hvf\n"
 "                            select the engine; fex runs x86-64 Linux guests\n"
 "                            through FEXCore on Apple Silicon, rosetta runs\n"
 "                            the x86-64 launcher slice through macOS Rosetta,\n"
