@@ -2,6 +2,8 @@
 
 [English](PROCESS_STARTUP.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
 
+Este documento descreve o loader ELF64 nativo existente. Para o caminho estático i386/PPC32/PPC64, consulte [Motores](ENGINES.pt-BR.md): classe, endianness, stack e ABI de syscall são específicas da ISA. O novo loader experimental não usa todos os recursos descritos abaixo.
+
 Este é um mapa da implementação, não uma declaração de conformidade com a ABI Linux. As verificações de aceitação e expectativas de regressão estão descritas abaixo.
 
 ## 1. Carregamento e linkagem

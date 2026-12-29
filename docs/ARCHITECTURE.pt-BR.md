@@ -2,7 +2,7 @@
 
 [English](ARCHITECTURE.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
 
-O ElfOnMac é uma camada de compatibilidade dentro de um processo, não uma VM ou tradutor de CPU. O convidado usa a ISA do host; sua ABI Linux é traduzida nos pontos de instrução modificados. O convidado ainda pode executar instruções nativas diretamente, portanto o loader não é uma barreira de segurança.
+EOM e MOM são runtimes de compatibilidade em user-space, com execução nativa, tradução FEX e emulação Unicorn conforme a ISA. O diagrama abaixo detalha o caminho EOM nativo existente; não representa os novos caminhos estáticos, FEX ou HVF. Veja [Motores](ENGINES.pt-BR.md) para os pipelines completos e o escopo implementado. Nenhum motor é um sandbox.
 
 ```mermaid
 flowchart TD

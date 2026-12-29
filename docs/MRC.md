@@ -2,6 +2,8 @@
 
 **English** · [Português (BR)](MRC.pt-BR.md) · [Documentation](README.md)
 
+The `MRC_ENGINE_UNICORN` enum identifies the new MOM engine; the experimental static EOM integration still uses a separate path. See [Engines](ENGINES.md) for the engine matrix and scope.
+
 MacRuntimeCore is the shared binary-compatibility infrastructure consumed by
 the Linux personality (ElfOnMac, EOM) and the Darwin personality (MachOnMac,
 MOM). It is built as the shared library `libmrc.dylib`, incubated in this
@@ -24,7 +26,7 @@ plan is to split it into its own repository once the API is stable.
 | Host platform | `mrc/platform.h`, `src/lib/mrc/platform.c` | Implemented: OS/ISA/page size, monotonic clock, saturating deadlines |
 | Hardware discovery | `mrc/hardware.h`, `src/lib/mrc/hardware.c` | Implemented: ARM64/x86 feature bits on Darwin, generic fallback on Linux |
 | Guest address space | `mrc/guest_memory.h`, `src/lib/mrc/guest_memory.c` | v0: 4 KiB guest mappings on 16 KiB hosts, exclusive host-page ownership, per-host-page protection tracking; unsafe partial protect/unmap rejected |
-| Execution engine ABI | `mrc/engine.h` | Interface only (native/FEX/HVF backends implement it) |
+| Execution engine ABI | `mrc/engine.h` | Interface only (native/FEX/Unicorn/HVF backends implement it) |
 | Guest personality ABI | `mrc/personality.h` | Interface only (Linux and Darwin personalities implement it) |
 
 ## Guest page granularity

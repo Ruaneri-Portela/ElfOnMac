@@ -4,6 +4,17 @@ Trabalho em aberto nesta árvore. A [Compatibilidade](COMPATIBILITY.pt-BR.md)
 continua sendo a matriz canônica de suporte; esta página só acompanha
 pendências acionáveis. Mantenha as duas versões de idioma em sincronia.
 
+## Paridade dos motores
+
+Referência: [Motores](ENGINES.pt-BR.md).
+
+- [ ] Validar Unicorn i386/PPC32/PPC64 e FEX i386/x86-64 nos hosts aplicáveis.
+- [ ] Integrar caminhos EOM estáticos com memória, VFS, rootfs, ABI de estruturas e linker dinâmico.
+- [ ] Implementar relocations, dyld e thunks PPC32/PPC64 do MOM, incluindo endianness, TLS e Mach IPC.
+- [ ] Cobrir apps PPC reais, frameworks e gráficos com testes de aceitação.
+- [ ] Ampliar endereçamento PPC64 além da janela limitada e testar ELFv1/ELFv2 e estados de CPU.
+
+
 ## Máscara de caminhos no chroot
 
 - [x] `/proc/mounts` e `mountinfo`: raiz e binds reportam `/dev/eom`.

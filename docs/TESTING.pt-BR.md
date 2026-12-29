@@ -2,6 +2,16 @@
 
 [English](TESTING.md) · **Português (BR)** · [Uso](USAGE.pt-BR.md) · [Documentação](README.pt-BR.md)
 
+## Regressões de motores e PPC
+
+Configure Unicorn nas duas arquiteturas do host conforme [Motores](ENGINES.pt-BR.md). Testes novos:
+
+```sh
+ctest --test-dir build -R 'mom_ppc|mom_unicorn|eom_unicorn|eom_fex_i386' --output-on-failure
+```
+
+Os casos PPC32/PPC64 verificam parsing thin/fat, saída e código de retorno; PPC64 usa um endereço acima de 4 GiB. Testes ELF/i386 verificam saída e exit; FEX i386 requer o adaptador ARM64. Não trate testes cadastrados como testes aprovados. A CI macOS configura Unicorn nas duas arquiteturas; resultados nativos novos ainda precisam ser verificados.
+
 O ElfOnMac tem duas camadas de teste:
 
 1. **Regressões de host** (`ctest`): testes C portáveis das peças do loader,

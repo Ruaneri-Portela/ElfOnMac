@@ -2,6 +2,8 @@
 
 **English** · [Português (BR)](PROCESS_STARTUP.pt-BR.md) · [Documentation](README.md)
 
+This page documents the existing native ELF64 loader. For the experimental static i386/PPC32/PPC64 path, see [Engines](ENGINES.md): ELF class, endianness, stack and syscall ABI are guest-specific. The new path does not implement all services described below.
+
 This is an implementation map, not a claim of Linux ABI conformance. The loader's acceptance checks and regression expectations are described below.
 
 ## 1. Load and link

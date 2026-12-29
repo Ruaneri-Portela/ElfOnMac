@@ -2,6 +2,8 @@
 
 **English** · [Português (BR)](RUNTIME_AUDIT.pt-BR.md) · [Documentation](README.md)
 
+**Historical record.** The current engine matrix and new execution paths are documented in [Engines](ENGINES.md).
+
 Baseline: `b7e00f43ce7a2b3f4ce202fd4d46b4cbfc26ffa3`. This is a source review and targeted correction, not a full native validation.
 
 ## Changes

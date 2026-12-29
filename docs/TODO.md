@@ -4,6 +4,17 @@ Open work in this tree. [Compatibility](COMPATIBILITY.md) remains the canonical
 support matrix; this page only tracks actionable follow-ups. Keep both language
 versions in sync.
 
+## Engine parity
+
+Reference: [Engines](ENGINES.md).
+
+- [ ] Validate Unicorn i386/PPC32/PPC64 and FEX i386/x86-64 on applicable hosts.
+- [ ] Integrate static EOM paths with guest VM, VFS, rootfs, structure ABI and dynamic linking.
+- [ ] Implement MOM PPC32/PPC64 relocations, dyld and thunks, including endianness, TLS and Mach IPC.
+- [ ] Cover real PPC apps, frameworks and graphics with acceptance tests.
+- [ ] Expand PPC64 addressing beyond the bounded window; exercise ELFv1/ELFv2 and CPU state.
+
+
 ## Chroot path masking
 
 - [x] `/proc/mounts` and `mountinfo`: root and binds report `/dev/eom`.

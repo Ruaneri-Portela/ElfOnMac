@@ -2,6 +2,16 @@
 
 **English** · [Português (BR)](TESTING.pt-BR.md) · [Usage](USAGE.md) · [Documentation](README.md)
 
+## Engine and PPC regressions
+
+Configure Unicorn on both host architectures as described in [Engines](ENGINES.md). New tests:
+
+```sh
+ctest --test-dir build -R 'mom_ppc|mom_unicorn|eom_unicorn|eom_fex_i386' --output-on-failure
+```
+
+PPC32/PPC64 fixtures cover thin/fat parsing, output and exit; PPC64 exercises an address above 4 GiB. ELF/i386 cases check output and exit; FEX i386 requires the ARM64 adapter. Registered tests are not passing results. macOS CI configures Unicorn on both host architectures; fresh native results must still be checked.
+
 ElfOnMac has two test layers:
 
 1. **Host regressions** (`ctest`): portable C tests of the loader pieces,
