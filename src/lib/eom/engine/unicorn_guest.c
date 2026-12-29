@@ -7,6 +7,7 @@
 #include "eom/fex_backend.h"
 #include "eom/translated_elf.h"
 #include "eom/translated_stat.h"
+#include "eom/i386_tls.h"
 #ifdef __linux__
 #include <sys/sysmacros.h>
 #endif
@@ -51,6 +52,9 @@ typedef struct {
   const char *execfn;
 #ifdef EOM_UNICORN
   uc_engine *uc;
+  uint32_t tls_desc[3][3]; /* base, limit, user_desc flags */
+  unsigned char tls_used[3];
+  uint64_t gdt;
 #endif
   uint64_t entry, lo, hi, sp, toc, limit, stack;
   uint64_t elf_entry, phdr, phent, phnum, auxv[40];
@@ -85,7 +89,10 @@ static int root_path(const char *root,const char *path,char out[EOM_PATH_CAP]){
 }
 int eom_emulated_guest_is_i386_root(const char *path,const char *root){
   char host[EOM_PATH_CAP];
-  if(root_path(root,path,host))return 0;
+  char *real=root?realpath(root,NULL):NULL;
+  if(root&&!real)return 0;
+  int bad=root_path(real,path,host);free(real);
+  if(bad)return 0;
   uint8_t h[20];int fd=open(host,O_RDONLY|O_NONBLOCK);if(fd<0)return 0;
   ssize_t n=read(fd,h,sizeof(h));close(fd);
   return n==sizeof(h)&&!memcmp(h,"\177ELF",4)&&h[4]==1&&h[5]==1&&get(h+18,2,0)==EM_386;
@@ -374,6 +381,41 @@ static void time_words(guest_t *g,uint64_t addr,int64_t sec,int64_t sub,
   if(copy_guest(g,addr,buf,2*width))out->error=14;
 }
 #ifdef EOM_UNICORN
+/* Keep the GDT outside the guest mmap arena. Accessed bits are preset,
+ * so loading a selector does not require guest write access to the table. */
+static int setup_i386_gdt(guest_t *g){
+  g->gdt=g->stack+STACK_SIZE+GP;
+  uc_x86_mmr gdtr={.base=g->gdt,.limit=9*8-1};
+  return uc_mem_map(g->uc,g->gdt,GP,UC_PROT_READ)!=UC_ERR_OK||
+         uc_reg_write(g->uc,UC_X86_REG_GDTR,&gdtr)!=UC_ERR_OK;
+}
+static void tls_guest(guest_t *g,uint64_t n,uint64_t addr,eom_fex_syscall_result_t *out){
+  if(!allowed(g,addr,n==243?16:4,PF_R)||!allowed(g,addr,16,PF_W)){out->error=14;return;}
+  uint32_t index=(uint32_t)get(g->window+addr,4,0);
+  if(n==244){
+    if(index<6||index>8){out->error=22;return;}
+    unsigned i=index-6;uint8_t data[16]={0};put(data,index,4,0);
+    for(unsigned j=0;j<3;j++)put(data+4+4*j,g->tls_used[i]?g->tls_desc[i][j]:(j==2?0x28u:0u),4,0);
+    if(copy_guest(g,addr,data,sizeof(data)))out->error=14;
+    return;
+  }
+  if(index==UINT32_MAX){
+    for(index=6;index<=8&&g->tls_used[index-6];index++);
+    if(index>8){out->error=3;return;}
+  }
+  if(index<6||index>8){out->error=22;return;}
+  uint32_t base=(uint32_t)get(g->window+addr+4,4,0);
+  uint32_t limit=(uint32_t)get(g->window+addr+8,4,0);
+  uint32_t flags=(uint32_t)get(g->window+addr+12,4,0);
+  uint64_t desc=0;
+  if(eom_i386_tls_descriptor(base,limit,flags,&desc)){out->error=22;return;}
+  uint8_t data[8];put(data,desc,8,0);
+  if(uc_mem_write(g->uc,g->gdt+8*index,data,8)!=UC_ERR_OK){g->failed=1;out->error=5;return;}
+  unsigned i=index-6;g->tls_used[i]=desc!=0;
+  g->tls_desc[i][0]=base;g->tls_desc[i][1]=limit;g->tls_desc[i][2]=flags;
+  put(data,index,4,0);
+  if(copy_guest(g,addr,data,4)){g->failed=1;out->error=14;}
+}
 static unsigned uc_prot(unsigned prot) {
   return (prot&PF_R?UC_PROT_READ:0)|(prot&PF_W?UC_PROT_WRITE:0)|(prot&PF_X?UC_PROT_EXEC:0);
 }
@@ -592,6 +634,11 @@ static uint64_t dispatch(void *ctx,uint64_t n,const uint64_t args[6],eom_fex_sys
     else if(args[1]>MAX_IMAGE)out->error=22;
     else if(!allowed(g,args[0],args[1],PF_W))out->error=14;
     else if(args[1]){arc4random_buf(g->window+args[0],(size_t)args[1]);out->value=args[1];}
+  }else if(g->machine==EM_386&&(n==243||n==244)){
+#ifdef EOM_UNICORN
+    if(g->uc)tls_guest(g,n,args[0],out);else
+#endif
+    out->error=38;
   }else if(n==45||n==90||n==91||n==125||(!g->wide&&n==192)){
 #ifdef EOM_UNICORN
     if(g->uc)vm_syscall(g,n,args,out);
@@ -669,6 +716,7 @@ static int run_uc(guest_t *g,int argc,const char *const *argv){
   int fail=0;
   g->uc=u;
   for(size_t i=0;i<g->map.count&&!fail;i++){mrc_range_t *r=&g->map.ranges[i];fail=uc_mem_map_ptr(u,r->lo,r->hi-r->lo,uc_prot(r->prot),g->window+r->lo)!=UC_ERR_OK;}
+  if(!fail&&x)fail=setup_i386_gdt(g);
   uint64_t sp=0, top=prepare_auxv(g,argv[0]);
   if(!top)fail=1;
   mrc_initial_stack_t stack={.low=g->stack,.top=top,.word_size=width,

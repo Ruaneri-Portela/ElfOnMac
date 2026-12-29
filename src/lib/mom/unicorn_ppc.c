@@ -1,6 +1,7 @@
 /* PowerPC32/64 big-endian Unicorn engine. Darwin BSD calls use r0 and r3-r10;
  * successful calls skip the cerror instruction following sc (XNU PPC ABI).
- * No PPC dylib, Mach message or guest struct translation is implied. */
+ * Identity Mach traps reuse the personality. No PPC dylib or Mach message
+ * translation is implied. */
 #include "mom/fex_backend.h"
 #include "mom/process.h"
 #include "mom/macho.h"
@@ -81,7 +82,11 @@ static void code(uc_engine *uc, uint64_t addr, uint32_t size, void *opaque) {
         args[7] = 0;
     }
     mom_fex_syscall_result_t result = {0};
-    if (supported(n)) cpu->c->host->dispatch_syscall(cpu->c->host->context, n, args, &result);
+    /* XNU 10.5 used the same identity trap numbers, but not the modern
+     * direct VM/port-management trap table. Do not forward those blindly. */
+    int32_t trap=(int32_t)n;
+    if (supported(n)||(trap>=-29&&trap<=-26))
+        cpu->c->host->dispatch_syscall(cpu->c->host->context, n, args, &result);
     else if ((int32_t)n < 0) { result.value = 46; result.is_mach = 1; } /* KERN_NOT_SUPPORTED */
     else result.error = ENOSYS;
     word = result.error ? (uint32_t)result.error : result.value;

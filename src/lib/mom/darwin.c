@@ -777,6 +777,7 @@ static void bsd_terminate(mom_personality_t *p, const uint64_t args[8], mom_sysc
 }
 
 static void bsd_mmap(mom_personality_t *p, const uint64_t args[8], mom_syscall_result_t *out) {
+  if (guest_host(p,0)!=0) return result_error(out,ENOSYS);
   uint64_t address = args[0];
   size_t length = (size_t)args[1];
   int prot = (int)args[2];
@@ -814,6 +815,7 @@ static void bsd_mmap(mom_personality_t *p, const uint64_t args[8], mom_syscall_r
 }
 
 static void bsd_munmap(mom_personality_t *p, const uint64_t args[8], mom_syscall_result_t *out) {
+  if (guest_host(p,0)!=0) return result_error(out,ENOSYS);
   if (munmap((void *)(uintptr_t)args[0], (size_t)args[1]) != 0)
     return result_error(out, errno);
   if (p->unregister_range)
@@ -822,6 +824,7 @@ static void bsd_munmap(mom_personality_t *p, const uint64_t args[8], mom_syscall
 }
 
 static void bsd_mprotect(mom_personality_t *p, const uint64_t args[8], mom_syscall_result_t *out) {
+  if (guest_host(p,0)!=0) return result_error(out,ENOSYS);
   uint64_t address = args[0];
   uint64_t length = args[1];
   int prot = (int)args[2];
@@ -1658,6 +1661,9 @@ void mom_personality_mach_trap(mom_personality_t *p, int64_t trap, const uint64_
                                mom_syscall_result_t *out) {
   out->is_mach = 1;
   out->value = MOM_KERN_INVALID_ARGUMENT;
+  if(guest_host(p,0)!=0&&(trap==-10||trap==-12||trap==-14||trap==-15)){
+    out->value=MOM_KERN_NOT_SUPPORTED;return;
+  }
   for (size_t i = 0; i < sizeof(g_mach_traps) / sizeof(g_mach_traps[0]); i++) {
     if (g_mach_traps[i].number != trap)
       continue;
