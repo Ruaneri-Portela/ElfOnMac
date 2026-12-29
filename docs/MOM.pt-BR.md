@@ -123,7 +123,15 @@ instalador não atende a essa verificação. Com a atualização Universal
 2.0.4 US da MacSoft, o comando
 `./build/mom run --engine fex --cpu i386 -- "$HOME/Downloads/Halo 2.0.4.app"`
 abre o jogo. Na primeira execução, digite a chave da edição Mac no campo
-nativo. O MOM aceita as configurações gráficas padrão. Com FEX, foram
+nativo. O MOM aceita as configurações gráficas padrão. A lista de modos do
+Carbon oferece 16 modos (640x480 até 2560x1440 a 60 Hz), então resolução e
+taxa de atualização no Video Setup listam valores reais e a escolha vale:
+o jogo renderiza num alvo fora da tela no tamanho em pixels escolhido e o
+MOM o escala para a janela, cabendo inteiro mesmo acima da tela; no Retina
+a janela usa pontos dentro da área útil, renderizando em pixels cheios.
+Comece em tela cheia com `MOM_FULLSCREEN=1`, alterne com F11 e limite os
+quadros com `MOM_FPS=<n>` (o limite Framerate do jogo também vai para o
+intervalo de troca do GL). Com FEX, foram
 testados a criação de perfil, o menu principal e a movimentação na sala de
 criogenia de The Pillar of Autumn (`a10.map`). Use as setas e Return ou
 Enter para selecionar as opções. Olhe ao redor com o mouse, pressione E

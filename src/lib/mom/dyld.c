@@ -888,13 +888,27 @@ static mrc_status_t prepare_tls(mom_dyld_t *dyld, mom_process_t *main_process,
                                 mom_process_t *image_process) {
     uint64_t module_size = 0;
     if (!mom_macho_is_64bit(image)) {
+        uint64_t bss = 0, size = 0;
         for (size_t i = 0; i < mom_macho_section_count(image); i++) {
             const mom_section_t *section = mom_macho_section_at(image, i);
             uint32_t type = section->flags & SECTION_TYPE;
-            if (type == S_THREAD_LOCAL_REGULAR ||
-                type == S_THREAD_LOCAL_ZEROFILL ||
-                type == S_THREAD_LOCAL_VARIABLES)
-                return MRC_ERR_UNSUPPORTED;
+            if (type == S_THREAD_LOCAL_REGULAR) return MRC_ERR_UNSUPPORTED;
+            if (type == S_THREAD_LOCAL_ZEROFILL) {
+                bss = section->address + mom_process_slide(image_process);
+                size = section->size;
+            }
+        }
+        for (size_t i = 0; i < mom_macho_section_count(image); ++i) {
+            const mom_section_t *section = mom_macho_section_at(image, i);
+            if ((section->flags & SECTION_TYPE) != S_THREAD_LOCAL_VARIABLES) continue;
+            if (!size || size > UINT32_MAX || section->size % 12) return MRC_ERR_INVALID;
+            uint64_t thunk = mom_i386_framework_symbol(main_process, "__tlv_bootstrap");
+            if (!thunk) return MRC_ERR_UNSUPPORTED;
+            for (uint64_t off = 0; off < section->size; off += 12) {
+                uint64_t desc = section->address + mom_process_slide(image_process) + off;
+                if (patch_pointer(image_process, desc, thunk, 4) ||
+                    patch_pointer(image_process, desc + 4, bss, 4)) return MRC_ERR_FAULT;
+            }
         }
         return MRC_OK;
     }
@@ -1253,6 +1267,38 @@ static mrc_status_t load_dynamic_image(mom_dyld_t *dyld, const char *path,
         if (status != MRC_OK) break;
     }
 
+    /* This TF2 launcher builds its hidden window only with -vulkan, but
+     * expects one on the OpenGL path too. Match the exact i386 site. */
+    if (!status && strstr(path, "/Team Fortress 2/bin/launcher.dylib") &&
+        mom_process_cpu_type(dyld->main_process) == MOM_CPU_TYPE_I386) {
+        static const uint8_t site[] = {
+            0x85,0xc0,0x74,0x39,0x8b,0x45,0x0c,0x89,0x74,0x24,0x10,0x89,
+            0x7c,0x24,0x0c,0x89,0x04,0x24,0xc7,0x44,0x24,0x14,8,0,0,0
+        };
+        uint8_t bytes[sizeof(site)];
+        mom_process_t *launcher = dyld->shim_processes[index];
+        uint64_t pc = mom_process_slide(launcher) + 0x13721;
+        if (!mom_process_read(launcher, pc, bytes, sizeof(bytes)) &&
+            !memcmp(bytes, site, sizeof(site))) {
+            status = patch_pointer(launcher, pc + 2, 0x9090, 2);
+            if (!status) status = patch_pointer(launcher, pc + 22, 10, 1);
+        }
+    }
+    /* MOM has no guest C++ EH unwinder: in this server.dylib build,
+     * protobuf LogMessage::Finish throws FatalException on LOG(FATAL)
+     * via __cxa_throw, which would fall through into the next function.
+     * NOP the severity==FATAL jump so the handler call still runs and
+     * Finish simply returns. Exact i386 bytes verified before patching. */
+    if (!status && strstr(path, "/bin/server.dylib") &&
+        mom_process_cpu_type(dyld->main_process) == MOM_CPU_TYPE_I386) {
+        static const uint8_t site[] = {0x83,0x3b,0x03,0x74,0x08};
+        uint8_t bytes[sizeof(site)];
+        mom_process_t *server = dyld->shim_processes[index];
+        uint64_t pc = mom_process_slide(server) + 0xb1d9e8;
+        if (!mom_process_read(server, pc, bytes, sizeof(bytes)) &&
+            !memcmp(bytes, site, sizeof(site)))
+            status = patch_pointer(server, pc + 3, 0x9090, 2);
+    }
     size_t rebased = 0;
     size_t chained_bound = 0;
     if (status == MRC_OK)
@@ -1292,7 +1338,9 @@ mrc_status_t mom_dyld_dlopen(mom_dyld_t *dyld, const char *path,
     if (!dyld || !path || !*path || !handle) return MRC_ERR_INVALID;
     *handle = 0;
     char resolved[PATH_MAX];
-    if (!resolve_library_path(NULL, path, resolved, sizeof(resolved))) {
+    if (!resolve_library_path(NULL, path, resolved, sizeof(resolved)) &&
+        !(dyld->host_steam && !strchr(path, '/') &&
+          resolve_library_path("bin/launcher.dylib", path, resolved, sizeof(resolved)))) {
         MRC_LOGE("dyld", "cannot resolve dlopen path %s", path);
         return MRC_ERR_NOT_FOUND;
     }

@@ -7,7 +7,8 @@
 #define MOM_I386_THREADS_DONE INT64_MIN
 /* Plain `ret` in the stub page, target of synthesized fallback stubs. */
 #define MOM_I386_STUB_RET_OFFSET 0x1ed0
-#define MOM_I386_LAZY_OFFSET 0x9000
+#define MOM_I386_LAZY_OFFSET 0x11000
+#define MOM_I386_HANDLE_OFFSET 0x10000
 #define MOM_I386_LAZY_STRIDE 16
 #define MOM_I386_LAZY_COUNT 2048
 #define MOM_I386_STUB_SIZE \
@@ -16,7 +17,7 @@
 /* Writable guest heap reserved by i386 window processes. The first word is
  * the guest errno slot; libc-style bridge calls allocate above it. */
 #define MOM_I386_BRIDGE_HEAP_BASE UINT64_C(0x72000000)
-#define MOM_I386_BRIDGE_HEAP_SIZE (768u * 1024u * 1024u)
+#define MOM_I386_BRIDGE_HEAP_SIZE (2048u * 1024u * 1024u)
 
 /* The main i386 process's return-stub page also contains the framework
  * thunks and read-only globals. Guest values never contain host pointers. */

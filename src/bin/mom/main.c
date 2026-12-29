@@ -422,7 +422,10 @@ static int command_run(int argc, char **argv) {
 #endif
         }
     }
-    if (steam_name && !strcmp(steam_name, "Portal") &&
+    const char *source_mod = !steam_name ? NULL : !strcmp(steam_name, "Portal") ? "portal"
+                              : !strcmp(steam_name, "Team Fortress 2") ? "tf"
+                              : !strcmp(steam_name, "Half-Life 2") ? "hl2" : NULL;
+    if (source_mod &&
         mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386) {
         int has_game = 0;
         for (int i = 1; i < guest_argc; i++)
@@ -430,11 +433,11 @@ static int command_run(int argc, char **argv) {
         if (!has_game) {
             if (guest_argc + 2 > (int)(sizeof(guest_argv) / sizeof(guest_argv[0]))) {
                 mom_macho_close(image);
-                fprintf(stderr, "mom: too many guest arguments for -game portal\n");
+                fprintf(stderr, "mom: too many guest arguments for -game %s\n", source_mod);
                 return 2;
             }
             guest_argv[guest_argc++] = "-game";
-            guest_argv[guest_argc++] = "portal";
+            guest_argv[guest_argc++] = source_mod;
         }
     }
     if (steam_name && !dry_run && chdir(steam_path) != 0) {

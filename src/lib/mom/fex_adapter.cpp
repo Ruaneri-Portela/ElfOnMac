@@ -223,16 +223,17 @@ public:
             mom_fex_syscall_result_t result{};
             config_->host->dispatch_syscall(config_->host->context, number,
                                              arguments, &result);
+            if (g_debug && number == MOM_FEX_SYSCALL_LAZY_BIND &&
+                config_->guest_cpu_type == MOM_CPU_TYPE_I386) {
+                uint32_t caller = 0;
+                uint32_t sp = frame->State.gregs[FEXCore::X86State::REG_RSP];
+                // The lazy stub saved EBX above the guest return address.
+                if (config_->host->read_memory(config_->host->context,
+                                                uint64_t(sp) + 4, &caller, 4) == MRC_OK)
+                    fprintf(stderr, "[momfex] lazy bind index=%llu caller=%#x\n",
+                            (unsigned long long)arguments[0], caller);
+            }
             if (result.exited) {
-                if (g_debug && number == MOM_FEX_SYSCALL_LAZY_BIND &&
-                    config_->guest_cpu_type == MOM_CPU_TYPE_I386) {
-                    uint32_t caller = 0;
-                    uint32_t sp = frame->State.gregs[FEXCore::X86State::REG_RSP];
-                    // The lazy stub saved EBX above the guest return address.
-                    if (config_->host->read_memory(config_->host->context,
-                                                    uint64_t(sp) + 4, &caller, 4) == MRC_OK)
-                        fprintf(stderr, "[momfex] lazy import caller=%#x\n", caller);
-                }
                 exit_code_ = g_guest_exit_code = result.exit_code;
                 g_guest_exited = 1;
                 frame->StopRequestFlag = 1;

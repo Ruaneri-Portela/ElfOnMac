@@ -1,5 +1,33 @@
 /* Typed i386 OpenGL entry points. Guest pointers are window offsets.
  * A bound GL buffer instead takes byte offsets, including offset zero. */
+static int gl_tex_trace(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("MOM_GL_TRACE_TEX") != NULL;
+    return enabled;
+}
+
+/* Log enabled texture units whose level-0 image has no internal format
+ * (incomplete textures render as the driver's zero texture). */
+static void gl_check_textures(void) {
+    GLint active = GL_TEXTURE0, units = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glGetIntegerv(GL_MAX_TEXTURE_UNITS, &units);
+    for (GLint unit = 0; unit < units; ++unit) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        if (!glIsEnabled(GL_TEXTURE_2D)) continue;
+        GLint binding = 0, format = 0, compressed = 0, w = 0, h = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED, &compressed);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+        if (binding && (!format || !w || !h))
+            MRC_LOGD("mom", "incomplete tex unit=%d id=%d fmt=%x %dx%d compressed=%d err=%x",
+                     (int)unit, (int)binding, (unsigned)format, (int)w, (int)h,
+                     (int)compressed, glGetError());
+    }
+    glActiveTexture(active);
+}
 static double gl_double(const uint32_t *words) {
     double value;
     memcpy(&value, words, 8);

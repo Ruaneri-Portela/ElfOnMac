@@ -18,6 +18,110 @@ static int replay_scancode;
 static int mouse_origin[2], mouse_relative;
 static uint32_t agl_contexts[HANDLE_COUNT];
 static uint32_t agl_drawables[HANDLE_COUNT], carbon_shown_window;
+static struct carbon_surface {
+    int width, height, allocated_w, allocated_h;
+    GLuint fbo, color, depth;
+    int offscreen;
+    int presented;
+    uint64_t last_swap;
+} carbon_surfaces[HANDLE_COUNT];
+static const int video_modes[][2] = {
+    {640,480}, {800,600}, {960,540}, {1024,768}, {1152,720}, {1280,720},
+    {1280,800}, {1280,960}, {1280,1024}, {1366,768}, {1440,900}, {1600,900},
+    {1680,1050}, {1920,1080}, {1920,1200}, {2560,1440}
+};
+static uint32_t carbon_mode;
+static int carbon_fps;
+
+/* The guest mode is in pixels. Render independently of Cocoa's point size
+ * so even a mode larger than the physical screen can be presented in full. */
+static void carbon_target(mom_process_t *p, size_t slot) {
+    size_t window_slot;
+    carbon_default_fbo = 0;
+    if (!find_handle(p, agl_drawables[slot], &window_slot)) return;
+    struct carbon_surface *surface = &carbon_surfaces[slot];
+    int w = carbon_surfaces[window_slot].width, h = carbon_surfaces[window_slot].height;
+    if (!w || !h) return;
+    int dw, dh;
+    SDL_GL_GetDrawableSize(handles[window_slot].object, &dw, &dh);
+    int offscreen = dw < w || dh < h;
+    if (surface->allocated_w == w && surface->allocated_h == h && surface->offscreen == offscreen) {
+        carbon_default_fbo = offscreen ? surface->fbo : 0;
+        return;
+    }
+    GLint read, draw, rb;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_EXT, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT, &draw);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING_EXT, &rb);
+    if (!surface->fbo) {
+        glGenFramebuffersEXT(1, &surface->fbo);
+        glGenRenderbuffersEXT(1, &surface->color);
+        glGenRenderbuffersEXT(1, &surface->depth);
+    }
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, surface->fbo);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, surface->color);
+    glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA8, w, h);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+                                 GL_RENDERBUFFER_EXT, surface->color);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, surface->depth);
+    glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT, w, h);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT,
+                                 GL_RENDERBUFFER_EXT, surface->depth);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT,
+                                 GL_RENDERBUFFER_EXT, surface->depth);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, rb);
+    if (glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT) {
+        surface->offscreen = offscreen;
+        carbon_default_fbo = offscreen ? surface->fbo : 0;
+        surface->allocated_w = w;
+        surface->allocated_h = h;
+        MRC_LOGD("mom", "AGL render target %dx%d", w, h);
+    } else {
+        surface->allocated_w = surface->allocated_h = 0;
+    }
+    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, read && read != surface->fbo ? read : carbon_default_fbo);
+    glBindFramebufferEXT(GL_DRAW_FRAMEBUFFER_EXT, draw && draw != surface->fbo ? draw : carbon_default_fbo);
+}
+
+static void carbon_present(SDL_Window *win, size_t slot) {
+    struct carbon_surface *surface = &carbon_surfaces[slot];
+    int dw, dh, w = surface->allocated_w, h = surface->allocated_h;
+    SDL_GL_GetDrawableSize(win, &dw, &dh);
+    GLint read, draw;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_EXT, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT, &draw);
+    if (w && h && dw && dh) {
+        if (getenv("MOM_AGL_TRACE")) {
+            GLint buf, viewport[4];
+            glGetIntegerv(GL_DRAW_BUFFER, &buf);
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            MRC_LOGD("mom", "present %dx%d -> %dx%d read=%d draw=%d target=%d buf=%#x viewport=%dx%d error=%x",
+                     w, h, dw, dh, read, draw, surface->fbo, buf, viewport[2], viewport[3], glGetError());
+        }
+        glPushAttrib(GL_COLOR_BUFFER_BIT | GL_SCISSOR_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        if (!surface->offscreen) {
+            glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, 0);
+            glBindFramebufferEXT(GL_DRAW_FRAMEBUFFER_EXT, surface->fbo);
+            glBlitFramebufferEXT(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        glBindFramebufferEXT(GL_DRAW_FRAMEBUFFER_EXT, 0);
+        glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, surface->fbo);
+        glDrawBuffer(GL_BACK);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        double scale = MIN((double)dw / w, (double)dh / h);
+        int x = (dw - (int)round(w * scale)) / 2, y = (dh - (int)round(h * scale)) / 2;
+        glBlitFramebufferEXT(0, 0, w, h, x, y, dw - x, dh - y, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        if (getenv("MOM_AGL_TRACE")) MRC_LOGD("mom", "blit error=%x", glGetError());
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+    }
+    sdl_trace_frame(win);
+    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, read);
+    glBindFramebufferEXT(GL_DRAW_FRAMEBUFFER_EXT, draw);
+    if (w && h && dw && dh) glPopAttrib();
+}
 
 /* Legacy AGL exposes a GLI context word followed by the inline dispatch table. */
 static uint32_t agl_guest_context(mom_process_t *p, uint32_t token) {
@@ -100,6 +204,21 @@ static uint32_t agl_guest_context(mom_process_t *p, uint32_t token) {
     ENTRY(tex_envfv, TexEnvfv);
     ENTRY(tex_envf, TexEnvf);
     ENTRY(tex_image3D, TexImage3D);
+    ENTRY(tex_image1D, TexImage1D);
+    ENTRY(compressed_tex_image1D, CompressedTexImage1D);
+    ENTRY(compressed_tex_sub_image1D, CompressedTexSubImage1D);
+    ENTRY(compressed_tex_sub_image2D, CompressedTexSubImage2D);
+    ENTRY(compressed_tex_sub_image3D, CompressedTexSubImage3D);
+    ENTRY(copy_tex_image1D, CopyTexImage1D);
+    ENTRY(copy_tex_image2D, CopyTexImage2D);
+    ENTRY(copy_tex_sub_image1D, CopyTexSubImage1D);
+    ENTRY(copy_tex_sub_image2D, CopyTexSubImage2D);
+    ENTRY(copy_tex_sub_image3D, CopyTexSubImage3D);
+    ENTRY(tex_sub_image1D, TexSubImage1D);
+    ENTRY(tex_sub_image3D, TexSubImage3D);
+    ENTRY(get_tex_image, GetTexImage);
+    ENTRY(draw_elements, DrawElements);
+    ENTRY(read_pixels, ReadPixels);
     ENTRY(blend_equation, BlendEquation);
     ENTRY(translatef, Translatef);
     ENTRY(scalef, Scalef);
@@ -170,7 +289,11 @@ static void carbon_reset(void) {
     mouse_origin[0] = mouse_origin[1] = 0;
     memset(agl_contexts, 0, sizeof(agl_contexts));
     memset(agl_drawables, 0, sizeof(agl_drawables));
+    memset(carbon_surfaces, 0, sizeof(carbon_surfaces));
     carbon_shown_window = 0;
+    carbon_mode = 0;
+    carbon_default_fbo = 0;
+    carbon_fps = getenv("MOM_FPS") ? atoi(getenv("MOM_FPS")) : 0;
     graphics_window = 0;
     key_dialog = 0;
     memset(key_fields, 0, sizeof(key_fields));
@@ -200,6 +323,34 @@ static SDL_Window *carbon_window(const mom_process_t *p, uint64_t token) {
     return NULL;
 }
 
+static void carbon_fit_window(SDL_Window *win, int width, int height) {
+    if (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) return;
+    SDL_Rect area;
+    int display = SDL_GetWindowDisplayIndex(win);
+    if (SDL_GetDisplayUsableBounds(display, &area)) return;
+    int top = 0, left = 0, bottom = 0, right = 0;
+    SDL_GetWindowBordersSize(win, &top, &left, &bottom, &right);
+    int avail_w = MAX(1, area.w - left - right);
+    int avail_h = MAX(1, area.h - MAX(36, top) - bottom);
+    double scale = MIN(1., MIN((double)avail_w / width, (double)avail_h / height));
+    int w = round(width * scale), h = round(height * scale);
+    SDL_SetWindowSize(win, w, h);
+    SDL_SetWindowPosition(win, area.x + left + (avail_w - w) / 2,
+                          area.y + MAX(36, top) + (avail_h - h) / 2);
+}
+
+static void carbon_mouse_point(mom_process_t *p, int *x, int *y) {
+    size_t slot;
+    SDL_Window *win = carbon_window(p, carbon_shown_window);
+    if (!win || !find_handle(p, carbon_shown_window, &slot)) return;
+    int w = carbon_surfaces[slot].width, h = carbon_surfaces[slot].height, ww, wh;
+    SDL_GetWindowSize(win, &ww, &wh);
+    if (!w || !h || !ww || !wh) return;
+    double scale = MIN((double)ww / w, (double)wh / h);
+    *x = MAX(0, MIN(w - 1, (int)((*x - (ww - w * scale) / 2) / scale)));
+    *y = MAX(0, MIN(h - 1, (int)((*y - (wh - h * scale) / 2) / scale)));
+}
+
 static uint32_t carbon_create_window(mom_process_t *p, int width, int height, int hidden) {
     if (!carbon_init_sdl()) return 0;
     if (width < 64) width = 800;
@@ -207,12 +358,16 @@ static uint32_t carbon_create_window(mom_process_t *p, int width, int height, in
     if (width > 4096) width = 4096;
     if (height > 4096) height = 4096;
     SDL_Window *win = SDL_CreateWindow("Halo", SDL_WINDOWPOS_UNDEFINED,
-                                       SDL_WINDOWPOS_UNDEFINED, width, height,
-                                       SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
+                                       SDL_WINDOWPOS_UNDEFINED, 640, 480,
+                                       SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
                                        (hidden ? SDL_WINDOW_HIDDEN : 0));
     if (!win) return 0;
+    carbon_fit_window(win, width, height);
     uint32_t token = sdl_wrap(p, win, HANDLE_WINDOW);
     if (token) {
+        size_t slot;
+        if (find_handle(p, token, &slot))
+            carbon_surfaces[slot] = (struct carbon_surface){width, height};
         carbon_current_window = token;
         carbon_port_token = token;
     }
@@ -358,6 +513,13 @@ static uint32_t carbon_translate_event(mom_process_t *p, const SDL_Event *event)
     switch (event->type) {
     case SDL_KEYDOWN:
     case SDL_KEYUP:
+        if (event->key.keysym.sym == SDLK_F11) {
+            SDL_Window *win = carbon_window(p, carbon_shown_window);
+            if (win && event->type == SDL_KEYDOWN && !event->key.repeat)
+                SDL_SetWindowFullscreen(win, SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN
+                                                 ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+            return 0;
+        }
         words[0] = CEVENT_CLASS_KEYBOARD;
         words[1] = event->type == SDL_KEYUP ? 3 : event->key.repeat ? 2 : 1;
         words[4] = carbon_mac_keycode(event->key.keysym.scancode);
@@ -396,6 +558,7 @@ static uint32_t carbon_translate_event(mom_process_t *p, const SDL_Event *event)
     }
     uint32_t token = bridge_malloc(p, CEVENT_SIZE + 16);
     if (!token) return 0;
+    if (words[0] == CEVENT_CLASS_MOUSE) carbon_mouse_point(p, &x, &y);
     words[2] = carbon_ticks();
     words[3] = (uint32_t)(uint16_t)x << 16 | (uint16_t)y;
     uint16_t mods = carbon_modifiers();
@@ -505,7 +668,11 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
     case QD_GET_PORT_BOUNDS: {
         SDL_Window *win = carbon_window(p, a[0]);
         int w = 800, h = 600;
-        if (win) SDL_GetWindowSize(win, &w, &h);
+        size_t slot;
+        if (win && find_handle(p, a[0], &slot)) {
+            w = carbon_surfaces[slot].width;
+            h = carbon_surfaces[slot].height;
+        }
         carbon_write_rect(p, a[1], 0, 0, h, w);
         return 0;
     }
@@ -605,7 +772,11 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         int x = 0, y = 0, w = 800, h = 600;
         if (win) {
             SDL_GetWindowPosition(win, &x, &y);
-            SDL_GetWindowSize(win, &w, &h);
+            size_t slot;
+            if (find_handle(p, a[0], &slot)) {
+                w = carbon_surfaces[slot].width;
+                h = carbon_surfaces[slot].height;
+            }
         }
         carbon_write_rect(p, a[2], y, x, y + h, x + w);
         return 0;
@@ -613,8 +784,16 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
     case WIN_SET_BOUNDS: {
         SDL_Window *win = carbon_window(p, a[0]);
         int16_t r[4];
-        if (win && mom_process_read(p, a[2], r, sizeof(r)) == MRC_OK)
-            SDL_SetWindowSize(win, MAX(64, r[3] - r[1]), MAX(64, r[2] - r[0]));
+        size_t slot;
+        if (win && find_handle(p, a[0], &slot) && !mom_process_read(p, a[2], r, sizeof(r))) {
+            int w = MAX(64, r[3] - r[1]), h = MAX(64, r[2] - r[0]);
+            carbon_surfaces[slot].width = w;
+            carbon_surfaces[slot].height = h;
+            carbon_fit_window(win, w, h);
+            size_t context;
+            if (agl_slot(carbon_current_gl, &context) && agl_drawables[context] == a[0])
+                carbon_target(p, context);
+        }
         return 0;
     }
     case WIN_SET_TITLE: {
@@ -935,7 +1114,10 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
             mouse_origin[1] = (int16_t)(mouse_origin[1] + (int16_t)y);
             x = mouse_origin[0];
             y = mouse_origin[1];
-        } else if (carbon_init_sdl()) SDL_GetMouseState(&x, &y);
+        } else if (carbon_init_sdl()) {
+            SDL_GetMouseState(&x, &y);
+            carbon_mouse_point(p, &x, &y);
+        }
         if (op == KEY_GLOBAL_MOUSE && carbon_frame && replay_frame != carbon_frame) {
             replay_frame = carbon_frame;
             const char *moves = getenv("MOM_CARBON_MOUSE");
@@ -1081,6 +1263,7 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
             bridge_free(p, agl_contexts[slot]);
             agl_contexts[slot] = 0;
             agl_drawables[slot] = 0;
+            carbon_surfaces[slot] = (struct carbon_surface){0};
             SDL_GL_DeleteContext(handles[slot].object);
             handles[slot] = (bridge_handle_t){0};
             if (carbon_current_gl == a[0]) carbon_current_gl = 0;
@@ -1091,6 +1274,7 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
     case AGL_SET_CURRENT: {
         if (!a[0]) {
             SDL_GL_MakeCurrent(NULL, NULL);
+            carbon_default_fbo = 0;
             carbon_current_gl = 0;
             return 1;
         }
@@ -1099,6 +1283,7 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         SDL_Window *win = carbon_window(p, agl_drawables[slot]);
         if (!win || SDL_GL_MakeCurrent(win, handles[slot].object) != 0) return 0;
         carbon_current_gl = a[0];
+        carbon_target(p, slot);
         return 1;
     }
     case AGL_GET_CURRENT:
@@ -1111,6 +1296,7 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         if (win && carbon_current_gl == a[0] &&
             SDL_GL_MakeCurrent(win, handles[slot].object) != 0) return 0;
         agl_drawables[slot] = a[1];
+        if (win && carbon_current_gl == a[0]) carbon_target(p, slot);
         return 1;
     }
     case AGL_GET_DRAWABLE: {
@@ -1147,15 +1333,32 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         if (!agl_slot(a[0], &slot)) return 0;
         SDL_Window *win = carbon_window(p, agl_drawables[slot]);
         if (win) {
-            sdl_trace_frame(win);
+            if (!carbon_surfaces[slot].presented) {
+                carbon_surfaces[slot].presented = 1;
+                const char *full = getenv("MOM_FULLSCREEN");
+                if (full && !strcmp(full, "1"))
+                    SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+            }
+            carbon_present(win, slot);
+            if (carbon_fps > 0 && carbon_fps <= 1000) {
+                uint64_t now = SDL_GetPerformanceCounter(), freq = SDL_GetPerformanceFrequency();
+                uint64_t next = carbon_surfaces[slot].last_swap + freq / carbon_fps;
+                if (next > now) usleep((next - now) * 1000000 / freq);
+                carbon_surfaces[slot].last_swap = SDL_GetPerformanceCounter();
+            }
             SDL_GL_SwapWindow(win);
         }
         return win != NULL;
     }
     case AGL_SET_INT:
+        if (a[1] == 222) {
+            int interval;
+            if (mom_process_read(p, a[2], &interval, 4)) return 0;
+            return SDL_GL_SetSwapInterval(interval) == 0;
+        }
         return 1;
     case AGL_GET_INT: {
-        uint32_t value = 1;
+        uint32_t value = a[1] == 222 ? SDL_GL_GetSwapInterval() : 1;
         return !mom_process_write(p, a[2], &value, 4);
     }
     case AGL_ERROR:
@@ -1194,6 +1397,54 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
     case SOUND_QUEUE:
     case SOUND_NOW:
         return sound_command(p, op, a);
+    case DM_UPP: return a[0];
+    case DM_UPP_FREE: return 0;
+    case DM_LIST: {
+        uint32_t list = bridge_malloc(p, 192), count = SDL_arraysize(video_modes);
+        if (!list) return memFullErr;
+        MRC_LOGD("mom", "Carbon display modes: %u", count);
+        if (mom_process_write(p, a[3], &count, 4) || mom_process_write(p, a[4], &list, 4)) {
+            bridge_free(p, list);
+            return paramErr;
+        }
+        return noErr;
+    }
+    case DM_INDEX: {
+        if (!a[3] || a[1] >= SDL_arraysize(video_modes)) return 0;
+        uint32_t list = a[0], i = a[1];
+        /* DMDisplayModeListEntryRec, VDSwitchInfo, depth block and VPBlock. */
+        uint32_t data[48] = {0};
+        data[2] = list + 32;
+        data[4] = list + 64;
+        data[9] = i + 1;
+        data[10] = video_modes[i][0];
+        data[11] = video_modes[i][1];
+        data[12] = 60 << 16;
+        data[16] = 1;
+        data[17] = list + 80;
+        data[21] = list + 112;
+        data[36] = 32;
+        return mom_process_write(p, list, data, sizeof(data)) ? 0 : list;
+    }
+    case DM_FREE: bridge_free(p, a[0]); return noErr;
+    case MODE_CURRENT:
+        return carbon_mode ? carbon_mode : borrowed_object(p, CGDisplayCurrentMode(a[0]));
+    case MODE_SET:
+        carbon_mode = a[1];
+        return noErr;
+    case MODE_RATE:
+    case MODE_BEST: {
+        uint32_t exact = a[4];
+        if (op == MODE_RATE && mom_process_read(p, a[5] + 4, &exact, 4)) return 0;
+        for (unsigned i = 0; i < SDL_arraysize(video_modes); ++i) {
+            if (a[2] != video_modes[i][0] || a[3] != video_modes[i][1]) continue;
+            uint8_t match = 1;
+            if (exact) mom_process_write(p, exact, &match, 1);
+            MRC_LOGD("mom", "Carbon mode %dx%d", video_modes[i][0], video_modes[i][1]);
+            return i + 2;
+        }
+        return 0;
+    }
     case SCREEN_DEVICE:
     case SCREEN_FIRST:
         if (!screen_device) {
@@ -1208,6 +1459,8 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         return mom_process_write(p, a[1], &screen_device, 4) ? paramErr : noErr;
     case SCREEN_ID: {
         uint32_t display = CGMainDisplayID();
+        /* Classic Display Manager reserves 1 for the invalid display. */
+        if (display == 1) display = 2;
         return mom_process_write(p, a[1], &display, 4) ? paramErr : noErr;
     }
     case SCREEN_NEXT:
@@ -1252,6 +1505,7 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         return a[0];
     }
     case CF_BOOLEAN_GET: {
+        if (guest_object(p, a[0]) == kCFBooleanTrue) return 1;
         uint64_t base = stub_base(p);
         for (size_t i = 0; i < GLOBAL_COUNT; i++)
             if (host_constant(i) == kCFBooleanTrue)

@@ -47,6 +47,28 @@ static void sdl_trace_frame(SDL_Window *window) {
              width, height, different, hash);
 }
 
+static uint32_t sdl_watch, sdl_watch_data;
+
+static void sdl_close_input(enum handle_kind kind, void *object) {
+    if (kind == HANDLE_PAD) SDL_GameControllerClose(object);
+    if (kind == HANDLE_JOY) SDL_JoystickClose(object);
+    if (kind == HANDLE_HAPTIC) SDL_HapticClose(object);
+}
+
+static void sdl_clear_input(uint32_t flags) {
+    if (flags & SDL_INIT_EVENTS) sdl_watch = sdl_watch_data = 0;
+    for (int kind = HANDLE_HAPTIC; kind >= HANDLE_PAD; --kind) {
+        if (!(flags & SDL_INIT_JOYSTICK) &&
+            !(kind == HANDLE_PAD && (flags & SDL_INIT_GAMECONTROLLER)) &&
+            !(kind == HANDLE_HAPTIC && (flags & SDL_INIT_HAPTIC))) continue;
+        for (size_t i = 0; i < HANDLE_COUNT; ++i) {
+            if (handles[i].kind != kind) continue;
+            sdl_close_input(kind, handles[i].object);
+            handles[i] = (bridge_handle_t){0};
+        }
+    }
+}
+
 static uint32_t sdl_wrap(mom_process_t *process, void *object, enum handle_kind kind) {
     if (!object) return 0;
     size_t slot = free_handle_slot();
@@ -55,7 +77,8 @@ static uint32_t sdl_wrap(mom_process_t *process, void *object, enum handle_kind 
         else if (kind == HANDLE_CURSOR) SDL_FreeCursor(object);
         else if (kind == HANDLE_RW) SDL_RWclose((SDL_RWops *)object);
         else if (kind == HANDLE_SURFACE) SDL_FreeSurface(object);
-        else SDL_DestroyWindow(object);
+        else if (kind == HANDLE_WINDOW) SDL_DestroyWindow(object);
+        else sdl_close_input(kind, object);
         return 0;
     }
     handles[slot] = (bridge_handle_t){kind, object};
@@ -141,6 +164,19 @@ static size_t sdl_event_bytes(uint32_t type) {
     case SDL_MOUSEBUTTONUP:
     case SDL_MOUSEWHEEL: return 28;
     case SDL_TEXTINPUT: return 44;
+    case SDL_JOYAXISMOTION:
+    case SDL_CONTROLLERAXISMOTION: return 20;
+    case SDL_JOYBALLMOTION: return 20;
+    case SDL_JOYHATMOTION:
+    case SDL_JOYBUTTONDOWN:
+    case SDL_JOYBUTTONUP:
+    case SDL_CONTROLLERBUTTONDOWN:
+    case SDL_CONTROLLERBUTTONUP: return 16;
+    case SDL_JOYDEVICEADDED:
+    case SDL_JOYDEVICEREMOVED:
+    case SDL_CONTROLLERDEVICEADDED:
+    case SDL_CONTROLLERDEVICEREMOVED:
+    case SDL_CONTROLLERDEVICEREMAPPED: return 12;
     default: return 0;
     }
 }
@@ -177,6 +213,65 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
     case HOST_SDL_InitSubSystem: return SDL_InitSubSystem(a[0]);
     case HOST_SDL_NumJoysticks: return SDL_NumJoysticks();
     case HOST_SDL_IsGameController: return SDL_IsGameController(a[0]);
+    case HOST_SDL_GameControllerOpen:
+        return sdl_wrap(process, SDL_GameControllerOpen(a[0]), HANDLE_PAD);
+    case HOST_SDL_JoystickOpen:
+        return sdl_wrap(process, SDL_JoystickOpen(a[0]), HANDLE_JOY);
+    case HOST_SDL_GameControllerGetJoystick:
+        /* The joystick is borrowed and shares the controller lifetime. */
+        return valid && handles[slot].kind == HANDLE_PAD ? a[0] : 0;
+    case HOST_SDL_JoystickInstanceID:
+    case HOST_SDL_HapticOpenFromJoystick: {
+        SDL_Joystick *joy = NULL;
+        if (valid && handles[slot].kind == HANDLE_PAD)
+            joy = SDL_GameControllerGetJoystick(handles[slot].object);
+        if (valid && handles[slot].kind == HANDLE_JOY) joy = handles[slot].object;
+        if (op == HOST_SDL_JoystickInstanceID) return joy ? SDL_JoystickInstanceID(joy) : -1;
+        return joy ? sdl_wrap(process, SDL_HapticOpenFromJoystick(joy), HANDLE_HAPTIC) : 0;
+    }
+    case HOST_SDL_GameControllerClose:
+    case HOST_SDL_JoystickClose:
+    case HOST_SDL_HapticClose: {
+        int kind = op == HOST_SDL_GameControllerClose ? HANDLE_PAD :
+                   op == HOST_SDL_JoystickClose ? HANDLE_JOY : HANDLE_HAPTIC;
+        if (valid && handles[slot].kind == kind) {
+            sdl_close_input(kind, handles[slot].object);
+            handles[slot] = (bridge_handle_t){0};
+        }
+        return 0;
+    }
+    case HOST_SDL_HapticRumbleInit:
+    case HOST_SDL_HapticRumblePlay:
+    case HOST_SDL_HapticRumbleStop:
+        if (!valid || handles[slot].kind != HANDLE_HAPTIC) return -1;
+        if (op == HOST_SDL_HapticRumbleInit) return SDL_HapticRumbleInit(handles[slot].object);
+        if (op == HOST_SDL_HapticRumbleStop) return SDL_HapticRumbleStop(handles[slot].object);
+        return SDL_HapticRumblePlay(handles[slot].object, float_from_word(a[1]), a[2]);
+    case HOST_SDL_JoystickGetDeviceGUID: {
+        SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(a[1]);
+        return copy_out(process, a[0], (const char *)&guid, sizeof(guid));
+    }
+    case HOST_SDL_JoystickGetGUIDString: {
+        uint32_t words[] = {a[0], a[1], a[2], a[3]};
+        SDL_JoystickGUID guid;
+        memcpy(&guid, words, sizeof(guid));
+        char *out = bridge_pointer(process, a[4], a[5], 1);
+        if (out && a[5] <= INT_MAX) SDL_JoystickGetGUIDString(guid, out, a[5]);
+        return 0;
+    }
+    case HOST_SDL_JoystickNameForIndex: {
+        const char *name = SDL_JoystickNameForIndex(a[0]);
+        if (!name) return 0;
+        size_t size = strlen(name) + 1;
+        return copy_out(process, bridge_malloc(process, size), name, size);
+    }
+    case HOST_SDL_AddEventWatch:
+        sdl_watch = a[0];
+        sdl_watch_data = a[1];
+        return 0;
+    case HOST_SDL_DelEventWatch:
+        if (sdl_watch == a[0] && sdl_watch_data == a[1]) sdl_watch = sdl_watch_data = 0;
+        return 0;
     case HOST_SDL_SetHint: {
         char *name = guest_string_copy(process, a[0], NULL);
         char *value = guest_string_copy(process, a[1], NULL);
@@ -195,10 +290,12 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
     case HOST_SDL_WasInit:
         return SDL_WasInit(a[0]);
     case HOST_SDL_Quit:
+        sdl_clear_input(SDL_INIT_EVERYTHING);
         sdl_clear_video();
         SDL_Quit();
         return 0;
     case HOST_SDL_QuitSubSystem:
+        sdl_clear_input(a[0]);
         if (a[0] & SDL_INIT_VIDEO) sdl_clear_video();
         SDL_QuitSubSystem(a[0]);
         return 0;
@@ -281,7 +378,13 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
         if (event.type == SDL_DROPFILE || event.type == SDL_DROPTEXT)
             SDL_free(event.drop.file);
         memcpy(guest, &event, bytes ? bytes : 8);
-        return mom_process_write(process, a[0], guest, sizeof(guest)) == MRC_OK;
+        if (mom_process_write(process, a[0], guest, sizeof(guest))) return 0;
+        if (sdl_watch && event.type >= SDL_JOYAXISMOTION && event.type <= SDL_CONTROLLERDEVICEREMAPPED) {
+            uint32_t callback[] = {sdl_watch, sdl_watch_data};
+            uint32_t addr = dummy_storage(process, "SDL event watch", sizeof(callback), NULL);
+            if (addr && !mom_process_write(process, addr, callback, sizeof(callback))) return addr;
+        }
+        return 1;
     }
     case HOST_SDL_GL_LoadLibrary: {
         char *path = guest_string_copy(process, a[0], NULL);
@@ -312,6 +415,10 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
         if (!thunk && n > 0 && n + 3 < (int)sizeof(symbol) && !strncmp(name, "gl", 2)) {
             memcpy(symbol + n, "EXT", 4);
             thunk = mom_i386_framework_symbol(process, symbol);
+            if (!thunk && strcmp(name, "glGetProgramiv")) {
+                memcpy(symbol + n, "ARB", 4);
+                thunk = mom_i386_framework_symbol(process, symbol);
+            }
         }
         if (!thunk) MRC_LOGD("mom", "no guest GL thunk for %s", name);
         free(name);

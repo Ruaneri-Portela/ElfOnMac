@@ -548,8 +548,12 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                     process->return_stub,
                     (uint32_t)((uintptr_t)process->return_stub - window));
         }
-        if (mprotect(process->return_stub, process->return_stub_size,
-                     PROT_READ | PROT_EXEC) != 0) {
+        /* Code below HANDLE_OFFSET is executable; handle table and the 7th-arg
+         * scratch slot live at/above HANDLE_OFFSET and must stay writable. */
+        size_t rx_size = process->return_stub_size;
+        if (guest_32bit && window_mode && rx_size > MOM_I386_HANDLE_OFFSET)
+            rx_size = MOM_I386_HANDLE_OFFSET;
+        if (mprotect(process->return_stub, rx_size, PROT_READ | PROT_EXEC) != 0) {
             mom_process_destroy(process);
             return MRC_ERR_PERM;
         }

@@ -29,6 +29,8 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <errno.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <limits.h>
 #include <locale.h>
 #include <wchar.h>
@@ -58,8 +60,8 @@ enum {
     THUNK_BASE_BYTES = 16, /* save + mov eax + int + restore */
     RETURN_FIXUP_BYTES = 6,
     GLOBAL_OFFSET = 0xE00,
-    HANDLE_OFFSET = 0xF00,
-    HANDLE_COUNT = 64,
+    HANDLE_OFFSET = MOM_I386_LAZY_OFFSET - 4096,
+    HANDLE_COUNT = 1024,
     SCRATCH_OFFSET = 8,
     RUNE_OFFSET = 0x1000,
     SCAN_OFFSET = 0x1c80,
@@ -233,7 +235,7 @@ enum framework_call {
     C_EXIT,
     GXX_PERSONALITY,
     CXA_ATEXIT,
-    CXA_GUARD_ACQUIRE,
+    CXA_GUARD_ACQUIRE, CXA_ALLOC_EXC, CXA_FREE_EXC,
     CXA_GUARD_RELEASE,
     CXA_GUARD_ABORT,
     THREAD_SELF,
@@ -312,6 +314,7 @@ enum framework_call {
     AGL_CHOOSE, AGL_CREATE, AGL_DESTROY, AGL_SET_CURRENT, AGL_GET_CURRENT,
     AGL_SET_DRAWABLE, AGL_GET_DRAWABLE, AGL_SWAP, AGL_SET_INT, AGL_GET_INT,
     SCREEN_FIRST, SCREEN_NEXT, SCREEN_ID, SCREEN_DEVICE, RENDERER_FREE,
+    DM_LIST, DM_INDEX, DM_FREE, DM_UPP, DM_UPP_FREE, MODE_BEST, MODE_RATE, MODE_CURRENT, MODE_SET,
     SOUND_NEW, SOUND_DISPOSE, SOUND_STATUS, SOUND_QUEUE, SOUND_NOW,
     KEY_TRANSLATE, MOUSE_WARP,
     KEY_MODIFIERS, KEY_BUTTON,
@@ -330,6 +333,7 @@ enum framework_call {
     MOD_NEXT,
     CARBON_END,
     C_SELECT,
+    C_SOCKETPAIR, C_POLL, C_SEND, C_RECV,
     C_TCGETATTR,
     C_TCSETATTR,
     C_ICONV_OPEN,
@@ -351,13 +355,19 @@ enum framework_call {
     C_FPRINTF,
     C_SWSCANF,
     C_SSCANF,
+    C_MKTIME, C_VPRINTF, C_PUTS, C_LOCALTIME_R, C_LOCALTIME, C_GMTIME_R, C_GMTIME,
     C_ALPHASORT,
     C_SCANDIR,
     CPP_IO_INIT,
     CPP_IO_FINI,
     CPP_BAD_ALLOC_DESTROY,
     CPP_BAD_ALLOC_DELETE,
-    CPP_BAD_ALLOC_WHAT,
+    CPP_BAD_ALLOC_WHAT, CPP_STRING_DESTROY, CPP_STRING_INIT, TLV_BOOTSTRAP,
+    CPP_STR_CAP, CPP_STR_APPEND, CPP_STR_APPEND_N, CPP_STR_COPY, CPP_STR_RESIZE,
+    CPP_STR_ASSIGN, CPP_STR_RESERVE, CPP_STR_PUSH, CPP_STR_ASSIGN_N, CPP_STR_SUBSTR,
+    CPP_STR_ASSIGN_CSTR, CPP_STR_APPEND_FILL, CPP_STR_RFIND, CPP_STR_COMPARE_CSTR, CPP_STR_AT,
+    CPP_NEXT_PRIME, CPP_STR_COMPARE, OS_BARRIER,
+    CPP_STEADY, CPP_SYSTEM, CPP_WAIT, CPP_RECURSIVE, THREAD_EQUAL,
     CPP_EXCHANGE_ADD,
     CPP_SET_NEW_HANDLER,
     CPP_UNCAUGHT,
@@ -422,6 +432,12 @@ enum framework_call {
     DISPLAY_ACTIVE,
     DISPLAY_PORT,
     DISPLAY_MAIN,
+    DISPLAY_WIDE, DISPLAY_HIGH,
+    DISPLAY_MODES, CG_COLORSPACE_RGB, CG_COLORSPACE_RELEASE, CG_BITMAP_CREATE,
+    CG_BITMAP_GET_DATA, CG_CONTEXT_CLEAR_RECT, CG_CONTEXT_FLUSH, CG_CONTEXT_RELEASE,
+    CG_CTX_SET_ALLOW_AA, CG_CTX_SET_LINE_WIDTH, CG_CTX_SET_RGB_STROKE,
+    CG_CTX_SET_SHOULD_AA, CG_CTX_SET_TEXT_MODE,
+    CF_STRING_CREATE_WITH_BYTES, CF_CHARSET_PREDEFINED, CF_CHARSET_IS_LONG_MEMBER,
     DISPLAY_ACTIVE_LIST, VM_MAP, VM_UNMAP,
     DISPLAY_TRANSFER,
     DISPLAY_MASK,
@@ -457,7 +473,11 @@ enum framework_call {
     FONT_CREATE, FONT_NOP, FONT_DRAW, FONT_ABC, FONT_HEIGHT, FONT_ASCENT,
     FONT_MAX, FONT_FLAGS, FONT_UNDERLINE, FONT_NAME, FONT_WEIGHT, FONT_KERN, FONT_VALID,
     FS_PATH_MAKE_REF,
-    ATS_ACTIVATE_FILE,
+    ATS_ACTIVATE_FILE, ATS_FONT_FIND_NAME, ATS_FONT_FIND_PS, ATS_FONT_HMETRICS,
+    ATS_FONT_VMETRICS, ATSU_CREATE_STYLE, ATSU_DISPOSE_STYLE, ATSU_SET_ATTRIBUTES,
+    ATSU_CREATE_LAYOUT, ATSU_DISPOSE_LAYOUT, ATSU_SET_TEXT_PTR, ATSU_SET_RUN_STYLE,
+    ATSU_SET_CONTROLS, ATSU_SET_TRANSIENT, ATSU_GET_BOUNDS, ATSU_GLYPH_IDEAL,
+    ATSU_GLYPH_SCREEN, ATSU_DIRECT_DATA, ATSU_DIRECT_RELEASE, ATSU_DRAW_TEXT,
     CGL_CURRENT,
     CGL_SET_CURRENT,
     CGL_PARAM,
@@ -698,6 +718,8 @@ static const struct {
     [GXX_PERSONALITY] = {"___gxx_personality_v0", 6, RET_INT},
     [CXA_ATEXIT] = {"___cxa_atexit", 3, RET_INT},
     [CXA_GUARD_ACQUIRE] = {"___cxa_guard_acquire", 1, RET_INT},
+    [CXA_ALLOC_EXC] = {"___cxa_allocate_exception", 1, RET_INT},
+    [CXA_FREE_EXC] = {"___cxa_free_exception", 1, RET_INT},
     [CXA_GUARD_RELEASE] = {"___cxa_guard_release", 1, RET_INT},
     [CXA_GUARD_ABORT] = {"___cxa_guard_abort", 1, RET_INT},
     [THREAD_SELF] = {"_pthread_self", 0, RET_INT},
@@ -713,7 +735,7 @@ static const struct {
     [MUTEX_TRY] = {"_pthread_mutex_trylock", 1, RET_INT},
     [MUTEX_UNLOCK] = {"_pthread_mutex_unlock", 1, RET_INT},
     [MUTEX_DESTROY] = {"_pthread_mutex_destroy", 1, RET_INT},
-    [C_USLEEP] = {"_usleep", 1, RET_INT},
+    [C_USLEEP] = {"_usleep", 1, RET_CONTEXT},
     [C_GETPID] = {"_getpid", 0, RET_INT},
     [C_TIME] = {"_time", 1, RET_INT},
     [C_RAND] = {"_rand", 0, RET_INT},
@@ -868,6 +890,15 @@ static const struct {
     [AGL_VERSION] = {"_aglGetVersion", 2, RET_INT},
     [AGL_NEXT_RENDERER] = {"_aglNextRendererInfo", 1, RET_INT},
     [SCREEN_FIRST] = {"_DMGetFirstScreenDevice", 1, RET_INT},
+    [DM_LIST] = {"_DMNewDisplayModeList", 5, RET_INT},
+    [DM_INDEX] = {"_DMGetIndexedDisplayModeFromList", 5, RET_INT},
+    [DM_FREE] = {"_DMDisposeList", 1, RET_INT},
+    [DM_UPP] = {"_NewDMDisplayModeListIteratorUPP", 1, RET_INT},
+    [DM_UPP_FREE] = {"_DisposeDMDisplayModeListIteratorUPP", 1, RET_INT},
+    [MODE_BEST] = {"_CGDisplayBestModeForParameters", 5, RET_INT},
+    [MODE_RATE] = {"_CGDisplayBestModeForParametersAndRefreshRate", 6, RET_INT},
+    [MODE_CURRENT] = {"_CGDisplayCurrentMode", 1, RET_INT},
+    [MODE_SET] = {"_CGDisplaySwitchToMode", 2, RET_INT},
     [SOUND_NEW] = {"_SndNewChannel", 4, RET_INT},
     [KEY_TRANSLATE] = {"_KeyTranslate", 3, RET_INT},
     [KEY_MODIFIERS] = {"_GetCurrentEventKeyModifiers", 0, RET_INT},
@@ -922,6 +953,10 @@ static const struct {
     [HANDLER_UPP] = {"_NewEventHandlerUPP", 1, RET_INT},
     [MOD_NEXT] = {"_mom_mod_next", 1, RET_INT},
     [C_SELECT] = {"_select$DARWIN_EXTSN", 5, RET_INT},
+    [C_SOCKETPAIR] = {"_socketpair", 4, RET_INT},
+    [C_POLL] = {"_poll", 3, RET_CONTEXT},
+    [C_SEND] = {"_send", 4, RET_INT},
+    [C_RECV] = {"_recv", 4, RET_INT},
     [C_TCGETATTR] = {"_tcgetattr", 2, RET_INT},
     [C_TCSETATTR] = {"_tcsetattr", 3, RET_INT},
     [C_ICONV_OPEN] = {"_iconv_open", 2, RET_INT},
@@ -943,11 +978,46 @@ static const struct {
     [C_FPRINTF] = {"_fprintf", 3, RET_INT},
     [C_SWSCANF] = {"_swscanf", 3, RET_INT},
     [C_SSCANF] = {"_sscanf", 3, RET_INT},
+    [C_MKTIME] = {"_mktime", 1, RET_INT},
+    [C_VPRINTF] = {"_vprintf", 2, RET_INT},
+    [C_PUTS] = {"_puts", 1, RET_INT},
+    [C_LOCALTIME_R] = {"_localtime_r", 2, RET_INT},
+    [C_LOCALTIME] = {"_localtime", 1, RET_INT},
+    [C_GMTIME_R] = {"_gmtime_r", 2, RET_INT},
+    [C_GMTIME] = {"_gmtime", 1, RET_INT},
     [C_ALPHASORT] = {"_alphasort$INODE64", 2, RET_INT},
     [C_SCANDIR] = {"_scandir$INODE64", 3, RET_INT},
     [CPP_IO_INIT] = {"__ZNSt8ios_base4InitC1Ev", 1, RET_INT},
     [CPP_IO_FINI] = {"__ZNSt8ios_base4InitD1Ev", 1, RET_INT},
     [CPP_BAD_ALLOC_DESTROY] = {"__ZNSt9bad_allocD1Ev", 1, RET_INT},
+    [TLV_BOOTSTRAP] = {"__tlv_bootstrap", 1, RET_INT},
+    [CPP_NEXT_PRIME] = {"__ZNSt3__112__next_primeEm", 1, RET_INT},
+    [CPP_STR_COMPARE] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", 5, RET_INT},
+    [OS_BARRIER] = {"_OSMemoryBarrier", 0, RET_INT},
+    [CPP_STEADY] = {"__ZNSt3__16chrono12steady_clock3nowEv", 0, RET_U64},
+    [CPP_SYSTEM] = {"__ZNSt3__16chrono12system_clock3nowEv", 0, RET_U64},
+    [CPP_WAIT] = {"__ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILx1ELx1000000000EEEEEEE", 4, RET_CONTEXT},
+    [CPP_RECURSIVE] = {"__ZNSt3__115recursive_mutexC1Ev", 1, RET_INT},
+    [THREAD_EQUAL] = {"_pthread_equal", 2, RET_INT},
+#define LIBCPP_STR "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE"
+    [CPP_STR_CAP] = {LIBCPP_STR "6__initEPKcmm", 4, RET_INT},
+    [CPP_STR_APPEND] = {LIBCPP_STR "6appendEPKc", 2, RET_INT},
+    [CPP_STR_APPEND_N] = {LIBCPP_STR "6appendEPKcm", 3, RET_INT},
+    [CPP_STR_COPY] = {LIBCPP_STR "C1ERKS5_", 2, RET_INT},
+    [CPP_STR_SUBSTR] = {LIBCPP_STR "C1ERKS5_mmRKS4_", 5, RET_INT},
+    [CPP_STR_RESIZE] = {LIBCPP_STR "6resizeEmc", 3, RET_INT},
+    [CPP_STR_ASSIGN] = {LIBCPP_STR "aSERKS5_", 2, RET_INT},
+    [CPP_STR_ASSIGN_N] = {LIBCPP_STR "6assignEPKcm", 3, RET_INT},
+    [CPP_STR_ASSIGN_CSTR] = {LIBCPP_STR "6assignEPKc", 2, RET_INT},
+    [CPP_STR_APPEND_FILL] = {LIBCPP_STR "6appendEmc", 3, RET_INT},
+    [CPP_STR_RFIND] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEcm", 3, RET_INT},
+    [CPP_STR_COMPARE_CSTR] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc", 2, RET_INT},
+    [CPP_STR_AT] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", 2, RET_INT},
+    [CPP_STR_RESERVE] = {LIBCPP_STR "7reserveEm", 2, RET_INT},
+    [CPP_STR_PUSH] = {LIBCPP_STR "9push_backEc", 2, RET_INT},
+#undef LIBCPP_STR
+    [CPP_STRING_DESTROY] = {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", 1, RET_INT},
+    [CPP_STRING_INIT] = {"__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm", 3, RET_INT},
     [CPP_BAD_ALLOC_DELETE] = {"__ZNSt9bad_allocD0Ev", 1, RET_INT},
     [CPP_BAD_ALLOC_WHAT] = {"__ZNKSt9bad_alloc4whatEv", 1, RET_INT},
     [CPP_EXCHANGE_ADD] = {"__ZN9__gnu_cxx18__exchange_and_addEPVii", 2, RET_INT},
@@ -1016,6 +1086,24 @@ static const struct {
     [DISPLAY_ACTIVE] = {"_CGDisplayIsActive", 1, RET_INT},
     [DISPLAY_PORT] = {"_CGDisplayIOServicePort", 1, RET_INT},
     [DISPLAY_MAIN] = {"_CGMainDisplayID", 0, RET_INT},
+    [DISPLAY_WIDE] = {"_CGDisplayPixelsWide", 1, RET_INT},
+    [DISPLAY_HIGH] = {"_CGDisplayPixelsHigh", 1, RET_INT},
+    [DISPLAY_MODES] = {"_CGDisplayAvailableModes", 1, RET_INT},
+    [CG_COLORSPACE_RGB] = {"_CGColorSpaceCreateDeviceRGB", 0, RET_INT},
+    [CG_COLORSPACE_RELEASE] = {"_CGColorSpaceRelease", 1, RET_INT},
+    [CG_BITMAP_CREATE] = {"_CGBitmapContextCreate", 7, RET_INT},
+    [CG_BITMAP_GET_DATA] = {"_CGBitmapContextGetData", 1, RET_INT},
+    [CG_CONTEXT_CLEAR_RECT] = {"_CGContextClearRect", 5, RET_INT},
+    [CG_CONTEXT_FLUSH] = {"_CGContextFlush", 1, RET_INT},
+    [CG_CONTEXT_RELEASE] = {"_CGContextRelease", 1, RET_INT},
+    [CG_CTX_SET_ALLOW_AA] = {"_CGContextSetAllowsAntialiasing", 2, RET_INT},
+    [CG_CTX_SET_LINE_WIDTH] = {"_CGContextSetLineWidth", 2, RET_INT},
+    [CG_CTX_SET_RGB_STROKE] = {"_CGContextSetRGBStrokeColor", 5, RET_INT},
+    [CG_CTX_SET_SHOULD_AA] = {"_CGContextSetShouldAntialias", 2, RET_INT},
+    [CG_CTX_SET_TEXT_MODE] = {"_CGContextSetTextDrawingMode", 2, RET_INT},
+    [CF_STRING_CREATE_WITH_BYTES] = {"_CFStringCreateWithBytes", 5, RET_INT},
+    [CF_CHARSET_PREDEFINED] = {"_CFCharacterSetGetPredefined", 1, RET_INT},
+    [CF_CHARSET_IS_LONG_MEMBER] = {"_CFCharacterSetIsLongCharacterMember", 2, RET_INT},
     [DISPLAY_ACTIVE_LIST] = {"_CGGetActiveDisplayList", 3, RET_INT},
     [VM_MAP] = {"_mmap", 6, RET_INT},
     [VM_UNMAP] = {"_munmap", 2, RET_INT},
@@ -1085,6 +1173,25 @@ static const struct {
     [FONT_VALID] = {"", 1, RET_INT},
     [FS_PATH_MAKE_REF] = {"_FSPathMakeRef", 3, RET_INT},
     [ATS_ACTIVATE_FILE] = {"_ATSFontActivateFromFileReference", 6, RET_INT},
+    [ATS_FONT_FIND_NAME] = {"_ATSFontFindFromName", 2, RET_INT},
+    [ATS_FONT_FIND_PS] = {"_ATSFontFindFromPostScriptName", 2, RET_INT},
+    [ATS_FONT_HMETRICS] = {"_ATSFontGetHorizontalMetrics", 3, RET_INT},
+    [ATS_FONT_VMETRICS] = {"_ATSFontGetVerticalMetrics", 3, RET_INT},
+    [ATSU_CREATE_STYLE] = {"_ATSUCreateStyle", 1, RET_INT},
+    [ATSU_DISPOSE_STYLE] = {"_ATSUDisposeStyle", 1, RET_INT},
+    [ATSU_SET_ATTRIBUTES] = {"_ATSUSetAttributes", 5, RET_INT},
+    [ATSU_CREATE_LAYOUT] = {"_ATSUCreateTextLayout", 1, RET_INT},
+    [ATSU_DISPOSE_LAYOUT] = {"_ATSUDisposeTextLayout", 1, RET_INT},
+    [ATSU_SET_TEXT_PTR] = {"_ATSUSetTextPointerLocation", 5, RET_INT},
+    [ATSU_SET_RUN_STYLE] = {"_ATSUSetRunStyle", 4, RET_INT},
+    [ATSU_SET_CONTROLS] = {"_ATSUSetLayoutControls", 5, RET_INT},
+    [ATSU_SET_TRANSIENT] = {"_ATSUSetTransientFontMatching", 2, RET_INT},
+    [ATSU_GET_BOUNDS] = {"_ATSUGetUnjustifiedBounds", 2, RET_INT},
+    [ATSU_GLYPH_IDEAL] = {"_ATSUGlyphGetIdealMetrics", 4, RET_INT},
+    [ATSU_GLYPH_SCREEN] = {"_ATSUGlyphGetScreenMetrics", 4, RET_INT},
+    [ATSU_DIRECT_DATA] = {"_ATSUDirectGetLayoutDataArrayPtrFromTextLayout", 3, RET_INT},
+    [ATSU_DIRECT_RELEASE] = {"_ATSUDirectReleaseLayoutDataArrayPtr", 2, RET_INT},
+    [ATSU_DRAW_TEXT] = {"_ATSUDrawText", 5, RET_INT},
     [CGL_CURRENT] = {"_CGLGetCurrentContext", 0, RET_INT},
     [CGL_SET_CURRENT] = {"_CGLSetCurrentContext", 1, RET_INT},
     [CGL_PARAM] = {"_CGLGetParameter", 3, RET_INT},
@@ -1227,9 +1334,9 @@ int mom_i386_steam_load(const char *directory) {
         steam_functions[i - STEAM_INIT] = dlsym(steam_library, calls[i].name + 1);
     return steam_functions[0] != NULL;
 }
-_Static_assert(GLOBAL_OFFSET + 4 * GLOBAL_COUNT <= HANDLE_OFFSET,
+_Static_assert(GLOBAL_OFFSET + 4 * GLOBAL_COUNT <= RUNE_OFFSET,
                "framework globals overlap handles");
-_Static_assert(HANDLE_OFFSET + 4 * HANDLE_COUNT <= 4096,
+_Static_assert(HANDLE_OFFSET + 4 * HANDLE_COUNT <= MOM_I386_LAZY_OFFSET,
                "framework handles exceed the stub page");
 
 enum handle_kind {
@@ -1243,6 +1350,7 @@ enum handle_kind {
     HANDLE_RW,
     HANDLE_SURFACE,
     HANDLE_GL,
+    HANDLE_PAD, HANDLE_JOY, HANDLE_HAPTIC,
     HANDLE_RENDERER,
     HANDLE_CONTEXT,
     HANDLE_FORMAT,
@@ -1263,7 +1371,9 @@ static bridge_handle_t handles[HANDLE_COUNT];
 static uint64_t heap_used;
 /* Larger buffers (notably shader text) use page-sized classes. */
 enum { SMALL_HEAP_LIMIT = 65536, LARGE_HEAP_ALIGN = 4096 };
-static uint32_t heap_bins[4097 + MOM_I386_BRIDGE_HEAP_SIZE / LARGE_HEAP_ALIGN];
+enum { HEAP_BIN_COUNT = 4097 + MOM_I386_BRIDGE_HEAP_SIZE / LARGE_HEAP_ALIGN };
+static uint32_t heap_bins[HEAP_BIN_COUNT];
+static uint64_t heap_bin_used[(HEAP_BIN_COUNT + 63) / 64];
 static locale_t guest_locale;
 static unsigned int random_seed;
 static uint32_t io_users, new_handler;
@@ -1281,6 +1391,7 @@ typedef struct {
     uint32_t dlerror;
     uint32_t strtok_next;
     uint32_t hostent_buffer;
+    struct { uint32_t key, address; } tlv[32];
     int detached;
     uint64_t deadline;
 } guest_thread_t;
@@ -1308,9 +1419,18 @@ static uint64_t stub_base(const mom_process_t *process) {
 }
 
 static uint32_t directory_entries[HANDLE_COUNT];
+static CFTypeRef borrowed_objects[1024];
+static uint32_t borrowed_base;
+static size_t borrowed_count;
+#ifdef MOM_HOST_SDL2
+static void sdl_clear_input(uint32_t flags);
+#endif
 
 static void reset_handles(void) {
+    for (size_t i = 0; i < borrowed_count; ++i) CFRelease(borrowed_objects[i]);
+    borrowed_count = borrowed_base = 0;
 #ifdef MOM_HOST_SDL2
+    sdl_clear_input(SDL_INIT_EVERYTHING);
     for (size_t i = 0; i < HANDLE_COUNT; i++)
         if (handles[i].kind == HANDLE_GL) SDL_GL_DeleteContext(handles[i].object);
 #endif
@@ -1411,6 +1531,12 @@ static size_t thunk_size(size_t index) {
     if (index == C_DLCLOSE) extra = 18;
     if (index == EVT_RUN_LOOP) extra = 17;
     if (index == EVT_SEND) extra = 20;
+    if (index == DM_INDEX) extra = 20;
+    if (calls[index].words > 6) extra += 5 * (calls[index].words - 6);
+#ifdef MOM_HOST_SDL2
+    if (index == HOST_SDL_JoystickGetDeviceGUID) extra = 2;
+    if (index == HOST_SDL_PollEvent || index == HOST_SDL_WaitEventTimeout) extra = 21;
+#endif
     if (index == MACH_ABSOLUTE_TIME || index == EVT_RECEIVE) extra += 5;
     return THUNK_BASE_BYTES + 4u * calls[index].words + extra;
 }
@@ -1689,6 +1815,7 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
     }
     heap_used = 256; /* Reserve the guest errno slot and alignment. */
     memset(heap_bins, 0, sizeof(heap_bins));
+    memset(heap_bin_used, 0, sizeof(heap_bin_used));
     /* Darwin i386 cdecl -> MOM host trap registers. Preserve the four
      * callee-saved registers before loading any argument words. */
     static const uint8_t save[] = {0x55, 0x57, 0x56, 0x53};
@@ -1699,9 +1826,21 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
     memset(gli_offsets, 0, sizeof(gli_offsets));
     for (size_t i = 0; i < CALL_COUNT; i++) {
         size_t size = thunk_size(i);
-        if (offset + size > MOM_I386_LAZY_OFFSET || calls[i].words > 6) break;
+        if (offset + size > HANDLE_OFFSET - 16 || calls[i].words > 7) {
+            MRC_LOGE("mom", "framework thunks exhausted at %s (offset %#zx)", calls[i].name ? calls[i].name : "?", offset);
+            break;
+        }
         thunk_offsets[i] = offset;
         uint8_t *code = page + offset;
+        if (i == TLV_BOOTSTRAP) {
+            /* Darwin i386 TLV descriptors arrive in eax, not on the stack. */
+            uint8_t tlv[] = {0x53,0x51,0x52,0x89,0xc3,0xb8,0,0,0,0,0xcd,0x80,0x5a,0x59,0x5b,0xc3};
+            uint32_t trap = MOM_FEX_SYSCALL_HOST_BASE + MOM_I386_FRAMEWORK_FIRST_OP + i;
+            memcpy(tlv + 6, &trap, 4);
+            memcpy(code, tlv, sizeof(tlv));
+            offset += size;
+            continue;
+        }
         if (i == THREAD_EXIT) {
             /* A returning start routine leaves its result in eax. */
             uint8_t done[] = {0x50, 0x6a, 0, 0xb8, 0, 0, 0, 0, 0xff, 0xe0};
@@ -1729,14 +1868,27 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
             /* Pass the address of the first variadic word as a guest va_list. */
             int variadic = i == GLI_MISSING || i == AQ_NEW || i == EVT_PARAM || i == TEXT_CONTROL || i == MP_TASK ||
                            i == FORK_READ || i == FORK_WRITE || i == REF_CREATE || i == ITER_BULK ||
-                           i == VOL_INFO || i == CF_STRING_BYTES ||
+                           i == VOL_INFO || i == CF_STRING_BYTES || i == MODE_RATE ||
                            i == FONT_CREATE || i == FONT_KERN ||
                            (i >= C_SNPRINTF && i <= C_SSCANF) ||
                            (i >= HOST_glActiveTexture && i < GL_CALL_END);
-            *code++ = variadic && word + 1 == calls[i].words ? 0x8d : 0x8b;
-            *code++ = 0x44 | (registers[word] << 3);
-            *code++ = 0x24;
-            *code++ = 20 + 4 * word;
+            if (word < 6) {
+                *code++ = variadic && word + 1 == calls[i].words ? 0x8d : 0x8b;
+                *code++ = 0x44 | (registers[word] << 3);
+                *code++ = 0x24;
+                *code++ = 20 + 4 * word;
+            } else {
+                /* No spare register for word 7+: spill it to the scratch
+                 * slot just below the handle table; the handler reads it. */
+                *code++ = 0x8b; /* movl disp(%esp),%eax */
+                *code++ = 0x44;
+                *code++ = 0x24;
+                *code++ = 20 + 4 * word;
+                *code++ = 0xa3; /* movl %eax,scratch */
+                uint32_t scratch = guest_base + HANDLE_OFFSET - 16 + 4 * (word - 6);
+                memcpy(code, &scratch, 4);
+                code += 4;
+            }
         }
         if (calls[i].kind == RET_CONTEXT) {
             *code++ = 0x6a; /* push 0 (result slot); mov ebp,esp */
@@ -1755,6 +1907,15 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
         *code++ = 0xcd; /* int $0x80 */
         *code++ = 0x80;
         emit_return_fixup(&code, calls[i].kind);
+        if (i == DM_INDEX) {
+            /* Call iterator(userData, index, mode) on the guest stack. */
+            static const uint8_t invoke[] = {
+                0x85,0xc0,0x74,16,0x50,0xff,0x74,0x24,28,0xff,0x74,0x24,44,
+                0xff,0xd6,0x83,0xc4,12,0x31,0xc0
+            };
+            memcpy(code, invoke, sizeof(invoke));
+            code += sizeof(invoke);
+        }
         if (i == EVT_RUN_LOOP || i == EVT_SEND) {
             /* Invoke the command handler on the guest CPU, with its user data. */
             /* Guest heap addresses can have bit 31 set. Compare the exact sentinel. */
@@ -1789,6 +1950,24 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
             memcpy(code, close_dso, sizeof(close_dso));
             code += sizeof(close_dso);
         }
+#ifdef MOM_HOST_SDL2
+        if (i == HOST_SDL_PollEvent || i == HOST_SDL_WaitEventTimeout) {
+            /* Deliver SDL's event watch on the guest CPU during polling. */
+            static const uint8_t watch[] = {
+                0x83,0xf8,1,0x76,16,0x6a,0,0x53,0xff,0x70,4,0xff,0x10,
+                0x83,0xc4,12,0xb8,1,0,0,0
+            };
+            memcpy(code, watch, sizeof(watch));
+            code += sizeof(watch);
+        }
+        if (i == HOST_SDL_JoystickGetDeviceGUID) {
+            /* i386 callee pops the hidden structure-return pointer. */
+            memcpy(code, restore, sizeof(restore) - 1);
+            memcpy(code + sizeof(restore) - 1, "\xc2\x04\x00", 3);
+            offset += size;
+            continue;
+        }
+#endif
         memcpy(code, restore, sizeof(restore));
         offset += size;
     }
@@ -1797,7 +1976,7 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
         if (!(i >= HOST_glActiveTexture && i < GL_CALL_END) &&
             i != GL_STRING && i != GL_INTEGERS && i != GL_ERROR) continue;
         size_t size = thunk_size(i);
-        if (!thunk_offsets[i] || offset + size > MOM_I386_LAZY_OFFSET) break;
+        if (!thunk_offsets[i] || offset + size > HANDLE_OFFSET - 16) break;
         memcpy(page + offset, page + thunk_offsets[i], size);
         for (unsigned word = 0; word < calls[i].words; ++word)
             page[offset + sizeof(save) + word * 4 + 3] += 4;
@@ -1932,6 +2111,28 @@ uint64_t mom_i386_framework_symbol(const mom_process_t *process,
     if (!strcmp(name, "_aglDestroyPixelFormat")) name = "_CGLDestroyPixelFormat";
     if (!strcmp(name, "_GetMainDevice")) name = "_DMGetFirstScreenDevice";
     if (!strcmp(name, "_DisposePtr")) name = "_free";
+    if (symbol_name_matches(name, "_timezone") || !strcmp(name, "_daylight")) {
+        mom_process_t *p = (mom_process_t *)process;
+        uint32_t address = dummy_storage(p, name, 4, NULL);
+        tzset();
+        int32_t value = !strcmp(name, "_daylight") ? daylight : timezone;
+        return address && !mom_process_write(p, address, &value, 4) ? address : 0;
+    }
+    if (!strcmp(name, "_select$UNIX2003")) name = "_select$DARWIN_EXTSN";
+    if (!strcmp(name, "__ZNSs4_Rep11_S_terminalE"))
+        return dummy_storage((mom_process_t *)process, name, 4, NULL);
+    if (!strcmp(name, "__ZNSt3__15mutex4lockEv") || !strcmp(name, "__ZNSt3__115recursive_mutex4lockEv") ||
+        !strcmp(name, "__ZNSt3__121recursive_timed_mutex4lockEv")) name = "_pthread_mutex_lock";
+    if (!strcmp(name, "__ZNSt3__15mutex6unlockEv") || !strcmp(name, "__ZNSt3__115recursive_mutex6unlockEv") ||
+        !strcmp(name, "__ZNSt3__121recursive_timed_mutex6unlockEv")) name = "_pthread_mutex_unlock";
+    if (!strcmp(name, "__ZNSt3__121recursive_timed_mutexC1Ev")) name = "__ZNSt3__115recursive_mutexC1Ev";
+    if (!strcmp(name, "__ZNSt3__118condition_variable10notify_oneEv")) name = "_pthread_cond_signal";
+    if (!strcmp(name, "__ZNSt3__118condition_variable10notify_allEv")) name = "_pthread_cond_broadcast";
+    if (!strcmp(name, "__ZNSt8bad_castD1Ev") || !strcmp(name, "__ZNSt12length_errorD1Ev") ||
+        !strcmp(name, "__ZNSt13runtime_errorD1Ev") || !strcmp(name, "__ZNSt14overflow_errorD1Ev"))
+        name = "__ZNSt9bad_allocD1Ev";
+    if (!strcmp(name, "__ZNSt3__17codecvtIcc11__mbstate_tE2idE"))
+        return dummy_storage((mom_process_t *)process, name, 8, NULL);
     if (!strcmp(name, "__ZdlPv") || !strcmp(name, "__ZdaPv")) name = "_free";
     for (size_t i = 0; i < CALL_COUNT; i++) {
         if (i >= STEAM_INIT && i <= STEAM_TRY_CATCH && !steam_functions[i - STEAM_INIT])
@@ -1990,7 +2191,22 @@ static CFTypeRef guest_constant(uint64_t base, uint64_t token) {
     return host_constant((token - start) / 4);
 }
 
+/* Get-rule values may be enumerated in large arrays without CFRelease. */
+static uint32_t borrowed_object(mom_process_t *process, CFTypeRef object) {
+    if (!object) return 0;
+    if (!borrowed_base) borrowed_base = bridge_malloc(process, sizeof(borrowed_objects));
+    if (!borrowed_base) return 0;
+    size_t i = 0;
+    while (i < borrowed_count && borrowed_objects[i] != object) ++i;
+    if (i == sizeof(borrowed_objects) / sizeof(*borrowed_objects)) return 0;
+    if (i == borrowed_count) borrowed_objects[borrowed_count++] = CFRetain(object);
+    return borrowed_base + 4 * i;
+}
+
 static CFTypeRef guest_object(const mom_process_t *process, uint64_t token) {
+    if (token >= borrowed_base && token - borrowed_base < 4 * borrowed_count &&
+        !((token - borrowed_base) & 3))
+        return borrowed_objects[(token - borrowed_base) / 4];
     uint64_t base = stub_base(process);
     if (!base) return NULL;
     CFTypeRef object = guest_constant(base, token);
@@ -2161,19 +2377,51 @@ static uint32_t bridge_malloc(mom_process_t *process, size_t size) {
     if (total > SMALL_HEAP_LIMIT)
         total = (total + LARGE_HEAP_ALIGN - 1) & ~(size_t)(LARGE_HEAP_ALIGN - 1);
     size_t bin = heap_bin(total);
-    if (bin < sizeof(heap_bins) / sizeof(heap_bins[0]) && heap_bins[bin]) {
-        uint32_t base = heap_bins[bin];
+    /* First fit over the size-ordered bins (bitmap of non-empty bins),
+     * splitting the remainder back into its own bin. Exact-fit-only
+     * reuse fragmented the heap past 2 GiB under TF2. */
+    for (size_t b = bin; b < HEAP_BIN_COUNT;) {
+        size_t word = b / 64;
+        uint64_t bits = heap_bin_used[word] & (~0ULL << (b % 64));
+        if (!bits) {
+            b = (word + 1) * 64;
+            continue;
+        }
+        b = word * 64 + __builtin_ctzll(bits);
+        if (b >= HEAP_BIN_COUNT) break;
+        uint32_t base = heap_bins[b];
         uint32_t *header = NULL;
         if (base >= MOM_I386_BRIDGE_HEAP_BASE + 256 && !(base % HEAP_ALIGN) &&
-            base + total <= MOM_I386_BRIDGE_HEAP_BASE + heap_used)
-            header = bridge_pointer(process, base, total, 1);
-        if (header && !header[0] && header[1] == total && header[2] == base) {
-            heap_bins[bin] = header[3];
-            header[0] = size;
-            header[3] = 0;
-            return base + HEAP_HEADER;
+            (uint64_t)base + HEAP_HEADER <= MOM_I386_BRIDGE_HEAP_BASE + heap_used)
+            header = bridge_pointer(process, base, HEAP_HEADER, 1);
+        if (!header || header[0] || header[2] != base || header[1] < total ||
+            (uint64_t)base + header[1] > MOM_I386_BRIDGE_HEAP_BASE + heap_used) {
+            heap_bins[b] = 0;
+            heap_bin_used[b / 64] &= ~(1ULL << (b % 64));
+            ++b;
+            continue;
         }
-        heap_bins[bin] = 0;
+        uint32_t block = header[1];
+        heap_bins[b] = header[3];
+        if (!heap_bins[b]) heap_bin_used[b / 64] &= ~(1ULL << (b % 64));
+        if (block - total >= HEAP_HEADER + HEAP_ALIGN) {
+            uint32_t *rem = bridge_pointer(process, base + total, HEAP_HEADER, 1);
+            if (rem) {
+                size_t rbin = heap_bin(block - total);
+                rem[0] = 0;
+                rem[1] = block - total;
+                rem[2] = base + total;
+                rem[3] = rbin < HEAP_BIN_COUNT ? heap_bins[rbin] : 0;
+                if (rbin < HEAP_BIN_COUNT) {
+                    heap_bins[rbin] = base + total;
+                    heap_bin_used[rbin / 64] |= 1ULL << (rbin % 64);
+                }
+                header[1] = total;
+            }
+        }
+        header[0] = size;
+        header[3] = 0;
+        return base + HEAP_HEADER;
     }
     if (heap_used > MOM_I386_BRIDGE_HEAP_SIZE ||
         total > MOM_I386_BRIDGE_HEAP_SIZE - heap_used) {
@@ -2217,9 +2465,10 @@ static void bridge_free(mom_process_t *process, uint64_t address) {
         heap_used -= header[1];
         return;
     }
-    if (bin < sizeof(heap_bins) / sizeof(heap_bins[0])) {
+    if (bin < HEAP_BIN_COUNT) {
         header[3] = heap_bins[bin];
         heap_bins[bin] = base;
+        heap_bin_used[bin / 64] |= 1ULL << (bin % 64);
     }
 }
 
@@ -2653,6 +2902,17 @@ static uint32_t schedule_thread(mom_process_t *process, uint32_t sp, int result)
     }
 }
 
+static GLuint carbon_default_fbo;
+
+static GLenum guest_gl_buffer(GLenum buffer, GLenum binding) {
+    if (carbon_default_fbo && (buffer == GL_BACK || buffer == GL_FRONT)) {
+        GLint current;
+        glGetIntegerv(binding, &current);
+        if (current == carbon_default_fbo) return GL_COLOR_ATTACHMENT0_EXT;
+    }
+    return buffer;
+}
+
 #include "i386_gl.inc"
 #ifdef MOM_HOST_SDL2
 #include "i386_sdl.inc"
@@ -2807,6 +3067,7 @@ static uint32_t guest_dynamic_cast(mom_process_t *process, const uint64_t args[8
 }
 
 #include "i386_files.inc"
+#include "i386_string.inc"
 #include "i386_fonts.inc"
 #include "i386_audio.inc"
 #ifdef MOM_HOST_SDL2
@@ -2890,6 +3151,176 @@ static int64_t dyld_legacy_call(mom_process_t *process, unsigned op,
     return impl != 0;
 }
 
+/* Minimal ATS/ATSU over CoreText, for COSXFont (Source games). Guest
+ * style/layouts are bridge blocks whose first words are a magic and a
+ * 1-based index into the host tables below. ATSFontRef is a UInt32 id. */
+#define ATS_MAGIC 0x41545355u /* "ATSU" */
+static struct {
+    CFStringRef name;
+    CTFontRef font;
+} ats_font_cache[128];
+static size_t ats_font_count;
+static struct {
+    int font; /* 0-based cache index, -1 = unset */
+    double size;
+} ats_styles[64];
+static struct {
+    CFMutableStringRef text;
+    int style; /* 0-based ats_styles index, -1 = unset */
+    uint32_t glyph_array;
+} ats_layouts[64];
+
+static CTFontRef ats_font_by_id(uint32_t id) {
+    return id && id <= ats_font_count ? ats_font_cache[id - 1].font : NULL;
+}
+
+static void ats_ensure_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    for (size_t i = 0; i < sizeof(ats_styles) / sizeof(ats_styles[0]); ++i)
+        ats_styles[i].font = -1;
+    for (size_t i = 0; i < sizeof(ats_layouts) / sizeof(ats_layouts[0]); ++i)
+        ats_layouts[i].style = -1;
+}
+
+static uint32_t ats_find_font(mom_process_t *process, uint64_t name_token, int by_ps) {
+    CFStringRef name = guest_string(process, name_token);
+    if (!name) return 0;
+    for (size_t i = 0; i < ats_font_count; ++i)
+        if (CFEqual(ats_font_cache[i].name, name)) return (uint32_t)i + 1;
+    CTFontRef font = CTFontCreateWithName(name, 12, NULL);
+    int usable = font != NULL;
+    if (usable && by_ps) {
+        CFStringRef ps = CTFontCopyPostScriptName(font);
+        usable = ps && CFEqual(ps, name);
+        if (ps) CFRelease(ps);
+    }
+    if (!usable) {
+        if (font) CFRelease(font);
+        font = NULL;
+        CTFontCollectionRef all = CTFontCollectionCreateFromAvailableFonts(NULL);
+        if (all) {
+            CFArrayRef descs = CTFontCollectionCreateMatchingFontDescriptorsForFamily(all, name, NULL);
+            if (descs && CFArrayGetCount(descs)) {
+                CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, 0);
+                font = CTFontCreateWithFontDescriptor(desc, 12, NULL);
+            }
+            if (descs) CFRelease(descs);
+            CFRelease(all);
+        }
+    }
+    if (!font) font = CTFontCreateWithName(CFSTR("Helvetica"), 12, NULL);
+    if (!font || ats_font_count >= sizeof(ats_font_cache) / sizeof(ats_font_cache[0])) {
+        if (font) CFRelease(font);
+        return 0;
+    }
+    ats_font_cache[ats_font_count].name = CFRetain(name);
+    ats_font_cache[ats_font_count].font = font;
+    return (uint32_t)++ats_font_count;
+}
+
+static int32_t ats_fixed(double v) { return (int32_t)lround(v * 65536.0); }
+
+static uint32_t ats_token(mom_process_t *process, uint64_t token, int *index) {
+    uint32_t words[2];
+    if (!token || mom_process_read(process, token, words, sizeof(words)) ||
+        words[0] != ATS_MAGIC || !words[1])
+        return 0;
+    *index = (int)words[1] - 1;
+    return token;
+}
+
+static uint32_t ats_new_token(mom_process_t *process, int index) {
+    uint32_t block = bridge_malloc(process, 16);
+    if (!block) return 0;
+    uint32_t words[2] = {ATS_MAGIC, (uint32_t)index + 1};
+    if (mom_process_write(process, block, words, sizeof(words))) {
+        bridge_free(process, block);
+        return 0;
+    }
+    return block;
+}
+
+static void ats_write_font_metrics(mom_process_t *process, CTFontRef font, uint64_t addr) {
+    double size = CTFontGetSize(font);
+    if (size <= 0) size = 12;
+    UniChar chars[95];
+    CGGlyph glyphs[95];
+    CGSize advances[95];
+    CGRect rects[95];
+    for (int i = 0; i < 95; ++i) chars[i] = (UniChar)(32 + i);
+    CTFontGetGlyphsForCharacters(font, chars, glyphs, 95);
+    CTFontGetAdvancesForGlyphs(font, kCTFontHorizontalOrientation, glyphs, advances, 95);
+    CTFontGetBoundingRectsForGlyphs(font, kCTFontHorizontalOrientation, glyphs, rects, 95);
+    double avg = 0, max = 0, min_lsb = 1e9, min_rsb = 1e9;
+    for (int i = 0; i < 95; ++i) {
+        if (chars[i] >= 'a' && chars[i] <= 'z') avg += advances[i].width;
+        if (advances[i].width > max) max = advances[i].width;
+        if (chars[i] != ' ') {
+            if (rects[i].origin.x < min_lsb) min_lsb = rects[i].origin.x;
+            double rsb = advances[i].width - (rects[i].origin.x + rects[i].size.width);
+            if (rsb < min_rsb) min_rsb = rsb;
+        }
+    }
+    avg /= 26;
+    if (min_lsb > 1e8) min_lsb = 0;
+    if (min_rsb > 1e8) min_rsb = 0;
+    double values[] = {
+        CTFontGetAscent(font), CTFontGetDescent(font), CTFontGetLeading(font),
+        avg, max, min_lsb, min_rsb, 0, 0, CTFontGetCapHeight(font),
+        CTFontGetXHeight(font),
+        (CTFontGetSymbolicTraits(font) & kCTFontItalicTrait) ? -12 : 0,
+        CTFontGetUnderlinePosition(font), CTFontGetUnderlineThickness(font)
+    };
+    uint32_t words[14] = {0};
+    for (int i = 0; i < 13; ++i) {
+        float f = (float)(values[i] / size);
+        memcpy(&words[i + 1], &f, 4);
+    }
+    mom_process_write(process, addr, words, sizeof(words));
+}
+
+/* Guest bitmap contexts created with NULL data; GetData copies the pixels
+ * into a cached guest buffer the guest can read. */
+static struct {
+    CGContextRef ctx;
+    uint32_t data;
+} cg_bitmaps[32];
+
+static CGContextRef guest_context(mom_process_t *process, uint64_t token) {
+    CFTypeRef object = guest_object(process, token);
+    return object && CFGetTypeID(object) == CGContextGetTypeID()
+               ? (CGContextRef)object
+               : NULL;
+}
+
+static void cg_release_handle(mom_process_t *process, uint64_t token) {
+    size_t index = 0;
+    if (find_handle(process, token, &index) && handles[index].kind == HANDLE_CF) {
+        matching_dicts[index] = NULL;
+        handles[index].kind = HANDLE_FREE;
+        handles[index].object = NULL;
+    }
+}
+
+/* Darwin i386 struct tm: nine ints, long gmtoff at 36, const char* zone at 40. */
+static int write_guest_tm(mom_process_t *p, uint64_t addr, const struct tm *tm) {
+    int32_t fields[9] = {tm->tm_sec, tm->tm_min, tm->tm_hour, tm->tm_mday,
+                         tm->tm_mon, tm->tm_year, tm->tm_wday, tm->tm_yday,
+                         tm->tm_isdst};
+    if (mom_process_write(p, addr, fields, sizeof(fields))) return -1;
+    int32_t gmtoff = (int32_t)tm->tm_gmtoff;
+    if (mom_process_write(p, addr + 36, &gmtoff, 4)) return -1;
+    uint32_t zone = 0;
+    if (tm->tm_zone) {
+        size_t len = strlen(tm->tm_zone) + 1;
+        zone = dummy_storage(p, tm->tm_zone, len, NULL);
+        if (zone) mom_process_write(p, zone, tm->tm_zone, len);
+    }
+    return mom_process_write(p, addr + 40, &zone, 4) ? -1 : 0;
+}
+
 static int64_t framework_dispatch(mom_process_t *process,
                                 mom_personality_t *personality,
                                 uint64_t operation, const uint64_t args[8]) {
@@ -2963,7 +3394,7 @@ static int64_t framework_dispatch(mom_process_t *process,
         [C_GETCWD] = MOM_FEX_HOST_GETCWD, [C_OPEN] = MOM_FEX_HOST_OPEN,
         [C_CLOSE] = MOM_FEX_HOST_CLOSE, [C_FCHMOD] = MOM_FEX_HOST_FCHMOD,
         [C_READ] = MOM_FEX_HOST_READ, [C_WRITE] = MOM_FEX_HOST_WRITE,
-        [C_UNLINK] = MOM_FEX_HOST_UNLINK, [C_USLEEP] = MOM_FEX_HOST_USLEEP,
+        [C_UNLINK] = MOM_FEX_HOST_UNLINK,
         [C_GETPID] = MOM_FEX_HOST_GETPID, [C_TIME] = MOM_FEX_HOST_TIME,
     };
     if (op < CALL_COUNT && services[op]) {
@@ -3361,6 +3792,79 @@ static int64_t framework_dispatch(mom_process_t *process,
         set_guest_errno(process, EFAULT);
         return -1;
     }
+    case C_SOCKETPAIR: {
+        int pair[2], guest[2];
+        mom_fd_table_t *fds = mom_personality_fds(personality);
+        if (socketpair(args[0], args[1], args[2], pair)) {
+            set_guest_errno(process, errno);
+            return -1;
+        }
+        for (int i = 0; i < 2; ++i) {
+            int yes = 1;
+            setsockopt(pair[i], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+            guest[i] = mom_fd_table_install(fds, pair[i], NULL);
+            if (guest[i] < 0) {
+                set_guest_errno(process, errno);
+                if (i) mom_fd_table_close(fds, guest[0]);
+                else close(pair[0]);
+                close(pair[1]);
+                return -1;
+            }
+        }
+        if (!mom_process_write(process, args[3], guest, sizeof(guest))) return 0;
+        mom_fd_table_close(fds, guest[0]);
+        mom_fd_table_close(fds, guest[1]);
+        set_guest_errno(process, EFAULT);
+        return -1;
+    }
+    case C_SEND:
+    case C_RECV: {
+        int fd = mom_fd_table_get(mom_personality_fds(personality), args[0]);
+        void *buf = bridge_pointer(process, args[1], args[2], op == C_RECV);
+        if (fd < 0 || (!buf && args[2])) {
+            set_guest_errno(process, fd < 0 ? EBADF : EFAULT);
+            return -1;
+        }
+        int flags = args[3] | MSG_DONTWAIT;
+        ssize_t rc = op == C_SEND ? send(fd, buf, args[2], flags) : recv(fd, buf, args[2], flags);
+        if (rc < 0) set_guest_errno(process, errno);
+        return rc;
+    }
+    case C_POLL: {
+        struct pollfd host[MOM_GUEST_FD_LIMIT];
+        if (args[1] > MOM_GUEST_FD_LIMIT) {
+            set_guest_errno(process, EINVAL);
+            return -1;
+        }
+        size_t count = args[1];
+        struct pollfd *guest = bridge_pointer(process, args[0], count * sizeof(*guest), 1);
+        if (count && (!guest || (args[0] & 3))) {
+            set_guest_errno(process, EFAULT);
+            return -1;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            host[i] = guest[i];
+            if (host[i].fd >= 0)
+                host[i].fd = mom_fd_table_get(mom_personality_fds(personality), host[i].fd);
+        }
+        int rc = poll(host, count, 0);
+        if (rc < 0) {
+            set_guest_errno(process, errno);
+            return -1;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            guest[i].revents = host[i].revents;
+            if (guest[i].fd >= 0 && host[i].fd < 0) {
+                guest[i].revents = POLLNVAL;
+                ++rc;
+            }
+        }
+        if (!rc && args[2]) {
+            threads[current_thread].state = WAIT_DELAY;
+            threads[current_thread].deadline = wall_ns() + MIN(args[2], 10) * 1000000;
+        }
+        return rc;
+    }
     case C_SELECT: {
         if (args[0] > MOM_GUEST_FD_LIMIT) {
             set_guest_errno(process, EINVAL);
@@ -3619,6 +4123,130 @@ static int64_t framework_dispatch(mom_process_t *process,
     case DISPLAY_ID: return CGOpenGLDisplayMaskToDisplayID(args[0]);
     case DISPLAY_ACTIVE: return CGDisplayIsActive(args[0]);
     case DISPLAY_MAIN: return CGMainDisplayID();
+    case DISPLAY_WIDE: return CGDisplayPixelsWide(args[0]);
+    case DISPLAY_HIGH: return CGDisplayPixelsHigh(args[0]);
+    case DISPLAY_MODES: return borrowed_object(process, CGDisplayAvailableModes(args[0]));
+    case CG_COLORSPACE_RGB:
+        return wrap_object(process, CGColorSpaceCreateDeviceRGB(), 0);
+    case CG_COLORSPACE_RELEASE: {
+        CFTypeRef color_space = guest_object(process, args[0]);
+        if (color_space) CGColorSpaceRelease((CGColorSpaceRef)color_space);
+        cg_release_handle(process, args[0]);
+        return 0;
+    }
+    case CG_BITMAP_CREATE: {
+        CFTypeRef color_space = args[5] ? guest_object(process, args[5]) : NULL;
+        uint32_t bitmap_info = 0;
+        mom_process_read(process, stub_base(process) + HANDLE_OFFSET - 16,
+                         &bitmap_info, 4);
+        CGContextRef ctx = CGBitmapContextCreate(
+            NULL, (int32_t)args[1], (int32_t)args[2], (int32_t)args[3], (int32_t)args[4],
+            color_space ? (CGColorSpaceRef)color_space : CGColorSpaceCreateDeviceRGB(),
+            bitmap_info);
+        if (!ctx) return 0;
+        uint64_t token = wrap_object(process, ctx, 0);
+        if (!token) {
+            CGContextRelease(ctx);
+            return 0;
+        }
+        for (size_t i = 0; i < sizeof(cg_bitmaps) / sizeof(cg_bitmaps[0]); ++i) {
+            if (!cg_bitmaps[i].ctx) {
+                cg_bitmaps[i] = (typeof(cg_bitmaps[0])){ctx, 0};
+                break;
+            }
+        }
+        return token;
+    }
+    case CG_BITMAP_GET_DATA: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (!ctx) return 0;
+        size_t slot = sizeof(cg_bitmaps) / sizeof(cg_bitmaps[0]);
+        for (size_t i = 0; i < sizeof(cg_bitmaps) / sizeof(cg_bitmaps[0]); ++i)
+            if (cg_bitmaps[i].ctx == ctx) { slot = i; break; }
+        if (slot == sizeof(cg_bitmaps) / sizeof(cg_bitmaps[0])) return 0;
+        size_t total = (size_t)CGBitmapContextGetBytesPerRow(ctx) *
+                       CGBitmapContextGetHeight(ctx);
+        void *host_data = CGBitmapContextGetData(ctx);
+        if (!host_data || !total) return 0;
+        if (!cg_bitmaps[slot].data) cg_bitmaps[slot].data = bridge_malloc(process, total);
+        if (!cg_bitmaps[slot].data) return 0;
+        void *guest_data = bridge_pointer(process, cg_bitmaps[slot].data, total, 1);
+        if (!guest_data) return 0;
+        memcpy(guest_data, host_data, total);
+        return cg_bitmaps[slot].data;
+    }
+    case CG_CONTEXT_CLEAR_RECT: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx)
+            CGContextClearRect(ctx, CGRectMake(cgfloat_from_word(args[1]),
+                                               cgfloat_from_word(args[2]),
+                                               cgfloat_from_word(args[3]),
+                                               cgfloat_from_word(args[4])));
+        return 0;
+    }
+    case CG_CONTEXT_FLUSH: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx) CGContextFlush(ctx);
+        return 0;
+    }
+    case CG_CONTEXT_RELEASE: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx) {
+            CGContextRelease(ctx);
+            for (size_t i = 0; i < sizeof(cg_bitmaps) / sizeof(cg_bitmaps[0]); ++i) {
+                if (cg_bitmaps[i].ctx == ctx) {
+                    if (cg_bitmaps[i].data) bridge_free(process, cg_bitmaps[i].data);
+                    cg_bitmaps[i] = (typeof(cg_bitmaps[0])){0};
+                }
+            }
+        }
+        cg_release_handle(process, args[0]);
+        return 0;
+    }
+    case CG_CTX_SET_ALLOW_AA: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx) CGContextSetAllowsAntialiasing(ctx, args[1]);
+        return 0;
+    }
+    case CG_CTX_SET_LINE_WIDTH: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx) CGContextSetLineWidth(ctx, cgfloat_from_word(args[1]));
+        return 0;
+    }
+    case CG_CTX_SET_RGB_STROKE: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx)
+            CGContextSetRGBStrokeColor(ctx, cgfloat_from_word(args[1]),
+                                       cgfloat_from_word(args[2]),
+                                       cgfloat_from_word(args[3]),
+                                       cgfloat_from_word(args[4]));
+        return 0;
+    }
+    case CG_CTX_SET_SHOULD_AA: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx) CGContextSetShouldAntialias(ctx, args[1]);
+        return 0;
+    }
+    case CG_CTX_SET_TEXT_MODE: {
+        CGContextRef ctx = guest_context(process, args[0]);
+        if (ctx) CGContextSetTextDrawingMode(ctx, (CGTextDrawingMode)args[1]);
+        return 0;
+    }
+    case CF_STRING_CREATE_WITH_BYTES: {
+        if (args[1] > 1024 * 1024) return 0;
+        const void *bytes = bridge_pointer(process, args[0], args[1], 0);
+        if (args[1] && !bytes) return 0;
+        CFStringRef string = CFStringCreateWithBytes(
+            NULL, bytes, args[1], (CFStringEncoding)(int32_t)args[2], false);
+        return string ? (int64_t)wrap_object(process, string, 0) : 0;
+    }
+    case CF_CHARSET_PREDEFINED:
+        return borrowed_object(process, CFCharacterSetGetPredefined(
+                                           (CFCharacterSetPredefinedSet)(int32_t)args[0]));
+    case CF_CHARSET_IS_LONG_MEMBER: {
+        CFCharacterSetRef set = guest_typed(process, args[0], CFCharacterSetGetTypeID());
+        return set && CFCharacterSetIsLongCharacterMember(set, (uint32_t)args[1]);
+    }
     case DISPLAY_ACTIVE_LIST: {
         if (args[0] > 4096) return kCGErrorIllegalArgument;
         CGDirectDisplayID *ids = args[1] ? bridge_pointer(process, args[1], args[0] * 4, 1) : NULL;
@@ -3725,6 +4353,261 @@ static int64_t framework_dispatch(mom_process_t *process,
         MRC_LOGD("mom", "ATSFontActivateFromFileReference: %s", ok ? "registered" : "failed");
         return ok ? noErr : paramErr;
     }
+    case ATS_FONT_FIND_NAME:
+        return ats_find_font(process, args[0], 0);
+    case ATS_FONT_FIND_PS:
+        return ats_find_font(process, args[0], 1);
+    case ATS_FONT_HMETRICS:
+    case ATS_FONT_VMETRICS: {
+        CTFontRef font = ats_font_by_id(args[0]);
+        if (!font || !args[2]) return paramErr;
+        ats_write_font_metrics(process, font, args[2]);
+        return noErr;
+    }
+    case ATSU_CREATE_STYLE: {
+        ats_ensure_init();
+        if (!args[0]) return paramErr;
+        int slot = -1;
+        for (int i = 0; i < (int)(sizeof(ats_styles) / sizeof(ats_styles[0])); ++i)
+            if (ats_styles[i].font < 0) { slot = i; break; }
+        if (slot < 0) return memFullErr;
+        ats_styles[slot] = (typeof(ats_styles[0])){0};
+        ats_styles[slot].font = -1;
+        uint32_t token = ats_new_token(process, slot);
+        if (!token) return memFullErr;
+        return mom_process_write(process, args[0], &token, 4) ? paramErr : noErr;
+    }
+    case ATSU_DISPOSE_STYLE: {
+        int index;
+        if (!ats_token(process, args[0], &index) ||
+            index >= (int)(sizeof(ats_styles) / sizeof(ats_styles[0])))
+            return paramErr;
+        ats_styles[index].font = -1;
+        ats_styles[index].size = 0;
+        bridge_free(process, args[0]);
+        return noErr;
+    }
+    case ATSU_SET_ATTRIBUTES: {
+        int index;
+        if (!ats_token(process, args[0], &index) ||
+            index >= (int)(sizeof(ats_styles) / sizeof(ats_styles[0])) ||
+            args[1] > 64)
+            return paramErr;
+        for (uint64_t i = 0; i < args[1]; ++i) {
+            uint32_t tag, value_ptr;
+            if (mom_process_read(process, args[2] + 4 * i, &tag, 4) ||
+                mom_process_read(process, args[4] + 4 * i, &value_ptr, 4))
+                return paramErr;
+            if (tag == 261) { /* kATSUFontTag */
+                uint32_t ref = 0;
+                if (!value_ptr || mom_process_read(process, value_ptr, &ref, 4) ||
+                    !ats_font_by_id(ref))
+                    return paramErr;
+                ats_styles[index].font = (int)ref - 1;
+            } else if (tag == 262) { /* kATSUSizeTag, Fixed */
+                int32_t size = 0;
+                if (!value_ptr || mom_process_read(process, value_ptr, &size, 4))
+                    return paramErr;
+                ats_styles[index].size = size / 65536.0;
+            }
+        }
+        return noErr;
+    }
+    case ATSU_CREATE_LAYOUT: {
+        ats_ensure_init();
+        if (!args[0]) return paramErr;
+        int slot = -1;
+        for (int i = 0; i < (int)(sizeof(ats_layouts) / sizeof(ats_layouts[0])); ++i)
+            if (!ats_layouts[i].text && !ats_layouts[i].glyph_array && ats_layouts[i].style < 0) { slot = i; break; }
+        if (slot < 0) return memFullErr;
+        ats_layouts[slot] = (typeof(ats_layouts[0])){0};
+        ats_layouts[slot].style = -1;
+        ats_layouts[slot].text = CFStringCreateMutable(NULL, 0);
+        uint32_t token = ats_new_token(process, slot);
+        if (!token) return memFullErr;
+        return mom_process_write(process, args[0], &token, 4) ? paramErr : noErr;
+    }
+    case ATSU_DISPOSE_LAYOUT: {
+        int index;
+        if (!ats_token(process, args[0], &index) ||
+            index >= (int)(sizeof(ats_layouts) / sizeof(ats_layouts[0])))
+            return paramErr;
+        if (ats_layouts[index].text) CFRelease(ats_layouts[index].text);
+        if (ats_layouts[index].glyph_array) bridge_free(process, ats_layouts[index].glyph_array);
+        ats_layouts[index] = (typeof(ats_layouts[0])){0};
+        ats_layouts[index].style = -1;
+        bridge_free(process, args[0]);
+        return noErr;
+    }
+    case ATSU_SET_TEXT_PTR: {
+        int index;
+        if (!ats_token(process, args[0], &index) ||
+            index >= (int)(sizeof(ats_layouts) / sizeof(ats_layouts[0])) ||
+            !ats_layouts[index].text || args[3] > 65536)
+            return paramErr;
+        const UniChar *text = bridge_pointer(process, args[1] + args[2] * 2, args[3] * 2, 0);
+        if (args[3] && !text) return paramErr;
+        CFStringRef replacement = CFStringCreateWithCharacters(NULL, text, args[3]);
+        if (replacement) {
+            CFStringReplaceAll(ats_layouts[index].text, replacement);
+            CFRelease(replacement);
+        }
+        if (args[4]) {
+            uint32_t count = args[3];
+            mom_process_write(process, args[4], &count, 4);
+        }
+        return noErr;
+    }
+    case ATSU_SET_RUN_STYLE: {
+        int layout, style;
+        if (!ats_token(process, args[0], &layout) ||
+            layout >= (int)(sizeof(ats_layouts) / sizeof(ats_layouts[0])) ||
+            !ats_token(process, args[1], &style) ||
+            style >= (int)(sizeof(ats_styles) / sizeof(ats_styles[0])))
+            return paramErr;
+        ats_layouts[layout].style = style;
+        return noErr;
+    }
+    case ATSU_SET_CONTROLS:
+    case ATSU_SET_TRANSIENT:
+        return noErr;
+    case ATSU_GET_BOUNDS: {
+        int index;
+        if (!ats_token(process, args[0], &index) ||
+            index >= (int)(sizeof(ats_layouts) / sizeof(ats_layouts[0])) || !args[1])
+            return paramErr;
+        int style = ats_layouts[index].style;
+        CTFontRef font = style >= 0 && ats_styles[style].font >= 0
+                             ? ats_font_cache[ats_styles[style].font].font : NULL;
+        double width = 0;
+        if (font && ats_layouts[index].text) {
+            double scale = ats_styles[style].size > 0
+                               ? ats_styles[style].size / CTFontGetSize(font) : 1;
+            CFIndex len = CFStringGetLength(ats_layouts[index].text);
+            for (CFIndex at = 0; at < len;) {
+                UniChar chars[256];
+                CFIndex chunk = MIN(len - at, 256);
+                CFStringGetCharacters(ats_layouts[index].text, CFRangeMake(at, chunk), chars);
+                CGGlyph glyphs[256];
+                CGSize advances[256];
+                if (CTFontGetGlyphsForCharacters(font, chars, glyphs, chunk)) {
+                    CTFontGetAdvancesForGlyphs(font, kCTFontHorizontalOrientation, glyphs, advances, chunk);
+                    for (CFIndex i = 0; i < chunk; ++i) width += advances[i].width;
+                }
+                at += chunk;
+            }
+            width *= scale;
+        }
+        int32_t bounds[2] = {ats_fixed(width), 0};
+        return mom_process_write(process, args[1], bounds, sizeof(bounds)) ? paramErr : noErr;
+    }
+    case ATSU_GLYPH_IDEAL:
+    case ATSU_GLYPH_SCREEN: {
+        int index;
+        if (!ats_token(process, args[0], &index) ||
+            index >= (int)(sizeof(ats_styles) / sizeof(ats_styles[0])) ||
+            ats_styles[index].font < 0 || args[1] > 4096 || !args[2] || !args[3])
+            return paramErr;
+        CTFontRef font = ats_font_cache[ats_styles[index].font].font;
+        double scale = 1;
+        if (ats_styles[index].size > 0 && CTFontGetSize(font) > 0)
+            scale = ats_styles[index].size / CTFontGetSize(font);
+        size_t count = args[1];
+        CGGlyph *glyphs = malloc(sizeof(CGGlyph) * (count ? count : 1));
+        CGSize *advances = malloc(sizeof(CGSize) * (count ? count : 1));
+        CGRect *rects = malloc(sizeof(CGRect) * (count ? count : 1));
+        uint32_t *out = malloc((op == ATSU_GLYPH_IDEAL ? 24 : 40) * (count ? count : 1));
+        const uint16_t *guest_glyphs = bridge_pointer(process, args[2], count * 2, 0);
+        if (!glyphs || !advances || !rects || !out || (count && !guest_glyphs)) {
+            free(glyphs); free(advances); free(rects); free(out);
+            return paramErr;
+        }
+        memcpy(glyphs, guest_glyphs, count * sizeof(CGGlyph));
+        CTFontGetAdvancesForGlyphs(font, kCTFontHorizontalOrientation, glyphs, advances, count);
+        CTFontGetBoundingRectsForGlyphs(font, kCTFontHorizontalOrientation, glyphs, rects, count);
+        for (size_t i = 0; i < count; ++i) {
+            double adv = advances[i].width * scale;
+            double lsb = rects[i].origin.x * scale;
+            double rsb = (advances[i].width - rects[i].origin.x - rects[i].size.width) * scale;
+            if (op == ATSU_GLYPH_IDEAL) {
+                uint32_t m[6] = {(uint32_t)ats_fixed(adv), 0, (uint32_t)ats_fixed(lsb), 0,
+                                 (uint32_t)ats_fixed(rsb), 0};
+                memcpy(out + i * 6, m, sizeof(m));
+            } else {
+                uint32_t m[10] = {(uint32_t)ats_fixed(adv), 0,
+                                  (uint32_t)ats_fixed(lsb),
+                                  (uint32_t)ats_fixed((rects[i].origin.y + rects[i].size.height) * scale),
+                                  (uint32_t)lround(rects[i].size.height * scale),
+                                  (uint32_t)lround(rects[i].size.width * scale),
+                                  (uint32_t)ats_fixed(lsb), 0, (uint32_t)ats_fixed(rsb), 0};
+                memcpy(out + i * 10, m, sizeof(m));
+            }
+        }
+        int bad = mom_process_write(process, args[3], out,
+                                    count * (op == ATSU_GLYPH_IDEAL ? 24 : 40)) != MRC_OK;
+        free(glyphs); free(advances); free(rects); free(out);
+        return bad ? paramErr : noErr;
+    }
+    case ATSU_DIRECT_DATA: {
+        int index;
+        if (!ats_token(process, args[0], &index) ||
+            index >= (int)(sizeof(ats_layouts) / sizeof(ats_layouts[0])) || !args[1] || !args[2])
+            return paramErr;
+        int style = ats_layouts[index].style;
+        CTFontRef font = style >= 0 && ats_styles[style].font >= 0
+                             ? ats_font_cache[ats_styles[style].font].font
+                             : ats_font_count ? ats_font_cache[0].font : NULL;
+        if (!font || !ats_layouts[index].text) return paramErr;
+        double scale = 1;
+        if (style >= 0 && ats_styles[style].size > 0 && CTFontGetSize(font) > 0)
+            scale = ats_styles[style].size / CTFontGetSize(font);
+        CFIndex len = CFStringGetLength(ats_layouts[index].text);
+        if (ats_layouts[index].glyph_array) {
+            bridge_free(process, ats_layouts[index].glyph_array);
+            ats_layouts[index].glyph_array = 0;
+        }
+        uint32_t array = 0;
+        if (len) {
+            UniChar *chars = malloc(len * sizeof(UniChar));
+            CGGlyph *glyphs = malloc(len * sizeof(CGGlyph));
+            CGSize *advances = malloc(len * sizeof(CGSize));
+            CFStringGetCharacters(ats_layouts[index].text, CFRangeMake(0, len), chars);
+            CTFontGetGlyphsForCharacters(font, chars, glyphs, len);
+            CTFontGetAdvancesForGlyphs(font, kCTFontHorizontalOrientation, glyphs, advances, len);
+            array = bridge_malloc(process, len * 16);
+            if (array) {
+                double x = 0;
+                for (CFIndex i = 0; i < len; ++i) {
+                    uint32_t info[4] = {(uint32_t)i, glyphs[i],
+                                        (uint32_t)ats_fixed(x * scale), 0};
+                    if (mom_process_write(process, array + i * 16, info, sizeof(info))) {
+                        bridge_free(process, array);
+                        array = 0;
+                        break;
+                    }
+                    x += advances[i].width;
+                }
+            }
+            free(chars); free(glyphs); free(advances);
+        }
+        ats_layouts[index].glyph_array = array;
+        if (mom_process_write(process, args[1], &len, 4) ||
+            mom_process_write(process, args[2], &array, 4))
+            return paramErr;
+        return noErr;
+    }
+    case ATSU_DIRECT_RELEASE: {
+        int index;
+        if (ats_token(process, args[0], &index) &&
+            index < (int)(sizeof(ats_layouts) / sizeof(ats_layouts[0])) &&
+            ats_layouts[index].glyph_array == args[1]) {
+            bridge_free(process, args[1]);
+            ats_layouts[index].glyph_array = 0;
+        }
+        return noErr;
+    }
+    case ATSU_DRAW_TEXT:
+        return noErr;
     case MP_UPTIME:
         return return_u64(process, wall_ns());
     case MP_DURATION:
@@ -4151,6 +5034,9 @@ static int64_t framework_dispatch(mom_process_t *process,
         }
         }
         glGetIntegerv(args[0], values);
+        if ((args[0] == GL_DRAW_FRAMEBUFFER_BINDING_EXT || args[0] == GL_READ_FRAMEBUFFER_BINDING_EXT) &&
+            values[0] == carbon_default_fbo)
+            values[0] = 0;
         mom_process_write(process, args[1], values, count * sizeof(GLint));
         return 0;
     }
@@ -4326,6 +5212,73 @@ static int64_t framework_dispatch(mom_process_t *process,
             fflush(stderr);
         }
         return 0;
+    case OS_BARRIER:
+        __sync_synchronize();
+        return 0;
+    case CPP_NEXT_PRIME: {
+        uint32_t n = args[0];
+        if (n <= 2) return n ? 2 : 0;
+        for (n |= 1; n >= 3; n += 2) {
+            uint32_t d = 3;
+            while (d <= n / d && n % d) d += 2;
+            if (d > n / d) return n;
+        }
+        return 0;
+    }
+    case CPP_STR_COMPARE: {
+        uint32_t w[3];
+        if (mom_process_read(process, args[0], w, sizeof(w))) return 0;
+        size_t len = w[0] & 1 ? w[1] : (w[0] & 255) >> 1;
+        if (args[1] > len) return 0;
+        len = MIN(len - args[1], args[2]);
+        size_t count = MIN(len, args[4]);
+        uint64_t start = w[0] & 1 ? w[2] : args[0] + 1;
+        void *x = bridge_pointer(process, start + args[1], count, 0);
+        void *y = bridge_pointer(process, args[3], count, 0);
+        int cmp = count && x && y ? memcmp(x, y, count) : 0;
+        return cmp ? cmp : (len > args[4]) - (len < args[4]);
+    }
+    case TLV_BOOTSTRAP: {
+        uint32_t desc[3];
+        if (mom_process_read(process, args[0], desc, sizeof(desc)) || !desc[1]) return 0;
+        guest_thread_t *thread = &threads[current_thread];
+        for (size_t i = 0; i < 32; ++i) {
+            if (thread->tlv[i].key == desc[1]) return thread->tlv[i].address + desc[2];
+            if (!thread->tlv[i].key) {
+                uint32_t addr = bridge_malloc(process, 65536);
+                if (!addr || desc[2] >= 65536) return 0;
+                memset(bridge_pointer(process, addr, 65536, 1), 0, 65536);
+                thread->tlv[i].key = desc[1];
+                thread->tlv[i].address = addr;
+                return addr + desc[2];
+            }
+        }
+        return 0;
+    }
+    case CPP_STR_AT: {
+        uint32_t w[3];
+        if (mom_process_read(process, args[0], w, sizeof(w))) return 0;
+        size_t len = w[0] & 1 ? w[1] : (w[0] & 255) >> 1;
+        if (args[1] >= len) return 0;
+        const int8_t *data = bridge_pointer(process, w[0] & 1 ? w[2] : args[0] + 1, len, 0);
+        return data ? data[args[1]] : 0;
+    }
+    case CPP_STR_RFIND:
+        return (int32_t)libcxx_rfind(process, args);
+    case CPP_STR_COMPARE_CSTR:
+        return libcxx_compare_cstr(process, args);
+    case CPP_STRING_INIT: case CPP_STR_CAP: case CPP_STR_APPEND: case CPP_STR_APPEND_N:
+    case CPP_STR_COPY: case CPP_STR_RESIZE: case CPP_STR_ASSIGN: case CPP_STR_RESERVE:
+    case CPP_STR_PUSH: case CPP_STR_ASSIGN_N: case CPP_STR_SUBSTR:
+    case CPP_STR_ASSIGN_CSTR: case CPP_STR_APPEND_FILL:
+        return libcxx_string(process, op, args);
+    case CPP_STRING_DESTROY: {
+        /* Darwin i386 libc++: short strings inline, long strings own word 2. */
+        uint32_t words[3];
+        if (!mom_process_read(process, args[0], words, sizeof(words)) && (words[0] & 1))
+            bridge_free(process, words[2]);
+        return 0;
+    }
     case CPP_BAD_ALLOC_DESTROY:
     case CPP_BAD_ALLOC_DELETE:
         return 0; /* No owned fields; guest heap is bump-allocated. */
@@ -4453,6 +5406,46 @@ static int64_t framework_dispatch(mom_process_t *process,
         freelocale(utf8);
         return result;
     }
+    case C_LOCALTIME_R:
+    case C_GMTIME_R: {
+        int32_t seconds;
+        if (mom_process_read(process, args[0], &seconds, 4)) return 0;
+        time_t value = seconds;
+        struct tm tm;
+        struct tm *result = op == C_LOCALTIME_R ? localtime_r(&value, &tm) : gmtime_r(&value, &tm);
+        return result && !write_guest_tm(process, args[1], result) ? (int32_t)args[1] : 0;
+    }
+    case C_LOCALTIME:
+    case C_GMTIME: {
+        time_t value = (int32_t)args[0];
+        struct tm tm;
+        struct tm *result = op == C_LOCALTIME ? localtime_r(&value, &tm) : gmtime_r(&value, &tm);
+        if (!result) return 0;
+        uint32_t addr = dummy_storage(process, op == C_LOCALTIME ? "localtime static" : "gmtime static", 48, NULL);
+        return addr && !write_guest_tm(process, addr, result) ? (int32_t)addr : 0;
+    }
+    case C_MKTIME: {
+        struct tm tm = {0};
+        /* Darwin's first nine tm members are ints on both ABIs. */
+        if (mom_process_read(process, args[0], &tm, 9 * 4)) return -1;
+        time_t value = mktime(&tm);
+        if (value < INT32_MIN || value > INT32_MAX) {
+            set_guest_errno(process, EOVERFLOW);
+            return -1;
+        }
+        int32_t offset = tm.tm_gmtoff;
+        if (mom_process_write(process, args[0], &tm, 9 * 4) ||
+            mom_process_write(process, args[0] + 36, &offset, 4)) return -1;
+        return value;
+    }
+    case C_PUTS: {
+        char *text = guest_string_copy(process, args[0], NULL);
+        if (!text) return EOF;
+        int result = puts(text);
+        free(text);
+        return result;
+    }
+    case C_VPRINTF:
     case C_VSNPRINTF:
     case C_VSNPRINTF_CHK:
     case C_SNPRINTF:
@@ -4461,14 +5454,14 @@ static int64_t framework_dispatch(mom_process_t *process,
     case C_FPRINTF: {
         unsigned last = calls[op].words - 1;
         if (op == C_VSNPRINTF_CHK && args[1] > args[3]) return -1;
-        int stream = op == C_PRINTF || op == C_FPRINTF;
+        int stream = op == C_PRINTF || op == C_FPRINTF || op == C_VPRINTF;
         size_t cap = stream || op == C_SPRINTF ? STRING_LIMIT + 1 : args[1];
         if (cap > STRING_LIMIT + 1) cap = STRING_LIMIT + 1;
         char *fmt = guest_string_copy(process, args[last - 1], NULL);
         char *out = malloc(cap ? cap : 1);
         int count = fmt && out ? format_i386(process, out, cap, fmt, args[last]) : -1;
         if (count >= 0 && stream) {
-            FILE *file = op == C_PRINTF ? stdout : guest_file(process, args[0]);
+            FILE *file = op == C_FPRINTF ? guest_file(process, args[0]) : stdout;
             if (!file || (size_t)count >= cap || fwrite(out, 1, count, file) != (size_t)count)
                 count = -1;
             else if (file == stdout && count && out[count - 1] == '\n')
@@ -4511,6 +5504,10 @@ static int64_t framework_dispatch(mom_process_t *process,
         if (!file) set_guest_errno(process, EBADF);
         return file ? fgetc(file) : EOF;
     }
+    case C_USLEEP:
+        threads[current_thread].state = WAIT_DELAY;
+        threads[current_thread].deadline = wall_ns() + (uint32_t)args[0] * 1000ULL;
+        return 0;
     case C_YIELD:
         return 0;
     case THREAD_SELF:
@@ -4635,15 +5632,28 @@ static int64_t framework_dispatch(mom_process_t *process,
         threads[current_thread].state = WAIT_JOIN;
         return 0;
     }
+    case THREAD_EQUAL: return args[0] == args[1];
+    case CPP_STEADY: return return_u64(process, clock_gettime_nsec_np(CLOCK_MONOTONIC));
+    case CPP_SYSTEM: return return_u64(process, wall_ns() / 1000);
+    case CPP_RECURSIVE: {
+        uint32_t lock[] = {0x4d4f4d58, PTHREAD_MUTEX_RECURSIVE, 0, 0};
+        return mom_process_write(process, args[0], lock, sizeof(lock)) ? 0 : args[0];
+    }
+    case CPP_WAIT:
     case COND_WAIT:
     case COND_TIMEDWAIT: {
-        uint32_t *lock = bridge_pointer(process, args[1], 16, 1);
-        if (!lock || (args[1] & 3) || !bridge_pointer(process, args[0], 4, 1))
+        uint32_t mutex = args[1];
+        if (op == CPP_WAIT && mom_process_read(process, args[1], &mutex, 4)) return EINVAL;
+        uint32_t *lock = bridge_pointer(process, mutex, 16, 1);
+        if (!lock || (mutex & 3) || !bridge_pointer(process, args[0], 4, 1))
             return EINVAL;
         if (lock[2] != 1 || lock[3] != current_thread) return EPERM;
         guest_thread_t *t = &threads[current_thread];
         t->deadline = 0;
-        if (op == COND_TIMEDWAIT) {
+        if (op == CPP_WAIT) {
+            t->deadline = (args[3] << 32) | (uint32_t)args[2];
+            if (t->deadline <= wall_ns()) return ETIMEDOUT;
+        } else if (op == COND_TIMEDWAIT) {
             int32_t ts[2];
             if (mom_process_read(process, args[2], ts, sizeof(ts)) != MRC_OK ||
                 ts[1] < 0 || ts[1] >= 1000000000) return EINVAL;
@@ -4652,7 +5662,7 @@ static int64_t framework_dispatch(mom_process_t *process,
         }
         lock[2] = 0;
         t->condition = args[0];
-        t->mutex = args[1];
+        t->mutex = mutex;
         t->state = WAIT_COND;
         return 0;
     }
@@ -4770,6 +5780,11 @@ static int64_t framework_dispatch(mom_process_t *process,
         *head = node;
         return 0;
     }
+    case CXA_ALLOC_EXC:
+        return bridge_malloc(process, args[0] ? args[0] : 1);
+    case CXA_FREE_EXC:
+        bridge_free(process, args[0]);
+        return 0;
     case CXA_GUARD_ACQUIRE:
     case CXA_GUARD_RELEASE:
     case CXA_GUARD_ABORT: {
@@ -4797,7 +5812,11 @@ static int64_t framework_dispatch(mom_process_t *process,
             handles[index].object = NULL;
             return 0;
         }
-        /* Process-lifetime constants are borrowed and not releaseable. */
+        /* Process-lifetime constants and borrowed Get-rule values. */
+        if (args[0] >= borrowed_base && borrowed_base &&
+            args[0] - borrowed_base < 4 * borrowed_count &&
+            !((args[0] - borrowed_base) & 3))
+            return 0;
         return guest_constant(base, args[0]) ? 0 : -EINVAL;
     }
     case CF_ARRAY_TYPE:
@@ -4871,14 +5890,25 @@ static int64_t framework_dispatch(mom_process_t *process,
             process, args[0], CFArrayGetTypeID());
         CFIndex index = (int32_t)args[1];
         if (!array || index < 0 || index >= CFArrayGetCount(array)) return 0;
-        return wrap_object(process, CFArrayGetValueAtIndex(array, index), 1);
+        return borrowed_object(process, CFArrayGetValueAtIndex(array, index));
     }
     case CF_DICTIONARY_GET_VALUE: {
         CFDictionaryRef dictionary = (CFDictionaryRef)guest_typed(
             process, args[0], CFDictionaryGetTypeID());
         CFTypeRef key = guest_object(process, args[1]);
-        if (!dictionary || !key) return 0;
-        return wrap_object(process, CFDictionaryGetValue(dictionary, key), 1);
+        if (!dictionary) return 0;
+        CFStringRef literal = NULL;
+        if (!key) {
+            uint32_t fields[4];
+            if (mom_process_read(process, args[1], fields, sizeof(fields)) || fields[3] > 1024)
+                return 0;
+            const UInt8 *data = bridge_pointer(process, fields[2], fields[3], 0);
+            if (!data) return 0;
+            key = literal = CFStringCreateWithBytes(NULL, data, fields[3], kCFStringEncodingUTF8, false);
+        }
+        CFTypeRef value = key ? CFDictionaryGetValue(dictionary, key) : NULL;
+        if (literal) CFRelease(literal);
+        return borrowed_object(process, value);
     }
     case CF_DICTIONARY_GET_VALUE_IF_PRESENT: {
         CFDictionaryRef dictionary = (CFDictionaryRef)guest_typed(

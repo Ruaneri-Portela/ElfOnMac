@@ -119,7 +119,16 @@ Halo 2.0.0 checks for physical CD media; mounting the installer DMG does
 not satisfy this check. With the MacSoft Universal 2.0.4 US update,
 `./build/mom run --engine fex --cpu i386 -- "$HOME/Downloads/Halo 2.0.4.app"`
 opens the game. Enter your Mac key in the native field on first launch.
-MOM accepts the default graphics settings. The FEX path has been tested
+MOM accepts the default graphics settings. The Carbon display list offers
+16 modes (640x480 up to 2560x1440 at 60 Hz), so the Video Setup resolution
+and refresh-rate entries now list real values and the selection applies:
+the guest renders into an offscreen target at the chosen pixel size and
+MOM scales it into the window, so even a mode larger than the screen fits
+whole; on Retina displays the window is sized in points to the usable
+bounds while rendering stays at full pixel resolution. Start fullscreen
+with `MOM_FULLSCREEN=1`, toggle it with F11, and cap the framerate with
+`MOM_FPS=<n>` (the in-game Framerate limit also maps to the GL swap
+interval). The FEX path has been tested
 through profile creation, the main menu and movement in the cryo bay of
 The Pillar of Autumn (`a10.map`). Use the arrow keys and Return or keypad
 Enter to select menu items. Use the mouse to look around, then press E
