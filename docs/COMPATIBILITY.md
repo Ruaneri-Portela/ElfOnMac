@@ -1,6 +1,6 @@
 # Compatibility and roadmap
 
-Current engine/CPU selection is in [Engines](ENGINES.md). EOM i386/PPC/PPC64 and MOM PPC32/PPC64 have new experimental static routes; execution tests on both hosts remain pending.
+Current engine/CPU selection is in [Engines](ENGINES.md). EOM i386/PPC/PPC64 have experimental translated PIE/interpreter bootstrap routes and MOM PPC32/PPC64 have experimental static routes; execution tests on both hosts remain pending.
 
 **English** · [Português (BR)](COMPATIBILITY.pt-BR.md) · [Documentation](README.md)
 
@@ -9,7 +9,8 @@ Current engine/CPU selection is in [Engines](ENGINES.md). EOM i386/PPC/PPC64 and
 | Area | Current implementation | Outstanding validation or work |
 | --- | --- | --- |
 | x86-64 guest translation on Apple Silicon | Optional FEXCore backend is selectable with `--backend=fex`; dynamically linked Alpine BusyBox echo/uname and rootfs file-read smoke pass. x86-64 EOM also runs under macOS Rosetta | FEX directory enumeration remains unsupported; full ELF32/i386 ABI, Steam Runtime/container behavior, Steam UI and games remain unimplemented or unvalidated |
-| Linux i386 ELF32 | New experimental static path: Unicorn on both hosts, FEX on ARM64 | Dynamic linking, rootfs, general ABI and validation pending |
+| Linux i386 ELF32 | Unicorn PIE/PT_INTERP bootstrap, read-only rootfs, TLS descriptors; FEX static on ARM64 | Real libc linking, full VFS/TLS/thread ABI, FEX VM and native validation pending |
+| Linux PPC32/PPC64 BE | Unicorn PIE/PT_INTERP bootstrap, read-only rootfs, guest-width stat codecs | PPC64 mode, real libc/linking, TLS/threads and native validation pending |
 | ELF64 static | Both ISAs; validated metadata and bounded mapping | Native smoke on current HEAD; non-PIE relocation heuristics |
 | Dynamic ARM64 | Linux interpreter path, eager binding and rootfs | glibc/musl breadth, GCC/Clang, apt and TLS reliability |
 | Dynamic Intel | Minimal x86-64 shims and libc fallback | General PT_INTERP, dependency graph and symbol versions |

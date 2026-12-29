@@ -81,3 +81,5 @@ foi executada aqui.
 ### Subconjunto EOM traduzido estático (evolução)
 
 Ambos motores: posse de descritores do stdio herdado, close/dup/dup2/lseek, getrandom limitado, I/O escalar/vetorial, uname/tempo/IDs virtuais. Apenas Unicorn: mmap/mmap2 anônimo limitado, brk, mprotect e munmap da área mmap. Rootfs geral, mmap de arquivos e MAP_FIXED destrutivo não implementados. Veja [Motores](ENGINES.pt-BR.md).
+
+Atualização: o caminho traduzido acrescenta open/openat somente leitura do rootfs, stat/stat64/statx, pread64, readlink/access, fcntl selecionado, mmap privado de arquivos e MAP_FIXED limitado (Unicorn) e set/get_thread_area (Unicorn i386). Sem VFS mutável, MAP_SHARED, threads completas ou validação libc. Consulte [Motores](ENGINES.pt-BR.md).

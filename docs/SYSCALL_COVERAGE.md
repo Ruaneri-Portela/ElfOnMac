@@ -79,3 +79,5 @@ has not been executed here.
 ### Static translated EOM subset (follow-up)
 
 Both engines: inherited-stdio descriptor ownership, close/dup/dup2/lseek, bounded getrandom, scalar/vector I/O, virtual uname/time/IDs. Unicorn only: bounded anonymous mmap/mmap2, brk, mprotect and mmap-area munmap. General rootfs, fd-backed mmap and destructive MAP_FIXED are unsupported. See [Engines](ENGINES.md).
+
+Update: translated routes add read-only rootfs open/openat, stat/stat64/statx, pread64, readlink/access, selected fcntl, private file mmap and bounded MAP_FIXED (Unicorn), and set/get_thread_area (Unicorn i386). No mutable VFS, MAP_SHARED, full threading or libc validation. See [Engines](ENGINES.md).

@@ -1,6 +1,6 @@
 # Compatibilidade e roteiro
 
-A seleção de motor/CPU atual está em [Motores](ENGINES.pt-BR.md). EOM i386/PPC/PPC64 e MOM PPC32/PPC64 têm novos caminhos estáticos experimentais; testes de execução ainda precisam ser validados nos dois hosts.
+A seleção de motor/CPU atual está em [Motores](ENGINES.pt-BR.md). EOM i386/PPC/PPC64 têm bootstrap PIE/interpretador experimental e MOM PPC32/PPC64 têm caminhos estáticos experimentais; testes de execução ainda precisam ser validados nos dois hosts.
 
 [English](COMPATIBILITY.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
 
@@ -9,7 +9,8 @@ A seleção de motor/CPU atual está em [Motores](ENGINES.pt-BR.md). EOM i386/PP
 | Área | Implementação atual | Validação ou trabalho restante |
 | --- | --- | --- |
 | Tradução de convidados x86-64 no Apple Silicon | Backend FEXCore opcional selecionável com `--backend=fex`; echo/uname do BusyBox Alpine dinamicamente ligado e leitura de arquivo no rootfs passam. O build EOM x86-64 também roda sob Rosetta do macOS | A enumeração de diretórios FEX continua sem suporte; ABI ELF32/i386 completa, runtime/container da Steam, interface e jogos continuam sem implementação ou validação |
-| Linux i386 ELF32 | Novo caminho estático experimental com Unicorn nos dois hosts e FEX no ARM64 | Dynamic linking, rootfs, ABI geral e validação ainda pendentes |
+| Linux i386 ELF32 | Unicorn PIE/PT_INTERP, rootfs somente leitura e descritores TLS; FEX estático no ARM64 | libc real, VFS/TLS/threads completos, VM FEX e validação nativa pendentes |
+| Linux PPC32/PPC64 BE | Unicorn PIE/PT_INTERP, rootfs somente leitura e codecs stat do guest | Modo PPC64, libc/linking real, TLS/threads e validação nativa pendentes |
 | ELF64 estático | Ambas ISAs; metadados verificados e mapeamento limitado | Smoke nativo no HEAD atual; heurísticas de relocação não PIE |
 | Dinâmico ARM64 | Interpretador Linux, binding eager e rootfs | Amplitude glibc/musl, GCC/Clang, apt e confiabilidade TLS |
 | Dinâmico Intel | Shims x86-64 e fallback libc mínimos | PT_INTERP genérico, grafo de dependências e versões de símbolos |

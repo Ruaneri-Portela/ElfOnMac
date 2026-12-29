@@ -51,3 +51,7 @@ Preserve native fast paths and documented historical application behavior. Do no
 - Static EOM Unicorn: shared range map, anonymous VM, brk, guest-page protection, checked removal/remap, descriptor ownership and extra scalar syscalls. FEX static path shares descriptor handling but not dynamic VM.
 - MOM: raw i386 BSD stack decoding in Unicorn and FEX (private/classed bridge conventions preserved); guest PPC page permissions separate from host-page unions.
 - Portable isolated tests for range map and i386 stack decoding passed under ASan/UBSan on Linux. VM and Mach-O fixtures were generated; i386 native Linux execution in the development container was blocked with `Exec format error`. New macOS/FEX/Unicorn CTest integration results are still pending. No performance or full ABI claims.
+
+## Translated dynamic bootstrap follow-up
+
+Added shared ELF parsing/PIE placement, rootfs PT_INTERP selection and auxv, read-only path resolution and guest-stat serialization, private file mapping, i386 GDT TLS, and PPC Mach identity traps. FEX i386 retains static-only execution; full dynamic libc, VM mutation/invalidation, threads and Mach IPC remain pending. Three exact portable C tests passed under ASan/UBSan in Linux (ELF parser, stat wire formats, TLS descriptor encoding). The synthetic fixtures for all three guest ISAs were generated and their ELF headers/program headers and extracted instruction bytes checked against Clang objects; execution on macOS remains unverified. The container has no Unicorn SDK or macOS toolchain.

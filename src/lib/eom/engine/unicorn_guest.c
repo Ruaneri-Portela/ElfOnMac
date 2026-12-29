@@ -49,6 +49,7 @@ typedef struct {
   uint64_t heap_base, heap_end, heap_limit;
   int fds[FD_MAX];
   unsigned char fd_kind[FD_MAX]; /* 0 inherited, 1 root regular, 2 root dir */
+  unsigned char fd_cloexec[FD_MAX];
   const char *execfn;
 #ifdef EOM_UNICORN
   uc_engine *uc;
@@ -74,6 +75,10 @@ static void put(uint8_t *p, uint64_t v, unsigned n, int be) {
 }
 /* Resolve only under an explicitly selected root. The native EOM path
  * resolver handles guest absolute symlinks and dot components. */
+static int root_contains(const char *root,const char *host){
+  size_t n=strlen(root);
+  return !strcmp(root,"/")?host[0]=='/':!strncmp(root,host,n)&&(!host[n]||host[n]=='/');
+}
 static int root_path(const char *root,const char *path,char out[EOM_PATH_CAP]){
   if(!root||!*root){
     if(strlen(path)>=EOM_PATH_CAP){errno=ENAMETOOLONG;return -1;}
@@ -85,7 +90,9 @@ static int root_path(const char *root,const char *path,char out[EOM_PATH_CAP]){
     if(n<0||n>=(int)sizeof(absolute)){errno=ENAMETOOLONG;return -1;}
     path=absolute;
   }
-  return eom_path_map(root,NULL,AT_FDCWD,path,1,out,EOM_PATH_CAP);
+  if(eom_path_map(root,NULL,AT_FDCWD,path,1,out,EOM_PATH_CAP))return -1;
+  if(!root_contains(root,out)){errno=EACCES;return -1;}
+  return 0;
 }
 int eom_emulated_guest_is_i386_root(const char *path,const char *root){
   char host[EOM_PATH_CAP];
@@ -231,7 +238,7 @@ static int duplicate_fd(guest_t *g,int source,int target,unsigned kind) {
   if(target>=FD_MAX)return -24; /* EMFILE */
   int fd=dup(source);if(fd<0)return -to_linux_errno(errno);
   if(g->fds[target]>=0)close(g->fds[target]);
-  g->fds[target]=fd;g->fd_kind[target]=(unsigned char)kind;return target;
+  g->fds[target]=fd;g->fd_kind[target]=(unsigned char)kind;g->fd_cloexec[target]=0;return target;
 }
 static int copy_guest(void *ctx, uint64_t addr, const void *buf, size_t len) {
   guest_t *g=ctx;
@@ -262,7 +269,7 @@ static int resolve_guest(guest_t *g,int dir,const char *path,int follow,char out
     if(g->fd_kind[dir]!=2)return 20;
     if(eom_path_map(g->root,NULL,g->fds[dir],path,follow,out,EOM_PATH_CAP))return to_linux_errno(errno);
   }
-  return 0;
+  return root_contains(g->root,out)?0:13;
 }
 static void open_guest(guest_t *g,int dir,uint64_t addr,uint64_t flags,eom_fex_syscall_result_t *out){
   char path[EOM_PATH_CAP],host[EOM_PATH_CAP];int err=guest_string(g,addr,path);
@@ -283,7 +290,8 @@ static void open_guest(guest_t *g,int dir,uint64_t addr,uint64_t flags,eom_fex_s
   if(fd<0){out->error=to_linux_errno(errno);return;}
   if(fstat(fd,&st)){out->error=to_linux_errno(errno);close(fd);return;}
   if(!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode)){close(fd);out->error=13;return;}
-  g->fds[slot]=fd;g->fd_kind[slot]=S_ISDIR(st.st_mode)?2:1;out->value=slot;
+  g->fds[slot]=fd;g->fd_kind[slot]=S_ISDIR(st.st_mode)?2:1;
+  g->fd_cloexec[slot]=!!(flags&0x80000);out->value=slot;
 }
 static void stat_guest(guest_t *g,int dir,uint64_t addr,uint64_t flags,uint64_t dst,int kind,eom_fex_syscall_result_t *out){
   struct stat st;int rc;
@@ -558,7 +566,7 @@ static uint64_t dispatch(void *ctx,uint64_t n,const uint64_t args[6],eom_fex_sys
     if(r<0)out->error=to_linux_errno(errno);else out->value=r;
   }else if(n==6){
     int fd=guest_fd(g,args[0]);if(fd<0)out->error=9;
-    else {g->fds[args[0]]=-1;g->fd_kind[args[0]]=0;if(close(fd))out->error=to_linux_errno(errno);}
+    else {g->fds[args[0]]=-1;g->fd_kind[args[0]]=0;g->fd_cloexec[args[0]]=0;if(close(fd))out->error=to_linux_errno(errno);}
   }else if(n==41||n==63){
     int fd=guest_fd(g,args[0]);
     if(fd<0||(n==63&&args[1]>=FD_MAX))out->error=9;
@@ -607,8 +615,15 @@ static uint64_t dispatch(void *ctx,uint64_t n,const uint64_t args[6],eom_fex_sys
   }else if(n==55||(!g->wide&&n==(g->big?204:221))){
     int fd=guest_fd(g,args[0]);
     if(fd<0)out->error=9;
-    else if(args[1]==1)out->value=0; /* no guest exec support */
-    else if(args[1]==2&&args[2]<=1)out->value=0;
+    else if(args[1]==1)out->value=g->fd_cloexec[args[0]];
+    else if(args[1]==2&&args[2]<=1)g->fd_cloexec[args[0]]=(unsigned char)args[2];
+    else if(args[1]==0||args[1]==1030){
+      if(args[2]>=FD_MAX){out->error=22;return 0;}
+      int target=(int)args[2];while(target<FD_MAX&&g->fds[target]>=0)target++;
+      if(target==FD_MAX){out->error=24;return 0;}
+      int r=duplicate_fd(g,fd,target,g->fd_kind[args[0]]);
+      if(r<0)out->error=-r;else {g->fd_cloexec[r]=args[1]==1030;out->value=(uint64_t)r;}
+    }
     else if(args[1]==3){int fl=fcntl(fd,F_GETFL);if(fl<0)out->error=to_linux_errno(errno);
       else out->value=(fl&O_ACCMODE)|(fl&O_NONBLOCK?0x800:0)|(fl&O_APPEND?0x400:0);}
     else out->error=22;

@@ -1301,6 +1301,9 @@ if(TARGET eom_cli AND Python3_Interpreter_FOUND)
       add_test(NAME eom_unicorn_${cpu}_vm COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/eom_static_vm_smoke.py" $<TARGET_FILE:eom_cli> unicorn ${cpu})
       set_tests_properties(eom_unicorn_${cpu}_vm PROPERTIES TIMEOUT 30)
+      add_test(NAME eom_unicorn_${cpu}_dynamic_bootstrap COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/eom_dynamic_bootstrap_smoke.py" $<TARGET_FILE:eom_cli> ${cpu})
+      set_tests_properties(eom_unicorn_${cpu}_dynamic_bootstrap PROPERTIES TIMEOUT 60)
     endforeach()
   endif()
   if(TARGET eomfex)

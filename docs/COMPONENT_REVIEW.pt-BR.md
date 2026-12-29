@@ -51,3 +51,7 @@ Preservar fast paths nativos e comportamento histórico de aplicativos. Não dec
 - EOM estático Unicorn: mapa compartilhado de intervalos, VM anônima, brk, permissões guest, remoção/remapeamento verificados, posse de descritores e syscalls escalares adicionais. FEX estático compartilha descritores, mas não VM dinâmica.
 - MOM: decodificação de pilha BSD i386 no Unicorn e FEX (convenções privadas/classificadas preservadas); permissões PPC guest independentes da união de páginas host.
 - Testes isolados portáveis do mapa de intervalos e do decoder de pilha i386 passaram com ASan/UBSan em Linux. As fixtures VM e Mach-O foram geradas; a execução i386 nativa Linux no ambiente de desenvolvimento foi bloqueada por `Exec format error`. Resultados CTest integrados macOS/FEX/Unicorn seguem pendentes. Sem alegações de desempenho ou ABI completa.
+
+## Evolução do bootstrap dinâmico traduzido
+
+Parser ELF/PIE compartilhado, seleção PT_INTERP do rootfs e auxv, resolução de caminhos somente leitura, serialização stat do guest, mapeamento privado de arquivos, TLS GDT i386 e traps Mach de identidade PPC. FEX i386 permanece estático; libc dinâmica completa, alterações VM/invalidação, threads e Mach IPC pendentes. Três testes C portáveis passaram em Linux com ASan/UBSan (parser ELF, formatos stat e codificação de descritores TLS). As fixtures sintéticas das três ISAs foram geradas; headers ELF/program headers e bytes de instrução foram conferidos contra objetos Clang; a execução no macOS segue sem validação. O container não possui SDK Unicorn nem toolchain macOS.

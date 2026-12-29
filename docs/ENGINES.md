@@ -10,16 +10,16 @@ This is the canonical **engine-selection matrix** for ElfOnMac (EOM) and MachOnM
 | --- | --- | --- | --- | --- |
 | EOM | Linux AArch64 ELF64 | Native; experimental HVF | — | Existing, partial |
 | EOM | Linux x86-64 ELF64 | FEX; optional Rosetta route | Native | Existing, partial |
-| EOM | Linux i386 ELF32 | Unicorn or FEX | Unicorn | New static ELF path; execution verification pending |
-| EOM | Linux PPC32 ELF32 BE | Unicorn | Unicorn | New static ELF path; verification pending |
-| EOM | Linux PPC64 ELF64 BE | Unicorn | Unicorn | New bounded static ELF path; verification pending |
+| EOM | Linux i386 ELF32 | Unicorn or FEX | Unicorn | Unicorn PIE/PT_INTERP bootstrap; FEX static; execution verification pending |
+| EOM | Linux PPC32 ELF32 BE | Unicorn | Unicorn | PIE/PT_INTERP bootstrap; verification pending |
+| EOM | Linux PPC64 ELF64 BE | Unicorn | Unicorn | Bounded PIE/PT_INTERP bootstrap; verification pending |
 | MOM | ARM64 Mach-O | Native | — | Existing, partial |
 | MOM | x86-64 Mach-O | FEX or Rosetta | Native | Existing, partial |
 | MOM | i386 Mach-O | FEX or Unicorn | Unicorn | FEX and Rosetta/Unicorn historically demonstrated; native-host Unicorn tests added |
 | MOM | PPC32 Mach-O BE | Unicorn | Unicorn | New static path; verification pending |
 | MOM | PPC64 Mach-O BE | Unicorn | Unicorn | New bounded static path; verification pending |
 
-FEXCore-Darwin is ARM64-only. Unicorn is compiled against a matching SDK on each host architecture. The Rosetta route is optional; Unicorn does not require Rosetta. In MOM, the default auto route preserves the existing FEX i386 path on ARM64 and selects Unicorn for PPC or i386 on x86-64. EOM's new static path is selected explicitly with `--backend unicorn` or `--backend fex` for i386.
+FEXCore-Darwin is ARM64-only. Unicorn is compiled against a matching SDK on each host architecture. The Rosetta route is optional; Unicorn does not require Rosetta. In MOM, the default auto route preserves the existing FEX i386 path on ARM64 and selects Unicorn for PPC or i386 on x86-64. EOM's translated path is selected explicitly with `--backend unicorn` or `--backend fex` for i386.
 
 ## Build
 
@@ -67,7 +67,7 @@ Use `build-x86_64` for the native Intel build, omitting FEX commands. Inspect a 
 
 **EOM, existing ELF64 route:** parse CLI/root/binds → load executable and optional interpreter → initialize process state and Linux stack/auxv/TLS → choose native rewriting or FEX → Linux syscall dispatch → Darwin services. HVF uses its separate vCPU runner.
 
-**EOM, experimental static route:** select ELF32/ELF64 class and endianness → validate headers and PT_LOAD segments → reserve rebased window → copy segment data and zero BSS → build width/endian-correct stack → Unicorn i386/PPC or FEX i386 → marshal register-based Linux syscalls → return or exit. This route currently exposes only a bounded scalar, clock, uname and stdio/vector-I/O subset and does not implement normal EOM rootfs, dynamic linking, threading or graphics.
+**EOM, experimental translated route:** select ELF32/ELF64 class and endianness → validate headers and PT_LOAD segments → reserve rebased window → copy segment data and zero BSS → build width/endian-correct stack → Unicorn i386/PPC or FEX i386 → marshal register-based Linux syscalls → return or exit. Unicorn additionally maps a rootfs interpreter and private file pages; full dynamic libc, native EOM rootfs features, threading and graphics remain incomplete. FEX i386 remains static.
 
 **MOM:** select Mach-O slice → parse load commands and entry → map guest address space → set up Darwin personality and (where implemented) imports → select native, FEX or Unicorn → mediate syscalls and framework calls → exit. PPC uses big-endian parsing, LC_UNIXTHREAD, a separate width-aware Unicorn loop and Darwin PPC syscall return-PC semantics. Existing i386 framework bridges remain distinct from PPC.
 
@@ -75,7 +75,7 @@ Use `build-x86_64` for the native Intel build, omitting FEX commands. Inspect a 
 
 - New PPC paths are static/freestanding only; general dyld, relocations, Mach IPC, libSystem, Cocoa/Carbon, signals and TLS for PPC are not implemented.
 - PPC64 uses a bounded 32 GiB guest window with a reserved stack, not arbitrary 64-bit virtual addresses. EOM currently accepts big-endian PPC64 only; ELFv1 descriptor handling is preliminary and ELFv2 static entry is the smoke target.
-- New EOM i386/PPC paths do not yet support dynamic ELF, rootfs/binds, general file I/O, Linux structure conversion or Steam.
+- New EOM i386/PPC paths support a bounded PIE/interpreter bootstrap, read-only rootfs and selected Linux structure codecs; real libc linking, binds, full VFS, threads and Steam remain unvalidated/incomplete.
 - Unicorn's public PPC64 mode remains marked unsupported in its header despite the implementation in Unicorn 2.1.4. Actual execution must pass before claiming PPC64 validation.
 - Historical i386 MOM game results do not prove native ARM64 Unicorn framework compatibility.
 - FEX is not an available engine on x86-64 hosts. No route is a security sandbox.
@@ -94,6 +94,12 @@ Static EOM and MOM Unicorn use `mrc_initial_stack_build` for guest-width/endian 
 
 Static EOM Unicorn implements bounded `brk`, private anonymous `mmap/mmap2`, `mprotect`, `munmap` within the mmap area and `MAP_FIXED_NOREPLACE`. Heap/mmap aggregate limit: 256 MiB and up to 256 coalesced intervals. Remapped memory is zeroed; Unicorn enforces 4 KiB guest permissions independently of host pages. Mapping changes occur after the active emulator loop returns. FEX i386 still rejects VM changes (brk returns current break); FEX invalidation and memory integration remain pending.
 
-Both static EOM executors own a table of up to 64 descriptors derived exclusively from inherited stdio, supporting close/dup/dup2/lseek, scalar/vector I/O and bounded getrandom. General open/rootfs is not implemented in this route.
+Both translated EOM executors own a table of up to 64 descriptors; with an explicit root, read-only regular files and directories can be opened, in addition to inherited stdio. General mutable VFS is not implemented.
 
 MOM i386 supports a subset of legacy BSD stack-argument traps and indirect syscall, retaining the existing register ABI for class-prefixed and private bridge traps; lseek marshals a 64-bit off_t. PPC guest-page permissions are derived from Mach-O segments instead of the host-page union. PPC dynamic linking, Mach IPC, sysenter and complex i386 ABI structures remain incomplete.
+
+### Translated dynamic bootstrap (experimental)
+
+`eom --backend unicorn --root /path/to/rootfs /bin/app` maps ET_EXEC/ET_DYN and a same-ISA PT_INTERP from the explicitly selected root, without a host interpreter fallback. The guest interpreter receives Linux AT_BASE, AT_PHDR, AT_ENTRY and AT_EXECFN; it owns its relocations. PPC64 ELFv1 receives a rebased entry descriptor/TOC; ELFv2 receives r12. Read-only rootfs access supports selected open/openat, stat/stat64/statx, pread64, readlink, access and fcntl calls. Private file mmap snapshots bytes; EOF tails are zero-filled, with no beyond-EOF SIGBUS or MAP_SHARED/writeback. MAP_FIXED only replaces guest mmap-owned ranges, not images, interpreter, heap or stack. Unicorn i386 offers three TLS GDT descriptor slots and set/get_thread_area; full threads/futex remain pending. FEX i386 remains static and rejects VM mutations. MOM PPC forwards only historical Mach identity traps (-26 to -29); identity-mapped VM calls are rejected for rebased guests until a suitable allocator exists.
+
+Synthetic i386/PPC32/PPC64 bootstrap fixtures check AT_BASE/AT_ENTRY, rootfs absolute symlink, openat/stat/private file mapping, output and missing-interpreter failure; i386 checks GS/TLS. Standalone parser/stat/GDT tests passed on Linux under ASan/UBSan. Native macOS builds and Unicorn/FEX execution were not run in this environment. No real glibc/musl or dynamic application success is claimed.
