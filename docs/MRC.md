@@ -70,3 +70,5 @@ ctest --test-dir build -R 'mrc_' --output-on-failure
 ## Shared initial stack and memory
 
 `mrc/initial_stack.h` centralizes argc, argv, envp and Linux/Darwin trailing vectors in 32/64-bit LE/BE, checking alignment and bounds before writing. The EOM static Unicorn/FEX i386 and MOM Unicorn paths use it. MRC unmap supports trimming and splitting mappings on full host-page boundaries, preserving protection metadata; unsafe subpage cuts are still rejected. Full personality memory/VFS integration remains open.
+
+`mrc/range_map.h` also provides a bounded sorted guest-page interval map with transactional split/protect/remove, coalescing, full-range permission checks and first-fit allocation. It has no host pointers and is used by the EOM static Unicorn VM.

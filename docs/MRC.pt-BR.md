@@ -75,3 +75,5 @@ ctest --test-dir build -R 'mrc_' --output-on-failure
 ## Pilha inicial compartilhada e memória
 
 `mrc/initial_stack.h` centraliza argc, argv, envp e vetor final Linux/Darwin em 32/64 bits, LE/BE, com alinhamento e limites verificados antes das escritas. Os caminhos EOM estático Unicorn/FEX i386 e MOM Unicorn usam esse componente. O gerenciador MRC suporta recorte e divisão de mapeamentos ao desmapear páginas host inteiras, preservando proteções e metadados dos fragmentos; cortes inseguros de subpágina continuam rejeitados. A integração completa do MRC com VFS/memória das personalidades continua em aberto.
+
+`mrc/range_map.h` também fornece um mapa limitado e ordenado de intervalos de páginas guest com divisão/proteção/remoção transacionais, coalescência, checagem de permissões no intervalo e alocação first-fit. Não guarda ponteiros host e é usado pela VM estática Unicorn do EOM.
