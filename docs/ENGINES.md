@@ -67,7 +67,7 @@ Use `build-x86_64` for the native Intel build, omitting FEX commands. Inspect a 
 
 **EOM, existing ELF64 route:** parse CLI/root/binds → load executable and optional interpreter → initialize process state and Linux stack/auxv/TLS → choose native rewriting or FEX → Linux syscall dispatch → Darwin services. HVF uses its separate vCPU runner.
 
-**EOM, experimental static route:** select ELF32/ELF64 class and endianness → validate headers and PT_LOAD segments → reserve rebased window → copy segment data and zero BSS → build width/endian-correct stack → Unicorn i386/PPC or FEX i386 → marshal register-based Linux syscalls → return or exit. This route currently exposes only a small scalar/stdio subset and does not implement normal EOM rootfs, dynamic linking, threading or graphics.
+**EOM, experimental static route:** select ELF32/ELF64 class and endianness → validate headers and PT_LOAD segments → reserve rebased window → copy segment data and zero BSS → build width/endian-correct stack → Unicorn i386/PPC or FEX i386 → marshal register-based Linux syscalls → return or exit. This route currently exposes only a bounded scalar, clock, uname and stdio/vector-I/O subset and does not implement normal EOM rootfs, dynamic linking, threading or graphics.
 
 **MOM:** select Mach-O slice → parse load commands and entry → map guest address space → set up Darwin personality and (where implemented) imports → select native, FEX or Unicorn → mediate syscalls and framework calls → exit. PPC uses big-endian parsing, LC_UNIXTHREAD, a separate width-aware Unicorn loop and Darwin PPC syscall return-PC semantics. Existing i386 framework bridges remain distinct from PPC.
 

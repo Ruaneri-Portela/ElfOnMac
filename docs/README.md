@@ -7,6 +7,7 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | Topic | Reference |
 | --- | --- |
 | CPU matrix, engines, build and pipelines | [Engines](ENGINES.md) |
+| Component maturity, consolidation priorities and review scope | [Runtime component review](COMPONENT_REVIEW.md) |
 | Installation, launch options, environment and limits | [Usage](USAGE.md) |
 | Display servers (stock/custom XQuartz, eomxserver, Wayland) | [Display servers](DISPLAY_SERVERS.md) |
 | Display and audio forwarding (X11, PulseAudio) | [X11 and PulseAudio](X11_PULSEAUDIO.md) |

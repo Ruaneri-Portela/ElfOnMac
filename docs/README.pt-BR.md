@@ -7,6 +7,7 @@ Leia [Uso](USAGE.pt-BR.md) primeiro para compilar e executar um convidado. A mat
 | Tópico | Referência |
 | --- | --- |
 | Matriz de CPU, motores, compilação e pipelines | [Motores](ENGINES.pt-BR.md) |
+| Maturidade dos componentes, prioridades e escopo da revisão | [Revisão dos componentes](COMPONENT_REVIEW.pt-BR.md) |
 | Instalação, opções, ambiente e limites | [Uso](USAGE.pt-BR.md) |
 | Servidores de display (XQuartz stock/custom, eomxserver, Wayland) | [Servidores de display](DISPLAY_SERVERS.pt-BR.md) |
 | Encaminhamento de display e áudio (X11, PulseAudio) | [X11 e PulseAudio](X11_PULSEAUDIO.pt-BR.md) |

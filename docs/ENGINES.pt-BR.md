@@ -67,7 +67,7 @@ No Intel utilize `build-x86_64`, sem os comandos FEX. Inspecione Mach-O com `mom
 
 **EOM ELF64 existente:** CLI/root/binds → loader do executável e interpretador → inicialização Linux da stack/auxv/TLS → motor nativo ou FEX → dispatch Linux → serviços Darwin. HVF possui runner de vCPU próprio.
 
-**EOM estático experimental:** classe e endianness ELF → validação de headers e segmentos PT_LOAD → janela rebaseada → cópia dos segmentos e BSS zerada → stack na largura e endianness do guest → Unicorn i386/PPC ou FEX i386 → syscalls Linux por registradores → retorno ou exit. Apenas subconjunto escalar/stdio, sem rootfs, dynamic linking, threading ou gráficos normais.
+**EOM estático experimental:** classe e endianness ELF → validação de headers e segmentos PT_LOAD → janela rebaseada → cópia dos segmentos e BSS zerada → stack na largura e endianness do guest → Unicorn i386/PPC ou FEX i386 → syscalls Linux por registradores → retorno ou exit. Subconjunto escalar, relógios, uname e stdio vetorial, sem rootfs, dynamic linking, threading ou gráficos normais.
 
 **MOM:** escolha de slice Mach-O → load commands e entry → espaço de endereços → personalidade Darwin e imports quando suportados → motor nativo, FEX ou Unicorn → syscalls e frameworks → exit. PPC utiliza parsing big-endian, LC_UNIXTHREAD, loop Unicorn conforme largura e retorno de syscall Darwin PPC conforme o PC. Os bridges i386 existentes não são automaticamente bridges PPC.
 

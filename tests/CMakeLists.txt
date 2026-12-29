@@ -1288,12 +1288,18 @@ if(TARGET eom_cli AND Python3_Interpreter_FOUND)
       add_test(NAME eom_unicorn_${cpu} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:eom_cli> unicorn ${cpu})
       set_tests_properties(eom_unicorn_${cpu} PROPERTIES TIMEOUT 30)
+      add_test(NAME eom_unicorn_${cpu}_writev COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:eom_cli> unicorn ${cpu} --vector)
+      set_tests_properties(eom_unicorn_${cpu}_writev PROPERTIES TIMEOUT 30)
     endforeach()
   endif()
   if(TARGET eomfex)
     add_test(NAME eom_fex_i386_smoke COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:eom_cli> fex i386)
-    set_tests_properties(eom_fex_i386_smoke PROPERTIES TIMEOUT 30)
+    add_test(NAME eom_fex_i386_writev COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/eom_emulated_smoke.py" $<TARGET_FILE:eom_cli> fex i386 --vector)
+    set_tests_properties(eom_fex_i386_smoke eom_fex_i386_writev PROPERTIES TIMEOUT 30
+      ENVIRONMENT "EOM_FEXCORE_PATH=$<TARGET_FILE:eomfex>")
   endif()
 endif()
 if(TARGET mom_cli AND Python3_Interpreter_FOUND AND MOM_UNICORN_ROOT)
