@@ -2,17 +2,16 @@
 
 **English** · [Português (BR)](README.pt-BR.md)
 
-An experimental Linux ELF64 userland launcher for macOS. ElfOnMac loads Linux executables into a native macOS process and translates Linux system calls to Darwin. Apple Silicon can optionally run x86-64 Linux ELF64 guests through FEXCore; a universal launcher can also route them to its x86-64 slice under macOS Rosetta. Neither route requires a Linux virtual machine or guest recompilation.
+ElfOnMac (EOM) runs Linux executables on macOS; MachOnMac (MOM) runs supported Mach-O executables. Both are experimental user-space compatibility runtimes built around MacRuntimeCore (MRC), without a full guest OS.
 
-> **Development status:** partial Linux ABI compatibility. The latest local macOS run passed 151 of 153 CTest cases; the existing EGL/GLX buffer-age check failed on this host and one display-dependent test was skipped. Use trusted binaries only: ElfOnMac is not a sandbox.
+> **Development status:** partial ABI compatibility, not a sandbox. Existing native and FEX paths have historical smoke results; the new i386/PPC/PPC64 routes are experimental and not yet independently validated on both host architectures. Steam and general PPC applications are not supported.
 
-| macOS host | Linux guest | Status |
-| --- | --- | --- |
-| Apple Silicon (arm64) | AArch64 ELF64 | Active development; static and selected dynamic guests historically demonstrated |
-| Apple Silicon (arm64) | x86-64 ELF64 | Experimental FEX backend; tested with Alpine BusyBox, not yet with Steam |
-| Intel (x86-64) | x86-64 ELF64 | Active development; static guests and selected graphics shims historically demonstrated; threads experimental |
+| Host | Native | FEX (EOM and MOM) | Unicorn (EOM and MOM) |
+| --- | --- | --- | --- |
+| ARM64 | ARM64 | i386, x86-64 | i386, PPC32, PPC64 |
+| x86-64 | x86-64 | — | i386, PPC32, PPC64 |
 
-Linux i386 ELF32 guests are not supported yet. Steam is not yet validated: its 32-bit components, runtime/bootstrap and game compatibility still need work. See the [compatibility matrix](docs/COMPATIBILITY.md) for implemented subsets, validation and remaining gaps.
+The table describes available implementation paths, not full application compatibility. EOM i386/PPC/PPC64 and MOM PPC currently use bounded static execution. See the [engine matrix and pipelines](docs/ENGINES.md), [compatibility](docs/COMPATIBILITY.md), and [MOM guide](docs/MOM.md).
 
 ## Quick start
 
@@ -21,13 +20,15 @@ Install Xcode Command Line Tools, CMake 3.16+ and X11 development dependencies. 
 ```sh
 xcode-select --install
 brew install cmake libx11 xorgproto
-brew install capstone
+brew install capstone unicorn
 ```
 
 Configure and build a native executable:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DMOM_UNICORN_ROOT="$(brew --prefix unicorn)" \
+  -DEOM_UNICORN_ROOT="$(brew --prefix unicorn)"
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
@@ -166,12 +167,7 @@ The three libraries are shared objects (`libmrc.dylib`, `libeom.dylib`,
 `libmom.dylib`) under `build/lib`; `eom` and `mom` are separate launcher
 executables.
 
-On Apple Silicon, [MachOnMac](docs/MOM.md) can launch supported i386 macOS
-apps with an x86_64 MOM build and Unicorn under Rosetta. Its optional FEX backend runs i386 Mach-O
-programs whose Darwin imports the MOM runtime supports.
-With FEX, Halo: Combat Evolved for Mac 2.0.4 reaches the first campaign
-mission with OpenGL graphics and Sound Manager audio. See the
-[MOM guide](docs/MOM.md) for the launch command.
+[MachOnMac](docs/MOM.md) supports optional FEX on ARM64 and Unicorn on both host architectures. Historical FEX and Rosetta/Unicorn i386 game results are described in [MOM applications](docs/MOM_APPS.md); PPC support is currently an experimental static execution path.
 
 ## Documentation
 

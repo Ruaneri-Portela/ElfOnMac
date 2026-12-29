@@ -2,17 +2,16 @@
 
 [English](README.md) · **Português (BR)**
 
-Launcher experimental de userland Linux ELF64 para macOS. O ElfOnMac carrega executáveis Linux em um processo macOS nativo e traduz chamadas de sistema Linux para Darwin. No Apple Silicon, é possível executar convidados Linux x86-64 ELF64 opcionalmente via FEXCore; um launcher universal também pode encaminhá-los para sua fatia x86-64 sob o Rosetta do macOS. Nenhum dos caminhos exige máquina virtual Linux ou recompilação do convidado.
+ElfOnMac (EOM) executa binários Linux no macOS; MachOnMac (MOM) executa Mach-O compatíveis. Ambos são runtimes experimentais de compatibilidade em user-space, com MacRuntimeCore (MRC), sem um sistema operacional convidado completo.
 
-> **Estado do desenvolvimento:** compatibilidade parcial com a ABI Linux. A execução local mais recente no macOS passou em 151 de 153 casos CTest; a checagem existente de buffer age EGL/GLX falhou neste host e um teste dependente de display foi ignorado. Use apenas binários confiáveis: o ElfOnMac não é um sandbox.
+> **Estado:** compatibilidade parcial de ABI, não é sandbox. Os caminhos nativo e FEX existentes têm resultados históricos; i386/PPC/PPC64 novos são experimentais e não validados independentemente nos dois hosts. Steam e aplicativos PPC gerais ainda não são suportados.
 
-| Host macOS | Convidado Linux | Estado |
-| --- | --- | --- |
-| Apple Silicon (arm64) | AArch64 ELF64 | Desenvolvimento ativo; convidados estáticos e dinâmicos selecionados demonstrados historicamente |
-| Apple Silicon (arm64) | x86-64 ELF64 | Backend FEX experimental; testado com BusyBox Alpine, ainda não com Steam |
-| Intel (x86-64) | x86-64 ELF64 | Desenvolvimento ativo; convidados estáticos e shims gráficos selecionados demonstrados historicamente; threads experimentais |
+| Host | Nativo | FEX (EOM e MOM) | Unicorn (EOM e MOM) |
+| --- | --- | --- | --- |
+| ARM64 | ARM64 | i386, x86-64 | i386, PPC32, PPC64 |
+| x86-64 | x86-64 | — | i386, PPC32, PPC64 |
 
-Convidados Linux i386 ELF32 ainda não são suportados. A Steam ainda não foi validada: seus componentes de 32 bits, runtime/bootstrap e compatibilidade com jogos ainda precisam de trabalho. Consulte a [matriz de compatibilidade](docs/COMPATIBILITY.pt-BR.md) para conhecer os subconjuntos implementados, a validação e as lacunas.
+A matriz descreve caminhos implementados, não compatibilidade integral de aplicativos. EOM i386/PPC/PPC64 e MOM PPC utilizam inicialmente execução estática limitada. Consulte [motores e pipelines](docs/ENGINES.pt-BR.md), [compatibilidade](docs/COMPATIBILITY.pt-BR.md) e [MOM](docs/MOM.pt-BR.md).
 
 ## Início rápido
 
@@ -21,14 +20,15 @@ Instale as ferramentas de linha de comando do Xcode, CMake 3.16+ e as dependênc
 ```sh
 xcode-select --install
 brew install cmake libx11 xorgproto
-# Apenas Intel:
-brew install capstone
+brew install capstone unicorn
 ```
 
 Configure e compile um executável nativo:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DMOM_UNICORN_ROOT="$(brew --prefix unicorn)" \
+  -DEOM_UNICORN_ROOT="$(brew --prefix unicorn)"
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
@@ -170,12 +170,7 @@ As três bibliotecas são objetos compartilhados (`libmrc.dylib`, `libeom.dylib`
 `libmom.dylib`) em `build/lib`; `eom` e `mom` são executáveis launchers
 separados.
 
-Em Apple Silicon, o [MachOnMac](docs/MOM.pt-BR.md) pode iniciar apps i386 do
-macOS com um build x86_64 do MOM e Unicorn sob Rosetta. O backend opcional FEX executa Mach-O i386
-cujos imports Darwin são suportados pelo runtime do MOM.
-Com FEX, o Halo: Combat Evolved para Mac 2.0.4 chega à primeira missão
-da campanha com gráficos OpenGL e áudio do Sound Manager. Veja o comando
-de execução no [guia do MOM](docs/MOM.pt-BR.md).
+[MachOnMac](docs/MOM.pt-BR.md) tem FEX opcional no ARM64 e Unicorn em ambos os hosts. Resultados históricos de jogos i386 com FEX e Rosetta/Unicorn estão em [Aplicativos MOM](docs/MOM_APPS.pt-BR.md). PPC é inicialmente um caminho estático experimental.
 
 ## Documentação
 

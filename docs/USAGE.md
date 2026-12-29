@@ -54,7 +54,7 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio
 | `--serial` | Map recognized host `/dev/cu.*` USB/serial/modem ports to `/dev/ttyUSBn` or `/dev/ttyACMn`, and include those virtual nodes when listing guest `/dev`. Enumeration is a startup snapshot and matches common USB/serial naming patterns |
 | `--net IFACE[,IFACE...]` | Expose only these host interfaces (`all`, `none`; repeatable). Default inside `--root`: none; outside: all |
 | `--block DEV[,DEV...]` | Expose only these block devices in the guest `/dev` (`all`, `none`; repeatable). Default inside `--root`: none |
-| `--backend native\|fex\|rosetta\|hvf` | Select the execution engine. `native` is the default and keeps automatic routing; `fex` selects FEXCore for x86-64 ELF64 guests on Apple Silicon (`EOM_FEXCORE_PATH` may point to `libeomfex.dylib`); `rosetta` forces the x86-64 slice of the same universal launcher through macOS Rosetta. `hvf` selects the experimental ARM64 Hypervisor.framework runner and accepts only `--root`/`--chroot` |
+| `--backend native\|fex\|unicorn\|rosetta\|hvf` | Select the execution engine. `unicorn` selects the experimental static i386/PPC route; see [Engines](ENGINES.md). `native` is the default and keeps automatic routing; `fex` selects FEXCore for x86-64 ELF64 guests on Apple Silicon (`EOM_FEXCORE_PATH` may point to `libeomfex.dylib`); `rosetta` forces the x86-64 slice of the same universal launcher through macOS Rosetta. `hvf` selects the experimental ARM64 Hypervisor.framework runner and accepts only `--root`/`--chroot` |
 | `--no-rosetta` | Disable automatic x86-64 guest routing on Apple Silicon; it conflicts with explicit `--backend=rosetta`. Automatic routing requires the x86-64 slice in the universal launcher and an available Rosetta installation |
 | `--chroot-hard MODE` | Isolation mode: `one-shot` (no chroot), `userland` (emulated chroot inside the process) or `macos` (native macOS `chroot(2)`, requires root) |
 | `--tmp DIR`, `--tmp_path DIR` | Force the guest `/tmp` directory (created if needed); also applies inside `--root` |
@@ -65,9 +65,7 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODE]] [--pulseaudio
 
 Value options also accept the `--option=value` form.
 
-The FEX route is experimental and currently verified with x86-64 BusyBox, not
-with Steam. It requires the optional FEXCore-Darwin build; ELF32/i386 guests
-and the Steam Runtime/container environment are not supported yet. Rosetta
+FEX is experimental; historical x86-64 BusyBox checks do not establish Steam support. New static i386 FEX and i386/PPC32/PPC64 Unicorn routes are described in [Engines](ENGINES.md), including host SDK setup and limitations. Dynamic ELF32 and Steam Runtime/container behavior remain unsupported. Rosetta
 translates the macOS x86-64 ElfOnMac process; it does not run Linux ELF files
 directly.
 

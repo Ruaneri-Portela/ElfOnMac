@@ -54,7 +54,7 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio
 | `--serial` | Mapeia portas host `/dev/cu.*` reconhecidas como USB/serial/modem para `/dev/ttyUSBn` ou `/dev/ttyACMn` e inclui esses nós virtuais na listagem de `/dev` do convidado. A enumeração é um snapshot na inicialização e identifica padrões comuns nos nomes USB/serial |
 | `--net IFACE[,IFACE...]` | Expõe apenas estas interfaces do host (`all`, `none`; repetível). Padrão com `--root`: nenhuma; fora dele: todas |
 | `--block DEV[,DEV...]` | Expõe apenas estes dispositivos de bloco no `/dev` do convidado (`all`, `none`; repetível). Padrão com `--root`: nenhum |
-| `--backend native\|fex\|rosetta\|hvf` | Seleciona a engine. `native` é o padrão e mantém o roteamento automático; `fex` seleciona FEXCore para convidados x86-64 ELF64 no Apple Silicon (`EOM_FEXCORE_PATH` pode apontar para `libeomfex.dylib`); `rosetta` força a fatia x86-64 deste launcher universal via Rosetta do macOS. `hvf` seleciona o runner experimental ARM64 sobre Hypervisor.framework e aceita apenas `--root`/`--chroot` |
+| `--backend native\|fex\|unicorn\|rosetta\|hvf` | Seleciona a engine. `unicorn` seleciona o caminho estático experimental i386/PPC; veja [Motores](ENGINES.pt-BR.md). `native` é o padrão e mantém o roteamento automático; `fex` seleciona FEXCore para convidados x86-64 ELF64 no Apple Silicon (`EOM_FEXCORE_PATH` pode apontar para `libeomfex.dylib`); `rosetta` força a fatia x86-64 deste launcher universal via Rosetta do macOS. `hvf` seleciona o runner experimental ARM64 sobre Hypervisor.framework e aceita apenas `--root`/`--chroot` |
 | `--no-rosetta` | Desativa o roteamento automático de convidados x86-64 no Apple Silicon; conflita com `--backend=rosetta` explícito. O roteamento automático exige a fatia x86-64 no launcher universal e Rosetta disponível |
 | `--chroot-hard MODE` | Modo de isolamento: `one-shot` (sem chroot), `userland` (chroot emulado no processo) ou `macos` (`chroot(2)` nativo do macOS, exige root) |
 | `--tmp DIR`, `--tmp_path DIR` | Força o diretório `/tmp` do convidado (criado se preciso); vale também dentro de `--root` |
@@ -65,9 +65,7 @@ eom [--root DIR] [--no-root] [--bind HOST:GUEST]... [--x11[=MODO]] [--pulseaudio
 
 Opções com valor também aceitam a forma `--opcao=valor`.
 
-O caminho FEX é experimental e foi verificado com BusyBox x86-64, não com
-Steam. Ele exige o build opcional do FEXCore-Darwin; convidados ELF32/i386 e
-o ambiente de runtime/container da Steam ainda não são suportados. O Rosetta
+FEX é experimental; testes históricos BusyBox x86-64 não validam Steam. Novos caminhos estáticos FEX i386 e Unicorn i386/PPC32/PPC64 estão em [Motores](ENGINES.pt-BR.md), incluindo SDK e limitações. ELF32 dinâmico e runtime/container Steam continuam sem suporte. O Rosetta
 traduz o processo macOS x86-64 do ElfOnMac; ele não executa ELF Linux
 diretamente.
 

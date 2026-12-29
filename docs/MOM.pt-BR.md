@@ -2,23 +2,24 @@
 
 [English](MOM.md) · **Português (BR)** · [Documentação](README.pt-BR.md)
 
-O MachOnMac é a personalidade de compatibilidade com o macOS Intel. Seu núcleo
+O MachOnMac é a personalidade de compatibilidade Mach-O/Darwin. Seu núcleo
 independente de kernel é a shared library `libmom.dylib` (incubada em
 `src/lib/mom/`) e o executável `mom` é um launcher separado. O MOM carrega
 imagens Mach-O e as executa em um motor de execução fornecido pelo
 MacRuntimeCore. Hosts ARM64 podem executar instruções convidadas x86_64 e i386
 pelo backend opcional FEXCore-Darwin. Um build x86_64 do MOM pode executar
 instruções convidadas x86_64 nativamente, inclusive quando o próprio processo
-MOM roda sob Rosetta em Apple Silicon. No Apple Silicon, o launcher também
-pode rodar apps i386 pelo MOM x86_64 com Unicorn sob Rosetta.
+MOM roda sob Rosetta em Apple Silicon. Unicorn é opcional em hosts ARM64 e x86-64 para i386 e execução PPC32/PPC64 experimental. O caminho Rosetta/Unicorn continua disponível. Veja [Motores](ENGINES.pt-BR.md).
 
-## O que funciona hoje
+## Escopo implementado e evidências históricas
+
+Novos caminhos PPC são estáticos e sem validação macOS; resultados de aplicativos abaixo descrevem i386, não PPC. A [matriz de motores](ENGINES.pt-BR.md) é a referência de CPU/backend.
 
 | Área | Estado |
 | --- | --- |
-| Parsing Mach-O thin | 32 e 64 bits, little endian, com checagem de limites e overflow |
+| Parsing Mach-O thin | 32 e 64 bits, little-endian Intel/ARM e big-endian PPC, com checagem de limites e overflow |
 | Binários universais | `FAT_MAGIC` e `FAT_MAGIC_64`, seleção de slice por tipo de CPU |
-| Load commands | Segmentos/seções, dylibs, dylinker, `LC_MAIN`, `LC_UNIXTHREAD` (x86-64, i386, ARM64), `LC_BUILD_VERSION` |
+| Load commands | Segmentos/seções, dylibs, dylinker, `LC_MAIN`, `LC_UNIXTHREAD` (x86-64, i386, ARM64, PPC32/PPC64), `LC_BUILD_VERSION` |
 | Mapeamento da imagem | Reserva da imagem inteira, cópia dos segmentos, proteção unida por página host |
 | Execução | ARM64 nativo; x86_64/i386 via FEXCore-Darwin opcional em ARM64; x86_64 nativo em hosts x86_64, inclusive um processo MOM sob Rosetta. Isso não implica suporte completo a apps |
 | Stack do convidado | Stack dedicada de 1 MiB com layout inicial Darwin e handoff em assembly |
@@ -47,7 +48,7 @@ pode rodar apps i386 pelo MOM x86_64 com Unicorn sob Rosetta.
 ./build/mom run --engine rosetta /Applications/IntelApp.app
 ```
 
-`--engine fex` é o padrão. Em Apple Silicon, `--engine rosetta` prefere um
+`--engine auto` é o padrão; FEX é o caminho Intel no host ARM64 e Unicorn para PPC ou i386 no host Intel. Em Apple Silicon, `--engine rosetta` prefere um
 slice x86_64 e o executa com `/usr/bin/arch -x86_64`. Para um slice i386, o
 MOM inicia o `mom-x86_64` do mesmo diretório sob Rosetta. Defina
 `MOM_X86_64_PATH` para usar outro caminho. Compile esse auxiliar com
@@ -270,7 +271,7 @@ Consulte [Aplicativos no MOM](MOM_APPS.pt-BR.md) para resultados, configuração
 | --- | --- |
 | [32Silicon](https://github.com/JacksonDam/32Silicon/tree/71eb56bd7112f1667dd49b9bf41bebb669963a55) | Compatibilidade de janela, fontes e shaders do Source. O mapeamento de shaders do TF2 adapta `src/fixes/source_shaders.c` sob a [licença MIT](licenses/32Silicon.md). |
 | [mac32](https://github.com/Shagulka/mac32/tree/759b2c9c15f975f70b0388a74119ecee43547973) | GPL-3.0 ou posterior. Apenas referência para versões, escalonamento de threads e comparação de compatibilidade. Os resultados dele não são testes do MOM. |
-| [Unicorn](https://www.unicorn-engine.org/) | Motor i386 opcional do MOM x86_64 sob Rosetta. |
+| [Unicorn](https://www.unicorn-engine.org/) | Motor opcional i386 e PPC32/PPC64 experimental nos dois hosts; Rosetta opcional. |
 | [elftrans](https://github.com/PureDarwin/PureDarwin/tree/main/src/Tools/elftrans) | Referência para usar FEXCore com convidados Linux x86-64 e manter a tradução das syscalls Linux no embedder. Não fornece a ABI Darwin de aplicativos necessária ao MOM. |
 | [elfuse](https://github.com/sysprog21/elfuse) e [alvm](https://github.com/mathetake/alvm) | Referências de runtime para convidados Linux: elfuse combina Hypervisor.framework, Rosetta e tratamento de syscalls Linux em user-space; alvm é um experimento menor de ARM64/HVF. Nenhum implementa compatibilidade com apps macOS. |
 | [daisy](https://github.com/nullmoth/daisy) | Referência de conversão e reempacotamento de aplicativos legados, não de emulação interativa de CPU nem substituto para o runtime Darwin do MOM. |
