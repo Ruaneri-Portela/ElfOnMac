@@ -3,6 +3,7 @@ typedef struct {
     CTFontRef face;
     uint32_t object, height, weight, flags;
     int ascent;
+    bool osx;
     char name[128];
 } source_font_t;
 
@@ -40,7 +41,7 @@ static CTFontRef source_gordin(unsigned weight, unsigned height) {
     return NULL;
 }
 
-static uint32_t source_font_create(mom_process_t *p, const uint32_t a[7]) {
+static uint32_t source_font_create(mom_process_t *p, const uint32_t a[7], bool osx) {
     char *name = guest_string_copy(p, a[1], NULL);
     if (!name || strlen(name) >= sizeof(source_fonts[0].name)) {
         free(name);
@@ -49,7 +50,7 @@ static uint32_t source_font_create(mom_process_t *p, const uint32_t a[7]) {
     unsigned height = MIN(MAX(a[2], 4u), 256u);
     for (unsigned i = 0; i < source_font_count; i++) {
         source_font_t *f = &source_fonts[i];
-        if (height == f->height && a[3] == f->weight && a[6] == f->flags &&
+        if (osx == f->osx && height == f->height && a[3] == f->weight && a[6] == f->flags &&
             !strcasecmp(name, f->name)) {
             free(name);
             return f->object;
@@ -63,6 +64,7 @@ static uint32_t source_font_create(mom_process_t *p, const uint32_t a[7]) {
     strlcpy(f->name, name, sizeof(f->name));
     free(name);
     f->height = height;
+    f->osx = osx;
     f->weight = a[3];
     f->flags = a[6];
     CTFontRef face = steam_library && !strcasecmp(f->name, "GorDIN") ?
@@ -88,6 +90,10 @@ static uint32_t source_font_create(mom_process_t *p, const uint32_t a[7]) {
         FONT_NOP, FONT_HEIGHT, FONT_HEIGHT, FONT_ASCENT, FONT_MAX, FONT_FLAGS,
         FONT_UNDERLINE, FONT_NAME, FONT_NAME, FONT_WEIGHT, FONT_KERN, FONT_VALID,
     };
+    static const unsigned osx_methods[] = {
+        FONT_VALID, FONT_DRAW, FONT_VALID, FONT_VALID, OSX_FONT_ABC, FONT_HEIGHT,
+        FONT_HEIGHT, FONT_ASCENT, FONT_MAX, FONT_FLAGS, FONT_UNDERLINE, FONT_WEIGHT,
+    };
     struct {
         uint32_t vptr;
         char name[128];
@@ -96,8 +102,10 @@ static uint32_t source_font_create(mom_process_t *p, const uint32_t a[7]) {
     f->object = bridge_malloc(p, sizeof(obj));
     obj.vptr = f->object + offsetof(typeof(obj), methods);
     strlcpy(obj.name, f->name, sizeof(obj.name));
-    for (unsigned i = 0; i < sizeof(methods) / sizeof(methods[0]); i++)
-        obj.methods[i] = stub_base(p) + thunk_offsets[methods[i]];
+    const unsigned *table = osx ? osx_methods : methods;
+    size_t count = (osx ? sizeof(osx_methods) : sizeof(methods)) / sizeof(*table);
+    for (unsigned i = 0; i < count; i++)
+        obj.methods[i] = stub_base(p) + thunk_offsets[table[i]];
     if (!f->object || mom_process_write(p, f->object, &obj, sizeof(obj)) != MRC_OK) {
         CFRelease(f->face);
         return 0;
@@ -109,12 +117,13 @@ static uint32_t source_font_create(mom_process_t *p, const uint32_t a[7]) {
 
 static int64_t source_font_call(mom_process_t *p, unsigned op, const uint64_t args[8]) {
     uint32_t a[7] = {0};
-    if (op == FONT_CREATE || op == FONT_KERN) {
+    if (op == FONT_CREATE || op == OSX_FONT_CREATE || op == FONT_KERN) {
         if (mom_process_read(p, args[0], a, sizeof(a)) != MRC_OK) return 0;
     } else {
         for (unsigned i = 0; i < calls[op].words; i++) a[i] = args[i];
     }
-    if (op == FONT_CREATE) return source_font_create(p, a);
+    if (op == FONT_CREATE || op == OSX_FONT_CREATE)
+        return source_font_create(p, a, op == OSX_FONT_CREATE);
     source_font_t *f = NULL;
     for (unsigned i = 0; i < source_font_count; i++)
         if (source_fonts[i].object == a[0]) { f = &source_fonts[i]; break; }
@@ -170,13 +179,13 @@ static int64_t source_font_call(mom_process_t *p, unsigned op, const uint64_t ar
     } else {
         CGFloat advance = CTFontGetAdvancesForGlyphs(face, kCTFontOrientationHorizontal,
                                                      &glyph, NULL, 1);
-        if (op == FONT_ABC) {
+        if (op == FONT_ABC || op == OSX_FONT_ABC) {
             int widths[] = {0, MAX(1, (int)ceil(advance)), 0, 0};
-            for (unsigned i = 0; i < 4; i++)
+            for (unsigned i = 0; i < (op == OSX_FONT_ABC ? 3 : 4); i++)
                 if (a[i + 2]) mom_process_write(p, a[i + 2], &widths[i], 4);
-        } else if (op == FONT_KERN) {
+        } else if (op == FONT_KERN || op == OSX_FONT_KERN) {
             float widths[] = {ceil(advance), 0, 0};
-            for (unsigned i = 0; i < 3; i++)
+            for (unsigned i = 0; i < (op == OSX_FONT_KERN ? 2 : 3); i++)
                 if (a[i + 4]) mom_process_write(p, a[i + 4], &widths[i], 4);
         }
     }

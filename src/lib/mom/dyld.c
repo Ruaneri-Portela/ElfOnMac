@@ -441,8 +441,26 @@ static mrc_status_t source_font_factory(mom_process_t *process, uint64_t entry,
     static const uint8_t append_null[] = {0xc7, 0x04, 0x99, 0, 0, 0, 0,
                                           0x31, 0xc0, 0x83, 0xc4, 0x1c, 0x5e, 0x5f, 0x5b, 0x5d, 0xc3};
     uint8_t code[0xd6];
-    if (mom_process_read(process, entry, code, sizeof(code)) != MRC_OK ||
-        memcmp(code + 0x77, miss, sizeof(miss)) ||
+    if (mom_process_read(process, entry, code, sizeof(code)) != MRC_OK) return MRC_OK;
+    /* TF2's COSXFont has a shorter vtable and a direct kerning call. */
+    static const uint8_t osx[] = {0x55,0x89,0xe5,0x53,0x57,0x56,0x83,0xec,0x2c,
+                                  0x8b,0x75,8,0x83,0x7e,0x20,0,0x8d,0x5e,0x14};
+    if (!memcmp(code, osx, sizeof(osx))) {
+        static const uint8_t direct[] = {0x89,0x34,0x24,0xe8,0x96,0x11,0,0};
+        uint64_t site = entry + (0x9cdc2 - 0x9c5d0);
+        uint8_t bytes[sizeof(direct)];
+        if (mom_process_read(process, site, bytes, sizeof(bytes)) ||
+            memcmp(bytes, direct, sizeof(bytes))) return MRC_OK;
+        uint64_t create = mom_i386_framework_symbol(main_process, "_mom_osx_font");
+        uint64_t kern = mom_i386_framework_symbol(main_process, "_mom_osx_font_kern");
+        if (!create || !kern) return MRC_ERR_UNSUPPORTED;
+        MRC_LOGD("dyld", "Source i386: use CoreText COSXFont factory");
+        mrc_status_t rc = patch_pointer(process, site + 4, (uint32_t)(kern - site - 8), 4);
+        if (rc) return rc;
+        uint32_t rel = (uint32_t)(create - entry - 5);
+        return patch_pointer(process, entry, ((uint64_t)rel << 8) | 0xe9, 5);
+    }
+    if (memcmp(code + 0x77, miss, sizeof(miss)) ||
         memcmp(code + 0xc5, append_null, sizeof(append_null))) return MRC_OK;
     uint64_t factory = mom_i386_framework_symbol(main_process, "_mom_source_font");
     if (!factory) return MRC_ERR_UNSUPPORTED;

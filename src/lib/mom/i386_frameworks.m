@@ -483,6 +483,7 @@ enum framework_call {
     TF2_SHADER,
     FONT_CREATE, FONT_NOP, FONT_DRAW, FONT_ABC, FONT_HEIGHT, FONT_ASCENT,
     FONT_MAX, FONT_FLAGS, FONT_UNDERLINE, FONT_NAME, FONT_WEIGHT, FONT_KERN, FONT_VALID,
+    OSX_FONT_CREATE, OSX_FONT_ABC, OSX_FONT_KERN,
     FS_PATH_MAKE_REF,
     ATS_ACTIVATE_FILE, ATS_FONT_FIND_NAME, ATS_FONT_FIND_PS, ATS_FONT_HMETRICS,
     ATS_FONT_VMETRICS, ATSU_CREATE_STYLE, ATSU_DISPOSE_STYLE, ATSU_SET_ATTRIBUTES,
@@ -1233,6 +1234,9 @@ static const struct {
     [FONT_WEIGHT] = {"", 1, RET_INT},
     [FONT_KERN] = {"", 1, RET_INT},
     [FONT_VALID] = {"", 1, RET_INT},
+    [OSX_FONT_CREATE] = {"_mom_osx_font", 1, RET_INT},
+    [OSX_FONT_ABC] = {"", 5, RET_INT},
+    [OSX_FONT_KERN] = {"_mom_osx_font_kern", 6, RET_INT},
     [FS_PATH_MAKE_REF] = {"_FSPathMakeRef", 3, RET_INT},
     [ATS_ACTIVATE_FILE] = {"_ATSFontActivateFromFileReference", 6, RET_INT},
     [ATS_FONT_FIND_NAME] = {"_ATSFontFindFromName", 2, RET_INT},
@@ -2050,7 +2054,7 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
             int variadic = i == GLI_MISSING || i == AQ_NEW || i == EVT_PARAM || i == TEXT_CONTROL || i == MP_TASK ||
                            i == FORK_READ || i == FORK_WRITE || i == REF_CREATE || i == ITER_BULK ||
                            i == VOL_INFO || i == CF_STRING_BYTES || i == MODE_RATE ||
-                           i == FONT_CREATE || i == FONT_KERN || i == CG_BITMAP_CREATE ||
+                           i == FONT_CREATE || i == OSX_FONT_CREATE || i == FONT_KERN || i == CG_BITMAP_CREATE ||
                            (i >= C_ASPRINTF && i <= C_SSCANF) ||
                            (i >= HOST_glActiveTexture && i < GL_CALL_END);
             *code++ = variadic && word + 1 == calls[i].words ? 0x8d : 0x8b;
@@ -3644,7 +3648,7 @@ static int64_t framework_dispatch(mom_process_t *process,
     }
     if (op == DYLD_FUNC_LOOKUP || op == MOD_NEXT)
         return dyld_legacy_call(process, op, args);
-    if (op >= FONT_CREATE && op <= FONT_VALID) return source_font_call(process, op, args);
+    if (op >= FONT_CREATE && op <= OSX_FONT_KERN) return source_font_call(process, op, args);
 #ifdef MOM_HOST_SDL2
     if (op == AQ_POLL && sound_device && !current_thread) {
         uint32_t callback = sound_poll(process, args[0]);
