@@ -49,6 +49,7 @@ typedef struct {
   size_t aux_count;
   int machine, wide, big, exited, code, pending, failed;
   uint64_t next;
+  uint64_t syscall_number, syscall_args[6];
 } guest_t;
 static uint64_t get(const uint8_t *p, unsigned n, int be) {
   uint64_t v=0; for(unsigned i=0;i<n;i++) v=(v<<8)|p[be?i:n-1-i]; return v;
@@ -366,11 +367,18 @@ static void sc(uc_engine *u,uint64_t addr,uint32_t size,void *ctx){
   uint64_t n=0,args[6]={0};const int xregs[]={UC_X86_REG_EBX,UC_X86_REG_ECX,UC_X86_REG_EDX,UC_X86_REG_ESI,UC_X86_REG_EDI,UC_X86_REG_EBP};
   if(reg_read(u,g,x?UC_X86_REG_EAX:UC_PPC_REG_0,&n))goto fail;
   for(int i=0;i<6;i++)if(reg_read(u,g,x?xregs[i]:UC_PPC_REG_3+i,&args[i]))goto fail;
-  eom_fex_syscall_result_t result;dispatch(g,n,args,&result);
-  if(reg_write(u,g,x?UC_X86_REG_EAX:UC_PPC_REG_3,result.error?(x?(uint64_t)-(int64_t)result.error:(uint64_t)result.error):result.value))goto fail;
-  if(!x){uint32_t cr=0;if(uc_reg_read(u,UC_PPC_REG_CR,&cr))goto fail;cr=(cr&~0x10000000u)|(result.error?0x10000000u:0);if(uc_reg_write(u,UC_PPC_REG_CR,&cr))goto fail;}
+  g->syscall_number=n;memcpy(g->syscall_args,args,sizeof(args));
   g->pending=1;g->next=addr+size;uc_emu_stop(u);return;
 fail:g->failed=1;uc_emu_stop(u);
+}
+/* Mapping changes are made only after uc_emu_start has returned. */
+static int finish_syscall(uc_engine *u,guest_t *g,int x){
+  eom_fex_syscall_result_t result;
+  dispatch(g,g->syscall_number,g->syscall_args,&result);
+  if(g->failed)return -1;
+  if(reg_write(u,g,x?UC_X86_REG_EAX:UC_PPC_REG_3,result.error?(x?(uint64_t)-(int64_t)result.error:(uint64_t)result.error):result.value))return -1;
+  if(!x){uint32_t cr=0;if(uc_reg_read(u,UC_PPC_REG_CR,&cr))return -1;cr=(cr&~0x10000000u)|(result.error?0x10000000u:0);if(uc_reg_write(u,UC_PPC_REG_CR,&cr))return -1;}
+  return 0;
 }
 static int run_uc(guest_t *g,int argc,const char *const *argv){
   uc_engine *u=NULL;int x=g->machine==EM_386;unsigned width=g->wide?8:4;
@@ -388,7 +396,11 @@ static int run_uc(guest_t *g,int argc,const char *const *argv){
   if(!fail)fail=uc_hook_add(u,&hook,UC_HOOK_CODE,sc,g,1,0)||reg_write(u,g,x?UC_X86_REG_ESP:UC_PPC_REG_1,sp);
   if(!fail&&!x&&g->wide)fail=reg_write(u,g,UC_PPC_REG_2,g->toc);
   g->next=g->entry;
-  while(!fail&&!g->exited){g->pending=0;err=uc_emu_start(u,g->next,UINT64_MAX,0,0);if(err||g->failed||(!g->pending&&!g->exited)){fprintf(stderr,"eom: Unicorn guest stopped: %s\n",uc_strerror(err));fail=1;}}
+  while(!fail&&!g->exited){
+    g->pending=0;err=uc_emu_start(u,g->next,UINT64_MAX,0,0);
+    if(err||g->failed||!g->pending){fprintf(stderr,"eom: Unicorn guest stopped at %#llx: %s\n",(unsigned long long)g->next,uc_strerror(err));fail=1;}
+    else fail=finish_syscall(u,g,x)!=0;
+  }
   g->uc=NULL;uc_close(u);return fail?1:g->code;
 }
 #endif

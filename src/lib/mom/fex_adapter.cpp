@@ -4,6 +4,7 @@
 // FEX fork's FEXCore shared library. Built only when MOM_FEXCORE_ROOT points
 // at a FEX-Darwin checkout.
 #include "mom/fex_backend.h"
+#include "mom/i386_syscall.h"
 #include "mom/macho.h"
 
 extern "C" {
@@ -448,6 +449,10 @@ public:
             }
         }
         mom_fex_syscall_result_t result{};
+        uint32_t dispatch_number=(uint32_t)number;
+        const bool raw_bsd=config_->guest_cpu_type==MOM_CPU_TYPE_I386&&mom_i386_raw_bsd(dispatch_number);
+        if(raw_bsd)result.error=mom_i386_decode_bsd(config_->host->read_memory,
+            config_->host->context,(uint32_t)frame->State.gregs[FEXCore::X86State::REG_RSP],&dispatch_number,arguments);
         if (g_debug)
             fprintf(stderr,
                     "[momfex] syscall %#llx rip=%#llx a0=%#llx a1=%#llx a2=%#llx a3=%#llx a4=%#llx a5=%#llx a6=%#llx a7=%#llx\n",
@@ -462,7 +467,7 @@ public:
                     (unsigned long long)arguments[6],
                     (unsigned long long)arguments[7]);
         if (stack_arguments_valid) {
-            config_->host->dispatch_syscall(config_->host->context, number,
+            if(!result.error)config_->host->dispatch_syscall(config_->host->context, raw_bsd?dispatch_number:number,
                                             arguments, &result);
         } else {
             if (bsdthread_stack_arg) {
@@ -490,6 +495,12 @@ public:
             if (g_context && g_thread)
                 g_context->SetFlagsFromCompactedEFLAGS(g_thread,
                                                        (uint32_t)rflags);
+        }
+        if(!result.is_mach&&raw_bsd&&g_context&&g_thread){
+            uint32_t flags=g_context->ReconstructCompactedEFLAGS(g_thread,false,nullptr,0);
+            flags=(flags&~1u)|!!result.error;
+            g_context->SetFlagsFromCompactedEFLAGS(g_thread,flags);
+            if(dispatch_number==199&&!result.error)frame->State.gregs[FEXCore::X86State::REG_RDX]=(uint32_t)(result.value>>32);
         }
         if (result.exited) {
             if (g_debug) {
@@ -520,6 +531,7 @@ public:
         if (result.is_mach) value = result.value;
         else if (result.error) value = static_cast<uint64_t>(result.error);
         else value = result.value;
+        if(config_->guest_cpu_type==MOM_CPU_TYPE_I386)value=(uint32_t)value;
         frame->State.gregs[FEXCore::X86State::REG_RAX] = value;
         return value;
     }

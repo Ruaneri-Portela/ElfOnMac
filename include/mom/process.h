@@ -111,6 +111,9 @@ void mom_process_unregister_aux_image(mom_process_t *process,
 int mom_process_executable_range(const mom_process_t *process, uint64_t address,
                                  uint64_t *base, uint64_t *size);
 
+/* Guest-page permissions for translated engines, independent of host page size. */
+int mom_process_guest_page_prot(const mom_process_t *process,uint64_t page,uint32_t *prot);
+
 /* Range check for the personality: image pages and the guest stack. */
 int mom_process_check_range(void *context, uint64_t address, size_t size,
                             int write);

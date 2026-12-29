@@ -1011,6 +1011,39 @@ mrc_status_t mom_process_set_writable(mom_process_t *process, uint64_t address,
     return MRC_OK;
 }
 
+/* A guest 4 KiB page may have different permissions from its 16 KiB host
+ * backing. Derive them from guest Mach-O segments, not the host-page union. */
+int mom_process_guest_page_prot(const mom_process_t *process,uint64_t page,uint32_t *prot) {
+    if(!process||!prot||(page&4095)||page>UINT64_MAX-4096)return 0;
+    *prot=0;uint64_t end=page+4096;
+    if(process->window_base&&end>process->window_size)return 0;
+    for(size_t i=0;i<process->aux_range_count;i++){
+        const mom_aux_range_t *r=&process->aux_ranges[i];
+        if(page>=r->base&&page-r->base<=r->size&&4096<=r->size-(page-r->base)){
+            *prot=r->prot;return 1;
+        }
+    }
+    uint64_t stack_top=mom_process_user_stack_top(process);
+    if(process->stack&&page>=stack_top-process->stack_size&&end<=stack_top){
+        *prot=MRC_PROT_READ|MRC_PROT_WRITE;return 1;
+    }
+    if(process->return_stub){
+        uint64_t stub=(uint64_t)(uintptr_t)process->return_stub-process->window_base;
+        if(page>=stub&&page-stub<=process->return_stub_size&&4096<=process->return_stub_size-(page-stub)){
+            *prot=MRC_PROT_READ|MRC_PROT_EXEC;return 1;
+        }
+    }
+    int found=0;
+    for(size_t i=0;i<process->segment_count;i++){
+        const mom_segment_t *s=&process->segments[i];
+        if(!s->vmsize||!strcmp(s->name,"__PAGEZERO")||s->vmaddr>UINT64_MAX-process->slide)continue;
+        uint64_t lo=s->vmaddr+process->slide;
+        if(s->vmsize>UINT64_MAX-lo)continue;
+        if(page<lo+s->vmsize&&end>lo){*prot|=s->initprot&7;found=1;}
+    }
+    return found;
+}
+
 int mom_process_check_range(void *context, uint64_t address, size_t size,
                             int write) {
     mom_process_t *process = context;
@@ -1018,6 +1051,14 @@ int mom_process_check_range(void *context, uint64_t address, size_t size,
     if (!size) return 1;
     if (address > UINT64_MAX - size) return 0;
     uint64_t end = address + size;
+    if(process->cpu_type==MOM_CPU_TYPE_POWERPC||process->cpu_type==MOM_CPU_TYPE_POWERPC64){
+        for(uint64_t at=address&~UINT64_C(4095);at<end;at+=4096){
+            uint32_t prot=0;
+            if(!mom_process_guest_page_prot(process,at,&prot)||!(prot&(write?MRC_PROT_WRITE:MRC_PROT_READ)))return 0;
+            if(at>UINT64_MAX-4096)return 0;
+        }
+        return 1;
+    }
     /* Auxiliary ranges are expressed in the guest address space. */
     for (size_t i = 0; i < process->aux_range_count; i++) {
         const mom_aux_range_t *range = &process->aux_ranges[i];

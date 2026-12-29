@@ -1,6 +1,7 @@
 /* Unicorn executes i386 on either native host architecture, optionally under
  * Rosetta. The loader, address space and Darwin services stay in MOM. */
 #include "mom/fex_backend.h"
+#include "mom/i386_syscall.h"
 #include "mom/process.h"
 #include "mrc/initial_stack.h"
 #include <stdio.h>
@@ -11,6 +12,7 @@ typedef struct {
     const mom_fex_config_t *config;
     int exited;
     int initialized;
+    int failed;
     uint64_t pending;
 } i386_cpu_t;
 
@@ -46,9 +48,10 @@ static void interrupt(uc_engine *uc, uint32_t vector, void *opaque) {
     i386_cpu_t *cpu = opaque;
     const mom_fex_host_t *host = cpu->config->host;
     uint32_t number = 0;
-    uc_reg_read(uc, UC_X86_REG_EAX, &number);
+    if(uc_reg_read(uc, UC_X86_REG_EAX, &number))goto fail;
     if (vector != 0x80 || number == 0x7fff0001) {
         cpu->initialized = vector == 0x80;
+        if(vector!=0x80)cpu->failed=1;
         uc_emu_stop(uc);
         return;
     }
@@ -57,27 +60,37 @@ static void interrupt(uc_engine *uc, uint32_t vector, void *opaque) {
     uint64_t args[8] = {0};
     for (unsigned i = 0; i < 6; ++i) {
         uint32_t word = 0;
-        uc_reg_read(uc, regs[i], &word);
+        if(uc_reg_read(uc, regs[i], &word))goto fail;
         args[i] = word;
     }
     mom_fex_syscall_result_t result = {0};
-    host->dispatch_syscall(host->context, number, args, &result);
+    int raw=mom_i386_raw_bsd(number);
+    if(raw){
+        uint32_t sp=0;
+        if(uc_reg_read(uc,UC_X86_REG_ESP,&sp))goto fail;
+        result.error=mom_i386_decode_bsd(host->read_memory,host->context,sp,&number,args);
+    }
+    if(!result.error)host->dispatch_syscall(host->context, number, args, &result);
     uint32_t eax = result.error ? (uint32_t)result.error : (uint32_t)result.value;
-    uc_reg_write(uc, UC_X86_REG_EAX, &eax);
+    if(uc_reg_write(uc, UC_X86_REG_EAX, &eax))goto fail;
+    if(raw&&number==199&&!result.error){uint32_t edx=(uint32_t)(result.value>>32);if(uc_reg_write(uc,UC_X86_REG_EDX,&edx))goto fail;}
     if (number < 0x7fff0000 && !result.is_mach) {
         uint32_t flags;
-        uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags);
+        if(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags))goto fail;
         flags = (flags & ~1u) | !!result.error;
-        uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags);
+        if(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags))goto fail;
     }
     if (result.exited) {
-        *cpu->config->exit_status = result.exit_code;
+        if(cpu->config->exit_status)*cpu->config->exit_status = result.exit_code;
         cpu->exited = 1;
         uc_emu_stop(uc);
     } else if (number == MOM_FEX_SYSCALL_DLOPEN && host->next_initializer &&
                host->next_initializer(host->context, &cpu->pending)) {
         uc_emu_stop(uc);
     }
+    return;
+fail:
+    cpu->failed=1;uc_emu_stop(uc);
 }
 
 static int execute(uc_engine *uc, i386_cpu_t *cpu, uint32_t pc, uint32_t sp,
@@ -87,7 +100,7 @@ static int execute(uc_engine *uc, i386_cpu_t *cpu, uint32_t pc, uint32_t sp,
     for (;;) {
         cpu->initialized = 0;
         uc_err rc = uc_emu_start(uc, pc, UINT64_MAX, 0, 0);
-        uc_reg_read(uc, UC_X86_REG_EIP, &pc);
+        if(uc_reg_read(uc, UC_X86_REG_EIP, &pc)||cpu->failed)return -1;
         if (rc) {
             fprintf(stderr, "mom: i386 pc=%#x: %s\n", pc, uc_strerror(rc));
             return -1;

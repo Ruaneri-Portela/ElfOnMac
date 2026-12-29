@@ -24,13 +24,13 @@ static bool map_page(uc_engine *uc, uc_mem_type type, uint64_t addr, int size,
                      int64_t value, void *opaque) {
     (void)type; (void)size; (void)value;
     const mom_fex_config_t *c = ((ppc_cpu_t *)opaque)->c;
-    uint64_t page = addr & ~UINT64_C(4095), base, span;
+    uint64_t page = addr & ~UINT64_C(4095);
+    uint32_t guest_prot=0;
     if ((!((ppc_cpu_t *)opaque)->wide && page > UINT32_MAX) ||
-        !mom_process_check_range(c->exec_context, page, 4096, 0))
-        return false;
-    unsigned prot = UC_PROT_READ;
-    if (mom_process_check_range(c->exec_context, page, 4096, 1)) prot |= UC_PROT_WRITE;
-    if (c->exec_range(c->exec_context, page, &base, &span)) prot |= UC_PROT_EXEC;
+        !mom_process_guest_page_prot(c->exec_context,page,&guest_prot))return false;
+    unsigned prot=(guest_prot&MRC_PROT_READ?UC_PROT_READ:0)|
+        (guest_prot&MRC_PROT_WRITE?UC_PROT_WRITE:0)|(guest_prot&MRC_PROT_EXEC?UC_PROT_EXEC:0);
+    if(!prot)return false;
     return uc_mem_map_ptr(uc, page, 4096, prot,
                           (void *)(uintptr_t)(c->rebase + page)) == UC_ERR_OK;
 }
@@ -53,7 +53,7 @@ static uc_err write_reg(uc_engine *uc, int wide, int reg, uint64_t v) {
 static int supported(uint32_t n) {
     switch (n) {
     case 1: case 3: case 4: case 5: case 6: case 10: case 12:
-    case 20: case 24: case 25: case 33: case 39: case 136: case 137:
+    case 20: case 24: case 25: case 33: case 39: case 43: case 47: case 136: case 137:
         return 1;
     default: return 0;
     }
@@ -91,7 +91,7 @@ static void code(uc_engine *uc, uint64_t addr, uint32_t size, void *opaque) {
         if (write_reg(uc, cpu->wide, UC_PPC_REG_4, word)) goto fail;
     }
     if (result.exited) {
-        *cpu->c->exit_status = result.exit_code;
+        if(cpu->c->exit_status)*cpu->c->exit_status = result.exit_code;
         cpu->exited = 1;
     } else {
         cpu->next_pc = addr + (result.error || result.is_mach ? 4 : 8);

@@ -869,6 +869,8 @@ void mom_personality_bsd_syscall(mom_personality_t *p, uint32_t number, const ui
   case MOM_SYS_getppid:
     out->value = getppid();
     return;
+  case 43: out->value = getegid(); return;
+  case 47: out->value = getgid(); return;
   case MOM_SYS_shared_region_check_np:
     return bsd_shared_region_check_np(p, args, out);
   case MOM_SYS_getentropy:
