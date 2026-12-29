@@ -85,6 +85,7 @@ mrc_status_t mom_macho_symbol_at(const mom_macho_t *image, size_t index,
                                  mom_symbol_t *out);
 /* LC_DYSYMTAB indirect symbol table. */
 const uint8_t *mom_macho_external_relocations(const mom_macho_t *image, size_t *count);
+const uint8_t *mom_macho_local_relocations(const mom_macho_t *image, size_t *count);
 mrc_status_t mom_macho_indirect_symbol_at(const mom_macho_t *image,
                                           size_t index, uint32_t *out);
 /* Borrowed LC_DYLD_INFO rebase stream, valid until mom_macho_close. */

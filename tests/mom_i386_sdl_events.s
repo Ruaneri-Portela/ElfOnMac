@@ -47,6 +47,36 @@ check:
     jne failed
     cmpl $42, 56(%esi)
     jne failed
+    movl $0x650, (%esi) // SDL_CONTROLLERAXISMOTION
+    movl $-1, 8(%esi) // synthetic event, no attached instance
+    movb $1, 12(%esi) // left Y
+    movw $-23000, 16(%esi)
+    calll *0x3008
+    cmpl $1, %eax
+    jne failed
+    movl $0, 16(%esi)
+    movl $16, %edi
+axis_poll:
+    calll *0x300c
+    testl %eax, %eax
+    jz axis_retry // SDL can end the previous poll cycle first.
+    cmpl $0x650, (%esi)
+    je axis_check
+axis_retry:
+    decl %edi
+    jnz axis_poll
+    jmp failed
+axis_check:
+    cmpl $1, %eax
+    jne failed
+    cmpl $-1, 8(%esi)
+    jne failed
+    cmpb $1, 12(%esi)
+    jne failed
+    cmpw $-23000, 16(%esi)
+    jne failed
+    cmpl $42, 56(%esi)
+    jne failed
     movl $0x1000, (%esi) // SDL_DROPFILE has a host pointer; reject it.
     calll *0x3008
     cmpl $-1, %eax

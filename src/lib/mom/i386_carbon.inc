@@ -113,6 +113,10 @@ static void carbon_present(SDL_Window *win, size_t slot) {
         glClear(GL_COLOR_BUFFER_BIT);
         double scale = MIN((double)dw / w, (double)dh / h);
         int x = (dw - (int)round(w * scale)) / 2, y = (dh - (int)round(h * scale)) / 2;
+        if (getenv("MOM_AGL_TRACE"))
+            MRC_LOGD("mom", "fullscreen=%d source=%dx%d drawable=%dx%d content=%d,%d %dx%d",
+                     !!(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN),
+                     w, h, dw, dh, x, y, dw - 2 * x, dh - 2 * y);
         glBlitFramebufferEXT(0, 0, w, h, x, y, dw - x, dh - y, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         if (getenv("MOM_AGL_TRACE")) MRC_LOGD("mom", "blit error=%x", glGetError());
         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
@@ -281,7 +285,61 @@ static int agl_slot(uint32_t context, size_t *slot) {
 
 #include "i386_sound.inc"
 
+static SDL_GameController *carbon_pad;
+static uint8_t pad_keys[SDL_NUM_SCANCODES];
+
+static void carbon_pad_open(int index) {
+    if (!carbon_pad && SDL_IsGameController(index))
+        carbon_pad = SDL_GameControllerOpen(index);
+}
+
+/* Carbon games poll GetKeys as well as consuming key events. */
+static void carbon_pad_key(SDL_Scancode code, int pressed) {
+    if (pad_keys[code] == pressed) return;
+    pad_keys[code] = pressed;
+    SDL_Event event = {0};
+    event.type = pressed ? SDL_KEYDOWN : SDL_KEYUP;
+    event.key.state = pressed ? SDL_PRESSED : SDL_RELEASED;
+    event.key.keysym.scancode = code;
+    event.key.keysym.sym = SDL_GetKeyFromScancode(code);
+    SDL_PushEvent(&event);
+    if (getenv("MOM_INPUT_TRACE"))
+        MRC_LOGD("mom", "Carbon pad scancode=%d pressed=%d", code, pressed);
+}
+
+static void carbon_pad_update(void) {
+    if (!carbon_pad) return;
+    SDL_GameControllerUpdate();
+    int active = SDL_GameControllerGetAttached(carbon_pad) && SDL_GetKeyboardFocus();
+    int x = active ? SDL_GameControllerGetAxis(carbon_pad, SDL_CONTROLLER_AXIS_LEFTX) : 0;
+    int y = active ? SDL_GameControllerGetAxis(carbon_pad, SDL_CONTROLLER_AXIS_LEFTY) : 0;
+    carbon_pad_key(SDL_SCANCODE_W, y < -12000);
+    carbon_pad_key(SDL_SCANCODE_S, y > 12000);
+    carbon_pad_key(SDL_SCANCODE_A, x < -12000);
+    carbon_pad_key(SDL_SCANCODE_D, x > 12000);
+    static const struct { SDL_GameControllerButton button; SDL_Scancode code; } buttons[] = {
+        {SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_SCANCODE_UP},
+        {SDL_CONTROLLER_BUTTON_DPAD_DOWN, SDL_SCANCODE_DOWN},
+        {SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_SCANCODE_LEFT},
+        {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, SDL_SCANCODE_RIGHT},
+        {SDL_CONTROLLER_BUTTON_A, SDL_SCANCODE_RETURN},
+        {SDL_CONTROLLER_BUTTON_B, SDL_SCANCODE_ESCAPE},
+        {SDL_CONTROLLER_BUTTON_X, SDL_SCANCODE_E},
+        {SDL_CONTROLLER_BUTTON_Y, SDL_SCANCODE_SPACE},
+    };
+    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
+        carbon_pad_key(buttons[i].code, active && SDL_GameControllerGetButton(carbon_pad, buttons[i].button));
+    if (!SDL_GameControllerGetAttached(carbon_pad)) {
+        SDL_GameControllerClose(carbon_pad);
+        carbon_pad = NULL;
+        for (int i = 0; i < SDL_NumJoysticks(); ++i) carbon_pad_open(i);
+    }
+}
+
 static void carbon_reset(void) {
+    if (carbon_pad) SDL_GameControllerClose(carbon_pad);
+    carbon_pad = NULL;
+    memset(pad_keys, 0, sizeof(pad_keys));
     sound_reset();
     if (mouse_relative) SDL_SetRelativeMouseMode(SDL_FALSE);
     carbon_binding_count = 0;
@@ -310,8 +368,12 @@ static void carbon_reset(void) {
 
 static int carbon_init_sdl(void) {
     if (!carbon_sdl_ready) {
-        carbon_sdl_ready = 1;
         if (SDL_Init(SDL_INIT_VIDEO) != 0) return 0;
+        carbon_sdl_ready = 1;
+        if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0) {
+            sdl_test_pad_init();
+            for (int i = 0; i < SDL_NumJoysticks(); ++i) carbon_pad_open(i);
+        }
     }
     return 1;
 }
@@ -511,6 +573,9 @@ static uint32_t carbon_translate_event(mom_process_t *p, const SDL_Event *event)
     uint32_t words[8] = {0};
     int x = 0, y = 0;
     switch (event->type) {
+    case SDL_CONTROLLERDEVICEADDED:
+        carbon_pad_open(event->cdevice.which);
+        return 0;
     case SDL_KEYDOWN:
     case SDL_KEYUP:
         if (event->key.keysym.sym == SDLK_F11) {
@@ -1143,7 +1208,8 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
             int count = 0;
             const uint8_t *state = SDL_GetKeyboardState(&count);
             for (int i = 0; state && i < count; i++) {
-                if (!state[i] && i != replay_scancode) continue;
+                if (!state[i] && i != replay_scancode &&
+                    (i >= SDL_NUM_SCANCODES || !pad_keys[i])) continue;
                 uint16_t code = carbon_mac_keycode(i);
                 if (code != 0xffff) keys[code >> 3] |= 1 << (code & 7);
                 /* Compact keyboards lack the keypad Enter used by Halo's menus. */
@@ -1304,6 +1370,8 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         return agl_slot(a[0], &slot) ? agl_drawables[slot] : 0;
     }
     case AGL_SWAP: {
+        sdl_test_pad_frame();
+        carbon_pad_update();
         /* Optional frame-indexed SDL scancode replay for guest smoke tests. */
         const char *keys = getenv("MOM_CARBON_KEYS");
         if (keys || getenv("MOM_CARBON_MOUSE")) {
@@ -1500,8 +1568,10 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         bridge_free(p, a[0]);
         return 0;
     case CARBON_CF_RETAIN: {
-        CFTypeRef object = guest_object(p, a[0]);
-        if (object) CFRetain(object);
+        size_t slot;
+        if (find_handle(p, a[0], &slot) && handles[slot].kind == HANDLE_CF &&
+            cf_extra_refs[slot] < UINT32_MAX)
+            ++cf_extra_refs[slot];
         return a[0];
     }
     case CF_BOOLEAN_GET: {

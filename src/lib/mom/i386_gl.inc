@@ -21,10 +21,16 @@ static void gl_check_textures(void) {
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED, &compressed);
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
-        if (binding && (!format || !w || !h))
+        if (binding && (!format || !w || !h)) {
+            GLint rect = 0, program = 0;
+            glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &rect);
+            glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+            MRC_LOGD("mom", "texture state rect=%d enabled=%d program=%d",
+                     rect, glIsEnabled(GL_TEXTURE_RECTANGLE_ARB), program);
             MRC_LOGD("mom", "incomplete tex unit=%d id=%d fmt=%x %dx%d compressed=%d err=%x",
                      (int)unit, (int)binding, (unsigned)format, (int)w, (int)h,
                      (int)compressed, glGetError());
+        }
     }
     glActiveTexture(active);
 }

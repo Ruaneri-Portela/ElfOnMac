@@ -63,7 +63,7 @@ Put `--` before the target to pass the remaining arguments to the guest.
 ```
 
 For Source games with an `hl2_osx` launcher in Steam's default library, MOM
-accepts the game directory. For i386 Portal it adds `-game portal` unless
+accepts the game directory. It selects `-game portal`, `-game hl2` or `-game tf` unless
 `-game` is already present. With Steam running, MOM uses selected Steamworks
 calls from the game's Valve-signed native SDK. With both FEX and x86_64 MOM
 under Rosetta, Portal created an SDL window and OpenGL context, swapped
@@ -100,7 +100,7 @@ GPU readbacks are for diagnostics only.
 
 ### i386 bridge
 
-The bridge reserves a 768 MiB guest heap and represents host objects, files
+The bridge reserves a 2 GiB guest heap and represents host objects, files
 and graphics contexts with 32-bit handles. It supports selected libc, AppKit
 and CoreFoundation calls, legacy `$UNIX2003` imports, x87 floating-point
 returns and 64-bit results in `edx:eax`. Guest pthreads cooperate on one CPU.
@@ -263,8 +263,12 @@ scope exits. Without it, Portal faults in FEXCore while loading `server.dylib`.
 
 ## External references
 
+For per-app results, setup and reproducible checks, see [MOM applications](MOM_APPS.md).
+
 | Project | Relevance and boundary |
 | --- | --- |
+| [32Silicon](https://github.com/JacksonDam/32Silicon/tree/71eb56bd7112f1667dd49b9bf41bebb669963a55) | Source window, fonts and shader compatibility. The TF2 shader mapping adapts `src/fixes/source_shaders.c` under its [MIT license](licenses/32Silicon.md). |
+| [mac32](https://github.com/Shagulka/mac32/tree/759b2c9c15f975f70b0388a74119ecee43547973) | GPL-3.0-or-later. Reference only for app versions, worker scheduling and compatibility comparisons. Its results are not MOM tests. |
 | [Unicorn](https://www.unicorn-engine.org/) | Optional i386 execution engine for x86_64 MOM under Rosetta. |
 | [elftrans](https://github.com/PureDarwin/PureDarwin/tree/main/src/Tools/elftrans) | Reference for using FEXCore to execute Linux x86-64 guests and keeping Linux syscall translation in the embedder. It does not provide the Darwin application ABI needed by MOM. |
 | [elfuse](https://github.com/sysprog21/elfuse) and [alvm](https://github.com/mathetake/alvm) | Linux guest-runtime references: elfuse combines Hypervisor.framework, Rosetta and user-space Linux syscall handling; alvm is a smaller ARM64/HVF experiment. Neither implements macOS app compatibility. |

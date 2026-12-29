@@ -56,11 +56,12 @@
 #endif
 
 enum {
-    THUNK_OFFSET = 0x2000,
+    BSEARCH_OFFSET = 0x2000,
+    THUNK_OFFSET = 0x2050,
     THUNK_BASE_BYTES = 16, /* save + mov eax + int + restore */
     RETURN_FIXUP_BYTES = 6,
     GLOBAL_OFFSET = 0xE00,
-    HANDLE_OFFSET = MOM_I386_LAZY_OFFSET - 4096,
+    HANDLE_OFFSET = MOM_I386_HANDLE_OFFSET,
     HANDLE_COUNT = 1024,
     SCRATCH_OFFSET = 8,
     RUNE_OFFSET = 0x1000,
@@ -114,11 +115,12 @@ enum framework_call {
     CF_DICTIONARY_GET_VALUE_IF_PRESENT,
     CF_NUMBER_GET_VALUE,
     CF_NUMBER_CREATE,
-    CF_BUNDLE_GET_MAIN_BUNDLE,
+    CF_BUNDLE_GET_MAIN_BUNDLE, BUNDLE_EXEC_URL, URL_FS_REP,
     BUNDLE_URL, BUNDLE_RESOURCE, BUNDLE_KEY, URL_REF, REF_URL, REF_PATH,
     REF_CATALOG, PB_CATALOG, REF_FOLDER, REF_COMPARE, REF_CHILD, GLU_CHECK,
     PB_VOLUME, CLASSIC_FOLDER, SPEC_REF, NEW_CLEAR, BUNDLE_FUNCTION,
-    URL_FROM_PATH, URL_PARENT, URL_LAST,
+    URL_FROM_PATH, URL_PARENT, URL_LAST, URL_STRING, URL_APPEND, URL_FROM_BYTES, URL_COPY_PATH,
+    CF_UUID_CREATE, CF_STRING_MUTABLE, CF_ARRAY_MUTABLE, CF_STRING_FS, CF_BUNDLE_ID,
     FORK_NAME, FORK_OPEN, FORK_CLOSE, FORK_READ, FORK_WRITE, FORK_SEEK,
     FORK_TELL, FORK_SIZE, FORK_TRUNCATE, REF_CREATE,
     ITER_OPEN, ITER_CLOSE, ITER_BULK,
@@ -161,7 +163,7 @@ enum framework_call {
     C_REALLOC,
     C_STRDUP,
     C_GETENV,
-    C_SETENV,
+    C_SETENV, C_UNSETENV, C_GETEUID, C_PAGESIZE, C_VFPRINTF,
     C_NANOSLEEP,
     C_ERROR,
     C_GETTIMEOFDAY,
@@ -169,7 +171,7 @@ enum framework_call {
     CF_ABSOLUTE_TIME,
     MACH_ABSOLUTE_TIME,
     C_SIN,
-    C_COS,
+    C_COS, C_COSH, C_SINH, C_TANH, C_FABS,
     C_SINF,
     C_COSF,
     C_ATAN,
@@ -217,7 +219,7 @@ enum framework_call {
     C_SYSCTL,
     C_SYSCTLBYNAME,
     C_MKDIR, C_REMOVE,
-    C_STAT_LEGACY,
+    C_STAT_LEGACY, C_LSTAT_LEGACY, C_FSTAT_LEGACY, C_LSEEK,
     C_FOPEN,
     C_POPEN,
     C_FWRITE,
@@ -238,6 +240,8 @@ enum framework_call {
     CXA_GUARD_ACQUIRE, CXA_ALLOC_EXC, CXA_FREE_EXC,
     CXA_GUARD_RELEASE,
     CXA_GUARD_ABORT,
+    LIBCXX_THREAD_STRUCT_CTOR,
+    LIBCXX_THREAD_LOCAL_DATA,
     THREAD_SELF,
     KEY_CREATE,
     KEY_DELETE,
@@ -253,6 +257,10 @@ enum framework_call {
     MUTEX_DESTROY,
     C_USLEEP,
     C_GETPID,
+    C_MACH_THREAD_SELF,
+    C_PTHREAD_ATFORK, C_FORK,
+    C_ATEXIT,
+    C_IOCTL,
     C_TIME,
     C_RAND,
     C_SRAND,
@@ -261,12 +269,12 @@ enum framework_call {
     C_ATOMIC_CAS64,
     C_FGETC,
     C_YIELD,
-    C_STRCPY,
+    C_STRCPY, C_STPCPY, C_STRCAT_CHK, C_ADD32, C_GETGID, C_GETEGID, C_FPUTC,
     C_STRNCPY,
     C_STRCAT,
     C_STRNCAT,
     C_BZERO,
-    COND_INIT,
+    COND_ATTR_INIT, COND_ATTR_DESTROY, COND_INIT,
     COND_DESTROY,
     COND_SIGNAL,
     COND_BROADCAST,
@@ -286,7 +294,7 @@ enum framework_call {
     C_GETUID,
     C_SHM_OPEN,
     C_CHMOD,
-    C_OPENDIR, C_READDIR, C_CLOSEDIR,
+    C_OPENDIR, C_READDIR, C_READDIR_R, C_CLOSEDIR,
     KEYMGR_DWARF2, KEYMGR_GET, KEYMGR_GET2, KEYMGR_SET,
     RIPEMD_INIT, RIPEMD_UPDATE, RIPEMD_FINAL, RIPEMD_ONE,
     QD_ADD_PT, QD_SUB_PT, QD_EQUAL_PT, QD_PT_IN_RECT, QD_OFFSET_RECT,
@@ -332,7 +340,7 @@ enum framework_call {
     RES_OPEN, RES_CLOSE, TEXT_CONTROL, HANDLER_UPP,
     MOD_NEXT,
     CARBON_END,
-    C_SELECT,
+    C_SELECT, C_PIPE, C_FCNTL,
     C_SOCKETPAIR, C_POLL, C_SEND, C_RECV,
     C_TCGETATTR,
     C_TCSETATTR,
@@ -348,7 +356,7 @@ enum framework_call {
     C_VSNPRINTF,
     C_VSNPRINTF_CHK,
     C_VSWPRINTF,
-    C_SNPRINTF,
+    C_VASPRINTF, C_ASPRINTF, C_SNPRINTF,
     C_SWPRINTF,
     C_SPRINTF,
     C_PRINTF,
@@ -379,6 +387,7 @@ enum framework_call {
     THREAD_DETACH,
     COND_WAIT,
     COND_TIMEDWAIT,
+    WSTRING_INIT, WSTRING_RESIZE, WSTRING_BEGIN, WSTRING_END, WSTRING_SIZE, WSTRING_FINI,
     STRING_INIT,
     STRING_COPY,
     STRING_ASSIGN,
@@ -470,6 +479,7 @@ enum framework_call {
     MP_NEW_SEM, MP_DEL_SEM, MP_SIGNAL, MP_WAIT,
     MP_TASK, MP_EVENT, MP_SET_EVENT, MP_WAIT_EVENT, MP_QUEUE, MP_WAIT_QUEUE,
     MP_UPTIME, MP_DURATION, MP_ADD_DURATION, MP_DELAY,
+    TF2_SHADER,
     FONT_CREATE, FONT_NOP, FONT_DRAW, FONT_ABC, FONT_HEIGHT, FONT_ASCENT,
     FONT_MAX, FONT_FLAGS, FONT_UNDERLINE, FONT_NAME, FONT_WEIGHT, FONT_KERN, FONT_VALID,
     FS_PATH_MAKE_REF,
@@ -563,6 +573,8 @@ static const struct {
     [CF_NUMBER_GET_VALUE] = {"_CFNumberGetValue", 3, RET_INT},
     [CF_NUMBER_CREATE] = {"_CFNumberCreate", 3, RET_INT},
     [CF_BUNDLE_GET_MAIN_BUNDLE] = {"_CFBundleGetMainBundle", 0, RET_INT},
+    [BUNDLE_EXEC_URL] = {"_CFBundleCopyExecutableURL", 1, RET_INT},
+    [URL_FS_REP] = {"_CFURLGetFileSystemRepresentation", 4, RET_INT},
     [BUNDLE_URL] = {"_CFBundleCopyBundleURL", 1, RET_INT},
     [BUNDLE_RESOURCE] = {"_CFBundleCopyResourceURL", 4, RET_INT},
     [BUNDLE_KEY] = {"_CFBundleGetValueForInfoDictionaryKey", 2, RET_INT},
@@ -579,6 +591,15 @@ static const struct {
     [URL_FROM_PATH] = {"_CFURLCreateWithFileSystemPath", 4, RET_INT},
     [URL_PARENT] = {"_CFURLCreateCopyDeletingLastPathComponent", 2, RET_INT},
     [URL_LAST] = {"_CFURLCopyLastPathComponent", 1, RET_INT},
+    [URL_STRING] = {"_CFURLGetString", 1, RET_INT},
+    [URL_APPEND] = {"_CFURLCreateCopyAppendingPathComponent", 4, RET_INT},
+    [URL_FROM_BYTES] = {"_CFURLCreateFromFileSystemRepresentation", 4, RET_INT},
+    [URL_COPY_PATH] = {"_CFURLCopyFileSystemPath", 2, RET_INT},
+    [CF_UUID_CREATE] = {"_CFUUIDCreate", 1, RET_INT},
+    [CF_STRING_FS] = {"_CFStringGetFileSystemRepresentation", 3, RET_INT},
+    [CF_BUNDLE_ID] = {"_CFBundleGetIdentifier", 1, RET_INT},
+    [CF_STRING_MUTABLE] = {"_CFStringCreateMutable", 2, RET_INT},
+    [CF_ARRAY_MUTABLE] = {"_CFArrayCreateMutable", 3, RET_INT},
     [FORK_NAME] = {"_FSGetDataForkName", 1, RET_INT},
     [FORK_OPEN] = {"_FSOpenFork", 5, RET_INT},
     [FORK_CLOSE] = {"_FSCloseFork", 1, RET_INT},
@@ -642,6 +663,10 @@ static const struct {
     [C_STRDUP] = {"_strdup", 1, RET_INT},
     [C_GETENV] = {"_getenv", 1, RET_INT},
     [C_SETENV] = {"_setenv", 3, RET_INT},
+    [C_UNSETENV] = {"_unsetenv", 1, RET_INT},
+    [C_GETEUID] = {"_geteuid", 0, RET_INT},
+    [C_PAGESIZE] = {"_getpagesize", 0, RET_INT},
+    [C_VFPRINTF] = {"_vfprintf", 3, RET_INT},
     [C_NANOSLEEP] = {"_nanosleep", 2, RET_INT},
     [C_ERROR] = {"___error", 0, RET_INT},
     [C_GETTIMEOFDAY] = {"_gettimeofday", 2, RET_INT},
@@ -650,6 +675,10 @@ static const struct {
     [MACH_ABSOLUTE_TIME] = {"_mach_absolute_time", 0, RET_U64},
     [C_SIN] = {"_sin", 2, RET_DOUBLE},
     [C_COS] = {"_cos", 2, RET_DOUBLE},
+    [C_COSH] = {"_cosh", 2, RET_DOUBLE},
+    [C_SINH] = {"_sinh", 2, RET_DOUBLE},
+    [C_TANH] = {"_tanh", 2, RET_DOUBLE},
+    [C_FABS] = {"_fabs", 2, RET_DOUBLE},
     [C_SINF] = {"_sinf", 1, RET_FLOAT},
     [C_COSF] = {"_cosf", 1, RET_FLOAT},
     [C_ATAN] = {"_atan", 2, RET_DOUBLE},
@@ -700,6 +729,9 @@ static const struct {
     [C_MKDIR] = {"_mkdir", 2, RET_INT},
     [C_REMOVE] = {"_remove", 1, RET_INT},
     [C_STAT_LEGACY] = {"_stat", 2, RET_INT},
+    [C_LSTAT_LEGACY] = {"_lstat", 2, RET_INT},
+    [C_FSTAT_LEGACY] = {"_fstat", 2, RET_INT},
+    [C_LSEEK] = {"_lseek", 4, RET_U64},
     [C_FOPEN] = {"_fopen", 2, RET_INT},
     [C_POPEN] = {"_popen", 2, RET_INT},
     [C_FWRITE] = {"_fwrite", 4, RET_INT},
@@ -722,6 +754,8 @@ static const struct {
     [CXA_FREE_EXC] = {"___cxa_free_exception", 1, RET_INT},
     [CXA_GUARD_RELEASE] = {"___cxa_guard_release", 1, RET_INT},
     [CXA_GUARD_ABORT] = {"___cxa_guard_abort", 1, RET_INT},
+    [LIBCXX_THREAD_STRUCT_CTOR] = {"__ZNSt3__115__thread_structC1Ev", 1, RET_INT},
+    [LIBCXX_THREAD_LOCAL_DATA] = {"__ZNSt3__119__thread_local_dataEv", 0, RET_INT},
     [THREAD_SELF] = {"_pthread_self", 0, RET_INT},
     [KEY_CREATE] = {"_pthread_key_create", 2, RET_INT},
     [KEY_DELETE] = {"_pthread_key_delete", 1, RET_INT},
@@ -737,6 +771,11 @@ static const struct {
     [MUTEX_DESTROY] = {"_pthread_mutex_destroy", 1, RET_INT},
     [C_USLEEP] = {"_usleep", 1, RET_CONTEXT},
     [C_GETPID] = {"_getpid", 0, RET_INT},
+    [C_MACH_THREAD_SELF] = {"_mach_thread_self", 0, RET_INT},
+    [C_PTHREAD_ATFORK] = {"_pthread_atfork", 3, RET_INT},
+    [C_FORK] = {"_fork", 0, RET_INT},
+    [C_ATEXIT] = {"_atexit", 1, RET_INT},
+    [C_IOCTL] = {"_ioctl", 3, RET_INT},
     [C_TIME] = {"_time", 1, RET_INT},
     [C_RAND] = {"_rand", 0, RET_INT},
     [C_SRAND] = {"_srand", 1, RET_INT},
@@ -746,11 +785,19 @@ static const struct {
     [C_FGETC] = {"_fgetc", 1, RET_INT},
     [C_YIELD] = {"_pthread_yield_np", 0, RET_CONTEXT},
     [C_STRCPY] = {"_strcpy", 2, RET_INT},
+    [C_STPCPY] = {"_stpcpy", 2, RET_INT},
+    [C_STRCAT_CHK] = {"___strcat_chk", 3, RET_INT},
+    [C_ADD32] = {"_OSAtomicAdd32Barrier", 2, RET_INT},
+    [C_GETGID] = {"_getgid", 0, RET_INT},
+    [C_GETEGID] = {"_getegid", 0, RET_INT},
+    [C_FPUTC] = {"_fputc", 2, RET_INT},
     [C_STRNCPY] = {"_strncpy", 3, RET_INT},
     [C_STRCAT] = {"_strcat", 2, RET_INT},
     [C_STRNCAT] = {"_strncat", 3, RET_INT},
     [C_BZERO] = {"_bzero", 2, RET_INT},
     [COND_INIT] = {"_pthread_cond_init", 2, RET_INT},
+    [COND_ATTR_INIT] = {"_pthread_condattr_init", 1, RET_INT},
+    [COND_ATTR_DESTROY] = {"_pthread_condattr_destroy", 1, RET_INT},
     [COND_DESTROY] = {"_pthread_cond_destroy", 1, RET_INT},
     [COND_SIGNAL] = {"_pthread_cond_signal", 1, RET_INT},
     [COND_BROADCAST] = {"_pthread_cond_broadcast", 1, RET_INT},
@@ -772,6 +819,7 @@ static const struct {
     [C_CHMOD] = {"_chmod", 2, RET_INT},
     [C_OPENDIR] = {"_opendir", 1, RET_INT},
     [C_READDIR] = {"_readdir", 1, RET_INT},
+    [C_READDIR_R] = {"_readdir_r", 3, RET_INT},
     [C_CLOSEDIR] = {"_closedir", 1, RET_INT},
     [KEYMGR_DWARF2] = {"___keymgr_dwarf2_register_sections", 0, RET_INT},
     [KEYMGR_GET] = {"__keymgr_get_and_lock_processwide_ptr", 1, RET_INT},
@@ -953,6 +1001,8 @@ static const struct {
     [HANDLER_UPP] = {"_NewEventHandlerUPP", 1, RET_INT},
     [MOD_NEXT] = {"_mom_mod_next", 1, RET_INT},
     [C_SELECT] = {"_select$DARWIN_EXTSN", 5, RET_INT},
+    [C_PIPE] = {"_pipe", 1, RET_INT},
+    [C_FCNTL] = {"_fcntl", 3, RET_INT},
     [C_SOCKETPAIR] = {"_socketpair", 4, RET_INT},
     [C_POLL] = {"_poll", 3, RET_CONTEXT},
     [C_SEND] = {"_send", 4, RET_INT},
@@ -972,6 +1022,8 @@ static const struct {
     [C_VSNPRINTF_CHK] = {"___vsnprintf_chk", 6, RET_INT},
     [C_VSWPRINTF] = {"_vswprintf", 4, RET_INT},
     [C_SNPRINTF] = {"_snprintf", 4, RET_INT},
+    [C_VASPRINTF] = {"_vasprintf", 3, RET_INT},
+    [C_ASPRINTF] = {"_asprintf", 3, RET_INT},
     [C_SWPRINTF] = {"_swprintf", 4, RET_INT},
     [C_SPRINTF] = {"_sprintf", 3, RET_INT},
     [C_PRINTF] = {"_printf", 2, RET_INT},
@@ -1034,6 +1086,12 @@ static const struct {
     [COND_WAIT] = {"_pthread_cond_wait", 2, RET_CONTEXT},
     [COND_TIMEDWAIT] = {"_pthread_cond_timedwait", 3, RET_CONTEXT},
     [STRING_INIT] = {"__ZNSsC1EPKcRKSaIcE", 3, RET_INT},
+    [WSTRING_INIT] = {"__ZNSbIwSt11char_traitsIwESaIwEEC1Ev", 1, RET_INT},
+    [WSTRING_RESIZE] = {"__ZNSbIwSt11char_traitsIwESaIwEE6resizeEm", 2, RET_INT},
+    [WSTRING_BEGIN] = {"__ZNSbIwSt11char_traitsIwESaIwEE5beginEv", 1, RET_INT},
+    [WSTRING_END] = {"__ZNSbIwSt11char_traitsIwESaIwEE3endEv", 1, RET_INT},
+    [WSTRING_SIZE] = {"__ZNKSbIwSt11char_traitsIwESaIwEE4sizeEv", 1, RET_INT},
+    [WSTRING_FINI] = {"__ZNSbIwSt11char_traitsIwESaIwEED1Ev", 1, RET_INT},
     [STRING_COPY] = {"__ZNSsC1ERKSs", 2, RET_INT},
     [STRING_ASSIGN] = {"__ZNSs6assignERKSs", 2, RET_INT},
     [STRING_APPEND] = {"__ZNSs6appendERKSs", 2, RET_INT},
@@ -1091,7 +1149,7 @@ static const struct {
     [DISPLAY_MODES] = {"_CGDisplayAvailableModes", 1, RET_INT},
     [CG_COLORSPACE_RGB] = {"_CGColorSpaceCreateDeviceRGB", 0, RET_INT},
     [CG_COLORSPACE_RELEASE] = {"_CGColorSpaceRelease", 1, RET_INT},
-    [CG_BITMAP_CREATE] = {"_CGBitmapContextCreate", 7, RET_INT},
+    [CG_BITMAP_CREATE] = {"_CGBitmapContextCreate", 6, RET_INT},
     [CG_BITMAP_GET_DATA] = {"_CGBitmapContextGetData", 1, RET_INT},
     [CG_CONTEXT_CLEAR_RECT] = {"_CGContextClearRect", 5, RET_INT},
     [CG_CONTEXT_FLUSH] = {"_CGContextFlush", 1, RET_INT},
@@ -1158,6 +1216,7 @@ static const struct {
     [MP_WAIT_EVENT] = {"_MPWaitForEvent", 3, RET_CONTEXT},
     [MP_QUEUE] = {"_MPCreateQueue", 1, RET_INT},
     [MP_WAIT_QUEUE] = {"_MPWaitOnQueue", 5, RET_CONTEXT},
+    [TF2_SHADER] = {"_mom_tf2_shader", 3, RET_INT},
     [FONT_CREATE] = {"_mom_source_font", 1, RET_INT},
     [FONT_NOP] = {"", 1, RET_INT},
     [FONT_DRAW] = {"", 5, RET_INT},
@@ -1254,8 +1313,63 @@ static const struct {
 } globals[] = {
     OBJECT_GLOBAL(kCFAllocatorDefault),
     OBJECT_GLOBAL(kCFAllocatorSystemDefault),
+    OBJECT_GLOBAL(kCFAllocatorMalloc),
+    OBJECT_GLOBAL(kCFBundleIdentifierKey),
+    OBJECT_GLOBAL(kCTFontAttributeName),
+    OBJECT_GLOBAL(kCTFontSlantTrait),
+    OBJECT_GLOBAL(kCTFontWeightTrait),
+    OBJECT_GLOBAL(kCTForegroundColorAttributeName),
+    OBJECT_GLOBAL(kCTUnderlineStyleAttributeName),
+    OBJECT_GLOBAL(kCVPixelBufferHeightKey),
+    OBJECT_GLOBAL(kCVPixelBufferWidthKey),
+    OBJECT_GLOBAL(kCVPixelBufferOpenGLCompatibilityKey),
+    OBJECT_GLOBAL(kUTTypeBMP),
+    OBJECT_GLOBAL(kUTTypeGIF),
+    OBJECT_GLOBAL(kUTTypeICO),
+    OBJECT_GLOBAL(kUTTypeJPEG),
+    OBJECT_GLOBAL(kUTTypePNG),
+    OBJECT_GLOBAL(kUTTypeTIFF),
+    OBJECT_GLOBAL(NSApplicationDidFinishLaunchingNotification),
+    OBJECT_GLOBAL(NSConnectionDidDieNotification),
+    OBJECT_GLOBAL(NSControlTextDidChangeNotification),
+    OBJECT_GLOBAL(NSEventTrackingRunLoopMode),
+    OBJECT_GLOBAL(NSFileHandleNotificationDataItem),
+    OBJECT_GLOBAL(NSFileHandleReadToEndOfFileCompletionNotification),
+    OBJECT_GLOBAL(NSFileSize),
+    OBJECT_GLOBAL(NSFileType),
+    OBJECT_GLOBAL(NSFileTypeDirectory),
+    OBJECT_GLOBAL(NSLocalizedDescriptionKey),
+    OBJECT_GLOBAL(NSLocalizedFailureReasonErrorKey),
+    OBJECT_GLOBAL(NSModalPanelRunLoopMode),
+    OBJECT_GLOBAL(NSTaskDidTerminateNotification),
+    OBJECT_GLOBAL(NSWorkspaceRecycleOperation),
     {"_kCFAllocatorNull", NULL},
     OBJECT_GLOBAL(kCFPreferencesCurrentApplication),
+    OBJECT_GLOBAL(kCFPreferencesAnyApplication),
+    OBJECT_GLOBAL(kCFPreferencesAnyHost),
+    OBJECT_GLOBAL(kCFPreferencesCurrentUser),
+    OBJECT_GLOBAL(kCFBundleNameKey),
+    OBJECT_GLOBAL(kCFBundleVersionKey),
+    OBJECT_GLOBAL(kCGColorSpaceGenericRGB),
+    OBJECT_GLOBAL(kCGImageSourceShouldAllowFloat),
+    OBJECT_GLOBAL(kCGImageSourceTypeIdentifierHint),
+    OBJECT_GLOBAL(NSApplicationWillTerminateNotification),
+    OBJECT_GLOBAL(NSApplicationDidHideNotification),
+    OBJECT_GLOBAL(NSApplicationDidUnhideNotification),
+    OBJECT_GLOBAL(NSAppleScriptErrorMessage),
+    OBJECT_GLOBAL(NSControlTintDidChangeNotification),
+    OBJECT_GLOBAL(NSDeviceIsScreen),
+    OBJECT_GLOBAL(NSDragPboard),
+    OBJECT_GLOBAL(NSFilenamesPboardType),
+    OBJECT_GLOBAL(NSFilesPromisePboardType),
+    OBJECT_GLOBAL(NSHTMLPboardType),
+    OBJECT_GLOBAL(NSSystemColorsDidChangeNotification),
+    OBJECT_GLOBAL(NSTIFFPboardType),
+    OBJECT_GLOBAL(NSUnderlineStyleAttributeName),
+    OBJECT_GLOBAL(NSURLPboardType),
+    OBJECT_GLOBAL(NSWindowDidBecomeMainNotification),
+    OBJECT_GLOBAL(NSWindowDidResignMainNotification),
+    OBJECT_GLOBAL(NSWindowWillCloseNotification),
     OBJECT_GLOBAL(kCFBooleanFalse),
     OBJECT_GLOBAL(kCFBooleanTrue),
     OBJECT_GLOBAL(kCFRunLoopCommonModes),
@@ -1287,6 +1401,7 @@ static const struct {
     {"_mach_task_self_", NULL},
     {"_kIOMasterPortDefault", NULL},
     {"___stack_chk_guard", NULL},
+    {"__ZSt7nothrow", NULL},
     {"___stdinp", NULL},
     {"___stdoutp", NULL},
     {"___stderrp", NULL},
@@ -1368,12 +1483,14 @@ typedef struct bridge_handle {
 /* Handles own one CFRetain or open FILE each. Main-process creation resets
  * the table, so a token is valid only while the guest and slot are live. */
 static bridge_handle_t handles[HANDLE_COUNT];
+static uint32_t cf_extra_refs[HANDLE_COUNT];
 static uint64_t heap_used;
 /* Larger buffers (notably shader text) use page-sized classes. */
 enum { SMALL_HEAP_LIMIT = 65536, LARGE_HEAP_ALIGN = 4096 };
 enum { HEAP_BIN_COUNT = 4097 + MOM_I386_BRIDGE_HEAP_SIZE / LARGE_HEAP_ALIGN };
 static uint32_t heap_bins[HEAP_BIN_COUNT];
 static uint64_t heap_bin_used[(HEAP_BIN_COUNT + 63) / 64];
+static size_t heap_bin_end;
 static locale_t guest_locale;
 static unsigned int random_seed;
 static uint32_t io_users, new_handler;
@@ -1487,6 +1604,7 @@ static uint64_t wrap_object(const mom_process_t *process, CFTypeRef object,
     if (slot == HANDLE_COUNT) return 0;
     if (retain) CFRetain(object);
     handles[slot].kind = HANDLE_CF;
+    cf_extra_refs[slot] = 0;
     handles[slot].object = (void *)object;
     return handle_token(process, slot);
 }
@@ -1525,14 +1643,34 @@ static FILE *guest_file(const mom_process_t *process, uint64_t token) {
     return (FILE *)handles[index].object;
 }
 
+/* Called at shaderapidx9+0x42c37. All guest calls remain on the guest CPU.
+ * Keep the lookup in ebx, old static index in esi and variant id in edi. */
+static const uint8_t shader_wrapper[] = {
+    0x55,0x89,0xe5,0x53,0x56,0x57,0x83,0xec,0x1c, /* aligned outgoing args */
+    0x8b,0x5d,0x0c,0x8b,0x73,4,                  /* lookup, original index */
+    0x8b,0x45,8,0x83,0xc0,0x64,0x89,0x04,0x24,   /* manager + symbols */
+    0x89,0x5c,0x24,4,0x8b,0x45,4,
+    0x05,0xd4,0xfd,0,0,0xff,0xd0,                /* symbol String at 0x52a10 */
+    0x89,0xc1,0x31,0xd2,0xb8,0,0,0,0,0xcd,0x80, /* prepare */
+    0x89,0xc7,0x8b,0x45,8,0x89,0x04,0x24,
+    0x8b,0x45,0x10,0x89,0x44,0x24,8,
+    0x8b,0x45,0x14,0x89,0x44,0x24,12,
+    0x8b,0x45,4,0x2d,0x0c,0x18,0,0,0xff,0xd0,  /* LoadAndCreateShaders */
+    0x85,0xff,0x74,0x19,0x89,0x44,0x24,16,
+    0x89,0xf1,0x89,0xfa,0xb8,0,0,0,0,0xcd,0x80, /* finish */
+    0x31,0xff,0x85,0xc0,0x75,0xdd,              /* retry legacy layout */
+    0x8b,0x44,0x24,16,
+    0x83,0xc4,0x1c,0x5f,0x5e,0x5b,0xc9,0xc3
+};
+
 static size_t thunk_size(size_t index) {
+    if (index == TF2_SHADER) return sizeof(shader_wrapper);
     size_t extra = calls[index].kind == RET_INT ? 0 : RETURN_FIXUP_BYTES;
     if (calls[index].kind == RET_CONTEXT) extra = 7;
     if (index == C_DLCLOSE) extra = 18;
     if (index == EVT_RUN_LOOP) extra = 17;
     if (index == EVT_SEND) extra = 20;
     if (index == DM_INDEX) extra = 20;
-    if (calls[index].words > 6) extra += 5 * (calls[index].words - 6);
 #ifdef MOM_HOST_SDL2
     if (index == HOST_SDL_JoystickGetDeviceGUID) extra = 2;
     if (index == HOST_SDL_PollEvent || index == HOST_SDL_WaitEventTimeout) extra = 21;
@@ -1776,6 +1914,17 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
         0x8d, 0x65, 0xf4, 0x5f, 0x5e, 0x5b, 0x5d, 0xc3,
     };
     memcpy(page + SORT_OFFSET, sort, sizeof(sort));
+    /* Guest bsearch: esi is the first element, ebx the remaining count and
+     * edi the midpoint. The comparator runs on the i386 stack. */
+    static const uint8_t search[] = {
+        0x55,0x89,0xe5,0x53,0x56,0x57,0x83,0xe4,0xf0,0x83,0xec,0x10,0x8b,0x45,0x08,0x89,
+        0x04,0x24,0x8b,0x75,0x0c,0x8b,0x5d,0x10,0x85,0xdb,0x74,0x21,0x89,0xdf,0xd1,0xef,
+        0x0f,0xaf,0x7d,0x14,0x01,0xf7,0x89,0x7c,0x24,0x04,0xff,0x55,0x18,0x85,0xc0,0x74,
+        0x0e,0x78,0x06,0x89,0xfe,0x03,0x75,0x14,0x4b,0xd1,0xeb,0xeb,0xdb,0x31,0xff,0x89,
+        0xf8,0x8d,0x65,0xf4,0x5f,0x5e,0x5b,0xc9,0xc3,
+    };
+    _Static_assert(BSEARCH_OFFSET + sizeof(search) <= THUNK_OFFSET, "bsearch stub size");
+    memcpy(page + BSEARCH_OFFSET, search, sizeof(search));
     /* Keep hot string comparisons in the guest, including page crossings.
      * ecx and edx walk the inputs; al is compared as an unsigned byte. */
     static const uint8_t compare[] = {
@@ -1816,6 +1965,7 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
     heap_used = 256; /* Reserve the guest errno slot and alignment. */
     memset(heap_bins, 0, sizeof(heap_bins));
     memset(heap_bin_used, 0, sizeof(heap_bin_used));
+    heap_bin_end = 0;
     /* Darwin i386 cdecl -> MOM host trap registers. Preserve the four
      * callee-saved registers before loading any argument words. */
     static const uint8_t save[] = {0x55, 0x57, 0x56, 0x53};
@@ -1826,12 +1976,21 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
     memset(gli_offsets, 0, sizeof(gli_offsets));
     for (size_t i = 0; i < CALL_COUNT; i++) {
         size_t size = thunk_size(i);
-        if (offset + size > HANDLE_OFFSET - 16 || calls[i].words > 7) {
+        if (offset + size > HANDLE_OFFSET || calls[i].words > 6) {
             MRC_LOGE("mom", "framework thunks exhausted at %s (offset %#zx)", calls[i].name ? calls[i].name : "?", offset);
             break;
         }
         thunk_offsets[i] = offset;
         uint8_t *code = page + offset;
+        if (i == TF2_SHADER) {
+            uint32_t trap = MOM_FEX_SYSCALL_HOST_BASE + MOM_I386_FRAMEWORK_FIRST_OP + i;
+            memcpy(code, shader_wrapper, size);
+            for (size_t j = 0; j + 6 < size; ++j)
+                if (shader_wrapper[j] == 0xb8 && shader_wrapper[j + 5] == 0xcd)
+                    memcpy(code + j + 1, &trap, 4);
+            offset += size;
+            continue;
+        }
         if (i == TLV_BOOTSTRAP) {
             /* Darwin i386 TLV descriptors arrive in eax, not on the stack. */
             uint8_t tlv[] = {0x53,0x51,0x52,0x89,0xc3,0xb8,0,0,0,0,0xcd,0x80,0x5a,0x59,0x5b,0xc3};
@@ -1869,26 +2028,13 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
             int variadic = i == GLI_MISSING || i == AQ_NEW || i == EVT_PARAM || i == TEXT_CONTROL || i == MP_TASK ||
                            i == FORK_READ || i == FORK_WRITE || i == REF_CREATE || i == ITER_BULK ||
                            i == VOL_INFO || i == CF_STRING_BYTES || i == MODE_RATE ||
-                           i == FONT_CREATE || i == FONT_KERN ||
-                           (i >= C_SNPRINTF && i <= C_SSCANF) ||
+                           i == FONT_CREATE || i == FONT_KERN || i == CG_BITMAP_CREATE ||
+                           (i >= C_ASPRINTF && i <= C_SSCANF) ||
                            (i >= HOST_glActiveTexture && i < GL_CALL_END);
-            if (word < 6) {
-                *code++ = variadic && word + 1 == calls[i].words ? 0x8d : 0x8b;
-                *code++ = 0x44 | (registers[word] << 3);
-                *code++ = 0x24;
-                *code++ = 20 + 4 * word;
-            } else {
-                /* No spare register for word 7+: spill it to the scratch
-                 * slot just below the handle table; the handler reads it. */
-                *code++ = 0x8b; /* movl disp(%esp),%eax */
-                *code++ = 0x44;
-                *code++ = 0x24;
-                *code++ = 20 + 4 * word;
-                *code++ = 0xa3; /* movl %eax,scratch */
-                uint32_t scratch = guest_base + HANDLE_OFFSET - 16 + 4 * (word - 6);
-                memcpy(code, &scratch, 4);
-                code += 4;
-            }
+            *code++ = variadic && word + 1 == calls[i].words ? 0x8d : 0x8b;
+            *code++ = 0x44 | (registers[word] << 3);
+            *code++ = 0x24;
+            *code++ = 20 + 4 * word;
         }
         if (calls[i].kind == RET_CONTEXT) {
             *code++ = 0x6a; /* push 0 (result slot); mov ebp,esp */
@@ -1976,7 +2122,7 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
         if (!(i >= HOST_glActiveTexture && i < GL_CALL_END) &&
             i != GL_STRING && i != GL_INTEGERS && i != GL_ERROR) continue;
         size_t size = thunk_size(i);
-        if (!thunk_offsets[i] || offset + size > HANDLE_OFFSET - 16) break;
+        if (!thunk_offsets[i] || offset + size > HANDLE_OFFSET) break;
         memcpy(page + offset, page + thunk_offsets[i], size);
         for (unsigned word = 0; word < calls[i].words; ++word)
             page[offset + sizeof(save) + word * 4 + 3] += 4;
@@ -2079,6 +2225,13 @@ uint64_t mom_i386_framework_symbol(const mom_process_t *process,
     uint64_t base = stub_base(process);
     if (!base) return 0;
     if (!strcmp(name, "__DefaultRuneLocale")) return base + RUNE_OFFSET;
+    if (!strcmp(name, "_NSZeroSize") || !strcmp(name, "_CGPointZero"))
+        name = "_NSZeroPoint";
+    if (!strcmp(name, "_kCFTypeArrayCallBacks"))
+        return dummy_storage((mom_process_t *)process, name, 20, NULL);
+    if (!strcmp(name, "_kCFTypeDictionaryKeyCallBacks") ||
+        !strcmp(name, "_kCFTypeDictionaryValueCallBacks"))
+        return dummy_storage((mom_process_t *)process, name, 24, NULL);
     if (!strcmp(name, "__ZTIi")) return base + INT_TYPEINFO_OFFSET;
     if (!strcmp(name, "__ZTISt9bad_alloc")) return base + BAD_ALLOC_TYPEINFO;
     if (!strcmp(name, "__ZTVSt9bad_alloc")) return base + BAD_ALLOC_VTABLE;
@@ -2091,6 +2244,7 @@ uint64_t mom_i386_framework_symbol(const mom_process_t *process,
     if (!strcmp(name, "_ExitToShell")) return base + SHELL_EXIT_OFFSET;
     if (!strcmp(name, "___cxa_finalize")) return base + FINALIZE_OFFSET;
     if (!strcmp(name, "_qsort")) return base + SORT_OFFSET;
+    if (!strcmp(name, "_bsearch")) return base + BSEARCH_OFFSET;
     if (!strcmp(name, "_strcmp")) return base + STRCMP_OFFSET;
     if (!strcmp(name, "_scandir$INODE64")) return base + SCAN_OFFSET;
     if (!strcmp(name, "_setjmp") || !strcmp(name, "__setjmp")) return base + SETJMP_OFFSET;
@@ -2118,7 +2272,8 @@ uint64_t mom_i386_framework_symbol(const mom_process_t *process,
         int32_t value = !strcmp(name, "_daylight") ? daylight : timezone;
         return address && !mom_process_write(p, address, &value, 4) ? address : 0;
     }
-    if (!strcmp(name, "_select$UNIX2003")) name = "_select$DARWIN_EXTSN";
+    if (!strcmp(name, "_select") || !strcmp(name, "_select$UNIX2003"))
+        name = "_select$DARWIN_EXTSN";
     if (!strcmp(name, "__ZNSs4_Rep11_S_terminalE"))
         return dummy_storage((mom_process_t *)process, name, 4, NULL);
     if (!strcmp(name, "__ZNSt3__15mutex4lockEv") || !strcmp(name, "__ZNSt3__115recursive_mutex4lockEv") ||
@@ -2144,6 +2299,10 @@ uint64_t mom_i386_framework_symbol(const mom_process_t *process,
         if (symbol_name_matches(name, globals[i].name))
             return base + GLOBAL_OFFSET + 4 * i;
     mom_process_t *mutable_process = (mom_process_t *)process;
+    if (!strcmp(name, "_h_errno"))
+        return dummy_storage(mutable_process, name, 4, NULL);
+    if (!strcmp(name, "_in6addr_any"))
+        return dummy_storage(mutable_process, name, 16, NULL);
     if (!strcmp(name, "_errno"))
         return MOM_I386_BRIDGE_HEAP_BASE + (current_thread ? 192 + 4 * current_thread : 0);
     if (!strcmp(name, "___sF")) {
@@ -2367,6 +2526,49 @@ static size_t heap_bin(size_t total) {
                                     : SMALL_HEAP_LIMIT / HEAP_ALIGN + total / LARGE_HEAP_ALIGN;
 }
 
+/* Merge adjacent free blocks only under pressure. Validate the entire chain
+ * before rebuilding bins, since headers live in guest-writable memory. */
+static int heap_coalesce(mom_process_t *process) {
+    uint8_t *heap = bridge_pointer(process, MOM_I386_BRIDGE_HEAP_BASE, heap_used, 1);
+    if (!heap) return 0;
+    for (size_t pos = 256; pos < heap_used;) {
+        uint32_t *h = (uint32_t *)(heap + pos);
+        if (heap_used - pos < HEAP_HEADER || h[2] != MOM_I386_BRIDGE_HEAP_BASE + pos ||
+            h[1] < HEAP_HEADER + HEAP_ALIGN || h[1] % HEAP_ALIGN ||
+            h[1] > heap_used - pos || h[0] > h[1] - HEAP_HEADER)
+            return 0;
+        pos += h[1];
+    }
+    memset(heap_bins, 0, sizeof(heap_bins));
+    memset(heap_bin_used, 0, sizeof(heap_bin_used));
+    heap_bin_end = 0;
+    size_t available = 0, largest = 0;
+    for (size_t pos = 256; pos < heap_used;) {
+        uint32_t *h = (uint32_t *)(heap + pos);
+        if (!h[0]) {
+            while (pos + h[1] < heap_used) {
+                uint32_t *next = (uint32_t *)(heap + pos + h[1]);
+                if (next[0]) break;
+                h[1] += next[1];
+            }
+            available += h[1];
+            if (largest < h[1]) largest = h[1];
+            if (pos + h[1] == heap_used) {
+                heap_used = pos;
+                break;
+            }
+            size_t bin = heap_bin(h[1]);
+            h[3] = heap_bins[bin];
+            heap_bins[bin] = h[2];
+            heap_bin_used[bin / 64] |= 1ULL << (bin % 64);
+            if (heap_bin_end <= bin) heap_bin_end = bin + 1;
+        }
+        pos += h[1];
+    }
+    MRC_LOGD("mom", "i386 coalesced free=%zu largest=%zu", available, largest);
+    return 1;
+}
+
 static uint32_t bridge_malloc(mom_process_t *process, size_t size) {
     if (!size) size = 1;
     if (size > UINT32_MAX - HEAP_HEADER) {
@@ -2377,10 +2579,12 @@ static uint32_t bridge_malloc(mom_process_t *process, size_t size) {
     if (total > SMALL_HEAP_LIMIT)
         total = (total + LARGE_HEAP_ALIGN - 1) & ~(size_t)(LARGE_HEAP_ALIGN - 1);
     size_t bin = heap_bin(total);
+    int retried = 0;
+retry:
     /* First fit over the size-ordered bins (bitmap of non-empty bins),
      * splitting the remainder back into its own bin. Exact-fit-only
      * reuse fragmented the heap past 2 GiB under TF2. */
-    for (size_t b = bin; b < HEAP_BIN_COUNT;) {
+    for (size_t b = bin; b < heap_bin_end;) {
         size_t word = b / 64;
         uint64_t bits = heap_bin_used[word] & (~0ULL << (b % 64));
         if (!bits) {
@@ -2425,6 +2629,10 @@ static uint32_t bridge_malloc(mom_process_t *process, size_t size) {
     }
     if (heap_used > MOM_I386_BRIDGE_HEAP_SIZE ||
         total > MOM_I386_BRIDGE_HEAP_SIZE - heap_used) {
+        if (!retried && heap_coalesce(process)) {
+            retried = 1;
+            goto retry;
+        }
         MRC_LOGD("mom", "i386 heap exhausted: used=%llu requested=%zu",
                  (unsigned long long)heap_used, size);
         set_guest_errno(process, ENOMEM);
@@ -2469,6 +2677,7 @@ static void bridge_free(mom_process_t *process, uint64_t address) {
         header[3] = heap_bins[bin];
         heap_bins[bin] = base;
         heap_bin_used[bin / 64] |= 1ULL << (bin % 64);
+        if (heap_bin_end <= bin) heap_bin_end = bin + 1;
     }
 }
 
@@ -3321,12 +3530,15 @@ static int write_guest_tm(mom_process_t *p, uint64_t addr, const struct tm *tm) 
     return mom_process_write(p, addr + 40, &zone, 4) ? -1 : 0;
 }
 
+#include "i386_source_shaders.inc"
+
 static int64_t framework_dispatch(mom_process_t *process,
                                 mom_personality_t *personality,
                                 uint64_t operation, const uint64_t args[8]) {
     uint64_t base = stub_base(process);
     if (!base) return -ENOSYS;
     uint64_t op = operation - MOM_I386_FRAMEWORK_FIRST_OP;
+    if (op == TF2_SHADER) return source_shader_call(process, args);
     {
         static int framework_trace = -1;
         if (framework_trace < 0)
@@ -3792,16 +4004,29 @@ static int64_t framework_dispatch(mom_process_t *process,
         set_guest_errno(process, EFAULT);
         return -1;
     }
+    case C_FCNTL: {
+        int fd = mom_fd_table_get(mom_personality_fds(personality), args[0]);
+        if (fd < 0 || (args[1] != F_GETFL && args[1] != F_SETFL &&
+                       args[1] != F_GETFD && args[1] != F_SETFD)) {
+            set_guest_errno(process, fd < 0 ? EBADF : EINVAL);
+            return -1;
+        }
+        int result = fcntl(fd, args[1], (int)args[2]);
+        if (result < 0) set_guest_errno(process, errno);
+        return result;
+    }
+    case C_PIPE:
     case C_SOCKETPAIR: {
         int pair[2], guest[2];
         mom_fd_table_t *fds = mom_personality_fds(personality);
-        if (socketpair(args[0], args[1], args[2], pair)) {
+        if (op == C_PIPE ? pipe(pair) : socketpair(args[0], args[1], args[2], pair)) {
             set_guest_errno(process, errno);
             return -1;
         }
         for (int i = 0; i < 2; ++i) {
             int yes = 1;
-            setsockopt(pair[i], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+            if (op == C_SOCKETPAIR)
+                setsockopt(pair[i], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
             guest[i] = mom_fd_table_install(fds, pair[i], NULL);
             if (guest[i] < 0) {
                 set_guest_errno(process, errno);
@@ -3811,7 +4036,7 @@ static int64_t framework_dispatch(mom_process_t *process,
                 return -1;
             }
         }
-        if (!mom_process_write(process, args[3], guest, sizeof(guest))) return 0;
+        if (!mom_process_write(process, args[op == C_PIPE ? 0 : 3], guest, sizeof(guest))) return 0;
         mom_fd_table_close(fds, guest[0]);
         mom_fd_table_close(fds, guest[1]);
         set_guest_errno(process, EFAULT);
@@ -3921,6 +4146,19 @@ static int64_t framework_dispatch(mom_process_t *process,
     }
     case C_GETUID:
         return getuid();
+    case C_GETEUID: return geteuid();
+    case C_GETGID: return getgid();
+    case C_GETEGID: return getegid();
+    case C_ADD32: {
+        uint32_t *ptr = bridge_pointer(process, args[1], 4, 1);
+        if (!ptr || (args[1] & 3)) return 0;
+        return __atomic_add_fetch(ptr, (uint32_t)args[0], __ATOMIC_SEQ_CST);
+    }
+    case C_FPUTC: {
+        FILE *file = guest_file(process, args[1]);
+        return file ? fputc(args[0], file) : EOF;
+    }
+    case C_PAGESIZE: return getpagesize();
     case KEYMGR_DWARF2:
         /* Guest exceptions do not use unwind sections under MOM. */
         return 0;
@@ -3958,9 +4196,13 @@ static int64_t framework_dispatch(mom_process_t *process,
         return handle_token(process, slot);
     }
     case C_READDIR:
+    case C_READDIR_R:
     case C_CLOSEDIR: {
         size_t slot;
+        uint32_t result = 0;
+        if (op == C_READDIR_R && mom_process_write(process, args[2], &result, 4)) return EFAULT;
         if (!find_handle(process, args[0], &slot) || handles[slot].kind != HANDLE_DIR) {
+            if (op == C_READDIR_R) return EBADF;
             set_guest_errno(process, EBADF);
             return op == C_READDIR ? 0 : -1;
         }
@@ -3973,6 +4215,7 @@ static int64_t framework_dispatch(mom_process_t *process,
         errno = 0;
         struct dirent *entry = readdir(dir);
         if (!entry || entry->d_namlen > 255) {
+            if (op == C_READDIR_R) return entry ? EOVERFLOW : errno;
             if (entry || errno) set_guest_errno(process, entry ? EOVERFLOW : errno);
             return 0;
         }
@@ -3983,6 +4226,12 @@ static int64_t framework_dispatch(mom_process_t *process,
             char name[256];
         } record = {entry->d_ino, (entry->d_namlen + 12) & ~3, entry->d_type, entry->d_namlen};
         memcpy(record.name, entry->d_name, entry->d_namlen);
+        if (op == C_READDIR_R) {
+            result = args[1];
+            if (mom_process_write(process, result, &record, sizeof(record)) ||
+                mom_process_write(process, args[2], &result, 4)) return EFAULT;
+            return 0;
+        }
         return mom_process_write(process, directory_entries[slot], &record, sizeof(record)) == MRC_OK
                    ? directory_entries[slot] : 0;
     }
@@ -4135,14 +4384,16 @@ static int64_t framework_dispatch(mom_process_t *process,
         return 0;
     }
     case CG_BITMAP_CREATE: {
-        CFTypeRef color_space = args[5] ? guest_object(process, args[5]) : NULL;
-        uint32_t bitmap_info = 0;
-        mom_process_read(process, stub_base(process) + HANDLE_OFFSET - 16,
-                         &bitmap_info, 4);
+        uint32_t tail[2];
+        if (mom_process_read(process, args[5], tail, sizeof(tail)) != MRC_OK ||
+            !args[1] || !args[2] || args[1] > 16384 || args[2] > 16384)
+            return 0;
+        CGColorSpaceRef color_space =
+            (CGColorSpaceRef)guest_typed(process, tail[0], CGColorSpaceGetTypeID());
+        if (tail[0] && !color_space) return 0;
         CGContextRef ctx = CGBitmapContextCreate(
             NULL, (int32_t)args[1], (int32_t)args[2], (int32_t)args[3], (int32_t)args[4],
-            color_space ? (CGColorSpaceRef)color_space : CGColorSpaceCreateDeviceRGB(),
-            bitmap_info);
+            color_space, tail[1]);
         if (!ctx) return 0;
         uint64_t token = wrap_object(process, ctx, 0);
         if (!token) {
@@ -4233,11 +4484,11 @@ static int64_t framework_dispatch(mom_process_t *process,
         return 0;
     }
     case CF_STRING_CREATE_WITH_BYTES: {
-        if (args[1] > 1024 * 1024) return 0;
-        const void *bytes = bridge_pointer(process, args[0], args[1], 0);
-        if (args[1] && !bytes) return 0;
+        if (args[2] > 1024 * 1024) return 0;
+        const void *bytes = bridge_pointer(process, args[1], args[2], 0);
+        if (args[2] && !bytes) return 0;
         CFStringRef string = CFStringCreateWithBytes(
-            NULL, bytes, args[1], (CFStringEncoding)(int32_t)args[2], false);
+            NULL, bytes, args[2], (CFStringEncoding)args[3], args[4] != 0);
         return string ? (int64_t)wrap_object(process, string, 0) : 0;
     }
     case CF_CHARSET_PREDEFINED:
@@ -5142,6 +5393,47 @@ static int64_t framework_dispatch(mom_process_t *process,
         memcpy(dispositions[sig], action, 12);
         return op == C_SIGNAL ? previous : 0;
     }
+    case WSTRING_INIT:
+    case WSTRING_RESIZE:
+    case WSTRING_BEGIN:
+    case WSTRING_END:
+    case WSTRING_SIZE:
+    case WSTRING_FINI: {
+        /* Darwin i386 libstdc++ stores a pointer just past the three-word
+         * length/capacity/refcount header; wchar_t is four bytes. */
+        uint32_t *str = bridge_pointer(process, args[0], 4, 1);
+        if (!str || (args[0] & 3)) return 0;
+        if (op == WSTRING_INIT) {
+            *str = EMPTY_STRING_REP + 12;
+            return args[0];
+        }
+        if (*str < 12 || (*str & 3)) return 0;
+        uint32_t rep = *str - 12;
+        uint32_t *old = bridge_pointer(process, rep, 12, 1);
+        if (!old || old[0] > STRING_LIMIT) return 0;
+        if (op == WSTRING_SIZE) return old[0];
+        if (op == WSTRING_BEGIN) return *str;
+        if (op == WSTRING_END) return *str + old[0] * 4;
+        if (op == WSTRING_RESIZE) {
+            if (args[1] > STRING_LIMIT) return 0;
+            size_t bytes = 16 + args[1] * 4;
+            size_t keep = MIN(old[0], args[1]) * 4;
+            const void *src = bridge_pointer(process, *str, keep, 0);
+            if (keep && !src) return 0;
+            uint32_t next = bridge_malloc(process, bytes);
+            uint32_t *data = bridge_pointer(process, next, bytes, 1);
+            if (!data) return 0;
+            memset(data, 0, bytes);
+            data[0] = data[1] = args[1];
+            if (keep) memcpy(data + 3, src, keep);
+            *str = next + 12;
+        }
+        if (rep != EMPTY_STRING_REP) {
+            if ((int32_t)old[2] > 0) --old[2];
+            else bridge_free(process, rep);
+        }
+        return args[0];
+    }
     case STRING_INIT:
     case STRING_COPY:
     case STRING_ASSIGN:
@@ -5445,6 +5737,9 @@ static int64_t framework_dispatch(mom_process_t *process,
         free(text);
         return result;
     }
+    case C_ASPRINTF:
+    case C_VASPRINTF:
+    case C_VFPRINTF:
     case C_VPRINTF:
     case C_VSNPRINTF:
     case C_VSNPRINTF_CHK:
@@ -5454,14 +5749,24 @@ static int64_t framework_dispatch(mom_process_t *process,
     case C_FPRINTF: {
         unsigned last = calls[op].words - 1;
         if (op == C_VSNPRINTF_CHK && args[1] > args[3]) return -1;
-        int stream = op == C_PRINTF || op == C_FPRINTF || op == C_VPRINTF;
-        size_t cap = stream || op == C_SPRINTF ? STRING_LIMIT + 1 : args[1];
+        int file_stream = op == C_FPRINTF || op == C_VFPRINTF;
+        int stream = op == C_PRINTF || file_stream || op == C_VPRINTF;
+        int allocate = op == C_ASPRINTF || op == C_VASPRINTF;
+        size_t cap = allocate || stream || op == C_SPRINTF ? STRING_LIMIT + 1 : args[1];
         if (cap > STRING_LIMIT + 1) cap = STRING_LIMIT + 1;
         char *fmt = guest_string_copy(process, args[last - 1], NULL);
         char *out = malloc(cap ? cap : 1);
         int count = fmt && out ? format_i386(process, out, cap, fmt, args[last]) : -1;
-        if (count >= 0 && stream) {
-            FILE *file = op == C_FPRINTF ? guest_file(process, args[0]) : stdout;
+        if (allocate) {
+            uint32_t dst = 0;
+            if (count >= 0 && (size_t)count < cap)
+                dst = copy_out(process, bridge_malloc(process, count + 1), out, count + 1);
+            if (mom_process_write(process, args[0], &dst, 4) || !dst) {
+                bridge_free(process, dst);
+                count = -1;
+            }
+        } else if (count >= 0 && stream) {
+            FILE *file = file_stream ? guest_file(process, args[0]) : stdout;
             if (!file || (size_t)count >= cap || fwrite(out, 1, count, file) != (size_t)count)
                 count = -1;
             else if (file == stdout && count && out[count - 1] == '\n')
@@ -5508,6 +5813,21 @@ static int64_t framework_dispatch(mom_process_t *process,
         threads[current_thread].state = WAIT_DELAY;
         threads[current_thread].deadline = wall_ns() + (uint32_t)args[0] * 1000ULL;
         return 0;
+    case C_GETPID:
+        return getpid();
+    case C_MACH_THREAD_SELF:
+        return 1;
+    case C_FORK:
+        /* Returning zero would run the child path in the main process. */
+        set_guest_errno(process, ENOSYS);
+        return -1;
+    case C_PTHREAD_ATFORK:
+        return 0;
+    case C_ATEXIT:
+        return 0;
+    case C_IOCTL:
+        set_guest_errno(process, ENOTTY);
+        return (uint32_t)-1;
     case C_YIELD:
         return 0;
     case THREAD_SELF:
@@ -5666,6 +5986,11 @@ static int64_t framework_dispatch(mom_process_t *process,
         t->state = WAIT_COND;
         return 0;
     }
+    case COND_ATTR_INIT:
+    case COND_ATTR_DESTROY: {
+        uint32_t tag = op == COND_ATTR_INIT ? 0x4d434154 : 0;
+        return mom_process_write(process, args[0], &tag, 4) ? EINVAL : 0;
+    }
     case COND_INIT:
     case COND_DESTROY:
     case COND_SIGNAL:
@@ -5673,7 +5998,9 @@ static int64_t framework_dispatch(mom_process_t *process,
         uint32_t *cond = bridge_pointer(process, args[0], 4, 1);
         if (!cond || (args[0] & 3)) return EINVAL;
         if (op == COND_INIT) {
-            if (args[1]) return ENOTSUP;
+            uint32_t tag;
+            if (args[1] && (mom_process_read(process, args[1], &tag, 4) || tag != 0x4d434154))
+                return ENOTSUP;
             *cond = 0x4d4f4d43;
         } else if (op == COND_DESTROY) {
             *cond = 0;
@@ -5796,6 +6123,19 @@ static int64_t framework_dispatch(mom_process_t *process,
         guard[0] = operation == MOM_I386_FRAMEWORK_FIRST_OP + CXA_GUARD_RELEASE;
         return 0;
     }
+    case LIBCXX_THREAD_STRUCT_CTOR:
+        return args[0];
+    case LIBCXX_THREAD_LOCAL_DATA: {
+        static uint32_t tls_data;
+        if (!tls_data) {
+            tls_data = bridge_malloc(process, 256);
+            if (tls_data) {
+                void *p = bridge_pointer(process, tls_data, 256, 1);
+                if (p) memset(p, 0, 256);
+            }
+        }
+        return tls_data;
+    }
     case C_MASKRUNE:
         return __maskrune((int32_t)args[0], (uint32_t)args[1]);
     case CF_GET_TYPE: {
@@ -5806,6 +6146,10 @@ static int64_t framework_dispatch(mom_process_t *process,
         size_t index = 0;
         if (find_handle(process, args[0], &index)) {
             if (handles[index].kind != HANDLE_CF) return -EINVAL;
+            if (cf_extra_refs[index]) {
+                --cf_extra_refs[index];
+                return 0;
+            }
             matching_dicts[index] = NULL;
             CFRelease((CFTypeRef)handles[index].object);
             handles[index].kind = HANDLE_FREE;
@@ -5950,6 +6294,15 @@ static int64_t framework_dispatch(mom_process_t *process,
         CFNumberRef number = CFNumberCreate(NULL, host_type, value);
         return number ? (int64_t)wrap_object(process, number, 0) : 0;
     }
+    case BUNDLE_EXEC_URL: {
+        CFBundleRef bundle = (CFBundleRef)guest_typed(process, args[0], CFBundleGetTypeID());
+        return bundle ? wrap_object(process, CFBundleCopyExecutableURL(bundle), 0) : 0;
+    }
+    case URL_FS_REP: {
+        CFURLRef url = (CFURLRef)guest_typed(process, args[0], CFURLGetTypeID());
+        UInt8 *dst = bridge_pointer(process, args[2], args[3], 1);
+        return url && dst && CFURLGetFileSystemRepresentation(url, args[1], dst, args[3]);
+    }
     case CF_BUNDLE_GET_MAIN_BUNDLE:
         if (!app_bundle) return wrap_object(process, CFBundleGetMainBundle(), 1);
         if (!app_token || guest_object(process, app_token) != app_bundle)
@@ -5970,10 +6323,47 @@ static int64_t framework_dispatch(mom_process_t *process,
         CFRelease(path);
         return wrap_object(process, url, 0);
     }
+    case CF_UUID_CREATE: return wrap_object(process, CFUUIDCreate(NULL), 0);
+    case CF_BUNDLE_ID: {
+        CFBundleRef bundle = (CFBundleRef)guest_typed(process, args[0], CFBundleGetTypeID());
+        return bundle ? borrowed_object(process, CFBundleGetIdentifier(bundle)) : 0;
+    }
+    case CF_STRING_FS: {
+        CFStringRef str = copy_file_string(process, args[0]);
+        if (!str) return 0;
+        char *dst = bridge_pointer(process, args[1], args[2], 1);
+        int ok = dst && CFStringGetFileSystemRepresentation(str, dst, args[2]);
+        CFRelease(str);
+        return ok;
+    }
+    case CF_STRING_MUTABLE:
+        return wrap_object(process, CFStringCreateMutable(NULL, args[1]), 0);
+    case CF_ARRAY_MUTABLE:
+        return wrap_object(process, CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks), 0);
+    case URL_FROM_BYTES: {
+        const UInt8 *bytes = bridge_pointer(process, args[1], args[2], 0);
+        if (!bytes || args[2] > PATH_MAX) return 0;
+        return wrap_object(process, CFURLCreateFromFileSystemRepresentation(
+                                      NULL, bytes, args[2], args[3]), 0);
+    }
+    case URL_COPY_PATH: {
+        CFURLRef url = guest_typed(process, args[0], CFURLGetTypeID());
+        return url ? wrap_object(process, CFURLCopyFileSystemPath(url, args[1]), 0) : 0;
+    }
+    case URL_APPEND: {
+        CFURLRef url = guest_typed(process, args[1], CFURLGetTypeID());
+        CFStringRef component = copy_file_string(process, args[2]);
+        if (!component) return 0;
+        CFURLRef result = url ? CFURLCreateCopyAppendingPathComponent(NULL, url, component, args[3]) : NULL;
+        CFRelease(component);
+        return wrap_object(process, result, 0);
+    }
+    case URL_STRING:
     case URL_LAST:
     case URL_PARENT: {
         CFURLRef url = guest_typed(process, args[op == URL_PARENT], CFURLGetTypeID());
         if (!url) return 0;
+        if (op == URL_STRING) return borrowed_object(process, CFURLGetString(url));
         if (op == URL_LAST) return wrap_object(process, CFURLCopyLastPathComponent(url), 0);
         return wrap_object(process, CFURLCreateCopyDeletingLastPathComponent(NULL, url), 0);
     }
@@ -6142,6 +6532,8 @@ static int64_t framework_dispatch(mom_process_t *process,
             memmove(destination, source, size);
         return (uint32_t)args[0];
     }
+    case C_STPCPY:
+    case C_STRCAT_CHK:
     case C_STRCPY:
     case C_STRNCPY:
     case C_STRCAT:
@@ -6150,7 +6542,7 @@ static int64_t framework_dispatch(mom_process_t *process,
         size_t limit = bounded ? (uint32_t)args[2] : STRING_LIMIT;
         if (!limit) return args[0];
         size_t prefix = 0;
-        if (op == C_STRCAT || op == C_STRNCAT) {
+        if (op == C_STRCAT || op == C_STRNCAT || op == C_STRCAT_CHK) {
             char *old = guest_string_copy(process, args[0], &prefix);
             if (!old) return 0;
             free(old);
@@ -6164,12 +6556,13 @@ static int64_t framework_dispatch(mom_process_t *process,
         }
         if (!bounded && n == limit) return 0;
         size_t size = op == C_STRNCPY ? limit : n + 1;
+        if (op == C_STRCAT_CHK && prefix + size > args[2]) return 0;
         char *dst = bridge_pointer(process, args[0] + prefix, size, 1);
         const char *src = bridge_pointer(process, args[1], n ? n : 1, 0);
         if (!dst || !src) return 0;
         memmove(dst, src, n);
         memset(dst + n, 0, size - n);
-        return args[0];
+        return args[0] + (op == C_STPCPY ? n : 0);
     }
     case C_BZERO:
     case C_MEMSET: {
@@ -6289,6 +6682,13 @@ static int64_t framework_dispatch(mom_process_t *process,
         }
         return result;
     }
+    case C_UNSETENV: {
+        char *name = guest_string_copy(process, args[0], NULL);
+        int result = name ? unsetenv(name) : -1;
+        if (result) set_guest_errno(process, name ? errno : EFAULT);
+        free(name);
+        return result;
+    }
     case C_SETENV: {
         char *name = guest_string_copy(process, args[0], NULL);
         char *value = guest_string_copy(process, args[1], NULL);
@@ -6367,6 +6767,10 @@ static int64_t framework_dispatch(mom_process_t *process,
         return return_double(process, CFAbsoluteTimeGetCurrent());
     case MACH_ABSOLUTE_TIME:
         return return_u64(process, mach_absolute_time());
+    case C_COSH: return return_double(process, cosh(double_from_words(args, 0)));
+    case C_SINH: return return_double(process, sinh(double_from_words(args, 0)));
+    case C_TANH: return return_double(process, tanh(double_from_words(args, 0)));
+    case C_FABS: return return_double(process, fabs(double_from_words(args, 0)));
     case C_SIN:
         return return_double(process, sin(double_from_words(args, 0)));
     case C_COS:
@@ -6513,11 +6917,26 @@ static int64_t framework_dispatch(mom_process_t *process,
         }
         return 0;
     }
+    case C_LSEEK: {
+        int fd = mom_fd_table_get(mom_personality_fds(personality), args[0]);
+        off_t pos = fd < 0 ? -1 : lseek(fd, (off_t)u64_from_words(args, 1), args[3]);
+        if (pos < 0) set_guest_errno(process, fd < 0 ? EBADF : errno);
+        return return_u64(process, pos);
+    }
+    case C_LSTAT_LEGACY:
+    case C_FSTAT_LEGACY:
     case C_STAT_LEGACY: {
-        char *path = guest_string_copy(process, args[0], NULL);
         struct stat st;
-        int error = !path ? EFAULT : stat(path, &st) ? errno : 0;
-        free(path);
+        int error;
+        if (op == C_FSTAT_LEGACY) {
+            int fd = mom_fd_table_get(mom_personality_fds(personality), args[0]);
+            error = fd < 0 ? EBADF : fstat(fd, &st) ? errno : 0;
+        } else {
+            char *path = guest_string_copy(process, args[0], NULL);
+            error = !path ? EFAULT : (op == C_LSTAT_LEGACY ? lstat(path, &st) : stat(path, &st))
+                                         ? errno : 0;
+            free(path);
+        }
         if (!error) {
             /* Darwin i386 before $INODE64: 32-bit inode and timespec members. */
             uint32_t record[24] = {

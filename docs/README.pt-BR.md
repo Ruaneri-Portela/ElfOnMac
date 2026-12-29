@@ -21,6 +21,7 @@ Leia [Uso](USAGE.pt-BR.md) primeiro para compilar e executar um convidado. A mat
 | Notas e acompanhamentos da auditoria do runtime | [Auditoria do runtime](RUNTIME_AUDIT.pt-BR.md) |
 | Núcleo compartilhado do runtime (MRC) | [MacRuntimeCore](MRC.pt-BR.md) |
 | Personalidade Darwin e loader Mach-O (MOM) | [MachOnMac](MOM.pt-BR.md) |
+| Jogos e aplicativos i386: resultados e comandos | [Aplicativos no MOM](MOM_APPS.pt-BR.md) |
 | Arquitetura dos três projetos e tracker de fases | [Ecossistema do runtime](ECOSYSTEM.pt-BR.md) |
 | Trabalho em aberto e pendências | [TODO](TODO.pt-BR.md) |
 | Testes portáveis e integração macOS | [Testes](TESTING.pt-BR.md) |

@@ -63,7 +63,7 @@ Coloque `--` antes do destino para repassar os argumentos seguintes ao convidado
 ```
 
 Para jogos Source com o launcher `hl2_osx` na biblioteca padrão da Steam, o
-MOM aceita o diretório do jogo. Para o Portal i386, acrescenta `-game portal`
+MOM aceita o diretório do jogo. Seleciona `-game portal`, `-game hl2` ou `-game tf`
 se `-game` ainda não estiver presente. Com o Steam aberto, o MOM usa chamadas
 selecionadas do SDK Steamworks nativo do jogo, assinado pela Valve. Tanto
 com FEX quanto com o MOM x86_64 sob Rosetta, o Portal criou uma janela SDL
@@ -103,7 +103,7 @@ SDL. As leituras extras da GPU servem apenas para diagnóstico.
 
 ### Ponte i386
 
-A ponte reserva um heap de 768 MiB no convidado e representa objetos, arquivos
+A ponte reserva um heap de 2 GiB no convidado e representa objetos, arquivos
 e contextos gráficos do host com handles de 32 bits. Suporta chamadas de libc,
 AppKit e CoreFoundation, imports legados `$UNIX2003`, retornos de ponto flutuante
 via x87 e resultados de 64 bits em `edx:eax`. As pthreads do convidado cooperam
@@ -264,8 +264,12 @@ externo. Sem ele, o Portal falha no FEXCore ao carregar `server.dylib`.
 
 ## Referências externas
 
+Consulte [Aplicativos no MOM](MOM_APPS.pt-BR.md) para resultados, configuração e testes por aplicativo.
+
 | Projeto | Relevância e limite |
 | --- | --- |
+| [32Silicon](https://github.com/JacksonDam/32Silicon/tree/71eb56bd7112f1667dd49b9bf41bebb669963a55) | Compatibilidade de janela, fontes e shaders do Source. O mapeamento de shaders do TF2 adapta `src/fixes/source_shaders.c` sob a [licença MIT](licenses/32Silicon.md). |
+| [mac32](https://github.com/Shagulka/mac32/tree/759b2c9c15f975f70b0388a74119ecee43547973) | GPL-3.0 ou posterior. Apenas referência para versões, escalonamento de threads e comparação de compatibilidade. Os resultados dele não são testes do MOM. |
 | [Unicorn](https://www.unicorn-engine.org/) | Motor i386 opcional do MOM x86_64 sob Rosetta. |
 | [elftrans](https://github.com/PureDarwin/PureDarwin/tree/main/src/Tools/elftrans) | Referência para usar FEXCore com convidados Linux x86-64 e manter a tradução das syscalls Linux no embedder. Não fornece a ABI Darwin de aplicativos necessária ao MOM. |
 | [elfuse](https://github.com/sysprog21/elfuse) e [alvm](https://github.com/mathetake/alvm) | Referências de runtime para convidados Linux: elfuse combina Hypervisor.framework, Rosetta e tratamento de syscalls Linux em user-space; alvm é um experimento menor de ARM64/HVF. Nenhum implementa compatibilidade com apps macOS. |

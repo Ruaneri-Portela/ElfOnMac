@@ -1,4 +1,35 @@
 /* Included by i386_frameworks.m to share validated guest memory and tokens. */
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+/* Exercise the host driver, device enumeration and guest event queue together. */
+static SDL_Joystick *test_pad;
+static unsigned test_frame, test_start, test_duration;
+
+static void sdl_test_pad_init(void) {
+    const char *spec = getenv("MOM_TEST_PAD");
+    if (!spec || test_pad || sscanf(spec, "%u:%u", &test_start, &test_duration) != 2 ||
+        !test_start || !test_duration || !(SDL_WasInit(SDL_INIT_JOYSTICK)))
+        return;
+    int index = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER,
+                                          SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+    if (index < 0) return;
+    test_pad = SDL_JoystickOpen(index);
+    test_frame = 0;
+    MRC_LOGD("mom", "test pad index=%d controller=%d", index, SDL_IsGameController(index));
+}
+
+static void sdl_test_pad_frame(void) {
+    if (!test_pad || ++test_frame < test_start) return;
+    unsigned delta = test_frame - test_start;
+    if (delta && delta != test_duration) return;
+    SDL_JoystickSetVirtualAxis(test_pad, SDL_CONTROLLER_AXIS_LEFTY, delta ? 0 : -28000);
+    SDL_JoystickSetVirtualButton(test_pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN, !delta);
+    SDL_JoystickUpdate();
+}
+#else
+static void sdl_test_pad_init(void) {}
+static void sdl_test_pad_frame(void) {}
+#endif
+
 /* Sample the actual back buffer before presentation. A swap alone can be black. */
 static void sdl_trace_frame(SDL_Window *window) {
     if (!getenv("MOM_GL_TRACE_FRAMES") || !SDL_GL_GetCurrentContext()) return;
@@ -56,6 +87,18 @@ static void sdl_close_input(enum handle_kind kind, void *object) {
 }
 
 static void sdl_clear_input(uint32_t flags) {
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+    if (test_pad && (flags & SDL_INIT_JOYSTICK)) {
+        SDL_JoystickID id = SDL_JoystickInstanceID(test_pad);
+        SDL_JoystickClose(test_pad);
+        test_pad = NULL;
+        for (int i = 0; i < SDL_NumJoysticks(); ++i)
+            if (SDL_JoystickGetDeviceInstanceID(i) == id) {
+                SDL_JoystickDetachVirtual(i);
+                break;
+            }
+    }
+#endif
     if (flags & SDL_INIT_EVENTS) sdl_watch = sdl_watch_data = 0;
     for (int kind = HANDLE_HAPTIC; kind >= HANDLE_PAD; --kind) {
         if (!(flags & SDL_INIT_JOYSTICK) &&
@@ -210,7 +253,11 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
             handles[slot] = (bridge_handle_t){0};
         }
         return 0;
-    case HOST_SDL_InitSubSystem: return SDL_InitSubSystem(a[0]);
+    case HOST_SDL_InitSubSystem: {
+        int rc = SDL_InitSubSystem(a[0]);
+        if (!rc) sdl_test_pad_init();
+        return rc;
+    }
     case HOST_SDL_NumJoysticks: return SDL_NumJoysticks();
     case HOST_SDL_IsGameController: return SDL_IsGameController(a[0]);
     case HOST_SDL_GameControllerOpen:
@@ -283,6 +330,7 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
     case HOST_SDL_Init: {
         SDL_SetMainReady();
         int rc = SDL_Init(a[0]);
+        if (!rc) sdl_test_pad_init();
         MRC_LOGD("mom", "SDL_Init(%#x) = %d %s", (unsigned)a[0], rc,
                  rc ? SDL_GetError() : "");
         return rc;
@@ -363,7 +411,10 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
         size_t bytes = sdl_event_bytes(event.type);
         if (!bytes || mom_process_read(process, a[0], &event, bytes) != MRC_OK) return -1;
         if (event.type == SDL_TEXTINPUT) event.text.text[sizeof(event.text.text) - 1] = 0;
-        return SDL_PushEvent(&event);
+        int pushed = SDL_PushEvent(&event);
+        if (getenv("MOM_INPUT_TRACE"))
+            MRC_LOGD("mom", "SDL push type=%#x result=%d", event.type, pushed);
+        return pushed;
     }
     case HOST_SDL_PollEvent:
     case HOST_SDL_WaitEventTimeout: {
@@ -375,6 +426,10 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
         /* Only copy pointer-free payloads. Never expose host event padding. */
         uint8_t guest[56] = {0};
         size_t bytes = sdl_event_bytes(event.type);
+        if (getenv("MOM_INPUT_TRACE") && event.type >= SDL_JOYAXISMOTION &&
+            event.type <= SDL_CONTROLLERDEVICEREMAPPED)
+            MRC_LOGD("mom", "SDL input type=%#x instance=%d control=%u value=%d",
+                     event.type, event.jaxis.which, event.jaxis.axis, event.jaxis.value);
         if (event.type == SDL_DROPFILE || event.type == SDL_DROPTEXT)
             SDL_free(event.drop.file);
         memcpy(guest, &event, bytes ? bytes : 8);
@@ -485,6 +540,7 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
             return -1;
         return SDL_GL_MakeCurrent(window, handles[slot].object);
     case HOST_SDL_GL_SwapWindow:
+        sdl_test_pad_frame();
         sdl_trace_frame(window);
         SDL_GL_SwapWindow(window);
         MRC_LOGD("mom", "SDL_GL_SwapWindow id=%u", SDL_GetWindowID(window));

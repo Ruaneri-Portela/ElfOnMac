@@ -21,6 +21,7 @@ Read [Usage](USAGE.md) first to build and run a guest. The [Compatibility](COMPA
 | Runtime audit notes and follow-ups | [Runtime audit](RUNTIME_AUDIT.md) |
 | Shared runtime core (MRC) | [MacRuntimeCore](MRC.md) |
 | Darwin personality and Mach-O loader (MOM) | [MachOnMac](MOM.md) |
+| i386 games and desktop apps: results and commands | [MOM applications](MOM_APPS.md) |
 | Three-project architecture and phase tracker | [Runtime ecosystem](ECOSYSTEM.md) |
 | Open work and follow-ups | [TODO](TODO.md) |
 | Portable unit tests and macOS integration | [Testing](TESTING.md) |

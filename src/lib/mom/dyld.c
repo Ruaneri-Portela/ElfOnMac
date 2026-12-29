@@ -43,7 +43,7 @@ typedef struct mom_export {
     uint64_t address;
 } mom_export_t;
 
-#define MOM_DYLD_MAX_SHIMS 128
+#define MOM_DYLD_MAX_SHIMS 512
 
 typedef struct mom_chained_import {
     char *name;
@@ -51,6 +51,7 @@ typedef struct mom_chained_import {
 } mom_chained_import_t;
 
 struct mom_dyld {
+    char executable_path[PATH_MAX];
     mom_macho_t *shim_images[MOM_DYLD_MAX_SHIMS];
     mom_process_t *shim_processes[MOM_DYLD_MAX_SHIMS];
     char *shim_paths[MOM_DYLD_MAX_SHIMS];
@@ -189,6 +190,35 @@ static mrc_status_t rebase_dynamic(mom_process_t *process, const mom_macho_t *im
                                    size_t *rebased) {
     size_t length = 0;
     const uint8_t *p = mom_macho_rebase_info(image, &length);
+    if (!p && mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386) {
+        size_t count;
+        const uint8_t *rel = mom_macho_local_relocations(image, &count);
+        uint64_t slide = mom_process_slide(process);
+        for (size_t i = 0; i < count; ++i, rel += 8) {
+            uint32_t address, bits;
+            memcpy(&address, rel, 4);
+            memcpy(&bits, rel + 4, 4);
+            /* Non-PC-relative i386 VANILLA pointer, regular or scattered. */
+            if (address & 0x80000000u) {
+                if ((address >> 24) != 0xa0) continue;
+                address &= 0xffffff;
+            } else if ((bits >> 24) != 4) continue;
+            for (size_t j = 0; j < mom_macho_section_count(image); ++j) {
+                const mom_section_t *s = mom_macho_section_at(image, j);
+                if (address < s->address || address + 4ULL > s->address + s->size)
+                    continue;
+                uint32_t value;
+                if (mom_macho_read(image, s->offset + (address - s->address), &value, 4) ||
+                    value + slide > UINT32_MAX || address + slide > UINT32_MAX)
+                    return MRC_ERR_RANGE;
+                mrc_status_t rc = patch_pointer(process, address + slide, value + slide, 4);
+                if (rc != MRC_OK) return rc;
+                ++*rebased;
+                break;
+            }
+        }
+        if (count) return MRC_OK;
+    }
     if (!p || mom_macho_cpu_type(image) != MOM_CPU_TYPE_I386) {
         *rebased += rebase_image(process, image);
         return MRC_OK;
@@ -563,7 +593,7 @@ static mrc_status_t bind_image(mom_dyld_t *dyld, mom_process_t *process,
     uint64_t slide = mom_process_slide(process);
     size_t pointer_size = mom_macho_is_64bit(image) ? 8 : 4;
     mrc_status_t unresolved_status = MRC_OK;
-    if (!lazy_only && pointer_size == 4 && process == dyld->main_process) {
+    if (!lazy_only && pointer_size == 4) {
         /* Pre-dyld-info i386 executables relocate the class hierarchy via
          * external VANILLA records, not indirect symbol pointers. */
         size_t count;
@@ -575,8 +605,10 @@ static mrc_status_t bind_image(mom_dyld_t *dyld, mom_process_t *process,
             if ((bits >> 24) != 0x0c || (address & 0x80000000u)) continue;
             mom_symbol_t sym;
             if (mom_macho_symbol_at(image, bits & 0xffffff, &sym) != MRC_OK ||
-                !sym.name || strncmp(sym.name, "__ZTVN10__cxxabiv1", 18)) continue;
-            uint64_t target = mom_i386_framework_symbol(process, sym.name);
+                !sym.name || !*sym.name) continue;
+            uint64_t target = lookup_export(dyld, sym.name);
+            if (!target && (sym.type & N_TYPE) == N_SECT) target = sym.value + slide;
+            if (!target) target = mom_i386_framework_symbol(dyld->main_process, sym.name);
             if (!target) continue;
             for (size_t j = 0; j < mom_macho_section_count(image); ++j) {
                 const mom_section_t *s = mom_macho_section_at(image, j);
@@ -1243,7 +1275,9 @@ static mrc_status_t load_dynamic_image(mom_dyld_t *dyld, const char *path,
             continue;
 #endif
         char dependency_path[PATH_MAX];
-        if (!resolve_library_path(path, dependency, dependency_path,
+        const char *origin = !strncmp(dependency, "@executable_path/", 17) &&
+                             dyld->executable_path[0] ? dyld->executable_path : path;
+        if (!resolve_library_path(origin, dependency, dependency_path,
                                   sizeof(dependency_path))) {
             /* Plugins may share an already loaded dependency whose install
              * name is relative to the original loader's directory. */
@@ -1284,12 +1318,35 @@ static mrc_status_t load_dynamic_image(mom_dyld_t *dyld, const char *path,
             if (!status) status = patch_pointer(launcher, pc + 22, 10, 1);
         }
     }
+    if (!status && strstr(path, "/Team Fortress 2/bin/shaderapidx9.dylib") &&
+        mom_process_cpu_type(dyld->main_process) == MOM_CPU_TYPE_I386) {
+        /* Version guard from 32Silicon (MIT, docs/licenses/32Silicon.md). */
+        mom_process_t *shader = dyld->shim_processes[index];
+        uint64_t slide = mom_process_slide(shader);
+        uint8_t setter[0x12b], call[5], symbol[10], loader[12];
+        if (!mom_process_read(shader, slide + 0x42f20, setter, sizeof(setter)) &&
+            !mom_process_read(shader, slide + 0x42c37, call, sizeof(call)) &&
+            !mom_process_read(shader, slide + 0x52a10, symbol, sizeof(symbol)) &&
+            !mom_process_read(shader, slide + 0x41430, loader, sizeof(loader)) &&
+            !memcmp(call, "\xe8\xf4\xe7\xff\xff", sizeof(call)) &&
+            !memcmp(symbol, "\x55\x89\xe5\x56\x8b\x45\x0c\x0f\xb7\x00", sizeof(symbol)) &&
+            !memcmp(loader, "\x55\x89\xe5\x53\x57\x56\x81\xec\xfc\x01\x00\x00", sizeof(loader))) {
+            uint32_t hash = 2166136261u;
+            for (size_t k = 0; k < sizeof(setter); ++k) hash = (hash ^ setter[k]) * 16777619u;
+            uint64_t wrapper = mom_i386_framework_symbol(dyld->main_process, "_mom_tf2_shader");
+            if (hash == 0x476e3561u && wrapper) {
+                uint32_t rel = wrapper - (slide + 0x42c3c);
+                status = patch_pointer(shader, slide + 0x42c38, rel, 4);
+                if (!status) MRC_LOGD("dyld", "TF2: adapt pixel shader variants");
+            }
+        }
+    }
     /* MOM has no guest C++ EH unwinder: in this server.dylib build,
      * protobuf LogMessage::Finish throws FatalException on LOG(FATAL)
      * via __cxa_throw, which would fall through into the next function.
      * NOP the severity==FATAL jump so the handler call still runs and
      * Finish simply returns. Exact i386 bytes verified before patching. */
-    if (!status && strstr(path, "/bin/server.dylib") &&
+    if (!status && strstr(path, "/Team Fortress 2/tf/bin/server.dylib") &&
         mom_process_cpu_type(dyld->main_process) == MOM_CPU_TYPE_I386) {
         static const uint8_t site[] = {0x83,0x3b,0x03,0x74,0x08};
         uint8_t bytes[sizeof(site)];
@@ -1338,7 +1395,8 @@ mrc_status_t mom_dyld_dlopen(mom_dyld_t *dyld, const char *path,
     if (!dyld || !path || !*path || !handle) return MRC_ERR_INVALID;
     *handle = 0;
     char resolved[PATH_MAX];
-    if (!resolve_library_path(NULL, path, resolved, sizeof(resolved)) &&
+    const char *origin = !strncmp(path, "@executable_path/", 17) ? dyld->executable_path : NULL;
+    if (!resolve_library_path(origin, path, resolved, sizeof(resolved)) &&
         !(dyld->host_steam && !strchr(path, '/') &&
           resolve_library_path("bin/launcher.dylib", path, resolved, sizeof(resolved)))) {
         MRC_LOGE("dyld", "cannot resolve dlopen path %s", path);
@@ -1430,10 +1488,9 @@ static mrc_status_t find_i386_slide(const mom_process_t *main_process,
         mom_process_window_base(main_process) == 0)
         return MRC_ERR_UNSUPPORTED;
 
-    /* Place each image in the shared 4 GiB guest window on a 16 MiB boundary.
-     * Fixed 0x10000000 slots ran out after a handful of dylibs because the
-     * guest stack and return stub occupy the 0x70000000/0x71000000 area. */
-    const uint64_t step = UINT64_C(0x1000000);
+    /* A plugin directory may contain hundreds of small dylibs. Check every
+     * segment even when an image spans several placement intervals. */
+    const uint64_t step = UINT64_C(0x400000);
     for (uint64_t candidate = 0; candidate < UINT64_C(0x100000000);
          candidate += step) {
         int available = 1;
@@ -1452,11 +1509,6 @@ static mrc_status_t find_i386_slide(const mom_process_t *main_process,
                 mom_process_range_available(main_process, base,
                                             segment->vmsize);
             if (!range_ok) {
-                MRC_LOGD("dyld",
-                         "i386 slide %#llx conflicts %s base=%#llx size=%#llx",
-                         (unsigned long long)candidate, segment->name,
-                         (unsigned long long)base,
-                         (unsigned long long)segment->vmsize);
                 available = 0;
                 break;
             }
@@ -1479,6 +1531,9 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
     mom_dyld_t *dyld = calloc(1, sizeof(*dyld));
     if (!dyld) return MRC_ERR_NOMEM;
     dyld->main_process = main_process;
+    if (mom_macho_path(main_image))
+        snprintf(dyld->executable_path, sizeof(dyld->executable_path), "%s",
+                 mom_macho_path(main_image));
     if (mom_process_window_base(main_process))
         mom_i386_set_executable(mom_macho_path(main_image));
 
@@ -1558,6 +1613,29 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
         goto fail;
     }
 
+    /* Bundle-local launchers (e.g. Firefox) call into sibling libraries
+     * before main can dlopen anything. Dynamic images apply their own fixups. */
+    size_t explicit_shims = dyld->shim_count;
+    if (!shim_path && mom_process_cpu_type(main_process) == MOM_CPU_TYPE_I386) {
+        for (size_t i = 0; i < mom_macho_dylib_count(main_image); ++i) {
+            const char *name = mom_macho_dylib_at(main_image, i);
+            if (!name || (strncmp(name, "@executable_path/", 17) &&
+                          strncmp(name, "@loader_path/", 13))) continue;
+#ifdef MOM_HOST_SDL2
+            if (!strcmp(strrchr(name, '/') + 1, "libSDL2-2.0.0.dylib")) continue;
+#endif
+            char path[PATH_MAX];
+            if (!resolve_library_path(mom_macho_path(main_image), name, path, sizeof(path)))
+                continue;
+            uint64_t handle;
+            status = load_dynamic_image(dyld, path, 1, &handle);
+            if (status != MRC_OK) {
+                MRC_LOGE("dyld", "cannot load %s: %s", name, mrc_status_name(status));
+                goto fail;
+            }
+        }
+    }
+
     size_t rebased = 0;
     size_t chained_bound = 0;
     if (has_chained(main_image))
@@ -1570,7 +1648,7 @@ mrc_status_t mom_dyld_link(mom_process_t *main_process,
      * indirect symbol table. */
     status = bind_image(dyld, main_process, main_image, has_chained(main_image));
     if (status != MRC_OK) goto fail;
-    for (size_t i = 0; i < dyld->shim_count; i++) {
+    for (size_t i = 0; i < explicit_shims; i++) {
         if (has_chained(dyld->shim_images[i]))
             status = apply_chained_fixups(dyld, dyld->shim_processes[i],
                                           dyld->shim_images[i], &rebased,

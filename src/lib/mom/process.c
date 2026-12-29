@@ -450,7 +450,9 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     for (size_t i = 0; i < process->segment_count; i++)
         process->segments[i] = *mom_macho_segment_at(image, i);
     if (!image_only) {
-        process->stack_size = 1u << 20;
+        /* TF2 GameUI uses nearly 1 MiB in a single call chain. Match the
+         * Darwin main stack within the 16 MiB gap before the i386 stubs. */
+        process->stack_size = guest_32bit && window_mode ? 8u << 20 : 1u << 20;
         void *stack_hint = NULL;
         int stack_fixed = 0;
         if (window_mode) {
@@ -548,12 +550,8 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                     process->return_stub,
                     (uint32_t)((uintptr_t)process->return_stub - window));
         }
-        /* Code below HANDLE_OFFSET is executable; handle table and the 7th-arg
-         * scratch slot live at/above HANDLE_OFFSET and must stay writable. */
-        size_t rx_size = process->return_stub_size;
-        if (guest_32bit && window_mode && rx_size > MOM_I386_HANDLE_OFFSET)
-            rx_size = MOM_I386_HANDLE_OFFSET;
-        if (mprotect(process->return_stub, rx_size, PROT_READ | PROT_EXEC) != 0) {
+        if (mprotect(process->return_stub, process->return_stub_size,
+                     PROT_READ | PROT_EXEC) != 0) {
             mom_process_destroy(process);
             return MRC_ERR_PERM;
         }

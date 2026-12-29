@@ -45,6 +45,7 @@ struct mom_macho {
     uint32_t indirectsymoff;
     uint32_t nindirectsyms;
     uint32_t extreloff, nextrel;
+    uint32_t locreloff, nlocrel;
     uint64_t chained_offset;
     uint32_t chained_size;
     int has_chained;
@@ -328,6 +329,10 @@ static mrc_status_t parse_thin(mom_macho_t *image) {
             image->nindirectsyms = nindirectsyms;
             image->extreloff = get32(cmd + 64);
             image->nextrel = get32(cmd + 68);
+            image->locreloff = get32(cmd + 72);
+            image->nlocrel = get32(cmd + 76);
+            if (!span_ok(image->locreloff, (uint64_t)image->nlocrel * 8, size))
+                return MRC_ERR_INVALID;
             if (!span_ok(image->extreloff, (uint64_t)image->nextrel * 8, size))
                 return MRC_ERR_INVALID;
         } else if (command == LC_DYLD_INFO || command == LC_DYLD_INFO_ONLY) {
@@ -618,6 +623,12 @@ mrc_status_t mom_macho_symbol_at(const mom_macho_t *image, size_t index,
     out->section = entry[5];
     out->value = image->is_64 ? get64(entry + 8) : get32(entry + 8);
     return MRC_OK;
+}
+
+const uint8_t *mom_macho_local_relocations(const mom_macho_t *image, size_t *count) {
+    if (!count) return NULL;
+    *count = image ? image->nlocrel : 0;
+    return *count ? image->data + image->slice_offset + image->locreloff : NULL;
 }
 
 const uint8_t *mom_macho_external_relocations(const mom_macho_t *image, size_t *count) {

@@ -1,4 +1,4 @@
-"""Manual integration check against a local Steam installation of Portal."""
+"""Run a Source map in MOM and check rendering, movement and optional audio."""
 
 import argparse
 import math
@@ -16,6 +16,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=240)
     parser.add_argument("--frames", type=int, default=1800)
     parser.add_argument("--audio", action="store_true", help="require nonzero PCM playback")
+    parser.add_argument("--map", default="testchmb_a_00", help="map in the selected game")
+    parser.add_argument("--joystick", action="store_true", help="enable Source controller input")
     parser.add_argument("--game", type=Path, default=Path.home() /
                         "Library/Application Support/Steam/steamapps/common/Portal")
     args = parser.parse_args()
@@ -28,8 +30,12 @@ def main():
         "timeout", "-k", "2", str(args.timeout), args.mom, "run",
         "--engine", args.engine, "--cpu", "i386", "--", str(args.game),
         "-novid", *([] if args.audio else ["-nosound"]), "-windowed", "-nobreakpad", "-nominidumps",
-        "-nojoy", "+developer", "1", "+map", "testchmb_a_00", "+echo",
-        "MAP_AFTER", "+wait", str(args.frames), "+getpos", "++forward",
+        *(["+joystick", "1"] if args.joystick else ["-nojoy"]),
+        *(["+snd_mute_losefocus", "0"] if args.audio else []),
+        "+developer", "1", "+map", args.map, "+echo",
+        "MAP_AFTER", "+wait", str(args.frames),
+        *(["+play", "buttons/button14.wav"] if args.audio else []),
+        "+getpos", "++forward",
         "+wait", "155", "+-forward", "+getpos", "+quit",
     ]
     env = dict(os.environ, MOM_MAC32="/nonexistent", MOM_LIBSYSTEM_SHIM="",
@@ -37,7 +43,7 @@ def main():
     engine = "rosetta-unicorn" if args.engine == "rosetta" else "fex"
     required = [f"engine={engine} ", "SDL_GL_CreateContext: created",
                 "server.dylib loaded", "MAP_AFTER", "Host_NewGame",
-                "Spawn Server: testchmb_a_00", "Game started", "Map: testchmb_a_00"]
+                 f"Spawn Server: {args.map}", "Game started", f"Map: {args.map}"]
     required.append("CoreText glyph U+")
     if args.audio:
         required.append("nonzero PCM")
@@ -67,7 +73,7 @@ def main():
             if any(msg in line for msg in ("called unresolved", "fatal signal",
                                            "mom: i386 pc=", "SDL message:", "Host_Error")):
                 print(line.strip()[:200], file=sys.stderr)
-            if "Map: testchmb_a_00" not in seen:
+            if f"Map: {args.map}" not in seen:
                 continue
             match = re.match(r"setpos ([-.\d]+) ([-.\d]+) ([-.\d]+);setang ", line)
             if match:
