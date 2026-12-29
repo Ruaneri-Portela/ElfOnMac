@@ -101,7 +101,8 @@ GPU readbacks are for diagnostics only.
 
 ### i386 bridge
 
-The bridge reserves a 2 GiB guest heap and represents host objects, files
+The bridge reserves a 2256 MiB guest heap, with up to 1280 MiB more on demand
+if the lower address range is free. It represents host objects, files
 and graphics contexts with 32-bit handles. It supports selected libc, AppKit
 and CoreFoundation calls, legacy `$UNIX2003` imports, x87 floating-point
 returns and 64-bit results in `edx:eax`. Guest pthreads cooperate on one CPU.

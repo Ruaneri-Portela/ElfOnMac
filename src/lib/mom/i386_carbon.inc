@@ -310,7 +310,12 @@ static void carbon_pad_key(SDL_Scancode code, int pressed) {
 static void carbon_pad_update(void) {
     if (!carbon_pad) return;
     SDL_GameControllerUpdate();
-    int active = SDL_GameControllerGetAttached(carbon_pad) && SDL_GetKeyboardFocus();
+    int focused = SDL_GetKeyboardFocus() != NULL;
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+    /* A replay targets this guest even if a second test window has focus. */
+    if (test_pad && SDL_GameControllerGetJoystick(carbon_pad) == test_pad) focused = 1;
+#endif
+    int active = SDL_GameControllerGetAttached(carbon_pad) && focused;
     int x = active ? SDL_GameControllerGetAxis(carbon_pad, SDL_CONTROLLER_AXIS_LEFTX) : 0;
     int y = active ? SDL_GameControllerGetAxis(carbon_pad, SDL_CONTROLLER_AXIS_LEFTY) : 0;
     carbon_pad_key(SDL_SCANCODE_W, y < -12000);

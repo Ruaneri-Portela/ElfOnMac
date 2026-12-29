@@ -104,7 +104,8 @@ SDL. As leituras extras da GPU servem apenas para diagnóstico.
 
 ### Ponte i386
 
-A ponte reserva um heap de 2 GiB no convidado e representa objetos, arquivos
+A ponte reserva um heap de 2256 MiB no convidado, com até 1280 MiB adicionais
+sob demanda se a faixa inferior estiver livre. Ela representa objetos, arquivos
 e contextos gráficos do host com handles de 32 bits. Suporta chamadas de libc,
 AppKit e CoreFoundation, imports legados `$UNIX2003`, retornos de ponto flutuante
 via x87 e resultados de 64 bits em `edx:eax`. As pthreads do convidado cooperam

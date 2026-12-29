@@ -6,6 +6,21 @@ static uint32_t libcxx_string(mom_process_t *p, unsigned op, const uint64_t *a) 
     uint32_t heap = w[0] & 1, cap = heap ? (w[0] & ~1u) : 11;
     size_t old = heap ? w[1] : (w[0] & 255) >> 1;
     if (old >= cap) return 0;
+    if (op == CPP_STR_ERASE) {
+        size_t pos = a[1];
+        if (pos > old) return 0;
+        size_t count = MIN(a[2], old - pos);
+        size_t len = old - count;
+        uint32_t data_addr = heap ? w[2] : a[0] + 1;
+        char *buf = bridge_pointer(p, data_addr, old + 1, 1);
+        if (!buf || !bridge_pointer(p, a[0], sizeof(w), 1)) return 0;
+        memmove(buf + pos, buf + pos + count, old - pos - count + 1);
+        uint32_t length = len;
+        uint8_t small = len << 1;
+        if (heap) mom_process_write(p, a[0] + 4, &length, 4);
+        else mom_process_write(p, a[0], &small, 1);
+        return a[0];
+    }
     size_t keep = 0, add = a[2], reserve = 0;
     uint32_t src = a[1];
     char *copy = NULL;
@@ -63,6 +78,10 @@ static uint32_t libcxx_string(mom_process_t *p, unsigned op, const uint64_t *a) 
         if (mom_process_write(p, a[0], record, sizeof(record))) goto done;
     } else if (mom_process_write(p, a[0], &small, 1)) goto done;
     if (dst && heap) bridge_free(p, prev);
+    if (len >= 6 && len < 180 && getenv("MOM_TRACE_PROTO") &&
+        !memcmp(buf + len - 6, ".proto", 6))
+        MRC_LOGD("mom", "proto string op=%u this=%#x data=%#x length=%zu %.*s",
+                 op, (unsigned)a[0], dst ? dst : prev, len, (int)len, buf);
     free(copy);
     return a[0];
 done:
@@ -71,15 +90,20 @@ done:
     return 0;
 }
 
-static uint32_t libcxx_rfind(mom_process_t *p, const uint64_t *a) {
+static uint32_t libcxx_find(mom_process_t *p, const uint64_t *a, int reverse) {
     uint32_t w[3];
     if (mom_process_read(p, a[0], w, sizeof(w))) return UINT32_MAX;
     size_t len = w[0] & 1 ? w[1] : (w[0] & 255) >> 1;
     if (!len) return UINT32_MAX;
     size_t pos = a[2];
-    if (pos >= len) pos = len - 1;
     const uint8_t *data = bridge_pointer(p, w[0] & 1 ? w[2] : a[0] + 1, len, 0);
     if (!data) return UINT32_MAX;
+    if (!reverse) {
+        if (pos >= len) return UINT32_MAX;
+        const uint8_t *found = memchr(data + pos, (uint8_t)a[1], len - pos);
+        return found ? (uint32_t)(found - data) : UINT32_MAX;
+    }
+    if (pos >= len) pos = len - 1;
     for (size_t i = pos + 1; i-- > 0;)
         if (data[i] == (a[1] & 0xff)) return (uint32_t)i;
     return UINT32_MAX;

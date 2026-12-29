@@ -373,7 +373,8 @@ enum framework_call {
     CPP_BAD_ALLOC_WHAT, CPP_STRING_DESTROY, CPP_STRING_INIT, TLV_BOOTSTRAP,
     CPP_STR_CAP, CPP_STR_APPEND, CPP_STR_APPEND_N, CPP_STR_COPY, CPP_STR_RESIZE,
     CPP_STR_ASSIGN, CPP_STR_RESERVE, CPP_STR_PUSH, CPP_STR_ASSIGN_N, CPP_STR_SUBSTR,
-    CPP_STR_ASSIGN_CSTR, CPP_STR_APPEND_FILL, CPP_STR_RFIND, CPP_STR_COMPARE_CSTR, CPP_STR_AT,
+    CPP_STR_ASSIGN_CSTR, CPP_STR_APPEND_FILL, CPP_STR_ERASE, CPP_STR_FIND, CPP_STR_RFIND,
+    CPP_STR_COMPARE_CSTR, CPP_STR_AT,
     CPP_NEXT_PRIME, CPP_STR_COMPARE, OS_BARRIER,
     CPP_STEADY, CPP_SYSTEM, CPP_WAIT, CPP_RECURSIVE, THREAD_EQUAL,
     CPP_EXCHANGE_ADD,
@@ -1062,6 +1063,8 @@ static const struct {
     [CPP_STR_ASSIGN_N] = {LIBCPP_STR "6assignEPKcm", 3, RET_INT},
     [CPP_STR_ASSIGN_CSTR] = {LIBCPP_STR "6assignEPKc", 2, RET_INT},
     [CPP_STR_APPEND_FILL] = {LIBCPP_STR "6appendEmc", 3, RET_INT},
+    [CPP_STR_ERASE] = {LIBCPP_STR "5eraseEmm", 3, RET_INT},
+    [CPP_STR_FIND] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm", 3, RET_INT},
     [CPP_STR_RFIND] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEcm", 3, RET_INT},
     [CPP_STR_COMPARE_CSTR] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc", 2, RET_INT},
     [CPP_STR_AT] = {"__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", 2, RET_INT},
@@ -1343,6 +1346,21 @@ static const struct {
     OBJECT_GLOBAL(NSModalPanelRunLoopMode),
     OBJECT_GLOBAL(NSTaskDidTerminateNotification),
     OBJECT_GLOBAL(NSWorkspaceRecycleOperation),
+    OBJECT_GLOBAL(NSApplicationDidChangeScreenParametersNotification),
+    OBJECT_GLOBAL(NSApplicationDidResignActiveNotification),
+    OBJECT_GLOBAL(NSFileExtensionHidden),
+    OBJECT_GLOBAL(NSFontAttributeName),
+    OBJECT_GLOBAL(NSForegroundColorAttributeName),
+    OBJECT_GLOBAL(NSSplitViewDidResizeSubviewsNotification),
+    OBJECT_GLOBAL(NSSplitViewWillResizeSubviewsNotification),
+    OBJECT_GLOBAL(NSToolbarFlexibleSpaceItemIdentifier),
+    OBJECT_GLOBAL(NSViewAnimationEffectKey),
+    OBJECT_GLOBAL(NSViewAnimationEndFrameKey),
+    OBJECT_GLOBAL(NSViewAnimationFadeInEffect),
+    OBJECT_GLOBAL(NSViewAnimationFadeOutEffect),
+    OBJECT_GLOBAL(NSViewAnimationStartFrameKey),
+    OBJECT_GLOBAL(NSViewAnimationTargetKey),
+    OBJECT_GLOBAL(NSWorkspaceWillSleepNotification),
     {"_kCFAllocatorNull", NULL},
     OBJECT_GLOBAL(kCFPreferencesCurrentApplication),
     OBJECT_GLOBAL(kCFPreferencesAnyApplication),
@@ -1485,6 +1503,8 @@ typedef struct bridge_handle {
 static bridge_handle_t handles[HANDLE_COUNT];
 static uint32_t cf_extra_refs[HANDLE_COUNT];
 static uint64_t heap_used;
+static uint64_t heap2_used;
+static int heap2_mapped;
 /* Larger buffers (notably shader text) use page-sized classes. */
 enum { SMALL_HEAP_LIMIT = 65536, LARGE_HEAP_ALIGN = 4096 };
 enum { HEAP_BIN_COUNT = 4097 + MOM_I386_BRIDGE_HEAP_SIZE / LARGE_HEAP_ALIGN };
@@ -1963,6 +1983,8 @@ void mom_i386_frameworks_init(uint8_t *page, uint32_t guest_base) {
         memcpy(page + MOM_I386_LAZY_OFFSET + i * sizeof(stub), stub, sizeof(stub));
     }
     heap_used = 256; /* Reserve the guest errno slot and alignment. */
+    heap2_used = 256;
+    heap2_mapped = 0;
     memset(heap_bins, 0, sizeof(heap_bins));
     memset(heap_bin_used, 0, sizeof(heap_bin_used));
     heap_bin_end = 0;
@@ -2230,8 +2252,23 @@ uint64_t mom_i386_framework_symbol(const mom_process_t *process,
     if (!strcmp(name, "_kCFTypeArrayCallBacks"))
         return dummy_storage((mom_process_t *)process, name, 20, NULL);
     if (!strcmp(name, "_kCFTypeDictionaryKeyCallBacks") ||
-        !strcmp(name, "_kCFTypeDictionaryValueCallBacks"))
+        !strcmp(name, "_kCFTypeDictionaryValueCallBacks") ||
+        !strcmp(name, "_NSNonRetainedObjectMapKeyCallBacks") ||
+        !strcmp(name, "_NSObjectMapValueCallBacks"))
         return dummy_storage((mom_process_t *)process, name, 24, NULL);
+    if (!strcmp(name, "_NSZeroRect"))
+        return dummy_storage((mom_process_t *)process, name, 16, NULL);
+    if (!strcmp(name, "_kABEmailProperty"))
+        return dummy_storage((mom_process_t *)process, name, 8, NULL);
+    if (!strcmp(name, "_NSAppKitVersionNumber")) {
+        int created = 0;
+        uint32_t address = dummy_storage((mom_process_t *)process, name, 8, &created);
+        if (address && created) {
+            double version = 1349.0; /* AppKit 10.13 era, enough for legacy VLC checks. */
+            mom_process_write(process, address, &version, sizeof(version));
+        }
+        return address;
+    }
     if (!strcmp(name, "__ZTIi")) return base + INT_TYPEINFO_OFFSET;
     if (!strcmp(name, "__ZTISt9bad_alloc")) return base + BAD_ALLOC_TYPEINFO;
     if (!strcmp(name, "__ZTVSt9bad_alloc")) return base + BAD_ALLOC_VTABLE;
@@ -2528,33 +2565,30 @@ static size_t heap_bin(size_t total) {
 
 /* Merge adjacent free blocks only under pressure. Validate the entire chain
  * before rebuilding bins, since headers live in guest-writable memory. */
-static int heap_coalesce(mom_process_t *process) {
-    uint8_t *heap = bridge_pointer(process, MOM_I386_BRIDGE_HEAP_BASE, heap_used, 1);
+static int heap_coalesce_region(mom_process_t *process, uint64_t base, uint64_t *used,
+                               size_t *available, size_t *largest) {
+    uint8_t *heap = bridge_pointer(process, base, *used, 1);
     if (!heap) return 0;
-    for (size_t pos = 256; pos < heap_used;) {
+    for (size_t pos = 256; pos < *used;) {
         uint32_t *h = (uint32_t *)(heap + pos);
-        if (heap_used - pos < HEAP_HEADER || h[2] != MOM_I386_BRIDGE_HEAP_BASE + pos ||
+        if (*used - pos < HEAP_HEADER || h[2] != base + pos ||
             h[1] < HEAP_HEADER + HEAP_ALIGN || h[1] % HEAP_ALIGN ||
-            h[1] > heap_used - pos || h[0] > h[1] - HEAP_HEADER)
+            h[1] > *used - pos || h[0] > h[1] - HEAP_HEADER)
             return 0;
         pos += h[1];
     }
-    memset(heap_bins, 0, sizeof(heap_bins));
-    memset(heap_bin_used, 0, sizeof(heap_bin_used));
-    heap_bin_end = 0;
-    size_t available = 0, largest = 0;
-    for (size_t pos = 256; pos < heap_used;) {
+    for (size_t pos = 256; pos < *used;) {
         uint32_t *h = (uint32_t *)(heap + pos);
         if (!h[0]) {
-            while (pos + h[1] < heap_used) {
+            while (pos + h[1] < *used) {
                 uint32_t *next = (uint32_t *)(heap + pos + h[1]);
                 if (next[0]) break;
                 h[1] += next[1];
             }
-            available += h[1];
-            if (largest < h[1]) largest = h[1];
-            if (pos + h[1] == heap_used) {
-                heap_used = pos;
+            *available += h[1];
+            if (*largest < h[1]) *largest = h[1];
+            if (pos + h[1] == *used) {
+                *used = pos;
                 break;
             }
             size_t bin = heap_bin(h[1]);
@@ -2565,8 +2599,20 @@ static int heap_coalesce(mom_process_t *process) {
         }
         pos += h[1];
     }
-    MRC_LOGD("mom", "i386 coalesced free=%zu largest=%zu", available, largest);
     return 1;
+}
+
+static int heap_coalesce(mom_process_t *process) {
+    memset(heap_bins, 0, sizeof(heap_bins));
+    memset(heap_bin_used, 0, sizeof(heap_bin_used));
+    heap_bin_end = 0;
+    size_t available = 0, largest = 0;
+    int ok = heap_coalesce_region(process, MOM_I386_BRIDGE_HEAP_BASE, &heap_used, &available, &largest);
+    if (heap2_used > 256)
+        ok = heap_coalesce_region(process, MOM_I386_BRIDGE_HEAP2_BASE, &heap2_used, &available, &largest) && ok;
+    MRC_LOGD("mom", "i386 coalesced free=%zu largest=%zu heap2=%llu", available, largest,
+             (unsigned long long)heap2_used);
+    return ok;
 }
 
 static uint32_t bridge_malloc(mom_process_t *process, size_t size) {
@@ -2595,11 +2641,14 @@ retry:
         if (b >= HEAP_BIN_COUNT) break;
         uint32_t base = heap_bins[b];
         uint32_t *header = NULL;
-        if (base >= MOM_I386_BRIDGE_HEAP_BASE + 256 && !(base % HEAP_ALIGN) &&
-            (uint64_t)base + HEAP_HEADER <= MOM_I386_BRIDGE_HEAP_BASE + heap_used)
+        int primary = base >= MOM_I386_BRIDGE_HEAP_BASE;
+        uint64_t start = primary ? MOM_I386_BRIDGE_HEAP_BASE : MOM_I386_BRIDGE_HEAP2_BASE;
+        uint64_t end = start + (primary ? heap_used : heap2_used);
+        if (base >= start + 256 && !(base % HEAP_ALIGN) &&
+            (uint64_t)base + HEAP_HEADER <= end)
             header = bridge_pointer(process, base, HEAP_HEADER, 1);
         if (!header || header[0] || header[2] != base || header[1] < total ||
-            (uint64_t)base + header[1] > MOM_I386_BRIDGE_HEAP_BASE + heap_used) {
+            (uint64_t)base + header[1] > end) {
             heap_bins[b] = 0;
             heap_bin_used[b / 64] &= ~(1ULL << (b % 64));
             ++b;
@@ -2629,12 +2678,36 @@ retry:
     }
     if (heap_used > MOM_I386_BRIDGE_HEAP_SIZE ||
         total > MOM_I386_BRIDGE_HEAP_SIZE - heap_used) {
-        if (!retried && heap_coalesce(process)) {
+        if (!retried && (!heap2_mapped || total > MOM_I386_BRIDGE_HEAP2_SIZE - heap2_used) &&
+            heap_coalesce(process)) {
             retried = 1;
             goto retry;
         }
-        MRC_LOGD("mom", "i386 heap exhausted: used=%llu requested=%zu",
-                 (unsigned long long)heap_used, size);
+        /* Overflow to secondary low-gap heap. */
+        if (heap2_used <= MOM_I386_BRIDGE_HEAP2_SIZE &&
+            total <= MOM_I386_BRIDGE_HEAP2_SIZE - heap2_used) {
+            uint64_t base2 = MOM_I386_BRIDGE_HEAP2_BASE + heap2_used;
+            if (!heap2_mapped) {
+                uint64_t window = mom_process_window_base(process);
+                uint64_t start = MOM_I386_BRIDGE_HEAP2_BASE;
+                size_t span = MOM_I386_BRIDGE_HEAP2_SIZE;
+                if (window && mom_process_range_available(process, start, span) &&
+                    !mprotect((void *)(uintptr_t)(window + start), span, PROT_READ | PROT_WRITE)) {
+                    heap2_mapped = mom_process_add_aux_range(process, start, span,
+                                      MRC_PROT_READ | MRC_PROT_WRITE) == MRC_OK;
+                    if (!heap2_mapped) mprotect((void *)(uintptr_t)(window + start), span, PROT_NONE);
+                }
+            }
+            void *h2 = heap2_mapped ? bridge_pointer(process, base2, HEAP_HEADER, 1) : NULL;
+            if (h2) {
+                uint32_t stored2[] = {(uint32_t)size, (uint32_t)total, (uint32_t)base2, 0};
+                memcpy(h2, stored2, sizeof(stored2));
+                heap2_used += total;
+                return (uint32_t)(base2 + HEAP_HEADER);
+            }
+        }
+        MRC_LOGD("mom", "i386 heap exhausted: used=%llu heap2=%llu requested=%zu",
+                 (unsigned long long)heap_used, (unsigned long long)heap2_used, size);
         set_guest_errno(process, ENOMEM);
         return 0;
     }
@@ -2651,14 +2724,19 @@ retry:
 }
 
 static uint32_t *bridge_allocation(mom_process_t *process, uint64_t address) {
-    if (address < MOM_I386_BRIDGE_HEAP_BASE + 256 + HEAP_HEADER ||
-        address >= MOM_I386_BRIDGE_HEAP_BASE + heap_used || address % HEAP_ALIGN)
+    int in_primary = address >= MOM_I386_BRIDGE_HEAP_BASE + 256 + HEAP_HEADER &&
+                     address < MOM_I386_BRIDGE_HEAP_BASE + heap_used;
+    int in_secondary = address >= MOM_I386_BRIDGE_HEAP2_BASE + 256 + HEAP_HEADER &&
+                       address < MOM_I386_BRIDGE_HEAP2_BASE + heap2_used;
+    if ((!in_primary && !in_secondary) || address % HEAP_ALIGN)
         return NULL;
+    uint64_t region_base = in_primary ? MOM_I386_BRIDGE_HEAP_BASE : MOM_I386_BRIDGE_HEAP2_BASE;
+    uint64_t region_used = in_primary ? heap_used : heap2_used;
     uint32_t base = address - HEAP_HEADER;
     uint32_t *header = bridge_pointer(process, base, HEAP_HEADER, 1);
     if (!header || !header[0] || header[2] != base ||
         header[1] < HEAP_HEADER + (uint64_t)header[0] || header[1] % HEAP_ALIGN ||
-        (uint64_t)base + header[1] > MOM_I386_BRIDGE_HEAP_BASE + heap_used)
+        (uint64_t)base + header[1] > region_base + region_used)
         return NULL;
     return header;
 }
@@ -2671,6 +2749,10 @@ static void bridge_free(mom_process_t *process, uint64_t address) {
     header[0] = 0;
     if ((uint64_t)base + header[1] == MOM_I386_BRIDGE_HEAP_BASE + heap_used) {
         heap_used -= header[1];
+        return;
+    }
+    if ((uint64_t)base + header[1] == MOM_I386_BRIDGE_HEAP2_BASE + heap2_used) {
+        heap2_used -= header[1];
         return;
     }
     if (bin < HEAP_BIN_COUNT) {
@@ -3023,11 +3105,20 @@ void mom_i386_dlerror_set(mom_process_t *process, const char *name) {
 
 static const wchar_t *wide_input(mom_process_t *process, uint64_t address, size_t limit) {
     _Static_assert(sizeof(wchar_t) == 4, "Darwin wide characters are 32 bits");
-    if (address & 3) return NULL;
-    for (size_t i = 0; i < limit && i < STRING_LIMIT; i++) {
-        uint32_t value;
-        if (mom_process_read(process, address + 4*i, &value, 4) != MRC_OK) return NULL;
-        if (!value) return bridge_pointer(process, address, 4*(i+1), 0);
+    if (!address || (address & 3)) return NULL;
+    size_t maximum = MIN(limit, STRING_LIMIT);
+    for (size_t i = 0; i < maximum;) {
+        uint64_t pos = address + 4 * i;
+        if (pos > UINT32_MAX) return NULL;
+        size_t count = MIN(maximum - i, (4096 - (pos & 4095)) / 4);
+        const wchar_t *chunk;
+        while (!(chunk = bridge_pointer(process, pos, 4 * count, 0))) {
+            if (count == 1) return NULL;
+            count /= 2;
+        }
+        const wchar_t *nul = wmemchr(chunk, 0, count);
+        if (nul) return bridge_pointer(process, address, 4 * (i + (nul - chunk) + 1), 0);
+        i += count;
     }
     return limit < STRING_LIMIT ? bridge_pointer(process, address, 4*limit, 0) : NULL;
 }
@@ -5552,17 +5643,19 @@ static int64_t framework_dispatch(mom_process_t *process,
         if (mom_process_read(process, args[0], w, sizeof(w))) return 0;
         size_t len = w[0] & 1 ? w[1] : (w[0] & 255) >> 1;
         if (args[1] >= len) return 0;
-        const int8_t *data = bridge_pointer(process, w[0] & 1 ? w[2] : args[0] + 1, len, 0);
-        return data ? data[args[1]] : 0;
+        /* basic_string::at returns a reference, not the character value. */
+        uint64_t address = (w[0] & 1 ? w[2] : args[0] + 1) + args[1];
+        return address <= UINT32_MAX && bridge_pointer(process, address, 1, 0) ? address : 0;
     }
+    case CPP_STR_FIND:
     case CPP_STR_RFIND:
-        return (int32_t)libcxx_rfind(process, args);
+        return (int32_t)libcxx_find(process, args, op == CPP_STR_RFIND);
     case CPP_STR_COMPARE_CSTR:
         return libcxx_compare_cstr(process, args);
     case CPP_STRING_INIT: case CPP_STR_CAP: case CPP_STR_APPEND: case CPP_STR_APPEND_N:
     case CPP_STR_COPY: case CPP_STR_RESIZE: case CPP_STR_ASSIGN: case CPP_STR_RESERVE:
     case CPP_STR_PUSH: case CPP_STR_ASSIGN_N: case CPP_STR_SUBSTR:
-    case CPP_STR_ASSIGN_CSTR: case CPP_STR_APPEND_FILL:
+    case CPP_STR_ASSIGN_CSTR: case CPP_STR_APPEND_FILL: case CPP_STR_ERASE:
         return libcxx_string(process, op, args);
     case CPP_STRING_DESTROY: {
         /* Darwin i386 libc++: short strings inline, long strings own word 2. */
@@ -6548,11 +6641,21 @@ static int64_t framework_dispatch(mom_process_t *process,
             free(old);
         }
         size_t n = 0;
-        while (n < limit) {
-            char *ch = bridge_pointer(process, args[1] + n, 1, 0);
-            if (!ch || n == STRING_LIMIT) return 0;
-            if (!*ch) break;
-            n++;
+        for (;;) {
+            if (n >= limit) {
+                if (!bounded) return 0;
+                break;
+            }
+            size_t chunk = limit - n;
+            if (chunk > 256) chunk = 256;
+            const char *p;
+            while (!(p = bridge_pointer(process, args[1] + n, chunk, 0))) {
+                if (chunk == 1) return 0;
+                chunk /= 2;
+            }
+            void *nul = memchr(p, 0, chunk);
+            if (nul) { n += (size_t)((const char *)nul - p); break; }
+            n += chunk;
         }
         if (!bounded && n == limit) return 0;
         size_t size = op == C_STRNCPY ? limit : n + 1;

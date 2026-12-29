@@ -568,15 +568,15 @@ static mrc_status_t synthesize_stubs(mom_dyld_t *dyld, mom_process_t *process,
                     if (!target) target = stub_base + MOM_I386_STUB_RET_OFFSET;
                 }
             }
-            int64_t rel = target ? (int64_t)target - (int64_t)(stub + 5) : 1;
-            if (!target || rel < INT32_MIN || rel > INT32_MAX) {
+            if (!target || target > UINT32_MAX || stub > UINT32_MAX - 4) {
                 MRC_LOGE("dyld", "unresolved stub import %s in %s", symbol.name,
                          mom_macho_path(image));
                 unresolved = MRC_ERR_NOT_FOUND;
                 continue;
             }
             uint8_t code[5];
-            int32_t delta = (int32_t)rel;
+            /* i386 adds rel32 to EIP modulo 2^32, even across the sign boundary. */
+            uint32_t delta = (uint32_t)target - ((uint32_t)stub + 5u);
             code[0] = 0xe9;
             memcpy(code + 1, &delta, 4);
             uint64_t value = 0;
@@ -1339,6 +1339,36 @@ static mrc_status_t load_dynamic_image(mom_dyld_t *dyld, const char *path,
                 status = patch_pointer(shader, slide + 0x42c38, rel, 4);
                 if (!status) MRC_LOGD("dyld", "TF2: adapt pixel shader variants");
             }
+        }
+    }
+    /* TF2's map-stamp description calls SteamUser even when offline.
+     * Keep the normal virtual call, but return through the existing epilogue
+     * if steamapicontext has no user. Verify the local GOT entry as well. */
+    if (!status && strstr(path, "/Team Fortress 2/tf/bin/client.dylib") &&
+        mom_process_cpu_type(dyld->main_process) == MOM_CPU_TYPE_I386) {
+        static const uint8_t site[] = {
+            0x81,0xc4,0x3c,0x24,0,0,0x5e,0x5f,0x5b,0x5d,0xc3,
+            0x8b,0xbd,0xdc,0xdb,0xff,0xff,0x8b,0x87,0x0f,0x13,0xeb,0,
+            0x8b,0,0x8b,0x40,4,0x8b,8,0x89,4,0x24,0xff,0x51,8
+        };
+        mom_process_t *client = dyld->shim_processes[index];
+        uint64_t slide = mom_process_slide(client);
+        uint8_t bytes[sizeof(site)];
+        uint32_t context;
+        if (!mom_process_read(client, slide + 0xe33e4, bytes, sizeof(bytes)) &&
+            !memcmp(bytes, site, sizeof(site)) &&
+            !mom_process_read(client, slide + 0xf940a0, &context, 4) && context == 0x121a9bc) {
+            uint8_t guard[] = {
+                0xa1,0,0,0,0,       /* eax = steamapicontext */
+                0x8b,0x48,4,        /* ecx = SteamUser */
+                0xe3,0xe5,          /* jecxz 0xe33e4 */
+                0x89,0x0c,0x24,0x8b,1,0xff,0x50,8,0x90
+            };
+            context += slide;
+            memcpy(guard + 1, &context, 4);
+            for (size_t i = 0; !status && i < sizeof(guard); ++i)
+                status = patch_pointer(client, slide + 0xe33f5 + i, guard[i], 1);
+            if (!status) MRC_LOGD("dyld", "TF2: guard offline map-stamp description");
         }
     }
     /* MOM has no guest C++ EH unwinder: in this server.dylib build,

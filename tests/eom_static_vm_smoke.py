@@ -112,6 +112,10 @@ def main():
         elif darwin: args=[exe,'run','--engine',engine,'--cpu',cpu,str(p)]
         else: args=[exe,'--backend',engine,str(p)]
         r=subprocess.run(args,capture_output=True,timeout=15)
-        assert r.returncode==0 and r.stdout==b'VMOK\n',r
+        if darwin:
+            # MOM also prints mapping and exit diagnostics on stdout.
+            assert r.returncode == 0 and r.stdout.splitlines().count(b'VMOK') == 1, r
+        else:
+            assert r.returncode==0 and r.stdout==b'VMOK\n',r
 
 if __name__=='__main__':main()

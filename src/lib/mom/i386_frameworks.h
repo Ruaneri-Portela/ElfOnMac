@@ -17,7 +17,9 @@
 /* Writable guest heap reserved by i386 window processes. The first word is
  * the guest errno slot; libc-style bridge calls allocate above it. */
 #define MOM_I386_BRIDGE_HEAP_BASE UINT64_C(0x72000000)
-#define MOM_I386_BRIDGE_HEAP_SIZE (2048u * 1024u * 1024u)
+#define MOM_I386_BRIDGE_HEAP_SIZE (2256u * 1024u * 1024u) /* 2.2 GiB: fits below 4 GiB window */
+#define MOM_I386_BRIDGE_HEAP2_BASE UINT64_C(0x20000000)
+#define MOM_I386_BRIDGE_HEAP2_SIZE (1280u * 1024u * 1024u) /* 1.25 GiB: low gap below stack */
 
 /* The main i386 process's return-stub page also contains the framework
  * thunks and read-only globals. Guest values never contain host pointers. */

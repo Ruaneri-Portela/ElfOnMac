@@ -13,17 +13,31 @@ static void sdl_test_pad_init(void) {
                                           SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
     if (index < 0) return;
     test_pad = SDL_JoystickOpen(index);
+    if (!test_pad) {
+        SDL_JoystickDetachVirtual(index);
+        return;
+    }
+    SDL_JoystickSetVirtualAxis(test_pad, SDL_CONTROLLER_AXIS_LEFTY, 0);
+    SDL_JoystickUpdate();
     test_frame = 0;
     MRC_LOGD("mom", "test pad index=%d controller=%d", index, SDL_IsGameController(index));
 }
 
 static void sdl_test_pad_frame(void) {
-    if (!test_pad || ++test_frame < test_start) return;
+    if (!test_pad) return;
+    if (!test_frame) {
+        const char *trigger = getenv("MOM_TEST_PAD_TRIGGER");
+        if (trigger && access(trigger, F_OK)) return;
+    }
+    if (++test_frame < test_start) return;
     unsigned delta = test_frame - test_start;
     if (delta && delta != test_duration) return;
     SDL_JoystickSetVirtualAxis(test_pad, SDL_CONTROLLER_AXIS_LEFTY, delta ? 0 : -28000);
-    SDL_JoystickSetVirtualButton(test_pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN, !delta);
+    if (!getenv("MOM_TEST_PAD_TRIGGER"))
+        SDL_JoystickSetVirtualButton(test_pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN, !delta);
     SDL_JoystickUpdate();
+    MRC_LOGD("mom", "test pad instance=%d frame=%u requestedY=%d", SDL_JoystickInstanceID(test_pad),
+             test_frame, delta ? 0 : -28000);
 }
 #else
 static void sdl_test_pad_init(void) {}
@@ -426,8 +440,8 @@ static int64_t sdl_dispatch(mom_process_t *process, uint64_t op, const uint64_t 
         /* Only copy pointer-free payloads. Never expose host event padding. */
         uint8_t guest[56] = {0};
         size_t bytes = sdl_event_bytes(event.type);
-        if (getenv("MOM_INPUT_TRACE") && event.type >= SDL_JOYAXISMOTION &&
-            event.type <= SDL_CONTROLLERDEVICEREMAPPED)
+        if (getenv("MOM_INPUT_TRACE") && (event.type == SDL_JOYAXISMOTION ||
+                                         event.type == SDL_CONTROLLERAXISMOTION))
             MRC_LOGD("mom", "SDL input type=%#x instance=%d control=%u value=%d",
                      event.type, event.jaxis.which, event.jaxis.axis, event.jaxis.value);
         if (event.type == SDL_DROPFILE || event.type == SDL_DROPTEXT)

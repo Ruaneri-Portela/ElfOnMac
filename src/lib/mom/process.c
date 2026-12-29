@@ -1096,9 +1096,20 @@ int mom_process_check_range(void *context, uint64_t address, size_t size,
     }
     uint64_t first = (host_address - process->host_base) / page;
     uint64_t last = (host_end - 1 - process->host_base) / page;
+    uint32_t need = write ? MRC_PROT_WRITE : MRC_PROT_READ;
+    if (first == last) {
+        uint32_t prot = process->pages[first].prot;
+        if ((prot & need) != need) {
+            MRC_LOGD("mom", "prot miss addr=%#llx page=%llu prot=%u write=%d",
+                     (unsigned long long)address, (unsigned long long)first, prot,
+                     write);
+            return 0;
+        }
+        return 1;
+    }
     for (uint64_t p = first; p <= last; p++) {
         uint32_t prot = process->pages[p].prot;
-        if (write ? !(prot & MRC_PROT_WRITE) : !(prot & MRC_PROT_READ)) {
+        if ((prot & need) != need) {
             MRC_LOGD("mom", "prot miss addr=%#llx page=%llu prot=%u write=%d",
                      (unsigned long long)address, (unsigned long long)p, prot,
                      write);
