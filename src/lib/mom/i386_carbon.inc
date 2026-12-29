@@ -3,7 +3,7 @@
  * SDL into Carbon EventRefs and classic EventRecords. Only guest tokens
  * cross the bridge. */
 #include "i386_resources.inc"
-static uint32_t carbon_current_window, carbon_current_gl, carbon_handler;
+static uint32_t carbon_current_window, carbon_handler;
 static uint32_t graphics_window;
 static uint32_t carbon_handler_refcon, carbon_app_target, carbon_port_token;
 static struct carbon_binding {
@@ -366,6 +366,7 @@ static void carbon_reset(void) {
     license_text = nil;
     license_window = 0;
     carbon_current_window = carbon_current_gl = carbon_handler = 0;
+    agl_pass.context = 0;
     carbon_handler_refcon = carbon_app_target = carbon_port_token = 0;
     memset(carbon_refcons, 0, sizeof(carbon_refcons));
     carbon_quit_loop = screen_device = 0;
@@ -1353,6 +1354,7 @@ static int64_t carbon_call(mom_process_t *p, unsigned op, const uint64_t a[8]) {
         if (!agl_slot(a[0], &slot)) return 0;
         SDL_Window *win = carbon_window(p, agl_drawables[slot]);
         if (!win || SDL_GL_MakeCurrent(win, handles[slot].object) != 0) return 0;
+        if (carbon_current_gl != a[0]) agl_pass.context = 0;
         carbon_current_gl = a[0];
         carbon_target(p, slot);
         return 1;

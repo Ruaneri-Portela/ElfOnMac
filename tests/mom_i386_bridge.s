@@ -440,7 +440,7 @@ _main:
     jne bad
 
     // Guest heap: malloc/memset/realloc/free, calloc, strdup.
-    pushl $64
+    pushl $57
     calll *0x3084
     addl $4, %esp
     testl %eax, %eax
@@ -455,6 +455,13 @@ _main:
     jz bad
     cmpl $0x41414141, (%ebx)
     jne bad
+    // Source uses the capacity returned by malloc_size before growing.
+    pushl %ebx
+    calll *0x31bc
+    addl $4, %esp
+    cmpl $64, %eax
+    jb bad
+    movl $0x12345678, 60(%ebx)
     pushl $128
     pushl %ebx
     calll *0x3090
@@ -462,6 +469,8 @@ _main:
     testl %eax, %eax
     jz bad
     movl %eax, %edi
+    cmpl $0x12345678, 60(%edi)
+    jne bad
     cmpl $0x41414141, (%edi)
     jne bad
     pushl %edi

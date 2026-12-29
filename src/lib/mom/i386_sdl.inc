@@ -33,8 +33,13 @@ static void sdl_test_pad_frame(void) {
     unsigned delta = test_frame - test_start;
     if (delta && delta != test_duration) return;
     SDL_JoystickSetVirtualAxis(test_pad, SDL_CONTROLLER_AXIS_LEFTY, delta ? 0 : -28000);
-    if (!getenv("MOM_TEST_PAD_TRIGGER"))
-        SDL_JoystickSetVirtualButton(test_pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN, !delta);
+    if (!getenv("MOM_TEST_PAD_TRIGGER")) {
+        const char *name = getenv("MOM_TEST_PAD_BUTTON");
+        SDL_GameControllerButton button = name ? SDL_GameControllerGetButtonFromString(name)
+                                               : SDL_CONTROLLER_BUTTON_DPAD_DOWN;
+        if (button != SDL_CONTROLLER_BUTTON_INVALID)
+            SDL_JoystickSetVirtualButton(test_pad, button, !delta);
+    }
     SDL_JoystickUpdate();
     MRC_LOGD("mom", "test pad instance=%d frame=%u requestedY=%d", SDL_JoystickInstanceID(test_pad),
              test_frame, delta ? 0 : -28000);

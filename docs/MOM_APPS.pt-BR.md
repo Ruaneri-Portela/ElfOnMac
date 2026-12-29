@@ -11,8 +11,8 @@ Os jogos e aplicativos são fornecidos separadamente. Execute na raiz do reposit
 | --- | --- | --- |
 | Portal | `testchmb_a_00`: mapa, quadros variando, PCM não silencioso e movimento | Controle físico e campanha completa |
 | Half-Life 2 | `d1_trainstation_02`: mapa, quadros variando, PCM não silencioso e movimento | Controle físico e campanha completa |
-| Team Fortress 2 | Em Release, `ctf_2fort` offline chega a `Spawn Server` e `SV_ActivateServer`. Requer o launcher i386 `hl2_osx`. | Falha em `CNavArea::PostLoad` antes de `getpos`; sem mapa jogável confirmado |
-| Halo 2.0.4 (MacSoft) | Tela cheia a 2560×1440, centralizada na área de 3024×1898, áudio não silencioso e entrada por controle virtual | Textura incompleta na inicialização; controle físico e campanha completa |
+| Team Fortress 2 | Em Release, `ctf_2fort` offline passa pelo carregamento da navegação e chega à reconstrução do grafo de nós. Requer o launcher i386 `hl2_osx`. | Mesmo com `SteamAPI_InitSafe = 1`, o cliente pede o Steam e falha ao atualizar uma textura procedural antes de `getpos`. |
+| Halo 2.0.4 (MacSoft) | Tela cheia a 2560×1440, centralizada na área de 3024×1898, tutorial em primeira pessoa de `a10.map`, áudio não silencioso e entrada por controle virtual | Controle físico e campanha completa |
 | Firefox 3.6.28 | Carrega XUL e localiza recursos do pacote | Janela do navegador não confirmada |
 | VLC 1.1.12 | Carrega libvlc e 256 plugins, incluindo TagLib | Sem janela ou reprodução confirmadas |
 
@@ -39,6 +39,15 @@ limite de tempo não conta como saída normal.
 No SDL ≥2.0.14, `MOM_TEST_PAD=300:8` conecta um controle virtual e mantém o
 analógico esquerdo para cima e o direcional para baixo por oito quadros a partir
 do quadro 300. Use `MOM_INPUT_TRACE=1 MRC_LOG_LEVEL=debug` para ver os eventos.
+Use `MOM_TEST_PAD_BUTTON=x` para simular X em vez do direcional para baixo.
 No Carbon, o analógico esquerdo corresponde a WASD, o direcional às setas e
 A/B/X/Y a Return/Escape/E/Espaço. F11 alterna a tela cheia.
 `MOM_GL_TRACE_TEX=1` verifica as dimensões das texturas durante a renderização.
+O Halo vincula uma textura 2D antes do primeiro envio da imagem de 512×512.
+Ao desenhar arrays com o pipeline fixo do AGL, o MOM desativa temporariamente
+o alvo 2D da unidade 0 se a imagem base estiver indefinida e restaura o estado
+de ativação e a unidade ativa após o desenho.
+Quando a criação de um framebuffer de pós-processamento desvincula a origem
+na unidade 0, o MOM a restaura no primeiro desenho com o programa de fragmentos
+ARB. No tutorial de `a10.map`, os registros `AGL first pass` devem mostrar
+`84f5` (retângulo) e `de1` (2D) sem avisos `GLD_TEXTURE_INDEX_* is unloadable`.

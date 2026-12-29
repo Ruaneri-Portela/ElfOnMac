@@ -2776,14 +2776,15 @@ static uint32_t bridge_realloc(mom_process_t *process, uint64_t old_address,
         set_guest_errno(process, EINVAL);
         return 0;
     }
-    uint32_t old_size = header[0];
-    if (size <= header[1] - HEAP_HEADER) {
+    /* Guests use all bytes advertised by malloc_size, including alignment slack. */
+    uint32_t old_size = header[1] - HEAP_HEADER;
+    if (size <= old_size) {
         header[0] = size;
         return address;
     }
     uint32_t replacement = bridge_malloc(process, size);
     if (!replacement) return 0;
-    size_t copy = old_size < size ? old_size : size;
+    size_t copy = old_size;
     if (copy) {
         void *destination = bridge_pointer(process, replacement, copy, 1);
         const void *source = bridge_pointer(process, address, copy, 0);
@@ -3203,6 +3204,7 @@ static uint32_t schedule_thread(mom_process_t *process, uint32_t sp, int result)
 }
 
 static GLuint carbon_default_fbo;
+static uint32_t carbon_current_gl;
 
 static GLenum guest_gl_buffer(GLenum buffer, GLenum binding) {
     if (carbon_default_fbo && (buffer == GL_BACK || buffer == GL_FRONT)) {

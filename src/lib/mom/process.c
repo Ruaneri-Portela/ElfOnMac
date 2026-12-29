@@ -1087,8 +1087,8 @@ int mom_process_check_range(void *context, uint64_t address, size_t size,
     if (host_address < process->host_base ||
         host_end > process->host_base + process->host_span) {
         MRC_LOGD("mom",
-                 "range miss addr=%#llx host=%#llx base=%#llx span=%#llx",
-                 (unsigned long long)address,
+                 "range miss addr=%#llx size=%#zx write=%d host=%#llx base=%#llx span=%#llx",
+                 (unsigned long long)address, size, write,
                  (unsigned long long)host_address,
                  (unsigned long long)process->host_base,
                  (unsigned long long)process->host_span);

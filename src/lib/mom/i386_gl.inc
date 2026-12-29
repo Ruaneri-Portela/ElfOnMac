@@ -6,6 +6,22 @@ static int gl_tex_trace(void) {
     return enabled;
 }
 
+static void gl_trace_binding(GLenum target, GLuint expected) {
+    GLenum binding;
+    switch (target) {
+    case GL_TEXTURE_1D: binding = GL_TEXTURE_BINDING_1D; break;
+    case GL_TEXTURE_2D: binding = GL_TEXTURE_BINDING_2D; break;
+    case GL_TEXTURE_3D: binding = GL_TEXTURE_BINDING_3D; break;
+    case GL_TEXTURE_RECTANGLE_ARB: binding = GL_TEXTURE_BINDING_RECTANGLE_ARB; break;
+    case GL_TEXTURE_CUBE_MAP: binding = GL_TEXTURE_BINDING_CUBE_MAP; break;
+    default: return;
+    }
+    GLint current = 0;
+    glGetIntegerv(binding, &current);
+    if ((GLuint)current != expected)
+        MRC_LOGD("mom", "BindTexture mismatch target=%x req=%u cur=%d", target, expected, current);
+}
+
 /* Log enabled texture units whose level-0 image has no internal format
  * (incomplete textures render as the driver's zero texture). */
 static void gl_check_textures(void) {
@@ -34,6 +50,110 @@ static void gl_check_textures(void) {
     }
     glActiveTexture(active);
 }
+/* Halo creates a post-processing FBO between selecting the source texture
+ * and sampling it. Its attachment setup unbinds the source on unit zero. */
+static struct {
+    uint32_t context;
+    GLuint fbo, destination;
+    GLint source;
+    GLenum target, binding;
+} agl_pass;
+
+static void gl_guest_bind_framebuffer(GLenum target, GLuint name) {
+    if (carbon_current_gl && target == GL_FRAMEBUFFER_EXT && name && !glIsFramebufferEXT(name)) {
+        agl_pass.context = carbon_current_gl;
+        agl_pass.fbo = name;
+        agl_pass.destination = 0;
+    }
+    glBindFramebufferEXT(target, name ? name : carbon_default_fbo);
+}
+
+static void gl_guest_bind_texture(GLenum target, GLuint name) {
+    if (agl_pass.context && name && (target == GL_TEXTURE_RECTANGLE_ARB || target == GL_TEXTURE_2D)) {
+        GLint unit, fbo;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT, &fbo);
+        if (unit == GL_TEXTURE0 && (GLuint)fbo == agl_pass.fbo && !glIsTexture(name)) {
+            agl_pass.target = target;
+            agl_pass.binding = target == GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D
+                                                       : GL_TEXTURE_BINDING_RECTANGLE_ARB;
+            glGetIntegerv(agl_pass.binding, &agl_pass.source);
+            agl_pass.destination = name;
+        }
+    }
+    glBindTexture(target, name);
+    if (gl_tex_trace()) gl_trace_binding(target, name);
+}
+
+static GLenum gl_restore_pass_source(void) {
+    uint32_t context = agl_pass.context;
+    agl_pass.context = 0;
+    if (context != carbon_current_gl || !agl_pass.destination || !agl_pass.source ||
+        !glIsEnabled(GL_FRAGMENT_PROGRAM_ARB))
+        return 0;
+    GLint unit, fbo, bound, attachment, program;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT, &fbo);
+    if (program || (GLuint)fbo != agl_pass.fbo || !glIsTexture(agl_pass.source)) return 0;
+    glGetFramebufferAttachmentParameterivEXT(GL_DRAW_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT, &attachment);
+    if (attachment != GL_TEXTURE) return 0;
+    glGetFramebufferAttachmentParameterivEXT(GL_DRAW_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT, &attachment);
+    if ((GLuint)attachment != agl_pass.destination || attachment == agl_pass.source) return 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+    if (unit != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(agl_pass.binding, &bound);
+    if (!bound) glBindTexture(agl_pass.target, agl_pass.source);
+    if (unit != GL_TEXTURE0) glActiveTexture(unit);
+    if (bound) return 0;
+    if (gl_tex_trace())
+        MRC_LOGD("mom", "AGL first pass target=%x source=%d destination=%d", agl_pass.target,
+                 agl_pass.source, attachment);
+    return agl_pass.binding;
+}
+
+/* Legacy fixed-function texturing treats an incomplete unit as disabled. */
+static GLenum gl_begin_array_draw(void) {
+    GLenum restore = agl_pass.context ? gl_restore_pass_source() : 0;
+    if (carbon_current_gl && !glIsEnabled(GL_FRAGMENT_PROGRAM_ARB)) {
+        GLint program = 0, active = GL_TEXTURE0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        if (!program) {
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+            if (active != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
+            GLenum target = glIsEnabled(GL_TEXTURE_RECTANGLE_ARB) ? GL_TEXTURE_RECTANGLE_ARB
+                                                                 : GL_TEXTURE_2D;
+            if (glIsEnabled(target)) {
+                GLint level = 0, width = 0;
+                if (target == GL_TEXTURE_2D)
+                    glGetTexParameteriv(target, GL_TEXTURE_BASE_LEVEL, &level);
+                glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &width);
+                if (!width) {
+                    glDisable(target);
+                    restore = target;
+                    if (gl_tex_trace()) MRC_LOGD("mom", "AGL untextured draw: empty target=%x", target);
+                }
+            }
+            if (active != GL_TEXTURE0) glActiveTexture(active);
+        }
+    }
+    if (gl_tex_trace()) gl_check_textures();
+    return restore;
+}
+
+static void gl_end_array_draw(GLenum restore) {
+    if (!restore) return;
+    GLint active = GL_TEXTURE0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    if (active != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
+    if (restore == GL_TEXTURE_BINDING_RECTANGLE_ARB || restore == GL_TEXTURE_BINDING_2D)
+        glBindTexture(restore == GL_TEXTURE_BINDING_2D ? GL_TEXTURE_2D : GL_TEXTURE_RECTANGLE_ARB, 0);
+    else
+        glEnable(restore);
+    if (active != GL_TEXTURE0) glActiveTexture(active);
+}
+
 static double gl_double(const uint32_t *words) {
     double value;
     memcpy(&value, words, 8);
@@ -135,8 +255,11 @@ static void gl_draw_range(mom_process_t *process, const uint32_t *w) {
             if (index < w[1] || index > w[2]) return;
         }
     }
-    if (gl_arrays_valid(process, w[2]))
+    if (gl_arrays_valid(process, w[2])) {
+        GLenum restore = gl_begin_array_draw();
         glDrawRangeElements(w[0], w[1], w[2], w[3], w[4], indices);
+        gl_end_array_draw(restore);
+    }
 }
 
 static void *gl_pixels(mom_process_t *process, uint32_t address, uint32_t width,
