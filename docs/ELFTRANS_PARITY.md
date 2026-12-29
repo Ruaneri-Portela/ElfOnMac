@@ -1,5 +1,7 @@
 # elftrans parity review
 
+**Historical comparison.** For current backend support and scope, use [Engines](ENGINES.md) and [Compatibility](COMPATIBILITY.md). The evidence below belongs to the recorded baseline.
+
 This document records how ElfOnMac compares with PureDarwin's `elftrans`
 as a Linux ABI reference, what was improved, and what remains. It is a
 working record, not a claim of full Linux compatibility.

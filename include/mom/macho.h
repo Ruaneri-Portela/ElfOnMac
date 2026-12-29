@@ -48,7 +48,7 @@ typedef struct mom_symbol {
 typedef struct mom_macho mom_macho_t;
 
 typedef struct mom_macho_options {
-    /* 0 selects the default preference (x86_64, then host, then first). */
+    /* 0 selects x86_64, host ISA, i386, PPC64, PPC, then first. */
     uint32_t preferred_cpu_type;
     /* When non-zero, only this slice is accepted in a universal file. */
     uint32_t required_cpu_type;

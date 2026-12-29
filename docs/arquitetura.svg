@@ -12,7 +12,7 @@
 
   <rect width="1240" height="900" fill="#f8fafc"/>
   <text x="40" y="46" font-size="26" font-weight="bold" fill="#0f172a">ElfOnMac + MachOnMac — arquitetura do runtime</text>
-  <text x="40" y="74" font-size="14" fill="#475569">Duas personalidades de ABI sobre uma infraestrutura comum; execução no processo host macOS, sem VM.</text>
+  <text x="40" y="74" font-size="14" fill="#475569">Duas personalidades de ABI sobre uma infraestrutura comum; motores nativos, tradução e emulação sobre macOS; HVF experimental no EOM.</text>
 
   <rect x="30" y="100" width="1180" height="160" rx="14" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/>
   <text x="52" y="129" font-size="17" font-weight="bold" fill="#075985">BIBLIOTECAS E LAUNCHERS</text>
@@ -20,7 +20,7 @@
   <rect x="52" y="148" width="340" height="90" rx="9" fill="#fff" stroke="#38bdf8" stroke-width="1.5"/>
   <text x="70" y="174" font-size="16" font-weight="bold" fill="#0f172a">ElfOnMac (EOM)</text>
   <text x="70" y="197" font-size="13" fill="#334155">eom + libeom.dylib</text>
-  <text x="70" y="219" font-size="12" fill="#475569">Personalidade Linux · ELF da ISA do host</text>
+  <text x="70" y="219" font-size="12" fill="#475569">Personalidade Linux · ELF32/ELF64</text>
 
   <rect x="450" y="148" width="340" height="90" rx="9" fill="#fff" stroke="#38bdf8" stroke-width="1.5"/>
   <text x="468" y="174" font-size="16" font-weight="bold" fill="#0f172a">MacRuntimeCore (MRC)</text>
@@ -41,11 +41,11 @@
   <rect x="52" y="344" width="531" height="86" rx="9" fill="#fff" stroke="#4ade80"/>
   <text x="70" y="369" font-size="14" font-weight="bold">Loader e inicialização</text>
   <text x="70" y="393" font-size="12" fill="#334155">Valida ELF, mapeia segmentos/relocações e prepara stack, envp e TLS.</text>
-  <text x="70" y="413" font-size="12" fill="#334155">Executa código Linux nativo na mesma ISA do host (ARM64 ou x86-64).</text>
+  <text x="70" y="413" font-size="12" fill="#334155">Nativo ARM64/x64; FEX x86/x64 (ARM64); Unicorn i386/PPC/PPC64.</text>
 
   <rect x="52" y="446" width="531" height="68" rx="9" fill="#fff" stroke="#4ade80"/>
-  <text x="70" y="471" font-size="14" font-weight="bold">Fronteira de syscall JIT</text>
-  <text x="70" y="495" font-size="12" fill="#334155">Sites syscall / svc entram em trampolines que preservam o estado guest.</text>
+  <text x="70" y="471" font-size="14" font-weight="bold">Fronteira de syscall</text>
+  <text x="70" y="495" font-size="12" fill="#334155">Trampolines nativos, callbacks FEX/Unicorn ou saída HVF.</text>
 
   <rect x="52" y="530" width="531" height="68" rx="9" fill="#fff" stroke="#4ade80"/>
   <text x="70" y="555" font-size="14" font-weight="bold">Personalidade Linux</text>
@@ -57,7 +57,7 @@
   <rect x="657" y="344" width="531" height="86" rx="9" fill="#fff" stroke="#a78bfa"/>
   <text x="675" y="369" font-size="14" font-weight="bold">Parser Mach-O e loader</text>
   <text x="675" y="393" font-size="12" fill="#334155">Lê slices 32/64 bits e prepara a imagem e a stack inicial Darwin.</text>
-  <text x="675" y="413" font-size="12" fill="#334155">ARM64 nativo; x86-64 via FEXCore-Darwin; i386 ainda experimental.</text>
+  <text x="675" y="413" font-size="12" fill="#334155">Nativo ARM64/x64; FEX x86/x64 (ARM64); Unicorn i386/PPC/PPC64.</text>
 
   <rect x="657" y="446" width="531" height="68" rx="9" fill="#fff" stroke="#a78bfa"/>
   <text x="675" y="471" font-size="14" font-weight="bold">Personalidade Darwin</text>
@@ -65,7 +65,7 @@
 
   <rect x="657" y="530" width="531" height="68" rx="9" fill="#fff" stroke="#a78bfa"/>
   <text x="675" y="555" font-size="14" font-weight="bold">Limites atuais</text>
-  <text x="675" y="579" font-size="12" fill="#334155">dyld, libSystem, commpage e frameworks ainda incompletos.</text>
+  <text x="675" y="579" font-size="12" fill="#334155">dyld/frameworks incompletos; PPC experimental apenas estático.</text>
 
   <path d="M320 618 L320 652 L620 652 L620 680" fill="none" stroke="#0f766e" stroke-width="2.5" marker-end="url(#arrow-teal)"/>
   <path d="M920 618 L920 652 L620 652" fill="none" stroke="#0f766e" stroke-width="2.5"/>
@@ -77,6 +77,6 @@
   <text x="52" y="765" font-size="12" fill="#475569">MRC fornece APIs comuns; os adaptadores gráficos/áudio do EOM continuam específicos da personalidade Linux.</text>
   <text x="52" y="787" font-size="12" fill="#475569">O MOM está em incubação e não é uma camada de compatibilidade completa nem uma fronteira de segurança.</text>
 
-  <text x="40" y="850" font-size="13" fill="#475569">EOM: ELF Linux → execução nativa → ABI Linux → serviços Darwin. MOM: Mach-O → personalidade Darwin → serviços host.</text>
-  <text x="40" y="874" font-size="12" fill="#64748b">Visão geral do repositório; estados de suporte e validação estão em docs/COMPATIBILITY.md e docs/ECOSYSTEM.md.</text>
+  <text x="40" y="850" font-size="13" fill="#475569">EOM: ELF → motor → ABI Linux → Darwin. MOM: Mach-O → motor → ABI Darwin → serviços host.</text>
+  <text x="40" y="874" font-size="12" fill="#64748b">Visão geral do repositório; estados de suporte e validação estão em docs/ENGINES.md e docs/COMPATIBILITY.md.</text>
 </svg>

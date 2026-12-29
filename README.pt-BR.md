@@ -15,7 +15,7 @@ A matriz descreve caminhos implementados, não compatibilidade integral de aplic
 
 ## Início rápido
 
-Instale as ferramentas de linha de comando do Xcode, CMake 3.16+ e as dependências de desenvolvimento X11. No Intel, instale também Capstone. Com Homebrew:
+Instale as ferramentas de linha de comando do Xcode, CMake 3.16+ e as dependências de desenvolvimento X11. Instale Capstone em ambas as arquiteturas e Unicorn para os backends opcionais. Com Homebrew:
 
 ```sh
 xcode-select --install

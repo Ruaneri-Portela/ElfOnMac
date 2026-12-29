@@ -1,5 +1,7 @@
 # elftrans parity - final report
 
+**Historical comparison.** For current backend support and scope, use [Engines](ENGINES.md) and [Compatibility](COMPATIBILITY.md). The evidence below belongs to the recorded baseline.
+
 Detailed per-capability status and evidence live in `docs/ELFTRANS_PARITY.md`;
 this file summarizes the work, the measurements and what remains.
 

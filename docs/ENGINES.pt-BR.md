@@ -61,7 +61,7 @@ build-arm64/mom run --engine unicorn --cpu ppc ./powerpc-static
 build-arm64/mom run --engine unicorn --cpu ppc64 ./powerpc64-static
 ```
 
-No Intel utilize `build-x86_64`, sem os comandos FEX. Inspecione Mach-O com `mom inspect --cpu ppc` ou `--cpu ppc64`, incluindo imagens universais.
+No Intel utilize `build-x86_64`, sem os comandos FEX. Inspecione Mach-O com `mom inspect --cpu ppc` ou `--cpu ppc64`, incluindo imagens universais. A seleção automática de slice Mach-O prioriza x86-64, ISA host, i386, PPC64, PPC32 e então a primeira slice.
 
 ## Pipeline
 

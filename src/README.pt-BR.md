@@ -1,5 +1,7 @@
 # Arquitetura dos fontes
 
+Os backends nativo, FEX e Unicorn são organizados por personalidade. Veja [Motores](../docs/ENGINES.pt-BR.md) para a matriz e [Arquitetura](../docs/ARCHITECTURE.pt-BR.md) para o pipeline. `lib/eom/engine/unicorn_guest.c` implementa o runner ELF estático experimental; `lib/mom/unicorn_ppc.c` e `lib/mom/rosetta_i386.c` implementam os caminhos Unicorn do MOM.
+
 [English](README.md) · **Português (BR)**
 
 A árvore é dividida em três bibliotecas e dois launchers:

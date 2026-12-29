@@ -1,5 +1,7 @@
 # Source architecture
 
+Native, FEX and Unicorn backends are organized by personality. See [Engines](../docs/ENGINES.md) for the matrix and [Architecture](../docs/ARCHITECTURE.md) for the pipeline. `lib/eom/engine/unicorn_guest.c` implements the experimental static ELF runner; `lib/mom/unicorn_ppc.c` and `lib/mom/rosetta_i386.c` implement MOM's Unicorn routes.
+
 **English** · [Português (BR)](README.pt-BR.md)
 
 The tree is split into three libraries and two launchers:

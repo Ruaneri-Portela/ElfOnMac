@@ -1,5 +1,7 @@
 # elfuse feature parity
 
+This comparison tracks elfuse parity. Current host/engine selection is documented in [Engines](ENGINES.md).
+
 **English** · [Português (BR)](ELFUSE_PARITY.pt-BR.md) · [Compatibility](COMPATIBILITY.md)
 
 This matrix compares the requested [elfuse](https://github.com/sysprog21/elfuse)

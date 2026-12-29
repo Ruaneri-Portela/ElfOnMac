@@ -1,5 +1,7 @@
 # Aplicativos i386 no MOM
 
+**Evidência histórica i386.** Os resultados abaixo não validam PPC nem Unicorn nativo nos dois hosts. Consulte [Motores](ENGINES.pt-BR.md) para a matriz atual.
+
 [English](MOM_APPS.md) · [Compilação e referências](MOM.pt-BR.md)
 
 São testes locais em Apple Silicon com MOM e FEX, sem campanhas completas.

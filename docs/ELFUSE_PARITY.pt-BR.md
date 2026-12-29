@@ -1,5 +1,7 @@
 # Paridade de recursos do elfuse
 
+A comparação abaixo registra o escopo da paridade com elfuse. A matriz atual de hosts e motores está em [Motores](ENGINES.pt-BR.md).
+
 [English](ELFUSE_PARITY.md) · **Português (BR)** · [Compatibilidade](COMPATIBILITY.pt-BR.md)
 
 Esta matriz compara o conjunto de recursos solicitado do

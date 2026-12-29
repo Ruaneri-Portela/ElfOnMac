@@ -1,5 +1,7 @@
 # Cobertura de syscalls
 
+**Escopo:** a tabela abaixo descreve a personalidade Linux existente, não o runner experimental ELF i386/PPC/PPC64. Este expõe apenas exit, read/write de stdio e alguns IDs; outros retornam ENOSYS. Veja [Motores](ENGINES.pt-BR.md).
+
 [English](SYSCALL_COVERAGE.md) · **Português (BR)** · [Compatibilidade](COMPATIBILITY.pt-BR.md)
 
 Este é o mapa da superfície de syscalls Linux emulada pelo ElfOnMac. "Subconjunto"

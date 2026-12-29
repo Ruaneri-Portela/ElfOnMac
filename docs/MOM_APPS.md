@@ -1,5 +1,7 @@
 # i386 applications in MOM
 
+**Historical i386 evidence.** Results below do not validate PPC or native-host Unicorn on both architectures. See [Engines](ENGINES.md) for the current matrix.
+
 [Português (BR)](MOM_APPS.pt-BR.md) · [Build and references](MOM.md)
 
 These are local checks on Apple Silicon using MOM with FEX, not full playthroughs.

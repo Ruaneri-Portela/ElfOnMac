@@ -432,8 +432,9 @@ static mrc_status_t select_slice(const mom_macho_t *image,
         }
         if (chosen < 0) return MRC_ERR_NOT_FOUND;
     } else {
-        uint32_t order[3] = {preferred, MOM_CPU_TYPE_X86_64,
-                             (uint32_t)host_cpu_type()};
+        uint32_t order[] = {preferred, MOM_CPU_TYPE_X86_64,
+                            (uint32_t)host_cpu_type(), MOM_CPU_TYPE_I386,
+                            MOM_CPU_TYPE_POWERPC64, MOM_CPU_TYPE_POWERPC};
         for (size_t o = 0; o < sizeof(order) / sizeof(order[0]) && chosen < 0; o++) {
             if (!order[o]) continue;
             for (uint32_t i = 0; i < nfat; i++) {
