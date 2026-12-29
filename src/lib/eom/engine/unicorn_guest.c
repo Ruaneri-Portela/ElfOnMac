@@ -6,6 +6,8 @@
 #include "eom/elf.h"
 #include "eom/elfonmac.h"
 #include "eom/fex_backend.h"
+#include "eom/translated_elf.h"
+#include "eom/guest_paths.h"
 #include "mrc/initial_stack.h"
 #include "mrc/range_map.h"
 #include <sys/time.h>
@@ -36,6 +38,7 @@
 #define TAG_STACK 2u
 #define TAG_HEAP 3u
 #define TAG_MMAP 4u
+#define TAG_INTERP 5u
 typedef struct {
   uint8_t *window;
   mrc_range_map_t map;
@@ -45,7 +48,10 @@ typedef struct {
   uc_engine *uc;
 #endif
   uint64_t entry, lo, hi, sp, toc, limit, stack;
-  uint64_t elf_entry, phdr, phent, phnum, auxv[32];
+  uint64_t elf_entry, phdr, phent, phnum, auxv[40];
+  uint64_t interp_bias, interp_lo, interp_hi;
+  int elf2;
+  const char *root;
   size_t aux_count;
   int machine, wide, big, exited, code, pending, failed;
   uint64_t next;
@@ -57,77 +63,153 @@ static uint64_t get(const uint8_t *p, unsigned n, int be) {
 static void put(uint8_t *p, uint64_t v, unsigned n, int be) {
   for(unsigned i=0;i<n;i++) p[be?n-1-i:i]=(uint8_t)(v>>(8*i));
 }
-static int span(uint64_t p,uint64_t n,uint64_t total) {return p<=total && n<=total-p;}
-int eom_emulated_guest_is_i386(const char *path) {
-  uint8_t h[20]; int fd=open(path,O_RDONLY); if(fd<0)return 0;
-  ssize_t n=read(fd,h,sizeof(h)); close(fd);
+/* Resolve only under an explicitly selected root. The native EOM path
+ * resolver handles guest absolute symlinks and dot components. */
+static int root_path(const char *root,const char *path,char out[EOM_PATH_CAP]){
+  if(!root||!*root){
+    if(strlen(path)>=EOM_PATH_CAP){errno=ENAMETOOLONG;return -1;}
+    strcpy(out,path);return 0;
+  }
+  char absolute[EOM_PATH_CAP];
+  if(path[0]!='/'){
+    int n=snprintf(absolute,sizeof(absolute),"/%s",path);
+    if(n<0||n>=(int)sizeof(absolute)){errno=ENAMETOOLONG;return -1;}
+    path=absolute;
+  }
+  return eom_path_map(root,NULL,AT_FDCWD,path,1,out,EOM_PATH_CAP);
+}
+int eom_emulated_guest_is_i386_root(const char *path,const char *root){
+  char host[EOM_PATH_CAP];
+  if(root_path(root,path,host))return 0;
+  uint8_t h[20];int fd=open(host,O_RDONLY|O_NONBLOCK);if(fd<0)return 0;
+  ssize_t n=read(fd,h,sizeof(h));close(fd);
   return n==sizeof(h)&&!memcmp(h,"\177ELF",4)&&h[4]==1&&h[5]==1&&get(h+18,2,0)==EM_386;
 }
-static int allowed(guest_t *g,uint64_t p,uint64_t n,unsigned prot) {
+int eom_emulated_guest_is_i386(const char *path){return eom_emulated_guest_is_i386_root(path,NULL);}
+static int allowed(guest_t *g,uint64_t p,uint64_t n,unsigned prot){
   return mrc_range_check(&g->map,p,n,prot);
 }
-static int add(guest_t *g,uint64_t lo,uint64_t hi,unsigned prot,unsigned tag) {
+static int add(guest_t *g,uint64_t lo,uint64_t hi,unsigned prot,unsigned tag){
   if(hi>g->limit)return -1;
   return mrc_range_insert(&g->map,(mrc_range_t){lo,hi,prot,tag});
 }
-static int load(guest_t *g,const uint8_t *d,size_t n) {
-  if(n<52||memcmp(d,"\177ELF",4)|| (d[4]!=1&&d[4]!=2) || (d[5]!=1&&d[5]!=2) || d[6]!=1)return -1;
-  g->wide=d[4]==2; g->big=d[5]==2; int b=g->big,w=g->wide;
-  if(n<(w?64u:52u)||get(d+(w?52:40),2,b)!=(w?64u:52u))return -1;
-  g->machine=(int)get(d+18,2,b);
-  if(!((g->machine==EM_386&&!w&&!b)||(g->machine==EM_PPC&&!w&&b)||(g->machine==EM_PPC64&&w&&b)))return -1;
-  if(get(d+16,2,b)!=ET_EXEC||get(d+20,4,b)!=1)return -1;
-  g->elf_entry=g->entry=get(d+24,w?8:4,b);
-  uint64_t ph=get(d+(w?32:28),w?8:4,b), entsz=get(d+(w?54:42),2,b), count=get(d+(w?56:44),2,b);
-  if(entsz!=(w?56:32)||!count||count>REGION_MAX-1||!span(ph,entsz*count,n))return -1;
-  g->limit = w ? UINT64_C(0x800000000) : LIMIT;
-  g->stack = w ? UINT64_C(0x700000000) : STACK;
-  g->lo=g->limit;
-  g->phent=entsz; g->phnum=count;
-  for(uint64_t i=0;i<count;i++){
-    const uint8_t *p=d+ph+i*entsz; uint64_t type=get(p,4,b);
-    if(type==PT_INTERP||type==PT_DYNAMIC)return -1;
-    if(type!=PT_LOAD)continue;
-    unsigned flags=(unsigned)get(p+(w?4:24),4,b);
-    uint64_t off=get(p+(w?8:4),w?8:4,b), va=get(p+(w?16:8),w?8:4,b);
-    uint64_t filesz=get(p+(w?32:16),w?8:4,b), memsz=get(p+(w?40:20),w?8:4,b);
-    if(filesz>memsz||!span(off,filesz,n))return -1;
-    if(!memsz)continue;
-    if(ph>=off && ph-off<=filesz && entsz*count<=filesz-(ph-off))
-      g->phdr=va+(ph-off);
-    if(va<GP||va>=g->stack||memsz>g->stack-va)return -1;
-    uint64_t lo=va&~(GP-1),hi=(va+memsz+GP-1)&~(GP-1);
-    if(add(g,lo,hi,flags&7,TAG_IMAGE))return -1;
-    if(lo<g->lo)g->lo=lo;if(hi>g->hi)g->hi=hi;
+static uint8_t *read_image(const char *root,const char *path,size_t *size){
+  char host[EOM_PATH_CAP];if(root_path(root,path,host))return NULL;
+  int fd=open(host,O_RDONLY|O_NONBLOCK|O_CLOEXEC);if(fd<0)return NULL;
+  struct stat st;
+  if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<52||st.st_size>MAX_IMAGE){close(fd);errno=ENOEXEC;return NULL;}
+  *size=(size_t)st.st_size;uint8_t *data=malloc(*size);
+  if(!data){close(fd);return NULL;}
+  size_t pos=0;
+  while(pos<*size){
+    ssize_t n=read(fd,data+pos,*size-pos);
+    if(n<0&&errno==EINTR)continue;
+    if(n<=0){free(data);close(fd);errno=ENOEXEC;return NULL;}
+    pos+=(size_t)n;
   }
-  if(g->hi<=g->lo||g->hi-g->lo>MAX_IMAGE||add(g,g->stack,g->stack+STACK_SIZE,PF_R|PF_W,TAG_STACK))return -1;
+  close(fd);return data;
+}
+/* Shared boundary pages are coalesced with the union of guest permissions.
+ * Different objects cannot overlap, even if their permissions match. */
+static int image_page_add(guest_t *g,uint64_t lo,uint64_t hi,unsigned prot,unsigned tag){
+  mrc_range_map_t before=g->map;uint64_t at=lo;
+  for(size_t i=0;i<before.count&&at<hi;i++){
+    mrc_range_t r=before.ranges[i];if(r.hi<=at)continue;if(r.lo>=hi)break;
+    if(r.lo>at){if(add(g,at,r.lo,prot,tag))return -1;at=r.lo;}
+    if(r.tag!=tag)return -1;
+    uint64_t end=r.hi<hi?r.hi:hi;
+    if(mrc_range_edit(&g->map,at,end,r.prot|prot,0))return -1;
+    at=end;
+  }
+  return at<hi?add(g,at,hi,prot,tag):0;
+}
+static int plan_image(guest_t *g,const eom_telf *e,uint64_t bias,unsigned tag){
+  if(e->hi-e->lo>MAX_IMAGE||bias>g->stack||e->hi>g->stack-bias||
+     e->lo+bias<GP||(bias&(e->align-1)))return -1;
+  for(size_t i=0;i<e->count;i++){
+    const eom_telf_segment *s=&e->seg[i];
+    uint64_t lo=(s->vaddr+bias)&~(GP-1),hi=(s->vaddr+bias+s->memsz+GP-1)&~(GP-1);
+    if(image_page_add(g,lo,hi,s->flags,tag))return -1;
+  }
+  return 0;
+}
+static void copy_image(guest_t *g,const eom_telf *e,uint64_t bias,const uint8_t *d){
+  /* The kernel maps the first file page including its prefix. Never
+   * overwrite another segment's initialized bytes with later prefixes. */
+  for(size_t i=0;i<e->count;i++){
+    const eom_telf_segment *s=&e->seg[i];
+    if(s->filesz&&(s->vaddr&~(GP-1))==e->lo){
+      uint64_t prefix=s->vaddr&(GP-1);
+      if(prefix)memcpy(g->window+bias+s->vaddr-prefix,d+s->offset-prefix,prefix);
+    }
+  }
+  for(size_t i=0;i<e->count;i++){
+    const eom_telf_segment *s=&e->seg[i];
+    if(s->filesz)memcpy(g->window+bias+s->vaddr,d+s->offset,s->filesz);
+  }
+}
+static int select_entry(guest_t *g,const eom_telf *e,uint64_t bias){
+  g->entry=e->entry+bias;g->elf2=e->wide&&e->abi==2;g->toc=0;
+  if(e->wide&&!g->elf2){
+    if(!allowed(g,g->entry,16,PF_R))return -1;
+    uint64_t pc=get(g->window+g->entry,8,1),toc=get(g->window+g->entry+8,8,1);
+    if(pc>UINT64_MAX-bias||toc>UINT64_MAX-bias)return -1;
+    g->entry=pc+bias;g->toc=toc+bias;
+  }
+  return allowed(g,g->entry,1,PF_X)?0:-1;
+}
+static int load(guest_t *g,const uint8_t *d,size_t n,int fex){
+  eom_telf e,interp;uint8_t *id=NULL;int rc=-1;size_t in=0;
+  if(eom_telf_parse(d,n,&e))return -1;
+  if(fex&&(e.pie||e.dynamic||e.interp[0])){fprintf(stderr,"eom: dynamic ELF currently requires Unicorn\n");return -1;}
+  g->wide=e.wide;g->big=e.big;g->machine=e.machine;
+  g->limit=e.wide?UINT64_C(0x800000000):LIMIT;
+  g->stack=e.wide?UINT64_C(0x700000000):STACK;
+  uint64_t bias=0,ibias=0;
+  if(e.pie){
+    uint64_t want=e.wide?UINT64_C(0x100000000):UINT64_C(0x10000000);
+    if(e.align>MAX_IMAGE)return -1;
+    bias=(want+e.align-1)&~(e.align-1);
+  }
+  if(plan_image(g,&e,bias,TAG_IMAGE))return -1;
+  g->lo=e.lo+bias;g->hi=e.hi+bias;g->elf_entry=e.entry+bias;
+  g->phdr=e.phdr?e.phdr+bias:0;g->phent=e.phent;g->phnum=e.phnum;
+  if(e.interp[0]){
+    if(!g->root){fprintf(stderr,"eom: PT_INTERP requires an explicit --root\n");goto done;}
+    id=read_image(g->root,e.interp,&in);
+    if(!id||eom_telf_parse(id,in,&interp)||interp.interp[0]||!interp.pie||
+       interp.machine!=e.machine||interp.big!=e.big||interp.wide!=e.wide||
+       (e.wide&&((e.abi==2)!=(interp.abi==2)))||interp.align>MAX_IMAGE||
+       interp.hi-interp.lo>MAX_IMAGE||interp.hi>g->stack-GP){
+      fprintf(stderr,"eom: missing or incompatible interpreter %s\n",e.interp);goto done;
+    }
+    ibias=(g->stack-GP-interp.hi)&~(interp.align-1);
+    if(plan_image(g,&interp,ibias,TAG_INTERP))goto done;
+    g->interp_bias=ibias;g->interp_lo=interp.lo+ibias;g->interp_hi=interp.hi+ibias;
+  }
+  if(add(g,g->stack,g->stack+STACK_SIZE,PF_R|PF_W,TAG_STACK))goto done;
   g->heap_base=g->heap_end=g->hi;
-  g->heap_limit=g->stack-g->hi>MAX_IMAGE?g->hi+MAX_IMAGE:g->stack;
+  uint64_t ceiling=g->stack;
+  if(g->interp_lo>g->hi&&g->interp_lo<ceiling)ceiling=g->interp_lo;
+  g->heap_limit=ceiling-g->hi>MAX_IMAGE?g->hi+MAX_IMAGE:ceiling;
   long hp=sysconf(_SC_PAGESIZE);
-  if(hp<4096||((uint64_t)hp&((uint64_t)hp-1)))return -1;
-  /* Reserve a 4-GiB-aligned rebase for FEX's 32-bit mode. */
-  uint64_t align=LIMIT, reserve=g->limit+align;
+  if(hp<4096||((uint64_t)hp&((uint64_t)hp-1)))goto done;
+  uint64_t align=LIMIT,reserve=g->limit+align;
   void *raw=mmap(NULL,reserve,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
-  if(raw==MAP_FAILED)return -1;
+  if(raw==MAP_FAILED)goto done;
   uintptr_t aligned=((uintptr_t)raw+align-1)&~(uintptr_t)(align-1);
-  size_t prefix=aligned-(uintptr_t)raw, suffix=reserve-prefix-g->limit;
+  size_t prefix=aligned-(uintptr_t)raw,suffix=reserve-prefix-g->limit;
   if(prefix)munmap(raw,prefix);
   if(suffix)munmap((void*)(aligned+g->limit),suffix);
   g->window=(uint8_t*)aligned;
   for(size_t i=0;i<g->map.count;i++){
     uint64_t lo=g->map.ranges[i].lo&~((uint64_t)hp-1),hi=(g->map.ranges[i].hi+hp-1)&~((uint64_t)hp-1);
-    if(mprotect(g->window+lo,hi-lo,PROT_READ|PROT_WRITE))return -1;
+    if(mprotect(g->window+lo,hi-lo,PROT_READ|PROT_WRITE))goto done;
   }
-  for(uint64_t i=0;i<count;i++){
-    const uint8_t *p=d+ph+i*entsz;if(get(p,4,b)!=PT_LOAD)continue;
-    uint64_t off=get(p+(w?8:4),w?8:4,b),va=get(p+(w?16:8),w?8:4,b),fs=get(p+(w?32:16),w?8:4,b);
-    if(fs)memcpy(g->window+va,d+off,fs);
-  }
-  if(g->machine==EM_PPC64 && (get(d+48,4,b)&3)==1){
-    if(!allowed(g,g->entry,16,PF_R))return -1;
-    g->toc=get(g->window+g->entry+8,8,b);g->entry=get(g->window+g->entry,8,b);
-  }
-  return allowed(g,g->entry,1,PF_X)?0:-1;
+  copy_image(g,&e,bias,d);
+  if(id)copy_image(g,&interp,ibias,id);
+  rc=select_entry(g,id?&interp:&e,id?ibias:bias);
+done:free(id);return rc;
 }
 static int guest_fd(guest_t *g,uint64_t fd) {
   return fd<FD_MAX?g->fds[fd]:-1;
@@ -145,15 +227,19 @@ static int copy_guest(void *ctx, uint64_t addr, const void *buf, size_t len) {
   if(!allowed(g,addr,len,PF_W))return -1;
   memcpy(g->window+addr,buf,len);return 0;
 }
-static uint64_t prepare_auxv(guest_t *g) {
-  uint64_t random=g->stack+STACK_SIZE-64-16;
+static uint64_t prepare_auxv(guest_t *g,const char *execfn) {
+  size_t n=strlen(execfn)+1;
+  if(n>EOM_PATH_CAP)return 0;
+  uint64_t name=g->stack+STACK_SIZE-64-n;
+  memcpy(g->window+name,execfn,n);
+  uint64_t random=(name-16)&~UINT64_C(15);
   arc4random_buf(g->window+random,16);
   size_t k=0;
 #define AUX(a,b) do {g->auxv[k++]=(a);g->auxv[k++]=(b);} while(0)
   if(g->phdr){AUX(3,g->phdr);AUX(4,g->phent);AUX(5,g->phnum);}
-  AUX(6,GP);AUX(7,0);AUX(9,g->elf_entry);
+  AUX(6,GP);AUX(7,g->interp_bias);AUX(9,g->elf_entry);
   AUX(11,getuid());AUX(12,geteuid());AUX(13,getgid());AUX(14,getegid());
-  AUX(23,0);AUX(25,random);AUX(0,0);
+  AUX(23,0);AUX(25,random);AUX(31,name);AUX(0,0);
 #undef AUX
   g->aux_count=k;
   return random;
@@ -197,7 +283,7 @@ static unsigned linux_prot(uint64_t p) {
 }
 static uint64_t dynamic_bytes(guest_t *g) {
   uint64_t n=0;for(size_t i=0;i<g->map.count;i++){
-    mrc_range_t r=g->map.ranges[i];if(r.tag>=TAG_HEAP)n+=r.hi-r.lo;
+    mrc_range_t r=g->map.ranges[i];if(r.tag==TAG_HEAP||r.tag==TAG_MMAP)n+=r.hi-r.lo;
   }return n;
 }
 /* Host backing stays reserved. Unicorn owns guest-page permissions even on
@@ -270,6 +356,9 @@ static void vm_syscall(guest_t *g,uint64_t n,const uint64_t args[6],eom_fex_sysc
   if(a&(GP-1)||a>=g->limit||len>g->limit-a){out->error=22;return;}
   if(n==91){
     if(a<g->heap_limit||a+len>g->stack){out->error=22;return;}
+    for(size_t i=0;i<g->map.count;i++){
+      mrc_range_t r=g->map.ranges[i];if(r.lo<a+len&&r.hi>a&&r.tag!=TAG_MMAP){out->error=22;return;}
+    }
     out->error=vm_edit(g,a,a+len,0,1);
   }else{
     if(p>7){out->error=22;return;}
@@ -387,14 +476,15 @@ static int run_uc(guest_t *g,int argc,const char *const *argv){
   int fail=0;
   g->uc=u;
   for(size_t i=0;i<g->map.count&&!fail;i++){mrc_range_t *r=&g->map.ranges[i];fail=uc_mem_map_ptr(u,r->lo,r->hi-r->lo,uc_prot(r->prot),g->window+r->lo)!=UC_ERR_OK;}
-  uint64_t sp=0, top=prepare_auxv(g);
+  uint64_t sp=0, top=prepare_auxv(g,argv[0]);
+  if(!top)fail=1;
   mrc_initial_stack_t stack={.low=g->stack,.top=top,.word_size=width,
     .big_endian=g->big,.argc=(size_t)argc,.argv=argv,.tail=g->auxv,
     .tail_count=g->aux_count,.write=copy_guest,.context=g};
   if(!fail)fail=mrc_initial_stack_build(&stack,&sp)!=0;
   uc_hook hook;
   if(!fail)fail=uc_hook_add(u,&hook,UC_HOOK_CODE,sc,g,1,0)||reg_write(u,g,x?UC_X86_REG_ESP:UC_PPC_REG_1,sp);
-  if(!fail&&!x&&g->wide)fail=reg_write(u,g,UC_PPC_REG_2,g->toc);
+  if(!fail&&!x&&g->wide)fail=reg_write(u,g,g->elf2?UC_PPC_REG_12:UC_PPC_REG_2,g->elf2?g->entry:g->toc);
   g->next=g->entry;
   while(!fail&&!g->exited){
     g->pending=0;err=uc_emu_start(u,g->next,UINT64_MAX,0,0);
@@ -409,7 +499,8 @@ static int run_fex(guest_t *g,int argc,const char *const *argv){
   eom_fex_backend_t *backend=NULL;
   if(eom_fex_backend_open(NULL,&backend)||eom_fex_backend_abi(backend)!=EOM_FEX_ABI_VERSION){eom_fex_backend_close(backend);fprintf(stderr,"eom: FEX i386 adapter unavailable\n");return 2;}
   int rc=1,exit_code=1;
-  uint64_t top=prepare_auxv(g);
+  uint64_t top=prepare_auxv(g,argv[0]);
+  if(!top){eom_fex_backend_close(backend);return 2;}
   eom_fex_config_t c={.abi_version=EOM_FEX_ABI_VERSION,.guest_32bit=1,.entry=g->entry,.guest_entry=g->entry,
     .stack_base=(uint64_t)(uintptr_t)(g->window+STACK),.stack_size=STACK_SIZE,
     .stack_pointer=(uint64_t)(uintptr_t)(g->window+top),
@@ -420,20 +511,25 @@ static int run_fex(guest_t *g,int argc,const char *const *argv){
   /* FEX uses a rebased flat 32-bit memory window. */
   rc=eom_fex_backend_run(backend,&c);eom_fex_backend_close(backend);return rc||!g->exited?1:exit_code;
 }
-int eom_emulated_guest_run(int argc,const char *const *argv,int fex){
-  if(argc<1)return 2;
-  FILE *fp=fopen(argv[0],"rb");if(!fp){perror(argv[0]);return 1;}
-  struct stat st;if(fstat(fileno(fp),&st)||!S_ISREG(st.st_mode)||st.st_size<52||st.st_size>MAX_IMAGE){fclose(fp);return 2;}
-  size_t n=(size_t)st.st_size;uint8_t *d=malloc(n);guest_t g={0};int rc=2;
+int eom_emulated_guest_run_root(int argc,const char *const *argv,int fex,const char *root){
+  if(argc<1||!argv||!argv[0])return 2;
+  guest_t g={0};char *real=NULL;
+  if(root){
+    struct stat st;real=realpath(root,NULL);
+    if(!real||stat(real,&st)||!S_ISDIR(st.st_mode)){free(real);fprintf(stderr,"eom: invalid translated rootfs\n");return 2;}
+    g.root=real;
+  }
+  size_t n=0;uint8_t *d=read_image(g.root,argv[0],&n);int rc=2;
   for(int i=0;i<FD_MAX;i++)g.fds[i]=i<3?dup(i):-1;
-  if(d&&fread(d,1,n,fp)==n&&!load(&g,d,n)){
+  if(d&&!load(&g,d,n,fex)){
     if(fex)rc=run_fex(&g,argc,argv);
 #ifdef EOM_UNICORN
     else rc=run_uc(&g,argc,argv);
 #else
     else fprintf(stderr,"eom: rebuild with EOM_UNICORN_ROOT\n");
 #endif
-  }else fprintf(stderr,"eom: unsupported or malformed static i386/PPC ELF (bounded guest address window)\n");
+  }else fprintf(stderr,"eom: unsupported or malformed translated ELF, or missing rootfs image\n");
   for(int i=0;i<FD_MAX;i++)if(g.fds[i]>=0)close(g.fds[i]);
-  free(d);fclose(fp);if(g.window)munmap(g.window,g.limit);return rc;
+  free(d);free(real);if(g.window)munmap(g.window,g.limit);return rc;
 }
+int eom_emulated_guest_run(int argc,const char *const *argv,int fex){return eom_emulated_guest_run_root(argc,argv,fex,NULL);}

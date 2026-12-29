@@ -40,6 +40,7 @@ eom_regression(mrc_initial_stack mrc_initial_stack_test.c)
 target_link_libraries(mrc_initial_stack_test PRIVATE mrc)
 eom_regression(mrc_range_map mrc_range_map_test.c)
 target_link_libraries(mrc_range_map_test PRIVATE mrc)
+eom_regression(translated_elf translated_elf_test.c)
 eom_regression(mom_i386_syscall mom_i386_syscall_test.c)
 target_link_libraries(mom_i386_syscall_test PRIVATE mrc)
 

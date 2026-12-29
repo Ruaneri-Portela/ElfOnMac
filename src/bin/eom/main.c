@@ -238,17 +238,24 @@ int main(int argc, const char **argv)
     eom_rosetta_route_configure(
         n, filt, no_rosetta,
         !strcmp(eng, "native") || !strcmp(eng, "rosetta"));
+    const char *translated_root=NULL;
+    int translated_options=1;
+    int end=guest_start;
+    if(end>1&&!strcmp(filt[end-1],"--"))end--;
+    for(int i=1;i<end;i++){
+        if((!strcmp(filt[i],"--root")||!strcmp(filt[i],"--chroot"))&&
+           i+1<end&&!translated_root)translated_root=filt[++i];
+        else translated_options=0;
+    }
     if (!strcmp(eng, "unicorn") ||
         (!strcmp(eng, "fex") && guest_start >= 0 &&
-         eom_emulated_guest_is_i386(filt[guest_start]))) {
-        int end = guest_start;
-        if (end > 1 && !strcmp(filt[end-1], "--")) end--;
-        if (guest_start < 0 || end != 1 || x18) {
-            fprintf(stderr, "eom: experimental Unicorn/FEX i386 path currently accepts only a static ELF and guest arguments (no loader options)\n");
+         eom_emulated_guest_is_i386_root(filt[guest_start],translated_root))) {
+        if (guest_start < 0 || !translated_options || x18) {
+            fprintf(stderr, "eom: translated ELF path accepts --root DIR and guest arguments; other loader options are not implemented\n");
             free(filt); return 2;
         }
-        int rc = eom_emulated_guest_run(n - guest_start, filt + guest_start,
-                                        !strcmp(eng, "fex"));
+        int rc = eom_emulated_guest_run_root(n - guest_start, filt + guest_start,
+                                        !strcmp(eng, "fex"),translated_root);
         free(filt); return rc;
     }
     warm_fork_child_classes();
