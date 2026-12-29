@@ -1,12 +1,15 @@
-/* Static ELF seed for non-native i386/PPC/PPC64 guests. Deliberately
- * separate from the ELF64 native loader: no host pointer is a guest VA.
- * All syscall buffers are checked; descriptors are limited to inherited
- * stdio and guest duplicates, never arbitrary host file descriptors. */
+/* Translated ELF i386/PPC/PPC64 kernel-style bootstrap. Guest addresses
+ * remain separate from host pointers; the optional explicit root provides
+ * read-only files, not a full Linux VFS or security sandbox. */
 #include "eom/unicorn_guest.h"
 #include "eom/elf.h"
 #include "eom/elfonmac.h"
 #include "eom/fex_backend.h"
 #include "eom/translated_elf.h"
+#include "eom/translated_stat.h"
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
 #include "eom/guest_paths.h"
 #include "mrc/initial_stack.h"
 #include "mrc/range_map.h"
@@ -44,6 +47,8 @@ typedef struct {
   mrc_range_map_t map;
   uint64_t heap_base, heap_end, heap_limit;
   int fds[FD_MAX];
+  unsigned char fd_kind[FD_MAX]; /* 0 inherited, 1 root regular, 2 root dir */
+  const char *execfn;
 #ifdef EOM_UNICORN
   uc_engine *uc;
 #endif
@@ -214,18 +219,112 @@ done:free(id);return rc;
 static int guest_fd(guest_t *g,uint64_t fd) {
   return fd<FD_MAX?g->fds[fd]:-1;
 }
-static int duplicate_fd(guest_t *g,int source,int target) {
+static int duplicate_fd(guest_t *g,int source,int target,unsigned kind) {
   if(target<0){for(target=0;target<FD_MAX&&g->fds[target]>=0;target++);}
   if(target>=FD_MAX)return -24; /* EMFILE */
   int fd=dup(source);if(fd<0)return -to_linux_errno(errno);
   if(g->fds[target]>=0)close(g->fds[target]);
-  g->fds[target]=fd;return target;
+  g->fds[target]=fd;g->fd_kind[target]=(unsigned char)kind;return target;
 }
 static int copy_guest(void *ctx, uint64_t addr, const void *buf, size_t len) {
   guest_t *g=ctx;
   if(!len)return 0;
   if(!allowed(g,addr,len,PF_W))return -1;
   memcpy(g->window+addr,buf,len);return 0;
+}
+static int guest_string(guest_t *g,uint64_t addr,char out[EOM_PATH_CAP]){
+  for(size_t i=0;i<EOM_PATH_CAP;i++){
+    if(addr>UINT64_MAX-i||!allowed(g,addr+i,1,PF_R))return 14;
+    out[i]=(char)g->window[addr+i];if(!out[i])return 0;
+  }
+  return 36;
+}
+static int resolve_guest(guest_t *g,int dir,const char *path,int follow,char out[EOM_PATH_CAP]){
+  if(!g->root)return 13;
+  if(!*path)return 2;
+  if(*path=='/'||dir==-100){
+    char absolute[EOM_PATH_CAP];
+    if(*path!='/'){
+      int n=snprintf(absolute,sizeof(absolute),"/%s",path);
+      if(n<0||n>=(int)sizeof(absolute))return 36;
+      path=absolute;
+    }
+    if(eom_path_map(g->root,NULL,AT_FDCWD,path,follow,out,EOM_PATH_CAP))return to_linux_errno(errno);
+  }else{
+    if(dir<0||dir>=FD_MAX||g->fds[dir]<0)return 9;
+    if(g->fd_kind[dir]!=2)return 20;
+    if(eom_path_map(g->root,NULL,g->fds[dir],path,follow,out,EOM_PATH_CAP))return to_linux_errno(errno);
+  }
+  return 0;
+}
+static void open_guest(guest_t *g,int dir,uint64_t addr,uint64_t flags,eom_fex_syscall_result_t *out){
+  char path[EOM_PATH_CAP],host[EOM_PATH_CAP];int err=guest_string(g,addr,path);
+  unsigned directory=g->big?0x4000:0x10000,nofollow=g->big?0x8000:0x20000,large=g->big?0x10000:0x8000;
+  uint64_t mask=directory|nofollow|large|0x80000u|0x800u|0x100u;
+  if(err){out->error=err;return;}
+  if(flags&~mask){out->error=(flags&3)?30:22;return;}
+  if((err=resolve_guest(g,dir,path,!(flags&nofollow),host))){out->error=err;return;}
+  /* Only regular files and directories from the chosen root. Do not
+   * expose devices, sockets, FIFOs or inherited host descriptors. */
+  struct stat st;
+  if(lstat(host,&st)){out->error=to_linux_errno(errno);return;}
+  if(S_ISLNK(st.st_mode)){out->error=40;return;}
+  if(!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode)){out->error=13;return;}
+  int slot;for(slot=0;slot<FD_MAX&&g->fds[slot]>=0;slot++);
+  if(slot==FD_MAX){out->error=24;return;}
+  int fd=open(host,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW|((flags&directory)?O_DIRECTORY:0));
+  if(fd<0){out->error=to_linux_errno(errno);return;}
+  if(fstat(fd,&st)){out->error=to_linux_errno(errno);close(fd);return;}
+  if(!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode)){close(fd);out->error=13;return;}
+  g->fds[slot]=fd;g->fd_kind[slot]=S_ISDIR(st.st_mode)?2:1;out->value=slot;
+}
+static void stat_guest(guest_t *g,int dir,uint64_t addr,uint64_t flags,uint64_t dst,int kind,eom_fex_syscall_result_t *out){
+  struct stat st;int rc;
+  if(flags&~UINT64_C(0x7900)){out->error=22;return;}
+  if(!addr){
+    int fd=dir>=0?guest_fd(g,(uint64_t)dir):-1;
+    if(fd<0){out->error=9;return;}rc=fstat(fd,&st);
+  }else{
+    char path[EOM_PATH_CAP],host[EOM_PATH_CAP];int err=guest_string(g,addr,path);
+    if(err){out->error=err;return;}
+    if(!*path&&(flags&0x1000)){
+      int fd=dir>=0?guest_fd(g,(uint64_t)dir):-1;
+      if(fd<0){out->error=9;return;}rc=fstat(fd,&st);
+    }else{
+      err=resolve_guest(g,dir,path,!(flags&0x100),host);
+      if(err){out->error=err;return;}
+      rc=(flags&0x100)?lstat(host,&st):stat(host,&st);
+    }
+  }
+  if(rc){out->error=to_linux_errno(errno);return;}
+  eom_tstat w={.ino=st.st_ino,.size=st.st_size,.blocks=st.st_blocks,
+    .dev_major=major(st.st_dev),.dev_minor=minor(st.st_dev),
+    .rdev_major=major(st.st_rdev),.rdev_minor=minor(st.st_rdev),
+    .mode=st.st_mode,.nlink=st.st_nlink,.uid=st.st_uid,.gid=st.st_gid,.blksize=st.st_blksize};
+#ifdef __APPLE__
+  struct timespec ts[]={st.st_atimespec,st.st_mtimespec,st.st_ctimespec};
+#else
+  struct timespec ts[]={st.st_atim,st.st_mtim,st.st_ctim};
+#endif
+  for(unsigned i=0;i<3;i++){w.sec[i]=ts[i].tv_sec;w.nsec[i]=(uint32_t)ts[i].tv_nsec;}
+  uint8_t buf[256];size_t n=eom_tstat_encode(buf,&w,g->wide?EOM_TSTAT_PPC64:g->big?EOM_TSTAT_PPC32:EOM_TSTAT_I386,kind);
+  if(!n)out->error=75;else if(copy_guest(g,dst,buf,n))out->error=14;
+}
+static void readlink_guest(guest_t *g,int dir,uint64_t addr,uint64_t dst,uint64_t len,eom_fex_syscall_result_t *out){
+  char path[EOM_PATH_CAP],host[EOM_PATH_CAP],buf[EOM_PATH_CAP];int err=guest_string(g,addr,path);
+  if(err){out->error=err;return;}
+  if(!len){out->error=22;return;}
+  size_t cap=len>sizeof(buf)?sizeof(buf):(size_t)len;ssize_t n;
+  if(g->root&&!strcmp(path,"/proc/self/exe")){
+    n=(ssize_t)strlen(g->execfn);if((size_t)n>cap)n=(ssize_t)cap;memcpy(buf,g->execfn,(size_t)n);
+  }else{
+    err=resolve_guest(g,dir,path,0,host);
+    if(err){out->error=err;return;}
+    n=readlink(host,buf,cap);
+  }
+  if(n<0)out->error=to_linux_errno(errno);
+  else if(copy_guest(g,dst,buf,(size_t)n))out->error=14;
+  else out->value=(uint64_t)n;
 }
 static uint64_t prepare_auxv(guest_t *g,const char *execfn) {
   size_t n=strlen(execfn)+1;
@@ -288,14 +387,14 @@ static uint64_t dynamic_bytes(guest_t *g) {
 }
 /* Host backing stays reserved. Unicorn owns guest-page permissions even on
  * 16 KiB hosts. Zero every newly mapped byte, including after unmap/remap. */
-static int vm_map(guest_t *g,uint64_t lo,uint64_t hi,unsigned prot,unsigned tag) {
+static int vm_map(guest_t *g,uint64_t lo,uint64_t hi,unsigned prot,unsigned tag,const uint8_t *data) {
   if(hi<=lo||hi>g->stack||hi-lo>MAX_IMAGE-dynamic_bytes(g))return 12;
   mrc_range_map_t next=g->map;
   if(mrc_range_insert(&next,(mrc_range_t){lo,hi,prot,tag}))return 12;
   uint64_t hp=(uint64_t)sysconf(_SC_PAGESIZE);
   uint64_t start=lo&~(hp-1),end=(hi+hp-1)&~(hp-1);
   if(mprotect(g->window+start,end-start,PROT_READ|PROT_WRITE))return to_linux_errno(errno);
-  memset(g->window+lo,0,hi-lo);
+  if(data)memcpy(g->window+lo,data,hi-lo);else memset(g->window+lo,0,hi-lo);
   if(uc_mem_map_ptr(g->uc,lo,hi-lo,uc_prot(prot),g->window+lo)!=UC_ERR_OK)return 12;
   g->map=next;return 0;
 }
@@ -313,7 +412,34 @@ static int vm_edit(guest_t *g,uint64_t lo,uint64_t hi,unsigned prot,int remove) 
     uc_err err=remove?uc_mem_unmap(g->uc,a,b-a):uc_mem_protect(g->uc,a,b-a,uc_prot(prot));
     if(err!=UC_ERR_OK){g->failed=1;return 5;}
   }
-  g->map=next;return 0;
+  g->map=next;
+  if(remove){
+    uint64_t hp=(uint64_t)sysconf(_SC_PAGESIZE);
+    for(uint64_t a=lo&~(hp-1);a<hi;a+=hp){
+      int live=0;
+      for(size_t i=0;i<g->map.count;i++)if(g->map.ranges[i].lo<a+hp&&g->map.ranges[i].hi>a){live=1;break;}
+      if(!live){(void)madvise(g->window+a,hp,MADV_DONTNEED);(void)mprotect(g->window+a,hp,PROT_NONE);}
+    }
+  }
+  return 0;
+}
+/* Snapshot a regular rootfs file into private guest pages. EOF tails are
+ * zero-filled; shared writeback and Linux SIGBUS beyond EOF are not modeled. */
+static uint8_t *file_pages(guest_t *g,uint64_t fd,uint64_t off,size_t len,int *err){
+  int host=guest_fd(g,fd);
+  if(host<0){*err=9;return NULL;}
+  if(g->fd_kind[fd]!=1){*err=13;return NULL;}
+  if(off>INT64_MAX||len>INT64_MAX-off){*err=75;return NULL;}
+  uint8_t *data=calloc(1,len);if(!data){*err=12;return NULL;}
+  size_t pos=0;
+  while(pos<len){
+    ssize_t n=pread(host,data+pos,len-pos,(off_t)(off+pos));
+    if(n<0&&errno==EINTR)continue;
+    if(n<0){*err=to_linux_errno(errno);free(data);return NULL;}
+    if(!n)break;
+    pos+=(size_t)n;
+  }
+  return data;
 }
 static void vm_syscall(guest_t *g,uint64_t n,const uint64_t args[6],eom_fex_syscall_result_t *out) {
   uint64_t a=args[0],len=args[1];
@@ -321,7 +447,7 @@ static void vm_syscall(guest_t *g,uint64_t n,const uint64_t args[6],eom_fex_sysc
     out->value=g->heap_end;
     if(!a||a<g->heap_base||a>g->heap_limit)return;
     uint64_t old=(g->heap_end+GP-1)&~(GP-1),end=(a+GP-1)&~(GP-1);
-    int err=end>old?vm_map(g,old,end,PF_R|PF_W,TAG_HEAP):
+    int err=end>old?vm_map(g,old,end,PF_R|PF_W,TAG_HEAP,NULL):
             end<old?vm_edit(g,end,old,0,1):0;
     if(!err)out->value=g->heap_end=a;
     return;
@@ -336,20 +462,33 @@ static void vm_syscall(guest_t *g,uint64_t n,const uint64_t args[6],eom_fex_sysc
   if(!len||len>MAX_IMAGE||len>UINT64_MAX-(GP-1)){out->error=22;return;}
   len=(len+GP-1)&~(GP-1);
   if(n==90||n==192){
-    /* Only private anonymous mappings; never replace a live mapping.
-     * Accept MAP_FIXED_NOREPLACE with exact guest address. */
-    int fixed=!!(flags&UINT64_C(0x100000));
-    if((flags&~UINT64_C(0x100022))||(flags&0x22)!=0x22||p>7||
-       (fd!=UINT32_MAX&&fd!=UINT64_MAX)||off){out->error=22;return;}
-    if(fixed&&(!a||(a&(GP-1)))){out->error=22;return;}
+    int fixed=!!(flags&0x10),noreplace=!!(flags&0x100000),anon=!!(flags&0x20);
+    /* PRIVATE, FIXED, ANON, DENYWRITE, EXECUTABLE, NOREPLACE only. */
+    if((flags&~UINT64_C(0x101832))||(flags&3)!=2||p>7||(fixed&&noreplace)){out->error=22;return;}
+    if(anon){if(off){out->error=22;return;}}
+    else if(n==192){
+      if(off>UINT64_MAX/GP){out->error=75;return;}off*=GP;
+    }
+    if(!anon&&(off&(GP-1))){out->error=22;return;}
+    if((fixed||noreplace)&&(!a||(a&(GP-1)))){out->error=22;return;}
     a&=~(GP-1);
     uint64_t found=0;
-    if(a>=g->heap_limit&&a<g->stack&&len<=g->stack-a&&
-       mrc_range_gap(&g->map,a,a+len,len)==a)found=a;
-    if(fixed&&!found){out->error=17;return;}
+    if(a>=g->heap_limit&&a<g->stack&&len<=g->stack-a){
+      if(fixed){
+        found=a;
+        for(size_t i=0;i<g->map.count;i++){
+          mrc_range_t r=g->map.ranges[i];if(r.lo<a+len&&r.hi>a&&r.tag!=TAG_MMAP){out->error=22;return;}
+        }
+      }else if(mrc_range_gap(&g->map,a,a+len,len)==a)found=a;
+    }
+    if((fixed||noreplace)&&!found){out->error=noreplace?17:22;return;}
     if(!found)found=mrc_range_gap(&g->map,g->heap_limit,g->stack,len);
     if(!found){out->error=12;return;}
-    out->error=vm_map(g,found,found+len,linux_prot(p),TAG_MMAP);
+    uint8_t *data=NULL;
+    if(!anon){data=file_pages(g,fd,off,(size_t)len,&out->error);if(!data)return;}
+    if(fixed)out->error=vm_edit(g,found,found+len,0,1);
+    if(!out->error)out->error=vm_map(g,found,found+len,linux_prot(p),TAG_MMAP,data);
+    free(data);
     if(!out->error)out->value=found;
     return;
   }
@@ -377,13 +516,67 @@ static uint64_t dispatch(void *ctx,uint64_t n,const uint64_t args[6],eom_fex_sys
     if(r<0)out->error=to_linux_errno(errno);else out->value=r;
   }else if(n==6){
     int fd=guest_fd(g,args[0]);if(fd<0)out->error=9;
-    else {g->fds[args[0]]=-1;if(close(fd))out->error=to_linux_errno(errno);}
+    else {g->fds[args[0]]=-1;g->fd_kind[args[0]]=0;if(close(fd))out->error=to_linux_errno(errno);}
   }else if(n==41||n==63){
     int fd=guest_fd(g,args[0]);
     if(fd<0||(n==63&&args[1]>=FD_MAX))out->error=9;
     else if(n==63&&args[0]==args[1])out->value=args[1];
-    else {int r=duplicate_fd(g,fd,n==63?(int)args[1]:-1);
+    else {int r=duplicate_fd(g,fd,n==63?(int)args[1]:-1,g->fd_kind[args[0]]);
       if(r<0)out->error=-r;else out->value=(uint64_t)r;}
+  }else if(n==5||n==(g->big?286:295)){
+    if(n==5)open_guest(g,-100,args[0],args[1],out);
+    else open_guest(g,(int32_t)args[0],args[1],args[2],out);
+  }else if(n==106||n==107||n==108||(!g->wide&&n>=195&&n<=197)){
+    int fd=n==108||n==197,kind=n>=195?1:0;
+    if(fd)stat_guest(g,(int32_t)args[0],0,0,args[1],kind,out);
+    else if(!args[0])out->error=14;
+    else stat_guest(g,-100,args[0],(n==107||n==196)?0x100:0,args[1],kind,out);
+  }else if(n==(g->big?291:300)||n==383){
+    if(!args[1])out->error=14;
+    else if(n==383)stat_guest(g,(int32_t)args[0],args[1],args[2],args[4],2,out);
+    else stat_guest(g,(int32_t)args[0],args[1],args[3],args[2],g->wide?0:1,out);
+  }else if(n==85||n==(g->big?296:305)){
+    if(n==85)readlink_guest(g,-100,args[0],args[1],args[2],out);
+    else readlink_guest(g,(int32_t)args[0],args[1],args[2],args[3],out);
+  }else if(n==33||n==(g->big?298:307)||n==439){
+    int at=n!=33,dir=at?(int32_t)args[0]:-100;
+    uint64_t mode=args[at?2:1];char path[EOM_PATH_CAP],host[EOM_PATH_CAP];
+    int err=guest_string(g,args[at?1:0],path);
+    if(!err&&mode>7)err=22;
+    if(!err&&(mode&2))err=30;
+    if(!err&&n==439&&args[3])err=22;
+    if(!err)err=resolve_guest(g,dir,path,1,host);
+    if(!err&&access(host,(int)mode))err=to_linux_errno(errno);
+    out->error=err;
+  }else if(n==(g->big?179:180)){
+    int fd=guest_fd(g,args[0]);uint64_t off=g->wide?args[3]:g->big?((uint64_t)(uint32_t)args[4]<<32)|(uint32_t)args[5]:((uint64_t)(uint32_t)args[4]<<32)|(uint32_t)args[3];
+    if(fd<0)out->error=9;
+    else if(off>INT64_MAX||args[2]>MAX_IMAGE)out->error=22;
+    else if(!allowed(g,args[1],args[2],PF_W))out->error=14;
+    else if(args[2]){
+      ssize_t r=pread(fd,g->window+args[1],(size_t)args[2],(off_t)off);
+      if(r<0)out->error=to_linux_errno(errno);else out->value=r;
+    }
+  }else if(n==(g->big?182:183)){
+    if(!g->root)out->error=38;
+    else if(args[1]<2)out->error=34;
+    else if(copy_guest(g,args[0],"/",2))out->error=14;
+    else out->value=2;
+  }else if(n==55||(!g->wide&&n==(g->big?204:221))){
+    int fd=guest_fd(g,args[0]);
+    if(fd<0)out->error=9;
+    else if(args[1]==1)out->value=0; /* no guest exec support */
+    else if(args[1]==2&&args[2]<=1)out->value=0;
+    else if(args[1]==3){int fl=fcntl(fd,F_GETFL);if(fl<0)out->error=to_linux_errno(errno);
+      else out->value=(fl&O_ACCMODE)|(fl&O_NONBLOCK?0x800:0)|(fl&O_APPEND?0x400:0);}
+    else out->error=22;
+  }else if(n==(g->big?232:258)){
+    /* Single-threaded guest; no clone/futex teardown yet. */
+    if(args[0]&&!allowed(g,args[0],4,PF_W))out->error=14;
+    else out->value=getpid();
+  }else if(n==(g->big?205:219)){
+    if(!allowed(g,args[0],args[1],0))out->error=12;
+    else if(args[2]>4)out->error=22; /* advisory hints only */
   }else if(n==19){
     int fd=guest_fd(g,args[0]);
     if(fd<0)out->error=9;
@@ -513,7 +706,7 @@ static int run_fex(guest_t *g,int argc,const char *const *argv){
 }
 int eom_emulated_guest_run_root(int argc,const char *const *argv,int fex,const char *root){
   if(argc<1||!argv||!argv[0])return 2;
-  guest_t g={0};char *real=NULL;
+  guest_t g={0};g.execfn=argv[0];char *real=NULL;
   if(root){
     struct stat st;real=realpath(root,NULL);
     if(!real||stat(real,&st)||!S_ISDIR(st.st_mode)){free(real);fprintf(stderr,"eom: invalid translated rootfs\n");return 2;}
