@@ -46,7 +46,7 @@ static void usage(FILE *out) {
             "mom %s - MachOnMac Mach-O compatibility layer (seed)\n"
             "usage:\n"
             "  mom inspect [--cpu CPU] <macho>\n"
-            "  mom run     [--cpu CPU] [--engine fex|unicorn|rosetta] [--slide N] "
+            "  mom run     [--cpu CPU] [--engine auto|fex|unicorn|rosetta] [--slide N] "
             "[--dry-run] [--] <macho|app.app|steam-dir> [args...]\n"
             "  mom version\n"
             "CPU: x86_64, i386, arm64, ppc, ppc64 (default: x86_64 slice when present)\n",
@@ -402,7 +402,7 @@ static int command_run(int argc, char **argv) {
         (!strcmp(engine_name, "auto") && ppc);
 #if defined(__x86_64__)
     if (!strcmp(engine_name, "auto") && selected_cpu == MOM_CPU_TYPE_I386) unicorn = 1;
-    if (!strcmp(engine_name, "fex") && selected_cpu != MOM_CPU_TYPE_X86_64) {
+    if (!strcmp(engine_name, "fex")) {
         fprintf(stderr, "mom: FEX requires an ARM64 host\n");
         mom_macho_close(image);
         return 2;
@@ -410,6 +410,11 @@ static int command_run(int argc, char **argv) {
 #endif
     if (unicorn && selected_cpu != MOM_CPU_TYPE_I386 && !ppc) {
         fprintf(stderr, "mom: Unicorn currently supports i386, PPC32 and PPC64\n");
+        mom_macho_close(image);
+        return 2;
+    }
+    if (!strcmp(engine_name, "fex") && selected_cpu != MOM_CPU_TYPE_I386 && selected_cpu != MOM_CPU_TYPE_X86_64) {
+        fprintf(stderr, "mom: FEX supports i386 and x86_64 guests only\n");
         mom_macho_close(image);
         return 2;
     }

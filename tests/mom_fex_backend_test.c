@@ -45,12 +45,16 @@ int main(int argc, char **argv) {
     mrc_execution_engine_t *engine = mom_engine_create(other, process);
     assert(engine != NULL);
     assert(strcmp(mrc_engine_name(engine), "fex-darwin") == 0);
+    #if defined(__arm64__) || defined(__aarch64__)
     assert(engine->ops->initialize(engine->context) == MRC_OK);
     mrc_guest_thread_t *thread = mom_guest_thread_create(personality);
     assert(thread != NULL);
     assert(engine->ops->create_thread(engine->context, thread) == MRC_OK);
     assert(engine->ops->run(engine->context, thread) == MRC_OK);
     mom_guest_thread_destroy(thread);
+    #else
+    assert(engine->ops->initialize(engine->context) == MRC_ERR_UNSUPPORTED);
+    #endif
     mom_engine_destroy(engine);
 
     /* Without a FEXCore-Darwin library the backend stays explicitly absent. */

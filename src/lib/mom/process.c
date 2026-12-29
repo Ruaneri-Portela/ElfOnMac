@@ -34,6 +34,7 @@ struct mom_process {
     uint64_t guest_span;
     uint64_t window_base; /* 4 GiB guest window, 0 when identity mapped */
     int owns_window;
+    uint64_t window_size;
     uint64_t patched_syscalls;
     int requires_dyld;
     int entry_returns;
@@ -65,11 +66,11 @@ static uint64_t round_up(uint64_t value, uint64_t alignment) {
 }
 
 static void release_reservation(void *reservation, uint64_t host_span,
-                                void *window_mapping) {
+                                void *window_mapping, uint64_t window_size) {
     if (reservation && reservation != MAP_FAILED)
         munmap(reservation, (size_t)host_span);
     if (window_mapping && window_mapping != MAP_FAILED)
-        munmap(window_mapping, UINT64_C(0x100000000));
+        munmap(window_mapping, window_size);
 }
 
 static int host_cpu_type(void) {
@@ -166,7 +167,11 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                           mom_macho_cpu_type(image) == MOM_CPU_TYPE_POWERPC64;
     const int guest_32bit = mom_macho_cpu_type(image) == MOM_CPU_TYPE_I386 || guest_ppc;
     /* PPC32 seed uses the same rebased window, without x86 stubs/heap. */
-    if (guest_ppc && (max_address > UINT64_C(0x70000000) ||
+    const int ppc64 = mom_macho_cpu_type(image) == MOM_CPU_TYPE_POWERPC64;
+    const uint64_t window_size = ppc64 ? UINT64_C(0x800000000) : UINT64_C(0x100000000);
+    const uint64_t stack_guest = ppc64 ? UINT64_C(0x700000000) : UINT64_C(0x70000000);
+    const uint64_t stub_guest_base = stack_guest + UINT64_C(0x1000000);
+    if (guest_ppc && (!options || !options->use_window || max_address > stack_guest || max_address-min_address > UINT64_C(0x40000000) ||
                       requested_slide || (options && options->shared_window_base)))
         return MRC_ERR_UNSUPPORTED;
     if (guest_ppc) {
@@ -199,7 +204,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
         };
         for (size_t i = 0; i < sizeof(window_hints) / sizeof(window_hints[0]); i++) {
             void *mapped = mmap((void *)(uintptr_t)window_hints[i],
-                                UINT64_C(0x100000000), PROT_NONE,
+                                window_size, PROT_NONE,
                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (mapped == MAP_FAILED) continue;
             if ((uint64_t)(uintptr_t)mapped == window_hints[i]) {
@@ -207,7 +212,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                 window = window_hints[i];
                 break;
             }
-            munmap(mapped, UINT64_C(0x100000000));
+            munmap(mapped, window_size);
         }
         if (!window) return MRC_ERR_NOMEM;
     } else if (shared_window) {
@@ -239,9 +244,9 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
         chosen_slide = owns_window ? 0 : requested_slide;
         if (min_address > UINT64_MAX - chosen_slide ||
             max_address > UINT64_MAX - chosen_slide ||
-            max_address + chosen_slide > UINT64_C(0x100000000)) {
+            max_address + chosen_slide > window_size) {
             if (owns_window)
-                munmap(window_mapping, UINT64_C(0x100000000));
+                munmap(window_mapping, window_size);
             return MRC_ERR_RANGE;
         }
         uint64_t aligned_guest =
@@ -250,13 +255,13 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                                  host_page);
         if (span == UINT64_MAX) {
             if (owns_window)
-                munmap(window_mapping, UINT64_C(0x100000000));
+                munmap(window_mapping, window_size);
             return MRC_ERR_RANGE;
         }
         if (window > UINT64_MAX - aligned_guest ||
             window + aligned_guest > UINT64_MAX - span) {
             if (owns_window)
-                munmap(window_mapping, UINT64_C(0x100000000));
+                munmap(window_mapping, window_size);
             return MRC_ERR_RANGE;
         }
         host_base = window + aligned_guest;
@@ -265,7 +270,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         if (mapped == MAP_FAILED) {
             if (owns_window)
-                munmap(window_mapping, UINT64_C(0x100000000));
+                munmap(window_mapping, window_size);
             return MRC_ERR_NOMEM;
         }
         reservation = mapped;
@@ -299,7 +304,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     }
     if (reservation == MAP_FAILED) {
         if (window_mapping != MAP_FAILED)
-            munmap(window_mapping, UINT64_C(0x100000000));
+            munmap(window_mapping, window_size);
         return MRC_ERR_NOMEM;
     }
     const uint64_t guest_bias =
@@ -315,7 +320,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
             mom_macho_read(image, segment->fileoff, destination,
                            (size_t)segment->filesize);
         if (status != MRC_OK) {
-            release_reservation(reservation, host_span, window_mapping);
+            release_reservation(reservation, host_span, window_mapping, window_size);
             return status;
         }
     }
@@ -357,7 +362,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     size_t page_count = (size_t)(host_span / host_page);
     mom_page_t *pages = calloc(page_count, sizeof(*pages));
     if (!pages) {
-        release_reservation(reservation, host_span, window_mapping);
+        release_reservation(reservation, host_span, window_mapping, window_size);
         return MRC_ERR_NOMEM;
     }
     for (size_t i = 0; i < mom_macho_segment_count(image); i++) {
@@ -414,7 +419,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
                              strerror(saved));
                 }
                 free(pages);
-                release_reservation(reservation, host_span, window_mapping);
+                release_reservation(reservation, host_span, window_mapping, window_size);
                 return failure;
             }
             p = run;
@@ -424,7 +429,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     mom_process_t *process = calloc(1, sizeof(*process));
     if (!process) {
         free(pages);
-        release_reservation(reservation, host_span, window_mapping);
+        release_reservation(reservation, host_span, window_mapping, window_size);
         return MRC_ERR_NOMEM;
     }
     process->reservation = reservation;
@@ -433,6 +438,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
     process->slide = chosen_slide;
     process->window_base = window_mode ? window : 0;
     process->owns_window = owns_window;
+    process->window_size = window_size;
     process->image_path = realpath(mom_macho_path(image), NULL);
     process->guest_base =
         window_mode ? min_address + chosen_slide : min_address;
@@ -471,7 +477,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
         if (window_mode) {
             /* Guest stack VA 0x70000000 inside the rebase window. */
             stack_hint =
-                (void *)(uintptr_t)(window + UINT64_C(0x70000000));
+                (void *)(uintptr_t)(window + stack_guest);
             stack_fixed = 1;
         } else if (guest_32bit) {
             stack_hint = (void *)(uintptr_t)UINT64_C(0x70000000);
@@ -500,7 +506,7 @@ mrc_status_t mom_process_create(const mom_macho_t *image,
         int stub_fixed = 0;
         if (window_mode) {
             stub_hint =
-                (void *)(uintptr_t)(window + UINT64_C(0x71000000));
+                (void *)(uintptr_t)(window + stub_guest_base);
             stub_fixed = 1;
         } else if (guest_32bit) {
             stub_hint = (void *)(uintptr_t)UINT64_C(0x71000000);
@@ -628,7 +634,7 @@ void mom_process_destroy(mom_process_t *process) {
     if (process->stack) munmap(process->stack, process->stack_size);
     if (process->owns_window)
         munmap((void *)(uintptr_t)process->window_base,
-               UINT64_C(0x100000000));
+               process->window_size);
     else if (process->reservation)
         munmap(process->reservation, (size_t)process->host_span);
     free(process->segments);

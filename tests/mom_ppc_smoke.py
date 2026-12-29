@@ -6,19 +6,22 @@ import sys
 import tempfile
 
 def image(wide):
-    insns = [0x38000004, 0x38600001, 0x38801280, 0x38a00007, 0x44000002,
-             0x48000020, 0x38000006, 0x38607fff, 0x44000002,
-             0x48000008, 0x4800000c, 0x38600000, 0x48000008,
-             0x38600001, 0x38000001, 0x44000002, 0x48000000]
+    # PC-relative string pointer, Darwin success skips the cerror branch.
+    insns = [0x38000004, 0x38600001, 0x48000005, 0x7c8802a6,
+             0x38840074, 0x38a00007, 0x44000002, 0x48000020,
+             0x38000006, 0x38607fff, 0x44000002, 0x48000008,
+             0x4800000c, 0x38600000, 0x48000008, 0x38600001,
+             0x38000001, 0x44000002, 0x48000000]
+    base = 0x100001000 if wide else 0x1000
     if wide:
-        seg = struct.pack(">II16sQQQQIIII", 0x19, 72, b"__TEXT", 0x1000,
+        seg = struct.pack(">II16sQQQQIIII", 0x19, 72, b"__TEXT", base,
                           0x1000, 0, 0x1000, 5, 5, 0, 0)
-        thread = struct.pack(">IIIIQ", 5, 320, 5, 76, 0x1200) + bytes(296)
+        thread = struct.pack(">IIIIQ", 5, 320, 5, 76, base+0x200) + bytes(296)
         header = struct.pack(">8I", 0xfeedfacf, 0x01000012, 0, 2, 2, len(seg)+len(thread), 1, 0)
     else:
-        seg = struct.pack(">II16sIIIIIIII", 1, 56, b"__TEXT", 0x1000,
+        seg = struct.pack(">II16sIIIIIIII", 1, 56, b"__TEXT", base,
                           0x1000, 0, 0x1000, 5, 5, 0, 0)
-        thread = struct.pack(">IIII40I", 5, 176, 1, 40, 0x1200, *([0]*39))
+        thread = struct.pack(">IIII40I", 5, 176, 1, 40, base+0x200, *([0]*39))
         header = struct.pack(">7I", 0xfeedface, 18, 0, 2, 2, len(seg)+len(thread), 1)
     data = bytearray(0x1000)
     data[:len(header+seg+thread)] = header+seg+thread
@@ -31,9 +34,13 @@ def main():
         wide = "--ppc64" in sys.argv
         cpu = "ppc64" if wide else "ppc"
         p = pathlib.Path(tmp) / cpu
-        p.write_bytes(image(wide))
-        out = subprocess.check_output([sys.argv[1], "inspect", "--cpu", cpu, str(p)], text=True)
-        assert cpu in out and "0x1200" in out, out
+        thin = image(wide)
+        p.write_bytes(thin)
+        fat = pathlib.Path(tmp) / "fat"
+        fat.write_bytes(struct.pack(">7I", 0xcafebabe, 1, 0x01000012 if wide else 18, 0, 4096, len(thin), 12).ljust(4096, b"\0") + thin)
+        for path in (p, fat):
+            out = subprocess.check_output([sys.argv[1], "inspect", "--cpu", cpu, str(path)], text=True)
+            assert cpu in out and ("0x100001200" if wide else "0x1200") in out, out
         if "--execute" in sys.argv:
             run = subprocess.run([sys.argv[1], "run", "--engine", "unicorn",
                                   "--cpu", cpu, str(p)], capture_output=True, timeout=15)

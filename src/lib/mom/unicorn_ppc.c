@@ -1,4 +1,4 @@
-/* PowerPC32 big-endian Unicorn engine. Darwin BSD calls use r0 and r3-r10;
+/* PowerPC32/64 big-endian Unicorn engine. Darwin BSD calls use r0 and r3-r10;
  * successful calls skip the cerror instruction following sc (XNU PPC ABI).
  * No PPC dylib, Mach message or guest struct translation is implied. */
 #include "mom/fex_backend.h"
@@ -24,7 +24,7 @@ static bool map_page(uc_engine *uc, uc_mem_type type, uint64_t addr, int size,
     (void)type; (void)size; (void)value;
     const mom_fex_config_t *c = ((ppc_cpu_t *)opaque)->c;
     uint64_t page = addr & ~UINT64_C(4095), base, span;
-    if (page > UINT32_MAX ||
+    if ((!((ppc_cpu_t *)opaque)->wide && page > UINT32_MAX) ||
         !mom_process_check_range(c->exec_context, page, 4096, 0))
         return false;
     unsigned prot = UC_PROT_READ;
@@ -103,7 +103,7 @@ fail:
 }
 
 int mom_unicorn_ppc_run(const mom_fex_config_t *c) {
-    if (!c || !c->needs_rebase || !c->entry || c->entry > UINT32_MAX ||
+    if (!c || !c->needs_rebase || !c->entry || (c->guest_cpu_type == MOM_CPU_TYPE_POWERPC && c->entry > UINT32_MAX) ||
         (c->entry & 3) || c->guest_argc < 1 || c->guest_argc > 256 ||
         c->main_entry || c->initializer_count) return -1;
     int wide = c->guest_cpu_type == MOM_CPU_TYPE_POWERPC64;
@@ -114,7 +114,7 @@ int mom_unicorn_ppc_run(const mom_fex_config_t *c) {
     for (int i = 0; i < c->guest_argc; i++) {
         size_t n = strlen(c->guest_argv[i]) + 1;
         if (n > sp) return -1;
-        sp -= (uint32_t)n;
+        sp -= n;
         if (mom_process_write(c->exec_context, sp, c->guest_argv[i], n) != MRC_OK)
             return -1;
         words[i + 1] = sp;
