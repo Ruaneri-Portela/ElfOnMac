@@ -320,7 +320,7 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
       return -9;
     cursor -= length;
     std::memcpy(reinterpret_cast<void *>(cursor), text, length);
-    argv_addresses[i] = cursor - (config->guest_32bit ? config->rebase : 0);
+    argv_addresses[i] = cursor;
   }
   env_addresses.resize(static_cast<size_t>(config->guest_envc));
   for (int i = config->guest_envc - 1; i >= 0; i--) {
@@ -333,7 +333,7 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
       return -9;
     cursor -= length;
     std::memcpy(reinterpret_cast<void *>(cursor), text, length);
-    env_addresses[static_cast<size_t>(i)] = cursor - (config->guest_32bit ? config->rebase : 0);
+    env_addresses[static_cast<size_t>(i)] = cursor;
   }
   cursor &= ~(uint64_t)15;
   if (cursor < config->stack_base)
@@ -365,17 +365,13 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
     stack_words.push_back(0);
     stack_words.push_back(0);
   }
-  uint64_t words_size = stack_words.size() * (config->guest_32bit ? 4 : 8);
+  uint64_t words_size = stack_words.size() * sizeof(uint64_t);
   if (words_size > cursor - config->stack_base)
     return -9;
   initial_sp = (cursor - words_size) & ~(uint64_t)15;
   if (initial_sp < config->stack_base)
     return -9;
-  if (config->guest_32bit) {
-    auto *out = reinterpret_cast<uint32_t *>(initial_sp);
-    for (size_t i=0;i<stack_words.size();i++) out[i]=(uint32_t)stack_words[i];
-    initial_sp -= config->rebase;
-  } else std::memcpy(reinterpret_cast<void *>(initial_sp), stack_words.data(), words_size);
+  std::memcpy(reinterpret_cast<void *>(initial_sp), stack_words.data(), words_size);
   }
 
   uint64_t thread_entry = config->entry;

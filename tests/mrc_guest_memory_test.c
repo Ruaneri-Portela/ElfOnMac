@@ -65,10 +65,9 @@ int main(void) {
     assert(mrc_guest_as_query(as, address, &info) == MRC_OK);
     assert(info.prot == MRC_PROT_READ);
 
-    /* Partial unmap would free host pages shared with neighbouring guest
-     * pages; reject it instead of unmapping them. */
+    /* A complete host page may be trimmed; unsafe subpage cuts still fail. */
     assert(mrc_guest_as_unmap(as, address, MRC_GUEST_PAGE_SIZE) ==
-           MRC_ERR_UNSUPPORTED);
+           (host_page > MRC_GUEST_PAGE_SIZE ? MRC_ERR_UNSUPPORTED : MRC_OK));
     assert(mrc_guest_as_unmap(as, address, 3 * MRC_GUEST_PAGE_SIZE) == MRC_OK);
     assert(mrc_guest_as_mapping_count(as) == 0);
     assert(mrc_guest_as_mapped_bytes(as) == 0);
@@ -103,6 +102,29 @@ int main(void) {
                                 MRC_PROT_READ | MRC_PROT_WRITE) == MRC_OK);
     assert(mrc_guest_as_unmap(as, multi_address, 5 * MRC_GUEST_PAGE_SIZE) ==
            MRC_OK);
+    mrc_guest_as_destroy(as);
+
+    /* Split a mapping, preserving the right fragment's protection and data. */
+    as = mrc_guest_as_create(0);
+    assert(as);
+    multi.size = 3 * host_page + MRC_GUEST_PAGE_SIZE;
+    assert(mrc_guest_as_map(as, &multi, &multi_address) == MRC_OK);
+    uint8_t *data = (uint8_t *)(uintptr_t)multi_address;
+    data[0] = 0x12; data[2*host_page] = 0x34;
+    assert(mrc_guest_as_protect(as, multi_address+2*host_page,
+                               host_page, MRC_PROT_READ) == MRC_OK);
+    assert(mrc_guest_as_unmap(as, multi_address+host_page, host_page) == MRC_OK);
+    assert(mrc_guest_as_mapping_count(as) == 2);
+    assert(mrc_guest_as_mapped_bytes(as) == 2*host_page+MRC_GUEST_PAGE_SIZE);
+    assert(mrc_guest_as_query(as, multi_address+host_page, &info) == MRC_ERR_NOT_FOUND);
+    assert(mrc_guest_as_query(as, multi_address+2*host_page, &info) == MRC_OK);
+    assert(info.address == multi_address+2*host_page && info.prot == MRC_PROT_READ);
+    assert(data[0] == 0x12 && data[2*host_page] == 0x34);
+    assert(mrc_guest_as_unmap(as, multi_address+2*host_page, host_page) == MRC_OK);
+    assert(mrc_guest_as_query(as, multi_address+3*host_page, &info) == MRC_OK);
+    assert(info.prot == (MRC_PROT_READ|MRC_PROT_WRITE));
+    assert(mrc_guest_as_unmap(as, multi_address, multi.size) == MRC_OK);
+    assert(mrc_guest_as_mapping_count(as) == 0 && mrc_guest_as_mapped_bytes(as) == 0);
     mrc_guest_as_destroy(as);
 
     /* 32-bit address spaces reject mappings past 4 GiB up front. */

@@ -85,3 +85,7 @@ ctest --test-dir "build-$(uname -m)" -R 'mom_ppc|mom_unicorn|eom_unicorn|eom_fex
 ```
 
 Fixtures geram Mach-O e ELF sem SDK legado, verificam saída e exit, ramificações de sucesso/erro PPC Darwin e endereços PPC64 acima de 4 GiB. O workflow macOS configura Unicorn nas duas arquiteturas. Testes FEX dependem da compilação do adaptador. Testes adicionados não equivalem a resultados; não há nova validação nativa macOS registrada aqui. Veja [Testes](TESTING.pt-BR.md).
+
+### Núcleo compartilhado
+
+EOM estático e MOM Unicorn utilizam `mrc_initial_stack_build` para vetores de 32/64 bits e endianness do guest. EOM inclui auxv básico (AT_PHDR quando disponível, AT_PAGESZ, AT_ENTRY, IDs e AT_RANDOM), `readv/writev` stdio com conversão de iovec, uname virtual, relógios e IDs. Estes são subconjuntos experimentais, não uma ABI libc completa.

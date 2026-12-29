@@ -66,3 +66,7 @@ ctest --test-dir build -R 'mrc_' --output-on-failure
 2. Thread manager, signal engine and resource manager extraction from EOM.
 3. Thunk engine and hardware backend interfaces.
 4. Move to a standalone `MacRuntimeCore` repository with a versioned ABI.
+
+## Shared initial stack and memory
+
+`mrc/initial_stack.h` centralizes argc, argv, envp and Linux/Darwin trailing vectors in 32/64-bit LE/BE, checking alignment and bounds before writing. The EOM static Unicorn/FEX i386 and MOM Unicorn paths use it. MRC unmap supports trimming and splitting mappings on full host-page boundaries, preserving protection metadata; unsafe subpage cuts are still rejected. Full personality memory/VFS integration remains open.

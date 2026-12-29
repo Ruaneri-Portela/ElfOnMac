@@ -71,6 +71,8 @@ void mrc_guest_as_destroy(mrc_guest_as_t *as);
 mrc_status_t mrc_guest_as_map(mrc_guest_as_t *as,
                               const mrc_mapping_request_t *request,
                               uint64_t *out_address);
+/* Host-page-aligned partial unmaps split or trim mappings. Unmapping the
+ * last guest bytes releases host-page padding. Unsafe subpage cuts fail. */
 mrc_status_t mrc_guest_as_unmap(mrc_guest_as_t *as, uint64_t address,
                                 uint64_t size);
 mrc_status_t mrc_guest_as_protect(mrc_guest_as_t *as, uint64_t address,

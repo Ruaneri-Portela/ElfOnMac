@@ -1,6 +1,6 @@
 # Syscall coverage
 
-**Scope:** the table below describes the existing Linux personality, not the experimental static ELF i386/PPC/PPC64 runner. That runner exposes only exit, stdio read/write and selected IDs; other calls return ENOSYS. See [Engines](ENGINES.md).
+**Scope:** the table below describes the existing Linux personality, not the experimental static ELF i386/PPC/PPC64 runner. That runner exposes exit, stdio read/write/readv/writev, virtual uname, selected clocks and IDs; other calls return ENOSYS. See [Engines](ENGINES.md).
 
 **English** · [Português (BR)](SYSCALL_COVERAGE.pt-BR.md) · [Compatibility](COMPATIBILITY.md)
 

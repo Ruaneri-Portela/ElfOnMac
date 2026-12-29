@@ -197,36 +197,93 @@ mrc_status_t mrc_guest_as_map(mrc_guest_as_t *as,
 
 mrc_status_t mrc_guest_as_unmap(mrc_guest_as_t *as, uint64_t address,
                                 uint64_t size) {
-    if (!as || size == 0) return MRC_ERR_INVALID;
-    if (address & (MRC_GUEST_PAGE_SIZE - 1)) return MRC_ERR_INVALID;
+    if (!as || !size || (address & (MRC_GUEST_PAGE_SIZE - 1)))
+        return MRC_ERR_INVALID;
     size = round_up(size, MRC_GUEST_PAGE_SIZE);
-    if (size == UINT64_MAX || address + size < address) return MRC_ERR_RANGE;
-    uint64_t end = address + size;
-
+    if (size == UINT64_MAX || address > UINT64_MAX - size) return MRC_ERR_RANGE;
+    uint64_t end = address + size, hp = mrc_host_page_size();
+    mrc_status_t status = MRC_OK;
+    uint32_t *split_prot = NULL;
     pthread_mutex_lock(&as->lock);
-    /* Validate first: a partial overlap could not be backed out safely. */
+
+    /* Validate the entire request first, including the 4/16 KiB boundary.
+     * A contiguous unmap can split at most one existing mapping in two. */
     for (size_t i = 0; i < as->count; i++) {
         const mrc_mapping_t *m = &as->mappings[i];
-        if (!ranges_overlap(address, size, m->address, m->size)) continue;
-        if (m->address < address || m->address + m->size > end) {
-            pthread_mutex_unlock(&as->lock);
-            return MRC_ERR_UNSUPPORTED;
+        uint64_t me = m->address + m->size;
+        uint64_t lo = address > m->address ? address : m->address;
+        uint64_t hi = end < me ? end : me;
+        if (lo >= hi) continue;
+        if ((lo & (hp-1)) || (hi != me && (hi & (hp-1)))) {
+            status = MRC_ERR_UNSUPPORTED;
+            goto done;
+        }
+        if (lo > m->address && hi < me) {
+            size_t pages = (size_t)((m->host_size - (hi-m->address))/hp);
+            split_prot = malloc(pages * sizeof(*split_prot));
+            if (!split_prot) { status = MRC_ERR_NOMEM; goto done; }
+            memcpy(split_prot, m->page_prot + (hi-m->address)/hp,
+                   pages * sizeof(*split_prot));
+            if (as->count == as->capacity) {
+                if (as->count >= SIZE_MAX/sizeof(*as->mappings)) {
+                    status = MRC_ERR_NOMEM; goto done;
+                }
+                size_t cap = as->count + 1;
+                mrc_mapping_t *v = realloc(as->mappings, cap*sizeof(*v));
+                if (!v) { status = MRC_ERR_NOMEM; goto done; }
+                as->mappings = v;
+                as->capacity = cap;
+            }
         }
     }
-    size_t out = 0;
-    for (size_t i = 0; i < as->count; i++) {
+
+    /* Update metadata only after each successful host unmap. If the OS
+     * rejects a later range, earlier successful unmaps stay accurately
+     * represented; remaining mappings are untouched. */
+    for (size_t i = 0; i < as->count;) {
         mrc_mapping_t *m = &as->mappings[i];
-        if (ranges_overlap(address, size, m->address, m->size)) {
-            munmap(m->host, (size_t)m->host_size);
-            free(m->page_prot);
-            as->mapped_bytes -= m->size;
+        uint64_t me = m->address + m->size;
+        uint64_t lo = address > m->address ? address : m->address;
+        uint64_t hi = end < me ? end : me;
+        if (lo >= hi) { i++; continue; }
+        uint64_t left = lo-m->address, right = me-hi;
+        uint64_t offset = hi-m->address;
+        uint64_t bytes = right ? hi-lo : m->host_size-left;
+        if (munmap((uint8_t *)m->host+left,(size_t)bytes) != 0) {
+            status = mrc_status_from_errno(errno);
+            goto done;
+        }
+        as->mapped_bytes -= hi-lo;
+        if (left && right) {
+            mrc_mapping_t r = *m;
+            r.address = hi; r.size = right;
+            r.host = (uint8_t *)m->host+offset;
+            r.host_size -= offset;
+            r.page_prot = split_prot; split_prot = NULL;
+            m->size = m->host_size = left;
+            memmove(m+2,m+1,(as->count-i-1)*sizeof(*m));
+            m[1] = r;
+            as->count++; i += 2;
+        } else if (left) {
+            m->size = m->host_size = left;
+            i++;
+        } else if (right) {
+            m->address = hi; m->size = right;
+            m->host = (uint8_t *)m->host+offset;
+            m->host_size -= offset;
+            memmove(m->page_prot,m->page_prot+offset/hp,
+                    (size_t)(m->host_size/hp)*sizeof(*m->page_prot));
+            i++;
         } else {
-            as->mappings[out++] = *m;
+            free(m->page_prot);
+            memmove(m,m+1,(as->count-i-1)*sizeof(*m));
+            as->count--;
         }
     }
-    as->count = out;
+done:
+    free(split_prot);
     pthread_mutex_unlock(&as->lock);
-    return MRC_OK;
+    return status;
 }
 
 mrc_status_t mrc_guest_as_protect(mrc_guest_as_t *as, uint64_t address,

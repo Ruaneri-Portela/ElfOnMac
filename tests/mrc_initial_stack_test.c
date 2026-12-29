@@ -19,10 +19,10 @@ int main(void) {
         mrc_initial_stack_t s={.low=m.base,.top=m.base+sizeof(m.data),.word_size=w,.big_endian=be,.argc=2,.envc=1,.tail_count=4,.argv=argv,.envp=envp,.tail=tail,.write=copy,.context=&m};
         uint64_t sp=0; assert(!mrc_initial_stack_build(&s,&sp)); assert(!(sp&15));
         assert(get(&m,sp,w,be)==2);
-        assert(!strcmp((char*)m.data+get(&m,sp+w,w,be)-m.base,"guest"));
-        assert(!strcmp((char*)m.data+get(&m,sp+2*w,w,be)-m.base,"arg"));
+        assert(!strcmp((char*)m.data+(get(&m,sp+w,w,be)-m.base),"guest"));
+        assert(!strcmp((char*)m.data+(get(&m,sp+2*w,w,be)-m.base),"arg"));
         assert(get(&m,sp+3*w,w,be)==0);
-        assert(!strcmp((char*)m.data+get(&m,sp+4*w,w,be)-m.base,"A=B"));
+        assert(!strcmp((char*)m.data+(get(&m,sp+4*w,w,be)-m.base),"A=B"));
         assert(get(&m,sp+5*w,w,be)==0 && get(&m,sp+6*w,w,be)==6 && get(&m,sp+7*w,w,be)==4096);
         assert(get(&m,sp+8*w,w,be)==0 && get(&m,sp+9*w,w,be)==0);
         unsigned before=m.writes; s.low=s.top-8; assert(mrc_initial_stack_build(&s,&sp)); assert(m.writes==before);

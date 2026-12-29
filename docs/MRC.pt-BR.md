@@ -71,3 +71,7 @@ ctest --test-dir build -R 'mrc_' --output-on-failure
 2. Extração de thread manager, signal engine e resource manager do EOM.
 3. Thunk engine e interfaces de backend de hardware.
 4. Migrar para um repositório `MacRuntimeCore` próprio com ABI versionada.
+
+## Pilha inicial compartilhada e memória
+
+`mrc/initial_stack.h` centraliza argc, argv, envp e vetor final Linux/Darwin em 32/64 bits, LE/BE, com alinhamento e limites verificados antes das escritas. Os caminhos EOM estático Unicorn/FEX i386 e MOM Unicorn usam esse componente. O gerenciador MRC suporta recorte e divisão de mapeamentos ao desmapear páginas host inteiras, preservando proteções e metadados dos fragmentos; cortes inseguros de subpágina continuam rejeitados. A integração completa do MRC com VFS/memória das personalidades continua em aberto.
