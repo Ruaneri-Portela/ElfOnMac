@@ -9,7 +9,7 @@
  *
  * An engine owns instruction execution for one guest ISA; a personality
  * owns the operating-system ABI on top. Keeping them separate lets the
- * same Linux or Darwin personality run on the native backend, FEX or HVF.
+ * same Linux or Darwin personality run on native, FEX, Unicorn or HVF.
  */
 
 typedef enum mrc_engine_kind {

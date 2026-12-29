@@ -17,7 +17,8 @@ add_library(mrc SHARED
   src/lib/mrc/log.c
   src/lib/mrc/platform.c
   src/lib/mrc/hardware.c
-  src/lib/mrc/guest_memory.c)
+  src/lib/mrc/guest_memory.c
+  src/lib/mrc/initial_stack.c)
 target_include_directories(mrc PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_features(mrc PUBLIC c_std_11)
 target_link_libraries(mrc PUBLIC Threads::Threads)

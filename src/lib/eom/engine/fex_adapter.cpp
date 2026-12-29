@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE 1
 
 #include "eom/fex_backend.h"
+#include "mrc/initial_stack.h"
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
@@ -276,6 +277,33 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
       config->guest_argc < 0 || config->guest_envc < 0 ||
       config->guest_argc > 4096 || config->guest_envc > 4096)
     return -8;
+  uint64_t initial_sp = 0;
+  if (config->guest_32bit) {
+    if (!config->needs_rebase || config->stack_base < config->rebase ||
+        config->stack_pointer < config->rebase || config->guest_argc < 1)
+      return -8;
+    mrc_initial_stack_t stack{};
+    stack.low = config->stack_base - config->rebase;
+    stack.top = config->stack_pointer - config->rebase;
+    stack.word_size = 4;
+    stack.argc = config->guest_argc;
+    stack.argv = config->guest_argv;
+    stack.envc = config->guest_envc;
+    stack.envp = config->guest_envp;
+    const uint64_t empty_auxv[] = {0,0};
+    stack.tail = config->guest_auxv ? config->guest_auxv : empty_auxv;
+    stack.tail_count = config->guest_auxv ? config->guest_auxv_words : 2;
+    if (stack.tail_count < 2 || (stack.tail_count & 1) ||
+        stack.tail_count > 4096 || stack.tail[stack.tail_count-2] != 0) return -10;
+    stack.context = const_cast<eom_fex_config_t *>(config);
+    stack.write = [](void *opaque,uint64_t addr,const void *buf,size_t len)->int {
+      auto *c=static_cast<eom_fex_config_t *>(opaque);
+      uint64_t low=c->stack_base-c->rebase, top=c->stack_pointer-c->rebase;
+      if(addr<low||addr>top||len>top-addr)return -1;
+      std::memcpy(reinterpret_cast<void *>(c->rebase+addr),buf,len);return 0;
+    };
+    if (mrc_initial_stack_build(&stack,&initial_sp)) return -9;
+  } else {
   uint64_t cursor = config->stack_pointer;
   std::vector<uint64_t> argv_addresses;
   std::vector<uint64_t> env_addresses;
@@ -340,7 +368,7 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
   uint64_t words_size = stack_words.size() * (config->guest_32bit ? 4 : 8);
   if (words_size > cursor - config->stack_base)
     return -9;
-  uint64_t initial_sp = (cursor - words_size) & ~(uint64_t)15;
+  initial_sp = (cursor - words_size) & ~(uint64_t)15;
   if (initial_sp < config->stack_base)
     return -9;
   if (config->guest_32bit) {
@@ -348,6 +376,7 @@ extern "C" int eom_fex_run(const eom_fex_config_t *config) {
     for (size_t i=0;i<stack_words.size();i++) out[i]=(uint32_t)stack_words[i];
     initial_sp -= config->rebase;
   } else std::memcpy(reinterpret_cast<void *>(initial_sp), stack_words.data(), words_size);
+  }
 
   uint64_t thread_entry = config->entry;
   auto *thread = context->CreateThread(thread_entry, initial_sp, nullptr);

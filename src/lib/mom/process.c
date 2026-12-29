@@ -736,6 +736,10 @@ uint64_t mom_process_stack_top(const mom_process_t *process) {
     return process->window_base ? host_sp - process->window_base : host_sp;
 }
 
+uint64_t mom_process_stack_size(const mom_process_t *process) {
+    return process ? process->stack_size : 0;
+}
+
 uint64_t mom_process_user_stack_top(const mom_process_t *process) {
     if (!process || !process->stack) return 0;
     uint64_t host_top =

@@ -36,6 +36,8 @@ eom_regression(mrc_core mrc_core_test.c)
 target_link_libraries(mrc_core_test PRIVATE mrc)
 eom_regression(mrc_guest_memory mrc_guest_memory_test.c)
 target_link_libraries(mrc_guest_memory_test PRIVATE mrc)
+eom_regression(mrc_initial_stack mrc_initial_stack_test.c)
+target_link_libraries(mrc_initial_stack_test PRIVATE mrc)
 
 if(APPLE AND TARGET mom)
   add_test(NAME mom_cli_options

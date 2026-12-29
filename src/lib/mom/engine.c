@@ -587,8 +587,8 @@ static void fex_invalidate_code(void *context, uint64_t address, uint64_t size) 
 
 static uint32_t fex_capabilities(void *context) {
     (void)context;
-    return MRC_ENGINE_CAP_JIT | MRC_ENGINE_CAP_32BIT_GUEST |
-           MRC_ENGINE_CAP_CODE_INVALIDATION;
+    /* interrupt/invalidate_code are currently stubs: do not advertise them. */
+    return MRC_ENGINE_CAP_JIT | MRC_ENGINE_CAP_32BIT_GUEST;
 }
 
 static void fex_destroy(void *context) {

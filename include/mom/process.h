@@ -73,6 +73,7 @@ mrc_status_t mom_process_write(const mom_process_t *process, uint64_t address,
 uint64_t mom_process_stack_top(const mom_process_t *process);
 /* Guest virtual address of the top of the process stack region. */
 uint64_t mom_process_user_stack_top(const mom_process_t *process);
+uint64_t mom_process_stack_size(const mom_process_t *process);
 /* Temporarily change host-page protection inside the image (used by dyld
  * binding). Restoring uses the recorded per-page guest protection. */
 mrc_status_t mom_process_set_writable(mom_process_t *process, uint64_t address,

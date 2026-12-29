@@ -4,6 +4,7 @@
 #include "mom/fex_backend.h"
 #include "mom/process.h"
 #include "mom/macho.h"
+#include "mrc/initial_stack.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,8 +35,8 @@ static bool map_page(uc_engine *uc, uc_mem_type type, uint64_t addr, int size,
                           (void *)(uintptr_t)(c->rebase + page)) == UC_ERR_OK;
 }
 
-static void store_be(uint8_t *out, uint64_t v, unsigned width) {
-    for (unsigned i = 0; i < width; i++) out[width - 1 - i] = (uint8_t)(v >> (8 * i));
+static int stack_write(void *context,uint64_t addr,const void *buf,size_t len) {
+    return mom_process_write(context,addr,buf,len)!=MRC_OK;
 }
 static uc_err read_reg(uc_engine *uc, int wide, int reg, uint64_t *v) {
     uint32_t small = 0;
@@ -108,23 +109,12 @@ int mom_unicorn_ppc_run(const mom_fex_config_t *c) {
         c->main_entry || c->initializer_count) return -1;
     int wide = c->guest_cpu_type == MOM_CPU_TYPE_POWERPC64;
     unsigned width = wide ? 8 : 4;
-    uint64_t sp = c->stack_pointer, words[260] = {0};
-    uint8_t frame[sizeof(words)];
-    words[0] = (uint32_t)c->guest_argc;
-    for (int i = 0; i < c->guest_argc; i++) {
-        size_t n = strlen(c->guest_argv[i]) + 1;
-        if (n > sp) return -1;
-        sp -= n;
-        if (mom_process_write(c->exec_context, sp, c->guest_argv[i], n) != MRC_OK)
-            return -1;
-        words[i + 1] = sp;
-    }
-    size_t count = (size_t)c->guest_argc + 4; /* argc argv NULL envp NULL apple NULL */
-    size_t size = count * width;
-    if (sp < size) return -1;
-    sp = (sp - size) & ~UINT64_C(15);
-    for (size_t i = 0; i < count; i++) store_be(frame + i * width, words[i], width);
-    if (mom_process_write(c->exec_context, sp, frame, size) != MRC_OK) return -1;
+    uint64_t sp=0, apple[]={0};
+    uint64_t low=mom_process_user_stack_top(c->exec_context)-mom_process_stack_size(c->exec_context);
+    mrc_initial_stack_t stack={.low=low,.top=c->stack_pointer,.word_size=width,.big_endian=1,
+        .argc=(size_t)c->guest_argc,.argv=(const char *const *)c->guest_argv,
+        .tail_count=1,.tail=apple,.write=stack_write,.context=c->exec_context};
+    if(mrc_initial_stack_build(&stack,&sp))return -1;
     uc_engine *uc = NULL;
     uc_err rc = uc_open(UC_ARCH_PPC, (wide ? UC_MODE_PPC64 : UC_MODE_PPC32) | UC_MODE_BIG_ENDIAN, &uc);
     if (rc) { fprintf(stderr, "mom: PPC Unicorn: %s\n", uc_strerror(rc)); return -1; }

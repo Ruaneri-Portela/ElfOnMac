@@ -2,6 +2,7 @@
  * Rosetta. The loader, address space and Darwin services stay in MOM. */
 #include "mom/fex_backend.h"
 #include "mom/process.h"
+#include "mrc/initial_stack.h"
 #include <stdio.h>
 #include <string.h>
 #include <unicorn/unicorn.h>
@@ -113,23 +114,20 @@ static int execute(uc_engine *uc, i386_cpu_t *cpu, uint32_t pc, uint32_t sp,
     }
 }
 
+static int stack_write(void *context,uint64_t addr,const void *buf,size_t len) {
+    return mom_process_write(context,addr,buf,len)!=MRC_OK;
+}
+
 int mom_rosetta_i386_run(const mom_fex_config_t *c) {
-    if (!c->needs_rebase || c->guest_argc < 1 || c->guest_argc > 256) return -1;
-    uint32_t sp = c->stack_pointer, words[261] = {0};
-    words[0] = c->guest_argc;
-    for (int i = 0; i < c->guest_argc; ++i) {
-        size_t len = strlen(c->guest_argv[i]) + 1;
-        if (len > sp) return -1;
-        sp -= len;
-        if (mom_process_write(c->exec_context, sp, c->guest_argv[i], len) != MRC_OK)
-            return -1;
-        words[1 + i] = sp;
-    }
-    size_t bytes = (c->guest_argc + 4) * 4;
-    sp = (sp - bytes) & ~15u;
-    if (mom_process_write(c->exec_context, sp, words, bytes) != MRC_OK) return -1;
-    uint32_t argv = sp + 4, envp = argv + (c->guest_argc + 1) * 4;
-    uint32_t frame[] = {c->return_stub - c->rebase, words[0], argv, envp, envp + 4};
+    if (!c || !c->needs_rebase || c->guest_argc < 1 || c->guest_argc > 256) return -1;
+    uint64_t low=mom_process_user_stack_top(c->exec_context)-mom_process_stack_size(c->exec_context);
+    uint64_t wide_sp=0, apple[]={0};
+    mrc_initial_stack_t stack={.low=low,.top=c->stack_pointer,.word_size=4,
+        .argc=(size_t)c->guest_argc,.argv=(const char *const *)c->guest_argv,
+        .tail_count=1,.tail=apple,.write=stack_write,.context=c->exec_context};
+    if(mrc_initial_stack_build(&stack,&wide_sp))return -1;
+    uint32_t sp=(uint32_t)wide_sp, argv=sp+4, envp=argv+(c->guest_argc+1)*4;
+    uint32_t frame[]={c->return_stub-c->rebase,(uint32_t)c->guest_argc,argv,envp,envp+4};
     if (c->main_entry && !c->kernel_entry) {
         sp -= sizeof(frame);
         if (mom_process_write(c->exec_context, sp, frame, sizeof(frame)) != MRC_OK)
