@@ -66,18 +66,21 @@ static int x18_enabled(void) {
 #endif
 }
 
+/* Signal entry can interrupt a host getenv holding Darwin's environment lock. */
+static int x18_trace, x18_direct_tp;
+
 static void x18_set(int enable) {
 #ifdef EOM_X18_ABI_API
   /* Toggling to the state the thread already has traps (brk #1) inside the
    * API, so only call it on an actual transition. */
   if (!custom_api())
     return;
-  if (getenv("EOM_X18_TRACE"))
+  if (x18_trace)
     fprintf(stderr, "[X18DBG] pid=%d want=%d now=%d tp=%#lx depth=%u\n", (int)getpid(), enable,
             (int)os_custom_x18_abi_enabled(), (unsigned long)eom_read_tpidr(), x18_depth);
   /* EOM_X18_DIRECT_TP: the mode is the high bit of TPIDR_EL0; flip it without
    * entering the kernel, which removes the racy brk of the public API. */
-  if (getenv("EOM_X18_DIRECT_TP")) {
+  if (x18_direct_tp) {
     uintptr_t tp = eom_read_tpidr();
     uintptr_t mode = (uintptr_t)1 << 48;
     uintptr_t want = enable ? tp | mode : tp & ~mode;
@@ -253,6 +256,8 @@ int eom_x18_configure(const char *choice) {
    * the CLI still overrides it before the guest starts. */
   if (x18_strategy >= 0 && !choice)
     return 0;
+  x18_trace = getenv("EOM_X18_TRACE") != NULL;
+  x18_direct_tp = getenv("EOM_X18_DIRECT_TP") != NULL;
   if (!choice)
     choice = getenv("EOM_X18_MODE");
   if (!choice && getenv("EOM_X18_ABI") && !strcmp(getenv("EOM_X18_ABI"), "1"))

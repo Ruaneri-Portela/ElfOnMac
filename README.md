@@ -174,6 +174,7 @@ executables.
 | Guide | English | Português |
 | --- | --- | --- |
 | Build, options and runtime configuration | [Usage](docs/USAGE.md) | [Uso](docs/USAGE.pt-BR.md) |
+| Linux `defconfig` and `menuconfig` on Alpine ARM64 | [Kernel sources](docs/USAGE.md#alpine-arm64-linux-kernel-sources) | [Fontes do kernel](docs/USAGE.pt-BR.md#alpine-arm64-fontes-do-kernel-linux) |
 | Runtime architecture | [Architecture](docs/ARCHITECTURE.md) | [Arquitetura](docs/ARCHITECTURE.pt-BR.md) |
 | ELF entry and ABI | [Process startup](docs/PROCESS_STARTUP.md) | [Inicialização](docs/PROCESS_STARTUP.pt-BR.md) |
 | Support and limitations | [Compatibility](docs/COMPATIBILITY.md) | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) |

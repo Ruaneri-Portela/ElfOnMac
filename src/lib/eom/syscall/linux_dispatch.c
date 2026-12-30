@@ -1342,6 +1342,8 @@ static tls_guard_t tls_guard_enter(void) {
  * while its thread is in Darwin's execute mode. */
 int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
   ucontext_t *uc = ctx;
+  if ((sig != SIGBUS && sig != SIGSEGV) || !info || !uc || !uc->uc_mcontext)
+    return 0;
   if (getenv("EOM_DEBUG_ABORT")) {
     fprintf(stderr, "[JITENTRY] sig=%d addr=%p esr=%#x mc=%p depth=%d supp=%d\n", sig,
             info ? info->si_addr : 0,
@@ -1349,8 +1351,6 @@ int eom_guest_jit_write_fault(int sig, siginfo_t *info, void *ctx) {
             (void *)(uc ? uc->uc_mcontext : 0), g_jit_wp_depth,
             pthread_jit_write_protect_supported_np());
   }
-  if ((sig != SIGBUS && sig != SIGSEGV) || !info || !uc || !uc->uc_mcontext)
-    return 0;
   const uint32_t esr = uc->uc_mcontext->__es.__esr;
   /* Lower-EL data abort, write, permission fault at any translation level. */
   if ((esr & 0xfc00007cu) != 0x9000004cu) {
@@ -3627,7 +3627,7 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info, ucontext_t *u
     }
   }
   uintptr_t module_off = 0;
-  if (!lo || hi <= lo || far < lo || far >= hi || !eom_module_name((uintptr_t)pc, &module_off))
+  if (!lo || hi <= lo || far < lo || far >= hi)
     return 0;
   int64_t bias = guest_bias();
   if (bias <= 0 || far > UINT64_MAX - (uint64_t)bias)
@@ -3636,6 +3636,16 @@ static int eom_recover_raw_image_pointer(int sig, siginfo_t *info, ucontext_t *u
   uint64_t mapped_lo = lo + (uint64_t)bias;
   uint64_t mapped_hi = hi + (uint64_t)bias;
   if (fixed < mapped_lo || fixed >= mapped_hi)
+    return 0;
+  /* A sparse callback table may contain an isolated absolute function
+   * pointer. Rebase only an instruction fetch from a guest call site. */
+  if (pc == far && !(pc & 3) && (uc->uc_mcontext->__es.__esr >> 26) == 0x20 &&
+      arch_is_exec_addr(pc) && eom_module_name(uc->uc_mcontext->__ss.__lr, &module_off) &&
+      eom_module_name(fixed, &module_off)) {
+    uc->uc_mcontext->__ss.__pc = fixed;
+    return 1;
+  }
+  if (!eom_module_name((uintptr_t)pc, &module_off))
     return 0;
   static unsigned recoveries;
   if (recoveries >= 100000)
@@ -4158,6 +4168,7 @@ static void bridge_scope_restore(struct bridge_scope *scope) {
   g_bridge_lu_cur = scope->previous_lu;
   --*scope->depth;
 }
+static int g_sig_debug;
 static void jit_reserve_below_sp(uintptr_t isp, struct bridge_scope *scope) {
 #if defined(__aarch64__) || defined(__arm64__)
   extern uintptr_t *eom_jit_existing_cursor(void);
@@ -4173,7 +4184,7 @@ static void jit_reserve_below_sp(uintptr_t isp, struct bridge_scope *scope) {
   uintptr_t want = (isp - 0x8000) & ~(uintptr_t)0xf;
   if (old > want)
     *cursor = want;
-  if (getenv("ELFONMAC_DEBUG"))
+  if (g_sig_debug)
     fprintf(stderr, "[BRIDGE] reserve cursor %#llx -> %#llx (isp=%#llx)\n", (unsigned long long)old,
             (unsigned long long)*cursor, (unsigned long long)isp);
 #else
@@ -4192,8 +4203,10 @@ static int g_last_sig_valid;
  * interrupted thread holds libc's environment lock aborts the process
  * (seen as a recursive os_unfair_lock abort). Cache the debug switches
  * before the bridge handler can run; refreshed when it is installed. */
-static int g_sig_debug;
 static int g_sig_debug_x18;
+static int g_sig_debug_sig;
+static int g_sig_debug_abort;
+static int g_trace_unhandled;
 static int g_sig_guard_uctx;
 static int g_sig_skip_handler;
 static const char *g_sig_hw_watch_tpoff;
@@ -4201,6 +4214,9 @@ static const char *g_sig_hw_watch_tpoff;
 static void sig_bridge_cache_env(void) {
   g_sig_debug = getenv("ELFONMAC_DEBUG") != NULL;
   g_sig_debug_x18 = getenv("EOM_DEBUG_X18") != NULL;
+  g_sig_debug_sig = getenv("EOM_DEBUG_SIG") != NULL;
+  g_sig_debug_abort = getenv("EOM_DEBUG_ABORT") != NULL;
+  g_trace_unhandled = getenv("EOM_TRACE_UNHANDLED") != NULL;
   g_sig_guard_uctx = getenv("EOM_GUARD_UCTX") != NULL;
   g_sig_skip_handler = getenv("EOM_SKIP_HANDLER") != NULL;
   g_sig_hw_watch_tpoff = getenv("EOM_HW_WATCH_TPOFF");
@@ -4411,7 +4427,7 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
               g_guest_tid, lsig);
   }
 #if defined(__aarch64__) || defined(__arm64__)
-  if (getenv("EOM_DEBUG_ABORT") &&
+  if (g_sig_debug_abort &&
       (sig == SIGTRAP || sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGABRT)) {
     ucontext_t *uc = uctx;
     uintptr_t pc = uc->uc_mcontext->__ss.__pc, off = 0;
@@ -4630,6 +4646,15 @@ void eom_sig_bridge(int sig, siginfo_t *info, void *uctx) {
     return;
   }
 #if defined(__aarch64__) || defined(__arm64__)
+  if (g_trace_unhandled && (sig == SIGBUS || sig == SIGSEGV)) {
+    ucontext_t *uc = uctx;
+    uintptr_t pc = uc->uc_mcontext->__ss.__pc, off = 0;
+    const char *mod = eom_module_name(pc, &off);
+    fprintf(stderr, "[UNHANDLED] pid=%d %s+%#lx pc=%#lx far=%p lr=%#llx bias=%#llx x18=%#llx x0=%#llx\n",
+            getpid(), mod ? mod : "?", off, pc, info ? info->si_addr : NULL,
+            uc->uc_mcontext->__ss.__lr, (unsigned long long)guest_bias(),
+            uc->uc_mcontext->__ss.__x[18], uc->uc_mcontext->__ss.__x[0]);
+  }
   if (g_sig_debug &&
       (sig == 11 || sig == 10 || sig == 4 || sig == 7 || sig == 8 || sig == 6)) {
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -5159,7 +5184,7 @@ static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
   ucontext_t *uc = (ucontext_t *)uctx;
   uint64_t before = uc && uc->uc_mcontext ? uc->uc_mcontext->__ss.__x[18] : 0;
   struct eom_x18_signal_state state = eom_x18_signal_enter();
-  if (getenv("EOM_DEBUG_SIG") &&
+  if (g_sig_debug_sig &&
       (sig == 11 || sig == 10 || sig == 4 || sig == 5)) { /* Darwin SEGV/BUS/ILL/TRAP */
     uintptr_t hoff = 0, poff = 0;
     /* g_sigslots is indexed by the Linux signal number, but this handler is
@@ -5180,7 +5205,7 @@ static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
 #endif
   eom_sig_bridge(sig, info, uctx);
 #if defined(__aarch64__) || defined(__arm64__)
-  if (getenv("EOM_DEBUG_SIG") &&
+  if (g_sig_debug_sig &&
       (sig == 11 || sig == 10 || sig == 4 || sig == 5)) { /* Darwin SEGV/BUS/ILL/TRAP */
     uintptr_t poff = 0;
     const char *pm =
@@ -5193,7 +5218,7 @@ static void eom_sig_bridge_x18(int sig, siginfo_t *info, void *uctx) {
             (unsigned long long)poff);
   }
   eom_x18_signal_leave(state);
-  if (getenv("EOM_DEBUG_X18") && uc && uc->uc_mcontext) {
+  if (g_sig_debug_x18 && uc && uc->uc_mcontext) {
     /* The kernel restores this context; a changed x18 would hand the guest a
      * different value than the one the interrupted instruction sequence set. */
     uint64_t after = uc->uc_mcontext->__ss.__x[18];
@@ -9871,8 +9896,19 @@ long hook_read_g(int fd, void *buf, size_t n) {
           }
           if (g_guest_sig_interrupt && g_guest_sig_interrupt())
             return fail(4); /* HVF: pending signal without SA_RESTART */
-          struct pollfd p = {fd, POLLIN, 0};
-          int pr = poll(&p, 1, 50);
+          int pr;
+          /* Darwin poll misses EOF on drained named FIFOs (GNU make
+           * jobserver). select reports the final read as ready. */
+          if (S_ISFIFO(st.st_mode) && fd < FD_SETSIZE) {
+            fd_set readers;
+            FD_ZERO(&readers);
+            FD_SET(fd, &readers);
+            struct timeval tv = {0, 50000};
+            pr = select(fd + 1, &readers, NULL, NULL, &tv);
+          } else {
+            struct pollfd p = {fd, POLLIN, 0};
+            pr = poll(&p, 1, 50);
+          }
           if (pr < 0 && errno == EINTR && elf_debug())
             fprintf(stderr, "[READ] poll EINTR pending=%d\n",
                     g_guest_sig_interrupt ? g_guest_sig_interrupt() : -1);

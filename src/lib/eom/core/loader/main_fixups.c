@@ -9,6 +9,13 @@
 #include <string.h>
 #include <unistd.h>
 
+static int printable_bytes(const uint8_t *p, size_t len) {
+  for (size_t i = 0; i < len; i++)
+    if (p[i] < 0x20 || p[i] > 0x7e)
+      return 0;
+  return 1;
+}
+
 static int eom_cmp_u64(const void *a, const void *b) {
   uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
   return (x > y) - (x < y);
@@ -27,13 +34,24 @@ static size_t eom_jump_table_span(const uint32_t *code, size_t adrp_k,
   unsigned shift = ((load_ins >> 12) & 1) ? (size == 4 ? 2u : size == 2 ? 1u : 0u)
                                           : 0u;
   size_t scale = (size_t)1 << shift;
+  /* A forward b.ls can skip a whole default block containing another
+   * comparison of the same register. Prefer the edge into the table. */
+  size_t fallthrough = 0;
   for (size_t z = adrp_k; z-- > 0 && adrp_k - z <= 12;) {
     uint32_t ins = code[z];
     if ((ins & 0xFFC00000u) == 0x71000000u /* subs imediato */ &&
-        ((ins >> 5) & 31) == rm && (ins & 31) == 31 /* cmp */)
-      return ((size_t)((ins >> 10) & 0xFFFu) + 1) * scale;
+        ((ins >> 5) & 31) == rm && (ins & 31) == 31 /* cmp */) {
+      size_t span = ((size_t)((ins >> 10) & 0xFFFu) + 1) * scale;
+      uint32_t branch = code[z + 1];
+      size_t target = z + 1 + ((branch >> 5) & 0x7ffffu);
+      if ((branch & 0xff00001fu) == 0x54000009u &&
+          target <= adrp_k && adrp_k - target <= 2)
+        return span;
+      if (!fallthrough && (size != 1 || (branch & 0xff00001fu) == 0x54000008u))
+        fallthrough = span;
+    }
   }
-  return 0;
+  return fallthrough;
 }
 
 /* Registra [start, start+span) como regiao lida por cargas estreitas
@@ -235,6 +253,10 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
         }
       }
     }
+    /* Large compiler frontends export tens of thousands of symbols.
+     * Keep sym_tab_val in ELF index order for relocation processing. */
+    if (n_sym_vas)
+      qsort(sym_vas, n_sym_vas, sizeof(*sym_vas), eom_cmp_u64);
     if (getenv("ELFONMAC_FIXDBG"))
       fprintf(stderr, "[FIX] dynsym defined=%zu obj8=%zu objs=%zu nobits=%zu\n", n_sym_vas,
               n_obj8_vas, n_obj, n_nobits);
@@ -265,7 +287,8 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
   size_t n_narrow_tables = 0, cap_narrow_tables = 0;
   size_t narrow_skipped = 0;
 #define EOM_NARROW_INDEXED(ins)                                      \
-  ((((ins) & 0xFFE00000u) == 0x78600000u) /* ldrh  reg */            \
+  ((((ins) & 0xFFE00C00u) == 0x38600800u) /* ldrb  reg */            \
+   || (((ins) & 0xFFE00000u) == 0x78600000u) /* ldrh  reg */         \
    || (((ins) & 0xFFE00000u) == 0x78A00000u) /* ldrsh reg */         \
    || (((ins) & 0xFFE00000u) == 0xB8A00000u)) /* ldrsw reg */
   if (has_interp && eh->e_shoff && eh->e_shentsize == sizeof(Elf64_Shdr)) {
@@ -317,7 +340,8 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
             uint64_t tgt = page + imm12;
             for (size_t m = j + 1; m < nins && m <= j + 6; m++) {
               uint32_t n3 = code[m];
-              if (EOM_NARROW_INDEXED(n3) && ((n3 >> 5) & 31) == rd2) {
+              if (EOM_NARROW_INDEXED(n3) && ((n3 >> 5) & 31) == rd2 &&
+                  ((n3 >> 30) != 0 || (j == k + 1 && m == j + 1))) {
                 /* So trate como tabela de saltos se o valor lido virar
                  * alvo de um salto indireto logo em seguida (idioma
                  * adr/add sbfm/br). */
@@ -581,17 +605,30 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
            * tambem quando ha vizinhos-ponteiro: so um alvo executavel
            * pode ser um ponteiro de verdade nesse caso (uma string como
            * "FLT\\0" aponta para .rodata e nao pode ser endereco de codigo). */
-          if ((!neighbor_ptr || !arch_is_exec_addr(v)) && !writable &&
+          /* Short strings in literal pools (including GCC constraints)
+           * can look like aligned code pointers. Check for a continuing
+           * string or a neighboring literal longer than a low address. */
+          if (!writable && !strncmp(name, ".rodata", 7) && !(v >> 24) &&
+              printable_bytes(seg + off, 3) &&
+              ((off >= 4 && printable_bytes(seg + off - 4, 4)) ||
+               (off >= 8 && printable_bytes(seg + off - 8, 4)) ||
+               (off + 12 <= sh.sh_size && printable_bytes(seg + off + 8, 4))))
+            continue;
+          if ((!neighbor_ptr || (v & 3) || !arch_is_exec_addr(v)) && !writable &&
               !strncmp(name, ".rodata", 7)) {
             /* Se o valor aponta para uma string imprimivel valida, ele e um
              * ponteiro para string, nao um literal empacotado tipo "GiB". */
             int target_string = 0;
-            if (v >= vmin && v < vmax) {
+            /* A suffix in .dynstr is not evidence for a literal pointer. */
+            if (v >= sh.sh_addr && v - sh.sh_addr < sh.sh_size) {
               const unsigned char *tp =
                   (const unsigned char *)((uint8_t *)base + (v - lo));
               int tn = 0;
-              while (tn < 48 && tp[tn] >= 0x20 && tp[tn] <= 0x7e) tn++;
-              if (tn > 1 && tn < 48 && tp[tn] == 0) target_string = 1;
+              size_t left = sh.sh_size - (v - sh.sh_addr);
+              while (tn < 48 && (size_t)tn < left && tp[tn] >= 0x20 && tp[tn] <= 0x7e)
+                tn++;
+              if (tn > 1 && tn < 48 && (size_t)tn < left && tp[tn] == 0)
+                target_string = 1;
             }
             const unsigned char *bytes = (const unsigned char *)&v;
             size_t n = 0;
@@ -651,11 +688,8 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
                           array_ptr_slots[off / sizeof(uint64_t)];
             /* Simbolo definido exato identifica um ponteiro em qualquer
              * secao (inclusive .rodata com vtables/tabelas const). */
-            int dyn_ptr = 0;
-            if (!ptr_section) {
-              for (size_t k = 0; k < n_sym_vas; k++)
-                if (v == sym_vas[k]) { dyn_ptr = 1; break; }
-            }
+            int dyn_ptr = !ptr_section && n_sym_vas &&
+                          bsearch(&v, sym_vas, n_sym_vas, sizeof(*sym_vas), eom_cmp_u64);
             if (dyn_ptr)
               sym_ptr = 1;
             if (writable && !ptr_section) {
@@ -763,6 +797,15 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
             /* Um valor de .text isolado em .rodata (sem vizinhos que sejam
              * ponteiros da imagem) e tipicamente um campo empacotado, nao um
              * ponteiro de codigo. */
+            /* Sparse descriptors can hold a single BSS pointer and a
+             * length. Rebase before callees derive independent end pointers. */
+            if (isolated && !(v & 7)) {
+              for (size_t k = 0; k < n_nobits; k++)
+                if (v >= nobits_va[k] && v - nobits_va[k] < nobits_sz[k]) {
+                  isolated = 0;
+                  break;
+                }
+            }
             if (!writable && (isolated || arch_is_exec_addr(v)) &&
                 !code_ptr && !dyn_ptr)
               continue;
@@ -782,12 +825,6 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
       fprintf(stderr, "[FIX] narrow tables=%zu skipped=%zu base=%p bias=%#llx\n",
               n_narrow_tables / 2, narrow_skipped, base,
               (unsigned long long)bias);
-    free(narrow_tables);
-    narrow_tables = NULL;
-    n_narrow_tables = cap_narrow_tables = 0;
-    free(ref_slots);
-    ref_slots = NULL;
-    n_ref_slots = cap_ref_slots = 0;
   } else if (do_fixup) {
     for (int i = 0; i < eh->e_phnum; i++) {
       Elf64_Phdr ph;
@@ -808,6 +845,14 @@ size_t eom_fixup_main_image(int fd, const Elf64_Ehdr *eh, uint8_t *base,
       }
     }
   }
+  free(sym_vas);
+  free(obj8_vas);
+  free(obj_va);
+  free(obj_sz);
+  free(sym_tab_val);
+  free(reloc_slots);
+  free(narrow_tables);
+  free(ref_slots);
   return fixed_up;
 }
 

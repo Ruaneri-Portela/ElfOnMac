@@ -142,6 +142,29 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
 
 The runtime probe considers standard library directories, `LD_LIBRARY_PATH` and RPATH/RUNPATH with `$ORIGIN`; unknown tokens and loader-cache-only paths are not fully modeled. Prefer a matching Linux interpreter/libc for broader support. See [ELF internals](../src/lib/eom/core/elf/README.md).
 
+### Alpine ARM64: Linux kernel sources
+
+Use a case-sensitive volume for the Linux checkout. On default macOS volumes,
+files such as `xt_MARK.h` and `xt_mark.h` collide. To reuse a local clone,
+run `git clone --no-local assets/alpine/home/nero/linux /Volumes/EOMLinuxSrc/linux`
+on a mounted case-sensitive volume. This copies committed files only.
+
+With Alpine `build-base`, `linux-headers`, `bash`, `bc`, `bison`, `flex`,
+`openssl-dev`, `elfutils-dev`, `ncurses-dev`, `pkgconf` and `perl` installed,
+check the guest compiler before configuring the kernel:
+
+```sh
+sh tests/linux_arm64/gcc_fixdep.sh assets/alpine /Volumes/EOMLinuxSrc/linux
+timeout -k 2 1800 ./build/eom --root assets/alpine --no-root \
+  --bind /Volumes/EOMLinuxSrc/linux:/home/nero/linux /bin/sh
+# In the guest, from a terminal:
+cd /home/nero/linux
+make ARCH=arm64 defconfig
+make ARCH=arm64 menuconfig
+```
+
+`defconfig` replaces `.config`; use `olddefconfig` to update an existing configuration.
+
 ## Chroot isolation
 
 Without `--root` the guest runs as a normal macOS process: it sees the host `/dev`, `/tmp`, mount table, process list and network interfaces. `/proc` and `/sys` are still synthesized for Linux binaries, and `--tmp`/`--net` can override defaults explicitly.
@@ -243,6 +266,7 @@ Boolean debug switches are commonly checked by presence; unset them to disable. 
 | **Stability overrides (diagnostics)** | |
 | `EOM_PTR_RECOVER=1` | Enable crash-handler pointer recovery (off by default) |
 | `EOM_NO_PTR_RECOVER=1` | Disable raw image-pointer recovery in the syscall dispatcher |
+| `EOM_TRACE_UNHANDLED=1` | Log ARM64 signal bridge faults that still need guest handling, including the module offset, fault address and x18 |
 | `EOM_NO_PTR_BOUND_FIXUP=1` | Disable bounded image-pointer fixup |
 | `EOM_NO_TP_RECOVER=1` | Disable junk-TP recovery |
 | `EOM_NO_BRIDGE=1` | Disable guest signal bridge |

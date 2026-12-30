@@ -142,6 +142,30 @@ python3 scripts/supervise.py --wall-seconds 10 -- \
 
 A busca pelo runtime considera diretórios padrão, `LD_LIBRARY_PATH` e RPATH/RUNPATH com `$ORIGIN`; tokens desconhecidos e caminhos presentes apenas no cache do loader não são completamente modelados. Prefira um interpretador/libc Linux compatível. Consulte os [internals ELF](../src/lib/eom/core/elf/README.pt-BR.md).
 
+### Alpine ARM64: fontes do kernel Linux
+
+Use um volume sensível a maiúsculas e minúsculas para o checkout do Linux.
+No volume padrão do macOS, nomes como `xt_MARK.h` e `xt_mark.h` colidem.
+Para reaproveitar um clone local, execute
+`git clone --no-local assets/alpine/home/nero/linux /Volumes/EOMLinuxSrc/linux`
+com o volume sensível a maiúsculas montado. Isso copia apenas arquivos commitados.
+
+Com `build-base`, `linux-headers`, `bash`, `bc`, `bison`, `flex`, `openssl-dev`,
+`elfutils-dev`, `ncurses-dev`, `pkgconf` e `perl` instalados no Alpine,
+verifique o compilador convidado antes de configurar o kernel:
+
+```sh
+sh tests/linux_arm64/gcc_fixdep.sh assets/alpine /Volumes/EOMLinuxSrc/linux
+timeout -k 2 1800 ./build/eom --root assets/alpine --no-root \
+  --bind /Volumes/EOMLinuxSrc/linux:/home/nero/linux /bin/sh
+# No convidado, em um terminal:
+cd /home/nero/linux
+make ARCH=arm64 defconfig
+make ARCH=arm64 menuconfig
+```
+
+`defconfig` substitui `.config`; use `olddefconfig` para atualizar uma configuração existente.
+
 ## Isolamento do chroot
 
 Sem `--root` o convidado roda como um processo macOS normal: enxerga `/dev`, `/tmp`, a tabela de mounts, a lista de processos e as interfaces de rede do host. `/proc` e `/sys` continuam sintetizados para binários Linux, e `--tmp`/`--net` podem sobrepor os padrões explicitamente.
@@ -243,6 +267,7 @@ Flags booleanas de debug geralmente são verificadas pela presença; remova a va
 | **Substituições de estabilidade (diagnóstico)** | |
 | `EOM_PTR_RECOVER=1` | Habilita recuperação de ponteiros do crash handler (desligada por padrão) |
 | `EOM_NO_PTR_RECOVER=1` | Desativa a recuperação de ponteiro de imagem bruta no dispatcher de syscalls |
+| `EOM_TRACE_UNHANDLED=1` | Registra falhas ARM64 que a ponte de sinais ainda precisa entregar ao convidado, com deslocamento no módulo, endereço da falha e x18 |
 | `EOM_NO_PTR_BOUND_FIXUP=1` | Desativa fixup de ponteiro de imagem delimitado |
 | `EOM_NO_TP_RECOVER=1` | Desativa a recuperação de TP-lixo |
 | `EOM_NO_BRIDGE=1` | Desativa a ponte de sinais do convidado |

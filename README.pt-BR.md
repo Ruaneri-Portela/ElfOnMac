@@ -177,6 +177,7 @@ separados.
 | Guia | Português | English |
 | --- | --- | --- |
 | Build, opções e configuração | [Uso](docs/USAGE.pt-BR.md) | [Usage](docs/USAGE.md) |
+| `defconfig` e `menuconfig` do Linux no Alpine ARM64 | [Fontes do kernel](docs/USAGE.pt-BR.md#alpine-arm64-fontes-do-kernel-linux) | [Kernel sources](docs/USAGE.md#alpine-arm64-linux-kernel-sources) |
 | Arquitetura do runtime | [Arquitetura](docs/ARCHITECTURE.pt-BR.md) | [Architecture](docs/ARCHITECTURE.md) |
 | Entrada ELF e ABI | [Inicialização](docs/PROCESS_STARTUP.pt-BR.md) | [Process startup](docs/PROCESS_STARTUP.md) |
 | Suporte e limitações | [Compatibilidade](docs/COMPATIBILITY.pt-BR.md) | [Compatibility](docs/COMPATIBILITY.md) |
